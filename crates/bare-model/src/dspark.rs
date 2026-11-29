@@ -36,7 +36,12 @@ pub struct SpecGenOutput {
     pub decode_ms: f64,
     pub decode_tok_s: f64,
     pub steps: usize,
+    /// Configured draft length: `1..=7` for a fixed K, `DRAFT_STEPS_AUTO` (0) for adaptive.
     pub draft_steps: usize,
+    /// Mean K actually drafted per verify step (equals `draft_steps` when fixed).
+    pub mean_draft_steps: f64,
+    /// Number of adaptive K changes during decode (always 0 when fixed).
+    pub k_switches: usize,
     pub mean_accept_len: f64,
     pub accept_rate_pct: f64,
     pub mean_tpot_ms: f64,
@@ -45,6 +50,121 @@ pub struct SpecGenOutput {
     pub draft_ms: f64,
     pub verify_ms: f64,
     pub commit_ms: f64,
+}
+
+/// `draft_steps` sentinel selecting adaptive K (`--draft-steps auto`).
+pub const DRAFT_STEPS_AUTO: usize = 0;
+
+const ADAPT_WINDOW: usize = 8;
+const ADAPT_MIN_STEPS: usize = 4;
+const ADAPT_START_K: usize = 5;
+const ADAPT_HIGH_K: usize = 7;
+const ADAPT_LOW_K: usize = 4;
+const ADAPT_UP_THRESH: f64 = 0.85;
+const ADAPT_DOWN_THRESH: f64 = 0.70;
+const ADAPT_FLOOR_THRESH: f64 = 0.50;
+
+/// Chooses the draft length K for each verify step.
+///
+/// Fixed mode always returns the configured K. Adaptive mode tracks per-token draft
+/// acceptance (accepted / examined, the same definition as `accept_rate_pct`) over the
+/// last `ADAPT_WINDOW` verify steps, pure host-side integer math:
+/// - rolling rate >= 85%       -> K = 7
+/// - 70% <= rate < 85%         -> hold (but recover from K = 4 to K = 5)
+/// - 50% <= rate < 70%         -> K = 5
+/// - rate < 50%                -> K = 4
+///
+/// Greedy output is independent of K: every emitted token is the target model's argmax.
+#[derive(Debug, Clone)]
+pub struct DraftLenController {
+    adaptive: bool,
+    k: usize,
+    hist: [(u8, u8); ADAPT_WINDOW],
+    len: usize,
+    head: usize,
+    sum_acc: u32,
+    sum_exam: u32,
+    switches: usize,
+}
+
+impl DraftLenController {
+    pub fn new(draft_steps: usize) -> Self {
+        let adaptive = draft_steps == DRAFT_STEPS_AUTO;
+        Self {
+            adaptive,
+            k: if adaptive { ADAPT_START_K } else { draft_steps.clamp(1, 7) },
+            hist: [(0, 0); ADAPT_WINDOW],
+            len: 0,
+            head: 0,
+            sum_acc: 0,
+            sum_exam: 0,
+            switches: 0,
+        }
+    }
+
+    pub fn is_adaptive(&self) -> bool {
+        self.adaptive
+    }
+
+    pub fn current(&self) -> usize {
+        self.k
+    }
+
+    pub fn switches(&self) -> usize {
+        self.switches
+    }
+
+    /// Every K this controller can ever emit (for verify-graph prewarm).
+    pub fn possible_ks(&self) -> Vec<usize> {
+        if self.adaptive {
+            vec![ADAPT_LOW_K, ADAPT_START_K, ADAPT_HIGH_K]
+        } else {
+            vec![self.k]
+        }
+    }
+
+    pub fn rolling_accept(&self) -> Option<f64> {
+        if self.len < ADAPT_MIN_STEPS || self.sum_exam == 0 {
+            return None;
+        }
+        Some(self.sum_acc as f64 / self.sum_exam as f64)
+    }
+
+    /// Records one verify step: `accepted` draft tokens matched out of `examined` compared.
+    pub fn observe(&mut self, accepted: usize, examined: usize) {
+        if !self.adaptive || examined == 0 {
+            return;
+        }
+        let entry = (accepted.min(255) as u8, examined.min(255) as u8);
+        if self.len == ADAPT_WINDOW {
+            let (a, e) = self.hist[self.head];
+            self.sum_acc -= a as u32;
+            self.sum_exam -= e as u32;
+        } else {
+            self.len += 1;
+        }
+        self.hist[self.head] = entry;
+        self.head = (self.head + 1) % ADAPT_WINDOW;
+        self.sum_acc += entry.0 as u32;
+        self.sum_exam += entry.1 as u32;
+
+        let Some(rate) = self.rolling_accept() else {
+            return;
+        };
+        let next = if rate >= ADAPT_UP_THRESH {
+            ADAPT_HIGH_K
+        } else if rate >= ADAPT_DOWN_THRESH {
+            self.k.max(ADAPT_START_K)
+        } else if rate >= ADAPT_FLOOR_THRESH {
+            ADAPT_START_K
+        } else {
+            ADAPT_LOW_K
+        };
+        if next != self.k {
+            self.k = next;
+            self.switches += 1;
+        }
+    }
 }
 
 pub struct DsparkEngine {
@@ -900,7 +1020,8 @@ pub fn generate_speculative_multimodal_stream(
     if prompt_ids.is_empty() {
         return Err(String::from("prompt_ids cannot be empty"));
     }
-    let k_steps = draft_steps.clamp(1, 7);
+    let mut kctl = DraftLenController::new(draft_steps);
+    let cfg_draft_steps = if kctl.is_adaptive() { DRAFT_STEPS_AUTO } else { kctl.current() };
     let eos = engine.config().eos_token_id;
 
     let t_pre = Instant::now();
@@ -918,7 +1039,9 @@ pub fn generate_speculative_multimodal_stream(
             decode_ms: 0.0,
             decode_tok_s: 0.0,
             steps: 0,
-            draft_steps: k_steps,
+            draft_steps: cfg_draft_steps,
+            mean_draft_steps: 0.0,
+            k_switches: 0,
             mean_accept_len: 1.0,
             accept_rate_pct: 0.0,
             mean_tpot_ms: 0.0,
@@ -939,11 +1062,17 @@ pub fn generate_speculative_multimodal_stream(
     let mut draft_ms = 0.0;
     let mut verify_ms = 0.0;
     let mut commit_ms = 0.0;
+    // Capture every verify graph this run can use before timing starts (no kernels execute).
+    engine.prewarm_verify_graphs(kctl.possible_ks().into_iter().map(|k| k + 1))?;
+    let mut sum_k = 0usize;
     let t_dec = Instant::now();
 
     while generated.len() < max_new_tokens {
         let base_pos = engine.pos;
         let t_step = Instant::now();
+        let k_steps = kctl.current();
+        let accepted_before = total_accepted_draft;
+        let drafted_before = total_drafted;
         let t0 = Instant::now();
         let draft = dspark.draft_block(engine, cur_tok, base_pos, k_steps)?;
         draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
@@ -1001,6 +1130,8 @@ pub fn generate_speculative_multimodal_stream(
             tpot_samples_ms.push(per_tok_ms);
         }
 
+        kctl.observe(total_accepted_draft - accepted_before, total_drafted - drafted_before);
+        sum_k += k_steps;
         steps += 1;
         cur_tok = next_anchor;
         if hit_eos {
@@ -1054,7 +1185,9 @@ pub fn generate_speculative_multimodal_stream(
         decode_ms,
         decode_tok_s,
         steps,
-        draft_steps: k_steps,
+        draft_steps: cfg_draft_steps,
+        mean_draft_steps: if steps > 0 { sum_k as f64 / steps as f64 } else { 0.0 },
+        k_switches: kctl.switches(),
         mean_accept_len,
         accept_rate_pct,
         mean_tpot_ms,
@@ -1090,7 +1223,8 @@ pub fn generate_speculative_sampled_stream(
     if prompt_ids.is_empty() {
         return Err(String::from("prompt_ids cannot be empty"));
     }
-    let k_steps = draft_steps.clamp(1, 7);
+    let mut kctl = DraftLenController::new(draft_steps);
+    let cfg_draft_steps = if kctl.is_adaptive() { DRAFT_STEPS_AUTO } else { kctl.current() };
     let eos = engine.config().eos_token_id;
     let unpadded = engine.config().text_config.unpadded_vocab_size;
     let mut rng = crate::sampling::Rng::from_seed(sampling.seed);
@@ -1118,7 +1252,9 @@ pub fn generate_speculative_sampled_stream(
             decode_ms: 0.0,
             decode_tok_s: 0.0,
             steps: 0,
-            draft_steps: k_steps,
+            draft_steps: cfg_draft_steps,
+            mean_draft_steps: 0.0,
+            k_switches: 0,
             mean_accept_len: 1.0,
             accept_rate_pct: 0.0,
             mean_tpot_ms: 0.0,
@@ -1139,11 +1275,17 @@ pub fn generate_speculative_sampled_stream(
     let mut draft_ms = 0.0;
     let mut verify_ms = 0.0;
     let mut commit_ms = 0.0;
+    // Capture every verify graph this run can use before timing starts (no kernels execute).
+    engine.prewarm_verify_graphs(kctl.possible_ks().into_iter().map(|k| k + 1))?;
+    let mut sum_k = 0usize;
     let t_dec = Instant::now();
 
     while generated.len() < max_new_tokens {
         let base_pos = engine.pos;
         let t_step = Instant::now();
+        let k_steps = kctl.current();
+        let accepted_before = total_accepted_draft;
+        let drafted_before = total_drafted;
         let t0 = Instant::now();
         let (draft, q_probs) =
             dspark.draft_block_sampled(engine, cur_tok, base_pos, k_steps, sampling, &mut rng)?;
@@ -1224,6 +1366,8 @@ pub fn generate_speculative_sampled_stream(
             tpot_samples_ms.push(per_tok_ms);
         }
 
+        kctl.observe(total_accepted_draft - accepted_before, total_drafted - drafted_before);
+        sum_k += k_steps;
         steps += 1;
         cur_tok = next_anchor;
         if hit_eos {
@@ -1277,7 +1421,9 @@ pub fn generate_speculative_sampled_stream(
         decode_ms,
         decode_tok_s,
         steps,
-        draft_steps: k_steps,
+        draft_steps: cfg_draft_steps,
+        mean_draft_steps: if steps > 0 { sum_k as f64 / steps as f64 } else { 0.0 },
+        k_switches: kctl.switches(),
         mean_accept_len,
         accept_rate_pct,
         mean_tpot_ms,
@@ -1287,4 +1433,72 @@ pub fn generate_speculative_sampled_stream(
         verify_ms,
         commit_ms,
     })
+}
+
+#[cfg(test)]
+mod adaptive_k_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_mode_never_changes() {
+        let mut c = DraftLenController::new(6);
+        assert!(!c.is_adaptive());
+        for _ in 0..20 {
+            c.observe(0, 1);
+        }
+        assert_eq!(c.current(), 6);
+        assert_eq!(c.switches(), 0);
+        assert_eq!(c.possible_ks(), vec![6]);
+    }
+
+    #[test]
+    fn auto_starts_at_five_and_waits_for_min_window() {
+        let mut c = DraftLenController::new(DRAFT_STEPS_AUTO);
+        assert_eq!(c.current(), 5);
+        for _ in 0..ADAPT_MIN_STEPS - 1 {
+            c.observe(5, 5);
+            assert_eq!(c.current(), 5);
+        }
+        c.observe(5, 5);
+        assert_eq!(c.current(), 7);
+    }
+
+    #[test]
+    fn auto_steps_down_and_recovers() {
+        let mut c = DraftLenController::new(DRAFT_STEPS_AUTO);
+        for _ in 0..8 {
+            c.observe(7, 7);
+        }
+        assert_eq!(c.current(), 7);
+        // 1 of 2 examined per step -> 50%: K = 5.
+        for _ in 0..8 {
+            c.observe(1, 2);
+        }
+        assert_eq!(c.current(), 5);
+        // 0 of 1 -> 0%: K = 4.
+        for _ in 0..8 {
+            c.observe(0, 1);
+        }
+        assert_eq!(c.current(), 4);
+        // 3 of 4 -> 75%: hold band, but recover from 4 to 5.
+        for _ in 0..8 {
+            c.observe(3, 4);
+        }
+        assert_eq!(c.current(), 5);
+        // Window fully replaced: rolling rate is exactly 75%.
+        assert!((c.rolling_accept().unwrap() - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn hold_band_keeps_seven() {
+        let mut c = DraftLenController::new(DRAFT_STEPS_AUTO);
+        for _ in 0..8 {
+            c.observe(7, 7);
+        }
+        for _ in 0..8 {
+            c.observe(4, 5); // 80%
+        }
+        assert_eq!(c.current(), 7);
+        assert_eq!(c.switches(), 1);
+    }
 }

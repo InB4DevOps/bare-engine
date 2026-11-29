@@ -1,0 +1,17 @@
+[Unit]
+Description=BARE Inference Server (Inkling-2-Mini on GB10)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Optional: set BARE_API_KEY=your-secret-key in /etc/default/bare
+EnvironmentFile=-/etc/default/bare
+# Environment="BARE_API_KEY=change-me"
+ExecStart=/usr/local/bin/bare serve thinkingmachines/Inkling-2-Mini --spec --host 0.0.0.0 --port 8000
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

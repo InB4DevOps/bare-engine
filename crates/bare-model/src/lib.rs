@@ -15,7 +15,8 @@ pub use config::{
 };
 pub use dspark::{
     generate_speculative_greedy, generate_speculative_multimodal_stream,
-    generate_speculative_sampled_stream, generate_speculative_stream, DsparkEngine, SpecGenOutput,
+    generate_speculative_sampled_stream, generate_speculative_stream, DraftLenController, DsparkEngine,
+    SpecGenOutput, DRAFT_STEPS_AUTO,
 };
 pub use engine::{GenOutput, InklingEngine};
 pub use safetensors::{DType, MmapFile, SafetensorsArchive, TensorMeta, TensorView};

@@ -584,21 +584,29 @@ fn handle_generation(
         });
 
         if !aborted {
-            let finish = res
-                .map(|s| {
+            let (finish, prompt_toks, comp_toks) = match res {
+                Ok(s) => (
                     if s.finish_reason.is_empty() {
                         String::from("stop")
                     } else {
                         s.finish_reason
-                    }
-                })
-                .unwrap_or_else(|_| String::from("stop"));
+                    },
+                    s.prompt_tokens,
+                    s.completion_tokens,
+                ),
+                Err(_) => (String::from("stop"), 0, 0),
+            };
             if is_chat {
                 let end_payload = json!({
                     "id": "bare-chat-1",
                     "object": "chat.completion.chunk",
                     "model": model_id,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                    "usage": {
+                        "prompt_tokens": prompt_toks,
+                        "completion_tokens": comp_toks,
+                        "total_tokens": prompt_toks + comp_toks
+                    }
                 })
                 .to_string();
                 let _ = stream.write_all(format_sse_data(&end_payload).as_bytes());

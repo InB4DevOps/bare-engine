@@ -11,7 +11,7 @@ use bare_model::{
     image_placeholder_token_id, load_image_source, parse_reasoning_effort_str, render_chat_prompt,
     BareTokenizer, DsparkEngine, DsparkWeights, InklingEngine, InklingModelConfig,
     InklingStreamParser, InklingTextWeights, ParsedDelta, QuantConfig, SafetensorsArchive,
-    SamplingParams, ShardConfig, VisionEngine,
+    SamplingParams, ShardConfig, VisionEngine, DRAFT_STEPS_AUTO,
 };
 use bare_runtime::comm::NoopCommunicator;
 use bare_runtime::diag::run_system_diag;
@@ -39,6 +39,41 @@ fn parse_u64_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<u64, S
     *idx += 1;
     next.parse::<u64>()
         .map_err(|_| format!("invalid integer for {flag}: {next}"))
+}
+
+/// Parses `--draft-steps <auto|1..=7>`; `auto` maps to `DRAFT_STEPS_AUTO`.
+fn parse_draft_steps_flag(args: &[String], idx: &mut usize) -> Result<usize, String> {
+    let next = args
+        .get(*idx + 1)
+        .ok_or_else(|| String::from("missing value for --draft-steps"))?;
+    *idx += 1;
+    if next.eq_ignore_ascii_case("auto") {
+        return Ok(DRAFT_STEPS_AUTO);
+    }
+    match next.parse::<usize>() {
+        Ok(k) if (1..=7).contains(&k) => Ok(k),
+        _ => Err(format!("--draft-steps must be auto or 1..=7, got {next}")),
+    }
+}
+
+/// FNV-1a over little-endian token ids, for quick greedy-parity checks across runs.
+fn fnv1a_tokens(ids: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for id in ids {
+        for b in id.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn format_draft_steps(k: usize) -> String {
+    if k == DRAFT_STEPS_AUTO {
+        String::from("auto")
+    } else {
+        k.to_string()
+    }
 }
 
 fn parse_str_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
@@ -319,7 +354,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut images: Vec<String> = Vec::new();
     let mut max_tokens: usize = 64;
     let mut max_seq_len: Option<usize> = None;
-    let mut draft_steps: usize = 5;
+    let mut draft_steps: usize = DRAFT_STEPS_AUTO;
     let mut raw_prompt = false;
     let mut use_spec = false;
     let mut sampling = SamplingParams::default();
@@ -338,10 +373,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
                 max_seq_len = Some(parse_u64_flag(args, &mut i, "--max-seq-len")? as usize);
             }
             "--draft-steps" => {
-                draft_steps = parse_u64_flag(args, &mut i, "--draft-steps")? as usize;
-                if !(1..=7).contains(&draft_steps) {
-                    return Err(format!("--draft-steps must be 1..=7, got {draft_steps}"));
-                }
+                draft_steps = parse_draft_steps_flag(args, &mut i)?;
             }
             "--temperature" => sampling.temperature = parse_f32_flag(args, &mut i, "--temperature")?,
             "--top-p" => sampling.top_p = parse_f32_flag(args, &mut i, "--top-p")?,
@@ -359,7 +391,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <1..=7>] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--spec]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--spec]"
                 );
                 return Ok(());
             }
@@ -450,7 +482,11 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             &mut |_| true,
         )?;
         let text = tokenizer.decode(&gen.token_ids, false)?;
-        println!("=== BARE Inference (DSpark Speculative) ===");
+        println!(
+            "=== BARE Inference (DSpark Speculative, K={}, mean_K={:.2}) ===",
+            format_draft_steps(gen.draft_steps),
+            gen.mean_draft_steps
+        );
         println!("Cold Load  : {:.1} ms (mode={})", load_ms, engine.load_mode());
         println!("Prompt Toks: {}", prompt_ids.len());
         println!("Prefill    : {:.1} ms", gen.prefill_ms);
@@ -499,7 +535,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = None;
     let mut tokens: usize = 64;
     let mut max_seq_len: Option<usize> = None;
-    let mut draft_steps: usize = 5;
+    let mut draft_steps: usize = DRAFT_STEPS_AUTO;
     let mut prompt = String::from("The capital of France is");
     let mut use_spec = false;
     let mut mem_cfg = MemoryGuardConfig::default();
@@ -512,10 +548,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
                 max_seq_len = Some(parse_u64_flag(args, &mut i, "--max-seq-len")? as usize);
             }
             "--draft-steps" => {
-                draft_steps = parse_u64_flag(args, &mut i, "--draft-steps")? as usize;
-                if !(1..=7).contains(&draft_steps) {
-                    return Err(format!("--draft-steps must be 1..=7, got {draft_steps}"));
-                }
+                draft_steps = parse_draft_steps_flag(args, &mut i)?;
             }
             "--prompt" => prompt = parse_str_flag(args, &mut i, "--prompt")?,
             "--spec" => use_spec = true,
@@ -525,7 +558,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <K>] [--prompt <text>] [--spec]"
+                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prompt <text>] [--spec]"
                 );
                 return Ok(());
             }
@@ -596,7 +629,10 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             &SamplingParams::default(),
             &mut |_| true,
         )?;
-        println!("=== BARE Benchmark (DSpark Speculative, K={}) ===", gen.draft_steps);
+        println!(
+            "=== BARE Benchmark (DSpark Speculative, K={}) ===",
+            format_draft_steps(gen.draft_steps)
+        );
         println!("Cold Load      : {:.1} ms (mode={})", load_ms, engine.load_mode());
         println!("Prompt Toks    : {}", prompt_ids.len());
         println!("Generated Toks : {}", gen.token_ids.len());
@@ -616,6 +652,11 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             gen.accept_rate_pct,
             gen.mean_unique_experts_per_layer
         );
+        println!(
+            "Draft Length   : mean_K={:.2} | k_switches={}",
+            gen.mean_draft_steps, gen.k_switches
+        );
+        println!("Output Hash    : {:016x}", fnv1a_tokens(&gen.token_ids));
         println!(
             "Breakdown      : draft={:.1} ms | verify={:.1} ms | commit={:.1} ms",
             gen.draft_ms, gen.verify_ms, gen.commit_ms
@@ -822,9 +863,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut host = String::from("0.0.0.0");
     let mut port: u64 = 8080;
     let mut max_seq_len: Option<usize> = None;
-    let mut draft_steps: usize = 5;
+    let mut draft_steps: usize = DRAFT_STEPS_AUTO;
     let mut use_spec = false;
-    let mut api_key: Option<String> = None;
+    let mut api_key: Option<String> = env::var("BARE_API_KEY").ok().filter(|s| !s.is_empty());
     let mut max_queue: usize = 32;
     let mut mem_cfg = MemoryGuardConfig::default();
 
@@ -837,10 +878,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 max_seq_len = Some(parse_u64_flag(args, &mut i, "--max-seq-len")? as usize);
             }
             "--draft-steps" => {
-                draft_steps = parse_u64_flag(args, &mut i, "--draft-steps")? as usize;
-                if !(1..=7).contains(&draft_steps) {
-                    return Err(format!("--draft-steps must be 1..=7, got {draft_steps}"));
-                }
+                draft_steps = parse_draft_steps_flag(args, &mut i)?;
             }
             "--api-key" => api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
             "--max-queue" => max_queue = parse_u64_flag(args, &mut i, "--max-queue")? as usize,
@@ -851,7 +889,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 0.0.0.0] [--port 8080] [--spec] [--draft-steps 5] [--max-seq-len <auto>] [--api-key <key>] [--max-queue 32]"
+                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 0.0.0.0] [--port 8080] [--spec] [--draft-steps auto|1..=7] [--max-seq-len <auto>] [--api-key <key>] [--max-queue 32]"
                 );
                 return Ok(());
             }
@@ -912,7 +950,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let bind_addr = format!("{host}:{port}");
     println!(
-        "bare serve listening on http://{bind_addr} (loaded in {load_ms:.1} ms, spec={use_spec}, K={draft_steps}, max_seq_len={eff_max_seq_len}, auth={})",
+        "bare serve listening on http://{bind_addr} (loaded in {load_ms:.1} ms, spec={use_spec}, K={}, max_seq_len={eff_max_seq_len}, auth={})",
+        format_draft_steps(draft_steps),
         api_key.is_some()
     );
 
