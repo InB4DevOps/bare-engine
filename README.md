@@ -1,55 +1,116 @@
-# BARE Engine
+# BARE — Blackwell Accelerated Runtime Engine
 
-A ground-up, zero-framework inference engine in pure Rust + raw CUDA Driver API (`libcuda.so.1`) + custom Blackwell (`sm_121a`) CUDA/PTX kernels for **Inkling-2-Mini** on **NVIDIA DGX Spark (GB10)** and **ASUS Ascent GX10**.
+**A single static ARM64 Rust + raw CUDA (`sm_121a`) inference binary built exclusively for NVIDIA GB10 (DGX Spark & ASUS Ascent GX10, 64 GB & 128 GB).**
 
-## Highlights
-- **Zero Python / PyTorch / cuBLAS / cuDNN / Docker** — single static binary (`target/release/bare`) compiling `.cu` kernels to `.cubin` at build time via `nvcc` (`-gencode=arch=compute_121a,code=sm_121a`).
-- **CUDA-Graphed Speculative Decoding (DSpark)** — parameterizable draft length (`--draft-steps 1..=7`, default `5`), fused 8-segment BF16 projections, hardware FP4/FP8 intrinsics (`__nv_cvt_fp4x2_to_halfraw2`, `__nv_cvt_fp8x2_to_halfraw2`), deterministic grouped MoE reduction, and FlashDecoding Split-K attention.
-- **Sampling & Lossless Speculative Rejection Sampling** — supports `temperature`, `top_p`, `seed`, and `stop` sequences with exact speculative acceptance/residual sampling (`temperature > 0`) while keeping the greedy `argmax` CUDA-graph fast path untouched.
-- **Reasoning, Tool Calls & Prefix KV Reuse** — supports Inkling-2-Mini `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `0.0..=0.99`, default `0.9`), streams `delta.reasoning_content` and OpenAI `tool_calls`, and reuses matching multi-turn prefix KV-cache slots with zero extra VRAM.
-- **1M-Context SWA Ring-Buffer KV Cache** — 40 local sliding-window layers use a fixed 1,024-slot ring buffer; only 8 global layers scale with `--max-seq-len` (auto-tuned on startup for 64 GB / 128 GB unified memory via `MemoryGuard`).
-- **Hardened OpenAI HTTP/SSE Server & HF Auto-Download** — `bare serve` includes CORS headers + `OPTIONS` preflight, optional `--api-key` bearer auth, FIFO request queue (`--max-queue`), client-disconnect cancellation, and automatic Hugging Face repo download/caching under `~/.cache/bare/models/`.
+Zero Python. Zero PyTorch. Zero cuBLAS/cuDNN. Zero Docker. Just one ~5.9 MB native binary that cold-loads **Inkling-2-Mini** in **~2.1 seconds** and streams at **72.5 tok/s**.
 
-## Crate Layout
-- `crates/bare-cuda` — raw `libcuda.so.1` FFI, `CudaContext`/`CudaStream`/`CudaGraphExec`, and custom `.cu` kernels (`inkling2.cu`, `dspark.cu`, `vision.cu`).
-- `crates/bare-runtime` — device/managed memory arenas (`UnifiedArena`), `MemoryGuard`, and communicator abstraction (`ShardConfig`, `NoopCommunicator`).
-- `crates/bare-model` — parallel `pread` Safetensors loader, tokenizer, chat template + stream parser, sampling, `InklingEngine`, `DsparkEngine`, and `VisionEngine`.
-- `crates/bare-server` — zero-dependency OpenAI-compatible `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health` HTTP/SSE server.
-- `crates/bare-cli` — `bare` CLI (`diag`, `inspect`, `run`, `bench`, `serve`).
+---
 
-## Build & Test
+## Why BARE?
+
+| Metric (1× DGX Spark / GB10) | BARE v0.1 (`K=5`) | vLLM (`inkling-2-mini`) |
+| :--- | :--- | :--- |
+| **Runtime Footprint** | Single static ARM64 binary | Docker + Python + PyTorch |
+| **Cold Boot Time** | **2.23 s** (`parallel_pread` → `cuMemAlloc`) | ~5.5 min container warmup |
+| **Peak Unified Memory Delta** | **20.80 GiB** (Anti-Zombie 64/128 GB guard) | — *(run Spark #2)* |
+| **Prose tok/s** *(Native `bare bench`, 2,103 tok)* | **72.50 tok/s** (`13.79 / 12.10 ms` TPOT, `88.8%` accept) | — |
+| **Code tok/s** *(Native `bare bench`, 2,543 tok)* | **72.29 tok/s** (`13.83 / 11.44 ms` TPOT, `90.2%` accept) | — |
+| **Prose tok/s** *(HTTP SSE `128 / 512`, `temp=0.0`)* | **40.54 / 34.35 tok/s** (`17.19 / 22.26 ms` median TPOT) | — *(run Spark #2)* |
+| **Code tok/s** *(HTTP SSE `128 / 512`, `temp=0.0`)* | **37.43 / 35.11 tok/s** (`21.43 / 21.75 ms` median TPOT) | — *(run Spark #2)* |
+| **Prose TTFT** *(Cold / 2nd-Turn Prefix-Cached)* | `18.1 s` / **203.4 ms** | — *(run Spark #2)* |
+| **Code TTFT** *(Cold / 2nd-Turn Prefix-Cached)* | `20.2 s` / **266.8 ms** | — *(run Spark #2)* |
+
+> Reproduce or compare against vLLM on Spark #2 using [benchmarks/README.md](benchmarks/README.md) and [scripts/bench_compare.py](scripts/bench_compare.py). Full Spark #1 results: [benchmarks/v0.1-dgx-spark.md](benchmarks/v0.1-dgx-spark.md).
+
+---
+
+## 30-Second Quickstart
+
+```bash
+# 1. Install the static ARM64 binary
+curl -fsSL https://raw.githubusercontent.com/thefullctx/bare-engine/master/install.sh | bash
+
+# 2. Verify GB10 CUDA driver & Anti-Zombie unified memory budget
+bare diag
+
+# 3. Serve Inkling-2-Mini (auto-downloads from HF & auto-tunes max_seq_len)
+bare serve thinkingmachines/Inkling-2-Mini --spec
+```
+
+> **Systemd (Headless DGX Spark / GX10):** Copy `deploy/bare.service` to `/etc/systemd/system/bare.service` (optionally set `BARE_API_KEY=...` in `/etc/default/bare`) and run `sudo systemctl enable --now bare`.
+
+---
+
+## Key Features
+- **CUDA-Graphed DSpark Speculative Decoding:** `K=5` default (`--draft-steps 1..=7`), fused 8-segment BF16 projections, hardware FP4/FP8 intrinsics (`__nv_cvt_fp4x2_to_halfraw2`, `__nv_cvt_fp8x2_to_halfraw2`), deterministic grouped MoE reduction, and FlashDecoding Split-K attention.
+- **Lossless Speculative Sampling:** `temperature`, `top_p`, `seed`, and `stop` sequences with exact speculative rejection sampling (`temperature > 0`) while keeping greedy `argmax` CUDA graphs untouched.
+- **Reasoning & Tool Calling:** `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `0.0..=0.99`, default `0.9`), streaming `delta.reasoning_content`, and OpenAI `tool_calls`.
+- **Single-Slot Prefix KV-Cache Reuse:** Automatically skips re-prefilling matching multi-turn conversation prefixes (0 MB extra VRAM).
+- **1M-Context SWA Ring-Buffer KV Cache & ViT Vision:** 40 local sliding-window layers use a fixed 1,024-slot ring buffer; only 8 global layers scale with `--max-seq-len` (auto-sized by `MemoryGuard` for 64 GB and 128 GB units).
+- **Hardened OpenAI HTTP/SSE Server:** CORS + `OPTIONS` preflight, optional `--api-key` / `BARE_API_KEY` bearer auth, FIFO request queue (`--max-queue`), and immediate client-disconnect cancellation.
+
+---
+
+## Client Setup Guides
+
+### Open WebUI (Collapsible Thinking Blocks)
+1. In **Admin Settings → Connections → OpenAI API**, add `http://<spark-ip>:8000/v1` (and your `--api-key` if enabled).
+2. Select `thinkingmachines/Inkling-2-Mini`. BARE streams `<|content_thinking|>` into `delta.reasoning_content`, which Open WebUI renders automatically in collapsible thinking blocks.
+3. Clicking **Stop** in Open WebUI immediately cancels GPU generation via socket disconnect detection.
+
+### OpenCode / Tool Calling
+Point any OpenAI-compatible agent (such as OpenCode) at `http://<spark-ip>:8000/v1`:
+```bash
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "thinkingmachines/Inkling-2-Mini",
+    "messages": [{"role": "user", "content": "Check weather in Tokyo."}],
+    "tools": [{
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get weather for a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+      }
+    }],
+    "reasoning_effort": "low"
+  }'
+```
+
+### Python OpenAI SDK (Text + Multimodal Image)
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="your-key")
+
+resp = client.chat.completions.create(
+    model="thinkingmachines/Inkling-2-Mini",
+    messages=[{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What is in this image?"},
+            {"type": "image_url", "image_url": {"url": "file:///path/to/image.png"}},
+        ],
+    }],
+    temperature=0.7,
+    top_p=0.9,
+    extra_body={"reasoning_effort": "low"},
+)
+print(resp.choices[0].message.content)
+```
+
+---
+
+## Build from Source
 ```bash
 export PATH="$HOME/.cargo/bin:/usr/local/cuda/bin:$PATH"
 cargo test --workspace
-cargo build --release
+cargo build --release --locked
 ```
 
-## Usage
-```bash
-# Speculative inference (local path or Hugging Face repo ID)
-target/release/bare run thinkingmachines/Inkling-2-Mini \
-  --prompt "The capital of France is" --max-tokens 64 --spec --draft-steps 5
+## Roadmap
+- **Phase 2 (`bare serve --cluster`):** Dual-Spark 200 Gb/s ConnectX-7 RDMA tensor/expert parallelism (hooks already in place via `ShardConfig` and `NoopCommunicator`).
 
-# Sampled inference with reasoning effort & stop sequence
-target/release/bare run thinkingmachines/Inkling-2-Mini \
-  --prompt "Explain FlashDecoding briefly." --max-tokens 128 --spec \
-  --temperature 0.7 --top-p 0.9 --seed 42 --reasoning-effort low
-
-# Multimodal image + prompt
-target/release/bare run <model_dir> --image /path/to/image.png --prompt "Describe this image." --max-tokens 128 --spec
-
-# Benchmark
-target/release/bare bench <model_dir> --prompt "..." --tokens 128 --max-seq-len 4096 --spec --draft-steps 5
-
-# Hardened OpenAI-compatible server (auto-tunes max_seq_len, defaults to K=5)
-target/release/bare serve thinkingmachines/Inkling-2-Mini \
-  --host 0.0.0.0 --port 8080 --spec --api-key your-secret-key --max-queue 32
-```
-
-## Verified GB10 Performance (1× DGX Spark, Lossless Greedy Parity)
-- **Cold Load:** ~2.0 s (`parallel_pread` into device-backed weight arenas)
-- **Long Technical Prose (`2,103` prompt tokens, 128 generated, `--max-seq-len 4096`):**
-  - `K=5` (default): **72.50 tok/s** (`mean TPOT=13.79 ms`, `median=12.10 ms`, `5.08 tok/step`, `88.8%` accept)
-  - `K=6`: **71.84 tok/s** (`mean TPOT=13.92 ms`, `median=10.99 ms`, `5.52 tok/step`, `91.3%` accept)
-  - `K=7`: **70.10 tok/s** (`mean TPOT=14.27 ms`, `median=11.71 ms`, `5.52 tok/step`, `86.1%` accept)
-- **Short Prompt (`"The capital of France is"`, 64 generated, `K=6`):** **52.79 tok/s** (`mean TPOT=18.94 ms`, `median=11.78 ms`)
+## License
+Apache-2.0 — see [LICENSE](LICENSE).

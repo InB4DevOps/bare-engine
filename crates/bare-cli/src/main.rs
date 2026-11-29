@@ -824,7 +824,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut max_seq_len: Option<usize> = None;
     let mut draft_steps: usize = 5;
     let mut use_spec = false;
-    let mut api_key: Option<String> = None;
+    let mut api_key: Option<String> = env::var("BARE_API_KEY").ok().filter(|s| !s.is_empty());
     let mut max_queue: usize = 32;
     let mut mem_cfg = MemoryGuardConfig::default();
 

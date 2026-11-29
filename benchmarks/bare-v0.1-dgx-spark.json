@@ -1,0 +1,102 @@
+{
+  "name": "BARE v0.1 (K=5)",
+  "model": "thinkingmachines/Inkling-2-Mini",
+  "cold_boot_s": 2.42,
+  "peak_mem_gib": 20.92,
+  "prose": {
+    "prompt_tokens": 2150,
+    "prefix_ttft_ms": 200.66,
+    "greedy_128": {
+      "prompt_tokens": 2150,
+      "completion_tokens": 128,
+      "ttft_ms": 18491.25,
+      "tok_s": 39.25,
+      "mean_tpot_ms": 25.48,
+      "median_tpot_ms": 17.39,
+      "content": "",
+      "reasoning": "The user asks to continue writing a detailed technical analysis of unified-memory MoE inference, addressing KV-cache bandwidth, speculative acceptance rates, and CUDA graph capture. This is a benign technical writing request. Need produce detailed analysis. Need be careful with factual claims: NVIDIA DGX Spark GB10, 237 GB/s LPDDR5x\u2014user provided; can reference as given. Need discuss unified memory, MoE routing, speculative decoding verification small batch, memory-bound, coalescing, register spills, SM utilization, sliding-window vs global attention KV cache, Split",
+      "sha256": "4fb045c89eed34cc"
+    },
+    "greedy_512": {
+      "prompt_tokens": 2150,
+      "completion_tokens": 512,
+      "ttft_ms": 18690.77,
+      "tok_s": 35.22,
+      "mean_tpot_ms": 28.39,
+      "median_tpot_ms": 21.68,
+      "content": "",
+      "reasoning": "The user asks to continue writing a detailed technical analysis of unified-memory MoE inference, addressing KV-cache bandwidth, speculative acceptance rates, and CUDA graph capture. This is a benign technical writing request. Need produce detailed analysis. Need be careful with factual claims: NVIDIA DGX Spark GB10, 237 GB/s LPDDR5x\u2014user provided; can reference as given. Need discuss unified memory, MoE routing, speculative decoding verification small batch, memory-bound, coalescing, register spills, SM utilization, sliding-window vs global attention KV cache, Split-K FlashDecoding, grouped query heads, block-scaled FP4/FP8, 128-bit vectorized loads, hardware format conversion. Need continue writing detailed technical analysis. We can structure: bottleneck model, KV cache bandwidth, speculative acceptance, CUDA graph capture, kernel design checklist, measurement plan. Need mention tradeoffs and pitfalls.\n\nNeed ensure no disallowed content. Fine.\n\nNeed produce final only. Since user repeated paragraph and asks continue. We can write a coherent continuation, maybe not repeat. Need detailed technical analysis.\n\nLet's craft with equations.\n\nKey points:\n- Dense prefill: compute-bound, large batch/sequence, high arithmetic intensity. Sparse MoE decode: memory-bound, small batch (4-8 draft tokens), many layers, per-token expert routing causes gather/scatter, poor coalescing, low SM occupancy.\n- Unified memory GB10: CPU/GPU share LPDDR5x 237 GB/s; no PCIe/NVLink copy for weights; but bandwidth is scarce. Weight reads dominate: per token per layer, routed experts subset; total expert weight traffic = sum over tokens of selected experts * bytes/expert. With top-k routing, traffic scales with k and number of active experts, not total experts. But random routing across dozens of experts causes non-contiguous weight fetches; need expert-parallel layout, token-to-expert bucketing, persistent kernels.\n- KV cache: sliding-window local layers fixed ring buffer (e.g., window W), global layers full context. Attention latency linear in context for global unless Split-K FlashDecoding. Split-K partitions KV sequence across thread blocks, computes partial attention (max, sum exp, weighted V),",
+      "sha256": "860644fc1ed8dacb"
+    },
+    "sampled_128": {
+      "prompt_tokens": 2150,
+      "completion_tokens": 128,
+      "ttft_ms": 18289.64,
+      "tok_s": 39.06,
+      "mean_tpot_ms": 25.6,
+      "median_tpot_ms": 20.39,
+      "content": "",
+      "reasoning": "The user asks to continue writing a detailed technical analysis of unified-memory MoE inference, addressing KV-cache bandwidth, speculative acceptance rates, and CUDA graph capture. This is a benign technical writing request. Need produce detailed technical analysis. We can discuss architecture, bottlenecks, KV cache, speculative decoding acceptance, CUDA graph capture. Need be careful factual: NVIDIA DGX Spark GB10 237 GB/s? User supplied; can use as premise. Avoid claiming unsupported exact specs beyond user. Provide structured analysis.\n\nNeed final answer only. Compose detailed but concise enough",
+      "sha256": "a7e76b85c38c7f67"
+    },
+    "sampled_512": {
+      "prompt_tokens": 2150,
+      "completion_tokens": 512,
+      "ttft_ms": 18220.88,
+      "tok_s": 32.74,
+      "mean_tpot_ms": 30.54,
+      "median_tpot_ms": 24.57,
+      "content": "",
+      "reasoning": "The user asks to continue writing a detailed technical analysis of unified-memory MoE inference, addressing KV-cache bandwidth, speculative acceptance rates, and CUDA graph capture. This is a benign technical writing request. Need produce detailed technical analysis. We can discuss architecture, bottlenecks, KV cache, speculative decoding acceptance, CUDA graph capture. Need be careful factual: NVIDIA DGX Spark GB10 237 GB/s? User supplied; can use as premise. Avoid claiming unsupported exact specs beyond user. Provide structured analysis.\n\nNeed final answer only. Compose detailed but concise enough. Include equations, kernel design, graph capture pitfalls, acceptance rate modeling. Ensure not overstate. Mention unified memory means CPU/GPU share LPDDR, no PCIe H2D, but bandwidth limited and cache coherence overheads.\n\nLet's craft with sections: bottleneck framing; memory traffic model; KV cache bandwidth and Split-K FlashDecoding; speculative acceptance; CUDA graphs; combined scheduling; checklist. Use formulas: bytes per token ~ weights active + KV reads; arithmetic intensity. Speculative: expected tokens per step = sum_{k=1}^{K} P(accept first k) etc; acceptance \u03b1; expected accepted = (1-\u03b1^{K+1})/(1-\u03b1)? Need precise for speculative decoding with K draft tokens: expected number accepted = sum_{i=1}^{K} \u03b1^i? If each draft token accepted independently with prob \u03b1, expected accepted among K = \u03b1 K? But actual acceptance is sequential: accept draft i if all previous accepted and token matches; expected accepted = sum_{i=1}^{K} P(first i accepted) = sum_{i=1}^{K} \u03b1^i = \u03b1(1-\u03b1^K)/(1-\u03b1), plus one bonus token from target if all accepted? In speculative decoding, number of tokens generated per iteration = accepted drafts + 1 (target samples next). Expected tokens = sum_{i=1}^{K} \u03b1^i + 1? If reject at i, target gives token at i, total i tokens? Let's present general: E[tokens] = 1 + \u03a3_{i=1}^{K} \u03a0_{j\u2264i} \u03b1_",
+      "sha256": "908267717c43be02"
+    }
+  },
+  "code": {
+    "prompt_tokens": 2375,
+    "prefix_ttft_ms": 261.99,
+    "greedy_128": {
+      "prompt_tokens": 2375,
+      "completion_tokens": 128,
+      "ttft_ms": 20197.14,
+      "tok_s": 34.89,
+      "mean_tpot_ms": 28.67,
+      "median_tpot_ms": 21.93,
+      "content": "",
+      "reasoning": "The user asks to refactor and extend Rust + Python inference components into a clean, zero-allocation speculative KV-cache manager with exact rejection sampling and unit tests.\n\nThis is a coding task. Need provide complete implementation and unit tests. Need be careful: \"zero-allocation\" is strong. We can design Rust struct with fixed-size arrays? But cap/head_dim/num_kv_heads are runtime. Zero-allocation after construction is feasible: preallocate buffers in new, then push_token/rollback/accept do no allocation. Python side can use numpy? But zero-allocation in Python",
+      "sha256": "0ca4dd7abeb803fc"
+    },
+    "greedy_512": {
+      "prompt_tokens": 2375,
+      "completion_tokens": 512,
+      "ttft_ms": 20196.47,
+      "tok_s": 35.83,
+      "mean_tpot_ms": 27.91,
+      "median_tpot_ms": 21.61,
+      "content": "",
+      "reasoning": "The user asks to refactor and extend Rust + Python inference components into a clean, zero-allocation speculative KV-cache manager with exact rejection sampling and unit tests.\n\nThis is a coding task. Need provide complete implementation and unit tests. Need be careful: \"zero-allocation\" is strong. We can design Rust struct with fixed-size arrays? But cap/head_dim/num_kv_heads are runtime. Zero-allocation after construction is feasible: preallocate buffers in new, then push_token/rollback/accept do no allocation. Python side can use numpy? But zero-allocation in Python is hard. We can provide Python verifier with no per-step allocations? Python always allocates objects. We can interpret zero-allocation as Rust core preallocates and Python uses buffer protocol / preallocated arrays. Need be honest.\n\nNeed produce complete refactored implementation and unit tests. We can give Rust code with tests and Python code with tests. Need ensure correctness of speculative decoding rejection sampling.\n\nLet's recall exact speculative sampling algorithm (Leviathan et al., Chen et al.):\nGiven draft distribution q(x) and target distribution p(x) for a position. Sample x ~ q. Accept with probability min(1, p(x)/q(x)). If rejected, sample from adjusted distribution p'(x) = norm(max(0, p(x) - q(x))). This yields exact target distribution.\n\nIn the provided Python verify_step, it's wrong: greedy accepts best even if not draft? Actually it appends best and breaks if best != tok, which is not exact rejection sampling and also appends best even when mismatch (wrong). For temperature >0 it just accepts all draft tokens (wrong). Need implement exact rejection sampling.\n\nNeed design Rust KV cache:\n- Fixed capacity ring buffer, preallocated Vec<u16> (or maybe use u16 as placeholder for quantized KV). Zero-allocation in push/rollback/accept: use slices and copy_from_slice (no alloc). Need handle pos beyond cap: slot = pos % cap. But len max pos+1 is wrong for ring: if pos wraps, len should be cap? Need redesign.\n\nRing KV cache semantics: capacity cap, stores last cap tokens. push_token(pos,k,",
+      "sha256": "6a37115db36c8f62"
+    },
+    "sampled_128": {
+      "prompt_tokens": 2375,
+      "completion_tokens": 128,
+      "ttft_ms": 20239.81,
+      "tok_s": 40.57,
+      "mean_tpot_ms": 24.65,
+      "median_tpot_ms": 15.62,
+      "content": "",
+      "reasoning": "The user asks to refactor and extend Rust + Python inference components into a clean, zero-allocation speculative KV-cache manager with exact rejection sampling and unit tests.\n\nThis is a coding task. Need provide complete implementation and tests. Need think carefully about design.\n\nKey requirements:\n- Rust + Python inference components\n- clean, zero-allocation speculative KV-cache manager\n- exact rejection sampling\n- unit tests\n\nNeed produce code. Must ensure exact rejection sampling algorithm: For draft distribution q and target p, accept draft token x with probability min(1, p(x)/q(",
+      "sha256": "20610bcd35babf53"
+    },
+    "sampled_512": {
+      "prompt_tokens": 2375,
+      "completion_tokens": 512,
+      "ttft_ms": 20202.15,
+      "tok_s": 33.07,
+      "mean_tpot_ms": 30.23,
+      "median_tpot_ms": 23.96,
+      "content": "",
+      "reasoning": "The user asks to refactor and extend Rust + Python inference components into a clean, zero-allocation speculative KV-cache manager with exact rejection sampling and unit tests.\n\nThis is a coding task. Need provide complete implementation and tests. Need think carefully about design.\n\nKey requirements:\n- Rust + Python inference components\n- clean, zero-allocation speculative KV-cache manager\n- exact rejection sampling\n- unit tests\n\nNeed produce code. Must ensure exact rejection sampling algorithm: For draft distribution q and target p, accept draft token x with probability min(1, p(x)/q(x)). If rejected, sample from normalized (p - q)_+ distribution (residual). For greedy temperature<=0, accept iff draft token equals target argmax; else sample/argmax? Exact rejection sampling for greedy: accept if tok == argmax(target); else return argmax(target) (since residual distribution for greedy target is delta at argmax). Need handle top_p? The original has top_p but ignores. We should implement top_p (nucleus) filtering for target and draft? Exact rejection sampling with truncation: If we apply top_p to both draft and target, rejection sampling is exact wrt truncated target distribution. Need state that. Or implement exact rejection sampling on full distributions and top_p as optional truncation. Simpler: implement softmax, top_p truncation (optional), accept prob min(1,p/q), reject sample from positive residual. Need exactness: residual distribution r(x) = max(0, p(x)-q(x)) / sum_y max(0,p(y)-q(y)). If denominator zero (p==q), accept all and no rejection sample needed. Need RNG. For unit tests, need deterministic RNG. Could implement a simple xorshift/pcg in Rust and Python, or use rand crate? User likely wants complete code without external deps? Rust std doesn't include RNG. We can implement a small deterministic PRNG (e.g., SplitMix64) in Rust and Python for tests. That avoids dependencies.\n\nZero-allocation: Rust should avoid heap allocation in hot path. Use fixed-capacity buffers? But cap is runtime usize. Zero-allocation after init: preallocate k_buf/v_buf",
+      "sha256": "9fc88247e738145a"
+    }
+  }
+}
