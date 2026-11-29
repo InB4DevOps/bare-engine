@@ -155,6 +155,8 @@ pub struct InklingEngine {
     resident_multimodal: bool,
     prefill_chunk: usize,
     prefill_logits_row: usize,
+    /// Logits row of the last `BareModelEngine` call (None = prefill logits).
+    trait_logits_row: Option<usize>,
     ctx: CudaContext,
 }
 
@@ -411,6 +413,7 @@ impl InklingEngine {
             resident_multimodal: false,
             prefill_chunk: MAX_PREFILL_B,
             prefill_logits_row: 0,
+            trait_logits_row: None,
         };
         engine.reset_caches()?;
         for i in 0..engine.k_caches.len() {
@@ -1289,6 +1292,23 @@ impl InklingEngine {
     }
 
     pub fn forward_one_token(&mut self, token_id: u32) -> Result<Vec<f32>, String> {
+        self.step_one_token(token_id)?;
+        Ok(self.logits_row_slice(0).to_vec())
+    }
+
+    pub(crate) fn set_trait_logits_row(&mut self, row: Option<usize>) {
+        self.trait_logits_row = row;
+    }
+
+    pub(crate) fn trait_logits(&self) -> &[f32] {
+        match self.trait_logits_row {
+            Some(r) => self.logits_row_slice(r),
+            None => self.prefill_logits(),
+        }
+    }
+
+    /// Single-token decode (CUDA-graphed); logits land in logits row 0.
+    pub fn step_one_token(&mut self, token_id: u32) -> Result<(), String> {
         if self.pos >= self.max_seq_len {
             return Err(format!(
                 "sequence length {} exceeded max_seq_len {}",
@@ -1331,15 +1351,7 @@ impl InklingEngine {
         self.stream.synchronize().map_err(|e| e.to_string())?;
         self.pos += 1;
         self.record_committed_tokens(&[token_id], false);
-
-        let logits = unsafe {
-            std::slice::from_raw_parts(
-                self.logits_host.as_device_ptr() as *const f32,
-                self.cfg.text_config.vocab_size,
-            )
-            .to_vec()
-        };
-        Ok(logits)
+        Ok(())
     }
 
     pub fn forward_tokens(&mut self, token_ids: &[u32]) -> Result<Vec<f32>, String> {

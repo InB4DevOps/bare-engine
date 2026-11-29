@@ -153,6 +153,7 @@ pub struct InklingKernels {
     moe_mxfp8_w2_mma: *mut c_void,
     attention_prefill_mma: *mut c_void,
     moe_w2_reduce_prefill: *mut c_void,
+    linear_nvfp4_mma_prefill: *mut c_void,
     /// Batched prefill (M > 8) runs dense GEMMs on tensor cores (default). Off selects the
     /// bit-exact CUDA-core kernels (`--exact-prefill`). Never affects M <= 8 launches.
     mma_prefill: AtomicBool,
@@ -300,6 +301,7 @@ impl InklingKernels {
             moe_mxfp8_w2_mma: get_mma("moe_mxfp8_w2_mma")?,
             attention_prefill_mma: get_mma("attention_prefill_mma_f32")?,
             moe_w2_reduce_prefill: get_mma("moe_w2_reduce_prefill_bf16")?,
+            linear_nvfp4_mma_prefill: get_mma("linear_nvfp4_mma_prefill_bf16")?,
             mma_prefill: AtomicBool::new(true),
             moe_w2_reduce: get("moe_w2_reduce_bf16")?,
             moe_nvfp4_w13_grouped: get("moe_nvfp4_w13_grouped_bf16")?,
@@ -2009,6 +2011,42 @@ impl InklingKernels {
         ];
         let grid = ((m_tokens.max(1) as u32).div_ceil(64), num_q_heads as u32, 1);
         launch_raw(self.attention_prefill_mma, grid, (128, 1, 1), stream, &mut p)
+    }
+
+    /// Tensor-core NVFP4 dense GEMM for batched prefill (BF16 out, per-tensor global scale).
+    /// Requires `n % 128 == 0` and `k % 32 == 0`.
+    pub fn linear_nvfp4_mma_prefill(
+        &self,
+        stream: &CudaStream,
+        mut x: u64,
+        mut w: u64,
+        mut wscale: u64,
+        mut gscale: u64,
+        mut m_tokens: i32,
+        mut k: i32,
+        mut n: i32,
+        mut out: u64,
+    ) -> Result<(), CudaError> {
+        if n % 128 != 0 || k % 32 != 0 {
+            return Err(CudaError {
+                code: -1,
+                name: String::from("SHAPE"),
+                message: format!("linear_nvfp4_mma_prefill needs n % 128 == 0 and k % 32 == 0 (n={n}, k={k})"),
+                op: "linear_nvfp4_mma_prefill",
+            });
+        }
+        let grid = ((m_tokens.max(1) as u32).div_ceil(64), (n as u32) / 128, 1);
+        let mut p = [
+            &mut x as *mut _ as *mut c_void,
+            &mut w as *mut _ as *mut c_void,
+            &mut wscale as *mut _ as *mut c_void,
+            &mut gscale as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut n as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.linear_nvfp4_mma_prefill, grid, (256, 1, 1), stream, &mut p)
     }
 
     /// Exchanges the contents of two device buffers of `bytes` (a multiple of 16).

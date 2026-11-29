@@ -1,0 +1,302 @@
+//! `run` / `bench` / `serve` for Qwen3-MoE checkpoints (`model_type: "qwen3_moe"`).
+
+use std::path::Path;
+use std::time::Instant;
+
+use bare_cuda::{CudaContext, CudaDevice};
+use bare_model::{
+    find_stop_suffix, generate_stream, render_qwen_chat, BareTokenizer, Qwen3MoeConfig,
+    Qwen3MoeEngine, SamplingParams, ShardedSafetensors,
+};
+use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB, MIB};
+use bare_server::{serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, ServeConfig, StreamEvent};
+
+pub struct QwenOpts {
+    pub max_seq_len: Option<usize>,
+    pub prefill_chunk: Option<usize>,
+    pub exact_prefill: bool,
+    pub mem_cfg: MemoryGuardConfig,
+}
+
+pub struct LoadedQwen {
+    pub engine: Qwen3MoeEngine,
+    pub tokenizer: BareTokenizer,
+    pub load_ms: f64,
+}
+
+fn weights_bytes(dir: &Path) -> Result<u64, String> {
+    Ok(ShardedSafetensors::open_dir(dir)?.total_file_bytes())
+}
+
+/// KV-cache-limited context for Qwen3-MoE (2 x layers x kv_dim BF16 per token).
+fn plan_max_seq_len(cfg: &Qwen3MoeConfig, guard: &MemoryGuard, weights: u64, explicit: Option<usize>) -> Result<usize, String> {
+    if let Some(n) = explicit {
+        return Ok(n);
+    }
+    let budget = guard.compute_budget(weights).map_err(|e| e.to_string())?;
+    let per_tok = (2 * cfg.num_hidden_layers * cfg.kv_dim() * 2) as u64;
+    let usable = budget.kv_arena_bytes.saturating_sub(2 * GIB + 512 * MIB);
+    let by_mem = (usable / per_tok) as usize;
+    let cap = cfg.max_position_embeddings.max(2048);
+    let target = by_mem.min(cap).min(32768);
+    Ok([32768usize, 16384, 8192, 4096, 2048].into_iter().find(|&t| target >= t).unwrap_or(2048))
+}
+
+pub fn load(dir: &Path, opts: QwenOpts) -> Result<LoadedQwen, String> {
+    let t0 = Instant::now();
+    let cfg = Qwen3MoeConfig::from_file(dir.join("config.json"))?;
+    let tokenizer = BareTokenizer::from_dir(dir)?;
+    let guard = MemoryGuard::new(opts.mem_cfg);
+    let max_seq_len = plan_max_seq_len(&cfg, &guard, weights_bytes(dir)?, opts.max_seq_len)?;
+    let dev = CudaDevice::get(0).map_err(|e| e.to_string())?;
+    let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
+    let mut engine = Qwen3MoeEngine::load(dir, ctx, &guard, max_seq_len)?;
+    if let Some(n) = opts.prefill_chunk {
+        engine.set_prefill_chunk(n);
+    }
+    engine.set_exact_prefill(opts.exact_prefill);
+    Ok(LoadedQwen { engine, tokenizer, load_ms: t0.elapsed().as_secs_f64() * 1000.0 })
+}
+
+fn fnv1a(ids: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for id in ids {
+        for b in id.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+pub fn run_inference(
+    dir: &Path,
+    opts: QwenOpts,
+    prompt: &str,
+    raw: bool,
+    max_tokens: usize,
+    sampling: &SamplingParams,
+    reasoning_effort: f32,
+) -> Result<(), String> {
+    let mut q = load(dir, opts)?;
+    let text = if raw {
+        prompt.to_string()
+    } else {
+        render_qwen_chat(&[serde_json::json!({"role": "user", "content": prompt})], reasoning_effort)
+    };
+    let ids = q.tokenizer.encode(&text, false)?;
+    q.engine.reset_caches()?;
+    let gen = generate_stream(&mut q.engine, &ids, max_tokens, sampling, &mut |_| true)?;
+    println!("=== BARE Inference (qwen3_moe) ===");
+    println!("Cold Load  : {:.1} ms", q.load_ms);
+    println!("Prompt Toks: {}", ids.len());
+    println!("Prefill    : {:.1} ms", gen.prefill_ms);
+    println!(
+        "Decode     : {} tokens in {:.1} ms ({:.2} tok/s)",
+        gen.token_ids.len(),
+        gen.decode_ms,
+        gen.decode_tok_s
+    );
+    println!("Token IDs  : {:?}", gen.token_ids);
+    println!("Output     : {}", q.tokenizer.decode(&gen.token_ids, false)?);
+    Ok(())
+}
+
+pub fn run_bench(dir: &Path, opts: QwenOpts, prompt: &str, tokens: usize) -> Result<(), String> {
+    let mut q = load(dir, opts)?;
+    let ids = q.tokenizer.encode(prompt, false)?;
+    // Warm-up captures the decode graph outside the timed run.
+    q.engine.reset_caches()?;
+    let _ = generate_stream(&mut q.engine, &ids[..ids.len().min(16)], 2, &SamplingParams::default(), &mut |_| true)?;
+    q.engine.reset_caches()?;
+    let gen = generate_stream(&mut q.engine, &ids, tokens, &SamplingParams::default(), &mut |_| true)?;
+    println!("=== BARE Benchmark (qwen3_moe) ===");
+    println!("Cold Load      : {:.1} ms (max_seq_len={})", q.load_ms, q.engine.max_seq_len);
+    println!("Prompt Toks    : {}", ids.len());
+    println!("Generated Toks : {}", gen.token_ids.len());
+    println!("Prefill        : {:.1} ms", gen.prefill_ms);
+    println!(
+        "Decode         : {} tokens in {:.1} ms ({:.2} tok/s | TPOT {:.2} ms)",
+        gen.token_ids.len(),
+        gen.decode_ms,
+        gen.decode_tok_s,
+        if gen.decode_tok_s > 0.0 { 1000.0 / gen.decode_tok_s } else { 0.0 }
+    );
+    println!("Output Hash    : {:016x}", fnv1a(&gen.token_ids));
+    Ok(())
+}
+
+/// Incremental detokenizer: emits only text that is complete UTF-8 (no trailing U+FFFD).
+struct Detok {
+    ids: Vec<u32>,
+    prefix: usize,
+    read: usize,
+}
+
+impl Detok {
+    fn new() -> Self {
+        Self { ids: Vec::new(), prefix: 0, read: 0 }
+    }
+
+    fn push(&mut self, tok: u32, t: &BareTokenizer) -> String {
+        self.ids.push(tok);
+        let prev = t.decode(&self.ids[self.prefix..self.read], false).unwrap_or_default();
+        let now = t.decode(&self.ids[self.prefix..], false).unwrap_or_default();
+        if now.ends_with('\u{FFFD}') || now.len() <= prev.len() {
+            return String::new();
+        }
+        let delta = now[prev.len()..].to_string();
+        self.prefix = self.read;
+        self.read = self.ids.len();
+        delta
+    }
+}
+
+pub struct QwenBackend {
+    q: LoadedQwen,
+    model_id: String,
+    think_start: Option<u32>,
+    think_end: Option<u32>,
+    stop_ids: Vec<u32>,
+}
+
+impl QwenBackend {
+    pub fn new(q: LoadedQwen, model_id: String) -> Result<Self, String> {
+        let single = |s: &str| -> Option<u32> {
+            let ids = q.tokenizer.encode(s, false).ok()?;
+            (ids.len() == 1).then(|| ids[0])
+        };
+        let mut stop_ids = vec![q.engine.config().eos_token_id];
+        stop_ids.extend(single("<|endoftext|>"));
+        Ok(Self { think_start: single("<think>"), think_end: single("</think>"), stop_ids, q, model_id })
+    }
+}
+
+impl InferenceBackend for QwenBackend {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn generate_stream(
+        &mut self,
+        params: &GenerateParams,
+        on_event: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<GenerateStats, String> {
+        let t_request = Instant::now();
+        if !params.image_urls.is_empty() {
+            return Err(String::from("qwen3_moe is text-only"));
+        }
+        let text = if params.is_chat {
+            let msgs = if params.messages.is_empty() {
+                vec![serde_json::json!({"role": "user", "content": params.prompt})]
+            } else {
+                params.messages.clone()
+            };
+            render_qwen_chat(&msgs, params.reasoning_effort)
+        } else {
+            params.prompt.clone()
+        };
+        let ids = self.q.tokenizer.encode(&text, false)?;
+        let prompt_tokens = ids.len();
+        let reuse = self.q.engine.prefix_reuse_len(&ids);
+        if reuse == 0 {
+            self.q.engine.reset_caches()?;
+        } else {
+            eprintln!("[prefix-cache] reused {reuse} / {prompt_tokens} tokens");
+        }
+        let sampling = SamplingParams {
+            temperature: params.temperature,
+            top_p: params.top_p,
+            seed: params.seed,
+            stop: params.stop.clone(),
+        };
+        // Chat prompts that disable thinking already contain the closed think block.
+        let mut in_think = params.is_chat && params.reasoning_effort > 0.0;
+        let mut detok = Detok::new();
+        let mut ttft_ms = None;
+        let mut content_tail = String::new();
+        let mut content_started = false;
+        let mut stopped = false;
+        let (think_start, think_end) = (self.think_start, self.think_end);
+        let stop_ids = self.stop_ids.clone();
+        let tokenizer = &self.q.tokenizer;
+        let stops = &params.stop;
+        let mut on_tokens = |new: &[u32]| -> bool {
+            if ttft_ms.is_none() {
+                ttft_ms = Some(t_request.elapsed().as_secs_f64() * 1000.0);
+            }
+            for &tok in new {
+                if stop_ids.contains(&tok) {
+                    stopped = true;
+                    return false;
+                }
+                if Some(tok) == think_start {
+                    in_think = true;
+                    continue;
+                }
+                if Some(tok) == think_end {
+                    in_think = false;
+                    continue;
+                }
+                let mut delta = detok.push(tok, tokenizer);
+                if delta.is_empty() {
+                    continue;
+                }
+                if in_think {
+                    if !on_event(StreamEvent::Reasoning(delta)) {
+                        return false;
+                    }
+                    continue;
+                }
+                if !content_started {
+                    // Drop the newlines that follow </think>.
+                    delta = delta.trim_start_matches('\n').to_string();
+                    if delta.is_empty() {
+                        continue;
+                    }
+                    content_started = true;
+                }
+                if !stops.is_empty() {
+                    content_tail.push_str(&delta);
+                    if let Some(cut) = find_stop_suffix(&content_tail, stops) {
+                        let keep = content_tail.len() - cut;
+                        let emit = if delta.len() > keep { delta[..delta.len() - keep].to_string() } else { String::new() };
+                        stopped = true;
+                        if !emit.is_empty() {
+                            on_event(StreamEvent::Content(emit));
+                        }
+                        return false;
+                    }
+                }
+                if !on_event(StreamEvent::Content(delta)) {
+                    return false;
+                }
+            }
+            true
+        };
+        let gen = generate_stream(&mut self.q.engine, &ids[reuse..], params.max_tokens, &sampling, &mut on_tokens)?;
+        let completion_tokens = gen.token_ids.len();
+        let finish_reason = if completion_tokens >= params.max_tokens && !stopped { "length" } else { "stop" };
+        Ok(GenerateStats {
+            prompt_tokens,
+            completion_tokens,
+            finish_reason: finish_reason.to_string(),
+            ttft_ms,
+            decode_tok_s: Some(gen.decode_tok_s),
+            accept_rate_pct: None,
+            mean_k: None,
+            prefix_cache_hit: Some(reuse > 0),
+        })
+    }
+}
+
+pub fn run_serve(dir: &Path, opts: QwenOpts, bind_addr: &str, model_id: String, config: ServeConfig) -> Result<(), String> {
+    let q = load(dir, opts)?;
+    println!(
+        "bare serve listening on http://{bind_addr} (qwen3_moe, loaded in {:.1} ms, max_seq_len={}, auth={})",
+        q.load_ms,
+        q.engine.max_seq_len,
+        config.api_key.is_some()
+    );
+    serve_http_with_config(bind_addr, QwenBackend::new(q, model_id)?, config)
+}

@@ -793,3 +793,58 @@ extern "C" __global__ void moe_w2_reduce_prefill_bf16(
     }
     out_bf16[(size_t)t * hidden + row] = f32_to_bf16(acc);
 }
+
+// ---------------------------------------------------------------------------------------
+// Dense NVFP4 GEMM for batched prefill (weight-only FP4; BF16 activations):
+// out[t][n] = gscale * sum_k x[t][k] * dequant(w)[n][k]. Requires n % 128 == 0, k % 32 == 0.
+// Grid: (ceil(m / 64), n / 128), block 256.
+// ---------------------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(PM_THREADS) linear_nvfp4_mma_prefill_bf16(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ wscale,
+    const float* __restrict__ gscale,
+    int m_tokens,
+    int k,
+    int n,
+    uint16_t* __restrict__ out
+) {
+    __shared__ __align__(16) uint16_t As[2][PM_TM * PM_LDS];
+    __shared__ __align__(16) uint16_t Bs[2][PM_BN * PM_LDS];
+    __shared__ const uint16_t* arow[PM_TM];
+
+    int t0 = blockIdx.x * PM_TM;
+    int n0 = blockIdx.y * PM_BN;
+    if (threadIdx.x < PM_TM) {
+        int t = t0 + threadIdx.x;
+        arow[threadIdx.x] = (t < m_tokens) ? x + (size_t)t * k : nullptr;
+    }
+    __syncthreads();
+
+    float acc[2][4][4];
+    pm_zero_acc(acc);
+    pm_gemm_mainloop<PM_FMT_NVFP4>(As, Bs, arow, nullptr, x, w, wscale, (size_t)n0, k, acc);
+
+    float gs = gscale[0];
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int wm = warp & 1;
+    int wn = warp >> 1;
+    int gid = lane >> 2;
+    int tq = lane & 3;
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            int col = n0 + wn * 32 + ni * 8 + tq * 2;
+            #pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                int t = t0 + wm * 32 + mi * 16 + gid + hh * 8;
+                if (t >= m_tokens) continue;
+                size_t o = (size_t)t * n + col;
+                out[o] = f32_to_bf16(acc[mi][ni][2 * hh] * gs);
+                out[o + 1] = f32_to_bf16(acc[mi][ni][2 * hh + 1] * gs);
+            }
+        }
+    }
+}

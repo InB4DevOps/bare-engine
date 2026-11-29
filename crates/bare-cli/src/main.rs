@@ -11,7 +11,7 @@ use bare_model::{
     image_placeholder_token_id, load_image_source, parse_reasoning_effort_str, render_chat_prompt,
     BareTokenizer, DsparkEngine, DsparkWeights, InklingEngine, InklingModelConfig,
     InklingStreamParser, InklingTextWeights, ParsedDelta, QuantConfig, SafetensorsArchive,
-    PrefixCache, SamplingParams, ShardConfig, VisionEngine, DRAFT_STEPS_AUTO, MAX_PREFILL_B,
+    ModelKind, PrefixCache, SamplingParams, ShardConfig, VisionEngine, DRAFT_STEPS_AUTO, MAX_PREFILL_B,
 };
 use bare_runtime::comm::NoopCommunicator;
 use bare_runtime::diag::run_system_diag;
@@ -20,6 +20,8 @@ use bare_server::{
     serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, ServeConfig,
     StreamEvent,
 };
+
+mod qwen_cli;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -77,6 +79,13 @@ fn parse_prefill_chunk_flag(args: &[String], idx: &mut usize) -> Result<usize, S
     Ok(n)
 }
 
+/// Qwen3-MoE has no DSpark draft model: speculative flags are ignored.
+fn warn_no_spec(use_spec: bool, draft_steps: usize) {
+    if use_spec || draft_steps != DRAFT_STEPS_AUTO {
+        eprintln!("note: --spec / --draft-steps apply to Inkling's DSpark drafter; qwen3_moe decodes without speculation");
+    }
+}
+
 fn format_draft_steps(k: usize) -> String {
     if k == DRAFT_STEPS_AUTO {
         String::from("auto")
@@ -108,9 +117,53 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Shard files listed in `model.safetensors.index.json`.
+fn index_shards(dir: &Path) -> Option<Vec<String>> {
+    let text = fs::read_to_string(dir.join("model.safetensors.index.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let mut shards: Vec<String> = v
+        .get("weight_map")?
+        .as_object()?
+        .values()
+        .filter_map(|f| f.as_str().map(String::from))
+        .collect();
+    shards.sort();
+    shards.dedup();
+    Some(shards)
+}
+
 fn has_required_files(dir: &Path, need_spec: bool) -> bool {
-    let base = ["config.json", "hf_quant_config.json", "tokenizer.json", "model-00001-of-00001.safetensors"];
-    base.iter().all(|f| dir.join(f).is_file()) && (!need_spec || dir.join("mtp.safetensors").is_file())
+    let base = ["config.json", "hf_quant_config.json", "tokenizer.json"];
+    if !base.iter().all(|f| dir.join(f).is_file()) {
+        return false;
+    }
+    match ModelKind::detect(dir) {
+        Ok(ModelKind::Qwen3Moe) => {
+            index_shards(dir).is_some_and(|s| !s.is_empty() && s.iter().all(|f| dir.join(f).is_file()))
+        }
+        _ => dir.join("model-00001-of-00001.safetensors").is_file() && (!need_spec || dir.join("mtp.safetensors").is_file()),
+    }
+}
+
+fn download_hf_file(spec: &str, dir: &Path, fname: &str) -> Result<(), String> {
+    let dst = dir.join(fname);
+    if dst.is_file() {
+        return Ok(());
+    }
+    let part = dir.join(format!("{fname}.part"));
+    let url = format!("https://huggingface.co/{spec}/resolve/main/{fname}");
+    eprintln!("Downloading {spec}/{fname} -> {}", dst.display());
+    let mut cmd = Command::new("curl");
+    cmd.arg("-fL").arg("--progress-bar").arg("-C").arg("-").arg("-o").arg(&part);
+    if let Some(tok) = env::var("HF_TOKEN").ok().filter(|s| !s.is_empty()) {
+        cmd.arg("-H").arg(format!("Authorization: Bearer {tok}"));
+    }
+    cmd.arg(&url);
+    let status = cmd.status().map_err(|e| format!("failed to invoke curl for {url}: {e}"))?;
+    if !status.success() {
+        return Err(format!("curl download failed for {url} (exit {status})"));
+    }
+    fs::rename(&part, &dst).map_err(|e| format!("failed to finalize {}: {e}", dst.display()))
 }
 
 fn resolve_model_dir(spec: &str, need_spec: bool) -> Result<PathBuf, String> {
@@ -145,44 +198,25 @@ fn resolve_model_dir(spec: &str, need_spec: bool) -> Result<PathBuf, String> {
 
     fs::create_dir_all(&bare_dir)
         .map_err(|e| format!("failed to create {}: {e}", bare_dir.display()))?;
-    let mut files = vec![
-        "config.json",
-        "hf_quant_config.json",
-        "tokenizer.json",
-        "model-00001-of-00001.safetensors",
-    ];
-    if need_spec {
-        files.push("mtp.safetensors");
+    // config.json first: the model type decides which files the checkpoint has.
+    download_hf_file(spec, &bare_dir, "config.json")?;
+    let kind = ModelKind::detect(&bare_dir)?;
+    let mut files: Vec<String> = ["hf_quant_config.json", "tokenizer.json"].iter().map(|s| s.to_string()).collect();
+    match kind {
+        ModelKind::Qwen3Moe => {
+            files.push(String::from("tokenizer_config.json"));
+            download_hf_file(spec, &bare_dir, "model.safetensors.index.json")?;
+            files.extend(index_shards(&bare_dir).ok_or_else(|| String::from("model.safetensors.index.json has no shards"))?);
+        }
+        ModelKind::Inkling => {
+            files.push(String::from("model-00001-of-00001.safetensors"));
+            if need_spec {
+                files.push(String::from("mtp.safetensors"));
+            }
+        }
     }
-    let hf_token = env::var("HF_TOKEN").ok().filter(|s| !s.is_empty());
-
-    for fname in files {
-        let dst = bare_dir.join(fname);
-        if dst.is_file() {
-            continue;
-        }
-        let part = bare_dir.join(format!("{fname}.part"));
-        let url = format!("https://huggingface.co/{spec}/resolve/main/{fname}");
-        eprintln!("Downloading {spec}/{fname} -> {}", dst.display());
-        let mut cmd = Command::new("curl");
-        cmd.arg("-fL")
-            .arg("--progress-bar")
-            .arg("-C")
-            .arg("-")
-            .arg("-o")
-            .arg(&part);
-        if let Some(ref tok) = hf_token {
-            cmd.arg("-H").arg(format!("Authorization: Bearer {tok}"));
-        }
-        cmd.arg(&url);
-        let status = cmd
-            .status()
-            .map_err(|e| format!("failed to invoke curl for {url}: {e}"))?;
-        if !status.success() {
-            return Err(format!("curl download failed for {url} (exit {status})"));
-        }
-        fs::rename(&part, &dst)
-            .map_err(|e| format!("failed to finalize {}: {e}", dst.display()))?;
+    for f in &files {
+        download_hf_file(spec, &bare_dir, f)?;
     }
     Ok(bare_dir)
 }
@@ -428,6 +462,11 @@ fn run_inference(args: &[String]) -> Result<(), String> {
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
+    if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
+        warn_no_spec(use_spec, draft_steps);
+        let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, mem_cfg };
+        return qwen_cli::run_inference(&dir, opts, &prompt, raw_prompt, max_tokens, &sampling, reasoning_effort);
+    }
     let t_load = Instant::now();
 
     let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
@@ -603,6 +642,11 @@ fn run_bench(args: &[String]) -> Result<(), String> {
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare bench <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
+    if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
+        warn_no_spec(use_spec, draft_steps);
+        let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, mem_cfg };
+        return qwen_cli::run_bench(&dir, opts, &prompt, tokens);
+    }
     let t_load = Instant::now();
 
     let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
@@ -965,6 +1009,15 @@ fn run_serve(args: &[String]) -> Result<(), String> {
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
+    if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
+        warn_no_spec(use_spec, draft_steps);
+        if prefix_slots.is_some_and(|n| n > 1) {
+            eprintln!("note: qwen3_moe keeps a single prefix-cache slot; --prefix-slots ignored");
+        }
+        let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk: None, exact_prefill, mem_cfg };
+        let model_id = model_spec.to_string_lossy().trim_end_matches('/').to_string();
+        return qwen_cli::run_serve(&dir, opts, &format!("{host}:{port}"), model_id, ServeConfig { api_key, max_queue });
+    }
     let t_load = Instant::now();
 
     let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
