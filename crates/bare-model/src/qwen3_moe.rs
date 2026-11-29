@@ -11,6 +11,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
+use bare_cuda::fp8_kernels::Fp8DenseKernels;
 use bare_cuda::kernels::InklingKernels;
 use bare_cuda::qwen_kernels::QwenKernels;
 use bare_cuda::{CudaContext, CudaGraphExec, CudaStream, DeviceBuffer};
@@ -352,45 +353,137 @@ struct GpuQwenLayer {
     w2_gs: u64,     // [E] f32
 }
 
-/// Streams tensors from shard files into an arena through a staging buffer.
-struct Uploader<'a> {
-    st: &'a ShardedSafetensors,
-    files: Vec<File>,
-    stage: Vec<u8>,
+/// One "file range -> device address" copy.
+struct CopyTask {
+    file: usize,
+    off: u64,
+    len: usize,
+    dst: u64,
 }
 
-impl<'a> Uploader<'a> {
-    fn new(st: &'a ShardedSafetensors) -> Result<Self, String> {
-        let files = st
-            .archives
+/// Executes copy tasks on 8 threads (tasks over 32 MiB are split so large tensors such as
+/// the embedding table do not leave one thread running alone at the end).
+fn run_copy_tasks(st: &ShardedSafetensors, tasks: &[CopyTask]) -> Result<(), String> {
+    const PIECE: usize = 32 << 20;
+    let mut pieces = Vec::with_capacity(tasks.len());
+    for t in tasks {
+        let mut o = 0;
+        while o < t.len {
+            let n = (t.len - o).min(PIECE);
+            pieces.push((t.file, t.off + o as u64, n, t.dst + o as u64));
+            o += n;
+        }
+    }
+    let ctx = bare_cuda::current_context_raw().map_err(|e| e.to_string())? as usize;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| -> Result<(), String> {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                sc.spawn(|| -> Result<(), String> {
+                    bare_cuda::set_current_context_raw(ctx as *mut _).map_err(|e| e.to_string())?;
+                    let files = st
+                        .archives
+                        .iter()
+                        .map(|a| File::open(a.file_path()).map_err(|e| format!("failed to open {}: {e}", a.file_path().display())))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut stage = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(f, off, len, dst)) = pieces.get(i) else { break };
+                        stage.resize(len, 0);
+                        files[f].read_exact_at(&mut stage, off).map_err(|e| format!("read failed: {e}"))?;
+                        bare_cuda::copy_to_device_sync(dst, &stage).map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().map_err(|_| String::from("weight upload thread panicked"))??;
+        }
+        Ok(())
+    })
+}
+
+/// How a staged tensor reaches its final device location.
+#[derive(Clone, Copy)]
+enum Scatter {
+    /// Contiguous copy.
+    Plain,
+    /// Rows of `row` bytes written with a stride of `2 * row` (gate / up interleave).
+    Rows { row: usize },
+}
+
+/// One layer's upload: coalesced file spans, their staging offsets, and the scatter of
+/// every tensor from staging to its destination.
+struct SpanPlan {
+    spans: Vec<CopyTask>, // dst = staging offset (relative)
+    scatter: Vec<(u64, u64, usize, Scatter)>, // (staging offset, dst, len, how)
+    stage_bytes: usize,
+}
+
+/// Groups tensors by shard, sorts by file offset and starts a new span at gaps over 4 MiB,
+/// so the staging buffer holds about only the bytes that are needed whatever the file order.
+fn plan_spans(st: &ShardedSafetensors, places: &[(String, u64, Scatter)]) -> Result<SpanPlan, String> {
+    const GAP: u64 = 4 << 20;
+    let mut items = Vec::with_capacity(places.len());
+    for (name, dst, how) in places {
+        let (dst, how) = (*dst, *how);
+        let (i, v) = st.get(name)?;
+        items.push((i, st.archive(i).tensor_file_offset(&v), v.data.len(), dst, how));
+    }
+    items.sort_by_key(|t| (t.0, t.1));
+    let mut spans: Vec<CopyTask> = Vec::new();
+    let mut scatter = Vec::with_capacity(items.len());
+    let mut stage = 0usize;
+    for (file, off, len, dst, how) in items {
+        let extend = spans.last().is_some_and(|s| s.file == file && off >= s.off && off <= s.off + s.len as u64 + GAP);
+        if !extend {
+            stage = stage.next_multiple_of(DEFAULT_ARENA_ALIGN);
+            spans.push(CopyTask { file, off, len: 0, dst: stage as u64 });
+        }
+        let s = spans.last_mut().unwrap();
+        let rel = (off - s.off) as usize;
+        s.len = s.len.max(rel + len);
+        stage = s.dst as usize + s.len;
+        scatter.push((s.dst + rel as u64, dst, len, how));
+    }
+    Ok(SpanPlan { spans, scatter, stage_bytes: stage })
+}
+
+impl SpanPlan {
+    fn run(&self, st: &ShardedSafetensors, staging: u64, stream: &CudaStream, ik: &InklingKernels) -> Result<(), String> {
+        let tasks: Vec<CopyTask> = self
+            .spans
             .iter()
-            .map(|a| File::open(a.file_path()).map_err(|e| format!("failed to open {}: {e}", a.file_path().display())))
-            .collect::<Result<_, _>>()?;
-        Ok(Self { st, files, stage: Vec::new() })
-    }
-
-    /// Reads a tensor's bytes into `buf`.
-    fn read(&self, name: &str, buf: &mut Vec<u8>) -> Result<(), String> {
-        let (i, v) = self.st.get(name)?;
-        let off = self.st.archive(i).tensor_file_offset(&v);
-        buf.resize(v.data.len(), 0);
-        self.files[i].read_exact_at(buf, off).map_err(|e| format!("read {name}: {e}"))
-    }
-
-    fn scalar_f32(&mut self, name: &str) -> Result<f32, String> {
-        let mut b = std::mem::take(&mut self.stage);
-        self.read(name, &mut b)?;
-        let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        self.stage = b;
-        Ok(v)
-    }
-
-    fn upload(&mut self, arena: &mut UnifiedArena, name: &str) -> Result<u64, String> {
-        let mut b = std::mem::take(&mut self.stage);
-        self.read(name, &mut b)?;
-        let ptr = upload_bytes(arena, &b)?;
-        self.stage = b;
-        Ok(ptr)
+            .map(|s| CopyTask { file: s.file, off: s.off, len: s.len, dst: staging + s.dst })
+            .collect();
+        run_copy_tasks(st, &tasks)?;
+        for &(src, dst, len, how) in &self.scatter {
+            let src = staging + src;
+            match how {
+                Scatter::Plain => bare_cuda::copy_device_async(dst, src, len, stream).map_err(|e| e.to_string())?,
+                Scatter::Rows { row } => {
+                    let rows = len / row;
+                    let mut r0 = 0;
+                    while r0 < rows {
+                        let n = (rows - r0).min(32768);
+                        ik.copy_rows_strided_bf16(
+                            stream,
+                            src + (r0 * row) as u64,
+                            dst + (r0 * 2 * row) as u64,
+                            n as i32,
+                            (row / 2) as i32,
+                            row as i32,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        r0 += n;
+                    }
+                }
+            }
+        }
+        // The staging buffer is reused by the next layer.
+        stream.synchronize().map_err(|e| e.to_string())
     }
 }
 
@@ -484,6 +577,8 @@ pub struct Qwen3MoeEngine {
     moe_work: u64,
     final_normed: u64,
 
+    /// Optional E4M3 copy of the LM head (row-wise scales) used by decode.
+    fp8_lm_head: Option<(Fp8DenseKernels, UnifiedArena, u64, u64)>,
     decode_graph: Option<CudaGraphExec>,
     pub pos: usize,
     pub max_seq_len: usize,
@@ -528,44 +623,67 @@ impl Qwen3MoeEngine {
         let e_n = cfg.num_experts;
 
         // ---- weights ----
+        // Per layer, the tensors' file ranges are coalesced into a few contiguous spans,
+        // uploaded in large pieces by 8 threads into a device staging buffer, then scattered
+        // on the GPU: plain tensors by async device copies, expert gate / up rows by strided
+        // copies into the fused W13 layout (row 2j = gate j, 2j + 1 = up j) that the shared MoE
+        // kernels expect. Embedding and LM head are uploaded directly.
         let mut warena =
             UnifiedArena::allocate_device(binding_bytes(&cfg, st, b)?, guard).map_err(|e| e.to_string())?;
-        let mut up = Uploader::new(st)?;
-        let embed = up.upload(&mut warena, &b.embed)?;
-        let final_norm = up.upload(&mut warena, &b.final_norm)?;
-        let lm_head = up.upload(&mut warena, &b.lm_head)?;
+        let scalar = |name: &str| -> Result<f32, String> {
+            let (_, v) = st.get(name)?;
+            Ok(f32::from_le_bytes([v.data[0], v.data[1], v.data[2], v.data[3]]))
+        };
+        let alloc = |a: &mut UnifiedArena, n: usize| -> Result<u64, String> {
+            a.alloc_aligned(n.max(16), DEFAULT_ARENA_ALIGN).map(|s| s.device_ptr).map_err(|e| e.to_string())
+        };
+        let mut direct = Vec::new();
+        let mut place_direct = |a: &mut UnifiedArena, name: &str| -> Result<u64, String> {
+            let (i, v) = st.get(name)?;
+            let dst = alloc(a, v.data.len())?;
+            direct.push(CopyTask { file: i, off: st.archive(i).tensor_file_offset(&v), len: v.data.len(), dst });
+            Ok(dst)
+        };
+        let embed = place_direct(&mut warena, &b.embed)?;
+        let final_norm = place_direct(&mut warena, &b.final_norm)?;
+        let lm_head = place_direct(&mut warena, &b.lm_head)?;
+        run_copy_tasks(st, &direct)?;
         let w2_denom = upload_f32(&mut warena, &[1.0])?;
-        let mut layers = Vec::with_capacity(b.layers.len());
-        let mut gate = Vec::new();
-        let mut upw = Vec::new();
-        for l in &b.layers {
-            let nv = |p: &Nvfp4Names, up: &mut Uploader<'_>, a: &mut UnifiedArena| -> Result<GpuNvfp4, String> {
-                let w = up.upload(a, &p.weight)?;
-                let scale = up.upload(a, &p.weight_scale)?;
-                let gs = up.scalar_f32(&p.weight_scale_2)?;
-                Ok(GpuNvfp4 { w, scale, gscale: upload_f32(a, &[gs])? })
-            };
-            let q = nv(&l.q, &mut up, &mut warena)?;
-            let k = nv(&l.k, &mut up, &mut warena)?;
-            let v = nv(&l.v, &mut up, &mut warena)?;
-            let o = nv(&l.o, &mut up, &mut warena)?;
 
-            // Experts: pack W13 with interleaved gate/up rows (row 2j = gate j, 2j + 1 = up j)
-            // as the shared MoE kernels expect, then W2 as-is.
-            let w13_row = h / 2;
-            let s13_row = h / 16;
-            let w13 = warena.alloc_aligned(e_n * 2 * inter * w13_row, DEFAULT_ARENA_ALIGN).map_err(|e| e.to_string())?.device_ptr;
-            let w13_scale = warena.alloc_aligned(e_n * 2 * inter * s13_row, DEFAULT_ARENA_ALIGN).map_err(|e| e.to_string())?.device_ptr;
-            let w2_row = inter / 2;
-            let s2_row = inter / 16;
-            let w2 = warena.alloc_aligned(e_n * h * w2_row, DEFAULT_ARENA_ALIGN).map_err(|e| e.to_string())?.device_ptr;
-            let w2_scale = warena.alloc_aligned(e_n * h * s2_row, DEFAULT_ARENA_ALIGN).map_err(|e| e.to_string())?.device_ptr;
+        let (w13_row, s13_row) = (h / 2, h / 16);
+        let (w2_row, s2_row) = (inter / 2, inter / 16);
+        let mut layers = Vec::with_capacity(b.layers.len());
+        let mut plans = Vec::with_capacity(b.layers.len());
+        for l in &b.layers {
+            let mut places: Vec<(String, u64, Scatter)> = Vec::new();
+            let plain = |a: &mut UnifiedArena, places: &mut Vec<(String, u64, Scatter)>, name: &str| -> Result<u64, String> {
+                let dst = alloc(a, st.get(name)?.1.data.len())?;
+                places.push((name.to_string(), dst, Scatter::Plain));
+                Ok(dst)
+            };
+            let nv = |a: &mut UnifiedArena, places: &mut Vec<(String, u64, Scatter)>, p: &Nvfp4Names| -> Result<GpuNvfp4, String> {
+                let w = plain(a, places, &p.weight)?;
+                let scale = plain(a, places, &p.weight_scale)?;
+                Ok(GpuNvfp4 { w, scale, gscale: upload_f32(a, &[scalar(&p.weight_scale_2)?])? })
+            };
+            let q = nv(&mut warena, &mut places, &l.q)?;
+            let k = nv(&mut warena, &mut places, &l.k)?;
+            let v = nv(&mut warena, &mut places, &l.v)?;
+            let o = nv(&mut warena, &mut places, &l.o)?;
+            let input_ln = plain(&mut warena, &mut places, &l.input_layernorm)?;
+            let post_ln = plain(&mut warena, &mut places, &l.post_attention_layernorm)?;
+            let q_norm = plain(&mut warena, &mut places, &l.q_norm)?;
+            let k_norm = plain(&mut warena, &mut places, &l.k_norm)?;
+            let router = plain(&mut warena, &mut places, &l.router)?;
+
+            let w13 = alloc(&mut warena, e_n * 2 * inter * w13_row)?;
+            let w13_scale = alloc(&mut warena, e_n * 2 * inter * s13_row)?;
+            let w2 = alloc(&mut warena, e_n * h * w2_row)?;
+            let w2_scale = alloc(&mut warena, e_n * h * s2_row)?;
             let mut g13 = Vec::with_capacity(e_n);
             let mut g2 = Vec::with_capacity(e_n);
-            let mut packed = Vec::new();
             for (e, (gp, upp, dp)) in l.experts.iter().enumerate() {
-                let gs_g = up.scalar_f32(&gp.weight_scale_2)?;
-                let gs_u = up.scalar_f32(&upp.weight_scale_2)?;
+                let (gs_g, gs_u) = (scalar(&gp.weight_scale_2)?, scalar(&upp.weight_scale_2)?);
                 if gs_g != gs_u {
                     return Err(format!(
                         "{} and {} have different global scales ({gs_g} vs {gs_u}); fused W13 needs them equal",
@@ -573,37 +691,26 @@ impl Qwen3MoeEngine {
                     ));
                 }
                 g13.push(gs_g);
-                g2.push(up.scalar_f32(&dp.weight_scale_2)?);
-                for (wname, uname, row, base) in [
-                    (&gp.weight, &upp.weight, w13_row, w13),
-                    (&gp.weight_scale, &upp.weight_scale, s13_row, w13_scale),
-                ] {
-                    up.read(wname, &mut gate)?;
-                    up.read(uname, &mut upw)?;
-                    packed.clear();
-                    packed.reserve(2 * inter * row);
-                    for j in 0..inter {
-                        packed.extend_from_slice(&gate[j * row..(j + 1) * row]);
-                        packed.extend_from_slice(&upw[j * row..(j + 1) * row]);
-                    }
-                    bare_cuda::copy_to_device_sync(base + (e * 2 * inter * row) as u64, &packed)
-                        .map_err(|e| e.to_string())?;
-                }
-                up.read(&dp.weight, &mut gate)?;
-                bare_cuda::copy_to_device_sync(w2 + (e * h * w2_row) as u64, &gate).map_err(|e| e.to_string())?;
-                up.read(&dp.weight_scale, &mut gate)?;
-                bare_cuda::copy_to_device_sync(w2_scale + (e * h * s2_row) as u64, &gate).map_err(|e| e.to_string())?;
+                g2.push(scalar(&dp.weight_scale_2)?);
+                let e13 = (e * 2 * inter * w13_row) as u64;
+                let s13 = (e * 2 * inter * s13_row) as u64;
+                places.push((gp.weight.clone(), w13 + e13, Scatter::Rows { row: w13_row }));
+                places.push((upp.weight.clone(), w13 + e13 + w13_row as u64, Scatter::Rows { row: w13_row }));
+                places.push((gp.weight_scale.clone(), w13_scale + s13, Scatter::Rows { row: s13_row }));
+                places.push((upp.weight_scale.clone(), w13_scale + s13 + s13_row as u64, Scatter::Rows { row: s13_row }));
+                places.push((dp.weight.clone(), w2 + (e * h * w2_row) as u64, Scatter::Plain));
+                places.push((dp.weight_scale.clone(), w2_scale + (e * h * s2_row) as u64, Scatter::Plain));
             }
             layers.push(GpuQwenLayer {
-                input_ln: up.upload(&mut warena, &l.input_layernorm)?,
-                post_ln: up.upload(&mut warena, &l.post_attention_layernorm)?,
-                q_norm: up.upload(&mut warena, &l.q_norm)?,
-                k_norm: up.upload(&mut warena, &l.k_norm)?,
+                input_ln,
+                post_ln,
+                q_norm,
+                k_norm,
                 q,
                 k,
                 v,
                 o,
-                router: up.upload(&mut warena, &l.router)?,
+                router,
                 w13,
                 w13_scale,
                 w13_gs: upload_f32(&mut warena, &g13)?,
@@ -611,7 +718,16 @@ impl Qwen3MoeEngine {
                 w2_scale,
                 w2_gs: upload_f32(&mut warena, &g2)?,
             });
+            plans.push(plan_spans(st, &places)?);
         }
+        let stage_bytes = plans.iter().map(|p| p.stage_bytes).max().unwrap_or(0);
+        let mut sarena =
+            UnifiedArena::allocate_device(stage_bytes + DEFAULT_ARENA_ALIGN, guard).map_err(|e| e.to_string())?;
+        let staging = sarena.alloc_aligned(stage_bytes.max(16), DEFAULT_ARENA_ALIGN).map_err(|e| e.to_string())?.device_ptr;
+        for plan in &plans {
+            plan.run(st, staging, &stream, &ik)?;
+        }
+        drop(sarena);
 
         // ---- KV caches + scratch ----
         let mb = MAX_PREFILL_B;
@@ -713,6 +829,7 @@ impl Qwen3MoeEngine {
             moe_sorted,
             moe_work,
             final_normed,
+            fp8_lm_head: None,
             decode_graph: None,
             pos: 0,
             max_seq_len,
@@ -723,6 +840,24 @@ impl Qwen3MoeEngine {
 
     pub fn config(&self) -> &Qwen3MoeConfig {
         &self.cfg
+    }
+
+    /// Quantizes the BF16 LM head to E4M3 with per-row scales (`--fp8-dense`), halving its
+    /// share of the bytes each decoded token reads. The BF16 copy is kept.
+    pub fn enable_fp8_lm_head(&mut self, guard: &MemoryGuard) -> Result<(), String> {
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        let fp8k = Fp8DenseKernels::load().map_err(|e| e.to_string())?;
+        let (n, k) = (self.cfg.vocab_size, self.cfg.hidden_size);
+        let mut arena = UnifiedArena::allocate_device(n * k + n * 4 + 2 * DEFAULT_ARENA_ALIGN, guard)
+            .map_err(|e| e.to_string())?;
+        let w = arena.alloc_aligned(n * k, DEFAULT_ARENA_ALIGN).map_err(|e| e.to_string())?.device_ptr;
+        let sc = arena.alloc_aligned(n * 4, DEFAULT_ARENA_ALIGN).map_err(|e| e.to_string())?.device_ptr;
+        fp8k.quantize_bf16_to_fp8_rowwise(&self.stream, self.lm_head, n as i32, k as i32, w, sc)
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        self.fp8_lm_head = Some((fp8k, arena, w, sc));
+        self.decode_graph = None; // recapture with the FP8 head
+        Ok(())
     }
 
     pub fn set_prefill_chunk(&mut self, n: usize) {
@@ -891,9 +1026,14 @@ impl Qwen3MoeEngine {
         if lm_head {
             let last = self.hidden + ((m - 1) * h * 2) as u64;
             self.ik.rms_norm_bf16(s, 1, last, self.final_norm, h as i32, eps, self.final_normed).map_err(e)?;
-            self.ik
-                .linear_f32_batched(s, self.final_normed, self.lm_head, 1, h as i32, c.vocab_size as i32, self.logits_host.as_device_ptr())
-                .map_err(e)?;
+            if let Some((fp8k, _, w, sc)) = self.fp8_lm_head.as_ref() {
+                fp8k.linear_fp8_batched_f32(s, self.final_normed, *w, *sc, 1, h as i32, c.vocab_size as i32, self.logits_host.as_device_ptr())
+                    .map_err(e)?;
+            } else {
+                self.ik
+                    .linear_f32_batched(s, self.final_normed, self.lm_head, 1, h as i32, c.vocab_size as i32, self.logits_host.as_device_ptr())
+                    .map_err(e)?;
+            }
             self.ik
                 .argmax_rows_f32(s, 1, self.logits_host.as_device_ptr(), c.vocab_size as i32, self.argmax_ids.as_device_ptr())
                 .map_err(e)?;
@@ -1008,10 +1148,14 @@ fn message_text(content: Option<&serde_json::Value>) -> String {
 }
 
 /// Renders OpenAI-style chat messages with Qwen3's ChatML template and opens the
-/// assistant turn. Assistant history carries its `reasoning_content` back inside
-/// `<think>` tags so a follow-up prompt reproduces exactly the tokens that were generated
-/// (keeping the prefix KV cache hit). `reasoning_effort <= 0` disables thinking with an
-/// empty think block, as Qwen3's `enable_thinking=False` does.
+/// assistant turn. `reasoning_effort <= 0` disables thinking with an empty think block, as
+/// Qwen3's `enable_thinking=False` does.
+///
+/// Every assistant turn is generated after a think block (the model's own, or that empty
+/// one), so assistant history is rendered with its think block too: `reasoning_content`
+/// inside `<think>` tags, empty when absent. A follow-up prompt then reproduces exactly the
+/// tokens that were generated and hits the prefix KV cache. (Qwen's reference template
+/// strips thinking from history instead, which forces a re-prefill of the whole turn.)
 pub fn render_qwen_chat(messages: &[serde_json::Value], reasoning_effort: f32) -> String {
     let mut out = String::new();
     for m in messages {
@@ -1021,10 +1165,13 @@ pub fn render_qwen_chat(messages: &[serde_json::Value], reasoning_effort: f32) -
         out.push_str(role);
         out.push('\n');
         if role == "assistant" {
-            if let Some(r) = m.get("reasoning_content").and_then(|r| r.as_str()) {
-                out.push_str("<think>\n");
-                out.push_str(r.trim_matches('\n'));
-                out.push_str("\n</think>\n\n");
+            match m.get("reasoning_content").and_then(|r| r.as_str()).map(|r| r.trim_matches('\n')) {
+                Some(r) if !r.is_empty() => {
+                    out.push_str("<think>\n");
+                    out.push_str(r);
+                    out.push_str("\n</think>\n\n");
+                }
+                _ => out.push_str("<think>\n\n</think>\n\n"),
             }
         }
         out.push_str(&text);
@@ -1056,6 +1203,15 @@ mod tests {
              <|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n"
         );
         assert!(render_qwen_chat(&msgs[..2], 0.0).ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+        // Without reasoning, history keeps the empty think block the turn was generated after.
+        let plain = vec![
+            serde_json::json!({"role": "user", "content": "Hi"}),
+            serde_json::json!({"role": "assistant", "content": "Hello!"}),
+            serde_json::json!({"role": "user", "content": "Bye"}),
+        ];
+        let first = render_qwen_chat(&plain[..1], 0.0);
+        let second = render_qwen_chat(&plain, 0.0);
+        assert!(second.starts_with(&format!("{first}Hello!<|im_end|>\n")), "{second}");
     }
 
     const REAL_CONFIG: &str = r#"{

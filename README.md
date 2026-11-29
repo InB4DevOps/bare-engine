@@ -53,6 +53,21 @@ bare serve thinkingmachines/Inkling-2-Mini --spec
 
 ---
 
+## Supported Models
+
+The model type is detected from `config.json`; `run`, `bench` and `serve` work the same for both.
+
+| Model | Format | Decoding | 2K-token prefill | Decode (512 tok, greedy) |
+| :--- | :--- | :--- | :--- | :--- |
+| `thinkingmachines/Inkling-2-Mini` (`inkling2_loop`) | NVFP4 / MXFP8 MoE + BF16 dense | DSpark speculative (`--spec`), K-invariant greedy | 1.34 s (2,103 tok) | 73.2 tok/s (81.7 with `--fp8-dense`) |
+| `nvidia/Qwen3-30B-A3B-NVFP4` (`qwen3_moe`) | ModelOpt NVFP4 (all linears except router / LM head) | Plain (no draft model) | 0.53 s (2,019 tok) | 63.2 tok/s (68.7 with `--fp8-dense`) |
+
+```bash
+bare serve nvidia/Qwen3-30B-A3B-NVFP4   # auto-downloads the 4 shards (18.1 GB)
+```
+
+Qwen3-MoE notes: ChatML template with `<think>` streamed as `reasoning_content` (`reasoning_effort: "none"` disables thinking), single-slot prefix KV cache (2nd-turn TTFT ~86 ms), text only, no tool-call parsing yet.
+
 ## Client Setup Guides
 
 ### Open WebUI (Collapsible Thinking Blocks)

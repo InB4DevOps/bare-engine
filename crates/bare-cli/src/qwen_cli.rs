@@ -15,6 +15,8 @@ pub struct QwenOpts {
     pub max_seq_len: Option<usize>,
     pub prefill_chunk: Option<usize>,
     pub exact_prefill: bool,
+    /// E4M3 LM head (`--fp8-dense`).
+    pub fp8_lm_head: bool,
     pub mem_cfg: MemoryGuardConfig,
 }
 
@@ -55,6 +57,9 @@ pub fn load(dir: &Path, opts: QwenOpts) -> Result<LoadedQwen, String> {
         engine.set_prefill_chunk(n);
     }
     engine.set_exact_prefill(opts.exact_prefill);
+    if opts.fp8_lm_head {
+        engine.enable_fp8_lm_head(&guard)?;
+    }
     Ok(LoadedQwen { engine, tokenizer, load_ms: t0.elapsed().as_secs_f64() * 1000.0 })
 }
 

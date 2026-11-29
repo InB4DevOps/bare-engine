@@ -466,7 +466,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
-        let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, mem_cfg };
+        let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
         return qwen_cli::run_inference(&dir, opts, &prompt, raw_prompt, max_tokens, &sampling, reasoning_effort);
     }
     let t_load = Instant::now();
@@ -651,7 +651,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
-        let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, mem_cfg };
+        let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
         return qwen_cli::run_bench(&dir, opts, &prompt, tokens);
     }
     let t_load = Instant::now();
@@ -1026,7 +1026,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         if prefix_slots.is_some_and(|n| n > 1) {
             eprintln!("note: qwen3_moe keeps a single prefix-cache slot; --prefix-slots ignored");
         }
-        let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk: None, exact_prefill, mem_cfg };
+        let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk: None, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
         let model_id = model_spec.to_string_lossy().trim_end_matches('/').to_string();
         return qwen_cli::run_serve(&dir, opts, &format!("{host}:{port}"), model_id, ServeConfig { api_key, max_queue });
     }
