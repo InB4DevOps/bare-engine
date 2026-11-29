@@ -135,8 +135,12 @@ impl InklingEngine {
         let mut total_kv = 0usize;
         for eff in 0..eff_layers {
             let (phys, _) = tc.effective_to_physical(eff);
+            // Local ring buffers hold the window plus MAX_B - 1 slots: a batch writes all
+            // M <= MAX_B rows' KV before attention, and with cap == window the newest rows
+            // would evict the oldest in-window KV that earlier rows of the same batch still
+            // read (a lookahead leak that also made outputs depend on M).
             let cap = if tc.is_local_layer(phys) {
-                tc.sliding_window_size.min(max_seq_len).max(1)
+                (tc.sliding_window_size + MAX_B - 1).min(max_seq_len).max(1)
             } else {
                 max_seq_len
             };
@@ -2443,6 +2447,42 @@ impl InklingEngine {
         Ok(())
     }
 
+    fn ensure_verify_graph(&mut self, m_tokens: usize) -> Result<(), String> {
+        if self.verify_graphs[m_tokens].is_some() {
+            return Ok(());
+        }
+        let mut capture_err: Option<String> = None;
+        let graph = CudaGraphExec::capture(&self.stream, || {
+            if let Err(e) = self.enqueue_verify_block(m_tokens) {
+                capture_err = Some(e);
+                return Err(bare_cuda::CudaError {
+                    code: -1,
+                    name: String::from("CAPTURE_ABORT"),
+                    message: String::from("enqueue_verify_block failed"),
+                    op: "enqueue_verify_block",
+                });
+            }
+            Ok(())
+        })
+        .map_err(|e| capture_err.unwrap_or_else(|| e.to_string()))?;
+        self.verify_graphs[m_tokens] = Some(graph);
+        Ok(())
+    }
+
+    /// Captures (without executing) the verify CUDA graphs for each batch size in `ms`.
+    /// Verify graphs read token ids and base position from device buffers, so they are
+    /// position-agnostic and safe to capture ahead of the decode loop.
+    pub fn prewarm_verify_graphs(&mut self, ms: impl IntoIterator<Item = usize>) -> Result<(), String> {
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        for m in ms {
+            if !(1..=8).contains(&m) {
+                return Err(format!("prewarm_verify_graphs expects 1..=8 tokens, got {m}"));
+            }
+            self.ensure_verify_graph(m)?;
+        }
+        Ok(())
+    }
+
     /// Runs a batched M=1..8 verification pass at `self.pos` without advancing `self.pos`.
     /// Uses CUDA Graph capture for M=8 and returns `(argmax_ids [m], taps_bf16_dev_ptr)`.
     pub fn verify_block_argmax(&mut self, tokens: &[u32]) -> Result<(Vec<u32>, u64), String> {
@@ -2466,23 +2506,7 @@ impl InklingEngine {
             self.batch_base_pos.as_host_slice_mut::<i32>()[0] = self.pos as i32;
         }
 
-        if self.verify_graphs[m_tokens].is_none() {
-            let mut capture_err: Option<String> = None;
-            let graph = CudaGraphExec::capture(&self.stream, || {
-                if let Err(e) = self.enqueue_verify_block(m_tokens) {
-                    capture_err = Some(e);
-                    return Err(bare_cuda::CudaError {
-                        code: -1,
-                        name: String::from("CAPTURE_ABORT"),
-                        message: String::from("enqueue_verify_block failed"),
-                        op: "enqueue_verify_block",
-                    });
-                }
-                Ok(())
-            })
-            .map_err(|e| capture_err.unwrap_or_else(|| e.to_string()))?;
-            self.verify_graphs[m_tokens] = Some(graph);
-        }
+        self.ensure_verify_graph(m_tokens)?;
         self.verify_graphs[m_tokens]
             .as_ref()
             .unwrap()

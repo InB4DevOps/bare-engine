@@ -1864,17 +1864,26 @@ extern "C" __global__ void attention_gqa_flash_splitk_f32(
 
     const uint16_t* rbh = rel_bias + ((size_t)t_tok * num_q_heads + h) * rel_extent;
     int base_pos = *base_pos_ptr;
-    int pos_min = base_pos;
-    int pos_max = base_pos + m_tokens - 1;
-    int global_kv_start = (window_size > 0 && pos_min >= window_size) ? (pos_min - window_size + 1) : 0;
-    int global_kv_end = pos_max + 1;
-    int total_kv = global_kv_end - global_kv_start;
-    int chunk = (total_kv + num_splits - 1) / num_splits;
-    int t_begin = global_kv_start + split * chunk;
-    int t_end = min(global_kv_end, t_begin + chunk);
 
+    // Split boundaries are a pure function of each row's own absolute position, never
+    // of base_pos or m_tokens. A token's attention output is then bit-identical no matter
+    // which verify block (row index, batch size M) computes it, which keeps greedy
+    // speculative decoding exact across draft lengths K. Ranges are monotone in the
+    // row's position, so the block streams the union [begin(row 0), end(row M-1)).
     int my_pos = base_pos + t_tok;
     int my_kv_start = (window_size > 0 && my_pos >= window_size) ? (my_pos - window_size + 1) : 0;
+    int my_chunk = (my_pos + 1 - my_kv_start + num_splits - 1) / num_splits;
+    int my_begin = my_kv_start + split * my_chunk;
+    int my_end = min(my_pos + 1, my_begin + my_chunk);
+
+    int first_pos = base_pos;
+    int first_start = (window_size > 0 && first_pos >= window_size) ? (first_pos - window_size + 1) : 0;
+    int first_chunk = (first_pos + 1 - first_start + num_splits - 1) / num_splits;
+    int last_pos = base_pos + m_tokens - 1;
+    int last_start = (window_size > 0 && last_pos >= window_size) ? (last_pos - window_size + 1) : 0;
+    int last_chunk = (last_pos + 1 - last_start + num_splits - 1) / num_splits;
+    int t_begin = first_start + split * first_chunk;
+    int t_end = min(last_pos + 1, last_start + split * last_chunk + last_chunk);
 
     float m = -1e30f;
     float l = 0.0f;
@@ -1907,7 +1916,7 @@ extern "C" __global__ void attention_gqa_flash_splitk_f32(
 
         for (int ti = 0; ti < tile_len; ++ti) {
             int t = t_tile + ti;
-            if (t >= my_kv_start && t <= my_pos) {
+            if (t >= my_begin && t < my_end) {
                 const uint2* sm_k2 = reinterpret_cast<const uint2*>(smem_k[ti]);
                 uint2 kv = sm_k2[lane];
                 const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
@@ -2794,14 +2803,24 @@ extern "C" __global__ void moe_nvfp4_w2_grouped_f32(
                     uint4 xv1 = __ldg(&xb[1]);
                     const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
                     const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+                    // Must stay arithmetically identical to the cnt > 1 path below
+                    // (pre-scaled weights, same sum order): a token's MoE output must
+                    // not depend on whether another token in the verify block shares
+                    // its expert, or greedy output changes with the draft length K.
+                    float wf[16];
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        float2 f2 = e2m1x2_to_f32x2(wb_s[j]);
+                        wf[2 * j]     = f2.x * sc;
+                        wf[2 * j + 1] = f2.y * sc;
+                    }
                     float p = 0.0f;
                     #pragma unroll
                     for (int q = 0; q < 4; ++q) {
-                        float2 w0 = e2m1x2_to_f32x2(wb_s[q]);
-                        float2 w1 = e2m1x2_to_f32x2(wb_s[4 + q]);
                         float2 f0 = __bfloat1622float2(xp0[q]);
                         float2 f1 = __bfloat1622float2(xp1[q]);
-                        p += (f0.x * w0.x + f0.y * w0.y + f1.x * w1.x + f1.y * w1.y) * sc;
+                        p += f0.x * wf[2 * q] + f0.y * wf[2 * q + 1]
+                           + f1.x * wf[8 + 2 * q] + f1.y * wf[8 + 2 * q + 1];
                     }
                     acc0 += p;
                 }
@@ -2910,14 +2929,19 @@ extern "C" __global__ void moe_w2_reduce_bf16(
     int hidden,
     uint16_t* __restrict__ out_bf16
 ) {
+    // Sum in the token's own top-k order (slot = t * 8 + k). Group-index order would
+    // depend on which earlier tokens of the same verify block first routed to each
+    // expert, making a token's output depend on its row offset within the block and
+    // therefore on the speculative draft length K. Every slot of every token < m_tokens
+    // is written by exactly one expert group, so no permutation is needed.
+    (void)tok_perm;
     int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= hidden) return;
     for (int t = 0; t < m_tokens; ++t) {
         float acc = 0.0f;
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            int sl = tok_perm[t * 8 + k];
-            if (sl >= 0) acc += part_f32[(size_t)sl * hidden + row];
+            acc += part_f32[(size_t)(t * 8 + k) * hidden + row];
         }
         out_bf16[(size_t)t * hidden + row] = f32_to_bf16(acc);
     }
