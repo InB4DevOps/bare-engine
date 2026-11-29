@@ -1,0 +1,2574 @@
+use std::sync::Arc;
+use std::time::Instant;
+
+use bare_cuda::kernels::{AttnResSources, GemmSegsDesc, InklingKernels};
+use bare_cuda::{CudaContext, CudaGraphExec, CudaStream, DeviceBuffer};
+use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
+use bare_runtime::comm::Communicator;
+use bare_runtime::mem_guard::MemoryGuard;
+
+use crate::config::InklingModelConfig;
+use crate::gpu_weights::{GpuAttnNorm, GpuExperts, GpuSconv, GpuWeightStore};
+use crate::safetensors::SafetensorsArchive;
+use crate::weights::InklingTextWeights;
+
+pub struct GenOutput {
+    pub token_ids: Vec<u32>,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub decode_tok_s: f64,
+}
+
+pub struct InklingEngine {
+    stream: CudaStream,
+    kernels: InklingKernels,
+    cfg: InklingModelConfig,
+    weights: GpuWeightStore,
+    comm: Arc<dyn Communicator>,
+
+    _arena: UnifiedArena,
+    step_args: DeviceBuffer, // [tok_id: i32, pos: i32]
+    batch_tok_ids: DeviceBuffer, // [8] i32
+    batch_base_pos: DeviceBuffer, // [1] i32
+    batch_argmax_ids: DeviceBuffer, // [8] i32
+    unique_experts_counter: DeviceBuffer,
+    decode_graph: Option<CudaGraphExec>,
+    verify_graphs: [Option<CudaGraphExec>; 9],
+    pub graph_capture_ms: f64,
+
+    k_caches: Vec<u64>,
+    v_caches: Vec<u64>,
+    k_conv_caches: Vec<u64>,
+    v_conv_caches: Vec<u64>,
+    attn_conv_caches: Vec<u64>,
+    mlp_conv_caches: Vec<u64>,
+
+    // Saved conv states per layer for [8] verify tokens (for O(1) rollback)
+    saved_k_conv: Vec<u64>,
+    saved_v_conv: Vec<u64>,
+    saved_attn_conv: Vec<u64>,
+    saved_mlp_conv: Vec<u64>,
+
+    taps_bf16: u64, // [8, 4, hidden] BF16
+
+    block_slots: Vec<u64>,
+    partial_buf: u64,
+    prelude_partial_buf: u64,
+    bank_slots: [u64; 2],
+
+    attn_res_out_f32: u64,
+    msg_out_f32: u64,
+    ctrl_out_f32: u64,
+    q_src_bf16: u64,
+    k_src_bf16: u64,
+    v_src_bf16: u64,
+    q_bf16: u64,
+    k_bf16: u64,
+    v_bf16: u64,
+    r_bf16: u64,
+    gate_bf16: u64,
+    sinks_bf16: u64,
+    k_dyn_bf16: u64,
+    v_dyn_bf16: u64,
+    k_conv_bf16: u64,
+    v_conv_bf16: u64,
+    rel_bias_bf16: u64,
+    attn_out_f32: u64,
+    lse_f32: u64,
+    attn_part_out_f32: u64,
+    attn_part_m_f32: u64,
+    attn_part_l_f32: u64,
+    gated_bf16: u64,
+    attn_proj_bf16: u64,
+    attn_sconv_bf16: u64,
+    mlp_in_bf16: u64,
+    router_logits_f32: u64,
+    topk_ids_i32: u64,
+    topk_weights_f32: u64,
+    moe_act_bf16: u64,
+    moe_w2_part_f32: u64,
+    moe_tok_perm_i32: u64,
+    moe_unique_e: u64,
+    moe_group_counts: u64,
+    moe_group_slots: u64,
+    moe_num_unique: u64,
+    ctrl_concat_bf16: u64,
+    ctrl_latent_bf16: u64,
+    mlp_proj_bf16: u64,
+    mlp_sconv_bf16: u64,
+    final_hidden_bf16: u64,
+    logits_host: DeviceBuffer,
+    logits_f32: u64,
+
+    pub pos: usize,
+    pub max_seq_len: usize,
+    kv_caps: Vec<usize>,
+    ctx: CudaContext,
+}
+
+impl InklingEngine {
+    pub fn new(
+        ctx: CudaContext,
+        archive: &SafetensorsArchive,
+        text_weights: &InklingTextWeights<'_>,
+        cfg: InklingModelConfig,
+        guard: &MemoryGuard,
+        comm: Arc<dyn Communicator>,
+        max_seq_len: usize,
+    ) -> Result<Self, String> {
+        ctx.set_current().map_err(|e| e.to_string())?;
+        let stream = CudaStream::new().map_err(|e| e.to_string())?;
+        let kernels = InklingKernels::load().map_err(|e| e.to_string())?;
+        let weights = GpuWeightStore::load(archive, text_weights, &cfg, guard, &stream)?;
+
+        let tc = &cfg.text_config;
+        let eff_layers = tc.effective_num_layers();
+        let h = tc.hidden_size;
+        let q_dim = tc.num_attention_heads * tc.head_dim;
+        let kv_dim = tc.num_key_value_heads * tc.head_dim;
+        let r_dim = tc.num_attention_heads * tc.d_rel;
+
+        const MAX_B: usize = 8;
+        let mut kv_caps = Vec::with_capacity(eff_layers);
+        let mut total_kv = 0usize;
+        for eff in 0..eff_layers {
+            let (phys, _) = tc.effective_to_physical(eff);
+            let cap = if tc.is_local_layer(phys) {
+                tc.sliding_window_size.min(max_seq_len).max(1)
+            } else {
+                max_seq_len
+            };
+            kv_caps.push(cap);
+            total_kv += 2 * cap * kv_dim * 2;
+        }
+        let conv_kv_per_layer = 3 * kv_dim * 2;
+        let conv_h_per_layer = 3 * h * 2;
+        let total_conv = eff_layers * (1 + MAX_B) * (2 * conv_kv_per_layer + 2 * conv_h_per_layer);
+        let scratch_est = 64 * 1024 * 1024 + MAX_B * tc.vocab_size * 4;
+        let arena_bytes = total_kv + total_conv + scratch_est + 4 * 1024 * 1024;
+
+        let mut arena =
+            UnifiedArena::allocate_device(arena_bytes, guard).map_err(|e| e.to_string())?;
+        let mut alloc = |bytes: usize| -> Result<u64, String> {
+            let s = arena
+                .alloc_aligned(bytes.max(16), DEFAULT_ARENA_ALIGN)
+                .map_err(|e| e.to_string())?;
+            Ok(s.device_ptr)
+        };
+
+        let mut k_caches = Vec::with_capacity(eff_layers);
+        let mut v_caches = Vec::with_capacity(eff_layers);
+        let mut k_conv_caches = Vec::with_capacity(eff_layers);
+        let mut v_conv_caches = Vec::with_capacity(eff_layers);
+        let mut attn_conv_caches = Vec::with_capacity(eff_layers);
+        let mut mlp_conv_caches = Vec::with_capacity(eff_layers);
+        let mut saved_k_conv = Vec::with_capacity(eff_layers);
+        let mut saved_v_conv = Vec::with_capacity(eff_layers);
+        let mut saved_attn_conv = Vec::with_capacity(eff_layers);
+        let mut saved_mlp_conv = Vec::with_capacity(eff_layers);
+
+        for &cap in &kv_caps {
+            let kv_bytes = cap * kv_dim * 2;
+            k_caches.push(alloc(kv_bytes)?);
+            v_caches.push(alloc(kv_bytes)?);
+            k_conv_caches.push(alloc(conv_kv_per_layer)?);
+            v_conv_caches.push(alloc(conv_kv_per_layer)?);
+            attn_conv_caches.push(alloc(conv_h_per_layer)?);
+            mlp_conv_caches.push(alloc(conv_h_per_layer)?);
+            saved_k_conv.push(alloc(MAX_B * conv_kv_per_layer)?);
+            saved_v_conv.push(alloc(MAX_B * conv_kv_per_layer)?);
+            saved_attn_conv.push(alloc(MAX_B * conv_h_per_layer)?);
+            saved_mlp_conv.push(alloc(MAX_B * conv_h_per_layer)?);
+        }
+
+        let mut block_slots = Vec::with_capacity(16);
+        for _ in 0..16 {
+            block_slots.push(alloc(MAX_B * h * 2)?);
+        }
+        let partial_buf = alloc(MAX_B * h * 2)?;
+        let prelude_partial_buf = alloc(MAX_B * h * 2)?;
+        let bank_slots = [alloc(MAX_B * h * 2)?, alloc(MAX_B * h * 2)?];
+
+        let attn_res_out_f32 = alloc(3 * MAX_B * h * 4)?;
+        let msg_out_f32 = alloc(3 * MAX_B * h * 4)?;
+        let ctrl_out_f32 = alloc(3 * MAX_B * h * 4)?;
+        let q_src_bf16 = alloc(MAX_B * h * 2)?;
+        let k_src_bf16 = alloc(MAX_B * h * 2)?;
+        let v_src_bf16 = alloc(MAX_B * h * 2)?;
+        let q_bf16 = alloc(MAX_B * q_dim * 2)?;
+        let k_bf16 = alloc(MAX_B * kv_dim * 2)?;
+        let v_bf16 = alloc(MAX_B * kv_dim * 2)?;
+        let r_bf16 = alloc(MAX_B * r_dim * 2)?;
+        let gate_bf16 = alloc(MAX_B * q_dim * 2)?;
+        let sinks_bf16 = alloc(MAX_B * tc.num_attention_heads * 2)?;
+        let k_dyn_bf16 = alloc(MAX_B * tc.num_key_value_heads * tc.sconv_kernel_size * 2)?;
+        let v_dyn_bf16 = alloc(MAX_B * tc.num_key_value_heads * tc.sconv_kernel_size * 2)?;
+        let k_conv_bf16 = alloc(MAX_B * kv_dim * 2)?;
+        let v_conv_bf16 = alloc(MAX_B * kv_dim * 2)?;
+        let rel_bias_bf16 = alloc(MAX_B * tc.num_attention_heads * tc.rel_extent * 2)?;
+        let attn_out_f32 = alloc(MAX_B * q_dim * 4)?;
+        let lse_f32 = alloc(MAX_B * tc.num_attention_heads * 4)?;
+        let attn_part_out_f32 = alloc(MAX_B * tc.num_attention_heads * 12 * tc.head_dim * 4)?;
+        let attn_part_m_f32 = alloc(MAX_B * tc.num_attention_heads * 12 * 4)?;
+        let attn_part_l_f32 = alloc(MAX_B * tc.num_attention_heads * 12 * 4)?;
+        let gated_bf16 = alloc(MAX_B * q_dim * 2)?;
+        let attn_proj_bf16 = alloc(MAX_B * h * 2)?;
+        let attn_sconv_bf16 = alloc(MAX_B * h * 2)?;
+        let mlp_in_bf16 = alloc(MAX_B * h * 2)?;
+        let router_logits_f32 = alloc(MAX_B * tc.n_routed_experts * 4)?;
+        let topk_ids_i32 = alloc(MAX_B * tc.num_experts_per_tok * 4)?;
+        let topk_weights_f32 = alloc(MAX_B * tc.num_experts_per_tok * 4)?;
+        let moe_act_bf16 = alloc(MAX_B * tc.num_experts_per_tok * tc.intermediate_size * 2)?;
+        let moe_w2_part_f32 = alloc(64 * h * 4)?;
+        let moe_tok_perm_i32 = alloc(64 * 4)?;
+        let moe_unique_e = alloc(64 * 4)?;
+        let moe_group_counts = alloc(64 * 4)?;
+        let moe_group_slots = alloc(64 * 8 * 4)?;
+        let moe_num_unique = alloc(4)?;
+        let ctrl_concat_bf16 = alloc(MAX_B * 2 * h * 2)?;
+        let ctrl_latent_bf16 = alloc(MAX_B * tc.loop_config.gate_rank * 2)?;
+        let mlp_proj_bf16 = alloc(MAX_B * h * 2)?;
+        let mlp_sconv_bf16 = alloc(MAX_B * h * 2)?;
+        let final_hidden_bf16 = alloc(MAX_B * h * 2)?;
+        // Logits stay in host-visible managed memory: the non-speculative decode
+        // path reads the argmax row straight from the host.
+        let logits_host =
+            DeviceBuffer::alloc_managed(MAX_B * tc.vocab_size * 4).map_err(|e| e.to_string())?;
+        let logits_f32 = logits_host.as_device_ptr();
+        let taps_bf16 = alloc(MAX_B * 4 * h * 2)?;
+        let step_args = DeviceBuffer::alloc_managed(8).map_err(|e| e.to_string())?;
+        let batch_tok_ids = DeviceBuffer::alloc_managed(MAX_B * 4).map_err(|e| e.to_string())?;
+        let batch_base_pos = DeviceBuffer::alloc_managed(4).map_err(|e| e.to_string())?;
+        let batch_argmax_ids = DeviceBuffer::alloc_managed(MAX_B * 4).map_err(|e| e.to_string())?;
+        let unique_experts_counter = DeviceBuffer::alloc_managed(4).map_err(|e| e.to_string())?;
+
+        let mut engine = Self {
+            ctx,
+            stream,
+            kernels,
+            cfg,
+            weights,
+            comm,
+            _arena: arena,
+            step_args,
+            batch_tok_ids,
+            batch_base_pos,
+            batch_argmax_ids,
+            unique_experts_counter,
+            decode_graph: None,
+            verify_graphs: [None, None, None, None, None, None, None, None, None],
+            graph_capture_ms: 0.0,
+            k_caches,
+            v_caches,
+            k_conv_caches,
+            v_conv_caches,
+            attn_conv_caches,
+            mlp_conv_caches,
+            saved_k_conv,
+            saved_v_conv,
+            saved_attn_conv,
+            saved_mlp_conv,
+            taps_bf16,
+            block_slots,
+            partial_buf,
+            prelude_partial_buf,
+            bank_slots,
+            attn_res_out_f32,
+            msg_out_f32,
+            ctrl_out_f32,
+            q_src_bf16,
+            k_src_bf16,
+            v_src_bf16,
+            q_bf16,
+            k_bf16,
+            v_bf16,
+            r_bf16,
+            gate_bf16,
+            sinks_bf16,
+            k_dyn_bf16,
+            v_dyn_bf16,
+            k_conv_bf16,
+            v_conv_bf16,
+            rel_bias_bf16,
+            attn_out_f32,
+            lse_f32,
+            attn_part_out_f32,
+            attn_part_m_f32,
+            attn_part_l_f32,
+            gated_bf16,
+            attn_proj_bf16,
+            attn_sconv_bf16,
+            mlp_in_bf16,
+            router_logits_f32,
+            topk_ids_i32,
+            topk_weights_f32,
+            moe_act_bf16,
+            moe_w2_part_f32,
+            moe_tok_perm_i32,
+            moe_unique_e,
+            moe_group_counts,
+            moe_group_slots,
+            moe_num_unique,
+            ctrl_concat_bf16,
+            ctrl_latent_bf16,
+            mlp_proj_bf16,
+            mlp_sconv_bf16,
+            final_hidden_bf16,
+            logits_host,
+            logits_f32,
+            pos: 0,
+            max_seq_len,
+            kv_caps,
+        };
+        engine.reset_caches()?;
+        for i in 0..engine.k_caches.len() {
+            let kv_bytes = engine.kv_caps[i] * kv_dim * 2;
+            unsafe {
+                let _ = bare_cuda::ffi::cuMemsetD8Async(
+                    engine.k_caches[i],
+                    0,
+                    kv_bytes,
+                    engine.stream.raw(),
+                );
+                let _ = bare_cuda::ffi::cuMemsetD8Async(
+                    engine.v_caches[i],
+                    0,
+                    kv_bytes,
+                    engine.stream.raw(),
+                );
+            }
+        }
+        engine.stream.synchronize().map_err(|e| e.to_string())?;
+        Ok(engine)
+    }
+
+    pub fn load_mode(&self) -> &'static str {
+        self.weights.load_mode
+    }
+
+    pub fn config(&self) -> &InklingModelConfig {
+        &self.cfg
+    }
+
+    pub fn stream(&self) -> &CudaStream {
+        &self.stream
+    }
+
+    pub fn ctx(&self) -> &CudaContext {
+        &self.ctx
+    }
+
+    pub fn unembed_ptr(&self) -> u64 {
+        self.weights.unembed
+    }
+
+    pub fn embed_ptr(&self) -> u64 {
+        self.weights.embed
+    }
+
+    pub fn embed_norm_ptr(&self) -> u64 {
+        self.weights.embed_norm
+    }
+
+    pub fn inkling_kernels(&self) -> &InklingKernels {
+        &self.kernels
+    }
+
+    pub fn reset_caches(&mut self) -> Result<(), String> {
+        self.pos = 0;
+        let tc = &self.cfg.text_config;
+        let kv_bytes = tc.num_key_value_heads * tc.head_dim * 2;
+        let h_bytes = tc.hidden_size * 2;
+        for i in 0..tc.effective_num_layers() {
+            unsafe {
+                let _ = bare_cuda::ffi::cuMemsetD8Async(
+                    self.k_conv_caches[i],
+                    0,
+                    3 * kv_bytes,
+                    self.stream.raw(),
+                );
+                let _ = bare_cuda::ffi::cuMemsetD8Async(
+                    self.v_conv_caches[i],
+                    0,
+                    3 * kv_bytes,
+                    self.stream.raw(),
+                );
+                let _ = bare_cuda::ffi::cuMemsetD8Async(
+                    self.attn_conv_caches[i],
+                    0,
+                    3 * h_bytes,
+                    self.stream.raw(),
+                );
+                let _ = bare_cuda::ffi::cuMemsetD8Async(
+                    self.mlp_conv_caches[i],
+                    0,
+                    3 * h_bytes,
+                    self.stream.raw(),
+                );
+            }
+        }
+        self.stream.synchronize().map_err(|e| e.to_string())
+    }
+
+    fn effective_layer_id(&self, phys_layer: usize, pass_idx: usize) -> usize {
+        let cs = self.cfg.text_config.loop_config.core_start;
+        let ce = self.cfg.text_config.loop_config.core_end;
+        let core_len = ce - cs;
+        if phys_layer < cs {
+            phys_layer
+        } else if phys_layer < ce {
+            cs + pass_idx * core_len + (phys_layer - cs)
+        } else {
+            cs + self.cfg.text_config.loop_config.num_passes * core_len + (phys_layer - ce)
+        }
+    }
+
+    fn enqueue_layer(
+        &self,
+        layer_idx: usize,
+        pass_idx: usize,
+        pos_dev_ptr: u64,
+        num_blocks: &mut usize,
+        has_messages: bool,
+    ) -> Result<(), String> {
+        let tc = &self.cfg.text_config;
+        let h = tc.hidden_size as i32;
+        let q_dim = (tc.num_attention_heads * tc.head_dim) as i32;
+        let kv_dim = (tc.num_key_value_heads * tc.head_dim) as i32;
+        let r_dim = (tc.num_attention_heads * tc.d_rel) as i32;
+        let eps = tc.rms_norm_eps;
+        let is_local = tc.is_local_layer(layer_idx);
+        let eff_id = self.effective_layer_id(layer_idx, pass_idx);
+        let lw = &self.weights.layers[layer_idx];
+        let normalize_vals = if tc.attn_res_normalize_values { 1 } else { 0 };
+
+        let n_q_attn = if is_local { 1 } else { 3 };
+        let use_attn_res = *num_blocks > 0;
+        if use_attn_res {
+            let mut srcs = AttnResSources { ptrs: [0; 16] };
+            for i in 0..*num_blocks {
+                srcs.ptrs[i] = self.block_slots[i];
+            }
+            srcs.ptrs[*num_blocks] = self.partial_buf;
+            self.kernels
+                .attn_res(
+                    &self.stream,
+                    srcs,
+                    (*num_blocks + 1) as i32,
+                    0,
+                    self.weights.attn_queries_scaled[layer_idx - 1],
+                    n_q_attn,
+                    h,
+                    normalize_vals,
+                    eps,
+                    self.attn_res_out_f32,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+
+        if has_messages {
+            let core_offset = layer_idx - tc.loop_config.core_start;
+            let ctrls = lw
+                .controllers
+                .as_ref()
+                .ok_or_else(|| format!("missing controllers on layer {layer_idx}"))?;
+            let lq = self.weights.loop_queries_scaled[core_offset];
+            let mut bank_srcs = AttnResSources { ptrs: [0; 16] };
+            bank_srcs.ptrs[0] = self.bank_slots[0];
+            bank_srcs.ptrs[1] = self.bank_slots[1];
+
+            for (slot, q_ptr) in [(0usize, lq[0]), (1usize, lq[1]), (2usize, lq[2])] {
+                self.kernels
+                    .attn_res(
+                        &self.stream,
+                        bank_srcs,
+                        2,
+                        0,
+                        q_ptr,
+                        1,
+                        h,
+                        1,
+                        eps,
+                        self.msg_out_f32 + (slot * tc.hidden_size * 4) as u64,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let ctrl_list = [&ctrls.attn, &ctrls.k, &ctrls.v];
+            for (slot, c) in ctrl_list.into_iter().enumerate() {
+                let dest_bf16 = if use_attn_res { 0 } else { self.partial_buf };
+                let dest_f32 = if use_attn_res {
+                    let q_slot = if is_local { 0 } else { slot };
+                    self.attn_res_out_f32 + (q_slot * tc.hidden_size * 4) as u64
+                } else {
+                    0
+                };
+                self.kernels
+                    .controller_mix(
+                        &self.stream,
+                        dest_bf16,
+                        dest_f32,
+                        self.msg_out_f32 + (slot * tc.hidden_size * 4) as u64,
+                        c.down,
+                        c.gain,
+                        c.forget,
+                        h,
+                        tc.loop_config.gate_rank as i32,
+                        eps,
+                        self.ctrl_out_f32 + (slot * tc.hidden_size * 4) as u64,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let (nq, nk, nv) = match lw.attn_norm {
+                GpuAttnNorm::Shared(w) => (w, w, w),
+                GpuAttnNorm::Split { q, k, v } => (q, k, v),
+            };
+            self.kernels
+                .rms_norm_f32_to_bf16(&self.stream, 1, self.ctrl_out_f32, nq, h, eps, self.q_src_bf16)
+                .map_err(|e| e.to_string())?;
+            self.kernels
+                .rms_norm_f32_to_bf16(
+                    &self.stream,
+                    1,
+                    self.ctrl_out_f32 + (tc.hidden_size * 4) as u64,
+                    nk,
+                    h,
+                    eps,
+                    self.k_src_bf16,
+                )
+                .map_err(|e| e.to_string())?;
+            self.kernels
+                .rms_norm_f32_to_bf16(
+                    &self.stream,
+                    1,
+                    self.ctrl_out_f32 + (2 * tc.hidden_size * 4) as u64,
+                    nv,
+                    h,
+                    eps,
+                    self.v_src_bf16,
+                )
+                .map_err(|e| e.to_string())?;
+        } else {
+            match lw.attn_norm {
+                GpuAttnNorm::Shared(w) => {
+                    if use_attn_res {
+                        self.kernels
+                            .rms_norm_f32_to_bf16(
+                                &self.stream,
+                                1,
+                                self.attn_res_out_f32,
+                                w,
+                                h,
+                                eps,
+                                self.q_src_bf16,
+                            )
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        self.kernels
+                            .rms_norm_bf16(&self.stream, 1, self.partial_buf, w, h, eps, self.q_src_bf16)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                GpuAttnNorm::Split { q, k, v } => {
+                    if use_attn_res {
+                        self.kernels
+                            .rms_norm_f32_to_bf16(
+                                &self.stream,
+                                1,
+                                self.attn_res_out_f32,
+                                q,
+                                h,
+                                eps,
+                                self.q_src_bf16,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        self.kernels
+                            .rms_norm_f32_to_bf16(
+                                &self.stream,
+                                1,
+                                self.attn_res_out_f32 + (tc.hidden_size * 4) as u64,
+                                k,
+                                h,
+                                eps,
+                                self.k_src_bf16,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        self.kernels
+                            .rms_norm_f32_to_bf16(
+                                &self.stream,
+                                1,
+                                self.attn_res_out_f32 + (2 * tc.hidden_size * 4) as u64,
+                                v,
+                                h,
+                                eps,
+                                self.v_src_bf16,
+                            )
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        self.kernels
+                            .rms_norm_bf16(&self.stream, 1, self.partial_buf, q, h, eps, self.q_src_bf16)
+                            .map_err(|e| e.to_string())?;
+                        self.kernels
+                            .rms_norm_bf16(&self.stream, 1, self.partial_buf, k, h, eps, self.k_src_bf16)
+                            .map_err(|e| e.to_string())?;
+                        self.kernels
+                            .rms_norm_bf16(&self.stream, 1, self.partial_buf, v, h, eps, self.v_src_bf16)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+
+        let k_src = if !has_messages && is_local {
+            self.q_src_bf16
+        } else {
+            self.k_src_bf16
+        };
+        let v_src = if !has_messages && is_local {
+            self.q_src_bf16
+        } else {
+            self.v_src_bf16
+        };
+
+        self.kernels
+            .linear_bf16(&self.stream, self.q_src_bf16, lw.wq_du, h, q_dim, self.q_bf16)
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .linear_bf16(&self.stream, k_src, lw.wk_dv, h, kv_dim, self.k_bf16)
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .linear_bf16(&self.stream, v_src, lw.wv_dv, h, kv_dim, self.v_bf16)
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .linear_bf16(&self.stream, self.q_src_bf16, lw.wr_du, h, r_dim, self.r_bf16)
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .linear_bf16(&self.stream, self.q_src_bf16, lw.gate_attn, h, q_dim, self.gate_bf16)
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .linear_bf16(
+                &self.stream,
+                self.q_src_bf16,
+                lw.attn_sink_proj,
+                h,
+                tc.num_attention_heads as i32,
+                self.sinks_bf16,
+            )
+            .map_err(|e| e.to_string())?;
+
+        match lw.k_sconv {
+            GpuSconv::Static { weight } => {
+                let scale = (tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
+                self.kernels
+                    .sconv_static(
+                        &self.stream,
+                        self.k_bf16,
+                        weight,
+                        self.k_conv_caches[eff_id],
+                        kv_dim,
+                        scale,
+                        self.k_conv_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            GpuSconv::Dynamic {
+                static_w,
+                weight_proj,
+            } => {
+                let dyn_rows = (tc.num_key_value_heads * tc.sconv_kernel_size) as i32;
+                let scale = (2.0 * tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
+                self.kernels
+                    .linear_bf16(&self.stream, k_src, weight_proj, h, dyn_rows, self.k_dyn_bf16)
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .sconv_dynamic(
+                        &self.stream,
+                        self.k_bf16,
+                        static_w,
+                        self.k_dyn_bf16,
+                        self.k_conv_caches[eff_id],
+                        kv_dim,
+                        tc.head_dim as i32,
+                        scale,
+                        self.k_conv_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        match lw.v_sconv {
+            GpuSconv::Static { weight } => {
+                let scale = (tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
+                self.kernels
+                    .sconv_static(
+                        &self.stream,
+                        self.v_bf16,
+                        weight,
+                        self.v_conv_caches[eff_id],
+                        kv_dim,
+                        scale,
+                        self.v_conv_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            GpuSconv::Dynamic {
+                static_w,
+                weight_proj,
+            } => {
+                let dyn_rows = (tc.num_key_value_heads * tc.sconv_kernel_size) as i32;
+                let scale = (2.0 * tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
+                self.kernels
+                    .linear_bf16(&self.stream, v_src, weight_proj, h, dyn_rows, self.v_dyn_bf16)
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .sconv_dynamic(
+                        &self.stream,
+                        self.v_bf16,
+                        static_w,
+                        self.v_dyn_bf16,
+                        self.v_conv_caches[eff_id],
+                        kv_dim,
+                        tc.head_dim as i32,
+                        scale,
+                        self.v_conv_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+
+        let is_global = if is_local { 0 } else { 1 };
+        self.kernels
+            .qk_l2_clip(
+                &self.stream,
+                self.q_bf16,
+                lw.q_l2_clip,
+                tc.num_attention_heads as i32,
+                tc.head_dim as i32,
+                tc.qk_l2_clip_threshold,
+                1e-6,
+                pos_dev_ptr,
+                is_global,
+                tc.log_scaling_n_floor as i32,
+                tc.log_scaling_alpha,
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .qk_l2_clip(
+                &self.stream,
+                self.k_conv_bf16,
+                0,
+                tc.num_key_value_heads as i32,
+                tc.head_dim as i32,
+                tc.qk_l2_clip_threshold,
+                1e-6,
+                pos_dev_ptr,
+                0,
+                tc.log_scaling_n_floor as i32,
+                tc.log_scaling_alpha,
+            )
+            .map_err(|e| e.to_string())?;
+        if tc.use_value_norm_no_gamma {
+            self.kernels
+                .rms_norm_bf16(
+                    &self.stream,
+                    tc.num_key_value_heads as u32,
+                    self.v_conv_bf16,
+                    0,
+                    tc.head_dim as i32,
+                    eps,
+                    self.v_conv_bf16,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        self.kernels
+            .qk_l2_clip(
+                &self.stream,
+                self.r_bf16,
+                lw.rel_l2_clip,
+                tc.num_attention_heads as i32,
+                tc.d_rel as i32,
+                tc.rel_l2_clip_threshold,
+                1e-6,
+                pos_dev_ptr,
+                is_global,
+                tc.log_scaling_n_floor as i32,
+                tc.log_scaling_alpha,
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .rel_logits_proj(
+                &self.stream,
+                self.r_bf16,
+                lw.rel_logits_proj,
+                tc.num_attention_heads as i32,
+                tc.d_rel as i32,
+                tc.rel_extent as i32,
+                self.rel_bias_bf16,
+            )
+            .map_err(|e| e.to_string())?;
+
+        self.kernels
+            .kv_cache_write(
+                &self.stream,
+                self.k_conv_bf16,
+                self.v_conv_bf16,
+                self.k_caches[eff_id],
+                self.v_caches[eff_id],
+                pos_dev_ptr,
+                kv_dim,
+                self.kv_caps[eff_id] as i32,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let window = if is_local {
+            tc.sliding_window_size as i32
+        } else {
+            -1
+        };
+        let attn_scale = (tc.head_dim as f32).powf(-0.5);
+        self.kernels
+            .attention_gqa(
+                &self.stream,
+                self.q_bf16,
+                self.k_caches[eff_id],
+                self.v_caches[eff_id],
+                self.rel_bias_bf16,
+                pos_dev_ptr,
+                tc.num_attention_heads as i32,
+                tc.num_key_value_heads as i32,
+                tc.head_dim as i32,
+                tc.rel_extent as i32,
+                window,
+                self.kv_caps[eff_id] as i32,
+                attn_scale,
+                self.attn_out_f32,
+                self.lse_f32,
+            )
+            .map_err(|e| e.to_string())?;
+
+        self.kernels
+            .gate_sink(
+                &self.stream,
+                self.attn_out_f32,
+                self.gate_bf16,
+                self.lse_f32,
+                self.sinks_bf16,
+                tc.num_attention_heads as i32,
+                tc.head_dim as i32,
+                self.gated_bf16,
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .linear_bf16(&self.stream, self.gated_bf16, lw.wo_ud, q_dim, h, self.attn_proj_bf16)
+            .map_err(|e| e.to_string())?;
+        self.comm
+            .all_reduce_bf16(self.attn_proj_bf16, tc.hidden_size, &self.stream)?;
+        let h_sconv_scale = (tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
+        self.kernels
+            .sconv_static(
+                &self.stream,
+                self.attn_proj_bf16,
+                lw.attn_sconv,
+                self.attn_conv_caches[eff_id],
+                h,
+                h_sconv_scale,
+                self.attn_sconv_bf16,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let is_boundary = layer_idx % tc.n_layers_per_attn_res_block == 0;
+        let mut mlp_srcs = AttnResSources { ptrs: [0; 16] };
+        for i in 0..*num_blocks {
+            mlp_srcs.ptrs[i] = self.block_slots[i];
+        }
+        mlp_srcs.ptrs[*num_blocks] = self.partial_buf;
+        let (n_mlp_srcs, addend) = if is_boundary {
+            mlp_srcs.ptrs[*num_blocks + 1] = self.attn_sconv_bf16;
+            ((*num_blocks + 2) as i32, 0u64)
+        } else {
+            ((*num_blocks + 1) as i32, self.attn_sconv_bf16)
+        };
+        self.kernels
+            .attn_res(
+                &self.stream,
+                mlp_srcs,
+                n_mlp_srcs,
+                addend,
+                self.weights.mlp_queries_scaled[layer_idx],
+                1,
+                h,
+                normalize_vals,
+                eps,
+                self.attn_res_out_f32,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mlp_src_f32 = if has_messages {
+            let core_offset = layer_idx - tc.loop_config.core_start;
+            let ctrls = lw.controllers.as_ref().unwrap();
+            let lq = self.weights.loop_queries_scaled[core_offset];
+            let mut bank_srcs = AttnResSources { ptrs: [0; 16] };
+            bank_srcs.ptrs[0] = self.bank_slots[0];
+            bank_srcs.ptrs[1] = self.bank_slots[1];
+            self.kernels
+                .attn_res(&self.stream, bank_srcs, 2, 0, lq[3], 1, h, 1, eps, self.msg_out_f32)
+                .map_err(|e| e.to_string())?;
+            self.kernels
+                .controller_mix(
+                    &self.stream,
+                    0,
+                    self.attn_res_out_f32,
+                    self.msg_out_f32,
+                    ctrls.mlp.down,
+                    ctrls.mlp.gain,
+                    ctrls.mlp.forget,
+                    h,
+                    tc.loop_config.gate_rank as i32,
+                    eps,
+                    self.ctrl_out_f32,
+                )
+                .map_err(|e| e.to_string())?;
+            self.ctrl_out_f32
+        } else {
+            self.attn_res_out_f32
+        };
+
+        self.kernels
+            .rms_norm_f32_to_bf16(&self.stream, 1, mlp_src_f32, lw.mlp_norm, h, eps, self.mlp_in_bf16)
+            .map_err(|e| e.to_string())?;
+
+        self.kernels
+            .linear_f32(
+                &self.stream,
+                self.mlp_in_bf16,
+                lw.gate_weight,
+                h,
+                tc.n_routed_experts as i32,
+                self.router_logits_f32,
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .moe_route_topk8(
+                &self.stream,
+                self.router_logits_f32,
+                lw.gate_bias,
+                tc.n_routed_experts as i32,
+                tc.route_scale,
+                self.topk_ids_i32,
+                self.topk_weights_f32,
+            )
+            .map_err(|e| e.to_string())?;
+
+        match lw.experts {
+            GpuExperts::Nvfp4 {
+                w13_weight,
+                w13_scale,
+                w13_amax,
+                w13_outer_denom,
+                w2_weight,
+                w2_scale,
+                w2_amax,
+                w2_outer_denom,
+            } => {
+                self.kernels
+                    .moe_nvfp4_w13_swiglu(
+                        &self.stream,
+                        self.mlp_in_bf16,
+                        w13_weight,
+                        w13_scale,
+                        w13_amax,
+                        w13_outer_denom,
+                        self.topk_ids_i32,
+                        self.topk_weights_f32,
+                        h,
+                        tc.intermediate_size as i32,
+                        tc.mlp_gate_softcap,
+                        tc.mlp_up_softcap,
+                        self.moe_act_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .moe_nvfp4_w2(
+                        &self.stream,
+                        self.moe_act_bf16,
+                        w2_weight,
+                        w2_scale,
+                        w2_amax,
+                        w2_outer_denom,
+                        self.topk_ids_i32,
+                        h,
+                        tc.intermediate_size as i32,
+                        self.mlp_proj_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            GpuExperts::Mxfp8 {
+                w13_weight,
+                w13_scale,
+                w2_weight,
+                w2_scale,
+            } => {
+                self.kernels
+                    .moe_mxfp8_w13_swiglu(
+                        &self.stream,
+                        self.mlp_in_bf16,
+                        w13_weight,
+                        w13_scale,
+                        self.topk_ids_i32,
+                        self.topk_weights_f32,
+                        h,
+                        tc.intermediate_size as i32,
+                        tc.mlp_gate_softcap,
+                        tc.mlp_up_softcap,
+                        self.moe_act_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .moe_mxfp8_w2(
+                        &self.stream,
+                        self.moe_act_bf16,
+                        w2_weight,
+                        w2_scale,
+                        self.topk_ids_i32,
+                        h,
+                        tc.intermediate_size as i32,
+                        self.mlp_proj_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+
+        self.comm
+            .all_reduce_bf16(self.mlp_proj_bf16, tc.hidden_size, &self.stream)?;
+        self.kernels
+            .sconv_static(
+                &self.stream,
+                self.mlp_proj_bf16,
+                lw.mlp_sconv,
+                self.mlp_conv_caches[eff_id],
+                h,
+                h_sconv_scale,
+                self.mlp_sconv_bf16,
+            )
+            .map_err(|e| e.to_string())?;
+
+        if is_boundary {
+            self.kernels
+                .copy_bf16(&self.stream, self.partial_buf, self.block_slots[*num_blocks], h)
+                .map_err(|e| e.to_string())?;
+            *num_blocks += 1;
+            self.kernels
+                .residual_add2(
+                    &self.stream,
+                    self.attn_sconv_bf16,
+                    self.mlp_sconv_bf16,
+                    h,
+                    self.partial_buf,
+                )
+                .map_err(|e| e.to_string())?;
+        } else {
+            self.kernels
+                .residual_add3(
+                    &self.stream,
+                    self.partial_buf,
+                    self.attn_sconv_bf16,
+                    self.mlp_sconv_bf16,
+                    h,
+                    self.partial_buf,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+
+        Ok(())
+    }
+
+    fn enqueue_forward_one_token(&self) -> Result<(), String> {
+        let tc = &self.cfg.text_config;
+        let h = tc.hidden_size as i32;
+        let tok_id_dev_ptr = self.step_args.as_device_ptr();
+        let pos_dev_ptr = tok_id_dev_ptr + 4;
+
+        self.kernels
+            .embed_lookup(
+                &self.stream,
+                self.weights.embed,
+                self.weights.embed_norm,
+                tok_id_dev_ptr,
+                h,
+                tc.rms_norm_eps,
+                self.partial_buf,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut num_blocks = 0usize;
+        let cs = tc.loop_config.core_start;
+        let ce = tc.loop_config.core_end;
+
+        for l in 0..cs {
+            self.enqueue_layer(l, 0, pos_dev_ptr, &mut num_blocks, false)?;
+        }
+
+        let prelude_num_blocks = num_blocks;
+        self.kernels
+            .copy_bf16(&self.stream, self.partial_buf, self.prelude_partial_buf, h)
+            .map_err(|e| e.to_string())?;
+
+        for pass_idx in 0..tc.loop_config.num_passes {
+            if pass_idx > 0 {
+                debug_assert_eq!(num_blocks - (prelude_num_blocks + 1), 1);
+                self.kernels
+                    .copy_bf16(
+                        &self.stream,
+                        self.block_slots[prelude_num_blocks + 1],
+                        self.bank_slots[0],
+                        h,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .copy_bf16(&self.stream, self.partial_buf, self.bank_slots[1], h)
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .copy_bf16(&self.stream, self.prelude_partial_buf, self.partial_buf, h)
+                    .map_err(|e| e.to_string())?;
+                num_blocks = prelude_num_blocks;
+            }
+            for l in cs..ce {
+                self.enqueue_layer(l, pass_idx, pos_dev_ptr, &mut num_blocks, pass_idx > 0)?;
+            }
+        }
+
+        for l in ce..tc.num_hidden_layers {
+            self.enqueue_layer(l, 0, pos_dev_ptr, &mut num_blocks, false)?;
+        }
+
+        let mut out_srcs = AttnResSources { ptrs: [0; 16] };
+        for i in 0..num_blocks {
+            out_srcs.ptrs[i] = self.block_slots[i];
+        }
+        out_srcs.ptrs[num_blocks] = self.partial_buf;
+        self.kernels
+            .attn_res(
+                &self.stream,
+                out_srcs,
+                (num_blocks + 1) as i32,
+                0,
+                self.weights.output_query_scaled,
+                1,
+                h,
+                if tc.attn_res_normalize_values { 1 } else { 0 },
+                tc.rms_norm_eps,
+                self.attn_res_out_f32,
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .rms_norm_f32_to_bf16(
+                &self.stream,
+                1,
+                self.attn_res_out_f32,
+                self.weights.norm,
+                h,
+                tc.rms_norm_eps,
+                self.final_hidden_bf16,
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .linear_f32(
+                &self.stream,
+                self.final_hidden_bf16,
+                self.weights.unembed,
+                h,
+                tc.vocab_size as i32,
+                self.logits_f32,
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .softcap_mask_f32(
+                &self.stream,
+                self.logits_f32,
+                tc.vocab_size as i32,
+                tc.unpadded_vocab_size as i32,
+                tc.final_logit_softcapping,
+            )
+            .map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    pub fn forward_one_token(&mut self, token_id: u32) -> Result<Vec<f32>, String> {
+        if self.pos >= self.max_seq_len {
+            return Err(format!(
+                "sequence length {} exceeded max_seq_len {}",
+                self.pos, self.max_seq_len
+            ));
+        }
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+
+        unsafe {
+            let args = self.step_args.as_host_slice_mut::<i32>();
+            args[0] = token_id as i32;
+            args[1] = self.pos as i32;
+        }
+
+        if self.decode_graph.is_none() {
+            let t_cap = Instant::now();
+            let mut capture_err: Option<String> = None;
+            let graph = CudaGraphExec::capture(&self.stream, || {
+                if let Err(e) = self.enqueue_forward_one_token() {
+                    capture_err = Some(e);
+                    return Err(bare_cuda::CudaError {
+                        code: -1,
+                        name: String::from("CAPTURE_ABORT"),
+                        message: String::from("enqueue_forward_one_token failed"),
+                        op: "enqueue_forward_one_token",
+                    });
+                }
+                Ok(())
+            })
+            .map_err(|e| capture_err.unwrap_or_else(|| e.to_string()))?;
+            self.graph_capture_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
+            self.decode_graph = Some(graph);
+        }
+
+        self.decode_graph
+            .as_ref()
+            .unwrap()
+            .launch(&self.stream)
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        self.pos += 1;
+
+        let logits = unsafe {
+            std::slice::from_raw_parts(
+                self.logits_host.as_device_ptr() as *const f32,
+                self.cfg.text_config.vocab_size,
+            )
+            .to_vec()
+        };
+        Ok(logits)
+    }
+
+    pub fn forward_tokens(&mut self, token_ids: &[u32]) -> Result<Vec<f32>, String> {
+        let mut last = Vec::new();
+        for &tok in token_ids {
+            last = self.forward_one_token(tok)?;
+        }
+        Ok(last)
+    }
+
+    pub fn generate_greedy(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+    ) -> Result<GenOutput, String> {
+        self.generate_greedy_multimodal(prompt_ids, &[], max_new_tokens)
+    }
+
+    pub fn generate_greedy_multimodal(
+        &mut self,
+        prompt_ids: &[u32],
+        visual_spans: &[(usize, u64, usize)],
+        max_new_tokens: usize,
+    ) -> Result<GenOutput, String> {
+        if prompt_ids.is_empty() {
+            return Err(String::from("prompt_ids cannot be empty"));
+        }
+        let t_pre = Instant::now();
+        let first_tok = if visual_spans.is_empty() && prompt_ids.len() <= 8 {
+            let logits = self.forward_tokens(prompt_ids)?;
+            argmax_f32(&logits) as u32
+        } else {
+            self.prefill_chunked(prompt_ids, visual_spans, |_, _, _, _| Ok(()))?
+        };
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+        let mut generated = Vec::with_capacity(max_new_tokens);
+        let t_dec = Instant::now();
+        let eos = self.cfg.eos_token_id;
+        let mut next_tok = first_tok;
+
+        for step in 0..max_new_tokens {
+            generated.push(next_tok);
+            if next_tok == eos || step + 1 == max_new_tokens {
+                break;
+            }
+            let logits = self.forward_one_token(next_tok)?;
+            next_tok = argmax_f32(&logits) as u32;
+        }
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        let decode_tok_s = if generated.len() > 1 && decode_ms > 0.0 {
+            (generated.len() - 1) as f64 / (decode_ms / 1000.0)
+        } else if !generated.is_empty() && decode_ms > 0.0 {
+            generated.len() as f64 / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+
+        Ok(GenOutput {
+            token_ids: generated,
+            prefill_ms,
+            decode_ms,
+            decode_tok_s,
+        })
+    }
+
+    fn capture_tap(&self, src_buf: u64, tap_idx: usize, m_tokens: usize) -> Result<(), String> {
+        let h = self.cfg.text_config.hidden_size;
+        for t in 0..m_tokens {
+            let src = src_buf + (t * h * 2) as u64;
+            let dst = self.taps_bf16 + ((t * 4 + tap_idx) * h * 2) as u64;
+            self.kernels
+                .copy_bf16(&self.stream, src, dst, h as i32)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn enqueue_layer_batch(
+        &self,
+        layer_idx: usize,
+        pass_idx: usize,
+        m_tokens: usize,
+        base_pos_ptr: u64,
+        num_blocks: &mut usize,
+        has_messages: bool,
+    ) -> Result<(), String> {
+        let tc = &self.cfg.text_config;
+        let m = m_tokens as i32;
+        let m_u32 = m_tokens as u32;
+        let h = tc.hidden_size as i32;
+        let q_dim = (tc.num_attention_heads * tc.head_dim) as i32;
+        let kv_dim = (tc.num_key_value_heads * tc.head_dim) as i32;
+        let r_dim = (tc.num_attention_heads * tc.d_rel) as i32;
+        let eps = tc.rms_norm_eps;
+        let is_local = tc.is_local_layer(layer_idx);
+        let eff_id = self.effective_layer_id(layer_idx, pass_idx);
+        let lw = &self.weights.layers[layer_idx];
+        let normalize_vals = if tc.attn_res_normalize_values { 1 } else { 0 };
+
+        let n_q_attn = if is_local { 1 } else { 3 };
+        let use_attn_res = *num_blocks > 0;
+        if use_attn_res {
+            let mut srcs = AttnResSources { ptrs: [0; 16] };
+            for i in 0..*num_blocks {
+                srcs.ptrs[i] = self.block_slots[i];
+            }
+            srcs.ptrs[*num_blocks] = self.partial_buf;
+            self.kernels
+                .attn_res_batch(
+                    &self.stream,
+                    srcs,
+                    (*num_blocks + 1) as i32,
+                    0,
+                    self.weights.attn_queries_scaled[layer_idx - 1],
+                    n_q_attn,
+                    m,
+                    h,
+                    normalize_vals,
+                    eps,
+                    self.attn_res_out_f32,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+
+        if has_messages {
+            let core_offset = layer_idx - tc.loop_config.core_start;
+            let ctrls = lw
+                .controllers
+                .as_ref()
+                .ok_or_else(|| format!("missing controllers on layer {layer_idx}"))?;
+            let lq = self.weights.loop_queries_scaled[core_offset];
+            let mut bank_srcs = AttnResSources { ptrs: [0; 16] };
+            bank_srcs.ptrs[0] = self.bank_slots[0];
+            bank_srcs.ptrs[1] = self.bank_slots[1];
+            let slot_bytes = m_tokens * tc.hidden_size * 4;
+
+            for (slot, q_ptr) in [(0usize, lq[0]), (1usize, lq[1]), (2usize, lq[2])] {
+                self.kernels
+                    .attn_res_batch(
+                        &self.stream,
+                        bank_srcs,
+                        2,
+                        0,
+                        q_ptr,
+                        1,
+                        m,
+                        h,
+                        1,
+                        eps,
+                        self.msg_out_f32 + (slot * slot_bytes) as u64,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let ctrl_list = [&ctrls.attn, &ctrls.k, &ctrls.v];
+            for (slot, c) in ctrl_list.into_iter().enumerate() {
+                let dest_bf16 = if use_attn_res { 0 } else { self.partial_buf };
+                let dest_f32 = if use_attn_res {
+                    let q_slot = if is_local { 0 } else { slot };
+                    self.attn_res_out_f32 + (q_slot * slot_bytes) as u64
+                } else {
+                    0
+                };
+                let msg_ptr = self.msg_out_f32 + (slot * slot_bytes) as u64;
+                let out_ptr = self.ctrl_out_f32 + (slot * slot_bytes) as u64;
+                let rank = tc.loop_config.gate_rank as i32;
+                self.kernels
+                    .controller_mix_norm_batch(
+                        &self.stream,
+                        m_u32,
+                        dest_bf16,
+                        dest_f32,
+                        msg_ptr,
+                        h,
+                        eps,
+                        self.ctrl_concat_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .linear_bf16_batched(
+                        &self.stream,
+                        self.ctrl_concat_bf16,
+                        c.down,
+                        m,
+                        2 * h,
+                        rank,
+                        self.ctrl_latent_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .controller_mix_apply_batch(
+                        &self.stream,
+                        dest_bf16,
+                        dest_f32,
+                        msg_ptr,
+                        self.ctrl_latent_bf16,
+                        c.gain,
+                        c.forget,
+                        m,
+                        h,
+                        rank,
+                        out_ptr,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let (nq, nk, nv) = match lw.attn_norm {
+                GpuAttnNorm::Shared(w) => (w, w, w),
+                GpuAttnNorm::Split { q, k, v } => (q, k, v),
+            };
+            self.kernels
+                .rms_norm_f32_to_bf16(&self.stream, m_u32, self.ctrl_out_f32, nq, h, eps, self.q_src_bf16)
+                .map_err(|e| e.to_string())?;
+            self.kernels
+                .rms_norm_f32_to_bf16(
+                    &self.stream,
+                    m_u32,
+                    self.ctrl_out_f32 + slot_bytes as u64,
+                    nk,
+                    h,
+                    eps,
+                    self.k_src_bf16,
+                )
+                .map_err(|e| e.to_string())?;
+            self.kernels
+                .rms_norm_f32_to_bf16(
+                    &self.stream,
+                    m_u32,
+                    self.ctrl_out_f32 + (2 * slot_bytes) as u64,
+                    nv,
+                    h,
+                    eps,
+                    self.v_src_bf16,
+                )
+                .map_err(|e| e.to_string())?;
+        } else {
+            let slot_bytes = m_tokens * tc.hidden_size * 4;
+            match lw.attn_norm {
+                GpuAttnNorm::Shared(w) => {
+                    if use_attn_res {
+                        self.kernels
+                            .rms_norm_f32_to_bf16(
+                                &self.stream,
+                                m_u32,
+                                self.attn_res_out_f32,
+                                w,
+                                h,
+                                eps,
+                                self.q_src_bf16,
+                            )
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        self.kernels
+                            .rms_norm_bf16(&self.stream, m_u32, self.partial_buf, w, h, eps, self.q_src_bf16)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                GpuAttnNorm::Split { q, k, v } => {
+                    if use_attn_res {
+                        self.kernels
+                            .rms_norm_f32_to_bf16(
+                                &self.stream,
+                                m_u32,
+                                self.attn_res_out_f32,
+                                q,
+                                h,
+                                eps,
+                                self.q_src_bf16,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        self.kernels
+                            .rms_norm_f32_to_bf16(
+                                &self.stream,
+                                m_u32,
+                                self.attn_res_out_f32 + slot_bytes as u64,
+                                k,
+                                h,
+                                eps,
+                                self.k_src_bf16,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        self.kernels
+                            .rms_norm_f32_to_bf16(
+                                &self.stream,
+                                m_u32,
+                                self.attn_res_out_f32 + (2 * slot_bytes) as u64,
+                                v,
+                                h,
+                                eps,
+                                self.v_src_bf16,
+                            )
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        self.kernels
+                            .rms_norm_bf16(&self.stream, m_u32, self.partial_buf, q, h, eps, self.q_src_bf16)
+                            .map_err(|e| e.to_string())?;
+                        self.kernels
+                            .rms_norm_bf16(&self.stream, m_u32, self.partial_buf, k, h, eps, self.k_src_bf16)
+                            .map_err(|e| e.to_string())?;
+                        self.kernels
+                            .rms_norm_bf16(&self.stream, m_u32, self.partial_buf, v, h, eps, self.v_src_bf16)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+
+        let k_src = if !has_messages && is_local {
+            self.q_src_bf16
+        } else {
+            self.k_src_bf16
+        };
+        let v_src = if !has_messages && is_local {
+            self.q_src_bf16
+        } else {
+            self.v_src_bf16
+        };
+
+        // All eight k=2304 projections of this layer read one of three activation
+        // rows and stream ~40 MiB of weights. One launch keeps every SM busy (the
+        // tiny-N ones used to straggle) and removes 7 graph nodes per layer.
+        {
+            let k_dyn_w = match &lw.k_sconv {
+                GpuSconv::Dynamic { weight_proj, .. } => Some(*weight_proj),
+                GpuSconv::Static { .. } => None,
+            };
+            let v_dyn_w = match &lw.v_sconv {
+                GpuSconv::Dynamic { weight_proj, .. } => Some(*weight_proj),
+                GpuSconv::Static { .. } => None,
+            };
+            let dyn_rows = (tc.num_key_value_heads * tc.sconv_kernel_size) as i32;
+            if m_tokens >= 4 && m_tokens <= 8 {
+                let mut segs = GemmSegsDesc::default();
+                segs.add(lw.wq_du, self.q_bf16, q_dim, 0);
+                segs.add(lw.wr_du, self.r_bf16, r_dim, 0);
+                segs.add(lw.gate_attn, self.gate_bf16, q_dim, 0);
+                segs.add(
+                    lw.attn_sink_proj,
+                    self.sinks_bf16,
+                    tc.num_attention_heads as i32,
+                    0,
+                );
+                segs.add(lw.wk_dv, self.k_bf16, kv_dim, 1);
+                segs.add(lw.wv_dv, self.v_bf16, kv_dim, 2);
+                if let Some(kw) = k_dyn_w {
+                    segs.add(kw, self.k_dyn_bf16, dyn_rows, 1);
+                }
+                if let Some(vw) = v_dyn_w {
+                    segs.add(vw, self.v_dyn_bf16, dyn_rows, 2);
+                }
+                self.kernels
+                    .linear_seg_bf16_for_m(
+                        &self.stream,
+                        m_tokens,
+                        self.q_src_bf16,
+                        k_src,
+                        v_src,
+                        h,
+                        segs,
+                    )
+                    .map_err(|e| e.to_string())?;
+            } else {
+                self.kernels
+                    .linear_bf16_batched(&self.stream, self.q_src_bf16, lw.wq_du, m, h, q_dim, self.q_bf16)
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .linear_bf16_batched(&self.stream, self.q_src_bf16, lw.wr_du, m, h, r_dim, self.r_bf16)
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .linear_bf16_batched(&self.stream, self.q_src_bf16, lw.gate_attn, m, h, q_dim, self.gate_bf16)
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .linear_bf16_batched(
+                        &self.stream,
+                        self.q_src_bf16,
+                        lw.attn_sink_proj,
+                        m,
+                        h,
+                        tc.num_attention_heads as i32,
+                        self.sinks_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .linear_bf16_batched(&self.stream, k_src, lw.wk_dv, m, h, kv_dim, self.k_bf16)
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .linear_bf16_batched(&self.stream, v_src, lw.wv_dv, m, h, kv_dim, self.v_bf16)
+                    .map_err(|e| e.to_string())?;
+                if let Some(kw) = k_dyn_w {
+                    self.kernels
+                        .linear_bf16_batched(&self.stream, k_src, kw, m, h, dyn_rows, self.k_dyn_bf16)
+                        .map_err(|e| e.to_string())?;
+                }
+                if let Some(vw) = v_dyn_w {
+                    self.kernels
+                        .linear_bf16_batched(&self.stream, v_src, vw, m, h, dyn_rows, self.v_dyn_bf16)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        match lw.k_sconv {
+            GpuSconv::Static { weight } => {
+                let scale = (tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
+                self.kernels
+                    .sconv_static_batch(
+                        &self.stream,
+                        self.k_bf16,
+                        weight,
+                        self.k_conv_caches[eff_id],
+                        m,
+                        kv_dim,
+                        scale,
+                        self.k_conv_bf16,
+                        self.saved_k_conv[eff_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            GpuSconv::Dynamic { static_w, .. } => {
+                let scale = (2.0 * tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
+                self.kernels
+                    .sconv_dynamic_batch(
+                        &self.stream,
+                        self.k_bf16,
+                        static_w,
+                        self.k_dyn_bf16,
+                        self.k_conv_caches[eff_id],
+                        m,
+                        kv_dim,
+                        tc.head_dim as i32,
+                        scale,
+                        self.k_conv_bf16,
+                        self.saved_k_conv[eff_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        match lw.v_sconv {
+            GpuSconv::Static { weight } => {
+                let scale = (tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
+                self.kernels
+                    .sconv_static_batch(
+                        &self.stream,
+                        self.v_bf16,
+                        weight,
+                        self.v_conv_caches[eff_id],
+                        m,
+                        kv_dim,
+                        scale,
+                        self.v_conv_bf16,
+                        self.saved_v_conv[eff_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            GpuSconv::Dynamic { static_w, .. } => {
+                let scale = (2.0 * tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
+                self.kernels
+                    .sconv_dynamic_batch(
+                        &self.stream,
+                        self.v_bf16,
+                        static_w,
+                        self.v_dyn_bf16,
+                        self.v_conv_caches[eff_id],
+                        m,
+                        kv_dim,
+                        tc.head_dim as i32,
+                        scale,
+                        self.v_conv_bf16,
+                        self.saved_v_conv[eff_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+
+        let is_global = if is_local { 0 } else { 1 };
+        self.kernels
+            .qk_l2_clip_batch(
+                &self.stream,
+                m_u32,
+                self.q_bf16,
+                lw.q_l2_clip,
+                tc.num_attention_heads as i32,
+                tc.head_dim as i32,
+                tc.qk_l2_clip_threshold,
+                1e-6,
+                base_pos_ptr,
+                is_global,
+                tc.log_scaling_n_floor as i32,
+                tc.log_scaling_alpha,
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .qk_l2_clip_batch(
+                &self.stream,
+                m_u32,
+                self.k_conv_bf16,
+                0,
+                tc.num_key_value_heads as i32,
+                tc.head_dim as i32,
+                tc.qk_l2_clip_threshold,
+                1e-6,
+                base_pos_ptr,
+                0,
+                tc.log_scaling_n_floor as i32,
+                tc.log_scaling_alpha,
+            )
+            .map_err(|e| e.to_string())?;
+        if tc.use_value_norm_no_gamma {
+            self.kernels
+                .rms_norm_bf16(
+                    &self.stream,
+                    m_u32 * tc.num_key_value_heads as u32,
+                    self.v_conv_bf16,
+                    0,
+                    tc.head_dim as i32,
+                    eps,
+                    self.v_conv_bf16,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        self.kernels
+            .qk_l2_clip_batch(
+                &self.stream,
+                m_u32,
+                self.r_bf16,
+                lw.rel_l2_clip,
+                tc.num_attention_heads as i32,
+                tc.d_rel as i32,
+                tc.rel_l2_clip_threshold,
+                1e-6,
+                base_pos_ptr,
+                is_global,
+                tc.log_scaling_n_floor as i32,
+                tc.log_scaling_alpha,
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .rel_logits_proj_batch(
+                &self.stream,
+                self.r_bf16,
+                lw.rel_logits_proj,
+                m,
+                tc.num_attention_heads as i32,
+                tc.d_rel as i32,
+                tc.rel_extent as i32,
+                self.rel_bias_bf16,
+            )
+            .map_err(|e| e.to_string())?;
+
+        self.kernels
+            .kv_cache_write_batch(
+                &self.stream,
+                self.k_conv_bf16,
+                self.v_conv_bf16,
+                self.k_caches[eff_id],
+                self.v_caches[eff_id],
+                base_pos_ptr,
+                m,
+                kv_dim,
+                self.kv_caps[eff_id] as i32,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let window = if is_local {
+            tc.sliding_window_size as i32
+        } else {
+            -1
+        };
+        let attn_scale = (tc.head_dim as f32).powf(-0.5);
+        if tc.head_dim == 128
+            && tc.num_attention_heads % tc.num_key_value_heads == 0
+            && m <= 8
+        {
+            const NUM_SPLITS: i32 = 12;
+            self.kernels
+                .attention_gqa_flash_splitk(
+                    &self.stream,
+                    m,
+                    self.q_bf16,
+                    self.k_caches[eff_id],
+                    self.v_caches[eff_id],
+                    self.rel_bias_bf16,
+                    base_pos_ptr,
+                    tc.num_attention_heads as i32,
+                    tc.num_key_value_heads as i32,
+                    tc.rel_extent as i32,
+                    window,
+                    self.kv_caps[eff_id] as i32,
+                    NUM_SPLITS,
+                    attn_scale,
+                    self.attn_part_out_f32,
+                    self.attn_part_m_f32,
+                    self.attn_part_l_f32,
+                )
+                .map_err(|e| e.to_string())?;
+            self.kernels
+                .attention_gqa_splitk_reduce(
+                    &self.stream,
+                    m_u32,
+                    self.attn_part_out_f32,
+                    self.attn_part_m_f32,
+                    self.attn_part_l_f32,
+                    tc.num_attention_heads as i32,
+                    NUM_SPLITS,
+                    self.attn_out_f32,
+                    self.lse_f32,
+                )
+                .map_err(|e| e.to_string())?;
+        } else {
+            self.kernels
+                .attention_gqa_batch(
+                    &self.stream,
+                    m_u32,
+                    self.q_bf16,
+                    self.k_caches[eff_id],
+                    self.v_caches[eff_id],
+                    self.rel_bias_bf16,
+                    base_pos_ptr,
+                    tc.num_attention_heads as i32,
+                    tc.num_key_value_heads as i32,
+                    tc.head_dim as i32,
+                    tc.rel_extent as i32,
+                    window,
+                    self.kv_caps[eff_id] as i32,
+                    attn_scale,
+                    self.attn_out_f32,
+                    self.lse_f32,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+
+        self.kernels
+            .gate_sink_batch(
+                &self.stream,
+                self.attn_out_f32,
+                self.gate_bf16,
+                self.lse_f32,
+                self.sinks_bf16,
+                m,
+                tc.num_attention_heads as i32,
+                tc.head_dim as i32,
+                self.gated_bf16,
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .linear_bf16_batched(&self.stream, self.gated_bf16, lw.wo_ud, m, q_dim, h, self.attn_proj_bf16)
+            .map_err(|e| e.to_string())?;
+        self.comm
+            .all_reduce_bf16(self.attn_proj_bf16, m_tokens * tc.hidden_size, &self.stream)?;
+        let h_sconv_scale = (tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
+        self.kernels
+            .sconv_static_batch(
+                &self.stream,
+                self.attn_proj_bf16,
+                lw.attn_sconv,
+                self.attn_conv_caches[eff_id],
+                m,
+                h,
+                h_sconv_scale,
+                self.attn_sconv_bf16,
+                self.saved_attn_conv[eff_id],
+            )
+            .map_err(|e| e.to_string())?;
+
+        let is_boundary = layer_idx % tc.n_layers_per_attn_res_block == 0;
+        let mut mlp_srcs = AttnResSources { ptrs: [0; 16] };
+        for i in 0..*num_blocks {
+            mlp_srcs.ptrs[i] = self.block_slots[i];
+        }
+        mlp_srcs.ptrs[*num_blocks] = self.partial_buf;
+        let (n_mlp_srcs, addend) = if is_boundary {
+            mlp_srcs.ptrs[*num_blocks + 1] = self.attn_sconv_bf16;
+            ((*num_blocks + 2) as i32, 0u64)
+        } else {
+            ((*num_blocks + 1) as i32, self.attn_sconv_bf16)
+        };
+        self.kernels
+            .attn_res_batch(
+                &self.stream,
+                mlp_srcs,
+                n_mlp_srcs,
+                addend,
+                self.weights.mlp_queries_scaled[layer_idx],
+                1,
+                m,
+                h,
+                normalize_vals,
+                eps,
+                self.attn_res_out_f32,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mlp_src_f32 = if has_messages {
+            let core_offset = layer_idx - tc.loop_config.core_start;
+            let ctrls = lw.controllers.as_ref().unwrap();
+            let lq = self.weights.loop_queries_scaled[core_offset];
+            let mut bank_srcs = AttnResSources { ptrs: [0; 16] };
+            bank_srcs.ptrs[0] = self.bank_slots[0];
+            bank_srcs.ptrs[1] = self.bank_slots[1];
+            self.kernels
+                .attn_res_batch(&self.stream, bank_srcs, 2, 0, lq[3], 1, m, h, 1, eps, self.msg_out_f32)
+                .map_err(|e| e.to_string())?;
+            let rank = tc.loop_config.gate_rank as i32;
+            self.kernels
+                .controller_mix_norm_batch(
+                    &self.stream,
+                    m_u32,
+                    0,
+                    self.attn_res_out_f32,
+                    self.msg_out_f32,
+                    h,
+                    eps,
+                    self.ctrl_concat_bf16,
+                )
+                .map_err(|e| e.to_string())?;
+            self.kernels
+                .linear_bf16_batched(
+                    &self.stream,
+                    self.ctrl_concat_bf16,
+                    ctrls.mlp.down,
+                    m,
+                    2 * h,
+                    rank,
+                    self.ctrl_latent_bf16,
+                )
+                .map_err(|e| e.to_string())?;
+            self.kernels
+                .controller_mix_apply_batch(
+                    &self.stream,
+                    0,
+                    self.attn_res_out_f32,
+                    self.msg_out_f32,
+                    self.ctrl_latent_bf16,
+                    ctrls.mlp.gain,
+                    ctrls.mlp.forget,
+                    m,
+                    h,
+                    rank,
+                    self.ctrl_out_f32,
+                )
+                .map_err(|e| e.to_string())?;
+            self.ctrl_out_f32
+        } else {
+            self.attn_res_out_f32
+        };
+
+        self.kernels
+            .rms_norm_f32_to_bf16(&self.stream, m_u32, mlp_src_f32, lw.mlp_norm, h, eps, self.mlp_in_bf16)
+            .map_err(|e| e.to_string())?;
+
+        self.kernels
+            .linear_f32_batched(
+                &self.stream,
+                self.mlp_in_bf16,
+                lw.gate_weight,
+                m,
+                h,
+                tc.n_routed_experts as i32,
+                self.router_logits_f32,
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .moe_route_topk8_batch(
+                &self.stream,
+                m_u32,
+                self.router_logits_f32,
+                lw.gate_bias,
+                tc.n_routed_experts as i32,
+                tc.route_scale,
+                self.topk_ids_i32,
+                self.topk_weights_f32,
+            )
+            .map_err(|e| e.to_string())?;
+
+        match lw.experts {
+            GpuExperts::Nvfp4 {
+                w13_weight,
+                w13_scale,
+                w13_amax,
+                w13_outer_denom,
+                w2_weight,
+                w2_scale,
+                w2_amax,
+                w2_outer_denom,
+            } => {
+                self.kernels
+                    .moe_group_experts(
+                        &self.stream,
+                        self.topk_ids_i32,
+                        m,
+                        self.moe_unique_e,
+                        self.moe_group_counts,
+                        self.moe_group_slots,
+                        self.moe_num_unique,
+                        self.moe_tok_perm_i32,
+                        self.unique_experts_counter.as_device_ptr(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .moe_nvfp4_w13_grouped(
+                        &self.stream,
+                        self.mlp_in_bf16,
+                        w13_weight,
+                        w13_scale,
+                        w13_amax,
+                        w13_outer_denom,
+                        self.moe_unique_e,
+                        self.moe_group_counts,
+                        self.moe_group_slots,
+                        self.moe_num_unique,
+                        self.topk_weights_f32,
+                        h,
+                        tc.intermediate_size as i32,
+                        tc.mlp_gate_softcap,
+                        tc.mlp_up_softcap,
+                        self.moe_act_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .moe_nvfp4_w2_grouped(
+                        &self.stream,
+                        self.moe_act_bf16,
+                        w2_weight,
+                        w2_scale,
+                        w2_amax,
+                        w2_outer_denom,
+                        self.moe_unique_e,
+                        self.moe_group_counts,
+                        self.moe_group_slots,
+                        self.moe_num_unique,
+                        h,
+                        tc.intermediate_size as i32,
+                        self.moe_w2_part_f32,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .moe_w2_reduce(
+                        &self.stream,
+                        self.moe_w2_part_f32,
+                        self.moe_tok_perm_i32,
+                        m,
+                        h,
+                        self.mlp_proj_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            GpuExperts::Mxfp8 {
+                w13_weight,
+                w13_scale,
+                w2_weight,
+                w2_scale,
+            } => {
+                self.kernels
+                    .moe_group_experts(
+                        &self.stream,
+                        self.topk_ids_i32,
+                        m as i32,
+                        self.moe_unique_e,
+                        self.moe_group_counts,
+                        self.moe_group_slots,
+                        self.moe_num_unique,
+                        self.moe_tok_perm_i32,
+                        self.unique_experts_counter.as_device_ptr(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .moe_mxfp8_w13_grouped(
+                        &self.stream,
+                        self.mlp_in_bf16,
+                        w13_weight,
+                        w13_scale,
+                        self.moe_unique_e,
+                        self.moe_group_counts,
+                        self.moe_group_slots,
+                        self.moe_num_unique,
+                        self.topk_weights_f32,
+                        h,
+                        tc.intermediate_size as i32,
+                        tc.mlp_gate_softcap,
+                        tc.mlp_up_softcap,
+                        self.moe_act_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .moe_mxfp8_w2_grouped(
+                        &self.stream,
+                        self.moe_act_bf16,
+                        w2_weight,
+                        w2_scale,
+                        self.moe_unique_e,
+                        self.moe_group_counts,
+                        self.moe_group_slots,
+                        self.moe_num_unique,
+                        h,
+                        tc.intermediate_size as i32,
+                        self.moe_w2_part_f32,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .moe_w2_reduce(
+                        &self.stream,
+                        self.moe_w2_part_f32,
+                        self.moe_tok_perm_i32,
+                        m,
+                        h,
+                        self.mlp_proj_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+
+        self.comm
+            .all_reduce_bf16(self.mlp_proj_bf16, m_tokens * tc.hidden_size, &self.stream)?;
+        self.kernels
+            .sconv_static_batch(
+                &self.stream,
+                self.mlp_proj_bf16,
+                lw.mlp_sconv,
+                self.mlp_conv_caches[eff_id],
+                m,
+                h,
+                h_sconv_scale,
+                self.mlp_sconv_bf16,
+                self.saved_mlp_conv[eff_id],
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mh = m * h;
+        if is_boundary {
+            self.kernels
+                .copy_bf16(&self.stream, self.partial_buf, self.block_slots[*num_blocks], mh)
+                .map_err(|e| e.to_string())?;
+            *num_blocks += 1;
+            self.kernels
+                .residual_add2(
+                    &self.stream,
+                    self.attn_sconv_bf16,
+                    self.mlp_sconv_bf16,
+                    mh,
+                    self.partial_buf,
+                )
+                .map_err(|e| e.to_string())?;
+        } else {
+            self.kernels
+                .residual_add3(
+                    &self.stream,
+                    self.partial_buf,
+                    self.attn_sconv_bf16,
+                    self.mlp_sconv_bf16,
+                    mh,
+                    self.partial_buf,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+
+        Ok(())
+    }
+
+    fn enqueue_verify_block(&self, m_tokens: usize) -> Result<(), String> {
+        let tc = &self.cfg.text_config;
+        let m_u32 = m_tokens as u32;
+        let h = tc.hidden_size as i32;
+
+        self.kernels
+            .embed_lookup_batch(
+                &self.stream,
+                m_u32,
+                self.weights.embed,
+                self.weights.embed_norm,
+                self.batch_tok_ids.as_device_ptr(),
+                h,
+                tc.rms_norm_eps,
+                self.partial_buf,
+            )
+            .map_err(|e| e.to_string())?;
+
+        self.enqueue_verify_block_from_partial(m_tokens)
+    }
+
+    fn enqueue_verify_block_from_partial(&self, m_tokens: usize) -> Result<(), String> {
+        let tc = &self.cfg.text_config;
+        let m = m_tokens as i32;
+        let m_u32 = m_tokens as u32;
+        let h = tc.hidden_size as i32;
+        let mh = m * h;
+        let base_pos_ptr = self.batch_base_pos.as_device_ptr();
+
+        let mut num_blocks = 0usize;
+        let cs = tc.loop_config.core_start;
+        let ce = tc.loop_config.core_end;
+        let mut visit = 0usize;
+
+        for l in 0..cs {
+            if visit == 5 {
+                self.capture_tap(self.partial_buf, 0, m_tokens)?;
+            }
+            self.enqueue_layer_batch(l, 0, m_tokens, base_pos_ptr, &mut num_blocks, false)?;
+            visit += 1;
+        }
+
+        let prelude_num_blocks = num_blocks;
+        self.kernels
+            .copy_bf16(&self.stream, self.partial_buf, self.prelude_partial_buf, mh)
+            .map_err(|e| e.to_string())?;
+
+        for pass_idx in 0..tc.loop_config.num_passes {
+            if pass_idx > 0 {
+                self.kernels
+                    .copy_bf16(
+                        &self.stream,
+                        self.block_slots[prelude_num_blocks + 1],
+                        self.bank_slots[0],
+                        mh,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .copy_bf16(&self.stream, self.partial_buf, self.bank_slots[1], mh)
+                    .map_err(|e| e.to_string())?;
+                self.kernels
+                    .copy_bf16(&self.stream, self.prelude_partial_buf, self.partial_buf, mh)
+                    .map_err(|e| e.to_string())?;
+                num_blocks = prelude_num_blocks;
+            }
+            for l in cs..ce {
+                if visit == 23 {
+                    self.capture_tap(self.partial_buf, 1, m_tokens)?;
+                } else if visit == 41 {
+                    self.capture_tap(self.partial_buf, 2, m_tokens)?;
+                }
+                self.enqueue_layer_batch(l, pass_idx, m_tokens, base_pos_ptr, &mut num_blocks, pass_idx > 0)?;
+                visit += 1;
+            }
+        }
+
+        for l in ce..tc.num_hidden_layers {
+            self.enqueue_layer_batch(l, 0, m_tokens, base_pos_ptr, &mut num_blocks, false)?;
+        }
+
+        let mut out_srcs = AttnResSources { ptrs: [0; 16] };
+        for i in 0..num_blocks {
+            out_srcs.ptrs[i] = self.block_slots[i];
+        }
+        out_srcs.ptrs[num_blocks] = self.partial_buf;
+        self.kernels
+            .attn_res_batch(
+                &self.stream,
+                out_srcs,
+                (num_blocks + 1) as i32,
+                0,
+                self.weights.output_query_scaled,
+                1,
+                m,
+                h,
+                if tc.attn_res_normalize_values { 1 } else { 0 },
+                tc.rms_norm_eps,
+                self.attn_res_out_f32,
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .rms_norm_f32_to_bf16(
+                &self.stream,
+                m_u32,
+                self.attn_res_out_f32,
+                self.weights.norm,
+                h,
+                tc.rms_norm_eps,
+                self.final_hidden_bf16,
+            )
+            .map_err(|e| e.to_string())?;
+
+        self.capture_tap(self.final_hidden_bf16, 3, m_tokens)?;
+
+        self.kernels
+            .linear_f32_batched(
+                &self.stream,
+                self.final_hidden_bf16,
+                self.weights.unembed,
+                m,
+                h,
+                tc.vocab_size as i32,
+                self.logits_f32,
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .softcap_mask_batch(
+                &self.stream,
+                self.logits_f32,
+                m,
+                tc.vocab_size as i32,
+                tc.unpadded_vocab_size as i32,
+                tc.final_logit_softcapping,
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .argmax_rows_f32(
+                &self.stream,
+                m_u32,
+                self.logits_f32,
+                tc.vocab_size as i32,
+                self.batch_argmax_ids.as_device_ptr(),
+            )
+            .map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    /// Runs a batched M=1..8 verification pass at `self.pos` without advancing `self.pos`.
+    /// Uses CUDA Graph capture for M=8 and returns `(argmax_ids [m], taps_bf16_dev_ptr)`.
+    pub fn verify_block_argmax(&mut self, tokens: &[u32]) -> Result<(Vec<u32>, u64), String> {
+        let m_tokens = tokens.len();
+        if m_tokens == 0 || m_tokens > 8 {
+            return Err(format!("verify_block_argmax expects 1..=8 tokens, got {m_tokens}"));
+        }
+        if self.pos + m_tokens > self.max_seq_len {
+            return Err(format!(
+                "sequence length {} exceeded max_seq_len {}",
+                self.pos + m_tokens,
+                self.max_seq_len
+            ));
+        }
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        unsafe {
+            let ids = self.batch_tok_ids.as_host_slice_mut::<i32>();
+            for (i, &tok) in tokens.iter().enumerate() {
+                ids[i] = tok as i32;
+            }
+            self.batch_base_pos.as_host_slice_mut::<i32>()[0] = self.pos as i32;
+        }
+
+        if self.verify_graphs[m_tokens].is_none() {
+            let mut capture_err: Option<String> = None;
+            let graph = CudaGraphExec::capture(&self.stream, || {
+                if let Err(e) = self.enqueue_verify_block(m_tokens) {
+                    capture_err = Some(e);
+                    return Err(bare_cuda::CudaError {
+                        code: -1,
+                        name: String::from("CAPTURE_ABORT"),
+                        message: String::from("enqueue_verify_block failed"),
+                        op: "enqueue_verify_block",
+                    });
+                }
+                Ok(())
+            })
+            .map_err(|e| capture_err.unwrap_or_else(|| e.to_string()))?;
+            self.verify_graphs[m_tokens] = Some(graph);
+        }
+        self.verify_graphs[m_tokens]
+            .as_ref()
+            .unwrap()
+            .launch(&self.stream)
+            .map_err(|e| e.to_string())?;
+
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        let argmax_ids = unsafe {
+            let s = self.batch_argmax_ids.as_host_slice::<i32>();
+            s[..m_tokens].iter().map(|&v| v as u32).collect()
+        };
+        Ok((argmax_ids, self.taps_bf16))
+    }
+
+    /// Multimodal batched chunk forward: replaces `embed_overrides` `(slot_in_chunk, gpu_bf16_ptr)`
+    /// in `partial_buf` before running all 48 effective passes.
+    pub fn verify_block_argmax_with_embeds(
+        &mut self,
+        tokens: &[u32],
+        embed_overrides: &[(usize, u64)],
+    ) -> Result<(Vec<u32>, u64), String> {
+        let m_tokens = tokens.len();
+        if m_tokens == 0 || m_tokens > 8 {
+            return Err(format!("verify_block_argmax_with_embeds expects 1..=8 tokens, got {m_tokens}"));
+        }
+        if self.pos + m_tokens > self.max_seq_len {
+            return Err(format!(
+                "sequence length {} exceeded max_seq_len {}",
+                self.pos + m_tokens,
+                self.max_seq_len
+            ));
+        }
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        unsafe {
+            let ids = self.batch_tok_ids.as_host_slice_mut::<i32>();
+            for (i, &tok) in tokens.iter().enumerate() {
+                ids[i] = tok as i32;
+            }
+            self.batch_base_pos.as_host_slice_mut::<i32>()[0] = self.pos as i32;
+        }
+        let h = self.cfg.text_config.hidden_size as i32;
+        self.kernels
+            .embed_lookup_batch(
+                &self.stream,
+                m_tokens as u32,
+                self.weights.embed,
+                self.weights.embed_norm,
+                self.batch_tok_ids.as_device_ptr(),
+                h,
+                self.cfg.text_config.rms_norm_eps,
+                self.partial_buf,
+            )
+            .map_err(|e| e.to_string())?;
+        for &(slot, src_ptr) in embed_overrides {
+            self.kernels
+                .copy_bf16(
+                    &self.stream,
+                    src_ptr,
+                    self.partial_buf + (slot * h as usize * 2) as u64,
+                    h,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        self.enqueue_verify_block_from_partial(m_tokens)?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        let argmax_ids = unsafe {
+            let s = self.batch_argmax_ids.as_host_slice::<i32>();
+            s[..m_tokens].iter().map(|&v| v as u32).collect()
+        };
+        Ok((argmax_ids, self.taps_bf16))
+    }
+
+    /// Chunked prefill (chunks of 8) supporting optional visual embedding spans `(start_tok_idx, gpu_ptr, count)`.
+    pub fn prefill_chunked(
+        &mut self,
+        tokens: &[u32],
+        visual_spans: &[(usize, u64, usize)],
+        mut on_chunk: impl FnMut(&InklingEngine, usize, u64, usize) -> Result<(), String>,
+    ) -> Result<u32, String> {
+        if tokens.is_empty() {
+            return Err(String::from("prefill_chunked: empty tokens"));
+        }
+        let h_bytes = self.cfg.text_config.hidden_size * 2;
+        let mut last_tok = 0u32;
+        let mut offset = 0usize;
+        for chunk in tokens.chunks(8) {
+            let base_pos = self.pos;
+            let mut overrides = Vec::new();
+            for (slot, _) in chunk.iter().enumerate() {
+                let tok_idx = offset + slot;
+                for &(vis_start, vis_ptr, vis_len) in visual_spans {
+                    if tok_idx >= vis_start && tok_idx < vis_start + vis_len {
+                        let row_off = (tok_idx - vis_start) * h_bytes;
+                        overrides.push((slot, vis_ptr + row_off as u64));
+                    }
+                }
+            }
+            let (argmax_ids, taps) = if overrides.is_empty() {
+                self.verify_block_argmax(chunk)?
+            } else {
+                self.verify_block_argmax_with_embeds(chunk, &overrides)?
+            };
+            self.commit_verified(chunk.len())?;
+            on_chunk(self, base_pos, taps, chunk.len())?;
+            last_tok = *argmax_ids.last().unwrap();
+            offset += chunk.len();
+        }
+        Ok(last_tok)
+    }
+
+    pub fn commit_verified(&mut self, accepted_len: usize) -> Result<(), String> {
+        if accepted_len == 0 || accepted_len > 8 {
+            return Err(format!("invalid accepted_len {accepted_len}"));
+        }
+        let tc = &self.cfg.text_config;
+        let kv_elems = 3 * tc.num_key_value_heads * tc.head_dim;
+        let h_elems = 3 * tc.hidden_size;
+        let slot = accepted_len - 1;
+
+        for i in 0..tc.effective_num_layers() {
+            self.kernels
+                .copy_bf16(
+                    &self.stream,
+                    self.saved_k_conv[i] + (slot * kv_elems * 2) as u64,
+                    self.k_conv_caches[i],
+                    kv_elems as i32,
+                )
+                .map_err(|e| e.to_string())?;
+            self.kernels
+                .copy_bf16(
+                    &self.stream,
+                    self.saved_v_conv[i] + (slot * kv_elems * 2) as u64,
+                    self.v_conv_caches[i],
+                    kv_elems as i32,
+                )
+                .map_err(|e| e.to_string())?;
+            self.kernels
+                .copy_bf16(
+                    &self.stream,
+                    self.saved_attn_conv[i] + (slot * h_elems * 2) as u64,
+                    self.attn_conv_caches[i],
+                    h_elems as i32,
+                )
+                .map_err(|e| e.to_string())?;
+            self.kernels
+                .copy_bf16(
+                    &self.stream,
+                    self.saved_mlp_conv[i] + (slot * h_elems * 2) as u64,
+                    self.mlp_conv_caches[i],
+                    h_elems as i32,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        self.pos += accepted_len;
+        Ok(())
+    }
+
+    pub fn reset_unique_experts_counter(&mut self) {
+        unsafe {
+            self.unique_experts_counter.as_host_slice_mut::<i32>()[0] = 0;
+        }
+    }
+
+    pub fn unique_experts_total(&self) -> u64 {
+        unsafe { self.unique_experts_counter.as_host_slice::<i32>()[0].max(0) as u64 }
+    }
+}
+
+pub fn argmax_f32(xs: &[f32]) -> usize {
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &v) in xs.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+    best_idx
+}

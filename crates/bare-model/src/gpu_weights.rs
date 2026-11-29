@@ -1,0 +1,375 @@
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use bare_cuda::{CudaStream, DeviceBuffer};
+use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
+use bare_runtime::mem_guard::MemoryGuard;
+
+use crate::config::InklingModelConfig;
+use crate::safetensors::{SafetensorsArchive, TensorView};
+use crate::weights::{
+    AttnNormWeights, ExpertWeights, InklingTextWeights, LayerControllers, SconvWeights,
+};
+
+#[derive(Clone, Copy)]
+pub enum GpuSconv {
+    Static { weight: u64 },
+    Dynamic { static_w: u64, weight_proj: u64 },
+}
+
+#[derive(Clone, Copy)]
+pub enum GpuAttnNorm {
+    Shared(u64),
+    Split { q: u64, k: u64, v: u64 },
+}
+
+#[derive(Clone, Copy)]
+pub struct GpuController {
+    pub down: u64,
+    pub gain: u64,
+    pub forget: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct GpuLayerControllers {
+    pub attn: GpuController,
+    pub mlp: GpuController,
+    pub k: GpuController,
+    pub v: GpuController,
+}
+
+#[derive(Clone, Copy)]
+pub enum GpuExperts {
+    Nvfp4 {
+        w13_weight: u64,
+        w13_scale: u64,
+        w13_amax: u64,
+        w13_outer_denom: u64,
+        w2_weight: u64,
+        w2_scale: u64,
+        w2_amax: u64,
+        w2_outer_denom: u64,
+    },
+    Mxfp8 {
+        w13_weight: u64,
+        w13_scale: u64,
+        w2_weight: u64,
+        w2_scale: u64,
+    },
+}
+
+pub struct GpuLayerWeights {
+    pub attn_norm: GpuAttnNorm,
+    pub attn_sconv: u64,
+    pub wq_du: u64,
+    pub wk_dv: u64,
+    pub wv_dv: u64,
+    pub wr_du: u64,
+    pub wo_ud: u64,
+    pub gate_attn: u64,
+    pub attn_sink_proj: u64,
+    pub k_sconv: GpuSconv,
+    pub v_sconv: GpuSconv,
+    pub q_l2_clip: u64,
+    pub rel_l2_clip: u64,
+    pub rel_logits_proj: u64,
+    pub mlp_norm: u64,
+    pub mlp_sconv: u64,
+    pub gate_weight: u64,
+    pub gate_bias: u64,
+    pub experts: GpuExperts,
+    pub controllers: Option<GpuLayerControllers>,
+}
+
+pub struct GpuWeightStore {
+    _arena: UnifiedArena,
+    _scaled_queries_buf: DeviceBuffer,
+    pub load_mode: &'static str,
+    pub embed: u64,
+    pub embed_norm: u64,
+    pub norm: u64,
+    pub unembed: u64,
+    pub layers: Vec<GpuLayerWeights>,
+    pub attn_queries_scaled: Vec<u64>,
+    pub mlp_queries_scaled: Vec<u64>,
+    pub output_query_scaled: u64,
+    pub loop_queries_scaled: Vec<[u64; 4]>,
+}
+
+fn view_to_f32_slice(v: TensorView<'_>) -> &[f32] {
+    unsafe { std::slice::from_raw_parts(v.data.as_ptr() as *const f32, v.data.len() / 4) }
+}
+
+fn read_exact_at(file: &File, mut dst: &mut [u8], mut offset: u64) -> Result<(), String> {
+    while !dst.is_empty() {
+        let n = file
+            .read_at(dst, offset)
+            .map_err(|e| format!("pread failed at offset {offset}: {e}"))?;
+        if n == 0 {
+            return Err(format!("unexpected EOF during pread at offset {offset}"));
+        }
+        dst = &mut dst[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+impl GpuWeightStore {
+    pub fn load(
+        archive: &SafetensorsArchive,
+        weights: &InklingTextWeights<'_>,
+        cfg: &InklingModelConfig,
+        guard: &MemoryGuard,
+        _stream: &CudaStream,
+    ) -> Result<Self, String> {
+        let cap = weights.total_bytes + weights.tensor_count * DEFAULT_ARENA_ALIGN + 4096;
+        let mut arena = UnifiedArena::allocate_device(cap, guard).map_err(|e| e.to_string())?;
+
+        const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+        let mut copy_tasks: Vec<(u64, u64, usize)> = Vec::with_capacity(weights.tensor_count * 2);
+
+        let mut plan_view = |view: TensorView<'_>| -> Result<u64, String> {
+            let len = view.data.len();
+            let slice = arena
+                .alloc_aligned(len, DEFAULT_ARENA_ALIGN)
+                .map_err(|e| e.to_string())?;
+            let src_off = archive.tensor_file_offset(&view);
+            let mut cur = 0usize;
+            while cur < len {
+                let take = (len - cur).min(CHUNK_SIZE);
+                copy_tasks.push((src_off + cur as u64, slice.device_ptr + cur as u64, take));
+                cur += take;
+            }
+            Ok(slice.device_ptr)
+        };
+
+        let embed = plan_view(weights.embed)?;
+        let embed_norm = plan_view(weights.embed_norm)?;
+        let norm = plan_view(weights.norm)?;
+        let unembed = plan_view(weights.unembed)?;
+
+        let mut layers = Vec::with_capacity(weights.layers.len());
+        for l in &weights.layers {
+            let attn_norm = match l.attn_norm {
+                AttnNormWeights::Shared(w) => GpuAttnNorm::Shared(plan_view(w)?),
+                AttnNormWeights::Split { q, k, v } => GpuAttnNorm::Split {
+                    q: plan_view(q)?,
+                    k: plan_view(k)?,
+                    v: plan_view(v)?,
+                },
+            };
+            let k_sconv = match l.k_sconv {
+                SconvWeights::Static { weight } => GpuSconv::Static {
+                    weight: plan_view(weight)?,
+                },
+                SconvWeights::Dynamic {
+                    static_w,
+                    weight_proj,
+                } => GpuSconv::Dynamic {
+                    static_w: plan_view(static_w)?,
+                    weight_proj: plan_view(weight_proj)?,
+                },
+            };
+            let v_sconv = match l.v_sconv {
+                SconvWeights::Static { weight } => GpuSconv::Static {
+                    weight: plan_view(weight)?,
+                },
+                SconvWeights::Dynamic {
+                    static_w,
+                    weight_proj,
+                } => GpuSconv::Dynamic {
+                    static_w: plan_view(static_w)?,
+                    weight_proj: plan_view(weight_proj)?,
+                },
+            };
+            let experts = match l.experts {
+                ExpertWeights::Nvfp4 {
+                    w13_weight,
+                    w13_scale,
+                    w13_amax,
+                    w13_outer_scale_denom,
+                    w2_weight,
+                    w2_scale,
+                    w2_amax,
+                    w2_outer_scale_denom,
+                } => GpuExperts::Nvfp4 {
+                    w13_weight: plan_view(w13_weight)?,
+                    w13_scale: plan_view(w13_scale)?,
+                    w13_amax: plan_view(w13_amax)?,
+                    w13_outer_denom: plan_view(w13_outer_scale_denom)?,
+                    w2_weight: plan_view(w2_weight)?,
+                    w2_scale: plan_view(w2_scale)?,
+                    w2_amax: plan_view(w2_amax)?,
+                    w2_outer_denom: plan_view(w2_outer_scale_denom)?,
+                },
+                ExpertWeights::Mxfp8 {
+                    w13_weight,
+                    w13_scale,
+                    w2_weight,
+                    w2_scale,
+                } => GpuExperts::Mxfp8 {
+                    w13_weight: plan_view(w13_weight)?,
+                    w13_scale: plan_view(w13_scale)?,
+                    w2_weight: plan_view(w2_weight)?,
+                    w2_scale: plan_view(w2_scale)?,
+                },
+            };
+            let controllers = if let Some(LayerControllers {
+                attn,
+                mlp,
+                k,
+                v,
+            }) = l.controllers
+            {
+                Some(GpuLayerControllers {
+                    attn: GpuController {
+                        down: plan_view(attn.down_weight)?,
+                        gain: plan_view(attn.gain_weight)?,
+                        forget: plan_view(attn.forget_weight)?,
+                    },
+                    mlp: GpuController {
+                        down: plan_view(mlp.down_weight)?,
+                        gain: plan_view(mlp.gain_weight)?,
+                        forget: plan_view(mlp.forget_weight)?,
+                    },
+                    k: GpuController {
+                        down: plan_view(k.down_weight)?,
+                        gain: plan_view(k.gain_weight)?,
+                        forget: plan_view(k.forget_weight)?,
+                    },
+                    v: GpuController {
+                        down: plan_view(v.down_weight)?,
+                        gain: plan_view(v.gain_weight)?,
+                        forget: plan_view(v.forget_weight)?,
+                    },
+                })
+            } else {
+                None
+            };
+
+            layers.push(GpuLayerWeights {
+                attn_norm,
+                attn_sconv: plan_view(l.attn_sconv)?,
+                wq_du: plan_view(l.wq_du)?,
+                wk_dv: plan_view(l.wk_dv)?,
+                wv_dv: plan_view(l.wv_dv)?,
+                wr_du: plan_view(l.wr_du)?,
+                wo_ud: plan_view(l.wo_ud)?,
+                gate_attn: plan_view(l.gate_attn)?,
+                attn_sink_proj: plan_view(l.attn_sink_proj)?,
+                k_sconv,
+                v_sconv,
+                q_l2_clip: plan_view(l.q_l2_clip)?,
+                rel_l2_clip: plan_view(l.rel_l2_clip)?,
+                rel_logits_proj: plan_view(l.rel_logits_proj)?,
+                mlp_norm: plan_view(l.mlp_norm)?,
+                mlp_sconv: plan_view(l.mlp_sconv)?,
+                gate_weight: plan_view(l.gate_weight)?,
+                gate_bias: match l.gate_bias {
+                    Some(b) => plan_view(b)?,
+                    None => 0,
+                },
+                experts,
+                controllers,
+            });
+        }
+
+        // Execute parallel pread across 8 worker threads
+        let file_path = archive.file_path();
+        let ctx = bare_cuda::current_context_raw().map_err(|e| e.to_string())? as usize;
+        let next_task = AtomicUsize::new(0);
+        let n_threads = 8usize;
+        let results: Vec<Result<(), String>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(n_threads);
+            for _ in 0..n_threads {
+                handles.push(s.spawn(|| -> Result<(), String> {
+                    let f = File::open(file_path)
+                        .map_err(|e| format!("failed to open {}: {e}", file_path.display()))?;
+                    bare_cuda::set_current_context_raw(ctx as *mut _).map_err(|e| e.to_string())?;
+                    let mut stage: Vec<u8> = Vec::with_capacity(1024 * 1024);
+                    loop {
+                        let idx = next_task.fetch_add(1, Ordering::Relaxed);
+                        if idx >= copy_tasks.len() {
+                            break;
+                        }
+                        let (src_off, dst_ptr, len) = copy_tasks[idx];
+                        stage.resize(len, 0);
+                        read_exact_at(&f, &mut stage, src_off)?;
+                        bare_cuda::copy_to_device_sync(dst_ptr, &stage)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for r in results {
+            r?;
+        }
+
+        // Pre-scale attn_res and loop queries in F32 by H^-0.5
+        let h = cfg.text_config.hidden_size;
+        let inv_sqrt_h = (h as f32).powf(-0.5);
+        let core_len = cfg.text_config.loop_config.core_end - cfg.text_config.loop_config.core_start;
+
+        let total_attn_q_elems: usize = weights.attn_res.attn_queries.iter().map(|q| q.numel()).sum();
+        let total_mlp_q_elems: usize = weights.attn_res.mlp_queries.iter().map(|q| q.numel()).sum();
+        let total_out_q_elems = weights.attn_res.output_query.numel();
+        let total_loop_q_elems = core_len * 4 * h;
+        let total_q_floats =
+            total_attn_q_elems + total_mlp_q_elems + total_out_q_elems + total_loop_q_elems;
+
+        let mut scaled_queries_buf =
+            DeviceBuffer::alloc_managed(total_q_floats * std::mem::size_of::<f32>())
+                .map_err(|e| e.to_string())?;
+        let base_ptr = scaled_queries_buf.as_device_ptr();
+        let dst = unsafe { scaled_queries_buf.as_host_slice_mut::<f32>() };
+        let mut cursor = 0usize;
+
+        let mut push_scaled = |src: &[f32]| -> u64 {
+            let ptr = base_ptr + (cursor * 4) as u64;
+            for &v in src {
+                dst[cursor] = v * inv_sqrt_h;
+                cursor += 1;
+            }
+            ptr
+        };
+
+        let mut attn_queries_scaled = Vec::with_capacity(weights.attn_res.attn_queries.len());
+        for q in &weights.attn_res.attn_queries {
+            attn_queries_scaled.push(push_scaled(view_to_f32_slice(*q)));
+        }
+        let mut mlp_queries_scaled = Vec::with_capacity(weights.attn_res.mlp_queries.len());
+        for q in &weights.attn_res.mlp_queries {
+            mlp_queries_scaled.push(push_scaled(view_to_f32_slice(*q)));
+        }
+        let output_query_scaled = push_scaled(view_to_f32_slice(weights.attn_res.output_query));
+
+        let loop_q = view_to_f32_slice(weights.middle_cycle_cross_pass_queries);
+        let loop_kv_q = view_to_f32_slice(weights.middle_cycle_cross_pass_kv_queries);
+        let mut loop_queries_scaled = Vec::with_capacity(core_len);
+        for c in 0..core_len {
+            let p_attn = push_scaled(&loop_q[(2 * c) * h..(2 * c + 1) * h]);
+            let p_k = push_scaled(&loop_kv_q[(2 * c) * h..(2 * c + 1) * h]);
+            let p_v = push_scaled(&loop_kv_q[(2 * c + 1) * h..(2 * c + 2) * h]);
+            let p_mlp = push_scaled(&loop_q[(2 * c + 1) * h..(2 * c + 2) * h]);
+            loop_queries_scaled.push([p_attn, p_k, p_v, p_mlp]);
+        }
+
+        Ok(Self {
+            _arena: arena,
+            _scaled_queries_buf: scaled_queries_buf,
+            load_mode: "parallel_pread",
+            embed,
+            embed_norm,
+            norm,
+            unembed,
+            layers,
+            attn_queries_scaled,
+            mlp_queries_scaled,
+            output_query_scaled,
+            loop_queries_scaled,
+        })
+    }
+}

@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bare-cuda",
+    "crates/bare-runtime",
+    "crates/bare-model",
+    "crates/bare-server",
+    "crates/bare-cli",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

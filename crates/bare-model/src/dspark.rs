@@ -1,0 +1,946 @@
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::time::Instant;
+
+use bare_cuda::dspark_kernels::DsparkKernels;
+use bare_cuda::DeviceBuffer;
+use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
+use bare_runtime::mem_guard::MemoryGuard;
+
+use crate::config::MtpConfig;
+use crate::engine::InklingEngine;
+use crate::safetensors::{SafetensorsArchive, TensorView};
+use crate::weights::DsparkWeights;
+
+struct GpuDsparkLayer {
+    dflare_norm: u64,
+    input_layernorm: u64,
+    post_attention_layernorm: u64,
+    q_proj: u64,
+    k_proj: u64,
+    k_proj_ctx: u64,
+    v_proj: u64,
+    v_proj_ctx: u64,
+    o_proj: u64,
+    q_norm: u64,
+    k_norm: u64,
+    k_norm_ctx: u64,
+    gate_proj: u64,
+    up_proj: u64,
+    down_proj: u64,
+}
+
+pub struct SpecGenOutput {
+    pub token_ids: Vec<u32>,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub decode_tok_s: f64,
+    pub steps: usize,
+    pub draft_steps: usize,
+    pub mean_accept_len: f64,
+    pub accept_rate_pct: f64,
+    pub mean_tpot_ms: f64,
+    pub median_tpot_ms: f64,
+    pub mean_unique_experts_per_layer: f64,
+    pub draft_ms: f64,
+    pub verify_ms: f64,
+    pub commit_ms: f64,
+}
+
+pub struct DsparkEngine {
+    cfg: MtpConfig,
+    vocab_size: usize,
+    unpadded_vocab_size: usize,
+    dk: DsparkKernels,
+    _arena: UnifiedArena,
+    _alpha_buf: DeviceBuffer,
+    anchor_tok_buf: DeviceBuffer,
+    draft_toks_buf: DeviceBuffer,
+
+    // Weights on GPU
+    mask_embed: u64,
+    norm: u64,
+    layers: Vec<GpuDsparkLayer>,
+    markov_dflare_norm: u64,
+    rnn_proj_w: u64,
+    rnn_proj_b: u64,
+    markov_w1: u64,
+    fold_w: u64,
+    fold_b: u64,
+    fuse_alphas: Vec<u64>, // 4 pointers of [4] F32 (layers 0..2 + markov_head)
+
+    // Context KV caches [3][max_seq_len, kv_dim] BF16
+    k_ctx_caches: Vec<u64>,
+    v_ctx_caches: Vec<u64>,
+    f_rnn: u64,
+    rnn_state_a: u64,
+    rnn_state_b: u64,
+    rnn_latent: u64,
+    rnn_concat_bf16: u64,
+    rnn_proj_out_bf16: u64,
+
+    // Scratch buffers for block_size=8
+    ctx_mixed: u64,
+    ctx_k: u64,
+    ctx_v: u64,
+    blk_hidden: u64,
+    blk_residual: u64,
+    blk_normed: u64,
+    blk_q: u64,
+    blk_k: u64,
+    blk_v: u64,
+    blk_attn_out: u64,
+    blk_attn_part_out: u64,
+    blk_attn_part_m: u64,
+    blk_attn_part_l: u64,
+    blk_o: u64,
+    blk_gate: u64,
+    blk_up: u64,
+    blk_mlp: u64,
+    base_logits_f32: u64,
+    step_logits_f32: u64,
+}
+
+fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+fn read_exact_at(file: &File, mut dst: &mut [u8], mut offset: u64) -> Result<(), String> {
+    while !dst.is_empty() {
+        let n = file
+            .read_at(dst, offset)
+            .map_err(|e| format!("dspark pread failed at {offset}: {e}"))?;
+        if n == 0 {
+            return Err(String::from("unexpected EOF in dspark pread"));
+        }
+        dst = &mut dst[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+impl DsparkEngine {
+    pub fn load(
+        archive: &SafetensorsArchive,
+        weights: &DsparkWeights<'_>,
+        engine: &InklingEngine,
+        guard: &MemoryGuard,
+        max_seq_len: usize,
+    ) -> Result<Self, String> {
+        engine.ctx().set_current().map_err(|e| e.to_string())?;
+        let tc = &engine.config().text_config;
+        let cfg = engine.config().mtp_config.clone();
+        let dk = DsparkKernels::load().map_err(|e| e.to_string())?;
+
+        let h = cfg.hidden_size;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let inter = cfg.intermediate_size;
+        let vocab = tc.vocab_size;
+        let mr = cfg.markov_rank;
+        let blk = cfg.block_size;
+
+        let fold_w_bytes = vocab * mr * 2;
+        let fold_b_bytes = vocab * 4;
+        let kv_bytes = cfg.num_hidden_layers * 2 * max_seq_len * kv_dim * 2;
+        let logits_bytes = blk * vocab * 4;
+        let scratch_bytes = 32 * 1024 * 1024;
+        let arena_bytes = weights.total_bytes
+            + fold_w_bytes
+            + fold_b_bytes
+            + kv_bytes
+            + logits_bytes
+            + scratch_bytes
+            + weights.tensor_count * DEFAULT_ARENA_ALIGN;
+
+        let mut arena =
+            UnifiedArena::allocate_device(arena_bytes, guard).map_err(|e| e.to_string())?;
+        let file = File::open(archive.file_path())
+            .map_err(|e| format!("failed to open {}: {e}", archive.file_path().display()))?;
+        let mut stage: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024);
+
+        let mut load_view = |view: TensorView<'_>| -> Result<u64, String> {
+            let s = arena
+                .alloc_aligned(view.data.len(), DEFAULT_ARENA_ALIGN)
+                .map_err(|e| e.to_string())?;
+            let off = archive.tensor_file_offset(&view);
+            stage.resize(view.data.len(), 0);
+            read_exact_at(&file, &mut stage, off)?;
+            bare_cuda::copy_to_device_sync(s.device_ptr, &stage).map_err(|e| e.to_string())?;
+            Ok(s.device_ptr)
+        };
+
+        let mask_embed = load_view(weights.mask_embed)?;
+        let norm = load_view(weights.norm)?;
+        let mut layers = Vec::with_capacity(weights.layers.len());
+        for l in &weights.layers {
+            layers.push(GpuDsparkLayer {
+                dflare_norm: load_view(l.dflare_norm)?,
+                input_layernorm: load_view(l.input_layernorm)?,
+                post_attention_layernorm: load_view(l.post_attention_layernorm)?,
+                q_proj: load_view(l.q_proj)?,
+                k_proj: load_view(l.k_proj)?,
+                k_proj_ctx: load_view(l.k_proj_ctx)?,
+                v_proj: load_view(l.v_proj)?,
+                v_proj_ctx: load_view(l.v_proj_ctx)?,
+                o_proj: load_view(l.o_proj)?,
+                q_norm: load_view(l.q_norm)?,
+                k_norm: load_view(l.k_norm)?,
+                k_norm_ctx: load_view(l.k_norm_ctx)?,
+                gate_proj: load_view(l.gate_proj)?,
+                up_proj: load_view(l.up_proj)?,
+                down_proj: load_view(l.down_proj)?,
+            });
+        }
+        let markov_dflare_norm = load_view(weights.markov_head.dflare_norm)?;
+        let rnn_proj_w = load_view(weights.markov_head.rnn_proj_weight)?;
+        let rnn_proj_b = load_view(weights.markov_head.rnn_proj_bias)?;
+        let hidden_out_w = load_view(weights.markov_head.hidden_out_weight)?;
+        let hidden_out_b = load_view(weights.markov_head.hidden_out_bias)?;
+        let markov_w1 = load_view(weights.markov_head.markov_w1)?;
+
+        // Softmax fuse_weight [4, 4] BF16 -> F32
+        let fw_u16 = unsafe {
+            std::slice::from_raw_parts(
+                weights.fuse_weight.data.as_ptr() as *const u16,
+                weights.fuse_weight.numel(),
+            )
+        };
+        let mut alpha_buf =
+            DeviceBuffer::alloc_managed(16 * std::mem::size_of::<f32>()).map_err(|e| e.to_string())?;
+        let alpha_dst = unsafe { alpha_buf.as_host_slice_mut::<f32>() };
+        for row in 0..4 {
+            let mut mx = f32::NEG_INFINITY;
+            for c in 0..4 {
+                mx = mx.max(bf16_to_f32(fw_u16[row * 4 + c]));
+            }
+            let mut sum = 0.0f32;
+            for c in 0..4 {
+                let e = (bf16_to_f32(fw_u16[row * 4 + c]) - mx).exp();
+                alpha_dst[row * 4 + c] = e;
+                sum += e;
+            }
+            for c in 0..4 {
+                alpha_dst[row * 4 + c] /= sum;
+            }
+        }
+        let fuse_alphas = (0..4)
+            .map(|r| alpha_buf.as_device_ptr() + (r * 4 * 4) as u64)
+            .collect();
+
+        let mut alloc = |bytes: usize| -> Result<u64, String> {
+            let s = arena
+                .alloc_aligned(bytes.max(16), DEFAULT_ARENA_ALIGN)
+                .map_err(|e| e.to_string())?;
+            Ok(s.device_ptr)
+        };
+
+        let fold_w = alloc(fold_w_bytes)?;
+        let fold_b = alloc(fold_b_bytes)?;
+
+        // Precompute fold_w = unembed @ hidden_out_w, fold_b = unembed @ hidden_out_b
+        dk.fold_precompute(
+            engine.stream(),
+            engine.unembed_ptr(),
+            hidden_out_w,
+            vocab as i32,
+            h as i32,
+            mr as i32,
+            fold_w,
+        )
+        .map_err(|e| e.to_string())?;
+        engine
+            .inkling_kernels()
+            .linear_f32(
+                engine.stream(),
+                hidden_out_b,
+                engine.unembed_ptr(),
+                h as i32,
+                vocab as i32,
+                fold_b,
+            )
+            .map_err(|e| e.to_string())?;
+        engine.stream().synchronize().map_err(|e| e.to_string())?;
+
+        let mut k_ctx_caches = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut v_ctx_caches = Vec::with_capacity(cfg.num_hidden_layers);
+        for _ in 0..cfg.num_hidden_layers {
+            k_ctx_caches.push(alloc(max_seq_len * kv_dim * 2)?);
+            v_ctx_caches.push(alloc(max_seq_len * kv_dim * 2)?);
+        }
+
+        let f_rnn = alloc(h * 2)?;
+        let rnn_state_a = alloc(mr * 2)?;
+        let rnn_state_b = alloc(mr * 2)?;
+        let rnn_latent = alloc(mr * 2)?;
+        let rnn_concat_bf16 = alloc((2 * mr + 2 * h) * 2)?;
+        let rnn_proj_out_bf16 = alloc(3 * mr * 2)?;
+        let ctx_mixed = alloc(blk * h * 2)?;
+        let ctx_k = alloc(blk * kv_dim * 2)?;
+        let ctx_v = alloc(blk * kv_dim * 2)?;
+        let blk_hidden = alloc(blk * h * 2)?;
+        let blk_residual = alloc(blk * h * 2)?;
+        let blk_normed = alloc(blk * h * 2)?;
+        let blk_q = alloc(blk * q_dim * 2)?;
+        let blk_k = alloc(blk * kv_dim * 2)?;
+        let blk_v = alloc(blk * kv_dim * 2)?;
+        let blk_attn_out = alloc(blk * q_dim * 2)?;
+        let blk_attn_part_out = alloc(blk * cfg.num_attention_heads * 8 * cfg.head_dim * 4)?;
+        let blk_attn_part_m = alloc(blk * cfg.num_attention_heads * 8 * 4)?;
+        let blk_attn_part_l = alloc(blk * cfg.num_attention_heads * 8 * 4)?;
+        let blk_o = alloc(blk * h * 2)?;
+        let blk_gate = alloc(blk * inter * 2)?;
+        let blk_up = alloc(blk * inter * 2)?;
+        let blk_mlp = alloc(blk * h * 2)?;
+        let base_logits_f32 = alloc(blk * vocab * 4)?;
+        let step_logits_f32 = alloc(vocab * 4)?;
+
+        let anchor_tok_buf = DeviceBuffer::alloc_managed(4).map_err(|e| e.to_string())?;
+        let draft_toks_buf = DeviceBuffer::alloc_managed(blk * 4).map_err(|e| e.to_string())?;
+
+        Ok(Self {
+            cfg,
+            vocab_size: vocab,
+            unpadded_vocab_size: tc.unpadded_vocab_size,
+            dk,
+            _arena: arena,
+            _alpha_buf: alpha_buf,
+            anchor_tok_buf,
+            draft_toks_buf,
+            mask_embed,
+            norm,
+            layers,
+            markov_dflare_norm,
+            rnn_proj_w,
+            rnn_proj_b,
+            markov_w1,
+            fold_w,
+            fold_b,
+            fuse_alphas,
+            k_ctx_caches,
+            v_ctx_caches,
+            f_rnn,
+            rnn_state_a,
+            rnn_state_b,
+            rnn_latent,
+            rnn_concat_bf16,
+            rnn_proj_out_bf16,
+            ctx_mixed,
+            ctx_k,
+            ctx_v,
+            blk_hidden,
+            blk_residual,
+            blk_normed,
+            blk_q,
+            blk_k,
+            blk_v,
+            blk_attn_out,
+            blk_attn_part_out,
+            blk_attn_part_m,
+            blk_attn_part_l,
+            blk_o,
+            blk_gate,
+            blk_up,
+            blk_mlp,
+            base_logits_f32,
+            step_logits_f32,
+        })
+    }
+
+    pub fn commit_context(
+        &mut self,
+        engine: &InklingEngine,
+        taps_bf16: u64,
+        start_pos: usize,
+        count: usize,
+    ) -> Result<(), String> {
+        let stream = engine.stream();
+        let ik = engine.inkling_kernels();
+        let h = self.cfg.hidden_size as i32;
+        let kv_dim = (self.cfg.num_key_value_heads * self.cfg.head_dim) as i32;
+        let eps = self.cfg.rms_norm_eps;
+        let m = count as i32;
+        let m_u32 = count as u32;
+
+        for (i, l) in self.layers.iter().enumerate() {
+            self.dk
+                .mix_rmsnorm(stream, m_u32, taps_bf16, self.fuse_alphas[i], l.dflare_norm, h, eps, self.ctx_mixed)
+                .map_err(|e| e.to_string())?;
+            ik.linear_bf16_batched(stream, self.ctx_mixed, l.k_proj_ctx, m, h, kv_dim, self.ctx_k)
+                .map_err(|e| e.to_string())?;
+            ik.linear_bf16_batched(stream, self.ctx_mixed, l.v_proj_ctx, m, h, kv_dim, self.ctx_v)
+                .map_err(|e| e.to_string())?;
+            ik.rms_norm_bf16(
+                stream,
+                m_u32 * self.cfg.num_key_value_heads as u32,
+                self.ctx_k,
+                l.k_norm_ctx,
+                self.cfg.head_dim as i32,
+                eps,
+                self.ctx_k,
+            )
+            .map_err(|e| e.to_string())?;
+            self.dk
+                .rope_neox(
+                    stream,
+                    self.ctx_k,
+                    start_pos as i32,
+                    m,
+                    self.cfg.num_key_value_heads as i32,
+                    self.cfg.head_dim as i32,
+                    self.cfg.rope_theta,
+                )
+                .map_err(|e| e.to_string())?;
+            unsafe {
+                self.anchor_tok_buf.as_host_slice_mut::<i32>()[0] = start_pos as i32;
+            }
+            ik.kv_cache_write_batch(
+                stream,
+                self.ctx_k,
+                self.ctx_v,
+                self.k_ctx_caches[i],
+                self.v_ctx_caches[i],
+                self.anchor_tok_buf.as_device_ptr(),
+                m,
+                kv_dim,
+                engine.max_seq_len as i32,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        // Update f_rnn from the last accepted token's taps
+        let last_tap = taps_bf16 + ((count - 1) * 4 * self.cfg.hidden_size * 2) as u64;
+        self.dk
+            .mix_rmsnorm(
+                stream,
+                1,
+                last_tap,
+                self.fuse_alphas[3],
+                self.markov_dflare_norm,
+                h,
+                eps,
+                self.f_rnn,
+            )
+            .map_err(|e| e.to_string())?;
+
+        stream.synchronize().map_err(|e| e.to_string())
+    }
+
+    pub fn draft_block(
+        &mut self,
+        engine: &InklingEngine,
+        anchor_tok: u32,
+        start_pos: usize,
+        draft_steps: usize,
+    ) -> Result<Vec<u32>, String> {
+        let stream = engine.stream();
+        let ik = engine.inkling_kernels();
+        let k_steps = draft_steps.clamp(1, self.cfg.block_size - 1);
+        let blk = k_steps + 1;
+        let m = blk as i32;
+        let m_u32 = blk as u32;
+        let h = self.cfg.hidden_size as i32;
+        let q_dim = (self.cfg.num_attention_heads * self.cfg.head_dim) as i32;
+        let kv_dim = (self.cfg.num_key_value_heads * self.cfg.head_dim) as i32;
+        let inter = self.cfg.intermediate_size as i32;
+        let eps = self.cfg.rms_norm_eps;
+        let attn_scale = (self.cfg.head_dim as f32).powf(-0.5);
+
+        unsafe {
+            self.anchor_tok_buf.as_host_slice_mut::<i32>()[0] = anchor_tok as i32;
+        }
+        ik.embed_lookup(
+            stream,
+            engine.embed_ptr(),
+            engine.embed_norm_ptr(),
+            self.anchor_tok_buf.as_device_ptr(),
+            h,
+            eps,
+            self.blk_hidden,
+        )
+        .map_err(|e| e.to_string())?;
+        for b in 1..blk {
+            ik.copy_bf16(
+                stream,
+                self.mask_embed,
+                self.blk_hidden + (b * self.cfg.hidden_size * 2) as u64,
+                h,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        // 3 DFlash layers
+        let mut first = true;
+        for (i, l) in self.layers.iter().enumerate() {
+            if first {
+                ik.copy_bf16(stream, self.blk_hidden, self.blk_residual, m * h)
+                    .map_err(|e| e.to_string())?;
+                ik.rms_norm_bf16(stream, m_u32, self.blk_hidden, l.input_layernorm, h, eps, self.blk_normed)
+                    .map_err(|e| e.to_string())?;
+                first = false;
+            } else {
+                ik.residual_add2(stream, self.blk_residual, self.blk_mlp, m * h, self.blk_residual)
+                    .map_err(|e| e.to_string())?;
+                ik.rms_norm_bf16(stream, m_u32, self.blk_residual, l.input_layernorm, h, eps, self.blk_normed)
+                    .map_err(|e| e.to_string())?;
+            }
+
+            ik.linear_bf16_batched(stream, self.blk_normed, l.q_proj, m, h, q_dim, self.blk_q)
+                .map_err(|e| e.to_string())?;
+            ik.linear_bf16_batched(stream, self.blk_normed, l.k_proj, m, h, kv_dim, self.blk_k)
+                .map_err(|e| e.to_string())?;
+            ik.linear_bf16_batched(stream, self.blk_normed, l.v_proj, m, h, kv_dim, self.blk_v)
+                .map_err(|e| e.to_string())?;
+
+            ik.rms_norm_bf16(
+                stream,
+                m_u32 * self.cfg.num_attention_heads as u32,
+                self.blk_q,
+                l.q_norm,
+                self.cfg.head_dim as i32,
+                eps,
+                self.blk_q,
+            )
+            .map_err(|e| e.to_string())?;
+            ik.rms_norm_bf16(
+                stream,
+                m_u32 * self.cfg.num_key_value_heads as u32,
+                self.blk_k,
+                l.k_norm,
+                self.cfg.head_dim as i32,
+                eps,
+                self.blk_k,
+            )
+            .map_err(|e| e.to_string())?;
+
+            self.dk
+                .rope_neox(
+                    stream,
+                    self.blk_q,
+                    start_pos as i32,
+                    m,
+                    self.cfg.num_attention_heads as i32,
+                    self.cfg.head_dim as i32,
+                    self.cfg.rope_theta,
+                )
+                .map_err(|e| e.to_string())?;
+            self.dk
+                .rope_neox(
+                    stream,
+                    self.blk_k,
+                    start_pos as i32,
+                    m,
+                    self.cfg.num_key_value_heads as i32,
+                    self.cfg.head_dim as i32,
+                    self.cfg.rope_theta,
+                )
+                .map_err(|e| e.to_string())?;
+
+            let win = if self.cfg.local_layer_ids.contains(&i) {
+                self.cfg.sliding_window_size as i32
+            } else {
+                -1
+            };
+            if self.cfg.head_dim == 128
+                && self.cfg.num_attention_heads % self.cfg.num_key_value_heads == 0
+                && m <= 8
+            {
+                const NUM_SPLITS: i32 = 8;
+                self.dk
+                    .dspark_attn_flash_splitk(
+                        stream,
+                        self.blk_q,
+                        self.k_ctx_caches[i],
+                        self.v_ctx_caches[i],
+                        self.blk_k,
+                        self.blk_v,
+                        start_pos as i32,
+                        m,
+                        self.cfg.num_attention_heads as i32,
+                        self.cfg.num_key_value_heads as i32,
+                        win,
+                        NUM_SPLITS,
+                        attn_scale,
+                        self.blk_attn_part_out,
+                        self.blk_attn_part_m,
+                        self.blk_attn_part_l,
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.dk
+                    .dspark_attn_splitk_reduce(
+                        stream,
+                        self.blk_attn_part_out,
+                        self.blk_attn_part_m,
+                        self.blk_attn_part_l,
+                        self.cfg.num_attention_heads as i32,
+                        m,
+                        NUM_SPLITS,
+                        self.blk_attn_out,
+                    )
+                    .map_err(|e| e.to_string())?;
+            } else {
+                self.dk
+                    .dspark_attn(
+                        stream,
+                        self.blk_q,
+                        self.k_ctx_caches[i],
+                        self.v_ctx_caches[i],
+                        self.blk_k,
+                        self.blk_v,
+                        start_pos as i32,
+                        m,
+                        self.cfg.num_attention_heads as i32,
+                        self.cfg.num_key_value_heads as i32,
+                        self.cfg.head_dim as i32,
+                        win,
+                        attn_scale,
+                        self.blk_attn_out,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+
+            ik.linear_bf16_batched(stream, self.blk_attn_out, l.o_proj, m, q_dim, h, self.blk_o)
+                .map_err(|e| e.to_string())?;
+            ik.residual_add2(stream, self.blk_residual, self.blk_o, m * h, self.blk_residual)
+                .map_err(|e| e.to_string())?;
+            ik.rms_norm_bf16(
+                stream,
+                m_u32,
+                self.blk_residual,
+                l.post_attention_layernorm,
+                h,
+                eps,
+                self.blk_normed,
+            )
+            .map_err(|e| e.to_string())?;
+
+            ik.linear_bf16_batched(stream, self.blk_normed, l.gate_proj, m, h, inter, self.blk_gate)
+                .map_err(|e| e.to_string())?;
+            ik.linear_bf16_batched(stream, self.blk_normed, l.up_proj, m, h, inter, self.blk_up)
+                .map_err(|e| e.to_string())?;
+            self.dk
+                .swiglu(stream, self.blk_gate, self.blk_up, m * inter, self.blk_gate)
+                .map_err(|e| e.to_string())?;
+            ik.linear_bf16_batched(stream, self.blk_gate, l.down_proj, m, inter, h, self.blk_mlp)
+                .map_err(|e| e.to_string())?;
+        }
+
+        ik.residual_add2(stream, self.blk_residual, self.blk_mlp, m * h, self.blk_residual)
+            .map_err(|e| e.to_string())?;
+        ik.rms_norm_bf16(stream, m_u32, self.blk_residual, self.norm, h, eps, self.blk_hidden)
+            .map_err(|e| e.to_string())?;
+
+        // Batched M=7 base logits on positions 1..8
+        let hidden_1_to_7 = self.blk_hidden + (self.cfg.hidden_size * 2) as u64;
+        ik.linear_f32_batched(
+            stream,
+            hidden_1_to_7,
+            engine.unembed_ptr(),
+            (blk - 1) as i32,
+            h,
+            self.vocab_size as i32,
+            self.base_logits_f32,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Autoregressive Markov RNN for 7 draft steps (fully async on GPU, 1 sync at end)
+        unsafe {
+            let _ = bare_cuda::ffi::cuMemsetD8Async(
+                self.rnn_state_a,
+                0,
+                self.cfg.markov_rank * 2,
+                stream.raw(),
+            );
+            self.draft_toks_buf.as_host_slice_mut::<i32>()[0] = anchor_tok as i32;
+        }
+
+        let draft_ptr = self.draft_toks_buf.as_device_ptr();
+        let mut cur_state = self.rnn_state_a;
+        let mut next_state = self.rnn_state_b;
+
+        for step in 0..(blk - 1) {
+            let step_hidden = hidden_1_to_7 + (step * self.cfg.hidden_size * 2) as u64;
+            let step_base_logits = self.base_logits_f32 + (step * self.vocab_size * 4) as u64;
+            let prev_tok_ptr = draft_ptr + (step * 4) as u64;
+            let next_tok_ptr = draft_ptr + ((step + 1) * 4) as u64;
+            let mr = self.cfg.markov_rank as i32;
+            self.dk
+                .rnn_concat(
+                    stream,
+                    cur_state,
+                    prev_tok_ptr,
+                    self.markov_w1,
+                    step_hidden,
+                    self.f_rnn,
+                    mr,
+                    h,
+                    self.rnn_concat_bf16,
+                )
+                .map_err(|e| e.to_string())?;
+            ik.linear_bf16(
+                stream,
+                self.rnn_concat_bf16,
+                self.rnn_proj_w,
+                2 * mr + 2 * h,
+                3 * mr,
+                self.rnn_proj_out_bf16,
+            )
+            .map_err(|e| e.to_string())?;
+            self.dk
+                .rnn_gates(
+                    stream,
+                    self.rnn_proj_out_bf16,
+                    self.rnn_proj_b,
+                    cur_state,
+                    mr,
+                    next_state,
+                    self.rnn_latent,
+                )
+                .map_err(|e| e.to_string())?;
+            self.dk
+                .step_logits(
+                    stream,
+                    step_base_logits,
+                    self.rnn_latent,
+                    self.fold_w,
+                    self.fold_b,
+                    self.vocab_size as i32,
+                    self.unpadded_vocab_size as i32,
+                    mr,
+                    self.step_logits_f32,
+                )
+                .map_err(|e| e.to_string())?;
+            ik.argmax_rows_f32(
+                stream,
+                1,
+                self.step_logits_f32,
+                self.vocab_size as i32,
+                next_tok_ptr,
+            )
+            .map_err(|e| e.to_string())?;
+            std::mem::swap(&mut cur_state, &mut next_state);
+        }
+
+        stream.synchronize().map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(blk);
+        unsafe {
+            let s = self.draft_toks_buf.as_host_slice::<i32>();
+            for i in 0..blk {
+                out.push(s[i] as u32);
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub fn generate_speculative_greedy(
+    engine: &mut InklingEngine,
+    dspark: &mut DsparkEngine,
+    prompt_ids: &[u32],
+    max_new_tokens: usize,
+) -> Result<SpecGenOutput, String> {
+    generate_speculative_multimodal_stream(
+        engine,
+        dspark,
+        prompt_ids,
+        &[],
+        max_new_tokens,
+        7,
+        &mut |_| true,
+    )
+}
+
+pub fn generate_speculative_stream(
+    engine: &mut InklingEngine,
+    dspark: &mut DsparkEngine,
+    prompt_ids: &[u32],
+    max_new_tokens: usize,
+    on_tokens: &mut dyn FnMut(&[u32]) -> bool,
+) -> Result<SpecGenOutput, String> {
+    generate_speculative_multimodal_stream(
+        engine,
+        dspark,
+        prompt_ids,
+        &[],
+        max_new_tokens,
+        7,
+        on_tokens,
+    )
+}
+
+pub fn generate_speculative_multimodal_stream(
+    engine: &mut InklingEngine,
+    dspark: &mut DsparkEngine,
+    prompt_ids: &[u32],
+    visual_spans: &[(usize, u64, usize)],
+    max_new_tokens: usize,
+    draft_steps: usize,
+    on_tokens: &mut dyn FnMut(&[u32]) -> bool,
+) -> Result<SpecGenOutput, String> {
+    if prompt_ids.is_empty() {
+        return Err(String::from("prompt_ids cannot be empty"));
+    }
+    let k_steps = draft_steps.clamp(1, 7);
+    let eos = engine.config().eos_token_id;
+
+    let t_pre = Instant::now();
+    let first_tok = engine.prefill_chunked(prompt_ids, visual_spans, |eng, base_pos, taps, count| {
+        dspark.commit_context(eng, taps, base_pos, count)
+    })?;
+    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+    let mut generated = Vec::with_capacity(max_new_tokens);
+    generated.push(first_tok);
+    if !on_tokens(&[first_tok]) || first_tok == eos || max_new_tokens == 1 {
+        return Ok(SpecGenOutput {
+            token_ids: generated,
+            prefill_ms,
+            decode_ms: 0.0,
+            decode_tok_s: 0.0,
+            steps: 0,
+            draft_steps: k_steps,
+            mean_accept_len: 1.0,
+            accept_rate_pct: 0.0,
+            mean_tpot_ms: 0.0,
+            median_tpot_ms: 0.0,
+            mean_unique_experts_per_layer: 0.0,
+            draft_ms: 0.0,
+            verify_ms: 0.0,
+            commit_ms: 0.0,
+        });
+    }
+
+    engine.reset_unique_experts_counter();
+    let mut cur_tok = first_tok;
+    let mut steps = 0usize;
+    let mut total_accepted_draft = 0usize;
+    let mut total_drafted = 0usize;
+    let mut tpot_samples_ms: Vec<f64> = Vec::new();
+    let mut draft_ms = 0.0;
+    let mut verify_ms = 0.0;
+    let mut commit_ms = 0.0;
+    let t_dec = Instant::now();
+
+    while generated.len() < max_new_tokens {
+        let base_pos = engine.pos;
+        let t_step = Instant::now();
+        let t0 = Instant::now();
+        let draft = dspark.draft_block(engine, cur_tok, base_pos, k_steps)?;
+        draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let (argmax_ids, taps) = engine.verify_block_argmax(&draft)?;
+        verify_ms += t1.elapsed().as_secs_f64() * 1000.0;
+
+        let mut accepted_in_step = 0usize;
+        let mut hit_eos = false;
+        let mut next_anchor = 0u32;
+        let step_start_idx = generated.len();
+
+        for i in 0..k_steps {
+            let target_tok = argmax_ids[i];
+            accepted_in_step += 1;
+            generated.push(target_tok);
+            next_anchor = target_tok;
+            total_drafted += 1;
+            if target_tok == eos || generated.len() >= max_new_tokens {
+                if target_tok == draft[i + 1] {
+                    total_accepted_draft += 1;
+                }
+                hit_eos = true;
+                break;
+            }
+            if target_tok != draft[i + 1] {
+                break;
+            }
+            total_accepted_draft += 1;
+            if i + 1 == k_steps {
+                let bonus_tok = argmax_ids[k_steps];
+                accepted_in_step += 1;
+                generated.push(bonus_tok);
+                next_anchor = bonus_tok;
+                if bonus_tok == eos || generated.len() >= max_new_tokens {
+                    hit_eos = true;
+                }
+            }
+        }
+
+        if !on_tokens(&generated[step_start_idx..]) {
+            hit_eos = true;
+        }
+
+        let t2 = Instant::now();
+        engine.commit_verified(accepted_in_step)?;
+        dspark.commit_context(engine, taps, base_pos, accepted_in_step)?;
+        commit_ms += t2.elapsed().as_secs_f64() * 1000.0;
+
+        let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+        let per_tok_ms = step_ms / accepted_in_step.max(1) as f64;
+        for _ in 0..accepted_in_step {
+            tpot_samples_ms.push(per_tok_ms);
+        }
+
+        steps += 1;
+        cur_tok = next_anchor;
+        if hit_eos {
+            break;
+        }
+    }
+
+    let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+    let decode_toks = generated.len().saturating_sub(1);
+    let decode_tok_s = if decode_ms > 0.0 {
+        decode_toks as f64 / (decode_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let mean_accept_len = if steps > 0 {
+        decode_toks as f64 / steps as f64
+    } else {
+        0.0
+    };
+    let accept_rate_pct = if total_drafted > 0 {
+        (total_accepted_draft as f64 / total_drafted as f64) * 100.0
+    } else {
+        0.0
+    };
+    let mean_tpot_ms = if decode_toks > 0 {
+        decode_ms / decode_toks as f64
+    } else {
+        0.0
+    };
+    let median_tpot_ms = if tpot_samples_ms.is_empty() {
+        0.0
+    } else {
+        tpot_samples_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mid = tpot_samples_ms.len() / 2;
+        if tpot_samples_ms.len() % 2 == 0 {
+            0.5 * (tpot_samples_ms[mid - 1] + tpot_samples_ms[mid])
+        } else {
+            tpot_samples_ms[mid]
+        }
+    };
+    let eff_layers = engine.config().text_config.effective_num_layers();
+    let mean_unique_experts_per_layer = if steps > 0 && eff_layers > 0 {
+        engine.unique_experts_total() as f64 / (steps * eff_layers) as f64
+    } else {
+        0.0
+    };
+
+    Ok(SpecGenOutput {
+        token_ids: generated,
+        prefill_ms,
+        decode_ms,
+        decode_tok_s,
+        steps,
+        draft_steps: k_steps,
+        mean_accept_len,
+        accept_rate_pct,
+        mean_tpot_ms,
+        median_tpot_ms,
+        mean_unique_experts_per_layer,
+        draft_ms,
+        verify_ms,
+        commit_ms,
+    })
+}

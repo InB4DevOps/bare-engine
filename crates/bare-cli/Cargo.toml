@@ -1,0 +1,14 @@
+[package]
+name = "bare-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "bare"
+path = "src/main.rs"
+
+[dependencies]
+bare-cuda = { path = "../bare-cuda" }
+bare-runtime = { path = "../bare-runtime" }
+bare-model = { path = "../bare-model" }
+bare-server = { path = "../bare-server" }
