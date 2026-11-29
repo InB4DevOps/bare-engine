@@ -106,6 +106,9 @@ pub struct InklingKernels {
     sconv_dynamic_batch: *mut c_void,
     linear_bf16_batched: *mut c_void,
     linear_f32_batched: *mut c_void,
+    linear_bf16_batched_tiled: *mut c_void,
+    linear_f32_batched_tiled: *mut c_void,
+    attention_gqa_flash_splitk_tiled: *mut c_void,
     linear_bf16_batched_mma: *mut c_void,
     linear_f32_batched_mma: *mut c_void,
     rel_logits_proj_batch: *mut c_void,
@@ -129,6 +132,11 @@ pub struct InklingKernels {
     zero_f32_vec: *mut c_void,
     f32_to_bf16_vec: *mut c_void,
     moe_group_experts_batch: *mut c_void,
+    moe_group_experts_prefill: *mut c_void,
+    moe_nvfp4_w13_grouped_prefill: *mut c_void,
+    moe_nvfp4_w2_grouped_prefill: *mut c_void,
+    copy_rows_strided_bf16: *mut c_void,
+    swap_u4: *mut c_void,
     moe_w2_reduce: *mut c_void,
     moe_nvfp4_w13_grouped: *mut c_void,
     moe_nvfp4_w2_grouped: *mut c_void,
@@ -151,6 +159,20 @@ fn launch_raw(
     stream: &CudaStream,
     params: &mut [*mut c_void],
 ) -> Result<(), CudaError> {
+    launch_raw_smem(func, grid, block, 0, stream, params)
+}
+
+/// Largest dynamic shared memory a kernel may request without an opt-in attribute.
+pub const DEFAULT_DYN_SMEM_LIMIT: usize = 48 * 1024;
+
+fn launch_raw_smem(
+    func: *mut c_void,
+    grid: (u32, u32, u32),
+    block: (u32, u32, u32),
+    smem_bytes: u32,
+    stream: &CudaStream,
+    params: &mut [*mut c_void],
+) -> Result<(), CudaError> {
     let code = unsafe {
         crate::ffi::cuLaunchKernel(
             func,
@@ -160,7 +182,7 @@ fn launch_raw(
             block.0,
             block.1,
             block.2,
-            0,
+            smem_bytes,
             stream.raw(),
             params.as_mut_ptr(),
             std::ptr::null_mut(),
@@ -215,6 +237,9 @@ impl InklingKernels {
             sconv_dynamic_batch: get("sconv_dynamic_batch_bf16")?,
             linear_bf16_batched: get("linear_bf16_batched_bf16")?,
             linear_f32_batched: get("linear_bf16_batched_f32")?,
+            linear_bf16_batched_tiled: get("linear_bf16_batched_tiled_bf16")?,
+            linear_f32_batched_tiled: get("linear_bf16_batched_tiled_f32")?,
+            attention_gqa_flash_splitk_tiled: get("attention_gqa_flash_splitk_tiled_f32")?,
             linear_bf16_batched_mma: get("linear_bf16_batched_mma_bf16")?,
             linear_f32_batched_mma: get("linear_bf16_batched_mma_f32")?,
             rel_logits_proj_batch: get("rel_logits_proj_batch_bf16")?,
@@ -238,6 +263,11 @@ impl InklingKernels {
             zero_f32_vec: get("zero_f32_vec")?,
             f32_to_bf16_vec: get("f32_to_bf16_vec")?,
             moe_group_experts_batch: get("moe_group_experts_batch")?,
+            moe_group_experts_prefill: get("moe_group_experts_prefill")?,
+            moe_nvfp4_w13_grouped_prefill: get("moe_nvfp4_w13_grouped_prefill_bf16")?,
+            moe_nvfp4_w2_grouped_prefill: get("moe_nvfp4_w2_grouped_prefill_f32")?,
+            copy_rows_strided_bf16: get("copy_rows_strided_bf16")?,
+            swap_u4: get("swap_u4")?,
             moe_w2_reduce: get("moe_w2_reduce_bf16")?,
             moe_nvfp4_w13_grouped: get("moe_nvfp4_w13_grouped_bf16")?,
             moe_nvfp4_w2_grouped: get("moe_nvfp4_w2_grouped_f32")?,
@@ -996,6 +1026,7 @@ impl InklingKernels {
         mut out_f32: u64,
     ) -> Result<(), CudaError> {
         let grid = (hidden as u32).div_ceil(32);
+        let tiles = (m_tokens.max(1) as u32).div_ceil(8);
         let mut p = [
             &mut dest_bf16 as *mut _ as *mut c_void,
             &mut dest_f32 as *mut _ as *mut c_void,
@@ -1010,7 +1041,7 @@ impl InklingKernels {
         ];
         launch_raw(
             self.controller_mix_apply_batch,
-            (grid, 1, 1),
+            (grid, tiles, 1),
             (256, 1, 1),
             stream,
             &mut p,
@@ -1083,6 +1114,8 @@ impl InklingKernels {
         mut n: i32,
         mut out: u64,
     ) -> Result<(), CudaError> {
+        // M > 8: token tiles of 8 on grid.x (fastest-varying, for L2 weight reuse).
+        let tiles = (m_tokens.max(1) as u32).div_ceil(8);
         let grid = (n as u32).div_ceil(16);
         let mut p = [
             &mut x as *mut _ as *mut c_void,
@@ -1092,7 +1125,11 @@ impl InklingKernels {
             &mut n as *mut _ as *mut c_void,
             &mut out as *mut _ as *mut c_void,
         ];
-        launch_raw(self.linear_bf16_batched, (grid, 1, 1), (256, 1, 1), stream, &mut p)
+        if m_tokens <= 8 {
+            launch_raw(self.linear_bf16_batched, (grid, 1, 1), (256, 1, 1), stream, &mut p)
+        } else {
+            launch_raw(self.linear_bf16_batched_tiled, (tiles, grid, 1), (256, 1, 1), stream, &mut p)
+        }
     }
 
     pub fn linear_f32_batched(
@@ -1105,6 +1142,8 @@ impl InklingKernels {
         mut n: i32,
         mut out: u64,
     ) -> Result<(), CudaError> {
+        // M > 8: token tiles of 8 on grid.x (fastest-varying, for L2 weight reuse).
+        let tiles = (m_tokens.max(1) as u32).div_ceil(8);
         let grid = (n as u32).div_ceil(16);
         let mut p = [
             &mut x as *mut _ as *mut c_void,
@@ -1114,7 +1153,11 @@ impl InklingKernels {
             &mut n as *mut _ as *mut c_void,
             &mut out as *mut _ as *mut c_void,
         ];
-        launch_raw(self.linear_f32_batched, (grid, 1, 1), (256, 1, 1), stream, &mut p)
+        if m_tokens <= 8 {
+            launch_raw(self.linear_f32_batched, (grid, 1, 1), (256, 1, 1), stream, &mut p)
+        } else {
+            launch_raw(self.linear_f32_batched_tiled, (tiles, grid, 1), (256, 1, 1), stream, &mut p)
+        }
     }
 
     pub fn linear_bf16_batched_mma(
@@ -1337,7 +1380,9 @@ impl InklingKernels {
         mut part_l: u64,
     ) -> Result<(), CudaError> {
         let g = num_q_heads / num_kv_heads;
-        let threads = (32 * g * m_tokens) as u32;
+        // Up to 8 tokens per block; more tokens tile over grid.z.
+        let threads = (32 * g * m_tokens.min(8)) as u32;
+        let tiles = (m_tokens.max(1) as u32).div_ceil(8);
         let mut p = [
             &mut q as *mut _ as *mut c_void,
             &mut k_cache as *mut _ as *mut c_void,
@@ -1356,9 +1401,14 @@ impl InklingKernels {
             &mut part_m as *mut _ as *mut c_void,
             &mut part_l as *mut _ as *mut c_void,
         ];
+        let func = if m_tokens <= 8 {
+            self.attention_gqa_flash_splitk
+        } else {
+            self.attention_gqa_flash_splitk_tiled
+        };
         launch_raw(
-            self.attention_gqa_flash_splitk,
-            (num_kv_heads as u32, num_splits as u32, 1),
+            func,
+            (num_kv_heads as u32, num_splits as u32, tiles),
             (threads, 1, 1),
             stream,
             &mut p,
@@ -1717,7 +1767,96 @@ impl InklingKernels {
         launch_raw(self.moe_group_experts_batch, (1, 1, 1), (128, 1, 1), stream, &mut p)
     }
 
-    /// Sums the per-slot W2 partials in fixed group order and emits BF16.
+    /// Whether staged (shared-memory) grouped MoE kernels fit for a row of `row_elems` BF16.
+    pub fn moe_stage_fits(row_elems: i32) -> bool {
+        // Rows must be whole groups of 8 chunks (64 elements) for the bank swizzle.
+        row_elems % 64 == 0 && 8 * row_elems as usize * 2 <= DEFAULT_DYN_SMEM_LIMIT
+    }
+
+    fn moe_stage_bytes(row_elems: i32) -> Result<u32, CudaError> {
+        if !Self::moe_stage_fits(row_elems) {
+            return Err(CudaError {
+                code: -1,
+                name: String::from("SMEM_LIMIT"),
+                message: format!("staged MoE row of {row_elems} elements exceeds shared memory"),
+                op: "moe_stage_bytes",
+            });
+        }
+        Ok((8 * row_elems as usize * 2) as u32)
+    }
+
+    /// Batched-prefill expert grouping into <= 8-slot subgroups, expert-major. Returns
+    /// nothing on the host; the group count lands in `num_groups`. Launch the grouped
+    /// kernels with `max_groups >= n_experts + m_tokens` (each expert adds at most one
+    /// partial subgroup beyond its `count / 8` full ones).
+    pub fn moe_group_experts_prefill(
+        &self,
+        stream: &CudaStream,
+        mut topk_ids: u64,
+        mut m_tokens: i32,
+        mut n_experts: i32,
+        mut unique_e: u64,
+        mut group_counts: u64,
+        mut group_slots: u64,
+        mut num_groups: u64,
+    ) -> Result<(), CudaError> {
+        let mut p = [
+            &mut topk_ids as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut n_experts as *mut _ as *mut c_void,
+            &mut unique_e as *mut _ as *mut c_void,
+            &mut group_counts as *mut _ as *mut c_void,
+            &mut group_slots as *mut _ as *mut c_void,
+            &mut num_groups as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.moe_group_experts_prefill, (1, 1, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    /// Exchanges the contents of two device buffers of `bytes` (a multiple of 16).
+    pub fn swap_bytes(&self, stream: &CudaStream, mut a: u64, mut b: u64, bytes: usize) -> Result<(), CudaError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if bytes % 16 != 0 || a % 16 != 0 || b % 16 != 0 {
+            return Err(CudaError {
+                code: -1,
+                name: String::from("SWAP_ALIGN"),
+                message: format!("swap of {bytes} bytes needs 16-byte size and alignment"),
+                op: "swap_bytes",
+            });
+        }
+        let mut n = (bytes / 16) as i64;
+        let grid = (n as u64).div_ceil(256) as u32;
+        let mut p = [
+            &mut a as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+            &mut n as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.swap_u4, (grid, 1, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    /// `dst[r * dst_stride + i] = src[r * row_elems + i]` for `r < rows`.
+    pub fn copy_rows_strided_bf16(
+        &self,
+        stream: &CudaStream,
+        mut src: u64,
+        mut dst: u64,
+        mut rows: i32,
+        mut row_elems: i32,
+        mut dst_stride: i32,
+    ) -> Result<(), CudaError> {
+        let grid = (row_elems as u32).div_ceil(256);
+        let mut p = [
+            &mut src as *mut _ as *mut c_void,
+            &mut dst as *mut _ as *mut c_void,
+            &mut rows as *mut _ as *mut c_void,
+            &mut row_elems as *mut _ as *mut c_void,
+            &mut dst_stride as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.copy_rows_strided_bf16, (grid, rows as u32, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    /// Sums the per-slot W2 partials in per-token top-k order and emits BF16.
     pub fn moe_w2_reduce(
         &self,
         stream: &CudaStream,
@@ -1746,6 +1885,8 @@ impl InklingKernels {
     pub fn moe_nvfp4_w13_grouped(
         &self,
         stream: &CudaStream,
+        max_groups: u32,
+        stage: bool,
         mut x: u64,
         mut w13_weight: u64,
         mut w13_scale: u64,
@@ -1780,18 +1921,21 @@ impl InklingKernels {
             &mut up_cap as *mut _ as *mut c_void,
             &mut act_out as *mut _ as *mut c_void,
         ];
-        launch_raw(
-            self.moe_nvfp4_w13_grouped,
-            (grid_x, 64, 1),
-            (256, 1, 1),
-            stream,
-            &mut p,
-        )
+        // `stage`: batched-prefill kernel sharing the group's input rows through
+        // shared memory (8 * hidden * 2 bytes); identical results.
+        let (func, smem) = if stage {
+            (self.moe_nvfp4_w13_grouped_prefill, Self::moe_stage_bytes(hidden)?)
+        } else {
+            (self.moe_nvfp4_w13_grouped, 0)
+        };
+        launch_raw_smem(func, (grid_x, max_groups, 1), (256, 1, 1), smem, stream, &mut p)
     }
 
     pub fn moe_nvfp4_w2_grouped(
         &self,
         stream: &CudaStream,
+        max_groups: u32,
+        stage: bool,
         mut act: u64,
         mut w2_weight: u64,
         mut w2_scale: u64,
@@ -1820,18 +1964,18 @@ impl InklingKernels {
             &mut inter as *mut _ as *mut c_void,
             &mut out_f32 as *mut _ as *mut c_void,
         ];
-        launch_raw(
-            self.moe_nvfp4_w2_grouped,
-            (grid_x, 64, 1),
-            (128, 1, 1),
-            stream,
-            &mut p,
-        )
+        let (func, smem) = if stage {
+            (self.moe_nvfp4_w2_grouped_prefill, Self::moe_stage_bytes(inter)?)
+        } else {
+            (self.moe_nvfp4_w2_grouped, 0)
+        };
+        launch_raw_smem(func, (grid_x, max_groups, 1), (128, 1, 1), smem, stream, &mut p)
     }
 
     pub fn moe_mxfp8_w13_grouped(
         &self,
         stream: &CudaStream,
+        max_groups: u32,
         mut x: u64,
         mut w13_weight: u64,
         mut w13_scale: u64,
@@ -1864,7 +2008,7 @@ impl InklingKernels {
         ];
         launch_raw(
             self.moe_mxfp8_w13_grouped,
-            (grid_x, 64, 1),
+            (grid_x, max_groups, 1),
             (256, 1, 1),
             stream,
             &mut p,
@@ -1874,6 +2018,7 @@ impl InklingKernels {
     pub fn moe_mxfp8_w2_grouped(
         &self,
         stream: &CudaStream,
+        max_groups: u32,
         mut act: u64,
         mut w2_weight: u64,
         mut w2_scale: u64,
@@ -1900,7 +2045,7 @@ impl InklingKernels {
         ];
         launch_raw(
             self.moe_mxfp8_w2_grouped,
-            (grid_x, 64, 1),
+            (grid_x, max_groups, 1),
             (256, 1, 1),
             stream,
             &mut p,

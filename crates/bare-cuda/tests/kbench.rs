@@ -589,3 +589,47 @@ fn kbench_linear() {
         (srcs * m * hidden * 2) as f64 / (ms as f64 * 1e6)
     );
 }
+
+/// Batched prefill: one M > 8 launch of the token-tiled warp GEMM must match running the
+/// same tokens as separate M <= 8 launches bit for bit (both BF16 and F32 outputs), and
+/// the generic (M < 4) path must match the fast 2-row path.
+#[test]
+#[ignore]
+fn kbench_linear_tiled_bitexact() {
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let kernels = InklingKernels::load().unwrap();
+    let stream = CudaStream::new().unwrap();
+    let (k, n, m) = (2304usize, 1030usize, 37usize);
+    let mut w = DeviceBuffer::alloc_managed(n * k * 2).unwrap();
+    fill_bf16_full(&mut w, n * k, 301);
+    let mut x = DeviceBuffer::alloc_managed(m * k * 2).unwrap();
+    fill_bf16(&mut x, m * k, 303);
+    let big_bf = DeviceBuffer::alloc_managed(m * n * 2).unwrap();
+    let ref_bf = DeviceBuffer::alloc_managed(m * n * 2).unwrap();
+    let big_f = DeviceBuffer::alloc_managed(m * n * 4).unwrap();
+    let ref_f = DeviceBuffer::alloc_managed(m * n * 4).unwrap();
+    let (xp, wp) = (x.as_device_ptr(), w.as_device_ptr());
+    kernels.linear_bf16_batched(&stream, xp, wp, m as i32, k as i32, n as i32, big_bf.as_device_ptr()).unwrap();
+    kernels.linear_f32_batched(&stream, xp, wp, m as i32, k as i32, n as i32, big_f.as_device_ptr()).unwrap();
+    // Reference: slices of 8 tokens, then the 5-token tail split as 3 + 2 (generic path).
+    let mut t0 = 0usize;
+    for len in [8usize, 8, 8, 8, 3, 2] {
+        let xo = xp + (t0 * k * 2) as u64;
+        kernels
+            .linear_bf16_batched(&stream, xo, wp, len as i32, k as i32, n as i32, ref_bf.as_device_ptr() + (t0 * n * 2) as u64)
+            .unwrap();
+        kernels
+            .linear_f32_batched(&stream, xo, wp, len as i32, k as i32, n as i32, ref_f.as_device_ptr() + (t0 * n * 4) as u64)
+            .unwrap();
+        t0 += len;
+    }
+    assert_eq!(t0, m);
+    stream.synchronize().unwrap();
+    unsafe {
+        assert_eq!(big_bf.as_host_slice::<u16>()[..m * n], ref_bf.as_host_slice::<u16>()[..m * n]);
+        let a = &big_f.as_host_slice::<f32>()[..m * n];
+        let b = &ref_f.as_host_slice::<f32>()[..m * n];
+        assert!(a.iter().zip(b).all(|(p, q)| p.to_bits() == q.to_bits()));
+    }
+}

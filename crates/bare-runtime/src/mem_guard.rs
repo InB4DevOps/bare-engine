@@ -262,9 +262,24 @@ impl MemoryGuard {
     /// Recommends a safe default `max_seq_len` for 64 GB and 128 GB unified-memory systems
     /// based on available KV headroom, preventing OOM / swap thrashing.
     pub fn recommend_max_seq_len(budget: &MemoryBudget, use_spec: bool) -> usize {
+        Self::recommend_max_seq_len_for_copies(budget, use_spec, 1)
+    }
+
+    /// Default prefix-cache conversations (live + stored) for a memory profile.
+    pub fn default_prefix_slots(budget: &MemoryBudget) -> usize {
+        match budget.profile {
+            MemoryProfile::Spark64GB => 1,
+            MemoryProfile::Spark128GB => 2,
+        }
+    }
+
+    /// Like `recommend_max_seq_len`, with the per-token KV budget shared by `kv_copies`
+    /// full KV states (the live state plus stored prefix-cache snapshots).
+    pub fn recommend_max_seq_len_for_copies(budget: &MemoryBudget, use_spec: bool, kv_copies: usize) -> usize {
         let safety_and_fixed = 2 * GIB + 512 * MIB;
         let usable = budget.kv_arena_bytes.saturating_sub(safety_and_fixed);
-        let bytes_per_tok: u64 = if use_spec { 44 * 1024 } else { 32 * 1024 };
+        let per_copy: u64 = if use_spec { 44 * 1024 } else { 32 * 1024 };
+        let bytes_per_tok = per_copy * kv_copies.max(1) as u64;
         let max_by_mem = (usable / bytes_per_tok) as usize;
         let profile_cap = match budget.profile {
             MemoryProfile::Spark64GB => 16384,

@@ -2,6 +2,7 @@ pub mod config;
 pub mod dspark;
 pub mod engine;
 pub mod gpu_weights;
+pub mod prefix_cache;
 pub mod safetensors;
 pub mod sampling;
 pub mod tokenizer;
@@ -18,7 +19,8 @@ pub use dspark::{
     generate_speculative_sampled_stream, generate_speculative_stream, DraftLenController, DsparkEngine,
     SpecGenOutput, DRAFT_STEPS_AUTO,
 };
-pub use engine::{GenOutput, InklingEngine};
+pub use engine::{EngineSnapshot, GenOutput, InklingEngine, MAX_PREFILL_B, MAX_VERIFY_B};
+pub use prefix_cache::{PrefixCache, PrefixLru, PrefixPick, PrefixStore};
 pub use safetensors::{DType, MmapFile, SafetensorsArchive, TensorMeta, TensorView};
 pub use sampling::{find_stop_suffix, logits_to_probs, sample_from_probs, Rng, SamplingParams};
 pub use tokenizer::{

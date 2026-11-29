@@ -12,6 +12,52 @@ use crate::gpu_weights::{GpuAttnNorm, GpuExperts, GpuSconv, GpuWeightStore};
 use crate::safetensors::SafetensorsArchive;
 use crate::weights::InklingTextWeights;
 
+/// Largest speculative verify batch (K + 1 for K <= 7). Verify CUDA graphs, logits rows
+/// and argmax ids are sized for this.
+pub const MAX_VERIFY_B: usize = 8;
+/// Largest batched-prefill chunk. Per-token scratch, conv save slots, taps and the local
+/// sliding-window KV rings are sized for this.
+pub const MAX_PREFILL_B: usize = 256;
+
+/// Which rows of a forward batch run through the LM head.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LmHead {
+    /// Every row (speculative verify): logits rows 0..M, argmax ids 0..M.
+    AllRows,
+    /// Only the last row (final prefill chunk): logits row 0, argmax id 0.
+    LastRow,
+    /// None (non-final prefill chunks): only hidden states, KV and taps are produced.
+    Skip,
+}
+
+/// A stored conversation for the prefix cache: KV caches, sliding-window rings and short
+/// conv states laid out exactly like the live engine state, plus its token history.
+/// Switched with the live state by `InklingEngine::swap_state` (contents are exchanged,
+/// so CUDA graphs that captured the live buffers stay valid).
+pub struct EngineSnapshot {
+    _arena: UnifiedArena,
+    k_caches: Vec<u64>,
+    v_caches: Vec<u64>,
+    k_conv_caches: Vec<u64>,
+    v_conv_caches: Vec<u64>,
+    attn_conv_caches: Vec<u64>,
+    mlp_conv_caches: Vec<u64>,
+    pos: usize,
+    resident_tokens: Vec<u32>,
+    resident_multimodal: bool,
+}
+
+impl EngineSnapshot {
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Prompt tokens this stored conversation could skip (same rule as the live engine).
+    pub fn prefix_reuse_len(&self, prompt_ids: &[u32], has_visual: bool) -> usize {
+        compute_prefix_reuse_len(&self.resident_tokens, self.resident_multimodal, self.pos, prompt_ids, has_visual)
+    }
+}
+
 pub struct GenOutput {
     pub token_ids: Vec<u32>,
     pub prefill_ms: f64,
@@ -105,6 +151,8 @@ pub struct InklingEngine {
     kv_caps: Vec<usize>,
     resident_tokens: Vec<u32>,
     resident_multimodal: bool,
+    prefill_chunk: usize,
+    prefill_logits_row: usize,
     ctx: CudaContext,
 }
 
@@ -130,15 +178,17 @@ impl InklingEngine {
         let kv_dim = tc.num_key_value_heads * tc.head_dim;
         let r_dim = tc.num_attention_heads * tc.d_rel;
 
-        const MAX_B: usize = 8;
+        // Per-token scratch is sized for the largest batch (batched prefill).
+        const MAX_B: usize = MAX_PREFILL_B;
         let mut kv_caps = Vec::with_capacity(eff_layers);
         let mut total_kv = 0usize;
         for eff in 0..eff_layers {
             let (phys, _) = tc.effective_to_physical(eff);
-            // Local ring buffers hold the window plus MAX_B - 1 slots: a batch writes all
-            // M <= MAX_B rows' KV before attention, and with cap == window the newest rows
-            // would evict the oldest in-window KV that earlier rows of the same batch still
-            // read (a lookahead leak that also made outputs depend on M).
+            // Local ring buffers hold the window plus MAX_PREFILL_B - 1 slots: a batch
+            // writes all M <= MAX_PREFILL_B rows' KV before attention, and with
+            // cap == window the newest rows would evict the oldest in-window KV that
+            // earlier rows of the same batch still read (a lookahead leak that also made
+            // outputs depend on M).
             let cap = if tc.is_local_layer(phys) {
                 (tc.sliding_window_size + MAX_B - 1).min(max_seq_len).max(1)
             } else {
@@ -150,7 +200,26 @@ impl InklingEngine {
         let conv_kv_per_layer = 3 * kv_dim * 2;
         let conv_h_per_layer = 3 * h * 2;
         let total_conv = eff_layers * (1 + MAX_B) * (2 * conv_kv_per_layer + 2 * conv_h_per_layer);
-        let scratch_est = 64 * 1024 * 1024 + MAX_B * tc.vocab_size * 4;
+        // Per-batch scratch, mirroring the allocations below (plus alignment slack).
+        let (heads, kv_heads) = (tc.num_attention_heads, tc.num_key_value_heads);
+        let topk = tc.num_experts_per_tok;
+        let per_row_bytes = (16 + 3 + 3 + 4 + 2) * h * 2          // block/bank/partial/q,k,v src/proj bufs
+            + 9 * h * 4                                              // attn_res/msg/ctrl f32 (3 each)
+            + (2 * q_dim + r_dim) * 2 + q_dim * 2 + q_dim * 4        // q, gate, r, gated, attn_out
+            + 4 * kv_dim * 2                                         // k, v, k_conv, v_conv
+            + heads * 2 + 2 * kv_heads * tc.sconv_kernel_size * 2   // sinks, dyn weights
+            + heads * tc.rel_extent * 2 + heads * 4                  // rel bias, lse
+            + heads * 12 * (tc.head_dim + 2) * 4                     // split-K partials
+            + tc.n_routed_experts * 4 + 2 * topk * 4                 // router logits, top-k
+            + topk * (tc.intermediate_size * 2 + h * 4 + 4)          // moe act, w2 partials, perm
+            + 2 * h * 2 + tc.loop_config.gate_rank * 2               // controller concat/latent
+            + 4 * h * 2;                                             // taps
+        let moe_groups = Self::moe_max_groups_for(tc.n_routed_experts, MAX_B);
+        let scratch_est = MAX_B * per_row_bytes
+            + moe_groups * 10 * 4
+            + MAX_VERIFY_B * tc.vocab_size * 4
+            + 256 * DEFAULT_ARENA_ALIGN
+            + 16 * 1024 * 1024;
         let arena_bytes = total_kv + total_conv + scratch_est + 4 * 1024 * 1024;
 
         let mut arena =
@@ -225,11 +294,13 @@ impl InklingEngine {
         let topk_ids_i32 = alloc(MAX_B * tc.num_experts_per_tok * 4)?;
         let topk_weights_f32 = alloc(MAX_B * tc.num_experts_per_tok * 4)?;
         let moe_act_bf16 = alloc(MAX_B * tc.num_experts_per_tok * tc.intermediate_size * 2)?;
-        let moe_w2_part_f32 = alloc(64 * h * 4)?;
-        let moe_tok_perm_i32 = alloc(64 * 4)?;
-        let moe_unique_e = alloc(64 * 4)?;
-        let moe_group_counts = alloc(64 * 4)?;
-        let moe_group_slots = alloc(64 * 8 * 4)?;
+        let moe_slots = MAX_B * tc.num_experts_per_tok;
+        let moe_max_groups = Self::moe_max_groups_for(tc.n_routed_experts, MAX_B);
+        let moe_w2_part_f32 = alloc(moe_slots * h * 4)?;
+        let moe_tok_perm_i32 = alloc(moe_slots * 4)?;
+        let moe_unique_e = alloc(moe_max_groups * 4)?;
+        let moe_group_counts = alloc(moe_max_groups * 4)?;
+        let moe_group_slots = alloc(moe_max_groups * 8 * 4)?;
         let moe_num_unique = alloc(4)?;
         let ctrl_concat_bf16 = alloc(MAX_B * 2 * h * 2)?;
         let ctrl_latent_bf16 = alloc(MAX_B * tc.loop_config.gate_rank * 2)?;
@@ -239,13 +310,14 @@ impl InklingEngine {
         // Logits stay in host-visible managed memory: the non-speculative decode
         // path reads the argmax row straight from the host.
         let logits_host =
-            DeviceBuffer::alloc_managed(MAX_B * tc.vocab_size * 4).map_err(|e| e.to_string())?;
+            DeviceBuffer::alloc_managed(MAX_VERIFY_B * tc.vocab_size * 4).map_err(|e| e.to_string())?;
         let logits_f32 = logits_host.as_device_ptr();
         let taps_bf16 = alloc(MAX_B * 4 * h * 2)?;
         let step_args = DeviceBuffer::alloc_managed(8).map_err(|e| e.to_string())?;
         let batch_tok_ids = DeviceBuffer::alloc_managed(MAX_B * 4).map_err(|e| e.to_string())?;
         let batch_base_pos = DeviceBuffer::alloc_managed(4).map_err(|e| e.to_string())?;
-        let batch_argmax_ids = DeviceBuffer::alloc_managed(MAX_B * 4).map_err(|e| e.to_string())?;
+        let batch_argmax_ids =
+            DeviceBuffer::alloc_managed(MAX_VERIFY_B * 4).map_err(|e| e.to_string())?;
         let unique_experts_counter = DeviceBuffer::alloc_managed(4).map_err(|e| e.to_string())?;
 
         let mut engine = Self {
@@ -327,6 +399,8 @@ impl InklingEngine {
             kv_caps,
             resident_tokens: Vec::new(),
             resident_multimodal: false,
+            prefill_chunk: MAX_PREFILL_B,
+            prefill_logits_row: 0,
         };
         engine.reset_caches()?;
         for i in 0..engine.k_caches.len() {
@@ -1354,10 +1428,9 @@ impl InklingEngine {
                 self.prefill_chunked(prompt_ids, visual_spans, |_, _, _, _| Ok(()))?
             }
         } else {
-            let last_chunk_len = (prompt_ids.len() - 1) % 8 + 1;
             let _ = self.prefill_chunked(prompt_ids, visual_spans, |_, _, _, _| Ok(()))?;
             let probs = crate::sampling::logits_to_probs(
-                self.logits_row_slice(last_chunk_len - 1),
+                self.prefill_logits(),
                 unpadded,
                 sampling.temperature,
                 sampling.top_p,
@@ -1406,16 +1479,68 @@ impl InklingEngine {
         })
     }
 
-    fn capture_tap(&self, src_buf: u64, tap_idx: usize, m_tokens: usize) -> Result<(), String> {
-        let h = self.cfg.text_config.hidden_size;
-        for t in 0..m_tokens {
-            let src = src_buf + (t * h * 2) as u64;
-            let dst = self.taps_bf16 + ((t * 4 + tap_idx) * h * 2) as u64;
+    /// Upper bound on expert groups for an `m_tokens` batch: at most 8 slots per token at
+    /// M <= 8 (first-appearance grouping), else each expert's slots split into <= 8-slot
+    /// subgroups, adding at most one partial subgroup per expert.
+    fn moe_max_groups_for(n_experts: usize, m_tokens: usize) -> usize {
+        if m_tokens <= MAX_VERIFY_B {
+            64
+        } else {
+            (n_experts + m_tokens).min(m_tokens * 8)
+        }
+    }
+
+    /// Groups the batch's (token, k) slots by expert and returns the grid bound for the
+    /// grouped expert kernels. Verify/decode batches (M <= 8) keep the original kernel and
+    /// launch shape; batched prefill uses the subgroup kernel.
+    fn enqueue_moe_grouping(&self, m_tokens: usize) -> Result<u32, String> {
+        let tc = &self.cfg.text_config;
+        if m_tokens <= MAX_VERIFY_B {
             self.kernels
-                .copy_bf16(&self.stream, src, dst, h as i32)
+                .moe_group_experts(
+                    &self.stream,
+                    self.topk_ids_i32,
+                    m_tokens as i32,
+                    self.moe_unique_e,
+                    self.moe_group_counts,
+                    self.moe_group_slots,
+                    self.moe_num_unique,
+                    self.moe_tok_perm_i32,
+                    self.unique_experts_counter.as_device_ptr(),
+                )
+                .map_err(|e| e.to_string())?;
+        } else {
+            if tc.n_routed_experts > 256 {
+                return Err(format!("batched prefill supports <= 256 experts, got {}", tc.n_routed_experts));
+            }
+            self.kernels
+                .moe_group_experts_prefill(
+                    &self.stream,
+                    self.topk_ids_i32,
+                    m_tokens as i32,
+                    tc.n_routed_experts as i32,
+                    self.moe_unique_e,
+                    self.moe_group_counts,
+                    self.moe_group_slots,
+                    self.moe_num_unique,
+                )
                 .map_err(|e| e.to_string())?;
         }
-        Ok(())
+        Ok(Self::moe_max_groups_for(tc.n_routed_experts, m_tokens) as u32)
+    }
+
+    fn capture_tap(&self, src_buf: u64, tap_idx: usize, m_tokens: usize) -> Result<(), String> {
+        let h = self.cfg.text_config.hidden_size;
+        self.kernels
+            .copy_rows_strided_bf16(
+                &self.stream,
+                src_buf,
+                self.taps_bf16 + (tap_idx * h * 2) as u64,
+                m_tokens as i32,
+                h as i32,
+                (4 * h) as i32,
+            )
+            .map_err(|e| e.to_string())
     }
 
     fn enqueue_layer_batch(
@@ -1910,9 +2035,11 @@ impl InklingEngine {
             -1
         };
         let attn_scale = (tc.head_dim as f32).powf(-0.5);
+        // Flash Split-K tiles tokens 8 per block over grid.z, so it covers both verify
+        // batches and batched prefill with identical per-row arithmetic.
         if tc.head_dim == 128
             && tc.num_attention_heads % tc.num_key_value_heads == 0
-            && m <= 8
+            && m_tokens <= MAX_PREFILL_B
         {
             const NUM_SPLITS: i32 = 12;
             self.kernels
@@ -2126,22 +2253,16 @@ impl InklingEngine {
                 w2_amax,
                 w2_outer_denom,
             } => {
-                self.kernels
-                    .moe_group_experts(
-                        &self.stream,
-                        self.topk_ids_i32,
-                        m,
-                        self.moe_unique_e,
-                        self.moe_group_counts,
-                        self.moe_group_slots,
-                        self.moe_num_unique,
-                        self.moe_tok_perm_i32,
-                        self.unique_experts_counter.as_device_ptr(),
-                    )
-                    .map_err(|e| e.to_string())?;
+                let max_groups = self.enqueue_moe_grouping(m_tokens)?;
+                // Batched prefill shares each group's input rows through shared memory.
+                let stage_moe = m_tokens > MAX_VERIFY_B
+                    && InklingKernels::moe_stage_fits(h)
+                    && InklingKernels::moe_stage_fits(tc.intermediate_size as i32);
                 self.kernels
                     .moe_nvfp4_w13_grouped(
                         &self.stream,
+                        max_groups,
+                        stage_moe,
                         self.mlp_in_bf16,
                         w13_weight,
                         w13_scale,
@@ -2162,6 +2283,8 @@ impl InklingEngine {
                 self.kernels
                     .moe_nvfp4_w2_grouped(
                         &self.stream,
+                        max_groups,
+                        stage_moe,
                         self.moe_act_bf16,
                         w2_weight,
                         w2_scale,
@@ -2193,22 +2316,11 @@ impl InklingEngine {
                 w2_weight,
                 w2_scale,
             } => {
-                self.kernels
-                    .moe_group_experts(
-                        &self.stream,
-                        self.topk_ids_i32,
-                        m as i32,
-                        self.moe_unique_e,
-                        self.moe_group_counts,
-                        self.moe_group_slots,
-                        self.moe_num_unique,
-                        self.moe_tok_perm_i32,
-                        self.unique_experts_counter.as_device_ptr(),
-                    )
-                    .map_err(|e| e.to_string())?;
+                let max_groups = self.enqueue_moe_grouping(m_tokens)?;
                 self.kernels
                     .moe_mxfp8_w13_grouped(
                         &self.stream,
+                        max_groups,
                         self.mlp_in_bf16,
                         w13_weight,
                         w13_scale,
@@ -2227,6 +2339,7 @@ impl InklingEngine {
                 self.kernels
                     .moe_mxfp8_w2_grouped(
                         &self.stream,
+                        max_groups,
                         self.moe_act_bf16,
                         w2_weight,
                         w2_scale,
@@ -2317,10 +2430,10 @@ impl InklingEngine {
             )
             .map_err(|e| e.to_string())?;
 
-        self.enqueue_verify_block_from_partial(m_tokens)
+        self.enqueue_forward_from_partial(m_tokens, LmHead::AllRows)
     }
 
-    fn enqueue_verify_block_from_partial(&self, m_tokens: usize) -> Result<(), String> {
+    fn enqueue_forward_from_partial(&self, m_tokens: usize, lm: LmHead) -> Result<(), String> {
         let tc = &self.cfg.text_config;
         let m = m_tokens as i32;
         let m_u32 = m_tokens as u32;
@@ -2413,12 +2526,19 @@ impl InklingEngine {
 
         self.capture_tap(self.final_hidden_bf16, 3, m_tokens)?;
 
+        // Per-row LM-head arithmetic does not depend on how many rows run, so the
+        // last-row-only head of a prefill chunk matches the all-rows verify head.
+        let (lm_src, lm_rows) = match lm {
+            LmHead::AllRows => (self.final_hidden_bf16, m),
+            LmHead::LastRow => (self.final_hidden_bf16 + ((m_tokens - 1) * tc.hidden_size * 2) as u64, 1),
+            LmHead::Skip => return Ok(()),
+        };
         self.kernels
             .linear_f32_batched(
                 &self.stream,
-                self.final_hidden_bf16,
+                lm_src,
                 self.weights.unembed,
-                m,
+                lm_rows,
                 h,
                 tc.vocab_size as i32,
                 self.logits_f32,
@@ -2428,7 +2548,7 @@ impl InklingEngine {
             .softcap_mask_batch(
                 &self.stream,
                 self.logits_f32,
-                m,
+                lm_rows,
                 tc.vocab_size as i32,
                 tc.unpadded_vocab_size as i32,
                 tc.final_logit_softcapping,
@@ -2437,7 +2557,7 @@ impl InklingEngine {
         self.kernels
             .argmax_rows_f32(
                 &self.stream,
-                m_u32,
+                lm_rows as u32,
                 self.logits_f32,
                 tc.vocab_size as i32,
                 self.batch_argmax_ids.as_device_ptr(),
@@ -2570,7 +2690,7 @@ impl InklingEngine {
                 )
                 .map_err(|e| e.to_string())?;
         }
-        self.enqueue_verify_block_from_partial(m_tokens)?;
+        self.enqueue_forward_from_partial(m_tokens, LmHead::AllRows)?;
         self.stream.synchronize().map_err(|e| e.to_string())?;
         let argmax_ids = unsafe {
             let s = self.batch_argmax_ids.as_host_slice::<i32>();
@@ -2579,7 +2699,82 @@ impl InklingEngine {
         Ok((argmax_ids, self.taps_bf16))
     }
 
-    /// Chunked prefill (chunks of 8) supporting optional visual embedding spans `(start_tok_idx, gpu_ptr, count)`.
+    /// Sets the prefill chunk size (clamped to `1..=MAX_PREFILL_B`). Chunks <= 8 use the
+    /// speculative verify path (CUDA graphs, all-row LM head); larger chunks use batched
+    /// prefill. Both produce bit-identical KV, taps and final logits.
+    pub fn set_prefill_chunk(&mut self, n: usize) {
+        self.prefill_chunk = n.clamp(1, MAX_PREFILL_B);
+    }
+
+    pub fn prefill_chunk(&self) -> usize {
+        self.prefill_chunk
+    }
+
+    /// Logits of the last prompt token after `prefill_chunked`.
+    pub fn prefill_logits(&self) -> &[f32] {
+        self.logits_row_slice(self.prefill_logits_row)
+    }
+
+    /// One batched-prefill chunk of `1..=MAX_PREFILL_B` tokens at `self.pos`, run eagerly
+    /// (the GPU work per chunk dwarfs launch cost, and launches overlap with execution).
+    /// Returns the argmax of the last row when `last` is set (else 0) and the taps pointer.
+    fn prefill_batch(
+        &mut self,
+        tokens: &[u32],
+        embed_overrides: &[(usize, u64)],
+        last: bool,
+    ) -> Result<(u32, u64), String> {
+        let m_tokens = tokens.len();
+        if m_tokens == 0 || m_tokens > MAX_PREFILL_B {
+            return Err(format!("prefill_batch expects 1..={MAX_PREFILL_B} tokens, got {m_tokens}"));
+        }
+        if self.pos + m_tokens > self.max_seq_len {
+            return Err(format!(
+                "sequence length {} exceeded max_seq_len {}",
+                self.pos + m_tokens,
+                self.max_seq_len
+            ));
+        }
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        unsafe {
+            let ids = self.batch_tok_ids.as_host_slice_mut::<i32>();
+            for (i, &tok) in tokens.iter().enumerate() {
+                ids[i] = tok as i32;
+            }
+            self.batch_base_pos.as_host_slice_mut::<i32>()[0] = self.pos as i32;
+        }
+        let h = self.cfg.text_config.hidden_size as i32;
+        self.kernels
+            .embed_lookup_batch(
+                &self.stream,
+                m_tokens as u32,
+                self.weights.embed,
+                self.weights.embed_norm,
+                self.batch_tok_ids.as_device_ptr(),
+                h,
+                self.cfg.text_config.rms_norm_eps,
+                self.partial_buf,
+            )
+            .map_err(|e| e.to_string())?;
+        for &(slot, src_ptr) in embed_overrides {
+            self.kernels
+                .copy_bf16(&self.stream, src_ptr, self.partial_buf + (slot * h as usize * 2) as u64, h)
+                .map_err(|e| e.to_string())?;
+        }
+        let lm = if last { LmHead::LastRow } else { LmHead::Skip };
+        self.enqueue_forward_from_partial(m_tokens, lm)?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        let tok = if last {
+            unsafe { self.batch_argmax_ids.as_host_slice::<i32>()[0] as u32 }
+        } else {
+            0
+        };
+        Ok((tok, self.taps_bf16))
+    }
+
+    /// Chunked prefill supporting optional visual embedding spans
+    /// `(start_tok_idx, gpu_ptr, count)`. Returns the greedy next token; its logits are
+    /// available from `prefill_logits()`.
     pub fn prefill_chunked(
         &mut self,
         tokens: &[u32],
@@ -2590,9 +2785,12 @@ impl InklingEngine {
             return Err(String::from("prefill_chunked: empty tokens"));
         }
         let h_bytes = self.cfg.text_config.hidden_size * 2;
+        let chunk_len = self.prefill_chunk;
+        let n_chunks = tokens.len().div_ceil(chunk_len);
         let mut last_tok = 0u32;
         let mut offset = 0usize;
-        for chunk in tokens.chunks(8) {
+        for (ci, chunk) in tokens.chunks(chunk_len).enumerate() {
+            let is_last = ci + 1 == n_chunks;
             let base_pos = self.pos;
             let mut overrides = Vec::new();
             for (slot, _) in chunk.iter().enumerate() {
@@ -2604,22 +2802,33 @@ impl InklingEngine {
                     }
                 }
             }
-            let (argmax_ids, taps) = if overrides.is_empty() {
-                self.verify_block_argmax(chunk)?
+            let taps = if chunk_len <= MAX_VERIFY_B {
+                let (argmax_ids, taps) = if overrides.is_empty() {
+                    self.verify_block_argmax(chunk)?
+                } else {
+                    self.verify_block_argmax_with_embeds(chunk, &overrides)?
+                };
+                last_tok = *argmax_ids.last().unwrap();
+                self.prefill_logits_row = chunk.len() - 1;
+                taps
             } else {
-                self.verify_block_argmax_with_embeds(chunk, &overrides)?
+                let (tok, taps) = self.prefill_batch(chunk, &overrides, is_last)?;
+                if is_last {
+                    last_tok = tok;
+                    self.prefill_logits_row = 0;
+                }
+                taps
             };
             self.commit_verified(chunk.len())?;
             self.record_committed_tokens(chunk, !visual_spans.is_empty());
             on_chunk(self, base_pos, taps, chunk.len())?;
-            last_tok = *argmax_ids.last().unwrap();
             offset += chunk.len();
         }
         Ok(last_tok)
     }
 
     pub fn commit_verified(&mut self, accepted_len: usize) -> Result<(), String> {
-        if accepted_len == 0 || accepted_len > 8 {
+        if accepted_len == 0 || accepted_len > MAX_PREFILL_B {
             return Err(format!("invalid accepted_len {accepted_len}"));
         }
         let tc = &self.cfg.text_config;
@@ -2681,6 +2890,88 @@ impl InklingEngine {
         if has_visual {
             self.resident_multimodal = true;
         }
+    }
+
+    fn kv_row_bytes(&self) -> usize {
+        let tc = &self.cfg.text_config;
+        tc.num_key_value_heads * tc.head_dim * 2
+    }
+
+    /// Device bytes one prefix-cache snapshot needs.
+    pub fn snapshot_bytes(&self) -> usize {
+        let tc = &self.cfg.text_config;
+        let kv_row = self.kv_row_bytes();
+        let conv = 2 * 3 * kv_row + 2 * 3 * tc.hidden_size * 2;
+        self.kv_caps.iter().map(|&cap| 2 * cap * kv_row + conv).sum::<usize>()
+            + 6 * self.kv_caps.len() * DEFAULT_ARENA_ALIGN
+    }
+
+    /// Allocates an empty snapshot with the live state's layout.
+    pub fn alloc_snapshot(&self, guard: &MemoryGuard) -> Result<EngineSnapshot, String> {
+        let tc = &self.cfg.text_config;
+        let kv_row = self.kv_row_bytes();
+        let mut arena =
+            UnifiedArena::allocate_device(self.snapshot_bytes(), guard).map_err(|e| e.to_string())?;
+        let mut alloc = |bytes: usize| -> Result<u64, String> {
+            arena
+                .alloc_aligned(bytes.max(16), DEFAULT_ARENA_ALIGN)
+                .map(|s| s.device_ptr)
+                .map_err(|e| e.to_string())
+        };
+        let n = self.kv_caps.len();
+        let (mut k, mut v) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        let (mut kc, mut vc, mut ac, mut mc) =
+            (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        for &cap in &self.kv_caps {
+            k.push(alloc(cap * kv_row)?);
+            v.push(alloc(cap * kv_row)?);
+            kc.push(alloc(3 * kv_row)?);
+            vc.push(alloc(3 * kv_row)?);
+            ac.push(alloc(3 * tc.hidden_size * 2)?);
+            mc.push(alloc(3 * tc.hidden_size * 2)?);
+        }
+        Ok(EngineSnapshot {
+            _arena: arena,
+            k_caches: k,
+            v_caches: v,
+            k_conv_caches: kc,
+            v_conv_caches: vc,
+            attn_conv_caches: ac,
+            mlp_conv_caches: mc,
+            pos: 0,
+            resident_tokens: Vec::new(),
+            resident_multimodal: false,
+        })
+    }
+
+    /// Exchanges the live conversation state with `snap` (KV rows either side uses, full
+    /// local rings, conv states, token history and position).
+    pub fn swap_state(&mut self, snap: &mut EngineSnapshot) -> Result<(), String> {
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        let tc = &self.cfg.text_config;
+        let kv_row = self.kv_row_bytes();
+        let rows = self.pos.max(snap.pos);
+        let conv_kv = 3 * kv_row;
+        let conv_h = 3 * tc.hidden_size * 2;
+        for i in 0..self.kv_caps.len() {
+            let kv_bytes = rows.min(self.kv_caps[i]) * kv_row;
+            let pairs = [
+                (self.k_caches[i], snap.k_caches[i], kv_bytes),
+                (self.v_caches[i], snap.v_caches[i], kv_bytes),
+                (self.k_conv_caches[i], snap.k_conv_caches[i], conv_kv),
+                (self.v_conv_caches[i], snap.v_conv_caches[i], conv_kv),
+                (self.attn_conv_caches[i], snap.attn_conv_caches[i], conv_h),
+                (self.mlp_conv_caches[i], snap.mlp_conv_caches[i], conv_h),
+            ];
+            for (a, b, bytes) in pairs {
+                self.kernels.swap_bytes(&self.stream, a, b, bytes).map_err(|e| e.to_string())?;
+            }
+        }
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        std::mem::swap(&mut self.pos, &mut snap.pos);
+        std::mem::swap(&mut self.resident_tokens, &mut snap.resident_tokens);
+        std::mem::swap(&mut self.resident_multimodal, &mut snap.resident_multimodal);
+        Ok(())
     }
 
     /// Returns the number of prefix tokens already resident in the KV arena that can be skipped

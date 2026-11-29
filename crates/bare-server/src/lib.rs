@@ -1,10 +1,14 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+pub mod metrics;
+
+pub use metrics::{MetricsBackend, ServerMetrics};
 
 pub fn server_banner() -> &'static str {
     "bare-server v0.1 (OpenAI HTTP/SSE)"
@@ -58,6 +62,15 @@ pub struct GenerateStats {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub finish_reason: String,
+    /// Request start to first streamed token (ms), when the backend measures it.
+    pub ttft_ms: Option<f64>,
+    pub decode_tok_s: Option<f64>,
+    /// DSpark draft acceptance (%), speculative backends only.
+    pub accept_rate_pct: Option<f64>,
+    /// Mean speculative draft length K, speculative backends only.
+    pub mean_k: Option<f64>,
+    /// Whether a cached KV prefix was reused, when the backend has a prefix cache.
+    pub prefix_cache_hit: Option<bool>,
 }
 
 pub trait InferenceBackend {
@@ -283,6 +296,15 @@ fn write_json_response(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
+fn write_text_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\n{CORS_HEADERS}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
 fn write_cors_preflight(stream: &mut TcpStream) {
     let resp = format!("HTTP/1.1 204 No Content\r\n{CORS_HEADERS}Content-Length: 0\r\nConnection: close\r\n\r\n");
     let _ = stream.write_all(resp.as_bytes());
@@ -344,12 +366,15 @@ pub fn serve_http_with_config(
         TcpListener::bind(bind_addr).map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
     let model_id = backend.model_id().to_string();
     let (tx, rx) = mpsc::sync_channel::<QueuedJob>(config.max_queue.max(1));
+    let metrics = Arc::new(ServerMetrics::new());
 
+    let worker_metrics = Arc::clone(&metrics);
     std::thread::spawn(move || {
         while let Ok(mut job) = rx.recv() {
+            let mut recording = MetricsBackend { inner: &mut backend, metrics: &worker_metrics };
             handle_generation(
                 &mut job.stream,
-                &mut backend,
+                &mut recording,
                 &job.params,
                 job.is_chat,
                 job.streaming,
@@ -392,6 +417,9 @@ pub fn serve_http_with_config(
             ("GET", "/health") => {
                 write_json_response(&mut stream, "200 OK", r#"{"status":"ok"}"#);
             }
+            ("GET", "/metrics") => {
+                write_text_response(&mut stream, "200 OK", metrics::METRICS_CONTENT_TYPE, &metrics.render());
+            }
             ("GET", "/v1/models") => {
                 let body = json!({
                     "object": "list",
@@ -430,16 +458,13 @@ pub fn serve_http_with_config(
                     reasoning_effort: 0.0,
                     image_urls: Vec::new(),
                 };
-                if tx
-                    .try_send(QueuedJob {
-                        stream,
-                        params,
-                        is_chat: false,
-                        streaming: parsed.stream,
-                    })
-                    .is_err()
-                {
-                    // Queue full
+                if let Err(e) = tx.try_send(QueuedJob {
+                    stream,
+                    params,
+                    is_chat: false,
+                    streaming: parsed.stream,
+                }) {
+                    reject_queued_job(e);
                 }
             }
             ("POST", "/v1/chat/completions") => {
@@ -489,16 +514,7 @@ pub fn serve_http_with_config(
                     is_chat: true,
                     streaming: parsed.stream,
                 }) {
-                    let mut rejected_stream = match e {
-                        mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => {
-                            job.stream
-                        }
-                    };
-                    write_json_response(
-                        &mut rejected_stream,
-                        "503 Service Unavailable",
-                        r#"{"error":"request queue full"}"#,
-                    );
+                    reject_queued_job(e);
                 }
             }
             _ => {
@@ -511,6 +527,14 @@ pub fn serve_http_with_config(
         }
     }
     Ok(())
+}
+
+/// Answers a request the generation queue could not take with 503 instead of dropping it.
+fn reject_queued_job(e: mpsc::TrySendError<QueuedJob>) {
+    let mut job = match e {
+        mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => job,
+    };
+    write_json_response(&mut job.stream, "503 Service Unavailable", r#"{"error":"request queue full"}"#);
 }
 
 fn handle_generation(
