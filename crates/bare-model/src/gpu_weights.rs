@@ -2,6 +2,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use bare_cuda::fp8_kernels::Fp8DenseKernels;
 use bare_cuda::{CudaStream, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::mem_guard::MemoryGuard;
@@ -370,6 +371,113 @@ impl GpuWeightStore {
             mlp_queries_scaled,
             output_query_scaled,
             loop_queries_scaled,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct GpuFp8Mat {
+    pub weight: u64,
+    pub scale: u64,
+}
+
+pub struct GpuFp8LayerDense {
+    pub wq_du: GpuFp8Mat,
+    pub wk_dv: GpuFp8Mat,
+    pub wv_dv: GpuFp8Mat,
+    pub wr_du: GpuFp8Mat,
+    pub gate_attn: GpuFp8Mat,
+    pub attn_sink_proj: GpuFp8Mat,
+    pub wo_ud: GpuFp8Mat,
+    pub k_sconv_dyn: Option<GpuFp8Mat>,
+    pub v_sconv_dyn: Option<GpuFp8Mat>,
+}
+
+pub struct GpuFp8DenseStore {
+    _arena: UnifiedArena,
+    pub unembed: GpuFp8Mat,
+    pub layers: Vec<GpuFp8LayerDense>,
+}
+
+impl GpuFp8DenseStore {
+    pub fn quantize_from(
+        weights: &GpuWeightStore,
+        cfg: &InklingModelConfig,
+        fp8k: &Fp8DenseKernels,
+        guard: &MemoryGuard,
+        stream: &CudaStream,
+    ) -> Result<Self, String> {
+        let tc = &cfg.text_config;
+        let h = tc.hidden_size;
+        let q_dim = tc.num_attention_heads * tc.head_dim;
+        let kv_dim = tc.num_key_value_heads * tc.head_dim;
+        let r_dim = tc.num_attention_heads * tc.d_rel;
+        let dyn_rows = tc.num_key_value_heads * tc.sconv_kernel_size;
+
+        let per_layer_elems =
+            (q_dim + kv_dim + kv_dim + r_dim + q_dim + tc.num_attention_heads + 2 * dyn_rows) * h
+                + h * q_dim;
+        let per_layer_rows =
+            q_dim + kv_dim + kv_dim + r_dim + q_dim + tc.num_attention_heads + 2 * dyn_rows + h;
+        let total_bytes = tc.vocab_size * h
+            + tc.vocab_size * 4
+            + weights.layers.len() * (per_layer_elems + per_layer_rows * 4)
+            + 512 * DEFAULT_ARENA_ALIGN;
+
+        let mut arena =
+            UnifiedArena::allocate_device(total_bytes, guard).map_err(|e| e.to_string())?;
+
+        let mut q_mat = |src_bf16: u64, n: usize, k: usize| -> Result<GpuFp8Mat, String> {
+            let w = arena
+                .alloc_aligned((n * k).max(16), DEFAULT_ARENA_ALIGN)
+                .map_err(|e| e.to_string())?;
+            let s = arena
+                .alloc_aligned((n * 4).max(16), DEFAULT_ARENA_ALIGN)
+                .map_err(|e| e.to_string())?;
+            fp8k.quantize_bf16_to_fp8_rowwise(
+                stream,
+                src_bf16,
+                n as i32,
+                k as i32,
+                w.device_ptr,
+                s.device_ptr,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(GpuFp8Mat {
+                weight: w.device_ptr,
+                scale: s.device_ptr,
+            })
+        };
+
+        let unembed = q_mat(weights.unembed, tc.vocab_size, h)?;
+        let mut layers = Vec::with_capacity(weights.layers.len());
+        for l in &weights.layers {
+            let k_sconv_dyn = match l.k_sconv {
+                GpuSconv::Dynamic { weight_proj, .. } => Some(q_mat(weight_proj, dyn_rows, h)?),
+                GpuSconv::Static { .. } => None,
+            };
+            let v_sconv_dyn = match l.v_sconv {
+                GpuSconv::Dynamic { weight_proj, .. } => Some(q_mat(weight_proj, dyn_rows, h)?),
+                GpuSconv::Static { .. } => None,
+            };
+            layers.push(GpuFp8LayerDense {
+                wq_du: q_mat(l.wq_du, q_dim, h)?,
+                wk_dv: q_mat(l.wk_dv, kv_dim, h)?,
+                wv_dv: q_mat(l.wv_dv, kv_dim, h)?,
+                wr_du: q_mat(l.wr_du, r_dim, h)?,
+                gate_attn: q_mat(l.gate_attn, q_dim, h)?,
+                attn_sink_proj: q_mat(l.attn_sink_proj, tc.num_attention_heads, h)?,
+                wo_ud: q_mat(l.wo_ud, h, q_dim)?,
+                k_sconv_dyn,
+                v_sconv_dyn,
+            });
+        }
+        stream.synchronize().map_err(|e| e.to_string())?;
+
+        Ok(Self {
+            _arena: arena,
+            unembed,
+            layers,
         })
     }
 }

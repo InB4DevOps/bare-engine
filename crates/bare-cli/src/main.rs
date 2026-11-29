@@ -411,6 +411,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut raw_prompt = false;
     let mut prefill_chunk: Option<usize> = None;
     let mut exact_prefill = false;
+    let mut fp8_dense = false;
     let mut use_spec = false;
     let mut sampling = SamplingParams::default();
     let mut reasoning_effort: f32 = 0.0;
@@ -432,6 +433,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             }
             "--prefill-chunk" => prefill_chunk = Some(parse_prefill_chunk_flag(args, &mut i)?),
             "--exact-prefill" => exact_prefill = true,
+            "--fp8-dense" => fp8_dense = true,
             "--temperature" => sampling.temperature = parse_f32_flag(args, &mut i, "--temperature")?,
             "--top-p" => sampling.top_p = parse_f32_flag(args, &mut i, "--top-p")?,
             "--seed" => sampling.seed = Some(parse_u64_flag(args, &mut i, "--seed")?),
@@ -495,6 +497,9 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         comm,
         eff_max_seq_len,
     )?;
+    if fp8_dense {
+        engine.enable_fp8_dense(&guard)?;
+    }
     if let Some(n) = prefill_chunk {
         engine.set_prefill_chunk(n);
     }
@@ -605,6 +610,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let mut prompt = String::from("The capital of France is");
     let mut prefill_chunk: Option<usize> = None;
     let mut exact_prefill = false;
+    let mut fp8_dense = false;
     let mut use_spec = false;
     let mut mem_cfg = MemoryGuardConfig::default();
 
@@ -620,6 +626,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             }
             "--prefill-chunk" => prefill_chunk = Some(parse_prefill_chunk_flag(args, &mut i)?),
             "--exact-prefill" => exact_prefill = true,
+            "--fp8-dense" => fp8_dense = true,
             "--prompt" => prompt = parse_str_flag(args, &mut i, "--prompt")?,
             "--spec" => use_spec = true,
             "--max-mem-gb" => {
@@ -675,6 +682,9 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         comm,
         eff_max_seq_len,
     )?;
+    if fp8_dense {
+        engine.enable_fp8_dense(&guard)?;
+    }
     if let Some(n) = prefill_chunk {
         engine.set_prefill_chunk(n);
     }
@@ -967,6 +977,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut max_seq_len: Option<usize> = None;
     let mut prefix_slots: Option<usize> = None;
     let mut exact_prefill = false;
+    let mut fp8_dense = false;
     let mut draft_steps: usize = DRAFT_STEPS_AUTO;
     let mut use_spec = false;
     let mut api_key: Option<String> = env::var("BARE_API_KEY").ok().filter(|s| !s.is_empty());
@@ -985,6 +996,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 draft_steps = parse_draft_steps_flag(args, &mut i)?;
             }
             "--exact-prefill" => exact_prefill = true,
+            "--fp8-dense" => fp8_dense = true,
             "--prefix-slots" => prefix_slots = Some(parse_u64_flag(args, &mut i, "--prefix-slots")? as usize),
             "--api-key" => api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
             "--max-queue" => max_queue = parse_u64_flag(args, &mut i, "--max-queue")? as usize,
@@ -1057,6 +1069,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         comm,
         eff_max_seq_len,
     )?;
+    if fp8_dense {
+        engine.enable_fp8_dense(&guard)?;
+    }
 
     engine.set_exact_prefill(exact_prefill);
 

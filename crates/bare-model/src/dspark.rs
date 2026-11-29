@@ -1002,16 +1002,30 @@ impl DsparkEngine {
 
         // Batched M=7 base logits on positions 1..8
         let hidden_1_to_7 = self.blk_hidden + (self.cfg.hidden_size * 2) as u64;
-        ik.linear_f32_batched(
-            stream,
-            hidden_1_to_7,
-            engine.unembed_ptr(),
-            (blk - 1) as i32,
-            h,
-            self.vocab_size as i32,
-            self.base_logits_f32,
-        )
-        .map_err(|e| e.to_string())?;
+        if let (Some((w_fp8, s_fp8)), Some(fp8k)) = (engine.fp8_unembed(), engine.fp8_kernels()) {
+            fp8k.linear_fp8_batched_f32(
+                stream,
+                hidden_1_to_7,
+                w_fp8,
+                s_fp8,
+                (blk - 1) as i32,
+                h,
+                self.vocab_size as i32,
+                self.base_logits_f32,
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            ik.linear_f32_batched(
+                stream,
+                hidden_1_to_7,
+                engine.unembed_ptr(),
+                (blk - 1) as i32,
+                h,
+                self.vocab_size as i32,
+                self.base_logits_f32,
+            )
+            .map_err(|e| e.to_string())?;
+        }
 
         // Autoregressive Markov RNN for 7 draft steps (fully async on GPU, 1 sync at end)
         unsafe {

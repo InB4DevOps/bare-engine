@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use bare_cuda::fp8_kernels::{Fp8DenseKernels, GemmSegsFp8Desc};
 use bare_cuda::kernels::{AttnResSources, GemmSegsDesc, InklingKernels};
 use bare_cuda::{CudaContext, CudaGraphExec, CudaStream, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
@@ -8,7 +9,9 @@ use bare_runtime::comm::Communicator;
 use bare_runtime::mem_guard::MemoryGuard;
 
 use crate::config::InklingModelConfig;
-use crate::gpu_weights::{GpuAttnNorm, GpuExperts, GpuSconv, GpuWeightStore};
+use crate::gpu_weights::{
+    GpuAttnNorm, GpuExperts, GpuFp8DenseStore, GpuSconv, GpuWeightStore,
+};
 use crate::safetensors::SafetensorsArchive;
 use crate::weights::InklingTextWeights;
 
@@ -70,6 +73,8 @@ pub struct InklingEngine {
     kernels: InklingKernels,
     cfg: InklingModelConfig,
     weights: GpuWeightStore,
+    fp8_kernels: Option<Fp8DenseKernels>,
+    fp8_dense: Option<GpuFp8DenseStore>,
     comm: Arc<dyn Communicator>,
 
     _arena: UnifiedArena,
@@ -336,6 +341,8 @@ impl InklingEngine {
             kernels,
             cfg,
             weights,
+            fp8_kernels: None,
+            fp8_dense: None,
             comm,
             _arena: arena,
             step_args,
@@ -455,6 +462,35 @@ impl InklingEngine {
 
     pub fn unembed_ptr(&self) -> u64 {
         self.weights.unembed
+    }
+
+    pub fn enable_fp8_dense(&mut self, guard: &MemoryGuard) -> Result<(), String> {
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        let fp8k = Fp8DenseKernels::load().map_err(|e| e.to_string())?;
+        let store = GpuFp8DenseStore::quantize_from(
+            &self.weights,
+            &self.cfg,
+            &fp8k,
+            guard,
+            &self.stream,
+        )?;
+        self.fp8_kernels = Some(fp8k);
+        self.fp8_dense = Some(store);
+        self.decode_graph = None;
+        for g in &mut self.verify_graphs {
+            *g = None;
+        }
+        Ok(())
+    }
+
+    pub fn fp8_unembed(&self) -> Option<(u64, u64)> {
+        self.fp8_dense
+            .as_ref()
+            .map(|s| (s.unembed.weight, s.unembed.scale))
+    }
+
+    pub fn fp8_kernels(&self) -> Option<&Fp8DenseKernels> {
+        self.fp8_kernels.as_ref()
     }
 
     pub fn embed_ptr(&self) -> u64 {
@@ -1819,27 +1855,29 @@ impl InklingEngine {
                 GpuSconv::Static { .. } => None,
             };
             let dyn_rows = (tc.num_key_value_heads * tc.sconv_kernel_size) as i32;
-            if m_tokens >= 4 && m_tokens <= 8 {
-                let mut segs = GemmSegsDesc::default();
-                segs.add(lw.wq_du, self.q_bf16, q_dim, 0);
-                segs.add(lw.wr_du, self.r_bf16, r_dim, 0);
-                segs.add(lw.gate_attn, self.gate_bf16, q_dim, 0);
-                segs.add(
-                    lw.attn_sink_proj,
-                    self.sinks_bf16,
-                    tc.num_attention_heads as i32,
-                    0,
-                );
-                segs.add(lw.wk_dv, self.k_bf16, kv_dim, 1);
-                segs.add(lw.wv_dv, self.v_bf16, kv_dim, 2);
-                if let Some(kw) = k_dyn_w {
-                    segs.add(kw, self.k_dyn_bf16, dyn_rows, 1);
-                }
-                if let Some(vw) = v_dyn_w {
-                    segs.add(vw, self.v_dyn_bf16, dyn_rows, 2);
-                }
-                self.kernels
-                    .linear_seg_bf16_for_m(
+            if m_tokens <= 8 {
+                if let (Some(fp8k), Some(fp8)) = (self.fp8_kernels.as_ref(), self.fp8_dense.as_ref()) {
+                    let fl = &fp8.layers[layer_idx];
+                    let mut segs = GemmSegsFp8Desc::default();
+                    segs.add(fl.wq_du.weight, fl.wq_du.scale, self.q_bf16, q_dim, 0);
+                    segs.add(fl.wr_du.weight, fl.wr_du.scale, self.r_bf16, r_dim, 0);
+                    segs.add(fl.gate_attn.weight, fl.gate_attn.scale, self.gate_bf16, q_dim, 0);
+                    segs.add(
+                        fl.attn_sink_proj.weight,
+                        fl.attn_sink_proj.scale,
+                        self.sinks_bf16,
+                        tc.num_attention_heads as i32,
+                        0,
+                    );
+                    segs.add(fl.wk_dv.weight, fl.wk_dv.scale, self.k_bf16, kv_dim, 1);
+                    segs.add(fl.wv_dv.weight, fl.wv_dv.scale, self.v_bf16, kv_dim, 2);
+                    if let Some(km) = fl.k_sconv_dyn {
+                        segs.add(km.weight, km.scale, self.k_dyn_bf16, dyn_rows, 1);
+                    }
+                    if let Some(vm) = fl.v_sconv_dyn {
+                        segs.add(vm.weight, vm.scale, self.v_dyn_bf16, dyn_rows, 2);
+                    }
+                    fp8k.linear_seg_fp8_for_m(
                         &self.stream,
                         m_tokens,
                         self.q_src_bf16,
@@ -1849,6 +1887,74 @@ impl InklingEngine {
                         segs,
                     )
                     .map_err(|e| e.to_string())?;
+                } else if m_tokens >= 4 {
+                    let mut segs = GemmSegsDesc::default();
+                    segs.add(lw.wq_du, self.q_bf16, q_dim, 0);
+                    segs.add(lw.wr_du, self.r_bf16, r_dim, 0);
+                    segs.add(lw.gate_attn, self.gate_bf16, q_dim, 0);
+                    segs.add(
+                        lw.attn_sink_proj,
+                        self.sinks_bf16,
+                        tc.num_attention_heads as i32,
+                        0,
+                    );
+                    segs.add(lw.wk_dv, self.k_bf16, kv_dim, 1);
+                    segs.add(lw.wv_dv, self.v_bf16, kv_dim, 2);
+                    if let Some(kw) = k_dyn_w {
+                        segs.add(kw, self.k_dyn_bf16, dyn_rows, 1);
+                    }
+                    if let Some(vw) = v_dyn_w {
+                        segs.add(vw, self.v_dyn_bf16, dyn_rows, 2);
+                    }
+                    self.kernels
+                        .linear_seg_bf16_for_m(
+                            &self.stream,
+                            m_tokens,
+                            self.q_src_bf16,
+                            k_src,
+                            v_src,
+                            h,
+                            segs,
+                        )
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    self.kernels
+                        .linear_bf16_batched(&self.stream, self.q_src_bf16, lw.wq_du, m, h, q_dim, self.q_bf16)
+                        .map_err(|e| e.to_string())?;
+                    self.kernels
+                        .linear_bf16_batched(&self.stream, self.q_src_bf16, lw.wr_du, m, h, r_dim, self.r_bf16)
+                        .map_err(|e| e.to_string())?;
+                    self.kernels
+                        .linear_bf16_batched(&self.stream, self.q_src_bf16, lw.gate_attn, m, h, q_dim, self.gate_bf16)
+                        .map_err(|e| e.to_string())?;
+                    self.kernels
+                        .linear_bf16_batched(
+                            &self.stream,
+                            self.q_src_bf16,
+                            lw.attn_sink_proj,
+                            m,
+                            h,
+                            tc.num_attention_heads as i32,
+                            self.sinks_bf16,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    self.kernels
+                        .linear_bf16_batched(&self.stream, k_src, lw.wk_dv, m, h, kv_dim, self.k_bf16)
+                        .map_err(|e| e.to_string())?;
+                    self.kernels
+                        .linear_bf16_batched(&self.stream, v_src, lw.wv_dv, m, h, kv_dim, self.v_bf16)
+                        .map_err(|e| e.to_string())?;
+                    if let Some(kw) = k_dyn_w {
+                        self.kernels
+                            .linear_bf16_batched(&self.stream, k_src, kw, m, h, dyn_rows, self.k_dyn_bf16)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if let Some(vw) = v_dyn_w {
+                        self.kernels
+                            .linear_bf16_batched(&self.stream, v_src, vw, m, h, dyn_rows, self.v_dyn_bf16)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
             } else {
                 self.kernels
                     .linear_bf16_batched(&self.stream, self.q_src_bf16, lw.wq_du, m, h, q_dim, self.q_bf16)
@@ -2158,9 +2264,30 @@ impl InklingEngine {
                 self.gated_bf16,
             )
             .map_err(|e| e.to_string())?;
-        self.kernels
-            .linear_bf16_batched(&self.stream, self.gated_bf16, lw.wo_ud, m, q_dim, h, self.attn_proj_bf16)
-            .map_err(|e| e.to_string())?;
+        if m_tokens <= 8 {
+            if let (Some(fp8k), Some(fp8)) = (self.fp8_kernels.as_ref(), self.fp8_dense.as_ref()) {
+                let wo = fp8.layers[layer_idx].wo_ud;
+                fp8k.linear_fp8_batched_bf16(
+                    &self.stream,
+                    self.gated_bf16,
+                    wo.weight,
+                    wo.scale,
+                    m,
+                    q_dim,
+                    h,
+                    self.attn_proj_bf16,
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                self.kernels
+                    .linear_bf16_batched(&self.stream, self.gated_bf16, lw.wo_ud, m, q_dim, h, self.attn_proj_bf16)
+                    .map_err(|e| e.to_string())?;
+            }
+        } else {
+            self.kernels
+                .linear_bf16_batched(&self.stream, self.gated_bf16, lw.wo_ud, m, q_dim, h, self.attn_proj_bf16)
+                .map_err(|e| e.to_string())?;
+        }
         self.comm
             .all_reduce_bf16(self.attn_proj_bf16, m_tokens * tc.hidden_size, &self.stream)?;
         let h_sconv_scale = (tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
@@ -2687,17 +2814,45 @@ impl InklingEngine {
             LmHead::LastRow => (self.final_hidden_bf16 + ((m_tokens - 1) * tc.hidden_size * 2) as u64, 1),
             LmHead::Skip => return Ok(()),
         };
-        self.kernels
-            .linear_f32_batched(
-                &self.stream,
-                lm_src,
-                self.weights.unembed,
-                lm_rows,
-                h,
-                tc.vocab_size as i32,
-                self.logits_f32,
-            )
-            .map_err(|e| e.to_string())?;
+        if lm_rows <= 8 {
+            if let (Some(fp8k), Some(fp8)) = (self.fp8_kernels.as_ref(), self.fp8_dense.as_ref()) {
+                fp8k.linear_fp8_batched_f32(
+                    &self.stream,
+                    lm_src,
+                    fp8.unembed.weight,
+                    fp8.unembed.scale,
+                    lm_rows,
+                    h,
+                    tc.vocab_size as i32,
+                    self.logits_f32,
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                self.kernels
+                    .linear_f32_batched(
+                        &self.stream,
+                        lm_src,
+                        self.weights.unembed,
+                        lm_rows,
+                        h,
+                        tc.vocab_size as i32,
+                        self.logits_f32,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        } else {
+            self.kernels
+                .linear_f32_batched(
+                    &self.stream,
+                    lm_src,
+                    self.weights.unembed,
+                    lm_rows,
+                    h,
+                    tc.vocab_size as i32,
+                    self.logits_f32,
+                )
+                .map_err(|e| e.to_string())?;
+        }
         self.kernels
             .softcap_mask_batch(
                 &self.stream,
