@@ -95,6 +95,11 @@ extern "C" {
         byteCount: usize,
         hStream: CUstream,
     ) -> CUresult;
+    pub fn cuMemcpyDtoH_v2(
+        dstHost: *mut c_void,
+        srcDevice: CUdeviceptr,
+        byteCount: usize,
+    ) -> CUresult;
     pub fn cuMemcpyDtoHAsync_v2(
         dstHost: *mut c_void,
         srcDevice: CUdeviceptr,

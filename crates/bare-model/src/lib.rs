@@ -3,6 +3,7 @@ pub mod dspark;
 pub mod engine;
 pub mod gpu_weights;
 pub mod safetensors;
+pub mod sampling;
 pub mod tokenizer;
 pub mod vision;
 pub mod weights;
@@ -14,11 +15,15 @@ pub use config::{
 };
 pub use dspark::{
     generate_speculative_greedy, generate_speculative_multimodal_stream,
-    generate_speculative_stream, DsparkEngine, SpecGenOutput,
+    generate_speculative_sampled_stream, generate_speculative_stream, DsparkEngine, SpecGenOutput,
 };
 pub use engine::{GenOutput, InklingEngine};
 pub use safetensors::{DType, MmapFile, SafetensorsArchive, TensorMeta, TensorView};
-pub use tokenizer::{format_chat_prompt, BareTokenizer};
+pub use sampling::{find_stop_suffix, logits_to_probs, sample_from_probs, Rng, SamplingParams};
+pub use tokenizer::{
+    format_chat_prompt, parse_reasoning_effort, parse_reasoning_effort_str, render_chat_prompt,
+    BareTokenizer, InklingStreamParser, ParsedDelta,
+};
 pub use vision::{
     image_content_token_id, image_placeholder_token_id, load_image_source, preprocess_image_bytes,
     VisionEngine,

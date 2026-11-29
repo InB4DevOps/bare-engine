@@ -1,20 +1,25 @@
 use std::env;
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::time::Instant;
 
 use bare_cuda::{CudaContext, CudaDevice, DeviceBuffer};
 use bare_model::{
-    format_chat_prompt, generate_speculative_multimodal_stream, image_placeholder_token_id,
-    load_image_source, BareTokenizer, DsparkEngine, DsparkWeights, InklingEngine,
-    InklingModelConfig, InklingTextWeights, QuantConfig, SafetensorsArchive, ShardConfig,
-    VisionEngine,
+    find_stop_suffix, format_chat_prompt, generate_speculative_sampled_stream,
+    image_placeholder_token_id, load_image_source, parse_reasoning_effort_str, render_chat_prompt,
+    BareTokenizer, DsparkEngine, DsparkWeights, InklingEngine, InklingModelConfig,
+    InklingStreamParser, InklingTextWeights, ParsedDelta, QuantConfig, SafetensorsArchive,
+    SamplingParams, ShardConfig, VisionEngine,
 };
 use bare_runtime::comm::NoopCommunicator;
 use bare_runtime::diag::run_system_diag;
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB, MIB};
-use bare_server::{serve_http, GenerateParams, GenerateStats, InferenceBackend};
+use bare_server::{
+    serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, ServeConfig,
+    StreamEvent,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -42,6 +47,113 @@ fn parse_str_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<String
         .ok_or_else(|| format!("missing value for {flag}"))?;
     *idx += 1;
     Ok(next.clone())
+}
+
+fn parse_f32_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<f32, String> {
+    let next = args
+        .get(*idx + 1)
+        .ok_or_else(|| format!("missing value for {flag}"))?;
+    *idx += 1;
+    next.parse::<f32>()
+        .map_err(|_| format!("invalid float for {flag}: {next}"))
+}
+
+fn home_dir() -> PathBuf {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn has_required_files(dir: &Path, need_spec: bool) -> bool {
+    let base = ["config.json", "hf_quant_config.json", "tokenizer.json", "model-00001-of-00001.safetensors"];
+    base.iter().all(|f| dir.join(f).is_file()) && (!need_spec || dir.join("mtp.safetensors").is_file())
+}
+
+fn resolve_model_dir(spec: &str, need_spec: bool) -> Result<PathBuf, String> {
+    let p = Path::new(spec);
+    if p.is_dir() {
+        return Ok(p.to_path_buf());
+    }
+    let looks_like_hf_repo =
+        !spec.starts_with('/') && !spec.starts_with('.') && spec.matches('/').count() == 1;
+    if !looks_like_hf_repo {
+        return Err(format!("model directory not found: {spec}"));
+    }
+
+    let slug = spec.replace('/', "--");
+    let bare_dir = home_dir().join(".cache/bare/models").join(&slug);
+    if has_required_files(&bare_dir, need_spec) {
+        return Ok(bare_dir);
+    }
+
+    let hf_snaps = home_dir()
+        .join(".cache/huggingface/hub")
+        .join(format!("models--{slug}"))
+        .join("snapshots");
+    if let Ok(entries) = fs::read_dir(&hf_snaps) {
+        for entry in entries.flatten() {
+            let snap = entry.path();
+            if snap.is_dir() && has_required_files(&snap, need_spec) {
+                return Ok(snap);
+            }
+        }
+    }
+
+    fs::create_dir_all(&bare_dir)
+        .map_err(|e| format!("failed to create {}: {e}", bare_dir.display()))?;
+    let mut files = vec![
+        "config.json",
+        "hf_quant_config.json",
+        "tokenizer.json",
+        "model-00001-of-00001.safetensors",
+    ];
+    if need_spec {
+        files.push("mtp.safetensors");
+    }
+    let hf_token = env::var("HF_TOKEN").ok().filter(|s| !s.is_empty());
+
+    for fname in files {
+        let dst = bare_dir.join(fname);
+        if dst.is_file() {
+            continue;
+        }
+        let part = bare_dir.join(format!("{fname}.part"));
+        let url = format!("https://huggingface.co/{spec}/resolve/main/{fname}");
+        eprintln!("Downloading {spec}/{fname} -> {}", dst.display());
+        let mut cmd = Command::new("curl");
+        cmd.arg("-fL")
+            .arg("--progress-bar")
+            .arg("-C")
+            .arg("-")
+            .arg("-o")
+            .arg(&part);
+        if let Some(ref tok) = hf_token {
+            cmd.arg("-H").arg(format!("Authorization: Bearer {tok}"));
+        }
+        cmd.arg(&url);
+        let status = cmd
+            .status()
+            .map_err(|e| format!("failed to invoke curl for {url}: {e}"))?;
+        if !status.success() {
+            return Err(format!("curl download failed for {url} (exit {status})"));
+        }
+        fs::rename(&part, &dst)
+            .map_err(|e| format!("failed to finalize {}: {e}", dst.display()))?;
+    }
+    Ok(bare_dir)
+}
+
+fn resolve_max_seq_len(
+    explicit: Option<usize>,
+    guard: &MemoryGuard,
+    weights_bytes: u64,
+    use_spec: bool,
+) -> Result<usize, String> {
+    if let Some(n) = explicit {
+        return Ok(n);
+    }
+    let budget = guard.compute_budget(weights_bytes).map_err(|e| e.to_string())?;
+    Ok(MemoryGuard::recommend_max_seq_len(&budget, use_spec))
 }
 
 fn run_diag(args: &[String]) -> Result<(), String> {
@@ -93,7 +205,8 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let dir = model_dir.ok_or_else(|| String::from("usage: bare inspect <model_dir>"))?;
+    let model_spec = model_dir.ok_or_else(|| String::from("usage: bare inspect <model_dir_or_hf_repo>"))?;
+    let dir = resolve_model_dir(&model_spec.to_string_lossy(), true)?;
     let t0 = Instant::now();
 
     let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
@@ -204,11 +317,13 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = None;
     let mut prompt = String::from("What is the capital of France? Answer in one word.");
     let mut images: Vec<String> = Vec::new();
-    let mut max_tokens: usize = 16;
-    let mut max_seq_len: usize = 4096;
-    let mut draft_steps: usize = 7;
+    let mut max_tokens: usize = 64;
+    let mut max_seq_len: Option<usize> = None;
+    let mut draft_steps: usize = 5;
     let mut raw_prompt = false;
     let mut use_spec = false;
+    let mut sampling = SamplingParams::default();
+    let mut reasoning_effort: f32 = 0.0;
     let mut mem_cfg = MemoryGuardConfig::default();
 
     let mut i = 0;
@@ -220,13 +335,21 @@ fn run_inference(args: &[String]) -> Result<(), String> {
                 max_tokens = parse_u64_flag(args, &mut i, "--max-tokens")? as usize;
             }
             "--max-seq-len" => {
-                max_seq_len = parse_u64_flag(args, &mut i, "--max-seq-len")? as usize;
+                max_seq_len = Some(parse_u64_flag(args, &mut i, "--max-seq-len")? as usize);
             }
             "--draft-steps" => {
                 draft_steps = parse_u64_flag(args, &mut i, "--draft-steps")? as usize;
                 if !(1..=7).contains(&draft_steps) {
                     return Err(format!("--draft-steps must be 1..=7, got {draft_steps}"));
                 }
+            }
+            "--temperature" => sampling.temperature = parse_f32_flag(args, &mut i, "--temperature")?,
+            "--top-p" => sampling.top_p = parse_f32_flag(args, &mut i, "--top-p")?,
+            "--seed" => sampling.seed = Some(parse_u64_flag(args, &mut i, "--seed")?),
+            "--stop" => sampling.stop.push(parse_str_flag(args, &mut i, "--stop")?),
+            "--reasoning-effort" => {
+                let s = parse_str_flag(args, &mut i, "--reasoning-effort")?;
+                reasoning_effort = parse_reasoning_effort_str(&s)?;
             }
             "--max-mem-gb" => {
                 let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
@@ -236,7 +359,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--raw] [--spec]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <1..=7>] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--spec]"
                 );
                 return Ok(());
             }
@@ -248,7 +371,8 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let dir = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir> ..."))?;
+    let model_spec = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
+    let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     let t_load = Instant::now();
 
     let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
@@ -258,6 +382,12 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let tokenizer = BareTokenizer::from_dir(&dir)?;
 
     let guard = MemoryGuard::new(mem_cfg);
+    let eff_max_seq_len = resolve_max_seq_len(
+        max_seq_len,
+        &guard,
+        text_weights.total_bytes as u64,
+        use_spec,
+    )?;
     let dev = CudaDevice::get(0).map_err(|e| e.to_string())?;
     let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
     let comm = Arc::new(NoopCommunicator);
@@ -269,7 +399,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         cfg.clone(),
         &guard,
         comm,
-        max_seq_len,
+        eff_max_seq_len,
     )?;
 
     let mut dspark_opt = if use_spec {
@@ -281,7 +411,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             &dspark_w,
             &engine,
             &guard,
-            max_seq_len,
+            eff_max_seq_len,
         )?)
     } else {
         None
@@ -298,24 +428,25 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
     let (prompt_ids, _vis_bufs, vis_spans) = if let Some(vision) = vision_opt.as_ref() {
-        build_multimodal_prompt(&tokenizer, &prompt, &images, 0.0, vision, &engine)?
+        build_multimodal_prompt(&tokenizer, &prompt, &images, reasoning_effort, vision, &engine)?
     } else {
         let formatted = if raw_prompt {
             prompt.clone()
         } else {
-            format_chat_prompt(None, &prompt, 0.0)
+            format_chat_prompt(None, &prompt, reasoning_effort)
         };
         (tokenizer.encode(&formatted, false)?, Vec::new(), Vec::new())
     };
 
     if let Some(dspark) = dspark_opt.as_mut() {
-        let gen = generate_speculative_multimodal_stream(
+        let gen = generate_speculative_sampled_stream(
             &mut engine,
             dspark,
             &prompt_ids,
             &vis_spans,
             max_tokens,
             draft_steps,
+            &sampling,
             &mut |_| true,
         )?;
         let text = tokenizer.decode(&gen.token_ids, false)?;
@@ -334,7 +465,13 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         println!("Token IDs  : {:?}", gen.token_ids);
         println!("Output     : {text}");
     } else {
-        let gen = engine.generate_greedy_multimodal(&prompt_ids, &vis_spans, max_tokens)?;
+        let gen = engine.generate_sampled_multimodal_stream(
+            &prompt_ids,
+            &vis_spans,
+            max_tokens,
+            &sampling,
+            &mut |_| true,
+        )?;
         let text = tokenizer.decode(&gen.token_ids, false)?;
 
         println!("=== BARE Inference ===");
@@ -361,8 +498,8 @@ fn run_inference(args: &[String]) -> Result<(), String> {
 fn run_bench(args: &[String]) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = None;
     let mut tokens: usize = 64;
-    let mut max_seq_len: usize = 4096;
-    let mut draft_steps: usize = 7;
+    let mut max_seq_len: Option<usize> = None;
+    let mut draft_steps: usize = 5;
     let mut prompt = String::from("The capital of France is");
     let mut use_spec = false;
     let mut mem_cfg = MemoryGuardConfig::default();
@@ -371,7 +508,9 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--tokens" => tokens = parse_u64_flag(args, &mut i, "--tokens")? as usize,
-            "--max-seq-len" => max_seq_len = parse_u64_flag(args, &mut i, "--max-seq-len")? as usize,
+            "--max-seq-len" => {
+                max_seq_len = Some(parse_u64_flag(args, &mut i, "--max-seq-len")? as usize);
+            }
             "--draft-steps" => {
                 draft_steps = parse_u64_flag(args, &mut i, "--draft-steps")? as usize;
                 if !(1..=7).contains(&draft_steps) {
@@ -386,7 +525,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare bench <model_dir> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <K>] [--prompt <text>] [--spec]"
+                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <K>] [--prompt <text>] [--spec]"
                 );
                 return Ok(());
             }
@@ -398,7 +537,8 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let dir = model_dir.ok_or_else(|| String::from("usage: bare bench <model_dir> ..."))?;
+    let model_spec = model_dir.ok_or_else(|| String::from("usage: bare bench <model_dir_or_hf_repo> ..."))?;
+    let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     let t_load = Instant::now();
 
     let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
@@ -408,6 +548,12 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let tokenizer = BareTokenizer::from_dir(&dir)?;
 
     let guard = MemoryGuard::new(mem_cfg);
+    let eff_max_seq_len = resolve_max_seq_len(
+        max_seq_len,
+        &guard,
+        text_weights.total_bytes as u64,
+        use_spec,
+    )?;
     let dev = CudaDevice::get(0).map_err(|e| e.to_string())?;
     let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
     let comm = Arc::new(NoopCommunicator);
@@ -419,7 +565,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         cfg.clone(),
         &guard,
         comm,
-        max_seq_len,
+        eff_max_seq_len,
     )?;
 
     let mut dspark_opt = if use_spec {
@@ -431,7 +577,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             &dspark_w,
             &engine,
             &guard,
-            max_seq_len,
+            eff_max_seq_len,
         )?)
     } else {
         None
@@ -440,13 +586,14 @@ fn run_bench(args: &[String]) -> Result<(), String> {
 
     let prompt_ids = tokenizer.encode(&prompt, false)?;
     if let Some(dspark) = dspark_opt.as_mut() {
-        let gen = generate_speculative_multimodal_stream(
+        let gen = generate_speculative_sampled_stream(
             &mut engine,
             dspark,
             &prompt_ids,
             &[],
             tokens,
             draft_steps,
+            &SamplingParams::default(),
             &mut |_| true,
         )?;
         println!("=== BARE Benchmark (DSpark Speculative, K={}) ===", gen.draft_steps);
@@ -507,6 +654,7 @@ struct BareBackend {
     model_id: String,
     model_dir: PathBuf,
     guard: MemoryGuard,
+    draft_steps: usize,
 }
 
 impl InferenceBackend for BareBackend {
@@ -517,9 +665,8 @@ impl InferenceBackend for BareBackend {
     fn generate_stream(
         &mut self,
         params: &GenerateParams,
-        on_chunk: &mut dyn FnMut(&str) -> bool,
+        on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
-        self.engine.reset_caches()?;
         let (prompt_ids, _vis_bufs, vis_spans) = if !params.image_urls.is_empty() {
             if self.vision.is_none() {
                 let vcfg = self
@@ -539,6 +686,14 @@ impl InferenceBackend for BareBackend {
                 vision,
                 &self.engine,
             )?
+        } else if params.is_chat && !params.messages.is_empty() {
+            let formatted = render_chat_prompt(
+                &params.messages,
+                params.tools.as_deref(),
+                params.tool_choice.as_ref(),
+                params.reasoning_effort,
+            )?;
+            (self.tokenizer.encode(&formatted, false)?, Vec::new(), Vec::new())
         } else {
             let formatted = if params.is_chat {
                 format_chat_prompt(None, &params.prompt, params.reasoning_effort)
@@ -549,44 +704,115 @@ impl InferenceBackend for BareBackend {
         };
         let prompt_tokens = prompt_ids.len();
 
+        let reuse = self.engine.prefix_reuse_len(&prompt_ids, !vis_spans.is_empty());
+        if reuse == 0 {
+            self.engine.reset_caches()?;
+        } else {
+            eprintln!("[prefix-cache] reused {reuse} / {prompt_tokens} tokens");
+        }
+        let active_prompt = &prompt_ids[reuse..];
+
+        let sampling = SamplingParams {
+            temperature: params.temperature,
+            top_p: params.top_p,
+            seed: params.seed,
+            stop: params.stop.clone(),
+        };
+
+        let mut parser = InklingStreamParser::new(params.is_chat);
+        let tokenizer = &self.tokenizer;
+        let stops = &params.stop;
+        let mut content_tail = String::new();
+        let mut stopped_by_seq = false;
+
+        let mut handle_toks = |new_toks: &[u32]| -> bool {
+            for &tok in new_toks {
+                for ev in parser.push_token(tok, tokenizer) {
+                    let mapped = match ev {
+                        ParsedDelta::Reasoning(r) => StreamEvent::Reasoning(r),
+                        ParsedDelta::Content(c) => {
+                            if !stops.is_empty() {
+                                content_tail.push_str(&c);
+                                if let Some(cut) = find_stop_suffix(&content_tail, stops) {
+                                    let keep_len = content_tail.len() - cut;
+                                    let emit_part = if c.len() > keep_len {
+                                        c[..c.len() - keep_len].to_string()
+                                    } else {
+                                        String::new()
+                                    };
+                                    stopped_by_seq = true;
+                                    if !emit_part.is_empty() && !on_event(StreamEvent::Content(emit_part)) {
+                                        return false;
+                                    }
+                                    return false;
+                                }
+                                if content_tail.len() > 256 {
+                                    let trim = content_tail.len() - 256;
+                                    if content_tail.is_char_boundary(trim) {
+                                        content_tail.drain(..trim);
+                                    }
+                                }
+                            }
+                            StreamEvent::Content(c)
+                        }
+                        ParsedDelta::ToolCall {
+                            index,
+                            id,
+                            name,
+                            arguments,
+                        } => StreamEvent::ToolCall {
+                            index,
+                            id,
+                            name,
+                            arguments,
+                        },
+                    };
+                    if !on_event(mapped) {
+                        return false;
+                    }
+                }
+                if stopped_by_seq {
+                    return false;
+                }
+            }
+            true
+        };
+
         let completion_tokens = if let Some(dspark) = self.dspark.as_mut() {
-            let mut acc_ids: Vec<u32> = Vec::new();
-            let mut emitted_len = 0usize;
-            let tokenizer = &self.tokenizer;
-            let gen = generate_speculative_multimodal_stream(
+            let gen = generate_speculative_sampled_stream(
                 &mut self.engine,
                 dspark,
-                &prompt_ids,
+                active_prompt,
                 &vis_spans,
                 params.max_tokens,
-                7,
-                &mut |new_toks| {
-                    acc_ids.extend_from_slice(new_toks);
-                    if let Ok(full) = tokenizer.decode(&acc_ids, true) {
-                        if full.len() > emitted_len {
-                            let delta = &full[emitted_len..];
-                            emitted_len = full.len();
-                            return on_chunk(delta);
-                        }
-                    }
-                    true
-                },
+                self.draft_steps,
+                &sampling,
+                &mut handle_toks,
             )?;
             gen.token_ids.len()
         } else {
-            let gen = self.engine.generate_greedy_multimodal(
-                &prompt_ids,
+            let gen = self.engine.generate_sampled_multimodal_stream(
+                active_prompt,
                 &vis_spans,
                 params.max_tokens,
+                &sampling,
+                &mut handle_toks,
             )?;
-            let text = self.tokenizer.decode(&gen.token_ids, true)?;
-            let _ = on_chunk(&text);
             gen.token_ids.len()
+        };
+
+        let finish_reason = if parser.saw_tool_call {
+            String::from("tool_calls")
+        } else if completion_tokens >= params.max_tokens && !stopped_by_seq {
+            String::from("length")
+        } else {
+            String::from("stop")
         };
 
         Ok(GenerateStats {
             prompt_tokens,
             completion_tokens,
+            finish_reason,
         })
     }
 }
@@ -595,8 +821,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = None;
     let mut host = String::from("0.0.0.0");
     let mut port: u64 = 8080;
-    let mut max_seq_len: usize = 2048;
+    let mut max_seq_len: Option<usize> = None;
+    let mut draft_steps: usize = 5;
     let mut use_spec = false;
+    let mut api_key: Option<String> = None;
+    let mut max_queue: usize = 32;
     let mut mem_cfg = MemoryGuardConfig::default();
 
     let mut i = 0;
@@ -604,7 +833,17 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--host" => host = parse_str_flag(args, &mut i, "--host")?,
             "--port" => port = parse_u64_flag(args, &mut i, "--port")?,
-            "--max-seq-len" => max_seq_len = parse_u64_flag(args, &mut i, "--max-seq-len")? as usize,
+            "--max-seq-len" => {
+                max_seq_len = Some(parse_u64_flag(args, &mut i, "--max-seq-len")? as usize);
+            }
+            "--draft-steps" => {
+                draft_steps = parse_u64_flag(args, &mut i, "--draft-steps")? as usize;
+                if !(1..=7).contains(&draft_steps) {
+                    return Err(format!("--draft-steps must be 1..=7, got {draft_steps}"));
+                }
+            }
+            "--api-key" => api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
+            "--max-queue" => max_queue = parse_u64_flag(args, &mut i, "--max-queue")? as usize,
             "--max-mem-gb" => {
                 let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
                 mem_cfg.max_mem_bytes = Some(gb.saturating_mul(GIB));
@@ -612,7 +851,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare serve <model_dir> [--host 0.0.0.0] [--port 8080] [--spec] [--max-seq-len 2048]"
+                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 0.0.0.0] [--port 8080] [--spec] [--draft-steps 5] [--max-seq-len <auto>] [--api-key <key>] [--max-queue 32]"
                 );
                 return Ok(());
             }
@@ -624,7 +863,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let dir = model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir> ..."))?;
+    let model_spec = model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
+    let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     let t_load = Instant::now();
 
     let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
@@ -634,6 +874,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let tokenizer = BareTokenizer::from_dir(&dir)?;
 
     let guard = MemoryGuard::new(mem_cfg);
+    let eff_max_seq_len = resolve_max_seq_len(
+        max_seq_len,
+        &guard,
+        text_weights.total_bytes as u64,
+        use_spec,
+    )?;
     let dev = CudaDevice::get(0).map_err(|e| e.to_string())?;
     let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
     let comm = Arc::new(NoopCommunicator);
@@ -645,7 +891,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         cfg.clone(),
         &guard,
         comm,
-        max_seq_len,
+        eff_max_seq_len,
     )?;
 
     let dspark = if use_spec {
@@ -657,7 +903,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             &dspark_w,
             &engine,
             &guard,
-            max_seq_len,
+            eff_max_seq_len,
         )?)
     } else {
         None
@@ -666,10 +912,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let bind_addr = format!("{host}:{port}");
     println!(
-        "bare serve listening on http://{bind_addr} (loaded in {load_ms:.1} ms, spec={use_spec})"
+        "bare serve listening on http://{bind_addr} (loaded in {load_ms:.1} ms, spec={use_spec}, K={draft_steps}, max_seq_len={eff_max_seq_len}, auth={})",
+        api_key.is_some()
     );
 
-    let mut backend = BareBackend {
+    let backend = BareBackend {
         vision: None,
         dspark,
         engine,
@@ -677,8 +924,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         model_id: String::from("thinkingmachines/Inkling-2-Mini"),
         model_dir: dir,
         guard,
+        draft_steps,
     };
-    serve_http(&bind_addr, &mut backend)
+    serve_http_with_config(&bind_addr, backend, ServeConfig { api_key, max_queue })
 }
 
 fn main() -> ExitCode {

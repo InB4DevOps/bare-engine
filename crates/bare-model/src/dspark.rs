@@ -437,6 +437,202 @@ impl DsparkEngine {
         let ik = engine.inkling_kernels();
         let k_steps = draft_steps.clamp(1, self.cfg.block_size - 1);
         let blk = k_steps + 1;
+        let h = self.cfg.hidden_size as i32;
+        let hidden_1_to_7 = self.run_draft_block_backbone(engine, anchor_tok, start_pos, blk)?;
+
+        let draft_ptr = self.draft_toks_buf.as_device_ptr();
+        let mut cur_state = self.rnn_state_a;
+        let mut next_state = self.rnn_state_b;
+
+        for step in 0..(blk - 1) {
+            let step_hidden = hidden_1_to_7 + (step * self.cfg.hidden_size * 2) as u64;
+            let step_base_logits = self.base_logits_f32 + (step * self.vocab_size * 4) as u64;
+            let prev_tok_ptr = draft_ptr + (step * 4) as u64;
+            let next_tok_ptr = draft_ptr + ((step + 1) * 4) as u64;
+            let mr = self.cfg.markov_rank as i32;
+            self.dk
+                .rnn_concat(
+                    stream,
+                    cur_state,
+                    prev_tok_ptr,
+                    self.markov_w1,
+                    step_hidden,
+                    self.f_rnn,
+                    mr,
+                    h,
+                    self.rnn_concat_bf16,
+                )
+                .map_err(|e| e.to_string())?;
+            ik.linear_bf16(
+                stream,
+                self.rnn_concat_bf16,
+                self.rnn_proj_w,
+                2 * mr + 2 * h,
+                3 * mr,
+                self.rnn_proj_out_bf16,
+            )
+            .map_err(|e| e.to_string())?;
+            self.dk
+                .rnn_gates(
+                    stream,
+                    self.rnn_proj_out_bf16,
+                    self.rnn_proj_b,
+                    cur_state,
+                    mr,
+                    next_state,
+                    self.rnn_latent,
+                )
+                .map_err(|e| e.to_string())?;
+            self.dk
+                .step_logits(
+                    stream,
+                    step_base_logits,
+                    self.rnn_latent,
+                    self.fold_w,
+                    self.fold_b,
+                    self.vocab_size as i32,
+                    self.unpadded_vocab_size as i32,
+                    mr,
+                    self.step_logits_f32,
+                )
+                .map_err(|e| e.to_string())?;
+            ik.argmax_rows_f32(
+                stream,
+                1,
+                self.step_logits_f32,
+                self.vocab_size as i32,
+                next_tok_ptr,
+            )
+            .map_err(|e| e.to_string())?;
+            std::mem::swap(&mut cur_state, &mut next_state);
+        }
+
+        stream.synchronize().map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(blk);
+        unsafe {
+            let s = self.draft_toks_buf.as_host_slice::<i32>();
+            for i in 0..blk {
+                out.push(s[i] as u32);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn draft_block_sampled(
+        &mut self,
+        engine: &InklingEngine,
+        anchor_tok: u32,
+        start_pos: usize,
+        draft_steps: usize,
+        sampling: &crate::sampling::SamplingParams,
+        rng: &mut crate::sampling::Rng,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
+        let stream = engine.stream();
+        let ik = engine.inkling_kernels();
+        let k_steps = draft_steps.clamp(1, self.cfg.block_size - 1);
+        let blk = k_steps + 1;
+        let h = self.cfg.hidden_size as i32;
+        let hidden_1_to_7 = self.run_draft_block_backbone(engine, anchor_tok, start_pos, blk)?;
+
+        let draft_ptr = self.draft_toks_buf.as_device_ptr();
+        let mut cur_state = self.rnn_state_a;
+        let mut next_state = self.rnn_state_b;
+        let mut host_logits = vec![0.0f32; self.vocab_size];
+        let mut q_probs = Vec::with_capacity(k_steps);
+
+        for step in 0..(blk - 1) {
+            let step_hidden = hidden_1_to_7 + (step * self.cfg.hidden_size * 2) as u64;
+            let step_base_logits = self.base_logits_f32 + (step * self.vocab_size * 4) as u64;
+            let prev_tok_ptr = draft_ptr + (step * 4) as u64;
+            let mr = self.cfg.markov_rank as i32;
+            self.dk
+                .rnn_concat(
+                    stream,
+                    cur_state,
+                    prev_tok_ptr,
+                    self.markov_w1,
+                    step_hidden,
+                    self.f_rnn,
+                    mr,
+                    h,
+                    self.rnn_concat_bf16,
+                )
+                .map_err(|e| e.to_string())?;
+            ik.linear_bf16(
+                stream,
+                self.rnn_concat_bf16,
+                self.rnn_proj_w,
+                2 * mr + 2 * h,
+                3 * mr,
+                self.rnn_proj_out_bf16,
+            )
+            .map_err(|e| e.to_string())?;
+            self.dk
+                .rnn_gates(
+                    stream,
+                    self.rnn_proj_out_bf16,
+                    self.rnn_proj_b,
+                    cur_state,
+                    mr,
+                    next_state,
+                    self.rnn_latent,
+                )
+                .map_err(|e| e.to_string())?;
+            self.dk
+                .step_logits(
+                    stream,
+                    step_base_logits,
+                    self.rnn_latent,
+                    self.fold_w,
+                    self.fold_b,
+                    self.vocab_size as i32,
+                    self.unpadded_vocab_size as i32,
+                    mr,
+                    self.step_logits_f32,
+                )
+                .map_err(|e| e.to_string())?;
+            stream.synchronize().map_err(|e| e.to_string())?;
+            let host_bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    host_logits.as_mut_ptr() as *mut u8,
+                    self.vocab_size * 4,
+                )
+            };
+            bare_cuda::copy_from_device_sync(host_bytes, self.step_logits_f32)
+                .map_err(|e| e.to_string())?;
+            let q = crate::sampling::logits_to_probs(
+                &host_logits,
+                self.unpadded_vocab_size,
+                sampling.temperature,
+                sampling.top_p,
+            );
+            let next_tok = crate::sampling::sample_from_probs(&q, rng);
+            unsafe {
+                self.draft_toks_buf.as_host_slice_mut::<i32>()[step + 1] = next_tok as i32;
+            }
+            q_probs.push(q);
+            std::mem::swap(&mut cur_state, &mut next_state);
+        }
+
+        let mut out = Vec::with_capacity(blk);
+        unsafe {
+            let s = self.draft_toks_buf.as_host_slice::<i32>();
+            for i in 0..blk {
+                out.push(s[i] as u32);
+            }
+        }
+        Ok((out, q_probs))
+    }
+
+    fn run_draft_block_backbone(
+        &mut self,
+        engine: &InklingEngine,
+        anchor_tok: u32,
+        start_pos: usize,
+        blk: usize,
+    ) -> Result<u64, String> {
+        let stream = engine.stream();
+        let ik = engine.inkling_kernels();
         let m = blk as i32;
         let m_u32 = blk as u32;
         let h = self.cfg.hidden_size as i32;
@@ -653,83 +849,7 @@ impl DsparkEngine {
             );
             self.draft_toks_buf.as_host_slice_mut::<i32>()[0] = anchor_tok as i32;
         }
-
-        let draft_ptr = self.draft_toks_buf.as_device_ptr();
-        let mut cur_state = self.rnn_state_a;
-        let mut next_state = self.rnn_state_b;
-
-        for step in 0..(blk - 1) {
-            let step_hidden = hidden_1_to_7 + (step * self.cfg.hidden_size * 2) as u64;
-            let step_base_logits = self.base_logits_f32 + (step * self.vocab_size * 4) as u64;
-            let prev_tok_ptr = draft_ptr + (step * 4) as u64;
-            let next_tok_ptr = draft_ptr + ((step + 1) * 4) as u64;
-            let mr = self.cfg.markov_rank as i32;
-            self.dk
-                .rnn_concat(
-                    stream,
-                    cur_state,
-                    prev_tok_ptr,
-                    self.markov_w1,
-                    step_hidden,
-                    self.f_rnn,
-                    mr,
-                    h,
-                    self.rnn_concat_bf16,
-                )
-                .map_err(|e| e.to_string())?;
-            ik.linear_bf16(
-                stream,
-                self.rnn_concat_bf16,
-                self.rnn_proj_w,
-                2 * mr + 2 * h,
-                3 * mr,
-                self.rnn_proj_out_bf16,
-            )
-            .map_err(|e| e.to_string())?;
-            self.dk
-                .rnn_gates(
-                    stream,
-                    self.rnn_proj_out_bf16,
-                    self.rnn_proj_b,
-                    cur_state,
-                    mr,
-                    next_state,
-                    self.rnn_latent,
-                )
-                .map_err(|e| e.to_string())?;
-            self.dk
-                .step_logits(
-                    stream,
-                    step_base_logits,
-                    self.rnn_latent,
-                    self.fold_w,
-                    self.fold_b,
-                    self.vocab_size as i32,
-                    self.unpadded_vocab_size as i32,
-                    mr,
-                    self.step_logits_f32,
-                )
-                .map_err(|e| e.to_string())?;
-            ik.argmax_rows_f32(
-                stream,
-                1,
-                self.step_logits_f32,
-                self.vocab_size as i32,
-                next_tok_ptr,
-            )
-            .map_err(|e| e.to_string())?;
-            std::mem::swap(&mut cur_state, &mut next_state);
-        }
-
-        stream.synchronize().map_err(|e| e.to_string())?;
-        let mut out = Vec::with_capacity(blk);
-        unsafe {
-            let s = self.draft_toks_buf.as_host_slice::<i32>();
-            for i in 0..blk {
-                out.push(s[i] as u32);
-            }
-        }
-        Ok(out)
+        Ok(hidden_1_to_7)
     }
 }
 
@@ -871,6 +991,230 @@ pub fn generate_speculative_multimodal_stream(
 
         let t2 = Instant::now();
         engine.commit_verified(accepted_in_step)?;
+        engine.record_committed_tokens(&draft[..accepted_in_step], false);
+        dspark.commit_context(engine, taps, base_pos, accepted_in_step)?;
+        commit_ms += t2.elapsed().as_secs_f64() * 1000.0;
+
+        let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+        let per_tok_ms = step_ms / accepted_in_step.max(1) as f64;
+        for _ in 0..accepted_in_step {
+            tpot_samples_ms.push(per_tok_ms);
+        }
+
+        steps += 1;
+        cur_tok = next_anchor;
+        if hit_eos {
+            break;
+        }
+    }
+
+    let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+    let decode_toks = generated.len().saturating_sub(1);
+    let decode_tok_s = if decode_ms > 0.0 {
+        decode_toks as f64 / (decode_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let mean_accept_len = if steps > 0 {
+        decode_toks as f64 / steps as f64
+    } else {
+        0.0
+    };
+    let accept_rate_pct = if total_drafted > 0 {
+        (total_accepted_draft as f64 / total_drafted as f64) * 100.0
+    } else {
+        0.0
+    };
+    let mean_tpot_ms = if decode_toks > 0 {
+        decode_ms / decode_toks as f64
+    } else {
+        0.0
+    };
+    let median_tpot_ms = if tpot_samples_ms.is_empty() {
+        0.0
+    } else {
+        tpot_samples_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mid = tpot_samples_ms.len() / 2;
+        if tpot_samples_ms.len() % 2 == 0 {
+            0.5 * (tpot_samples_ms[mid - 1] + tpot_samples_ms[mid])
+        } else {
+            tpot_samples_ms[mid]
+        }
+    };
+    let eff_layers = engine.config().text_config.effective_num_layers();
+    let mean_unique_experts_per_layer = if steps > 0 && eff_layers > 0 {
+        engine.unique_experts_total() as f64 / (steps * eff_layers) as f64
+    } else {
+        0.0
+    };
+
+    Ok(SpecGenOutput {
+        token_ids: generated,
+        prefill_ms,
+        decode_ms,
+        decode_tok_s,
+        steps,
+        draft_steps: k_steps,
+        mean_accept_len,
+        accept_rate_pct,
+        mean_tpot_ms,
+        median_tpot_ms,
+        mean_unique_experts_per_layer,
+        draft_ms,
+        verify_ms,
+        commit_ms,
+    })
+}
+
+pub fn generate_speculative_sampled_stream(
+    engine: &mut InklingEngine,
+    dspark: &mut DsparkEngine,
+    prompt_ids: &[u32],
+    visual_spans: &[(usize, u64, usize)],
+    max_new_tokens: usize,
+    draft_steps: usize,
+    sampling: &crate::sampling::SamplingParams,
+    on_tokens: &mut dyn FnMut(&[u32]) -> bool,
+) -> Result<SpecGenOutput, String> {
+    if sampling.is_greedy() {
+        return generate_speculative_multimodal_stream(
+            engine,
+            dspark,
+            prompt_ids,
+            visual_spans,
+            max_new_tokens,
+            draft_steps,
+            on_tokens,
+        );
+    }
+    if prompt_ids.is_empty() {
+        return Err(String::from("prompt_ids cannot be empty"));
+    }
+    let k_steps = draft_steps.clamp(1, 7);
+    let eos = engine.config().eos_token_id;
+    let unpadded = engine.config().text_config.unpadded_vocab_size;
+    let mut rng = crate::sampling::Rng::from_seed(sampling.seed);
+
+    let t_pre = Instant::now();
+    let last_chunk_len = (prompt_ids.len() - 1) % 8 + 1;
+    let _ = engine.prefill_chunked(prompt_ids, visual_spans, |eng, base_pos, taps, count| {
+        dspark.commit_context(eng, taps, base_pos, count)
+    })?;
+    let first_probs = crate::sampling::logits_to_probs(
+        engine.logits_row_slice(last_chunk_len - 1),
+        unpadded,
+        sampling.temperature,
+        sampling.top_p,
+    );
+    let first_tok = crate::sampling::sample_from_probs(&first_probs, &mut rng);
+    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+    let mut generated = Vec::with_capacity(max_new_tokens);
+    generated.push(first_tok);
+    if !on_tokens(&[first_tok]) || first_tok == eos || max_new_tokens == 1 {
+        return Ok(SpecGenOutput {
+            token_ids: generated,
+            prefill_ms,
+            decode_ms: 0.0,
+            decode_tok_s: 0.0,
+            steps: 0,
+            draft_steps: k_steps,
+            mean_accept_len: 1.0,
+            accept_rate_pct: 0.0,
+            mean_tpot_ms: 0.0,
+            median_tpot_ms: 0.0,
+            mean_unique_experts_per_layer: 0.0,
+            draft_ms: 0.0,
+            verify_ms: 0.0,
+            commit_ms: 0.0,
+        });
+    }
+
+    engine.reset_unique_experts_counter();
+    let mut cur_tok = first_tok;
+    let mut steps = 0usize;
+    let mut total_accepted_draft = 0usize;
+    let mut total_drafted = 0usize;
+    let mut tpot_samples_ms: Vec<f64> = Vec::new();
+    let mut draft_ms = 0.0;
+    let mut verify_ms = 0.0;
+    let mut commit_ms = 0.0;
+    let t_dec = Instant::now();
+
+    while generated.len() < max_new_tokens {
+        let base_pos = engine.pos;
+        let t_step = Instant::now();
+        let t0 = Instant::now();
+        let (draft, q_probs) =
+            dspark.draft_block_sampled(engine, cur_tok, base_pos, k_steps, sampling, &mut rng)?;
+        draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let (_argmax_ids, taps) = engine.verify_block_argmax(&draft)?;
+        verify_ms += t1.elapsed().as_secs_f64() * 1000.0;
+
+        let mut accepted_in_step = 0usize;
+        let mut hit_eos = false;
+        let mut next_anchor = 0u32;
+        let step_start_idx = generated.len();
+
+        for i in 0..k_steps {
+            let p_i = crate::sampling::logits_to_probs(
+                engine.logits_row_slice(i),
+                unpadded,
+                sampling.temperature,
+                sampling.top_p,
+            );
+            let x = draft[i + 1] as usize;
+            let q_x = q_probs[i].get(x).copied().unwrap_or(0.0);
+            let p_x = p_i.get(x).copied().unwrap_or(0.0);
+            let u = rng.next_f32();
+            total_drafted += 1;
+
+            if q_x > 0.0 && u * q_x <= p_x {
+                let tok = draft[i + 1];
+                accepted_in_step += 1;
+                generated.push(tok);
+                next_anchor = tok;
+                total_accepted_draft += 1;
+                if tok == eos || generated.len() >= max_new_tokens {
+                    hit_eos = true;
+                    break;
+                }
+                if i + 1 == k_steps {
+                    let p_bonus = crate::sampling::logits_to_probs(
+                        engine.logits_row_slice(k_steps),
+                        unpadded,
+                        sampling.temperature,
+                        sampling.top_p,
+                    );
+                    let bonus_tok = crate::sampling::sample_from_probs(&p_bonus, &mut rng);
+                    accepted_in_step += 1;
+                    generated.push(bonus_tok);
+                    next_anchor = bonus_tok;
+                    if bonus_tok == eos || generated.len() >= max_new_tokens {
+                        hit_eos = true;
+                    }
+                }
+            } else {
+                let res_tok = crate::sampling::sample_residual(&p_i, &q_probs[i], &mut rng);
+                accepted_in_step += 1;
+                generated.push(res_tok);
+                next_anchor = res_tok;
+                if res_tok == eos || generated.len() >= max_new_tokens {
+                    hit_eos = true;
+                }
+                break;
+            }
+        }
+
+        if !on_tokens(&generated[step_start_idx..]) {
+            hit_eos = true;
+        }
+
+        let t2 = Instant::now();
+        engine.commit_verified(accepted_in_step)?;
+        engine.record_committed_tokens(&draft[..accepted_in_step], false);
         dspark.commit_context(engine, taps, base_pos, accepted_in_step)?;
         commit_ms += t2.elapsed().as_secs_f64() * 1000.0;
 

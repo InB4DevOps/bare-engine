@@ -103,6 +103,8 @@ pub struct InklingEngine {
     pub pos: usize,
     pub max_seq_len: usize,
     kv_caps: Vec<usize>,
+    resident_tokens: Vec<u32>,
+    resident_multimodal: bool,
     ctx: CudaContext,
 }
 
@@ -319,6 +321,8 @@ impl InklingEngine {
             pos: 0,
             max_seq_len,
             kv_caps,
+            resident_tokens: Vec::new(),
+            resident_multimodal: false,
         };
         engine.reset_caches()?;
         for i in 0..engine.k_caches.len() {
@@ -376,6 +380,8 @@ impl InklingEngine {
 
     pub fn reset_caches(&mut self) -> Result<(), String> {
         self.pos = 0;
+        self.resident_tokens.clear();
+        self.resident_multimodal = false;
         let tc = &self.cfg.text_config;
         let kv_bytes = tc.num_key_value_heads * tc.head_dim * 2;
         let h_bytes = tc.hidden_size * 2;
@@ -1236,6 +1242,7 @@ impl InklingEngine {
             .map_err(|e| e.to_string())?;
         self.stream.synchronize().map_err(|e| e.to_string())?;
         self.pos += 1;
+        self.record_committed_tokens(&[token_id], false);
 
         let logits = unsafe {
             std::slice::from_raw_parts(
@@ -1293,6 +1300,90 @@ impl InklingEngine {
             }
             let logits = self.forward_one_token(next_tok)?;
             next_tok = argmax_f32(&logits) as u32;
+        }
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        let decode_tok_s = if generated.len() > 1 && decode_ms > 0.0 {
+            (generated.len() - 1) as f64 / (decode_ms / 1000.0)
+        } else if !generated.is_empty() && decode_ms > 0.0 {
+            generated.len() as f64 / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+
+        Ok(GenOutput {
+            token_ids: generated,
+            prefill_ms,
+            decode_ms,
+            decode_tok_s,
+        })
+    }
+
+    /// Host-visible logits slice for row `row` (`0..8`) populated by `verify_block_argmax` or `forward_one_token`.
+    pub fn logits_row_slice(&self, row: usize) -> &[f32] {
+        let vocab = self.cfg.text_config.vocab_size;
+        unsafe {
+            let base = self.logits_host.as_device_ptr() as *const f32;
+            std::slice::from_raw_parts(base.add(row * vocab), vocab)
+        }
+    }
+
+    pub fn generate_sampled_multimodal_stream(
+        &mut self,
+        prompt_ids: &[u32],
+        visual_spans: &[(usize, u64, usize)],
+        max_new_tokens: usize,
+        sampling: &crate::sampling::SamplingParams,
+        on_tokens: &mut dyn FnMut(&[u32]) -> bool,
+    ) -> Result<GenOutput, String> {
+        if prompt_ids.is_empty() {
+            return Err(String::from("prompt_ids cannot be empty"));
+        }
+        let t_pre = Instant::now();
+        let unpadded = self.cfg.text_config.unpadded_vocab_size;
+        let mut rng = crate::sampling::Rng::from_seed(sampling.seed);
+
+        let first_tok = if sampling.is_greedy() {
+            if visual_spans.is_empty() && prompt_ids.len() <= 8 {
+                let logits = self.forward_tokens(prompt_ids)?;
+                argmax_f32(&logits) as u32
+            } else {
+                self.prefill_chunked(prompt_ids, visual_spans, |_, _, _, _| Ok(()))?
+            }
+        } else {
+            let last_chunk_len = (prompt_ids.len() - 1) % 8 + 1;
+            let _ = self.prefill_chunked(prompt_ids, visual_spans, |_, _, _, _| Ok(()))?;
+            let probs = crate::sampling::logits_to_probs(
+                self.logits_row_slice(last_chunk_len - 1),
+                unpadded,
+                sampling.temperature,
+                sampling.top_p,
+            );
+            crate::sampling::sample_from_probs(&probs, &mut rng)
+        };
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+        let mut generated = Vec::with_capacity(max_new_tokens);
+        let t_dec = Instant::now();
+        let eos = self.cfg.eos_token_id;
+        let mut next_tok = first_tok;
+
+        for step in 0..max_new_tokens {
+            generated.push(next_tok);
+            if !on_tokens(&[next_tok]) || next_tok == eos || step + 1 == max_new_tokens {
+                break;
+            }
+            let logits = self.forward_one_token(next_tok)?;
+            next_tok = if sampling.is_greedy() {
+                argmax_f32(&logits) as u32
+            } else {
+                let probs = crate::sampling::logits_to_probs(
+                    &logits,
+                    unpadded,
+                    sampling.temperature,
+                    sampling.top_p,
+                );
+                crate::sampling::sample_from_probs(&probs, &mut rng)
+            };
         }
         let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
         let decode_tok_s = if generated.len() > 1 && decode_ms > 0.0 {
@@ -2495,6 +2586,7 @@ impl InklingEngine {
                 self.verify_block_argmax_with_embeds(chunk, &overrides)?
             };
             self.commit_verified(chunk.len())?;
+            self.record_committed_tokens(chunk, !visual_spans.is_empty());
             on_chunk(self, base_pos, taps, chunk.len())?;
             last_tok = *argmax_ids.last().unwrap();
             offset += chunk.len();
@@ -2559,6 +2651,42 @@ impl InklingEngine {
     pub fn unique_experts_total(&self) -> u64 {
         unsafe { self.unique_experts_counter.as_host_slice::<i32>()[0].max(0) as u64 }
     }
+
+    pub fn record_committed_tokens(&mut self, toks: &[u32], has_visual: bool) {
+        self.resident_tokens.extend_from_slice(toks);
+        if has_visual {
+            self.resident_multimodal = true;
+        }
+    }
+
+    /// Returns the number of prefix tokens already resident in the KV arena that can be skipped
+    /// without re-prefilling (0 if reset is required).
+    pub fn prefix_reuse_len(&self, prompt_ids: &[u32], has_visual: bool) -> usize {
+        compute_prefix_reuse_len(
+            &self.resident_tokens,
+            self.resident_multimodal,
+            self.pos,
+            prompt_ids,
+            has_visual,
+        )
+    }
+}
+
+pub fn compute_prefix_reuse_len(
+    resident: &[u32],
+    resident_mm: bool,
+    engine_pos: usize,
+    prompt_ids: &[u32],
+    has_visual: bool,
+) -> usize {
+    if has_visual || resident_mm || resident.is_empty() || engine_pos != resident.len() {
+        return 0;
+    }
+    if prompt_ids.len() > resident.len() && prompt_ids[..resident.len()] == resident[..] {
+        resident.len()
+    } else {
+        0
+    }
 }
 
 pub fn argmax_f32(xs: &[f32]) -> usize {
@@ -2571,4 +2699,20 @@ pub fn argmax_f32(xs: &[f32]) -> usize {
         }
     }
     best_idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_prefix_reuse_len;
+
+    #[test]
+    fn prefix_reuse_len_checks() {
+        let resident = vec![10, 20, 30, 40];
+        assert_eq!(compute_prefix_reuse_len(&resident, false, 4, &[10, 20, 30, 40, 50], false), 4);
+        assert_eq!(compute_prefix_reuse_len(&resident, false, 4, &[10, 20, 99, 40, 50], false), 0);
+        assert_eq!(compute_prefix_reuse_len(&resident, false, 4, &[10, 20, 30, 40], false), 0);
+        assert_eq!(compute_prefix_reuse_len(&resident, true, 4, &[10, 20, 30, 40, 50], false), 0);
+        assert_eq!(compute_prefix_reuse_len(&resident, false, 4, &[10, 20, 30, 40, 50], true), 0);
+        assert_eq!(compute_prefix_reuse_len(&resident, false, 3, &[10, 20, 30, 40, 50], false), 0);
+    }
 }

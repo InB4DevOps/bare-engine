@@ -476,6 +476,17 @@ pub fn copy_to_device_sync(dst: u64, src: &[u8]) -> Result<(), CudaError> {
     )
 }
 
+/// Blocking device->host copy, used by speculative rejection sampling for draft logits.
+pub fn copy_from_device_sync(dst: &mut [u8], src: u64) -> Result<(), CudaError> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    check(
+        unsafe { cuMemcpyDtoH_v2(dst.as_mut_ptr() as *mut c_void, src, dst.len()) },
+        "cuMemcpyDtoH_v2",
+    )
+}
+
 pub struct DeviceBuffer {
     ptr: CUdeviceptr,
     bytes: usize,

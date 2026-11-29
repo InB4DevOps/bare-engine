@@ -258,6 +258,26 @@ impl MemoryGuard {
             }
         })
     }
+
+    /// Recommends a safe default `max_seq_len` for 64 GB and 128 GB unified-memory systems
+    /// based on available KV headroom, preventing OOM / swap thrashing.
+    pub fn recommend_max_seq_len(budget: &MemoryBudget, use_spec: bool) -> usize {
+        let safety_and_fixed = 2 * GIB + 512 * MIB;
+        let usable = budget.kv_arena_bytes.saturating_sub(safety_and_fixed);
+        let bytes_per_tok: u64 = if use_spec { 44 * 1024 } else { 32 * 1024 };
+        let max_by_mem = (usable / bytes_per_tok) as usize;
+        let profile_cap = match budget.profile {
+            MemoryProfile::Spark64GB => 16384,
+            MemoryProfile::Spark128GB => 32768,
+        };
+        let target = max_by_mem.min(profile_cap);
+        for &tier in &[32768usize, 16384, 8192, 4096, 2048] {
+            if target >= tier {
+                return tier;
+            }
+        }
+        2048
+    }
 }
 
 #[cfg(test)]
@@ -313,5 +333,36 @@ SwapFree:       15728636 kB
             headroom_err,
             MemoryGuardError::InsufficientHeadroom { .. }
         ));
+    }
+
+    #[test]
+    fn recommends_safe_max_seq_len_for_64gb_and_128gb() {
+        let info64 = HostMemInfo {
+            mem_total_bytes: 64 * GIB,
+            mem_available_bytes: 58 * GIB,
+            swap_total_bytes: 0,
+            swap_free_bytes: 0,
+        };
+        let guard = MemoryGuard::new(MemoryGuardConfig::default());
+        let b64 = guard.compute_budget_from_info(&info64, 20 * GIB).unwrap();
+        assert_eq!(MemoryGuard::recommend_max_seq_len(&b64, true), 16384);
+
+        let tight64 = HostMemInfo {
+            mem_total_bytes: 64 * GIB,
+            mem_available_bytes: 31 * GIB,
+            swap_total_bytes: 0,
+            swap_free_bytes: 0,
+        };
+        let bt = guard.compute_budget_from_info(&tight64, 20 * GIB).unwrap();
+        assert_eq!(MemoryGuard::recommend_max_seq_len(&bt, true), 8192);
+
+        let info128 = HostMemInfo {
+            mem_total_bytes: 121 * GIB,
+            mem_available_bytes: 110 * GIB,
+            swap_total_bytes: 0,
+            swap_free_bytes: 0,
+        };
+        let b128 = guard.compute_budget_from_info(&info128, 20 * GIB).unwrap();
+        assert_eq!(MemoryGuard::recommend_max_seq_len(&b128, true), 32768);
     }
 }

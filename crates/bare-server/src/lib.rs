@@ -1,26 +1,63 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc;
 
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 pub fn server_banner() -> &'static str {
     "bare-server v0.1 (OpenAI HTTP/SSE)"
 }
 
 #[derive(Debug, Clone)]
+pub struct ServeConfig {
+    pub api_key: Option<String>,
+    pub max_queue: usize,
+}
+
+impl Default for ServeConfig {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            max_queue: 32,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct GenerateParams {
     pub prompt: String,
+    pub messages: Vec<Value>,
+    pub tools: Option<Vec<Value>>,
+    pub tool_choice: Option<Value>,
     pub is_chat: bool,
     pub max_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub seed: Option<u64>,
+    pub stop: Vec<String>,
     pub reasoning_effort: f32,
     pub image_urls: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    Reasoning(String),
+    Content(String),
+    ToolCall {
+        index: usize,
+        id: String,
+        name: String,
+        arguments: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct GenerateStats {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
+    pub finish_reason: String,
 }
 
 pub trait InferenceBackend {
@@ -28,7 +65,7 @@ pub trait InferenceBackend {
     fn generate_stream(
         &mut self,
         params: &GenerateParams,
-        on_chunk: &mut dyn FnMut(&str) -> bool,
+        on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String>;
 }
 
@@ -39,33 +76,87 @@ struct CompletionReq {
     max_tokens: usize,
     #[serde(default)]
     stream: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatMessage {
-    role: String,
-    content: serde_json::Value,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    stop: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ChatCompletionReq {
-    messages: Vec<ChatMessage>,
+    messages: Vec<Value>,
     #[serde(default = "default_max_tokens")]
     max_tokens: usize,
     #[serde(default)]
     stream: bool,
     #[serde(default)]
-    reasoning_effort: Option<f32>,
+    reasoning_effort: Option<Value>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    stop: Option<Value>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
 }
 
 fn default_max_tokens() -> usize {
-    128
+    512
 }
 
-fn extract_content_parts(val: &serde_json::Value, images: &mut Vec<String>) -> String {
+fn parse_stop_sequences(val: Option<&Value>) -> Vec<String> {
     match val {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Array(arr) => {
+        Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_effort(val: Option<&Value>) -> Result<f32, String> {
+    let Some(v) = val else {
+        return Ok(0.9);
+    };
+    if v.is_null() {
+        return Ok(0.9);
+    }
+    if let Some(s) = v.as_str() {
+        return match s.trim() {
+            "none" => Ok(0.0),
+            "minimal" => Ok(0.1),
+            "low" => Ok(0.2),
+            "medium" => Ok(0.7),
+            "high" => Ok(0.9),
+            "xhigh" | "max" => Ok(0.99),
+            other => Err(format!("unknown reasoning_effort: {other}")),
+        };
+    }
+    if let Some(num) = v.as_f64() {
+        let f = num as f32;
+        if !(0.0..=0.99).contains(&f) {
+            return Err(format!("reasoning_effort must be in [0.0, 0.99], got {f}"));
+        }
+        return Ok(f);
+    }
+    Err(format!("invalid reasoning_effort: {v}"))
+}
+
+fn extract_content_parts(val: &Value, images: &mut Vec<String>) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
             let mut text_parts = Vec::new();
             for item in arr {
                 let kind = item.get("type").and_then(|t| t.as_str()).unwrap_or("text");
@@ -91,7 +182,7 @@ fn extract_content_parts(val: &serde_json::Value, images: &mut Vec<String>) -> S
 }
 
 pub fn extract_chat_multimodal(
-    messages: &[serde_json::Value],
+    messages: &[Value],
 ) -> Result<(Option<String>, String, Vec<String>), String> {
     let mut sys: Option<String> = None;
     let mut user: Option<String> = None;
@@ -116,7 +207,7 @@ pub fn extract_chat_multimodal(
     Ok((sys, u, images))
 }
 
-pub fn extract_chat_prompt(messages: &[serde_json::Value]) -> Result<(Option<String>, String), String> {
+pub fn extract_chat_prompt(messages: &[Value]) -> Result<(Option<String>, String), String> {
     let (sys, u, _) = extract_chat_multimodal(messages)?;
     Ok((sys, u))
 }
@@ -124,6 +215,7 @@ pub fn extract_chat_prompt(messages: &[serde_json::Value]) -> Result<(Option<Str
 struct HttpRequest {
     method: String,
     path: String,
+    headers: HashMap<String, String>,
     body: Vec<u8>,
 }
 
@@ -146,6 +238,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         .unwrap_or("/")
         .to_string();
 
+    let mut headers = HashMap::new();
     let mut content_len = 0usize;
     loop {
         let mut line = String::new();
@@ -156,9 +249,12 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse::<usize>().unwrap_or(0);
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" {
+                content_len = val.parse::<usize>().unwrap_or(0);
             }
+            headers.insert(key, val);
         }
     }
 
@@ -168,14 +264,27 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
             .read_exact(&mut body)
             .map_err(|e| format!("failed to read body: {e}"))?;
     }
-    Ok(HttpRequest { method, path, body })
+    Ok(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
 }
+
+const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n";
 
 fn write_json_response(stream: &mut TcpStream, status: &str, body: &str) {
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\n{CORS_HEADERS}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn write_cors_preflight(stream: &mut TcpStream) {
+    let resp = format!("HTTP/1.1 204 No Content\r\n{CORS_HEADERS}Content-Length: 0\r\nConnection: close\r\n\r\n");
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
 }
@@ -184,9 +293,70 @@ pub fn format_sse_data(payload: &str) -> String {
     format!("data: {payload}\n\n")
 }
 
-pub fn serve_http(bind_addr: &str, backend: &mut dyn InferenceBackend) -> Result<(), String> {
+pub fn is_authorized(headers: &HashMap<String, String>, api_key: Option<&str>) -> bool {
+    let Some(expected) = api_key else {
+        return true;
+    };
+    let Some(auth) = headers.get("authorization") else {
+        return false;
+    };
+    let token = auth
+        .strip_prefix("Bearer ")
+        .or_else(|| auth.strip_prefix("bearer "))
+        .unwrap_or("")
+        .trim();
+    token == expected
+}
+
+fn client_disconnected(stream: &TcpStream) -> bool {
+    let _ = stream.set_nonblocking(true);
+    let mut buf = [0u8; 1];
+    let disc = match stream.peek(&mut buf) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(_) => true,
+    };
+    let _ = stream.set_nonblocking(false);
+    disc
+}
+
+struct QueuedJob {
+    stream: TcpStream,
+    params: GenerateParams,
+    is_chat: bool,
+    streaming: bool,
+}
+
+pub fn serve_http(
+    bind_addr: &str,
+    backend: impl InferenceBackend + Send + 'static,
+) -> Result<(), String> {
+    serve_http_with_config(bind_addr, backend, ServeConfig::default())
+}
+
+pub fn serve_http_with_config(
+    bind_addr: &str,
+    mut backend: impl InferenceBackend + Send + 'static,
+    config: ServeConfig,
+) -> Result<(), String> {
     let listener =
         TcpListener::bind(bind_addr).map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
+    let model_id = backend.model_id().to_string();
+    let (tx, rx) = mpsc::sync_channel::<QueuedJob>(config.max_queue.max(1));
+
+    std::thread::spawn(move || {
+        while let Ok(mut job) = rx.recv() {
+            handle_generation(
+                &mut job.stream,
+                &mut backend,
+                &job.params,
+                job.is_chat,
+                job.streaming,
+            );
+        }
+    });
+
     for conn in listener.incoming() {
         let mut stream = match conn {
             Ok(s) => s,
@@ -204,6 +374,20 @@ pub fn serve_http(bind_addr: &str, backend: &mut dyn InferenceBackend) -> Result
             }
         };
 
+        if req.method == "OPTIONS" {
+            write_cors_preflight(&mut stream);
+            continue;
+        }
+
+        if req.path.starts_with("/v1/") && !is_authorized(&req.headers, config.api_key.as_deref()) {
+            write_json_response(
+                &mut stream,
+                "401 Unauthorized",
+                r#"{"error":{"message":"invalid or missing bearer token","type":"authentication_error"}}"#,
+            );
+            continue;
+        }
+
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/health") => {
                 write_json_response(&mut stream, "200 OK", r#"{"status":"ok"}"#);
@@ -212,7 +396,7 @@ pub fn serve_http(bind_addr: &str, backend: &mut dyn InferenceBackend) -> Result
                 let body = json!({
                     "object": "list",
                     "data": [{
-                        "id": backend.model_id(),
+                        "id": model_id,
                         "object": "model",
                         "owned_by": "bare"
                     }]
@@ -234,12 +418,29 @@ pub fn serve_http(bind_addr: &str, backend: &mut dyn InferenceBackend) -> Result
                 };
                 let params = GenerateParams {
                     prompt: parsed.prompt,
+                    messages: Vec::new(),
+                    tools: None,
+                    tool_choice: None,
                     is_chat: false,
                     max_tokens: parsed.max_tokens,
+                    temperature: parsed.temperature.unwrap_or(0.0),
+                    top_p: parsed.top_p.unwrap_or(1.0),
+                    seed: parsed.seed,
+                    stop: parse_stop_sequences(parsed.stop.as_ref()),
                     reasoning_effort: 0.0,
                     image_urls: Vec::new(),
                 };
-                handle_generation(&mut stream, backend, &params, false, parsed.stream);
+                if tx
+                    .try_send(QueuedJob {
+                        stream,
+                        params,
+                        is_chat: false,
+                        streaming: parsed.stream,
+                    })
+                    .is_err()
+                {
+                    // Queue full
+                }
             }
             ("POST", "/v1/chat/completions") => {
                 let parsed: ChatCompletionReq = match serde_json::from_slice(&req.body) {
@@ -253,13 +454,8 @@ pub fn serve_http(bind_addr: &str, backend: &mut dyn InferenceBackend) -> Result
                         continue;
                     }
                 };
-                let msgs_val: Vec<serde_json::Value> = parsed
-                    .messages
-                    .into_iter()
-                    .map(|m| json!({"role": m.role, "content": m.content}))
-                    .collect();
-                let (sys, user, image_urls) = match extract_chat_multimodal(&msgs_val) {
-                    Ok(v) => v,
+                let effort = match parse_effort(parsed.reasoning_effort.as_ref()) {
+                    Ok(e) => e,
                     Err(e) => {
                         write_json_response(
                             &mut stream,
@@ -269,18 +465,41 @@ pub fn serve_http(bind_addr: &str, backend: &mut dyn InferenceBackend) -> Result
                         continue;
                     }
                 };
-                let combined = match sys {
-                    Some(s) if !s.is_empty() => format!("{s}\n\n{user}"),
-                    _ => user,
+                let (_, user, image_urls) = match extract_chat_multimodal(&parsed.messages) {
+                    Ok(v) => v,
+                    Err(_) => (None, String::new(), Vec::new()),
                 };
                 let params = GenerateParams {
-                    prompt: combined,
+                    prompt: user,
+                    messages: parsed.messages,
+                    tools: parsed.tools,
+                    tool_choice: parsed.tool_choice,
                     is_chat: true,
                     max_tokens: parsed.max_tokens,
-                    reasoning_effort: parsed.reasoning_effort.unwrap_or(0.0),
+                    temperature: parsed.temperature.unwrap_or(0.0),
+                    top_p: parsed.top_p.unwrap_or(1.0),
+                    seed: parsed.seed,
+                    stop: parse_stop_sequences(parsed.stop.as_ref()),
+                    reasoning_effort: effort,
                     image_urls,
                 };
-                handle_generation(&mut stream, backend, &params, true, parsed.stream);
+                if let Err(e) = tx.try_send(QueuedJob {
+                    stream,
+                    params,
+                    is_chat: true,
+                    streaming: parsed.stream,
+                }) {
+                    let mut rejected_stream = match e {
+                        mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => {
+                            job.stream
+                        }
+                    };
+                    write_json_response(
+                        &mut rejected_stream,
+                        "503 Service Unavailable",
+                        r#"{"error":"request queue full"}"#,
+                    );
+                }
             }
             _ => {
                 write_json_response(
@@ -303,51 +522,142 @@ fn handle_generation(
 ) {
     let model_id = backend.model_id().to_string();
     if streaming {
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-        if stream.write_all(hdr.as_bytes()).is_err() {
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\n{CORS_HEADERS}Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        );
+        if stream.write_all(hdr.as_bytes()).is_err() || stream.flush().is_err() {
             return;
         }
-        let _ = stream.flush();
-        let _ = backend.generate_stream(params, &mut |chunk| {
+        let mut aborted = false;
+        let res = backend.generate_stream(params, &mut |ev| {
+            if client_disconnected(stream) {
+                aborted = true;
+                return false;
+            }
             let payload = if is_chat {
+                let delta = match ev {
+                    StreamEvent::Reasoning(r) => json!({"reasoning_content": r}),
+                    StreamEvent::Content(c) => json!({"content": c}),
+                    StreamEvent::ToolCall {
+                        index,
+                        id,
+                        name,
+                        arguments,
+                    } => json!({
+                        "tool_calls": [{
+                            "index": index,
+                            "id": id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": arguments}
+                        }]
+                    }),
+                };
                 json!({
                     "id": "bare-chat-1",
                     "object": "chat.completion.chunk",
                     "model": model_id,
-                    "choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": null}]
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
                 })
                 .to_string()
             } else {
+                let txt = match ev {
+                    StreamEvent::Content(c) | StreamEvent::Reasoning(c) => c,
+                    StreamEvent::ToolCall { .. } => String::new(),
+                };
+                if txt.is_empty() {
+                    return true;
+                }
                 json!({
                     "id": "bare-cmpl-1",
                     "object": "text_completion",
                     "model": model_id,
-                    "choices": [{"index": 0, "text": chunk, "finish_reason": null}]
+                    "choices": [{"index": 0, "text": txt, "finish_reason": null}]
                 })
                 .to_string()
             };
             let sse = format_sse_data(&payload);
-            stream.write_all(sse.as_bytes()).is_ok() && stream.flush().is_ok()
+            if stream.write_all(sse.as_bytes()).is_err() || stream.flush().is_err() {
+                aborted = true;
+                return false;
+            }
+            true
         });
-        let done = format_sse_data("[DONE]");
-        let _ = stream.write_all(done.as_bytes());
-        let _ = stream.flush();
+
+        if !aborted {
+            let finish = res
+                .map(|s| {
+                    if s.finish_reason.is_empty() {
+                        String::from("stop")
+                    } else {
+                        s.finish_reason
+                    }
+                })
+                .unwrap_or_else(|_| String::from("stop"));
+            if is_chat {
+                let end_payload = json!({
+                    "id": "bare-chat-1",
+                    "object": "chat.completion.chunk",
+                    "model": model_id,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]
+                })
+                .to_string();
+                let _ = stream.write_all(format_sse_data(&end_payload).as_bytes());
+            }
+            let done = format_sse_data("[DONE]");
+            let _ = stream.write_all(done.as_bytes());
+            let _ = stream.flush();
+        }
     } else {
         let mut full_text = String::new();
-        match backend.generate_stream(params, &mut |chunk| {
-            full_text.push_str(chunk);
+        let mut full_reasoning = String::new();
+        let mut tool_calls: Vec<Value> = Vec::new();
+        match backend.generate_stream(params, &mut |ev| {
+            if client_disconnected(stream) {
+                return false;
+            }
+            match ev {
+                StreamEvent::Reasoning(r) => full_reasoning.push_str(&r),
+                StreamEvent::Content(c) => full_text.push_str(&c),
+                StreamEvent::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    ..
+                } => tool_calls.push(json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments}
+                })),
+            }
             true
         }) {
             Ok(stats) => {
+                let finish = if !stats.finish_reason.is_empty() {
+                    stats.finish_reason
+                } else if !tool_calls.is_empty() {
+                    String::from("tool_calls")
+                } else {
+                    String::from("stop")
+                };
                 let body = if is_chat {
+                    let mut msg = json!({
+                        "role": "assistant",
+                        "content": if full_text.is_empty() && !tool_calls.is_empty() { Value::Null } else { Value::String(full_text) }
+                    });
+                    if !full_reasoning.is_empty() {
+                        msg["reasoning_content"] = Value::String(full_reasoning);
+                    }
+                    if !tool_calls.is_empty() {
+                        msg["tool_calls"] = Value::Array(tool_calls);
+                    }
                     json!({
                         "id": "bare-chat-1",
                         "object": "chat.completion",
                         "model": model_id,
                         "choices": [{
                             "index": 0,
-                            "message": {"role": "assistant", "content": full_text},
-                            "finish_reason": "stop"
+                            "message": msg,
+                            "finish_reason": finish
                         }],
                         "usage": {
                             "prompt_tokens": stats.prompt_tokens,
@@ -364,7 +674,7 @@ fn handle_generation(
                         "choices": [{
                             "index": 0,
                             "text": full_text,
-                            "finish_reason": "stop"
+                            "finish_reason": finish
                         }],
                         "usage": {
                             "prompt_tokens": stats.prompt_tokens,
@@ -401,5 +711,20 @@ mod tests {
         assert_eq!(sys.as_deref(), Some("Be brief."));
         assert_eq!(usr, "Hi");
         assert_eq!(format_sse_data("[DONE]"), "data: [DONE]\n\n");
+    }
+
+    #[test]
+    fn auth_and_effort_parsing_work() {
+        let mut hdrs = HashMap::new();
+        assert!(is_authorized(&hdrs, None));
+        assert!(!is_authorized(&hdrs, Some("secret")));
+        hdrs.insert(String::from("authorization"), String::from("Bearer secret"));
+        assert!(is_authorized(&hdrs, Some("secret")));
+        assert!(!is_authorized(&hdrs, Some("other")));
+
+        assert_eq!(parse_effort(None).unwrap(), 0.9);
+        assert_eq!(parse_effort(Some(&json!("low"))).unwrap(), 0.2);
+        assert_eq!(parse_effort(Some(&json!(0.5))).unwrap(), 0.5);
+        assert!(parse_effort(Some(&json!(1.5))).is_err());
     }
 }
