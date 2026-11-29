@@ -45,6 +45,7 @@ dependencies = [
  "bare-model",
  "bare-runtime",
  "bare-server",
+ "serde_json",
 ]
 
 [[package]]

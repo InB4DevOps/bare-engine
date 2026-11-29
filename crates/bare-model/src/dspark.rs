@@ -167,6 +167,13 @@ impl DraftLenController {
     }
 }
 
+/// DSpark context KV of a stored prefix-cache conversation (layout of the live caches).
+pub struct DsparkSnapshot {
+    _arena: UnifiedArena,
+    k_ctx_caches: Vec<u64>,
+    v_ctx_caches: Vec<u64>,
+}
+
 pub struct DsparkEngine {
     cfg: MtpConfig,
     vocab_size: usize,
@@ -395,9 +402,11 @@ impl DsparkEngine {
         let rnn_latent = alloc(mr * 2)?;
         let rnn_concat_bf16 = alloc((2 * mr + 2 * h) * 2)?;
         let rnn_proj_out_bf16 = alloc(3 * mr * 2)?;
-        let ctx_mixed = alloc(blk * h * 2)?;
-        let ctx_k = alloc(blk * kv_dim * 2)?;
-        let ctx_v = alloc(blk * kv_dim * 2)?;
+        // Context projection scratch covers a whole batched-prefill chunk.
+        let ctx_rows = blk.max(crate::engine::MAX_PREFILL_B);
+        let ctx_mixed = alloc(ctx_rows * h * 2)?;
+        let ctx_k = alloc(ctx_rows * kv_dim * 2)?;
+        let ctx_v = alloc(ctx_rows * kv_dim * 2)?;
         let blk_hidden = alloc(blk * h * 2)?;
         let blk_residual = alloc(blk * h * 2)?;
         let blk_normed = alloc(blk * h * 2)?;
@@ -465,6 +474,51 @@ impl DsparkEngine {
             base_logits_f32,
             step_logits_f32,
         })
+    }
+
+    fn ctx_row_bytes(&self) -> usize {
+        self.cfg.num_key_value_heads * self.cfg.head_dim * 2
+    }
+
+    /// Device bytes one context-KV snapshot needs.
+    pub fn ctx_snapshot_bytes(&self, engine: &InklingEngine) -> usize {
+        2 * self.k_ctx_caches.len() * (engine.max_seq_len * self.ctx_row_bytes() + DEFAULT_ARENA_ALIGN)
+    }
+
+    /// Allocates an empty context-KV snapshot for the prefix cache.
+    pub fn alloc_ctx_snapshot(&self, engine: &InklingEngine, guard: &MemoryGuard) -> Result<DsparkSnapshot, String> {
+        let layer_bytes = engine.max_seq_len * self.ctx_row_bytes();
+        let n = self.k_ctx_caches.len();
+        let mut arena = UnifiedArena::allocate_device(self.ctx_snapshot_bytes(engine), guard)
+            .map_err(|e| e.to_string())?;
+        let mut alloc = |bytes: usize| -> Result<u64, String> {
+            arena
+                .alloc_aligned(bytes.max(16), DEFAULT_ARENA_ALIGN)
+                .map(|s| s.device_ptr)
+                .map_err(|e| e.to_string())
+        };
+        let mut k = Vec::with_capacity(n);
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            k.push(alloc(layer_bytes)?);
+            v.push(alloc(layer_bytes)?);
+        }
+        Ok(DsparkSnapshot { _arena: arena, k_ctx_caches: k, v_ctx_caches: v })
+    }
+
+    /// Exchanges the first `rows` context-KV positions with `snap`. The f_rnn context is
+    /// rebuilt by the `commit_context` of the next prefill, which always has >= 1 token.
+    pub fn swap_ctx(&self, engine: &InklingEngine, snap: &mut DsparkSnapshot, rows: usize) -> Result<(), String> {
+        let ik = engine.inkling_kernels();
+        let stream = engine.stream();
+        let bytes = rows.min(engine.max_seq_len) * self.ctx_row_bytes();
+        for i in 0..self.k_ctx_caches.len() {
+            ik.swap_bytes(stream, self.k_ctx_caches[i], snap.k_ctx_caches[i], bytes)
+                .map_err(|e| e.to_string())?;
+            ik.swap_bytes(stream, self.v_ctx_caches[i], snap.v_ctx_caches[i], bytes)
+                .map_err(|e| e.to_string())?;
+        }
+        stream.synchronize().map_err(|e| e.to_string())
     }
 
     pub fn commit_context(
@@ -1230,12 +1284,11 @@ pub fn generate_speculative_sampled_stream(
     let mut rng = crate::sampling::Rng::from_seed(sampling.seed);
 
     let t_pre = Instant::now();
-    let last_chunk_len = (prompt_ids.len() - 1) % 8 + 1;
     let _ = engine.prefill_chunked(prompt_ids, visual_spans, |eng, base_pos, taps, count| {
         dspark.commit_context(eng, taps, base_pos, count)
     })?;
     let first_probs = crate::sampling::logits_to_probs(
-        engine.logits_row_slice(last_chunk_len - 1),
+        engine.prefill_logits(),
         unpadded,
         sampling.temperature,
         sampling.top_p,

@@ -11,7 +11,7 @@ use bare_model::{
     image_placeholder_token_id, load_image_source, parse_reasoning_effort_str, render_chat_prompt,
     BareTokenizer, DsparkEngine, DsparkWeights, InklingEngine, InklingModelConfig,
     InklingStreamParser, InklingTextWeights, ParsedDelta, QuantConfig, SafetensorsArchive,
-    SamplingParams, ShardConfig, VisionEngine, DRAFT_STEPS_AUTO,
+    ModelKind, PrefixCache, SamplingParams, ShardConfig, VisionEngine, DRAFT_STEPS_AUTO, MAX_PREFILL_B,
 };
 use bare_runtime::comm::NoopCommunicator;
 use bare_runtime::diag::run_system_diag;
@@ -20,6 +20,8 @@ use bare_server::{
     serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, ServeConfig,
     StreamEvent,
 };
+
+mod qwen_cli;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -68,6 +70,22 @@ fn fnv1a_tokens(ids: &[u32]) -> u64 {
     h
 }
 
+/// Parses `--prefill-chunk <1..=MAX_PREFILL_B>` (tokens per prefill forward pass).
+fn parse_prefill_chunk_flag(args: &[String], idx: &mut usize) -> Result<usize, String> {
+    let n = parse_u64_flag(args, idx, "--prefill-chunk")? as usize;
+    if !(1..=MAX_PREFILL_B).contains(&n) {
+        return Err(format!("--prefill-chunk must be 1..={MAX_PREFILL_B}, got {n}"));
+    }
+    Ok(n)
+}
+
+/// Qwen3-MoE has no DSpark draft model: speculative flags are ignored.
+fn warn_no_spec(use_spec: bool, draft_steps: usize) {
+    if use_spec || draft_steps != DRAFT_STEPS_AUTO {
+        eprintln!("note: --spec / --draft-steps apply to Inkling's DSpark drafter; qwen3_moe decodes without speculation");
+    }
+}
+
 fn format_draft_steps(k: usize) -> String {
     if k == DRAFT_STEPS_AUTO {
         String::from("auto")
@@ -99,9 +117,53 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Shard files listed in `model.safetensors.index.json`.
+fn index_shards(dir: &Path) -> Option<Vec<String>> {
+    let text = fs::read_to_string(dir.join("model.safetensors.index.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let mut shards: Vec<String> = v
+        .get("weight_map")?
+        .as_object()?
+        .values()
+        .filter_map(|f| f.as_str().map(String::from))
+        .collect();
+    shards.sort();
+    shards.dedup();
+    Some(shards)
+}
+
 fn has_required_files(dir: &Path, need_spec: bool) -> bool {
-    let base = ["config.json", "hf_quant_config.json", "tokenizer.json", "model-00001-of-00001.safetensors"];
-    base.iter().all(|f| dir.join(f).is_file()) && (!need_spec || dir.join("mtp.safetensors").is_file())
+    let base = ["config.json", "hf_quant_config.json", "tokenizer.json"];
+    if !base.iter().all(|f| dir.join(f).is_file()) {
+        return false;
+    }
+    match ModelKind::detect(dir) {
+        Ok(ModelKind::Qwen3Moe) => {
+            index_shards(dir).is_some_and(|s| !s.is_empty() && s.iter().all(|f| dir.join(f).is_file()))
+        }
+        _ => dir.join("model-00001-of-00001.safetensors").is_file() && (!need_spec || dir.join("mtp.safetensors").is_file()),
+    }
+}
+
+fn download_hf_file(spec: &str, dir: &Path, fname: &str) -> Result<(), String> {
+    let dst = dir.join(fname);
+    if dst.is_file() {
+        return Ok(());
+    }
+    let part = dir.join(format!("{fname}.part"));
+    let url = format!("https://huggingface.co/{spec}/resolve/main/{fname}");
+    eprintln!("Downloading {spec}/{fname} -> {}", dst.display());
+    let mut cmd = Command::new("curl");
+    cmd.arg("-fL").arg("--progress-bar").arg("-C").arg("-").arg("-o").arg(&part);
+    if let Some(tok) = env::var("HF_TOKEN").ok().filter(|s| !s.is_empty()) {
+        cmd.arg("-H").arg(format!("Authorization: Bearer {tok}"));
+    }
+    cmd.arg(&url);
+    let status = cmd.status().map_err(|e| format!("failed to invoke curl for {url}: {e}"))?;
+    if !status.success() {
+        return Err(format!("curl download failed for {url} (exit {status})"));
+    }
+    fs::rename(&part, &dst).map_err(|e| format!("failed to finalize {}: {e}", dst.display()))
 }
 
 fn resolve_model_dir(spec: &str, need_spec: bool) -> Result<PathBuf, String> {
@@ -136,44 +198,25 @@ fn resolve_model_dir(spec: &str, need_spec: bool) -> Result<PathBuf, String> {
 
     fs::create_dir_all(&bare_dir)
         .map_err(|e| format!("failed to create {}: {e}", bare_dir.display()))?;
-    let mut files = vec![
-        "config.json",
-        "hf_quant_config.json",
-        "tokenizer.json",
-        "model-00001-of-00001.safetensors",
-    ];
-    if need_spec {
-        files.push("mtp.safetensors");
+    // config.json first: the model type decides which files the checkpoint has.
+    download_hf_file(spec, &bare_dir, "config.json")?;
+    let kind = ModelKind::detect(&bare_dir)?;
+    let mut files: Vec<String> = ["hf_quant_config.json", "tokenizer.json"].iter().map(|s| s.to_string()).collect();
+    match kind {
+        ModelKind::Qwen3Moe => {
+            files.push(String::from("tokenizer_config.json"));
+            download_hf_file(spec, &bare_dir, "model.safetensors.index.json")?;
+            files.extend(index_shards(&bare_dir).ok_or_else(|| String::from("model.safetensors.index.json has no shards"))?);
+        }
+        ModelKind::Inkling => {
+            files.push(String::from("model-00001-of-00001.safetensors"));
+            if need_spec {
+                files.push(String::from("mtp.safetensors"));
+            }
+        }
     }
-    let hf_token = env::var("HF_TOKEN").ok().filter(|s| !s.is_empty());
-
-    for fname in files {
-        let dst = bare_dir.join(fname);
-        if dst.is_file() {
-            continue;
-        }
-        let part = bare_dir.join(format!("{fname}.part"));
-        let url = format!("https://huggingface.co/{spec}/resolve/main/{fname}");
-        eprintln!("Downloading {spec}/{fname} -> {}", dst.display());
-        let mut cmd = Command::new("curl");
-        cmd.arg("-fL")
-            .arg("--progress-bar")
-            .arg("-C")
-            .arg("-")
-            .arg("-o")
-            .arg(&part);
-        if let Some(ref tok) = hf_token {
-            cmd.arg("-H").arg(format!("Authorization: Bearer {tok}"));
-        }
-        cmd.arg(&url);
-        let status = cmd
-            .status()
-            .map_err(|e| format!("failed to invoke curl for {url}: {e}"))?;
-        if !status.success() {
-            return Err(format!("curl download failed for {url} (exit {status})"));
-        }
-        fs::rename(&part, &dst)
-            .map_err(|e| format!("failed to finalize {}: {e}", dst.display()))?;
+    for f in &files {
+        download_hf_file(spec, &bare_dir, f)?;
     }
     Ok(bare_dir)
 }
@@ -184,11 +227,21 @@ fn resolve_max_seq_len(
     weights_bytes: u64,
     use_spec: bool,
 ) -> Result<usize, String> {
+    resolve_max_seq_len_for_copies(explicit, guard, weights_bytes, use_spec, 1)
+}
+
+fn resolve_max_seq_len_for_copies(
+    explicit: Option<usize>,
+    guard: &MemoryGuard,
+    weights_bytes: u64,
+    use_spec: bool,
+    kv_copies: usize,
+) -> Result<usize, String> {
     if let Some(n) = explicit {
         return Ok(n);
     }
     let budget = guard.compute_budget(weights_bytes).map_err(|e| e.to_string())?;
-    Ok(MemoryGuard::recommend_max_seq_len(&budget, use_spec))
+    Ok(MemoryGuard::recommend_max_seq_len_for_copies(&budget, use_spec, kv_copies))
 }
 
 fn run_diag(args: &[String]) -> Result<(), String> {
@@ -356,6 +409,8 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut max_seq_len: Option<usize> = None;
     let mut draft_steps: usize = DRAFT_STEPS_AUTO;
     let mut raw_prompt = false;
+    let mut prefill_chunk: Option<usize> = None;
+    let mut exact_prefill = false;
     let mut use_spec = false;
     let mut sampling = SamplingParams::default();
     let mut reasoning_effort: f32 = 0.0;
@@ -375,6 +430,8 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--draft-steps" => {
                 draft_steps = parse_draft_steps_flag(args, &mut i)?;
             }
+            "--prefill-chunk" => prefill_chunk = Some(parse_prefill_chunk_flag(args, &mut i)?),
+            "--exact-prefill" => exact_prefill = true,
             "--temperature" => sampling.temperature = parse_f32_flag(args, &mut i, "--temperature")?,
             "--top-p" => sampling.top_p = parse_f32_flag(args, &mut i, "--top-p")?,
             "--seed" => sampling.seed = Some(parse_u64_flag(args, &mut i, "--seed")?),
@@ -391,7 +448,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--spec]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=1024>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--spec]"
                 );
                 return Ok(());
             }
@@ -405,6 +462,11 @@ fn run_inference(args: &[String]) -> Result<(), String> {
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
+    if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
+        warn_no_spec(use_spec, draft_steps);
+        let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, mem_cfg };
+        return qwen_cli::run_inference(&dir, opts, &prompt, raw_prompt, max_tokens, &sampling, reasoning_effort);
+    }
     let t_load = Instant::now();
 
     let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
@@ -433,6 +495,10 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         comm,
         eff_max_seq_len,
     )?;
+    if let Some(n) = prefill_chunk {
+        engine.set_prefill_chunk(n);
+    }
+    engine.set_exact_prefill(exact_prefill);
 
     let mut dspark_opt = if use_spec {
         let mtp_st = SafetensorsArchive::open(dir.join("mtp.safetensors"))?;
@@ -537,6 +603,8 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let mut max_seq_len: Option<usize> = None;
     let mut draft_steps: usize = DRAFT_STEPS_AUTO;
     let mut prompt = String::from("The capital of France is");
+    let mut prefill_chunk: Option<usize> = None;
+    let mut exact_prefill = false;
     let mut use_spec = false;
     let mut mem_cfg = MemoryGuardConfig::default();
 
@@ -550,6 +618,8 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             "--draft-steps" => {
                 draft_steps = parse_draft_steps_flag(args, &mut i)?;
             }
+            "--prefill-chunk" => prefill_chunk = Some(parse_prefill_chunk_flag(args, &mut i)?),
+            "--exact-prefill" => exact_prefill = true,
             "--prompt" => prompt = parse_str_flag(args, &mut i, "--prompt")?,
             "--spec" => use_spec = true,
             "--max-mem-gb" => {
@@ -558,7 +628,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prompt <text>] [--spec]"
+                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=1024>] [--exact-prefill] [--prompt <text>] [--spec]"
                 );
                 return Ok(());
             }
@@ -572,6 +642,11 @@ fn run_bench(args: &[String]) -> Result<(), String> {
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare bench <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
+    if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
+        warn_no_spec(use_spec, draft_steps);
+        let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, mem_cfg };
+        return qwen_cli::run_bench(&dir, opts, &prompt, tokens);
+    }
     let t_load = Instant::now();
 
     let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
@@ -600,6 +675,10 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         comm,
         eff_max_seq_len,
     )?;
+    if let Some(n) = prefill_chunk {
+        engine.set_prefill_chunk(n);
+    }
+    engine.set_exact_prefill(exact_prefill);
 
     let mut dspark_opt = if use_spec {
         let mtp_st = SafetensorsArchive::open(dir.join("mtp.safetensors"))?;
@@ -696,6 +775,7 @@ struct BareBackend {
     model_dir: PathBuf,
     guard: MemoryGuard,
     draft_steps: usize,
+    prefix: PrefixCache,
 }
 
 impl InferenceBackend for BareBackend {
@@ -708,6 +788,7 @@ impl InferenceBackend for BareBackend {
         params: &GenerateParams,
         on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
+        let t_request = Instant::now();
         let (prompt_ids, _vis_bufs, vis_spans) = if !params.image_urls.is_empty() {
             if self.vision.is_none() {
                 let vcfg = self
@@ -745,11 +826,17 @@ impl InferenceBackend for BareBackend {
         };
         let prompt_tokens = prompt_ids.len();
 
-        let reuse = self.engine.prefix_reuse_len(&prompt_ids, !vis_spans.is_empty());
-        if reuse == 0 {
-            self.engine.reset_caches()?;
-        } else {
-            eprintln!("[prefix-cache] reused {reuse} / {prompt_tokens} tokens");
+        let pick = self
+            .prefix
+            .prepare(&mut self.engine, self.dspark.as_mut(), &prompt_ids, !vis_spans.is_empty())?;
+        let reuse = pick.reuse;
+        if reuse > 0 {
+            match pick.restored_slot {
+                Some(i) => eprintln!("[prefix-cache] restored slot {i}: reused {reuse} / {prompt_tokens} tokens"),
+                None => eprintln!("[prefix-cache] reused {reuse} / {prompt_tokens} tokens"),
+            }
+        } else if let Some(i) = pick.evicted_slot {
+            eprintln!("[prefix-cache] miss: stored previous conversation in slot {i}");
         }
         let active_prompt = &prompt_ids[reuse..];
 
@@ -765,8 +852,12 @@ impl InferenceBackend for BareBackend {
         let stops = &params.stop;
         let mut content_tail = String::new();
         let mut stopped_by_seq = false;
+        let mut ttft_ms: Option<f64> = None;
 
         let mut handle_toks = |new_toks: &[u32]| -> bool {
+            if ttft_ms.is_none() && !new_toks.is_empty() {
+                ttft_ms = Some(t_request.elapsed().as_secs_f64() * 1000.0);
+            }
             for &tok in new_toks {
                 for ev in parser.push_token(tok, tokenizer) {
                     let mapped = match ev {
@@ -819,7 +910,7 @@ impl InferenceBackend for BareBackend {
             true
         };
 
-        let completion_tokens = if let Some(dspark) = self.dspark.as_mut() {
+        let (completion_tokens, decode_tok_s, accept_rate_pct, mean_k) = if let Some(dspark) = self.dspark.as_mut() {
             let gen = generate_speculative_sampled_stream(
                 &mut self.engine,
                 dspark,
@@ -830,7 +921,13 @@ impl InferenceBackend for BareBackend {
                 &sampling,
                 &mut handle_toks,
             )?;
-            gen.token_ids.len()
+            let spec = gen.steps > 0;
+            (
+                gen.token_ids.len(),
+                gen.decode_tok_s,
+                spec.then_some(gen.accept_rate_pct),
+                spec.then_some(gen.mean_draft_steps),
+            )
         } else {
             let gen = self.engine.generate_sampled_multimodal_stream(
                 active_prompt,
@@ -839,7 +936,7 @@ impl InferenceBackend for BareBackend {
                 &sampling,
                 &mut handle_toks,
             )?;
-            gen.token_ids.len()
+            (gen.token_ids.len(), gen.decode_tok_s, None, None)
         };
 
         let finish_reason = if parser.saw_tool_call {
@@ -854,6 +951,11 @@ impl InferenceBackend for BareBackend {
             prompt_tokens,
             completion_tokens,
             finish_reason,
+            ttft_ms,
+            decode_tok_s: Some(decode_tok_s),
+            accept_rate_pct,
+            mean_k,
+            prefix_cache_hit: Some(reuse > 0),
         })
     }
 }
@@ -863,6 +965,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut host = String::from("0.0.0.0");
     let mut port: u64 = 8080;
     let mut max_seq_len: Option<usize> = None;
+    let mut prefix_slots: Option<usize> = None;
+    let mut exact_prefill = false;
     let mut draft_steps: usize = DRAFT_STEPS_AUTO;
     let mut use_spec = false;
     let mut api_key: Option<String> = env::var("BARE_API_KEY").ok().filter(|s| !s.is_empty());
@@ -880,6 +984,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--draft-steps" => {
                 draft_steps = parse_draft_steps_flag(args, &mut i)?;
             }
+            "--exact-prefill" => exact_prefill = true,
+            "--prefix-slots" => prefix_slots = Some(parse_u64_flag(args, &mut i, "--prefix-slots")? as usize),
             "--api-key" => api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
             "--max-queue" => max_queue = parse_u64_flag(args, &mut i, "--max-queue")? as usize,
             "--max-mem-gb" => {
@@ -889,7 +995,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 0.0.0.0] [--port 8080] [--spec] [--draft-steps auto|1..=7] [--max-seq-len <auto>] [--api-key <key>] [--max-queue 32]"
+                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 0.0.0.0] [--port 8080] [--spec] [--draft-steps auto|1..=7] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--api-key <key>] [--max-queue 32]"
                 );
                 return Ok(());
             }
@@ -903,6 +1009,15 @@ fn run_serve(args: &[String]) -> Result<(), String> {
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
+    if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
+        warn_no_spec(use_spec, draft_steps);
+        if prefix_slots.is_some_and(|n| n > 1) {
+            eprintln!("note: qwen3_moe keeps a single prefix-cache slot; --prefix-slots ignored");
+        }
+        let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk: None, exact_prefill, mem_cfg };
+        let model_id = model_spec.to_string_lossy().trim_end_matches('/').to_string();
+        return qwen_cli::run_serve(&dir, opts, &format!("{host}:{port}"), model_id, ServeConfig { api_key, max_queue });
+    }
     let t_load = Instant::now();
 
     let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
@@ -912,17 +1027,28 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let tokenizer = BareTokenizer::from_dir(&dir)?;
 
     let guard = MemoryGuard::new(mem_cfg);
-    let eff_max_seq_len = resolve_max_seq_len(
+    // Prefix-cache conversations retained (live + stored): auto-sized by memory profile.
+    let prefix_slots = match prefix_slots {
+        Some(n) => n,
+        None => {
+            let budget = guard
+                .compute_budget(text_weights.total_bytes as u64)
+                .map_err(|e| e.to_string())?;
+            MemoryGuard::default_prefix_slots(&budget)
+        }
+    };
+    let eff_max_seq_len = resolve_max_seq_len_for_copies(
         max_seq_len,
         &guard,
         text_weights.total_bytes as u64,
         use_spec,
+        prefix_slots.max(1),
     )?;
     let dev = CudaDevice::get(0).map_err(|e| e.to_string())?;
     let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
     let comm = Arc::new(NoopCommunicator);
 
-    let engine = InklingEngine::new(
+    let mut engine = InklingEngine::new(
         ctx,
         &main_st,
         &text_weights,
@@ -931,6 +1057,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         comm,
         eff_max_seq_len,
     )?;
+
+    engine.set_exact_prefill(exact_prefill);
 
     let dspark = if use_spec {
         let mtp_st = SafetensorsArchive::open(dir.join("mtp.safetensors"))?;
@@ -947,10 +1075,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         None
     };
 
+    let prefix = PrefixCache::new(prefix_slots, &engine, dspark.as_ref(), &guard)?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let bind_addr = format!("{host}:{port}");
     println!(
-        "bare serve listening on http://{bind_addr} (loaded in {load_ms:.1} ms, spec={use_spec}, K={}, max_seq_len={eff_max_seq_len}, auth={})",
+        "bare serve listening on http://{bind_addr} (loaded in {load_ms:.1} ms, spec={use_spec}, K={}, max_seq_len={eff_max_seq_len}, prefix_slots={prefix_slots}, auth={})",
         format_draft_steps(draft_steps),
         api_key.is_some()
     );
@@ -964,6 +1093,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         model_dir: dir,
         guard,
         draft_steps,
+        prefix,
     };
     serve_http_with_config(&bind_addr, backend, ServeConfig { api_key, max_queue })
 }

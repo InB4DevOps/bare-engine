@@ -589,3 +589,182 @@ fn kbench_linear() {
         (srcs * m * hidden * 2) as f64 / (ms as f64 * 1e6)
     );
 }
+
+/// Batched prefill: one M > 8 launch of the token-tiled warp GEMM must match running the
+/// same tokens as separate M <= 8 launches bit for bit (both BF16 and F32 outputs), and
+/// the generic (M < 4) path must match the fast 2-row path.
+#[test]
+#[ignore]
+fn kbench_linear_tiled_bitexact() {
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let kernels = InklingKernels::load().unwrap();
+    let stream = CudaStream::new().unwrap();
+    let (k, n, m) = (2304usize, 1030usize, 37usize);
+    let mut w = DeviceBuffer::alloc_managed(n * k * 2).unwrap();
+    fill_bf16_full(&mut w, n * k, 301);
+    let mut x = DeviceBuffer::alloc_managed(m * k * 2).unwrap();
+    fill_bf16(&mut x, m * k, 303);
+    let big_bf = DeviceBuffer::alloc_managed(m * n * 2).unwrap();
+    let ref_bf = DeviceBuffer::alloc_managed(m * n * 2).unwrap();
+    let big_f = DeviceBuffer::alloc_managed(m * n * 4).unwrap();
+    let ref_f = DeviceBuffer::alloc_managed(m * n * 4).unwrap();
+    let (xp, wp) = (x.as_device_ptr(), w.as_device_ptr());
+    kernels.linear_bf16_batched(&stream, xp, wp, m as i32, k as i32, n as i32, big_bf.as_device_ptr()).unwrap();
+    kernels.linear_f32_batched(&stream, xp, wp, m as i32, k as i32, n as i32, big_f.as_device_ptr()).unwrap();
+    // Reference: slices of 8 tokens, then the 5-token tail split as 3 + 2 (generic path).
+    let mut t0 = 0usize;
+    for len in [8usize, 8, 8, 8, 3, 2] {
+        let xo = xp + (t0 * k * 2) as u64;
+        kernels
+            .linear_bf16_batched(&stream, xo, wp, len as i32, k as i32, n as i32, ref_bf.as_device_ptr() + (t0 * n * 2) as u64)
+            .unwrap();
+        kernels
+            .linear_f32_batched(&stream, xo, wp, len as i32, k as i32, n as i32, ref_f.as_device_ptr() + (t0 * n * 4) as u64)
+            .unwrap();
+        t0 += len;
+    }
+    assert_eq!(t0, m);
+    stream.synchronize().unwrap();
+    unsafe {
+        assert_eq!(big_bf.as_host_slice::<u16>()[..m * n], ref_bf.as_host_slice::<u16>()[..m * n]);
+        let a = &big_f.as_host_slice::<f32>()[..m * n];
+        let b = &ref_f.as_host_slice::<f32>()[..m * n];
+        assert!(a.iter().zip(b).all(|(p, q)| p.to_bits() == q.to_bits()));
+    }
+}
+
+fn rel_err(a: &[f32], b: &[f32]) -> (f64, f64) {
+    let (mut num, mut den, mut worst) = (0f64, 0f64, 0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        let d = (x as f64 - y as f64).abs();
+        num += d * d;
+        den += (y as f64) * (y as f64);
+        worst = worst.max(d / (y.abs() as f64 + 1e-3));
+    }
+    ((num / den.max(1e-30)).sqrt(), worst)
+}
+
+/// Tensor-core prefill GEMM vs the exact CUDA-core kernel on random data.
+#[test]
+#[ignore]
+fn kbench_linear_mma_prefill_accuracy() {
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let kernels = InklingKernels::load().unwrap();
+    let stream = CudaStream::new().unwrap();
+    for (m, k, n) in [(200usize, 2304usize, 1030usize), (256, 3072, 2304), (64, 4608, 64), (100, 2304, 24)] {
+        let mut w = DeviceBuffer::alloc_managed(n * k * 2).unwrap();
+        fill_bf16(&mut w, n * k, 401);
+        let mut x = DeviceBuffer::alloc_managed(m * k * 2).unwrap();
+        fill_bf16(&mut x, m * k, 403);
+        let exact = DeviceBuffer::alloc_managed(m * n * 4).unwrap();
+        let mma = DeviceBuffer::alloc_managed(m * n * 4).unwrap();
+        kernels.set_mma_prefill(false);
+        kernels.linear_f32_batched(&stream, x.as_device_ptr(), w.as_device_ptr(), m as i32, k as i32, n as i32, exact.as_device_ptr()).unwrap();
+        kernels.set_mma_prefill(true);
+        kernels.linear_f32_batched(&stream, x.as_device_ptr(), w.as_device_ptr(), m as i32, k as i32, n as i32, mma.as_device_ptr()).unwrap();
+        stream.synchronize().unwrap();
+        let (rms, worst) = unsafe { rel_err(&mma.as_host_slice::<f32>()[..m * n], &exact.as_host_slice::<f32>()[..m * n]) };
+        println!("mma gemm m={m} k={k} n={n}: rel rms err={rms:.2e} worst={worst:.2e}");
+        assert!(rms < 1e-4, "m={m} k={k} n={n}: rel rms err {rms}");
+    }
+}
+
+/// Tensor-core NVFP4 MoE prefill (group + W13 + W2 + reduce) vs the exact CUDA-core path
+/// on synthetic weights and routing.
+#[test]
+#[ignore]
+fn kbench_moe_mma_prefill_accuracy() {
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let k = InklingKernels::load().unwrap();
+    let s = CudaStream::new().unwrap();
+    let (e_n, hidden, inter, m) = (16usize, 256usize, 128usize, 100usize);
+    let rows13 = 2 * inter;
+    let mut rng = 12345u32;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        rng
+    };
+    let mk_bytes = |n: usize, f: &mut dyn FnMut() -> u8| {
+        let mut b = DeviceBuffer::alloc_managed(n.max(16)).unwrap();
+        unsafe {
+            for v in b.as_host_slice_mut::<u8>()[..n].iter_mut() {
+                *v = f();
+            }
+        }
+        b
+    };
+    let w13 = mk_bytes(e_n * rows13 * hidden / 2, &mut || (next() & 0xFF) as u8);
+    let s13 = mk_bytes(e_n * rows13 * hidden / 16, &mut || 0x30 + (next() % 16) as u8);
+    let w2 = mk_bytes(e_n * hidden * inter / 2, &mut || (next() & 0xFF) as u8);
+    let s2 = mk_bytes(e_n * hidden * inter / 16, &mut || 0x30 + (next() % 16) as u8);
+    let mut amax13 = DeviceBuffer::alloc_managed(e_n * 4).unwrap();
+    let mut amax2 = DeviceBuffer::alloc_managed(e_n * 4).unwrap();
+    let mut denom = DeviceBuffer::alloc_managed(16).unwrap();
+    let mut x = DeviceBuffer::alloc_managed(m * hidden * 2).unwrap();
+    fill_bf16(&mut x, m * hidden, 77);
+    let mut ids = DeviceBuffer::alloc_managed(m * 8 * 4).unwrap();
+    let mut wts = DeviceBuffer::alloc_managed(m * 8 * 4).unwrap();
+    unsafe {
+        for (i, v) in amax13.as_host_slice_mut::<f32>()[..e_n].iter_mut().enumerate() {
+            *v = 1.0 + 0.1 * i as f32;
+        }
+        for (i, v) in amax2.as_host_slice_mut::<f32>()[..e_n].iter_mut().enumerate() {
+            *v = 2.0 - 0.05 * i as f32;
+        }
+        denom.as_host_slice_mut::<f32>()[0] = 448.0 * 6.0;
+        let idv = ids.as_host_slice_mut::<i32>();
+        let wv = wts.as_host_slice_mut::<f32>();
+        for t in 0..m {
+            let mut picked = Vec::new();
+            while picked.len() < 8 {
+                let e = (next() % e_n as u32) as i32;
+                if !picked.contains(&e) {
+                    picked.push(e);
+                }
+            }
+            for j in 0..8 {
+                idv[t * 8 + j] = picked[j];
+                wv[t * 8 + j] = 0.05 + (next() % 100) as f32 / 400.0;
+            }
+        }
+    }
+    let alloc = |n: usize| DeviceBuffer::alloc_managed(n.max(16)).unwrap();
+    let (act_a, act_b) = (alloc(m * 8 * inter * 2), alloc(m * 8 * inter * 2));
+    let (part_a, part_b) = (alloc(m * 8 * hidden * 4), alloc(m * 8 * hidden * 4));
+    let (out_a, out_b) = (alloc(m * hidden * 2), alloc(m * hidden * 2));
+    let max_groups = e_n + m;
+    let (ue, cnt, slots, ng) = (alloc(max_groups * 4), alloc(max_groups * 4), alloc(max_groups * 8 * 4), alloc(4));
+    let max_work = InklingKernels::moe_mma_max_work(e_n, m);
+    let (sorted, work, nw) = (alloc(m * 8 * 4), alloc(max_work * 16), alloc(4));
+    let perm = alloc(m * 8 * 4);
+    let d = |b: &DeviceBuffer| b.as_device_ptr();
+
+    // Exact reference.
+    k.moe_group_experts_prefill(&s, d(&ids), m as i32, e_n as i32, d(&ue), d(&cnt), d(&slots), d(&ng)).unwrap();
+    k.moe_nvfp4_w13_grouped(&s, max_groups as u32, true, d(&x), d(&w13), d(&s13), d(&amax13), d(&denom), d(&ue), d(&cnt), d(&slots), d(&ng), d(&wts), hidden as i32, inter as i32, 0.0, 0.0, d(&act_a)).unwrap();
+    k.moe_nvfp4_w2_grouped(&s, max_groups as u32, true, d(&act_a), d(&w2), d(&s2), d(&amax2), d(&denom), d(&ue), d(&cnt), d(&slots), d(&ng), hidden as i32, inter as i32, d(&part_a)).unwrap();
+    k.moe_w2_reduce(&s, d(&part_a), d(&perm), m as i32, hidden as i32, d(&out_a)).unwrap();
+    // Tensor-core path.
+    k.moe_group_experts_mma(&s, d(&ids), m as i32, e_n as i32, d(&sorted), d(&work), d(&nw)).unwrap();
+    k.moe_w13_mma(&s, false, max_work as u32, d(&x), d(&w13), d(&s13), d(&amax13), d(&denom), d(&sorted), d(&work), d(&nw), d(&wts), hidden as i32, inter as i32, 0.0, 0.0, d(&act_b)).unwrap();
+    k.moe_w2_mma(&s, false, max_work as u32, d(&act_b), d(&w2), d(&s2), d(&amax2), d(&denom), d(&sorted), d(&work), d(&nw), hidden as i32, inter as i32, d(&part_b)).unwrap();
+    k.moe_w2_reduce(&s, d(&part_b), d(&perm), m as i32, hidden as i32, d(&out_b)).unwrap();
+    s.synchronize().unwrap();
+
+    let to_f32 = |b: &DeviceBuffer, n: usize| -> Vec<f32> {
+        unsafe { b.as_host_slice::<u16>()[..n].iter().map(|&v| f32::from_bits((v as u32) << 16)).collect() }
+    };
+    let (aa, ab) = (to_f32(&act_a, m * 8 * inter), to_f32(&act_b, m * 8 * inter));
+    let (pa, pb) = unsafe { (&part_a.as_host_slice::<f32>()[..m * 8 * hidden], &part_b.as_host_slice::<f32>()[..m * 8 * hidden]) };
+    let (oa, ob) = (to_f32(&out_a, m * hidden), to_f32(&out_b, m * hidden));
+    let (r_act, _) = rel_err(&ab, &aa);
+    let (r_part, _) = rel_err(pb, pa);
+    let (r_out, _) = rel_err(&ob, &oa);
+    println!("moe mma: num_work={} act rel rms={r_act:.2e} w2-part rel rms={r_part:.2e} out rel rms={r_out:.2e}", unsafe { nw.as_host_slice::<i32>()[0] });
+    assert!(r_act < 1e-2 && r_part < 1e-2 && r_out < 1e-2);
+}

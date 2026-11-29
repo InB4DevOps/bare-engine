@@ -12,3 +12,4 @@ bare-cuda = { path = "../bare-cuda" }
 bare-runtime = { path = "../bare-runtime" }
 bare-model = { path = "../bare-model" }
 bare-server = { path = "../bare-server" }
+serde_json = "1"

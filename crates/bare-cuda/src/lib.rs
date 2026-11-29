@@ -1,6 +1,7 @@
 pub mod dspark_kernels;
 pub mod ffi;
 pub mod kernels;
+pub mod qwen_kernels;
 pub mod vision_kernels;
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};

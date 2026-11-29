@@ -2,7 +2,7 @@
 
 **A single static ARM64 Rust + raw CUDA (`sm_121a`) inference binary built exclusively for NVIDIA GB10 (DGX Spark & ASUS Ascent GX10, 64 GB & 128 GB).**
 
-Zero Python. Zero PyTorch. Zero cuBLAS/cuDNN. Zero Docker. Just one ~5.9 MB native binary that cold-loads **Inkling-2-Mini** in **~2.1 seconds** and streams at **73.7 tok/s** (512-token greedy decode, adaptive draft length).
+Zero Python. Zero PyTorch. Zero cuBLAS/cuDNN. Zero Docker. Just one ~7 MB native binary that cold-loads **Inkling-2-Mini** in **~2.2 seconds**, prefills a 2K-token prompt in **1.3 seconds** and streams at **73 tok/s** (512-token greedy decode, adaptive draft length).
 
 ---
 
@@ -13,12 +13,12 @@ Zero Python. Zero PyTorch. Zero cuBLAS/cuDNN. Zero Docker. Just one ~5.9 MB nati
 | **Runtime Footprint** | Single static ARM64 binary | Docker + Python + PyTorch |
 | **Cold Boot Time** | **2.23 s** (`parallel_pread` → `cuMemAlloc`) | ~5.5 min container warmup |
 | **Peak Unified Memory Delta** | **20.80 GiB** (Anti-Zombie 64/128 GB guard) | — *(run Spark #2)* |
-| **Prose tok/s** *(Native `bare bench`, 2,103 tok, 512 gen, `auto` K)* | **73.74 tok/s** (`13.57 / 11.89 ms` TPOT, `86.1%` accept, `5.94` tok/step) | — |
-| **Code tok/s** *(Native `bare bench`, 2,361 tok, 512 gen, `auto` K)* | **52.20 tok/s** (`19.16 / 12.30 ms` TPOT, `78.6%` accept, `3.73` tok/step) | — |
-| **Prose tok/s** *(HTTP SSE `128 / 512`, `temp=0.0`, `K=5`)* | **40.54 / 34.35 tok/s** (`17.19 / 22.26 ms` median TPOT) | — *(run Spark #2)* |
-| **Code tok/s** *(HTTP SSE `128 / 512`, `temp=0.0`, `K=5`)* | **37.43 / 35.11 tok/s** (`21.43 / 21.75 ms` median TPOT) | — *(run Spark #2)* |
-| **Prose TTFT** *(Cold / 2nd-Turn Prefix-Cached)* | `18.1 s` / **203.4 ms** | — *(run Spark #2)* |
-| **Code TTFT** *(Cold / 2nd-Turn Prefix-Cached)* | `20.2 s` / **266.8 ms** | — *(run Spark #2)* |
+| **Prose tok/s** *(Native `bare bench`, 2,103 tok, 512 gen, `auto` K)* | **73.20 tok/s** (`13.71 / 13.00 ms` TPOT, `86.9%` accept, `5.87` tok/step) | — |
+| **Code tok/s** *(Native `bare bench`, 2,361 tok, 512 gen, `auto` K)* | **38.23 tok/s** (`64.0%` accept; 52.26 tok/s with `--exact-prefill`, whose greedy continuation falls into an easy-to-draft repetition loop — see [benchmarks](benchmarks/v0.1-dgx-spark.md)) | — |
+| **Prose tok/s** *(HTTP SSE `128 / 512`, `temp=0.0`, `auto` K)* | **40.43 / 32.45 tok/s** (`21.66 / 22.46 ms` median TPOT) | — *(run Spark #2)* |
+| **Code tok/s** *(HTTP SSE `128 / 512`, `temp=0.0`, `auto` K)* | **34.77 / 32.87 tok/s** (`22.23 / 22.70 ms` median TPOT) | — *(run Spark #2)* |
+| **Prose TTFT** *(Cold / 2nd-Turn Prefix-Cached, 2,150 tok)* | **1.53 s** / **213.7 ms** | — *(run Spark #2)* |
+| **Code TTFT** *(Cold / 2nd-Turn Prefix-Cached, 2,375 tok)* | **1.56 s** / **233.2 ms** | — *(run Spark #2)* |
 
 > Reproduce or compare against vLLM on Spark #2 using [benchmarks/README.md](benchmarks/README.md) and [scripts/bench_compare.py](scripts/bench_compare.py). Full Spark #1 results: [benchmarks/v0.1-dgx-spark.md](benchmarks/v0.1-dgx-spark.md).
 
@@ -45,8 +45,10 @@ bare serve thinkingmachines/Inkling-2-Mini --spec
 - **CUDA-Graphed DSpark Speculative Decoding:** adaptive draft length by default (`--draft-steps auto`: K=5 → K=7 at ≥85% rolling acceptance, back to K=5/K=4 below 70%/50%; `--draft-steps 1..=7` pins K). Greedy output is bit-identical for every K; fused 8-segment BF16 projections, hardware FP4/FP8 intrinsics (`__nv_cvt_fp4x2_to_halfraw2`, `__nv_cvt_fp8x2_to_halfraw2`), deterministic grouped MoE reduction, and FlashDecoding Split-K attention.
 - **Lossless Speculative Sampling:** `temperature`, `top_p`, `seed`, and `stop` sequences with exact speculative rejection sampling (`temperature > 0`) while keeping greedy `argmax` CUDA graphs untouched.
 - **Reasoning & Tool Calling:** `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `0.0..=0.99`, default `0.9`), streaming `delta.reasoning_content`, and OpenAI `tool_calls`.
-- **Single-Slot Prefix KV-Cache Reuse:** Automatically skips re-prefilling matching multi-turn conversation prefixes (0 MB extra VRAM).
-- **1M-Context SWA Ring-Buffer KV Cache & ViT Vision:** 40 local sliding-window layers use a fixed ring buffer (1,024-token window + 7 batch slots); only 8 global layers scale with `--max-seq-len` (auto-sized by `MemoryGuard` for 64 GB and 128 GB units).
+- **Tensor-Core Batched Prefill:** prompts run in 1,024-token chunks (`--prefill-chunk`) on BF16 `mma.sync` (dense, NVFP4/MXFP8 MoE, FlashAttention-2-style attention): 2,103 tokens in 1.34 s (v0.1: 17.9 s), with identical next-token choices to the exact path in parity tests. `--exact-prefill` runs the bit-exact CUDA-core prefill (5.4 s). Decode kernels are untouched.
+- **Multi-Slot LRU Prefix KV Cache:** `--prefix-slots <N>` keeps N conversations resident (default 2 on 128 GB, 1 on 64 GB, 0 = off); interleaved chats each resume with ~170–190 ms TTFT instead of a full re-prefill.
+- **Prometheus `/metrics`:** request/token/prefix-cache counters plus last decode tok/s, TTFT, DSpark acceptance, mean K and live `MemAvailable` (unauthenticated, like `/health`).
+- **1M-Context SWA Ring-Buffer KV Cache & ViT Vision:** 40 local sliding-window layers use a fixed ring buffer (1,024-token window + 1,023 batch slots); only 8 global layers scale with `--max-seq-len` (auto-sized by `MemoryGuard` for 64 GB and 128 GB units).
 - **Hardened OpenAI HTTP/SSE Server:** CORS + `OPTIONS` preflight, optional `--api-key` / `BARE_API_KEY` bearer auth, FIFO request queue (`--max-queue`), and immediate client-disconnect cancellation.
 
 ---

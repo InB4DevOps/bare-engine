@@ -2,3 +2,4 @@
 /dist
 **/*.cubin
 **/*.ptx
+__pycache__/
