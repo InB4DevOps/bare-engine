@@ -2,6 +2,17 @@
 //!
 //! Run with: `cargo test --release -p bare-model --test prefill_parity -- --ignored --nocapture`
 //! Model directory: `$BARE_MODEL_DIR`, else the first complete Hugging Face cache snapshot.
+//!
+//! - Exact prefill (`set_exact_prefill(true)`) must be bit-identical to 8-token chunks.
+//! - Tensor-core prefill (default) must give the same next-token distributions: identical
+//!   top-1, softmax-probability cosine > 0.999 and KL(exact || mma) < 5e-2 nats on the final
+//!   prefill logits and on every row of a speculative verify pass run on top (which reads
+//!   all KV / conv state prefill wrote).
+//!
+//!   Raw-logit cosine is reported but not gated: across 48 effective layers this model
+//!   amplifies any rounding change into large shifts of low-probability tail logits. Even
+//!   dense-only MMA (4e-6 relative GEMM error, MoE exact) gives raw-logit cosine ~0.92 on
+//!   some rows while KL stays <= 3.5e-3 and every top-1 agrees.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,17 +39,62 @@ fn model_dir() -> Option<PathBuf> {
 
 struct Run {
     first_tok: u32,
-    prefill_logits: Vec<f32>,
-    verify_logits: Vec<Vec<f32>>,
+    rows: Vec<Vec<f32>>, // [prefill logits, verify row 0..8]
 }
 
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
 }
 
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        let (x, y) = (x as f64, y as f64);
+        ab += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    ab / (aa.sqrt() * bb.sqrt())
+}
+
+fn argmax(a: &[f32]) -> usize {
+    a.iter().enumerate().fold((0, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b }).0
+}
+
+fn softmax(x: &[f32]) -> Vec<f64> {
+    let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let e: Vec<f64> = x.iter().map(|&v| ((v as f64) - m).exp()).collect();
+    let z: f64 = e.iter().sum();
+    e.into_iter().map(|v| v / z).collect()
+}
+
+fn cosine_f64(a: &[f64], b: &[f64]) -> f64 {
+    let ab: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let aa: f64 = a.iter().map(|x| x * x).sum();
+    let bb: f64 = b.iter().map(|x| x * x).sum();
+    ab / (aa.sqrt() * bb.sqrt())
+}
+
+/// KL(p_ref || p) of softmax distributions over the first `vocab` logits.
+fn kl(reference: &[f32], other: &[f32], vocab: usize) -> f64 {
+    let lse = |x: &[f32]| {
+        let m = x[..vocab].iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+        m + x[..vocab].iter().map(|&v| ((v as f64) - m).exp()).sum::<f64>().ln()
+    };
+    let (lr, lo) = (lse(reference), lse(other));
+    reference[..vocab]
+        .iter()
+        .zip(&other[..vocab])
+        .map(|(&r, &o)| {
+            let lp = r as f64 - lr;
+            lp.exp() * (lp - (o as f64 - lo))
+        })
+        .sum()
+}
+
 #[test]
 #[ignore = "needs GPU + Inkling-2-Mini weights"]
-fn batched_prefill_matches_m8_prefill() {
+fn batched_prefill_parity() {
     let Some(dir) = model_dir() else {
         eprintln!("skipping: no model directory");
         return;
@@ -51,53 +107,81 @@ fn batched_prefill_matches_m8_prefill() {
     let guard = MemoryGuard::new(MemoryGuardConfig::default());
     let dev = CudaDevice::get(0).unwrap();
     let ctx = CudaContext::primary(&dev).unwrap();
+    let vocab = cfg.text_config.unpadded_vocab_size;
     let mut eng =
         InklingEngine::new(ctx, &st, &tw, cfg.clone(), &guard, Arc::new(NoopCommunicator), 4096).unwrap();
 
-    let para = "Sparse mixture-of-experts inference on unified memory is bound by weight \
-                traffic: every routed expert a batch touches must stream from LPDDR5x, so \
-                batching tokens amortizes those reads while sliding-window attention keeps \
-                local KV bounded and global layers grow with context. ";
-    let mut text = String::new();
-    while tok.encode(&text, false).unwrap().len() < 1400 {
-        text.push_str(para);
-    }
-    // ~1400 tokens: crosses the 1024-token sliding window, not a multiple of 8 or 64.
-    let mut ids = tok.encode(&text, false).unwrap();
-    ids.truncate(1403);
-    let verify_block: Vec<u32> = ids[..8].to_vec();
+    let prose = "Sparse mixture-of-experts inference on unified memory is bound by weight \
+                 traffic: every routed expert a batch touches must stream from LPDDR5x, so \
+                 batching tokens amortizes those reads while sliding-window attention keeps \
+                 local KV bounded and global layers grow with context. ";
+    let code = "fn verify(draft: &[u32], target: &[u32]) -> usize {\n    draft.iter().zip(target)\
+                .take_while(|(a, b)| a == b).count()\n}\n\nimpl RingKvCache {\n    pub fn push(&mut \
+                self, pos: usize, k: &[u16]) {\n        let slot = pos % self.cap;\n        self.k[slot \
+                * self.row..][..self.row].copy_from_slice(k);\n    }\n}\n";
 
-    let mut run = |chunk: usize| -> Run {
-        eng.reset_caches().unwrap();
-        eng.set_prefill_chunk(chunk);
-        let first_tok = eng.prefill_chunked(&ids, &[], |_, _, _, _| Ok(())).unwrap();
-        let prefill_logits = eng.prefill_logits().to_vec();
-        // A verify pass on top reads every KV / conv state the prefill wrote.
-        eng.verify_block_argmax(&verify_block).unwrap();
-        let verify_logits = (0..8).map(|r| eng.logits_row_slice(r).to_vec()).collect();
-        Run { first_tok, prefill_logits, verify_logits }
-    };
+    for (name, unit, len) in [("prose", prose, 1403usize), ("code", code, 1531usize)] {
+        let mut text = String::new();
+        while tok.encode(&text, false).unwrap().len() < len {
+            text.push_str(unit);
+        }
+        // Crosses the 1024-token sliding window; not a multiple of 8, 64 or 256.
+        let mut ids = tok.encode(&text, false).unwrap();
+        ids.truncate(len);
+        let verify_block: Vec<u32> = ids[..8].to_vec();
 
-    let reference = run(8);
-    for chunk in [13usize, 64, MAX_PREFILL_B] {
-        let got = run(chunk);
-        let d_prefill = max_abs_diff(&reference.prefill_logits, &got.prefill_logits);
-        let d_verify = (0..8)
-            .map(|r| max_abs_diff(&reference.verify_logits[r], &got.verify_logits[r]))
-            .fold(0.0, f32::max);
-        eprintln!("chunk={chunk}: prefill max_abs_diff={d_prefill:e}, verify max_abs_diff={d_verify:e}");
-        assert_eq!(got.first_tok, reference.first_tok, "chunk={chunk}: first token differs");
-        assert!(d_prefill < 1e-3 && d_verify < 1e-3, "chunk={chunk}: logits diverge");
-        // Stronger than the 1e-3 bound: batched prefill is designed to be bit-identical.
-        assert!(
-            reference.prefill_logits.iter().zip(&got.prefill_logits).all(|(a, b)| a.to_bits() == b.to_bits()),
-            "chunk={chunk}: prefill logits not bit-identical"
-        );
-        for r in 0..8 {
-            assert!(
-                reference.verify_logits[r].iter().zip(&got.verify_logits[r]).all(|(a, b)| a.to_bits() == b.to_bits()),
-                "chunk={chunk}: verify row {r} not bit-identical"
+        let mut run = |chunk: usize, exact: bool| -> Run {
+            eng.reset_caches().unwrap();
+            eng.set_prefill_chunk(chunk);
+            eng.set_exact_prefill(exact);
+            let first_tok = eng.prefill_chunked(&ids, &[], |_, _, _, _| Ok(())).unwrap();
+            let mut rows = vec![eng.prefill_logits().to_vec()];
+            eng.verify_block_argmax(&verify_block).unwrap();
+            rows.extend((0..8).map(|r| eng.logits_row_slice(r).to_vec()));
+            Run { first_tok, rows }
+        };
+
+        let reference = run(8, true);
+
+        for chunk in [13usize, 64, MAX_PREFILL_B] {
+            let got = run(chunk, true);
+            let d = (0..9).map(|r| max_abs_diff(&reference.rows[r], &got.rows[r])).fold(0.0, f32::max);
+            eprintln!("[{name}] exact chunk={chunk}: max_abs_diff={d:e}");
+            assert_eq!(got.first_tok, reference.first_tok);
+            for r in 0..9 {
+                assert!(
+                    reference.rows[r].iter().zip(&got.rows[r]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "[{name}] exact chunk={chunk}: row {r} not bit-identical"
+                );
+            }
+        }
+
+        for chunk in [64usize, MAX_PREFILL_B] {
+            let got = run(chunk, false);
+            let mut min_cos = 1.0f64;
+            let mut min_pcos = 1.0f64;
+            let mut max_kl = 0.0f64;
+            let mut max_d = 0.0f32;
+            for r in 0..9 {
+                let (a, b) = (&reference.rows[r][..vocab], &got.rows[r][..vocab]);
+                let c = cosine(a, b);
+                let pc = cosine_f64(&softmax(a), &softmax(b));
+                min_cos = min_cos.min(c);
+                min_pcos = min_pcos.min(pc);
+                max_kl = max_kl.max(kl(a, b, vocab));
+                max_d = max_d.max(max_abs_diff(a, b));
+                if std::env::var("BARE_PARITY_VERBOSE").is_ok() {
+                    eprintln!("  row {r}: logit cos={c:.6} prob cos={pc:.6} kl={:.2e} maxd={:.3} top1 {} vs {}", kl(a, b, vocab), max_abs_diff(a, b), argmax(a), argmax(b));
+                }
+                assert_eq!(argmax(a), argmax(b), "[{name}] mma chunk={chunk}: top-1 differs on row {r}");
+            }
+            eprintln!(
+                "[{name}] mma chunk={chunk}: min prob cosine={min_pcos:.6}, max KL={max_kl:.2e}, \
+                 min logit cosine={min_cos:.4}, max_abs_diff={max_d:.3}, top-1 9/9"
             );
+            assert_eq!(got.first_tok, reference.first_tok, "[{name}] mma chunk={chunk}: first token");
+            assert!(min_pcos > 0.999, "[{name}] mma chunk={chunk}: probability cosine {min_pcos}");
+            assert!(max_kl < 5e-2, "[{name}] mma chunk={chunk}: KL {max_kl}");
         }
     }
 }

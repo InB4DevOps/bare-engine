@@ -376,6 +376,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut draft_steps: usize = DRAFT_STEPS_AUTO;
     let mut raw_prompt = false;
     let mut prefill_chunk: Option<usize> = None;
+    let mut exact_prefill = false;
     let mut use_spec = false;
     let mut sampling = SamplingParams::default();
     let mut reasoning_effort: f32 = 0.0;
@@ -396,6 +397,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
                 draft_steps = parse_draft_steps_flag(args, &mut i)?;
             }
             "--prefill-chunk" => prefill_chunk = Some(parse_prefill_chunk_flag(args, &mut i)?),
+            "--exact-prefill" => exact_prefill = true,
             "--temperature" => sampling.temperature = parse_f32_flag(args, &mut i, "--temperature")?,
             "--top-p" => sampling.top_p = parse_f32_flag(args, &mut i, "--top-p")?,
             "--seed" => sampling.seed = Some(parse_u64_flag(args, &mut i, "--seed")?),
@@ -412,7 +414,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=64>] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--spec]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=1024>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--spec]"
                 );
                 return Ok(());
             }
@@ -457,6 +459,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     if let Some(n) = prefill_chunk {
         engine.set_prefill_chunk(n);
     }
+    engine.set_exact_prefill(exact_prefill);
 
     let mut dspark_opt = if use_spec {
         let mtp_st = SafetensorsArchive::open(dir.join("mtp.safetensors"))?;
@@ -562,6 +565,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let mut draft_steps: usize = DRAFT_STEPS_AUTO;
     let mut prompt = String::from("The capital of France is");
     let mut prefill_chunk: Option<usize> = None;
+    let mut exact_prefill = false;
     let mut use_spec = false;
     let mut mem_cfg = MemoryGuardConfig::default();
 
@@ -576,6 +580,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
                 draft_steps = parse_draft_steps_flag(args, &mut i)?;
             }
             "--prefill-chunk" => prefill_chunk = Some(parse_prefill_chunk_flag(args, &mut i)?),
+            "--exact-prefill" => exact_prefill = true,
             "--prompt" => prompt = parse_str_flag(args, &mut i, "--prompt")?,
             "--spec" => use_spec = true,
             "--max-mem-gb" => {
@@ -584,7 +589,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=64>] [--prompt <text>] [--spec]"
+                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=1024>] [--exact-prefill] [--prompt <text>] [--spec]"
                 );
                 return Ok(());
             }
@@ -629,6 +634,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     if let Some(n) = prefill_chunk {
         engine.set_prefill_chunk(n);
     }
+    engine.set_exact_prefill(exact_prefill);
 
     let mut dspark_opt = if use_spec {
         let mtp_st = SafetensorsArchive::open(dir.join("mtp.safetensors"))?;
@@ -916,6 +922,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut port: u64 = 8080;
     let mut max_seq_len: Option<usize> = None;
     let mut prefix_slots: Option<usize> = None;
+    let mut exact_prefill = false;
     let mut draft_steps: usize = DRAFT_STEPS_AUTO;
     let mut use_spec = false;
     let mut api_key: Option<String> = env::var("BARE_API_KEY").ok().filter(|s| !s.is_empty());
@@ -933,6 +940,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--draft-steps" => {
                 draft_steps = parse_draft_steps_flag(args, &mut i)?;
             }
+            "--exact-prefill" => exact_prefill = true,
             "--prefix-slots" => prefix_slots = Some(parse_u64_flag(args, &mut i, "--prefix-slots")? as usize),
             "--api-key" => api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
             "--max-queue" => max_queue = parse_u64_flag(args, &mut i, "--max-queue")? as usize,
@@ -943,7 +951,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 0.0.0.0] [--port 8080] [--spec] [--draft-steps auto|1..=7] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--api-key <key>] [--max-queue 32]"
+                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 0.0.0.0] [--port 8080] [--spec] [--draft-steps auto|1..=7] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--api-key <key>] [--max-queue 32]"
                 );
                 return Ok(());
             }
@@ -987,7 +995,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
     let comm = Arc::new(NoopCommunicator);
 
-    let engine = InklingEngine::new(
+    let mut engine = InklingEngine::new(
         ctx,
         &main_st,
         &text_weights,
@@ -996,6 +1004,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         comm,
         eff_max_seq_len,
     )?;
+
+    engine.set_exact_prefill(exact_prefill);
 
     let dspark = if use_spec {
         let mtp_st = SafetensorsArchive::open(dir.join("mtp.safetensors"))?;

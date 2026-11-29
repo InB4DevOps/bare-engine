@@ -1407,6 +1407,90 @@ extern "C" __global__ void sconv_dynamic_batch_bf16(
     }
 }
 
+// Batched-prefill short convs (M > 8): same per-token arithmetic as the *_batch kernels;
+// only the final conv state is kept, written in place (no per-token save slots).
+extern "C" __global__ void sconv_static_prefill_bf16(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ weight,
+    uint16_t* __restrict__ cache,
+    int m_tokens,
+    int dim,
+    float scale,
+    uint16_t* __restrict__ out,
+    uint16_t* __restrict__ saved_caches
+) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= dim) return;
+    float c0 = bf16_to_f32(cache[0 * dim + d]);
+    float c1 = bf16_to_f32(cache[1 * dim + d]);
+    float c2 = bf16_to_f32(cache[2 * dim + d]);
+    const uint16_t* w = weight + (size_t)d * 4;
+    float w0 = bf16_to_f32(w[0]);
+    float w1 = bf16_to_f32(w[1]);
+    float w2 = bf16_to_f32(w[2]);
+    float w3 = bf16_to_f32(w[3]);
+
+    for (int t = 0; t < m_tokens; ++t) {
+        float x_cur = bf16_to_f32(x[(size_t)t * dim + d]);
+        float acc = w0 * c0 + w1 * c1 + w2 * c2 + w3 * x_cur + x_cur;
+        out[(size_t)t * dim + d] = f32_to_bf16(acc * scale);
+        c0 = c1;
+        c1 = c2;
+        c2 = x_cur;
+    }
+    // Batched prefill commits every token: write the final state in place (each thread
+    // owns its channel d, so reading then overwriting `cache` is race-free).
+    (void)saved_caches;
+    cache[0 * dim + d] = f32_to_bf16(c0);
+    cache[1 * dim + d] = f32_to_bf16(c1);
+    cache[2 * dim + d] = f32_to_bf16(c2);
+}
+
+extern "C" __global__ void sconv_dynamic_prefill_bf16(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ static_w,
+    const uint16_t* __restrict__ dyn_w,
+    uint16_t* __restrict__ cache,
+    int m_tokens,
+    int dim,
+    int head_dim,
+    float scale,
+    uint16_t* __restrict__ out,
+    uint16_t* __restrict__ saved_caches
+) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= dim) return;
+    int h = d / head_dim;
+    int n_heads = dim / head_dim;
+    float c0 = bf16_to_f32(cache[0 * dim + d]);
+    float c1 = bf16_to_f32(cache[1 * dim + d]);
+    float c2 = bf16_to_f32(cache[2 * dim + d]);
+    float sw0 = bf16_to_f32(static_w[0 * dim + d]);
+    float sw1 = bf16_to_f32(static_w[1 * dim + d]);
+    float sw2 = bf16_to_f32(static_w[2 * dim + d]);
+    float sw3 = bf16_to_f32(static_w[3 * dim + d]);
+
+    for (int t = 0; t < m_tokens; ++t) {
+        float x_cur = bf16_to_f32(x[(size_t)t * dim + d]);
+        const uint16_t* dw = dyn_w + ((size_t)t * n_heads + h) * 4;
+        float w0 = sw0 + bf16_to_f32(dw[0]);
+        float w1 = sw1 + bf16_to_f32(dw[1]);
+        float w2 = sw2 + bf16_to_f32(dw[2]);
+        float w3 = sw3 + bf16_to_f32(dw[3]);
+        float acc = w0 * x_cur + w1 * c2 + w2 * c1 + w3 * c0 + x_cur;
+        out[(size_t)t * dim + d] = f32_to_bf16(acc * scale);
+        c0 = c1;
+        c1 = c2;
+        c2 = x_cur;
+    }
+    // Batched prefill commits every token: write the final state in place (each thread
+    // owns its channel d, so reading then overwriting `cache` is race-free).
+    (void)saved_caches;
+    cache[0 * dim + d] = f32_to_bf16(c0);
+    cache[1 * dim + d] = f32_to_bf16(c1);
+    cache[2 * dim + d] = f32_to_bf16(c2);
+}
+
 // Batched GEMM (M <= 8) using sm_121a Tensor Core mma.sync.aligned.m16n8k16.
 // Grid: (ceil(N / 128), 1, 1), Block: (256, 1, 1) -> 8 warps/CTA, 16 output rows/warp.
 template <bool OUT_F32, typename OutT>
@@ -4104,3 +4188,4 @@ extern "C" __global__ void bw_read_u4_unroll(
     unsigned m = acc.x ^ acc.y ^ acc.z ^ acc.w;
     if (m == 0xDEADBEEFu) sink[0] = 1.0f;
 }
+

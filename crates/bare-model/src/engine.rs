@@ -17,7 +17,7 @@ use crate::weights::InklingTextWeights;
 pub const MAX_VERIFY_B: usize = 8;
 /// Largest batched-prefill chunk. Per-token scratch, conv save slots, taps and the local
 /// sliding-window KV rings are sized for this.
-pub const MAX_PREFILL_B: usize = 256;
+pub const MAX_PREFILL_B: usize = 1024;
 
 /// Which rows of a forward batch run through the LM head.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,6 +138,8 @@ pub struct InklingEngine {
     moe_group_counts: u64,
     moe_group_slots: u64,
     moe_num_unique: u64,
+    moe_sorted_slots: u64,
+    moe_work: u64,
     ctrl_concat_bf16: u64,
     ctrl_latent_bf16: u64,
     mlp_proj_bf16: u64,
@@ -199,7 +201,9 @@ impl InklingEngine {
         }
         let conv_kv_per_layer = 3 * kv_dim * 2;
         let conv_h_per_layer = 3 * h * 2;
-        let total_conv = eff_layers * (1 + MAX_B) * (2 * conv_kv_per_layer + 2 * conv_h_per_layer);
+        // Per-token conv save slots serve speculative rollback only (M <= MAX_VERIFY_B);
+        // batched prefill writes its final conv state in place.
+        let total_conv = eff_layers * (1 + MAX_VERIFY_B) * (2 * conv_kv_per_layer + 2 * conv_h_per_layer);
         // Per-batch scratch, mirroring the allocations below (plus alignment slack).
         let (heads, kv_heads) = (tc.num_attention_heads, tc.num_key_value_heads);
         let topk = tc.num_experts_per_tok;
@@ -217,6 +221,8 @@ impl InklingEngine {
         let moe_groups = Self::moe_max_groups_for(tc.n_routed_experts, MAX_B);
         let scratch_est = MAX_B * per_row_bytes
             + moe_groups * 10 * 4
+            + MAX_B * topk * 4
+            + InklingKernels::moe_mma_max_work(tc.n_routed_experts, MAX_B) * 16
             + MAX_VERIFY_B * tc.vocab_size * 4
             + 256 * DEFAULT_ARENA_ALIGN
             + 16 * 1024 * 1024;
@@ -250,10 +256,10 @@ impl InklingEngine {
             v_conv_caches.push(alloc(conv_kv_per_layer)?);
             attn_conv_caches.push(alloc(conv_h_per_layer)?);
             mlp_conv_caches.push(alloc(conv_h_per_layer)?);
-            saved_k_conv.push(alloc(MAX_B * conv_kv_per_layer)?);
-            saved_v_conv.push(alloc(MAX_B * conv_kv_per_layer)?);
-            saved_attn_conv.push(alloc(MAX_B * conv_h_per_layer)?);
-            saved_mlp_conv.push(alloc(MAX_B * conv_h_per_layer)?);
+            saved_k_conv.push(alloc(MAX_VERIFY_B * conv_kv_per_layer)?);
+            saved_v_conv.push(alloc(MAX_VERIFY_B * conv_kv_per_layer)?);
+            saved_attn_conv.push(alloc(MAX_VERIFY_B * conv_h_per_layer)?);
+            saved_mlp_conv.push(alloc(MAX_VERIFY_B * conv_h_per_layer)?);
         }
 
         let mut block_slots = Vec::with_capacity(16);
@@ -302,6 +308,8 @@ impl InklingEngine {
         let moe_group_counts = alloc(moe_max_groups * 4)?;
         let moe_group_slots = alloc(moe_max_groups * 8 * 4)?;
         let moe_num_unique = alloc(4)?;
+        let moe_sorted_slots = alloc(moe_slots * 4)?;
+        let moe_work = alloc(InklingKernels::moe_mma_max_work(tc.n_routed_experts, MAX_B) * 16)?;
         let ctrl_concat_bf16 = alloc(MAX_B * 2 * h * 2)?;
         let ctrl_latent_bf16 = alloc(MAX_B * tc.loop_config.gate_rank * 2)?;
         let mlp_proj_bf16 = alloc(MAX_B * h * 2)?;
@@ -387,6 +395,8 @@ impl InklingEngine {
             moe_group_counts,
             moe_group_slots,
             moe_num_unique,
+            moe_sorted_slots,
+            moe_work,
             ctrl_concat_bf16,
             ctrl_latent_bf16,
             mlp_proj_bf16,
@@ -2039,6 +2049,30 @@ impl InklingEngine {
         // batches and batched prefill with identical per-row arithmetic.
         if tc.head_dim == 128
             && tc.num_attention_heads % tc.num_key_value_heads == 0
+            && m_tokens > MAX_VERIFY_B
+            && self.kernels.mma_prefill()
+        {
+            self.kernels
+                .attention_prefill_mma(
+                    &self.stream,
+                    m,
+                    self.q_bf16,
+                    self.k_caches[eff_id],
+                    self.v_caches[eff_id],
+                    self.rel_bias_bf16,
+                    base_pos_ptr,
+                    tc.num_attention_heads as i32,
+                    tc.num_key_value_heads as i32,
+                    tc.rel_extent as i32,
+                    window,
+                    self.kv_caps[eff_id] as i32,
+                    attn_scale,
+                    self.attn_out_f32,
+                    self.lse_f32,
+                )
+                .map_err(|e| e.to_string())?;
+        } else if tc.head_dim == 128
+            && tc.num_attention_heads % tc.num_key_value_heads == 0
             && m_tokens <= MAX_PREFILL_B
         {
             const NUM_SPLITS: i32 = 12;
@@ -2253,52 +2287,106 @@ impl InklingEngine {
                 w2_amax,
                 w2_outer_denom,
             } => {
-                let max_groups = self.enqueue_moe_grouping(m_tokens)?;
-                // Batched prefill shares each group's input rows through shared memory.
-                let stage_moe = m_tokens > MAX_VERIFY_B
-                    && InklingKernels::moe_stage_fits(h)
-                    && InklingKernels::moe_stage_fits(tc.intermediate_size as i32);
-                self.kernels
-                    .moe_nvfp4_w13_grouped(
-                        &self.stream,
-                        max_groups,
-                        stage_moe,
-                        self.mlp_in_bf16,
-                        w13_weight,
-                        w13_scale,
-                        w13_amax,
-                        w13_outer_denom,
-                        self.moe_unique_e,
-                        self.moe_group_counts,
-                        self.moe_group_slots,
-                        self.moe_num_unique,
-                        self.topk_weights_f32,
-                        h,
-                        tc.intermediate_size as i32,
-                        tc.mlp_gate_softcap,
-                        tc.mlp_up_softcap,
-                        self.moe_act_bf16,
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.kernels
-                    .moe_nvfp4_w2_grouped(
-                        &self.stream,
-                        max_groups,
-                        stage_moe,
-                        self.moe_act_bf16,
-                        w2_weight,
-                        w2_scale,
-                        w2_amax,
-                        w2_outer_denom,
-                        self.moe_unique_e,
-                        self.moe_group_counts,
-                        self.moe_group_slots,
-                        self.moe_num_unique,
-                        h,
-                        tc.intermediate_size as i32,
-                        self.moe_w2_part_f32,
-                    )
-                    .map_err(|e| e.to_string())?;
+                if m_tokens > MAX_VERIFY_B && self.kernels.mma_prefill() {
+                    let max_work = InklingKernels::moe_mma_max_work(tc.n_routed_experts, m_tokens) as u32;
+                    self.kernels
+                        .moe_group_experts_mma(
+                            &self.stream,
+                            self.topk_ids_i32,
+                            m,
+                            tc.n_routed_experts as i32,
+                            self.moe_sorted_slots,
+                            self.moe_work,
+                            self.moe_num_unique,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    self.kernels
+                        .moe_w13_mma(
+                            &self.stream,
+                            false,
+                            max_work,
+                            self.mlp_in_bf16,
+                            w13_weight,
+                            w13_scale,
+                            w13_amax,
+                            w13_outer_denom,
+                            self.moe_sorted_slots,
+                            self.moe_work,
+                            self.moe_num_unique,
+                            self.topk_weights_f32,
+                            h,
+                            tc.intermediate_size as i32,
+                            tc.mlp_gate_softcap,
+                            tc.mlp_up_softcap,
+                            self.moe_act_bf16,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    self.kernels
+                        .moe_w2_mma(
+                            &self.stream,
+                            false,
+                            max_work,
+                            self.moe_act_bf16,
+                            w2_weight,
+                            w2_scale,
+                            w2_amax,
+                            w2_outer_denom,
+                            self.moe_sorted_slots,
+                            self.moe_work,
+                            self.moe_num_unique,
+                            h,
+                            tc.intermediate_size as i32,
+                            self.moe_w2_part_f32,
+                        )
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    let max_groups = self.enqueue_moe_grouping(m_tokens)?;
+                    // Batched prefill shares each group's input rows through shared memory.
+                    let stage_moe = m_tokens > MAX_VERIFY_B
+                        && InklingKernels::moe_stage_fits(h)
+                        && InklingKernels::moe_stage_fits(tc.intermediate_size as i32);
+                    self.kernels
+                        .moe_nvfp4_w13_grouped(
+                            &self.stream,
+                            max_groups,
+                            stage_moe,
+                            self.mlp_in_bf16,
+                            w13_weight,
+                            w13_scale,
+                            w13_amax,
+                            w13_outer_denom,
+                            self.moe_unique_e,
+                            self.moe_group_counts,
+                            self.moe_group_slots,
+                            self.moe_num_unique,
+                            self.topk_weights_f32,
+                            h,
+                            tc.intermediate_size as i32,
+                            tc.mlp_gate_softcap,
+                            tc.mlp_up_softcap,
+                            self.moe_act_bf16,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    self.kernels
+                        .moe_nvfp4_w2_grouped(
+                            &self.stream,
+                            max_groups,
+                            stage_moe,
+                            self.moe_act_bf16,
+                            w2_weight,
+                            w2_scale,
+                            w2_amax,
+                            w2_outer_denom,
+                            self.moe_unique_e,
+                            self.moe_group_counts,
+                            self.moe_group_slots,
+                            self.moe_num_unique,
+                            h,
+                            tc.intermediate_size as i32,
+                            self.moe_w2_part_f32,
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
                 self.kernels
                     .moe_w2_reduce(
                         &self.stream,
@@ -2316,42 +2404,96 @@ impl InklingEngine {
                 w2_weight,
                 w2_scale,
             } => {
-                let max_groups = self.enqueue_moe_grouping(m_tokens)?;
-                self.kernels
-                    .moe_mxfp8_w13_grouped(
-                        &self.stream,
-                        max_groups,
-                        self.mlp_in_bf16,
-                        w13_weight,
-                        w13_scale,
-                        self.moe_unique_e,
-                        self.moe_group_counts,
-                        self.moe_group_slots,
-                        self.moe_num_unique,
-                        self.topk_weights_f32,
-                        h,
-                        tc.intermediate_size as i32,
-                        tc.mlp_gate_softcap,
-                        tc.mlp_up_softcap,
-                        self.moe_act_bf16,
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.kernels
-                    .moe_mxfp8_w2_grouped(
-                        &self.stream,
-                        max_groups,
-                        self.moe_act_bf16,
-                        w2_weight,
-                        w2_scale,
-                        self.moe_unique_e,
-                        self.moe_group_counts,
-                        self.moe_group_slots,
-                        self.moe_num_unique,
-                        h,
-                        tc.intermediate_size as i32,
-                        self.moe_w2_part_f32,
-                    )
-                    .map_err(|e| e.to_string())?;
+                if m_tokens > MAX_VERIFY_B && self.kernels.mma_prefill() {
+                    let max_work = InklingKernels::moe_mma_max_work(tc.n_routed_experts, m_tokens) as u32;
+                    self.kernels
+                        .moe_group_experts_mma(
+                            &self.stream,
+                            self.topk_ids_i32,
+                            m,
+                            tc.n_routed_experts as i32,
+                            self.moe_sorted_slots,
+                            self.moe_work,
+                            self.moe_num_unique,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    self.kernels
+                        .moe_w13_mma(
+                            &self.stream,
+                            true,
+                            max_work,
+                            self.mlp_in_bf16,
+                            w13_weight,
+                            w13_scale,
+                            0,
+                            0,
+                            self.moe_sorted_slots,
+                            self.moe_work,
+                            self.moe_num_unique,
+                            self.topk_weights_f32,
+                            h,
+                            tc.intermediate_size as i32,
+                            tc.mlp_gate_softcap,
+                            tc.mlp_up_softcap,
+                            self.moe_act_bf16,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    self.kernels
+                        .moe_w2_mma(
+                            &self.stream,
+                            true,
+                            max_work,
+                            self.moe_act_bf16,
+                            w2_weight,
+                            w2_scale,
+                            0,
+                            0,
+                            self.moe_sorted_slots,
+                            self.moe_work,
+                            self.moe_num_unique,
+                            h,
+                            tc.intermediate_size as i32,
+                            self.moe_w2_part_f32,
+                        )
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    let max_groups = self.enqueue_moe_grouping(m_tokens)?;
+                    self.kernels
+                        .moe_mxfp8_w13_grouped(
+                            &self.stream,
+                            max_groups,
+                            self.mlp_in_bf16,
+                            w13_weight,
+                            w13_scale,
+                            self.moe_unique_e,
+                            self.moe_group_counts,
+                            self.moe_group_slots,
+                            self.moe_num_unique,
+                            self.topk_weights_f32,
+                            h,
+                            tc.intermediate_size as i32,
+                            tc.mlp_gate_softcap,
+                            tc.mlp_up_softcap,
+                            self.moe_act_bf16,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    self.kernels
+                        .moe_mxfp8_w2_grouped(
+                            &self.stream,
+                            max_groups,
+                            self.moe_act_bf16,
+                            w2_weight,
+                            w2_scale,
+                            self.moe_unique_e,
+                            self.moe_group_counts,
+                            self.moe_group_slots,
+                            self.moe_num_unique,
+                            h,
+                            tc.intermediate_size as i32,
+                            self.moe_w2_part_f32,
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
                 self.kernels
                     .moe_w2_reduce(
                         &self.stream,
@@ -2710,6 +2852,17 @@ impl InklingEngine {
         self.prefill_chunk
     }
 
+    /// `true` runs batched prefill on the bit-exact CUDA-core kernels (KV, logits and greedy
+    /// output identical to 8-token chunks); `false` (default) uses tensor-core MMA kernels.
+    /// Speculative verify / decode (M <= 8) is unaffected either way.
+    pub fn set_exact_prefill(&mut self, exact: bool) {
+        self.kernels.set_mma_prefill(!exact);
+    }
+
+    pub fn exact_prefill(&self) -> bool {
+        !self.kernels.mma_prefill()
+    }
+
     /// Logits of the last prompt token after `prefill_chunked`.
     pub fn prefill_logits(&self) -> &[f32] {
         self.logits_row_slice(self.prefill_logits_row)
@@ -2819,7 +2972,12 @@ impl InklingEngine {
                 }
                 taps
             };
-            self.commit_verified(chunk.len())?;
+            if chunk_len <= MAX_VERIFY_B {
+                self.commit_verified(chunk.len())?;
+            } else {
+                // Batched prefill updated the conv states in place.
+                self.pos += chunk.len();
+            }
             self.record_committed_tokens(chunk, !visual_spans.is_empty());
             on_chunk(self, base_pos, taps, chunk.len())?;
             offset += chunk.len();
@@ -2828,7 +2986,7 @@ impl InklingEngine {
     }
 
     pub fn commit_verified(&mut self, accepted_len: usize) -> Result<(), String> {
-        if accepted_len == 0 || accepted_len > MAX_PREFILL_B {
+        if accepted_len == 0 || accepted_len > MAX_VERIFY_B {
             return Err(format!("invalid accepted_len {accepted_len}"));
         }
         let tc = &self.cfg.text_config;
