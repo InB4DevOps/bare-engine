@@ -266,11 +266,84 @@ __device__ __forceinline__ void pm_zero_acc(float acc[2][4][4]) {
             for (int q = 0; q < 4; ++q) acc[mi][ni][q] = 0.0f;
 }
 
+// =======================================================================================
+// Pipelined GEMM building blocks (dense BF16 + NVFP4 / MXFP8 MoE).
+//
+// - Multi-stage cp.async (global -> shared) pipelines, one barrier per K stage.
+// - Activation / weight tiles are XOR-swizzled in 16-byte chunks so ldmatrix and the
+//   fragment loads are bank-conflict free without padding.
+// - Every output element accumulates its k16 MMA steps in ascending K order into a single
+//   FP32 accumulator, exactly like the previous kernels, and quantized weights dequantize
+//   through the same exact BF16 math: results are bit-identical to them.
+// =======================================================================================
+
+__device__ __forceinline__ uint32_t p2_smem_addr(const void* p) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ void p2_ldsm_x4(uint32_t (&r)[4], uint32_t addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ void p2_cp_async4(void* smem, const void* gmem) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(p2_smem_addr(smem)), "l"(gmem));
+}
+
+template <int N>
+__device__ __forceinline__ void p2_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+}
+
+// bf16 element offset of 16-byte chunk `c` of row `r` in a swizzled tile whose rows are
+// 64 bf16 (128 B, 8 chunks) or 32 bf16 (64 B, 4 chunks).
+__device__ __forceinline__ int p2_off64(int r, int c) { return r * 64 + ((c ^ (r & 7)) << 3); }
+__device__ __forceinline__ int p2_off32(int r, int c) { return r * 32 + ((c ^ ((r >> 1) & 3)) << 3); }
+
+// e4m3 block scale -> f32, identical to fp8_e4m3_to_f32 (NaN encodings decode to 0).
+__device__ __forceinline__ float p2_e4m3_scale(uint32_t b) {
+    if ((b & 0x7Fu) == 0x7Fu) return 0.0f;
+    __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)b, __NV_E4M3);
+    return __half2float(__half(h));
+}
+
+// ue8m0 scale -> f32, identical to ue8m0_to_f32 (2^(b - 127); 0xFF -> 0).
+__device__ __forceinline__ float p2_ue8m0_scale(uint32_t b) {
+    if (b == 0xFFu) return 0.0f;
+    return b == 0u ? __int_as_float(0x00400000) : __int_as_float((int)(b << 23));
+}
+
+// Two e2m1 values (one byte; low nibble = lower K) times a block scale, as a BF16 pair.
+__device__ __forceinline__ uint32_t p2_nvfp4_pair(uint32_t byte, float s) {
+    float2 f = e2m1x2_to_f32x2((uint8_t)byte);
+    __nv_bfloat162 p = __floats2bfloat162_rn(f.x * s, f.y * s);
+    return *reinterpret_cast<uint32_t*>(&p);
+}
+
+// Two e4m3 values (16 bits; low byte = lower K) times a ue8m0 scale, as a BF16 pair.
+__device__ __forceinline__ uint32_t p2_mxfp8_pair(uint32_t pair, float s) {
+    float2 f = fp8x2_to_f32x2((uint16_t)pair);
+    __nv_bfloat162 p = __floats2bfloat162_rn(f.x * s, f.y * s);
+    return *reinterpret_cast<uint32_t*>(&p);
+}
+
 // ---------------------------------------------------------------------------------------
-// Dense BF16 GEMM: out[t][n] = sum_k x[t][k] * w[n][k]. k % 32 == 0.
-// Grid: (ceil(m / 64), ceil(n / 128)), block 256; token tiles fastest so CTAs sharing
-// weight rows run together and reuse them through L2.
+// Dense BF16 GEMM: out[t][n] = sum_k x[t][k] * w[n][k]; k % 32 == 0.
+// CTA tile 128 tokens x 128 rows, BK 32, LIN_STAGES-deep cp.async pipeline; 8 warps as
+// 2 (tokens) x 4 (rows), warp tile 64 x 32, ldmatrix fragments. 1-D grid of
+// ceil(m / 128) * ceil(n / 128) CTAs rasterized in groups of LIN_GROUP_M token tiles so
+// the CTAs in flight share both activation and weight tiles through L2.
 // ---------------------------------------------------------------------------------------
+#define LIN_BM 128
+#define LIN_BN 128
+#define LIN_BK 32
+#define LIN_STAGES 4
+#define LIN_THREADS 256
+#define LIN_GROUP_M 8
+#define LIN_STAGE_ELEMS ((LIN_BM + LIN_BN) * LIN_BK)
+#define LIN_SMEM_BYTES (LIN_STAGES * LIN_STAGE_ELEMS * 2)
+
 template <bool OUT_F32, typename OutT>
 __device__ __forceinline__ void linear_bf16_mma_prefill_impl(
     const uint16_t* __restrict__ x,
@@ -280,58 +353,145 @@ __device__ __forceinline__ void linear_bf16_mma_prefill_impl(
     int n,
     OutT* __restrict__ out
 ) {
-    __shared__ __align__(16) uint16_t As[2][PM_TM * PM_LDS];
-    __shared__ __align__(16) uint16_t Bs[2][PM_BN * PM_LDS];
-    __shared__ const uint16_t* arow[PM_TM];
-    __shared__ const uint16_t* brow[PM_BN];
+    extern __shared__ __align__(128) uint8_t lin_smem[];
+    uint16_t* smem = reinterpret_cast<uint16_t*>(lin_smem);
 
-    int t0 = blockIdx.x * PM_TM;
-    int n0 = blockIdx.y * PM_BN;
-    if (threadIdx.x < PM_TM) {
-        int t = t0 + threadIdx.x;
-        arow[threadIdx.x] = (t < m_tokens) ? x + (size_t)t * k : nullptr;
-    }
-    if (threadIdx.x < PM_BN) {
-        int row = n0 + threadIdx.x;
-        brow[threadIdx.x] = (row < n) ? w + (size_t)row * k : nullptr;
-    }
-    __syncthreads();
+    // Grouped rasterization: LIN_GROUP_M token tiles x all row tiles per group.
+    int num_m = (m_tokens + LIN_BM - 1) / LIN_BM;
+    int num_n = (n + LIN_BN - 1) / LIN_BN;
+    int pid = blockIdx.x;
+    int per_group = LIN_GROUP_M * num_n;
+    int first_m = (pid / per_group) * LIN_GROUP_M;
+    int gsz = min(num_m - first_m, LIN_GROUP_M);
+    int in_group = pid % per_group;
+    int t0 = (first_m + in_group % gsz) * LIN_BM;
+    int n0 = (in_group / gsz) * LIN_BN;
 
-    float acc[2][4][4];
-    pm_zero_acc(acc);
-    pm_gemm_mainloop<PM_FMT_BF16>(As, Bs, arow, brow, x, nullptr, nullptr, 0, k, acc);
-
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
     int wm = warp & 1;
     int wn = warp >> 1;
+
+    // Each thread copies 2 A chunks and 2 B chunks (16 B) per stage; rows past the end
+    // are zero-filled (their outputs are never stored).
+    const uint16_t* asrc[2];
+    const uint16_t* bsrc[2];
+    int asz[2], bsz[2], aoff[2], boff[2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int idx = tid + i * LIN_THREADS;
+        int r = idx >> 2;
+        int c = idx & 3;
+        bool av = t0 + r < m_tokens;
+        bool bv = n0 + r < n;
+        asrc[i] = av ? x + (size_t)(t0 + r) * k + c * 8 : x;
+        bsrc[i] = bv ? w + (size_t)(n0 + r) * k + c * 8 : w;
+        asz[i] = av ? 16 : 0;
+        bsz[i] = bv ? 16 : 0;
+        aoff[i] = p2_off32(r, c);
+        boff[i] = LIN_BM * LIN_BK + p2_off32(r, c);
+    }
+    auto issue = [&](int stage, int kb) {
+        uint16_t* st = smem + stage * LIN_STAGE_ELEMS;
+        int k0 = kb * LIN_BK;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            pm_cp_async16(st + aoff[i], asrc[i] + (asz[i] ? k0 : 0), asz[i]);
+            pm_cp_async16(st + boff[i], bsrc[i] + (bsz[i] ? k0 : 0), bsz[i]);
+        }
+    };
+
+    float acc[4][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) acc[mi][ni][q] = 0.0f;
+
+    int nk = k / LIN_BK;
+    #pragma unroll
+    for (int s = 0; s < LIN_STAGES - 1; ++s) {
+        if (s < nk) issue(s, s);
+        pm_cp_async_commit();
+    }
+
+    // ldmatrix lane roles: A rows (lane & 15), chunk (lane >> 4); B rows
+    // ((lane >> 4) << 3) + (lane & 7), chunk (lane >> 3) & 1.
+    int a_row = wm * 64 + (lane & 15);
+    int a_chk = lane >> 4;
+    int b_row = wn * 32 + ((lane >> 4) << 3) + (lane & 7);
+    int b_chk = (lane >> 3) & 1;
+
+    for (int kb = 0; kb < nk; ++kb) {
+        p2_cp_async_wait<LIN_STAGES - 2>();
+        __syncthreads();
+        int nb = kb + LIN_STAGES - 1;
+        if (nb < nk) issue(nb % LIN_STAGES, nb);
+        pm_cp_async_commit();
+
+        const uint16_t* st = smem + (kb % LIN_STAGES) * LIN_STAGE_ELEMS;
+        uint32_t a_base = p2_smem_addr(st);
+        uint32_t b_base = p2_smem_addr(st + LIN_BM * LIN_BK);
+        #pragma unroll
+        for (int j = 0; j < LIN_BK / 16; ++j) {
+            uint32_t bf[4][2];
+            #pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                uint32_t r[4];
+                p2_ldsm_x4(r, b_base + 2 * p2_off32(b_row + p * 16, 2 * j + b_chk));
+                bf[2 * p][0] = r[0];
+                bf[2 * p][1] = r[1];
+                bf[2 * p + 1][0] = r[2];
+                bf[2 * p + 1][1] = r[3];
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                uint32_t af[4];
+                p2_ldsm_x4(af, a_base + 2 * p2_off32(a_row + mi * 16, 2 * j + a_chk));
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) pm_mma_16816(acc[mi][ni], af, bf[ni]);
+            }
+        }
+    }
+    p2_cp_async_wait<0>();
+
     int gid = lane >> 2;
     int tq = lane & 3;
     #pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
+    for (int mi = 0; mi < 4; ++mi) {
         #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
             int col = n0 + wn * 32 + ni * 8 + tq * 2;
             #pragma unroll
             for (int hh = 0; hh < 2; ++hh) {
-                int t = t0 + wm * 32 + mi * 16 + gid + hh * 8;
+                int t = t0 + wm * 64 + mi * 16 + gid + hh * 8;
                 if (t >= m_tokens) continue;
                 float v0 = acc[mi][ni][2 * hh];
                 float v1 = acc[mi][ni][2 * hh + 1];
                 size_t o = (size_t)t * n + col;
                 if constexpr (OUT_F32) {
-                    if (col < n) out[o] = v0;
-                    if (col + 1 < n) out[o + 1] = v1;
+                    if (col + 1 < n && (n & 1) == 0) {
+                        *reinterpret_cast<float2*>(out + o) = make_float2(v0, v1);
+                    } else {
+                        if (col < n) out[o] = v0;
+                        if (col + 1 < n) out[o + 1] = v1;
+                    }
                 } else {
-                    if (col < n) out[o] = f32_to_bf16(v0);
-                    if (col + 1 < n) out[o + 1] = f32_to_bf16(v1);
+                    if (col + 1 < n && (n & 1) == 0) {
+                        *reinterpret_cast<uint32_t*>(out + o) = (uint32_t)f32_to_bf16(v0) | ((uint32_t)f32_to_bf16(v1) << 16);
+                    } else {
+                        if (col < n) out[o] = f32_to_bf16(v0);
+                        if (col + 1 < n) out[o + 1] = f32_to_bf16(v1);
+                    }
                 }
             }
         }
     }
 }
 
-extern "C" __global__ void __launch_bounds__(PM_THREADS) linear_bf16_mma_prefill_bf16(
+extern "C" __global__ void __launch_bounds__(LIN_THREADS) linear_bf16_mma_prefill_bf16(
     const uint16_t* __restrict__ x,
     const uint16_t* __restrict__ w,
     int m_tokens,
@@ -342,7 +502,7 @@ extern "C" __global__ void __launch_bounds__(PM_THREADS) linear_bf16_mma_prefill
     linear_bf16_mma_prefill_impl<false>(x, w, m_tokens, k, n, out);
 }
 
-extern "C" __global__ void __launch_bounds__(PM_THREADS) linear_bf16_mma_prefill_f32(
+extern "C" __global__ void __launch_bounds__(LIN_THREADS) linear_bf16_mma_prefill_f32(
     const uint16_t* __restrict__ x,
     const uint16_t* __restrict__ w,
     int m_tokens,
@@ -354,11 +514,28 @@ extern "C" __global__ void __launch_bounds__(PM_THREADS) linear_bf16_mma_prefill
 }
 
 // ---------------------------------------------------------------------------------------
-// MoE grouping for the MMA kernels: slots sorted expert-major (flat order within an
-// expert) and split into work items of <= PM_TM slots: work[i] = (expert, start, count, 0).
-// One block of 256 threads (n_experts <= 256).
+// MoE grouping for the MMA kernels: slots sorted expert-major and split into work items of
+// <= MOE_BM slots: work[i] = (expert, start, count, 0). Slot order inside an expert does
+// not affect results (each slot is one independent GEMM row). One block of 1024 threads
+// (n_experts <= 256).
 // ---------------------------------------------------------------------------------------
-extern "C" __global__ void moe_group_experts_mma(
+#ifndef MOE_BM
+#define MOE_BM 64            // slots per MoE work item (= CTA token tile)
+#endif
+#ifndef MOE_NVFP4_STAGES
+#define MOE_NVFP4_STAGES 3
+#endif
+#ifndef MOE_MIN_BLOCKS
+#define MOE_MIN_BLOCKS 2     // NVFP4 CTAs per SM (registers / shared memory sized for it)
+#endif
+#ifndef MOE_PF_LINES
+#define MOE_PF_LINES 1       // L2 prefetch distance for weight rows, in 128 B lines
+#endif
+#define MOE_BN 128           // weight rows per CTA: 8 warps x 16
+#define MOE_BK 64
+#define MOE_THREADS 256
+
+extern "C" __global__ void __launch_bounds__(1024) moe_group_experts_mma(
     const int* __restrict__ topk_ids,
     int m_tokens,
     int n_experts,
@@ -368,108 +545,333 @@ extern "C" __global__ void moe_group_experts_mma(
 ) {
     __shared__ int cnt[256];
     __shared__ int off[256];
-    int e = threadIdx.x;
+    __shared__ int fill[256];
+    int tid = threadIdx.x;
     int total = m_tokens * 8;
-    int c = 0;
-    if (e < n_experts) {
-        for (int flat = 0; flat < total; ++flat) {
-            if (topk_ids[flat] == e) ++c;
-        }
-        cnt[e] = c;
+    for (int e = tid; e < 256; e += blockDim.x) {
+        cnt[e] = 0;
+        fill[e] = 0;
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
+    for (int flat = tid; flat < total; flat += blockDim.x) {
+        int e = topk_ids[flat];
+        if ((unsigned)e < (unsigned)n_experts) atomicAdd(&cnt[e], 1);
+    }
+    __syncthreads();
+    if (tid < 32) {
+        // Warp-parallel exclusive scan over experts, then work items.
         int o = 0;
         int wn = 0;
-        for (int i = 0; i < n_experts; ++i) {
-            off[i] = o;
-            for (int s = 0; s < cnt[i]; s += PM_TM) {
-                work[wn++] = make_int4(i, o + s, min(PM_TM, cnt[i] - s), 0);
+        for (int base = 0; base < n_experts; base += 32) {
+            int e = base + tid;
+            int c = e < n_experts ? cnt[e] : 0;
+            int items = (c + MOE_BM - 1) / MOE_BM;
+            int cs = c, is = items;
+            #pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                int a = __shfl_up_sync(0xFFFFFFFFu, cs, d);
+                int b = __shfl_up_sync(0xFFFFFFFFu, is, d);
+                if (tid >= d) {
+                    cs += a;
+                    is += b;
+                }
             }
-            o += cnt[i];
+            int c_ex = o + cs - c;
+            int i_ex = wn + is - items;
+            if (e < n_experts) {
+                off[e] = c_ex;
+                for (int s = 0; s < items; ++s) {
+                    work[i_ex + s] = make_int4(e, c_ex + s * MOE_BM, min(MOE_BM, c - s * MOE_BM), 0);
+                }
+            }
+            o += __shfl_sync(0xFFFFFFFFu, cs, 31);
+            wn += __shfl_sync(0xFFFFFFFFu, is, 31);
         }
-        *num_work = wn;
+        if (tid == 0) *num_work = wn;
     }
     __syncthreads();
-    if (e < n_experts && c > 0) {
-        int o = off[e];
-        for (int flat = 0; flat < total; ++flat) {
-            if (topk_ids[flat] == e) sorted_slots[o++] = flat;
-        }
+    for (int flat = tid; flat < total; flat += blockDim.x) {
+        int e = topk_ids[flat];
+        if ((unsigned)e < (unsigned)n_experts) sorted_slots[off[e] + atomicAdd(&fill[e], 1)] = flat;
     }
 }
 
 // ---------------------------------------------------------------------------------------
-// Expert W13 + gated activation. Gate/up rows are interleaved (row 2j = gate j, 2j+1 = up j),
-// so each thread's C-fragment column pair (2q, 2q+1) is one (gate, up) pair.
-// Grid: ((2 * inter) / 128, max_work), block 256.
+// Quantized-expert GEMM for one work item (<= 128 slots of one expert) x 128 weight rows.
+// 8 warps, each owning 16 weight rows for all slots (warp tile up to 128 x 16), so every
+// weight element is dequantized exactly once, straight from the raw bytes in shared
+// memory into MMA B fragments (no BF16 weight tile). Activation rows past the item's
+// count are neither loaded nor multiplied (whole 16-row blocks skipped).
+// Raw weights, NVFP4 block scales and activations stream through a MOE_STAGES-deep
+// cp.async pipeline; MXFP8 block scales for the CTA's rows are loaded once up front.
 // ---------------------------------------------------------------------------------------
+template <int FMT> struct MoeCfg;
+template <> struct MoeCfg<PM_FMT_NVFP4> {
+    static constexpr int STAGES = MOE_NVFP4_STAGES;
+    static constexpr int B_ROW = MOE_BK / 2;                 // 32 bytes of e2m1 per row
+    static constexpr int S_STAGE = MOE_BN * 4;               // 4 e4m3 scales per row
+};
+template <> struct MoeCfg<PM_FMT_MXFP8> {
+    static constexpr int STAGES = 3;
+    static constexpr int B_ROW = MOE_BK;                     // 64 bytes of e4m3 per row
+    static constexpr int S_STAGE = 0;                        // scales preloaded
+};
+#define MOE_A_STAGE (MOE_BM * MOE_BK * 2)
+
+// Dynamic shared memory for a quantized MoE GEMM with reduction length k (must match
+// InklingKernels::moe_mma_smem).
 template <int FMT>
-__device__ __forceinline__ void moe_w13_mma_impl(
-    const uint16_t* __restrict__ x,
-    const uint8_t* __restrict__ w13_weight,
-    const uint8_t* __restrict__ w13_scale,
-    const float* __restrict__ w13_amax,
-    const float* __restrict__ w13_outer_denom,
-    const int* __restrict__ sorted_slots,
-    const int4* __restrict__ work,
-    const int* __restrict__ num_work,
-    const float* __restrict__ topk_weights,
-    int hidden,
-    int inter,
-    float gate_cap,
-    float up_cap,
-    uint16_t* __restrict__ act_out
+__host__ __device__ constexpr int moe_mma_smem_bytes(int k) {
+    return MoeCfg<FMT>::STAGES * (MOE_A_STAGE + MOE_BN * MoeCfg<FMT>::B_ROW + MoeCfg<FMT>::S_STAGE)
+        + (FMT == PM_FMT_MXFP8 ? MOE_BN * (k / 32) : 0);
+}
+
+struct MoeArgs {
+    const uint16_t* src;          // W13: x [m][hidden]; W2: act [slot][inter]
+    const uint8_t* wq;
+    const uint8_t* ws;
+    const float* amax;
+    const float* outer_denom;
+    const int* sorted_slots;
+    const int4* work;
+    const int* num_work;
+    const float* topk_weights;
+    int hidden;
+    int inter;
+    float gate_cap;
+    float up_cap;
+    uint16_t* act_out;
+    float* part_f32;
+};
+
+// B fragments (2 registers) of k16 step j for one n8 tile row `r` of the current stage.
+template <int FMT>
+__device__ __forceinline__ void moe_dequant_b(
+    uint32_t (&out)[2], const uint32_t (&wv)[8], uint32_t sc, int j, int tq
 ) {
-    if ((int)blockIdx.y >= *num_work) return;
-    __shared__ __align__(16) uint16_t As[2][PM_TM * PM_LDS];
-    __shared__ __align__(16) uint16_t Bs[2][PM_BN * PM_LDS];
-    __shared__ const uint16_t* arow[PM_TM];
-    __shared__ int s_slot[PM_TM];
-
-    int4 wi = work[blockIdx.y];
-    int e = wi.x;
-    if (threadIdx.x < PM_TM) {
-        int i = threadIdx.x;
-        int sl = (i < wi.z) ? sorted_slots[wi.y + i] : -1;
-        s_slot[i] = sl;
-        arow[i] = (sl >= 0) ? x + (size_t)(sl >> 3) * hidden : nullptr;
+    if constexpr (FMT == PM_FMT_NVFP4) {
+        // wv: the row's 32 raw bytes; byte tq of words 2j / 2j+1 = K pairs (16j + 2tq) / (+8).
+        float s = p2_e4m3_scale((sc >> (8 * j)) & 0xFFu);
+        uint32_t sel = 0x4440u | (uint32_t)tq;
+        out[0] = p2_nvfp4_pair(__byte_perm(wv[2 * j], 0u, sel), s);
+        out[1] = p2_nvfp4_pair(__byte_perm(wv[2 * j + 1], 0u, sel), s);
+    } else {
+        // wv[2j], wv[2j+1]: the words holding K pairs (16j + 2tq) / (+8); sc: 2 ue8m0 scales.
+        float s = p2_ue8m0_scale((sc >> (8 * (j >> 1))) & 0xFFu);
+        int hsh = (tq & 1) * 16;
+        out[0] = p2_mxfp8_pair((wv[2 * j] >> hsh) & 0xFFFFu, s);
+        out[1] = p2_mxfp8_pair((wv[2 * j + 1] >> hsh) & 0xFFFFu, s);
     }
-    __syncthreads();
+}
 
-    int rows = 2 * inter;
-    int r0 = blockIdx.x * PM_BN;
-    float acc[2][4][4];
-    pm_zero_acc(acc);
-    pm_gemm_mainloop<FMT>(As, Bs, arow, nullptr, x, w13_weight, w13_scale, (size_t)e * rows + r0, hidden, acc);
+// Pipeline + epilogue for a work item with exactly NMI active 16-slot blocks.
+template <int FMT, bool W13, int NMI>
+__device__ __forceinline__ void moe_mma_body(
+    const MoeArgs& g, uint8_t* moe_smem, const int* s_slot, const uint16_t* const* arow,
+    int e, int cnt, int r0, size_t grow0
+) {
+    using Cfg = MoeCfg<FMT>;
+    constexpr int STAGES = Cfg::STAGES;
+    constexpr int B_STAGE = MOE_BN * Cfg::B_ROW;
+    uint16_t* As = reinterpret_cast<uint16_t*>(moe_smem);
+    uint8_t* Bs = moe_smem + STAGES * MOE_A_STAGE;
+    uint8_t* Ss = Bs + STAGES * B_STAGE;
+    const int k_dim = W13 ? g.hidden : g.inter;
+    int tid = threadIdx.x;
 
-    float gs = (FMT == PM_FMT_NVFP4) ? w13_amax[e] / w13_outer_denom[0] : 1.0f;
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int wm = warp & 1;
-    int wn = warp >> 1;
+    auto issue = [&](int stage, int kb) {
+        int k0 = kb * MOE_BK;
+        uint16_t* a = As + stage * (MOE_BM * MOE_BK);
+        for (int idx = tid; idx < cnt * 8; idx += MOE_THREADS) {
+            int r = idx >> 3;
+            int c = idx & 7;
+            pm_cp_async16(a + p2_off64(r, c), arow[r] + k0 + c * 8, 16);
+        }
+        uint8_t* b = Bs + stage * B_STAGE;
+        {
+            // Weight rows are read 32 / 64 B per stage at a 1-2 KB stride; prefetching each
+            // row's 128 B line MOE_PF_LINES lines ahead into L2 (a rotating share of rows per
+            // stage) turns that into full-line DRAM reads and keeps them in flight.
+            constexpr int SPL = (FMT == PM_FMT_NVFP4) ? 4 : 2;       // stages per 128 B line
+            constexpr int RPS = MOE_BN / SPL;
+            int line = kb / SPL + MOE_PF_LINES;
+            size_t row_bytes = (FMT == PM_FMT_NVFP4) ? (size_t)(k_dim >> 1) : (size_t)k_dim;
+            if (tid < RPS && (size_t)line * 128 < row_bytes) {
+                int r = (kb % SPL) * RPS + tid;
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(g.wq + (grow0 + r) * row_bytes + (size_t)line * 128));
+            }
+        }
+        if constexpr (FMT == PM_FMT_NVFP4) {
+            int r = tid >> 1;
+            int c = tid & 1;
+            pm_cp_async16(b + r * 32 + ((c ^ ((r >> 2) & 1)) << 4),
+                          g.wq + (grow0 + r) * (k_dim >> 1) + (k0 >> 1) + c * 16, 16);
+            if (tid < MOE_BN) {
+                p2_cp_async4(Ss + stage * Cfg::S_STAGE + tid * 4, g.ws + (grow0 + tid) * (k_dim >> 4) + (k0 >> 4));
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                int idx = tid + i * MOE_THREADS;
+                int r = idx >> 2;
+                int c = idx & 3;
+                pm_cp_async16(b + r * 64 + ((c ^ ((r >> 1) & 3)) << 4),
+                              g.wq + (grow0 + r) * k_dim + k0 + c * 16, 16);
+            }
+        }
+    };
+
+    int warp = tid >> 5;
+    int lane = tid & 31;
     int gid = lane >> 2;
     int tq = lane & 3;
+
+    float acc[NMI][2][4];
     #pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
+    for (int mi = 0; mi < NMI; ++mi)
         #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            int j = (r0 + wn * 32 + ni * 8 + tq * 2) >> 1;
+        for (int ni = 0; ni < 2; ++ni)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) acc[mi][ni][q] = 0.0f;
+
+    int nk = k_dim / MOE_BK;
+    #pragma unroll
+    for (int s = 0; s < STAGES - 1; ++s) {
+        if (s < nk) issue(s, s);
+        pm_cp_async_commit();
+    }
+
+    int a_row = lane & 15;
+    int a_chk = lane >> 4;
+    for (int kb = 0; kb < nk; ++kb) {
+        p2_cp_async_wait<STAGES - 2>();
+        __syncthreads();
+        int nb = kb + STAGES - 1;
+        if (nb < nk) issue(nb % STAGES, nb);
+        pm_cp_async_commit();
+
+        int st = kb % STAGES;
+        // Raw weight words + scales for this warp's two n8 rows.
+        uint32_t wv[2][8];
+        uint32_t sc[2];
+        #pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            int r = warp * 16 + ni * 8 + gid;
+            const uint8_t* brow = Bs + st * B_STAGE + r * Cfg::B_ROW;
+            if constexpr (FMT == PM_FMT_NVFP4) {
+                int sw = (r >> 2) & 1;
+                uint4 lo = *reinterpret_cast<const uint4*>(brow + (sw << 4));
+                uint4 hi = *reinterpret_cast<const uint4*>(brow + ((sw ^ 1) << 4));
+                wv[ni][0] = lo.x; wv[ni][1] = lo.y; wv[ni][2] = lo.z; wv[ni][3] = lo.w;
+                wv[ni][4] = hi.x; wv[ni][5] = hi.y; wv[ni][6] = hi.z; wv[ni][7] = hi.w;
+                sc[ni] = *reinterpret_cast<const uint32_t*>(Ss + st * Cfg::S_STAGE + r * 4);
+            } else {
+                int sw = (r >> 1) & 3;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t* chunk = reinterpret_cast<const uint32_t*>(brow + ((j ^ sw) << 4));
+                    wv[ni][2 * j] = chunk[tq >> 1];
+                    wv[ni][2 * j + 1] = chunk[2 + (tq >> 1)];
+                }
+                const uint8_t* srow = Ss + r * (k_dim / 32) + kb * 2;
+                sc[ni] = (uint32_t)srow[0] | ((uint32_t)srow[1] << 8);
+            }
+        }
+        uint32_t a_base = p2_smem_addr(As + st * (MOE_BM * MOE_BK));
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t bf[2][2];
+            moe_dequant_b<FMT>(bf[0], wv[0], sc[0], j, tq);
+            moe_dequant_b<FMT>(bf[1], wv[1], sc[1], j, tq);
+            #pragma unroll
+            for (int mi = 0; mi < NMI; ++mi) {
+                uint32_t af[4];
+                p2_ldsm_x4(af, a_base + 2 * p2_off64(mi * 16 + a_row, 2 * j + a_chk));
+                pm_mma_16816(acc[mi][0], af, bf[0]);
+                pm_mma_16816(acc[mi][1], af, bf[1]);
+            }
+        }
+    }
+    p2_cp_async_wait<0>();
+
+    float gs = 1.0f;
+    if constexpr (FMT == PM_FMT_NVFP4) gs = g.amax[e] / g.outer_denom[0];
+    #pragma unroll
+    for (int mi = 0; mi < NMI; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            int col = r0 + warp * 16 + ni * 8 + tq * 2;
             #pragma unroll
             for (int hh = 0; hh < 2; ++hh) {
-                int sl = s_slot[wm * 32 + mi * 16 + gid + hh * 8];
+                int sl = s_slot[mi * 16 + gid + hh * 8];
                 if (sl < 0) continue;
-                float g = acc[mi][ni][2 * hh] * gs;
-                float u = acc[mi][ni][2 * hh + 1] * gs;
-                float sig = sigmoidf(g);
-                float g_cap = (gate_cap > 0.0f) ? (gate_cap * tanhf(g / gate_cap)) : g;
-                float u_cap = (up_cap > 0.0f) ? (up_cap * tanhf(u / up_cap)) : u;
-                act_out[(size_t)sl * inter + j] = f32_to_bf16(g_cap * sig * u_cap * topk_weights[sl]);
+                if constexpr (W13) {
+                    int j = col >> 1;
+                    float gv = acc[mi][ni][2 * hh] * gs;
+                    float u = acc[mi][ni][2 * hh + 1] * gs;
+                    float sig = sigmoidf(gv);
+                    float g_cap = (g.gate_cap > 0.0f) ? (g.gate_cap * tanhf(gv / g.gate_cap)) : gv;
+                    float u_cap = (g.up_cap > 0.0f) ? (g.up_cap * tanhf(u / g.up_cap)) : u;
+                    g.act_out[(size_t)sl * g.inter + j] = f32_to_bf16(g_cap * sig * u_cap * g.topk_weights[sl]);
+                } else {
+                    float2 v = make_float2(acc[mi][ni][2 * hh] * gs, acc[mi][ni][2 * hh + 1] * gs);
+                    *reinterpret_cast<float2*>(g.part_f32 + (size_t)sl * g.hidden + col) = v;
+                }
             }
         }
     }
 }
 
+template <int FMT, bool W13>
+__device__ __forceinline__ void moe_mma_impl(const MoeArgs& g) {
+    if ((int)blockIdx.y >= *g.num_work) return;
+    extern __shared__ __align__(128) uint8_t moe_smem[];
+    __shared__ int s_slot[MOE_BM];
+    __shared__ const uint16_t* arow[MOE_BM];
+
+    const int k_dim = W13 ? g.hidden : g.inter;
+    const int rows_per_expert = W13 ? 2 * g.inter : g.hidden;
+    int4 wi = g.work[blockIdx.y];
+    int e = wi.x;
+    int cnt = wi.z;
+    int tid = threadIdx.x;
+    for (int i = tid; i < MOE_BM; i += MOE_THREADS) {
+        int sl = (i < cnt) ? g.sorted_slots[wi.y + i] : -1;
+        s_slot[i] = sl;
+        arow[i] = (sl >= 0) ? g.src + (W13 ? (size_t)(sl >> 3) * g.hidden : (size_t)sl * g.inter) : nullptr;
+    }
+    int r0 = blockIdx.x * MOE_BN;
+    size_t grow0 = (size_t)e * rows_per_expert + r0;
+    __syncthreads();
+
+    if constexpr (FMT == PM_FMT_MXFP8) {
+        // All K / 32 ue8m0 scales of the CTA's 128 rows (k % 128 == 0: whole words); they
+        // complete with the first pipeline stage's cp.async group.
+        uint8_t* Ss = moe_smem + MoeCfg<FMT>::STAGES * (MOE_A_STAGE + MOE_BN * MoeCfg<FMT>::B_ROW);
+        int words = k_dim / 128;
+        for (int i = tid; i < MOE_BN * words; i += MOE_THREADS) {
+            int r = i / words;
+            int c = i - r * words;
+            p2_cp_async4(Ss + r * (k_dim / 32) + c * 4, g.ws + (grow0 + r) * (k_dim / 32) + c * 4);
+        }
+    }
+
+    // Specialize the pipeline on the number of active 16-slot blocks (branch-free MMA loop).
+    int nmi = (cnt + 15) >> 4;
+    if (nmi <= 1) moe_mma_body<FMT, W13, 1>(g, moe_smem, s_slot, arow, e, cnt, r0, grow0);
+    else if (nmi == 2) moe_mma_body<FMT, W13, 2>(g, moe_smem, s_slot, arow, e, cnt, r0, grow0);
+    else if (nmi == 3) moe_mma_body<FMT, W13, 3>(g, moe_smem, s_slot, arow, e, cnt, r0, grow0);
+    else if constexpr (MOE_BM == 64) moe_mma_body<FMT, W13, 4>(g, moe_smem, s_slot, arow, e, cnt, r0, grow0);
+    else if (nmi == 4) moe_mma_body<FMT, W13, 4>(g, moe_smem, s_slot, arow, e, cnt, r0, grow0);
+    else if (nmi == 5) moe_mma_body<FMT, W13, 5>(g, moe_smem, s_slot, arow, e, cnt, r0, grow0);
+    else if (nmi == 6) moe_mma_body<FMT, W13, 6>(g, moe_smem, s_slot, arow, e, cnt, r0, grow0);
+    else if (nmi == 7) moe_mma_body<FMT, W13, 7>(g, moe_smem, s_slot, arow, e, cnt, r0, grow0);
+    else moe_mma_body<FMT, W13, 8>(g, moe_smem, s_slot, arow, e, cnt, r0, grow0);
+}
+
+// Expert W13 + gated activation. Gate/up rows are interleaved (row 2j = gate j, 2j+1 = up j),
+// so each thread's C-fragment column pair (2q, 2q+1) is one (gate, up) pair.
+// Grid: ((2 * inter) / 128, max_work), block 256, dynamic smem moe_mma_smem_bytes(hidden).
 #define PM_W13_PARAMS \
     const uint16_t* __restrict__ x, const uint8_t* __restrict__ w13_weight, \
     const uint8_t* __restrict__ w13_scale, const float* __restrict__ w13_amax, \
@@ -477,97 +879,43 @@ __device__ __forceinline__ void moe_w13_mma_impl(
     const int4* __restrict__ work, const int* __restrict__ num_work, \
     const float* __restrict__ topk_weights, int hidden, int inter, float gate_cap, \
     float up_cap, uint16_t* __restrict__ act_out
-#define PM_W13_ARGS x, w13_weight, w13_scale, w13_amax, w13_outer_denom, sorted_slots, work, \
-    num_work, topk_weights, hidden, inter, gate_cap, up_cap, act_out
+#define PM_W13_ARGS {x, w13_weight, w13_scale, w13_amax, w13_outer_denom, sorted_slots, work, \
+    num_work, topk_weights, hidden, inter, gate_cap, up_cap, act_out, nullptr}
 
-extern "C" __global__ void __launch_bounds__(PM_THREADS) moe_nvfp4_w13_mma(PM_W13_PARAMS) {
-    moe_w13_mma_impl<PM_FMT_NVFP4>(PM_W13_ARGS);
+extern "C" __global__ void __launch_bounds__(MOE_THREADS, MOE_MIN_BLOCKS) moe_nvfp4_w13_mma(PM_W13_PARAMS) {
+    moe_mma_impl<PM_FMT_NVFP4, true>(MoeArgs PM_W13_ARGS);
 }
 
 // MXFP8 experts: w13_amax / w13_outer_denom unused (pass null).
-extern "C" __global__ void __launch_bounds__(PM_THREADS) moe_mxfp8_w13_mma(PM_W13_PARAMS) {
-    moe_w13_mma_impl<PM_FMT_MXFP8>(PM_W13_ARGS);
+extern "C" __global__ void __launch_bounds__(MOE_THREADS, 1) moe_mxfp8_w13_mma(PM_W13_PARAMS) {
+    moe_mma_impl<PM_FMT_MXFP8, true>(MoeArgs PM_W13_ARGS);
 }
 
-// ---------------------------------------------------------------------------------------
 // Expert W2: part[slot][row] = sum_k act[slot][k] * W2_e[row][k] (summed per token later in
-// top-k order by moe_w2_reduce_bf16). Grid: (hidden / 128, max_work), block 256.
-// ---------------------------------------------------------------------------------------
-template <int FMT>
-__device__ __forceinline__ void moe_w2_mma_impl(
-    const uint16_t* __restrict__ act,
-    const uint8_t* __restrict__ w2_weight,
-    const uint8_t* __restrict__ w2_scale,
-    const float* __restrict__ w2_amax,
-    const float* __restrict__ w2_outer_denom,
-    const int* __restrict__ sorted_slots,
-    const int4* __restrict__ work,
-    const int* __restrict__ num_work,
-    int hidden,
-    int inter,
-    float* __restrict__ part_f32
-) {
-    if ((int)blockIdx.y >= *num_work) return;
-    __shared__ __align__(16) uint16_t As[2][PM_TM * PM_LDS];
-    __shared__ __align__(16) uint16_t Bs[2][PM_BN * PM_LDS];
-    __shared__ const uint16_t* arow[PM_TM];
-    __shared__ int s_slot[PM_TM];
-
-    int4 wi = work[blockIdx.y];
-    int e = wi.x;
-    if (threadIdx.x < PM_TM) {
-        int i = threadIdx.x;
-        int sl = (i < wi.z) ? sorted_slots[wi.y + i] : -1;
-        s_slot[i] = sl;
-        arow[i] = (sl >= 0) ? act + (size_t)sl * inter : nullptr;
-    }
-    __syncthreads();
-
-    int r0 = blockIdx.x * PM_BN;
-    float acc[2][4][4];
-    pm_zero_acc(acc);
-    pm_gemm_mainloop<FMT>(As, Bs, arow, nullptr, act, w2_weight, w2_scale, (size_t)e * hidden + r0, inter, acc);
-
-    float gs = (FMT == PM_FMT_NVFP4) ? w2_amax[e] / w2_outer_denom[0] : 1.0f;
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int wm = warp & 1;
-    int wn = warp >> 1;
-    int gid = lane >> 2;
-    int tq = lane & 3;
-    #pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
-        #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            int col = r0 + wn * 32 + ni * 8 + tq * 2;
-            #pragma unroll
-            for (int hh = 0; hh < 2; ++hh) {
-                int sl = s_slot[wm * 32 + mi * 16 + gid + hh * 8];
-                if (sl < 0) continue;
-                float2 v = make_float2(acc[mi][ni][2 * hh] * gs, acc[mi][ni][2 * hh + 1] * gs);
-                *reinterpret_cast<float2*>(part_f32 + (size_t)sl * hidden + col) = v;
-            }
-        }
-    }
-}
-
+// top-k order by moe_w2_reduce_*). Grid: (hidden / 128, max_work), block 256, dynamic smem
+// moe_mma_smem_bytes(inter).
 #define PM_W2_PARAMS \
     const uint16_t* __restrict__ act, const uint8_t* __restrict__ w2_weight, \
     const uint8_t* __restrict__ w2_scale, const float* __restrict__ w2_amax, \
     const float* __restrict__ w2_outer_denom, const int* __restrict__ sorted_slots, \
     const int4* __restrict__ work, const int* __restrict__ num_work, int hidden, int inter, \
     float* __restrict__ part_f32
-#define PM_W2_ARGS act, w2_weight, w2_scale, w2_amax, w2_outer_denom, sorted_slots, work, \
-    num_work, hidden, inter, part_f32
+#define PM_W2_ARGS {act, w2_weight, w2_scale, w2_amax, w2_outer_denom, sorted_slots, work, \
+    num_work, nullptr, hidden, inter, 0.0f, 0.0f, nullptr, part_f32}
 
-extern "C" __global__ void __launch_bounds__(PM_THREADS) moe_nvfp4_w2_mma(PM_W2_PARAMS) {
-    moe_w2_mma_impl<PM_FMT_NVFP4>(PM_W2_ARGS);
+extern "C" __global__ void __launch_bounds__(MOE_THREADS, MOE_MIN_BLOCKS) moe_nvfp4_w2_mma(PM_W2_PARAMS) {
+    moe_mma_impl<PM_FMT_NVFP4, false>(MoeArgs PM_W2_ARGS);
 }
 
 // MXFP8 experts: w2_amax / w2_outer_denom unused (pass null).
-extern "C" __global__ void __launch_bounds__(PM_THREADS) moe_mxfp8_w2_mma(PM_W2_PARAMS) {
-    moe_w2_mma_impl<PM_FMT_MXFP8>(PM_W2_ARGS);
+extern "C" __global__ void __launch_bounds__(MOE_THREADS, 1) moe_mxfp8_w2_mma(PM_W2_PARAMS) {
+    moe_mma_impl<PM_FMT_MXFP8, false>(MoeArgs PM_W2_ARGS);
 }
+
+// Launch configuration exported for out-of-tree benchmark harnesses:
+// {moe slots/item, moe rows/CTA, moe threads, nvfp4 smem(k=0), dense BM, dense BN, dense threads, dense smem}.
+__constant__ int pm_launch_cfg[8] = {MOE_BM, MOE_BN, MOE_THREADS, moe_mma_smem_bytes<PM_FMT_NVFP4>(0),
+                                     LIN_BM, LIN_BN, LIN_THREADS, LIN_SMEM_BYTES};
 
 // ---------------------------------------------------------------------------------------
 // FlashAttention-2-style batched-prefill attention on tensor cores (head_dim 128).
@@ -576,17 +924,43 @@ extern "C" __global__ void __launch_bounds__(PM_THREADS) moe_mxfp8_w2_mma(PM_W2_
 // O += P V. Each row attends to [kv_start(p), p] with p its absolute position, honoring the
 // sliding window; keys live in a ring of kv_cap slots. Writes O / l (FP32) and
 // lse = m + ln(l) for the gate/sink step, matching attention_gqa_flash_splitk + reduce.
-// Grid: (ceil(m / 64), num_q_heads), block 128.
+//
+// K and V tiles stream through cp.async into XOR-swizzled shared memory: the next K tile
+// loads during the softmax and P V of the current one, the next V tile during its Q K^T.
+// K fragments come from ldmatrix, V fragments from ldmatrix.trans (no transposing stores).
+//
+// Relative-position bias, two variants:
+// - attention_prefill_mma_f32: precomputed rel_bias [m][heads][rel_extent] (bf16).
+// - attention_prefill_mma_relproj_f32: computes it in-kernel from r [m][heads][16] and the
+//   layer's proj [16][rel_extent] (bf16), bias(t, d) = bf16(sum_j r[t][j] * proj[j][d]).
+//   Per key tile each warp evaluates the 16 x 88 window of distances its scores touch as
+//   one small MMA (r rows x a staged proj slice) and gathers from it through shared
+//   memory, so the [m][heads][1024] bias tensor is never written or read.
+// Grid: (ceil(m / 64), num_q_heads), block 128, dynamic smem PA_SMEM_BYTES.
 // ---------------------------------------------------------------------------------------
 #define PA_KT 64                 // keys per tile
-#define PA_KLD (128 + 8)         // Ks row stride (bf16)
-#define PA_VLD (PA_KT + 8)       // Vt row stride (bf16)
+#define PA_PSW 152               // proj-slice row stride (bf16): 136 used, conflict-free ldmatrix
+#define PA_GW 88                 // bias-window columns per warp (11 n8 tiles)
+#define PA_K_ELEMS (PA_KT * 128)
+#define PA_SMEM_BYTES ((2 * PA_K_ELEMS + 16 * PA_PSW + 4 * 16 * PA_GW) * 2)
 
-extern "C" __global__ void __launch_bounds__(128) attention_prefill_mma_f32(
+// bf16 offset of 16-byte chunk c (0..15) of row r in a [rows][128] swizzled tile.
+__device__ __forceinline__ int pa_off(int r, int c) { return r * 128 + ((c ^ (r & 7)) << 3); }
+
+__device__ __forceinline__ void p2_ldsm_x4_trans(uint32_t (&r)[4], uint32_t addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+}
+
+template <bool RELPROJ>
+__device__ __forceinline__ void attention_prefill_mma_impl(
     const uint16_t* __restrict__ q,         // [m][num_q_heads][128]
     const uint16_t* __restrict__ k_cache,   // [kv_cap][num_kv_heads * 128]
     const uint16_t* __restrict__ v_cache,
-    const uint16_t* __restrict__ rel_bias,  // [m][num_q_heads][rel_extent]
+    const uint16_t* __restrict__ rel_bias,  // !RELPROJ: [m][num_q_heads][rel_extent]
+    const uint16_t* __restrict__ rel_r,     // RELPROJ: [m][num_q_heads][16]
+    const uint16_t* __restrict__ rel_proj,  // RELPROJ: [16][rel_extent]
     const int* __restrict__ base_pos_ptr,
     int m_tokens,
     int num_q_heads,
@@ -598,15 +972,19 @@ extern "C" __global__ void __launch_bounds__(128) attention_prefill_mma_f32(
     float* __restrict__ out_f32,            // [m][num_q_heads][128]
     float* __restrict__ lse_f32             // [m][num_q_heads]
 ) {
-    __shared__ __align__(16) uint16_t Ks[PA_KT * PA_KLD];
-    __shared__ __align__(16) uint16_t Vt[128 * PA_VLD];
+    extern __shared__ __align__(128) uint8_t pa_smem[];
+    uint16_t* Ks = reinterpret_cast<uint16_t*>(pa_smem);
+    uint16_t* Vs = Ks + PA_K_ELEMS;
+    uint16_t* Ps = Vs + PA_K_ELEMS;          // [16][PA_PSW] proj slice (RELPROJ)
+    uint16_t* Gs = Ps + 16 * PA_PSW;         // [4 warps][16][PA_GW] bias window (RELPROJ)
 
     int h = blockIdx.y;
     int kv_h = h / (num_q_heads / num_kv_heads);
     int kv_dim = num_kv_heads * 128;
     int t0 = blockIdx.x * 64;
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
     int gid = lane >> 2;
     int tq = lane & 3;
     int base_pos = *base_pos_ptr;
@@ -636,6 +1014,18 @@ extern "C" __global__ void __launch_bounds__(128) attention_prefill_mma_f32(
             qa[ks][3] = q1 ? *reinterpret_cast<const uint32_t*>(q1 + c + 8) : 0u;
         }
     }
+    // RELPROJ: r rows of this warp as an m16 x k16 A fragment.
+    uint32_t ra[4] = {0u, 0u, 0u, 0u};
+    if constexpr (RELPROJ) {
+        if (rel_extent > 0) {
+            const uint16_t* r0p = live[0] ? rel_r + ((size_t)tr[0] * num_q_heads + h) * 16 : nullptr;
+            const uint16_t* r1p = live[1] ? rel_r + ((size_t)tr[1] * num_q_heads + h) * 16 : nullptr;
+            ra[0] = r0p ? *reinterpret_cast<const uint32_t*>(r0p + tq * 2) : 0u;
+            ra[1] = r1p ? *reinterpret_cast<const uint32_t*>(r1p + tq * 2) : 0u;
+            ra[2] = r0p ? *reinterpret_cast<const uint32_t*>(r0p + tq * 2 + 8) : 0u;
+            ra[3] = r1p ? *reinterpret_cast<const uint32_t*>(r1p + tq * 2 + 8) : 0u;
+        }
+    }
 
     float o[16][4];
     #pragma unroll
@@ -649,44 +1039,110 @@ extern "C" __global__ void __launch_bounds__(128) attention_prefill_mma_f32(
     int first_pos = base_pos + t0;
     int kv_lo = (window_size > 0 && first_pos >= window_size) ? first_pos - window_size + 1 : 0;
     int kv_hi = base_pos + tile_last;
-    const uint16_t* rb[2] = {
-        live[0] ? rel_bias + ((size_t)tr[0] * num_q_heads + h) * rel_extent : nullptr,
-        live[1] ? rel_bias + ((size_t)tr[1] * num_q_heads + h) * rel_extent : nullptr,
-    };
+    const uint16_t* rb[2] = {nullptr, nullptr};
+    if constexpr (!RELPROJ) {
+        rb[0] = live[0] ? rel_bias + ((size_t)tr[0] * num_q_heads + h) * rel_extent : nullptr;
+        rb[1] = live[1] ? rel_bias + ((size_t)tr[1] * num_q_heads + h) * rel_extent : nullptr;
+    }
 
-    for (int kt = kv_lo; kt <= kv_hi; kt += PA_KT) {
-        // Stage K (row-major) and V^T for keys kt .. kt + 63.
-        for (int idx = threadIdx.x; idx < PA_KT * 16; idx += 128) {
+    // Async tile loads: 64 keys x 16 chunks each for K / V (8 per thread); keys past kv_hi
+    // zero-fill. RELPROJ also stages proj columns [s0, s0 + 136) (zero outside the table).
+    auto issue_kv = [&](uint16_t* dst, const uint16_t* cache, int kt) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int idx = tid + i * 128;
             int r = idx >> 4;
             int c = idx & 15;
             int key = kt + r;
-            uint4 kv = make_uint4(0, 0, 0, 0);
-            uint4 vv = make_uint4(0, 0, 0, 0);
-            if (key <= kv_hi) {
-                size_t off = (size_t)(key % kv_cap) * kv_dim + kv_h * 128 + c * 8;
-                kv = __ldg(reinterpret_cast<const uint4*>(k_cache + off));
-                vv = __ldg(reinterpret_cast<const uint4*>(v_cache + off));
-            }
-            *reinterpret_cast<uint4*>(Ks + r * PA_KLD + c * 8) = kv;
-            const uint16_t* vp = reinterpret_cast<const uint16_t*>(&vv);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) Vt[(c * 8 + j) * PA_VLD + r] = vp[j];
+            bool ok = key <= kv_hi;
+            const uint16_t* src = ok ? cache + (size_t)(key % kv_cap) * kv_dim + kv_h * 128 + c * 8 : cache;
+            pm_cp_async16(dst + pa_off(r, c), src, ok ? 16 : 0);
         }
+    };
+    auto slice_start = [&](int kt) { return ((first_pos - kt - 63) >> 3) << 3; };  // floor to 8
+    auto issue_proj = [&](int kt) {
+        int s0 = slice_start(kt);
+        for (int idx = tid; idx < 16 * 17; idx += 128) {
+            int d = idx / 17;
+            int c = idx - d * 17;
+            int col = s0 + c * 8;
+            bool ok = col >= 0 && col + 8 <= rel_extent;
+            const uint16_t* src = ok ? rel_proj + (size_t)d * rel_extent + col : rel_proj;
+            pm_cp_async16(Ps + d * PA_PSW + c * 8, src, ok ? 16 : 0);
+        }
+    };
+    // Whether any score of the tile at kt carries a bias (some distance < rel_extent).
+    auto tile_biased = [&](int kt) { return rel_extent > 0 && first_pos - kt - 63 < rel_extent; };
+
+    if (kv_lo <= kv_hi) {
+        issue_kv(Ks, k_cache, kv_lo);
+        if constexpr (RELPROJ) {
+            if (tile_biased(kv_lo)) issue_proj(kv_lo);
+        }
+        pm_cp_async_commit();
+        issue_kv(Vs, v_cache, kv_lo);
+        pm_cp_async_commit();
+    }
+
+    uint32_t ks_base = p2_smem_addr(Ks);
+    uint32_t vs_base = p2_smem_addr(Vs);
+    for (int kt = kv_lo; kt <= kv_hi; kt += PA_KT) {
+        bool more = kt + PA_KT <= kv_hi;
+        p2_cp_async_wait<1>();   // K (+ proj) of this tile landed; V may still be in flight
         __syncthreads();
 
-        // S = Q K^T for this warp's 16 rows x 64 keys.
+        // S = Q K^T for this warp's 16 rows x 64 keys (k16 steps in ascending order).
         float sacc[8][4];
         #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
             #pragma unroll
             for (int i = 0; i < 4; ++i) sacc[nt][i] = 0.0f;
             #pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-                const uint16_t* kr = Ks + (nt * 8 + gid) * PA_KLD + ks * 16 + tq * 2;
-                uint32_t b[2] = {*reinterpret_cast<const uint32_t*>(kr), *reinterpret_cast<const uint32_t*>(kr + 8)};
-                pm_mma_16816(sacc[nt], qa[ks], b);
+            for (int kp = 0; kp < 4; ++kp) {
+                uint32_t b[4];
+                p2_ldsm_x4(b, ks_base + 2 * pa_off(nt * 8 + (lane & 7), 4 * kp + (lane >> 3)));
+                uint32_t b0[2] = {b[0], b[1]};
+                uint32_t b1[2] = {b[2], b[3]};
+                pm_mma_16816(sacc[nt], qa[2 * kp], b0);
+                pm_mma_16816(sacc[nt], qa[2 * kp + 1], b1);
             }
         }
+
+        // RELPROJ: this warp's bias window G[rr][j] = bias(row rr, distance sw + j).
+        bool biased = false;
+        int sw = 0;
+        if constexpr (RELPROJ) {
+            biased = tile_biased(kt);
+            if (biased) {
+                int s0 = slice_start(kt);
+                sw = s0 + warp * 16;
+                uint16_t* gw = Gs + warp * 16 * PA_GW;
+                uint32_t ps_base = p2_smem_addr(Ps);
+                #pragma unroll
+                for (int jj = 0; jj < PA_GW / 8; ++jj) {
+                    // B = proj slice (k = d 16, n = 8 distances): ldmatrix.trans of [d][col].
+                    uint32_t b[4];
+                    int col = warp * 16 + jj * 8;
+                    p2_ldsm_x4_trans(b, ps_base + 2 * ((lane & 15) * PA_PSW + col));
+                    float g[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    uint32_t bb[2] = {b[0], b[1]};
+                    pm_mma_16816(g, ra, bb);
+                    __nv_bfloat162 p01 = __floats2bfloat162_rn(g[0], g[1]);
+                    __nv_bfloat162 p23 = __floats2bfloat162_rn(g[2], g[3]);
+                    *reinterpret_cast<__nv_bfloat162*>(gw + gid * PA_GW + jj * 8 + tq * 2) = p01;
+                    *reinterpret_cast<__nv_bfloat162*>(gw + (gid + 8) * PA_GW + jj * 8 + tq * 2) = p23;
+                }
+                __syncwarp();
+            }
+        }
+        __syncthreads();   // every warp is done with Ks / Ps
+        if (more) {
+            issue_kv(Ks, k_cache, kt + PA_KT);
+            if constexpr (RELPROJ) {
+                if (tile_biased(kt + PA_KT)) issue_proj(kt + PA_KT);
+            }
+        }
+        pm_cp_async_commit();
 
         // Scale, bias, mask; online softmax per row.
         float tmax[2] = {-1e30f, -1e30f};
@@ -701,7 +1157,13 @@ extern "C" __global__ void __launch_bounds__(128) attention_prefill_mma_f32(
                 if (valid) {
                     s = sacc[nt][i] * attn_scale;
                     int dist = pos[row] - key;
-                    if (dist < rel_extent) s += bf16_to_f32(rb[row][dist]);
+                    if constexpr (RELPROJ) {
+                        if (biased && dist < rel_extent) {
+                            s += bf16_to_f32(Gs[warp * 16 * PA_GW + (gid + 8 * row) * PA_GW + (dist - sw)]);
+                        }
+                    } else {
+                        if (dist < rel_extent) s += bf16_to_f32(rb[row][dist]);
+                    }
                     tmax[row] = fmaxf(tmax[row], s);
                 }
                 sacc[nt][i] = s;
@@ -740,19 +1202,28 @@ extern "C" __global__ void __launch_bounds__(128) attention_prefill_mma_f32(
             pa[nt][1] = *reinterpret_cast<uint32_t*>(&p23);
         }
 
-        // O += P V over 4 key chunks of 16.
+        // O += P V over 4 key chunks of 16 (V fragments via ldmatrix.trans of [key][dim]).
+        if (more) p2_cp_async_wait<1>(); else p2_cp_async_wait<0>();
+        __syncthreads();
         #pragma unroll
         for (int kc = 0; kc < 4; ++kc) {
             uint32_t a[4] = {pa[2 * kc][0], pa[2 * kc][1], pa[2 * kc + 1][0], pa[2 * kc + 1][1]};
             #pragma unroll
-            for (int dn = 0; dn < 16; ++dn) {
-                const uint16_t* vr = Vt + (dn * 8 + gid) * PA_VLD + kc * 16 + tq * 2;
-                uint32_t b[2] = {*reinterpret_cast<const uint32_t*>(vr), *reinterpret_cast<const uint32_t*>(vr + 8)};
-                pm_mma_16816(o[dn], a, b);
+            for (int dp = 0; dp < 8; ++dp) {
+                uint32_t b[4];
+                int m = lane >> 3;
+                p2_ldsm_x4_trans(b, vs_base + 2 * pa_off(kc * 16 + (m & 1) * 8 + (lane & 7), 2 * dp + (m >> 1)));
+                uint32_t b0[2] = {b[0], b[1]};
+                uint32_t b1[2] = {b[2], b[3]};
+                pm_mma_16816(o[2 * dp], a, b0);
+                pm_mma_16816(o[2 * dp + 1], a, b1);
             }
         }
-        __syncthreads();
+        __syncthreads();   // every warp is done with Vs
+        if (more) issue_kv(Vs, v_cache, kt + PA_KT);
+        pm_cp_async_commit();
     }
+    p2_cp_async_wait<0>();
 
     #pragma unroll
     for (int row = 0; row < 2; ++row) {
@@ -774,6 +1245,54 @@ extern "C" __global__ void __launch_bounds__(128) attention_prefill_mma_f32(
         }
     }
 }
+
+extern "C" __global__ void __launch_bounds__(128, 2) attention_prefill_mma_f32(
+    const uint16_t* __restrict__ q,
+    const uint16_t* __restrict__ k_cache,
+    const uint16_t* __restrict__ v_cache,
+    const uint16_t* __restrict__ rel_bias,
+    const int* __restrict__ base_pos_ptr,
+    int m_tokens,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    int window_size,
+    int kv_cap,
+    float attn_scale,
+    float* __restrict__ out_f32,
+    float* __restrict__ lse_f32
+) {
+    attention_prefill_mma_impl<false>(q, k_cache, v_cache, rel_bias, nullptr, nullptr, base_pos_ptr, m_tokens,
+                                      num_q_heads, num_kv_heads, rel_extent, window_size, kv_cap, attn_scale,
+                                      out_f32, lse_f32);
+}
+
+// As attention_prefill_mma_f32, with the relative-position bias computed in-kernel from
+// r [m][heads][16] and proj [16][rel_extent] (rel_extent % 8 == 0) instead of a
+// precomputed [m][heads][rel_extent] tensor.
+extern "C" __global__ void __launch_bounds__(128, 2) attention_prefill_mma_relproj_f32(
+    const uint16_t* __restrict__ q,
+    const uint16_t* __restrict__ k_cache,
+    const uint16_t* __restrict__ v_cache,
+    const uint16_t* __restrict__ rel_r,
+    const uint16_t* __restrict__ rel_proj,
+    const int* __restrict__ base_pos_ptr,
+    int m_tokens,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    int window_size,
+    int kv_cap,
+    float attn_scale,
+    float* __restrict__ out_f32,
+    float* __restrict__ lse_f32
+) {
+    attention_prefill_mma_impl<true>(q, k_cache, v_cache, nullptr, rel_r, rel_proj, base_pos_ptr, m_tokens,
+                                     num_q_heads, num_kv_heads, rel_extent, window_size, kv_cap, attn_scale,
+                                     out_f32, lse_f32);
+}
+
+__constant__ int pa_launch_cfg[2] = {128, PA_SMEM_BYTES};
 
 // Batched-prefill W2 reduction, parallel over tokens (blockIdx.y): same per-token sum in
 // top-k order as moe_w2_reduce_bf16, so results are identical to it.

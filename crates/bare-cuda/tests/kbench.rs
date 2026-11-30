@@ -768,3 +768,62 @@ fn kbench_moe_mma_prefill_accuracy() {
     println!("moe mma: num_work={} act rel rms={r_act:.2e} w2-part rel rms={r_part:.2e} out rel rms={r_out:.2e}", unsafe { nw.as_host_slice::<i32>()[0] });
     assert!(r_act < 1e-2 && r_part < 1e-2 && r_out < 1e-2);
 }
+
+/// Tensor-core prefill attention with the relative-position bias computed in-kernel
+/// (`attention_prefill_mma_relproj`) vs `rel_logits_proj_batch` + the precomputed-bias
+/// kernel, at Inkling shapes (24 / 8 heads, head_dim 128, d_rel 16, rel_extent 1024):
+/// sliding-window and global layers, first chunk and a later one wrapping the ring.
+#[test]
+#[ignore]
+fn kbench_attention_relproj_prefill_accuracy() {
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let k = InklingKernels::load().unwrap();
+    let s = CudaStream::new().unwrap();
+    let (heads, kv_heads, rel) = (24usize, 8usize, 1024usize);
+    for (m, base, window) in [(200usize, 0i32, 1024i32), (300, 1500, 1024), (257, 0, -1), (130, 2100, -1)] {
+        let kv_cap = if window > 0 { window as usize + 1023 } else { base as usize + m + 8 };
+        let kv_dim = kv_heads * 128;
+        let mut q = DeviceBuffer::alloc_managed(m * heads * 128 * 2).unwrap();
+        fill_bf16(&mut q, m * heads * 128, 11);
+        let mut kc = DeviceBuffer::alloc_managed(kv_cap * kv_dim * 2).unwrap();
+        fill_bf16(&mut kc, kv_cap * kv_dim, 13);
+        let mut vc = DeviceBuffer::alloc_managed(kv_cap * kv_dim * 2).unwrap();
+        fill_bf16(&mut vc, kv_cap * kv_dim, 17);
+        let mut r = DeviceBuffer::alloc_managed(m * heads * 16 * 2).unwrap();
+        fill_bf16(&mut r, m * heads * 16, 19);
+        let mut proj = DeviceBuffer::alloc_managed(16 * rel * 2).unwrap();
+        fill_bf16(&mut proj, 16 * rel, 23);
+        let mut pos = DeviceBuffer::alloc_managed(16).unwrap();
+        unsafe { pos.as_host_slice_mut::<i32>()[0] = base };
+        let bias = DeviceBuffer::alloc_managed(m * heads * rel * 2).unwrap();
+        let alloc = |n: usize| DeviceBuffer::alloc_managed(n).unwrap();
+        let (out_a, out_b) = (alloc(m * heads * 128 * 4), alloc(m * heads * 128 * 4));
+        let (lse_a, lse_b) = (alloc(m * heads * 4), alloc(m * heads * 4));
+        let d = |b: &DeviceBuffer| b.as_device_ptr();
+        let scale = (128f32).powf(-0.5);
+        k.rel_logits_proj_batch(&s, d(&r), d(&proj), m as i32, heads as i32, 16, rel as i32, d(&bias)).unwrap();
+        k.attention_prefill_mma(&s, m as i32, d(&q), d(&kc), d(&vc), d(&bias), d(&pos), heads as i32, kv_heads as i32,
+            rel as i32, window, kv_cap as i32, scale, d(&out_a), d(&lse_a)).unwrap();
+        k.attention_prefill_mma_relproj(&s, m as i32, d(&q), d(&kc), d(&vc), d(&r), d(&proj), d(&pos), heads as i32,
+            kv_heads as i32, rel as i32, window, kv_cap as i32, scale, d(&out_b), d(&lse_b)).unwrap();
+        s.synchronize().unwrap();
+        let (oa, ob) = unsafe { (&out_a.as_host_slice::<f32>()[..m * heads * 128], &out_b.as_host_slice::<f32>()[..m * heads * 128]) };
+        let (la, lb) = unsafe { (&lse_a.as_host_slice::<f32>()[..m * heads], &lse_b.as_host_slice::<f32>()[..m * heads]) };
+        let (r_out, _) = rel_err(ob, oa);
+        let max_lse = la.iter().zip(lb).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let iters = 20;
+        let t_ref = time(&s, iters, || {
+            k.rel_logits_proj_batch(&s, d(&r), d(&proj), m as i32, heads as i32, 16, rel as i32, d(&bias)).unwrap();
+            k.attention_prefill_mma(&s, m as i32, d(&q), d(&kc), d(&vc), d(&bias), d(&pos), heads as i32, kv_heads as i32,
+                rel as i32, window, kv_cap as i32, scale, d(&out_a), d(&lse_a)).unwrap();
+        });
+        let t_new = time(&s, iters, || {
+            k.attention_prefill_mma_relproj(&s, m as i32, d(&q), d(&kc), d(&vc), d(&r), d(&proj), d(&pos), heads as i32,
+                kv_heads as i32, rel as i32, window, kv_cap as i32, scale, d(&out_b), d(&lse_b)).unwrap();
+        });
+        println!("attn relproj m={m} base={base} window={window}: out rel rms={r_out:.2e} max |dlse|={max_lse:.2e} | \
+                  proj+attn {t_ref:.3} ms -> fused {t_new:.3} ms");
+        assert!(r_out < 1e-4 && max_lse < 1e-3, "m={m} base={base} window={window}: rel {r_out} lse {max_lse}");
+    }
+}

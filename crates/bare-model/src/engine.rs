@@ -2170,18 +2170,28 @@ impl InklingEngine {
                 tc.log_scaling_alpha,
             )
             .map_err(|e| e.to_string())?;
-        self.kernels
-            .rel_logits_proj_batch(
-                &self.stream,
-                self.r_bf16,
-                lw.rel_logits_proj,
-                m,
-                tc.num_attention_heads as i32,
-                tc.d_rel as i32,
-                tc.rel_extent as i32,
-                self.rel_bias_bf16,
-            )
-            .map_err(|e| e.to_string())?;
+        // Tensor-core batched prefill computes the relative-position bias inside the
+        // attention kernel from r and the projection, so the [m][heads][rel_extent] bias
+        // tensor is only materialized for the CUDA-core paths.
+        let mma_attn = tc.head_dim == 128
+            && tc.num_attention_heads % tc.num_key_value_heads == 0
+            && m_tokens > MAX_VERIFY_B
+            && self.kernels.mma_prefill();
+        let fused_rel = mma_attn && tc.d_rel == 16 && tc.rel_extent % 8 == 0;
+        if !fused_rel {
+            self.kernels
+                .rel_logits_proj_batch(
+                    &self.stream,
+                    self.r_bf16,
+                    lw.rel_logits_proj,
+                    m,
+                    tc.num_attention_heads as i32,
+                    tc.d_rel as i32,
+                    tc.rel_extent as i32,
+                    self.rel_bias_bf16,
+                )
+                .map_err(|e| e.to_string())?;
+        }
 
         self.kernels
             .kv_cache_write_batch(
@@ -2205,11 +2215,28 @@ impl InklingEngine {
         let attn_scale = (tc.head_dim as f32).powf(-0.5);
         // Flash Split-K tiles tokens 8 per block over grid.z, so it covers both verify
         // batches and batched prefill with identical per-row arithmetic.
-        if tc.head_dim == 128
-            && tc.num_attention_heads % tc.num_key_value_heads == 0
-            && m_tokens > MAX_VERIFY_B
-            && self.kernels.mma_prefill()
-        {
+        if fused_rel {
+            self.kernels
+                .attention_prefill_mma_relproj(
+                    &self.stream,
+                    m,
+                    self.q_bf16,
+                    self.k_caches[eff_id],
+                    self.v_caches[eff_id],
+                    self.r_bf16,
+                    lw.rel_logits_proj,
+                    base_pos_ptr,
+                    tc.num_attention_heads as i32,
+                    tc.num_key_value_heads as i32,
+                    tc.rel_extent as i32,
+                    window,
+                    self.kv_caps[eff_id] as i32,
+                    attn_scale,
+                    self.attn_out_f32,
+                    self.lse_f32,
+                )
+                .map_err(|e| e.to_string())?;
+        } else if mma_attn {
             self.kernels
                 .attention_prefill_mma(
                     &self.stream,
