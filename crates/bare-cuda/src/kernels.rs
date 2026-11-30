@@ -152,6 +152,9 @@ pub struct InklingKernels {
     moe_mxfp8_w13_mma: *mut c_void,
     moe_mxfp8_w2_mma: *mut c_void,
     attention_prefill_mma: *mut c_void,
+    attention_prefill_mma_relproj: *mut c_void,
+    attn_res_prefill: *mut c_void,
+    controller_mix_apply_prefill: *mut c_void,
     moe_w2_reduce_prefill: *mut c_void,
     linear_nvfp4_mma_prefill: *mut c_void,
     /// Batched prefill (M > 8) runs dense GEMMs on tensor cores (default). Off selects the
@@ -184,6 +187,37 @@ fn launch_raw(
 
 /// Largest dynamic shared memory a kernel may request without an opt-in attribute.
 pub const DEFAULT_DYN_SMEM_LIMIT: usize = 48 * 1024;
+
+extern "C" {
+    fn cuFuncSetAttribute(hfunc: *mut c_void, attrib: std::ffi::c_int, value: std::ffi::c_int) -> crate::ffi::CUresult;
+}
+const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: std::ffi::c_int = 8;
+
+/// Opts `func` in to `bytes` of dynamic shared memory (needed above 48 KiB).
+fn set_max_dyn_smem(func: *mut c_void, bytes: usize, op: &'static str) -> Result<(), CudaError> {
+    let code = unsafe { cuFuncSetAttribute(func, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as std::ffi::c_int) };
+    if code == crate::ffi::CUDA_SUCCESS {
+        Ok(())
+    } else {
+        Err(CudaError { code, name: format!("CUresult({code})"), message: String::from("cuFuncSetAttribute failed"), op })
+    }
+}
+
+// Launch geometry of the pipelined prefill GEMMs in prefill_mma.cu (must match it).
+const PM_LIN_TILE: u32 = 128;
+const PM_LIN_SMEM: usize = 4 * (128 + 128) * 32 * 2;
+const PM_MOE_ROWS: u32 = 128;
+/// Batches up to this size are speculative verify / decode; larger ones are prefill.
+const MAX_VERIFY_ROWS: i32 = 8;
+const PM_ATTN_SMEM: usize = (2 * 64 * 128 + 16 * 152 + 4 * 16 * 88) * 2;
+const PM_MOE_NVFP4_SMEM: usize = 3 * (64 * 64 * 2 + 128 * 32 + 128 * 4);
+/// Largest reduction length the MXFP8 MoE kernels accept (their block scales live in shared memory).
+const PM_MOE_MXFP8_MAX_K: usize = 4096;
+
+/// Dynamic shared memory of the MXFP8 MoE MMA kernels for reduction length `k`.
+fn pm_moe_mxfp8_smem(k: usize) -> usize {
+    3 * (64 * 64 * 2 + 128 * 64) + 128 * (k / 32)
+}
 
 fn launch_raw_smem(
     func: *mut c_void,
@@ -226,6 +260,15 @@ impl InklingKernels {
         let prefill_module = CudaModule::from_cubin(PREFILL_MMA_CUBIN)?;
         let get = |name: &str| module.function(name).map(|f| f.raw());
         let get_mma = |name: &str| prefill_module.function(name).map(|f| f.raw());
+        for name in ["linear_bf16_mma_prefill_bf16", "linear_bf16_mma_prefill_f32"] {
+            set_max_dyn_smem(get_mma(name)?, PM_LIN_SMEM, "linear_bf16_mma_prefill")?;
+        }
+        for name in ["attention_prefill_mma_f32", "attention_prefill_mma_relproj_f32"] {
+            set_max_dyn_smem(get_mma(name)?, PM_ATTN_SMEM, "attention_prefill_mma")?;
+        }
+        for name in ["moe_mxfp8_w13_mma", "moe_mxfp8_w2_mma"] {
+            set_max_dyn_smem(get_mma(name)?, pm_moe_mxfp8_smem(PM_MOE_MXFP8_MAX_K), "moe_mxfp8_mma")?;
+        }
         Ok(Self {
             copy_bf16_vec: get("copy_bf16_vec")?,
             embed_lookup: get("embed_lookup_bf16")?,
@@ -300,6 +343,9 @@ impl InklingKernels {
             moe_mxfp8_w13_mma: get_mma("moe_mxfp8_w13_mma")?,
             moe_mxfp8_w2_mma: get_mma("moe_mxfp8_w2_mma")?,
             attention_prefill_mma: get_mma("attention_prefill_mma_f32")?,
+            attention_prefill_mma_relproj: get_mma("attention_prefill_mma_relproj_f32")?,
+            attn_res_prefill: get_mma("attn_res_prefill_f32")?,
+            controller_mix_apply_prefill: get_mma("controller_mix_apply_prefill_f32")?,
             moe_w2_reduce_prefill: get_mma("moe_w2_reduce_prefill_bf16")?,
             linear_nvfp4_mma_prefill: get_mma("linear_nvfp4_mma_prefill_bf16")?,
             mma_prefill: AtomicBool::new(true),
@@ -986,6 +1032,22 @@ impl InklingKernels {
             &mut eps as *mut _ as *mut c_void,
             &mut out as *mut _ as *mut c_void,
         ];
+        // Batched prefill on the tensor-core path: vectorized single-pass kernel (one
+        // thread per 8 hidden elements).
+        let aligned = sources.ptrs[..n_sources.clamp(0, 16) as usize].iter().all(|&s| s % 16 == 0)
+            && partial_addend % 16 == 0
+            && queries_scaled % 16 == 0
+            && out % 16 == 0;
+        if m_tokens > MAX_VERIFY_ROWS
+            && self.mma_prefill()
+            && hidden % 256 == 0
+            && hidden / 8 <= 1024
+            && (1..=16).contains(&n_sources)
+            && (1..=3).contains(&n_queries)
+            && aligned
+        {
+            return launch_raw(self.attn_res_prefill, (m_tokens as u32, 1, 1), ((hidden / 8) as u32, 1, 1), stream, &mut p);
+        }
         launch_raw(self.attn_res_batch, (m_tokens as u32, 1, 1), (256, 1, 1), stream, &mut p)
     }
 
@@ -1061,6 +1123,28 @@ impl InklingKernels {
         mut rank: i32,
         mut out_f32: u64,
     ) -> Result<(), CudaError> {
+        // Batched prefill on the tensor-core path: rank-64 gain / forget products on MMA.
+        if m_tokens > MAX_VERIFY_ROWS
+            && self.mma_prefill()
+            && rank == 64
+            && hidden % 64 == 0
+            && [dest_bf16, dest_f32, msg_f32, out_f32].iter().all(|&ptr| ptr % 8 == 0)
+            && [latent_bf16, gain_w, forget_w].iter().all(|&ptr| ptr % 16 == 0)
+        {
+            let mut q = [
+                &mut dest_bf16 as *mut _ as *mut c_void,
+                &mut dest_f32 as *mut _ as *mut c_void,
+                &mut msg_f32 as *mut _ as *mut c_void,
+                &mut latent_bf16 as *mut _ as *mut c_void,
+                &mut gain_w as *mut _ as *mut c_void,
+                &mut forget_w as *mut _ as *mut c_void,
+                &mut m_tokens as *mut _ as *mut c_void,
+                &mut hidden as *mut _ as *mut c_void,
+                &mut out_f32 as *mut _ as *mut c_void,
+            ];
+            let grid = ((hidden / 64) as u32, (m_tokens as u32).div_ceil(64), 1);
+            return launch_raw(self.controller_mix_apply_prefill, grid, (128, 1, 1), stream, &mut q);
+        }
         let grid = (hidden as u32).div_ceil(32);
         let tiles = (m_tokens.max(1) as u32).div_ceil(8);
         let mut p = [
@@ -1167,8 +1251,9 @@ impl InklingKernels {
         if m_tokens <= 8 {
             launch_raw(self.linear_bf16_batched, (grid, 1, 1), (256, 1, 1), stream, &mut p)
         } else if self.mma_prefill() && k % 32 == 0 {
-            let mma_grid = ((m_tokens as u32).div_ceil(64), (n as u32).div_ceil(128), 1);
-            launch_raw(self.linear_bf16_mma_prefill, mma_grid, (256, 1, 1), stream, &mut p)
+            // 128 x 128 tiles on a 1-D grid (the kernel rasterizes them in L2-friendly groups).
+            let tiles = (m_tokens as u32).div_ceil(PM_LIN_TILE) * (n as u32).div_ceil(PM_LIN_TILE);
+            launch_raw_smem(self.linear_bf16_mma_prefill, (tiles, 1, 1), (256, 1, 1), PM_LIN_SMEM as u32, stream, &mut p)
         } else {
             launch_raw(self.linear_bf16_batched_tiled, (tiles, grid, 1), (256, 1, 1), stream, &mut p)
         }
@@ -1198,8 +1283,9 @@ impl InklingKernels {
         if m_tokens <= 8 {
             launch_raw(self.linear_f32_batched, (grid, 1, 1), (256, 1, 1), stream, &mut p)
         } else if self.mma_prefill() && k % 32 == 0 {
-            let mma_grid = ((m_tokens as u32).div_ceil(64), (n as u32).div_ceil(128), 1);
-            launch_raw(self.linear_f32_mma_prefill, mma_grid, (256, 1, 1), stream, &mut p)
+            // 128 x 128 tiles on a 1-D grid (the kernel rasterizes them in L2-friendly groups).
+            let tiles = (m_tokens as u32).div_ceil(PM_LIN_TILE) * (n as u32).div_ceil(PM_LIN_TILE);
+            launch_raw_smem(self.linear_f32_mma_prefill, (tiles, 1, 1), (256, 1, 1), PM_LIN_SMEM as u32, stream, &mut p)
         } else {
             launch_raw(self.linear_f32_batched_tiled, (tiles, grid, 1), (256, 1, 1), stream, &mut p)
         }
@@ -1872,6 +1958,21 @@ impl InklingKernels {
         n_experts + (m_tokens * 8).div_ceil(64)
     }
 
+    /// Dynamic shared memory of a quantized MoE MMA launch with reduction length `k` and
+    /// `rows` weight rows per expert, after checking the kernels' shape requirements
+    /// (`k % 128 == 0`, `rows % 128 == 0`; MXFP8 also `k <= 4096`).
+    fn moe_mma_smem(mxfp8: bool, k: usize, rows: usize, op: &'static str) -> Result<u32, CudaError> {
+        if k % 128 != 0 || rows % 128 != 0 || (mxfp8 && k > PM_MOE_MXFP8_MAX_K) {
+            return Err(CudaError {
+                code: -1,
+                name: String::from("SHAPE"),
+                message: format!("{op} needs k % 128 == 0, rows % 128 == 0 (and k <= {PM_MOE_MXFP8_MAX_K} for MXFP8); got k={k}, rows={rows}"),
+                op,
+            });
+        }
+        Ok((if mxfp8 { pm_moe_mxfp8_smem(k) } else { PM_MOE_NVFP4_SMEM }) as u32)
+    }
+
     /// Sorts the batch's (token, k) slots expert-major into <= 64-slot work items.
     pub fn moe_group_experts_mma(
         &self,
@@ -1891,7 +1992,7 @@ impl InklingKernels {
             &mut work as *mut _ as *mut c_void,
             &mut num_work as *mut _ as *mut c_void,
         ];
-        launch_raw(self.moe_group_experts_mma, (1, 1, 1), (256, 1, 1), stream, &mut p)
+        launch_raw(self.moe_group_experts_mma, (1, 1, 1), (1024, 1, 1), stream, &mut p)
     }
 
     /// Tensor-core expert W13 + gated activation for batched prefill. `mxfp8` selects the
@@ -1916,7 +2017,9 @@ impl InklingKernels {
         mut up_cap: f32,
         mut act_out: u64,
     ) -> Result<(), CudaError> {
-        let grid_x = ((2 * inter) as u32).div_ceil(128);
+        let (k, rows) = (hidden as usize, (2 * inter) as usize);
+        let smem = Self::moe_mma_smem(mxfp8, k, rows, "moe_w13_mma")?;
+        let grid_x = rows as u32 / PM_MOE_ROWS;
         let mut p = [
             &mut x as *mut _ as *mut c_void,
             &mut w13_weight as *mut _ as *mut c_void,
@@ -1934,7 +2037,7 @@ impl InklingKernels {
             &mut act_out as *mut _ as *mut c_void,
         ];
         let func = if mxfp8 { self.moe_mxfp8_w13_mma } else { self.moe_nvfp4_w13_mma };
-        launch_raw(func, (grid_x, max_work, 1), (256, 1, 1), stream, &mut p)
+        launch_raw_smem(func, (grid_x, max_work, 1), (256, 1, 1), smem, stream, &mut p)
     }
 
     /// Tensor-core expert W2 for batched prefill (per-slot partials); see `moe_w13_mma`.
@@ -1955,7 +2058,9 @@ impl InklingKernels {
         mut inter: i32,
         mut part_f32: u64,
     ) -> Result<(), CudaError> {
-        let grid_x = (hidden as u32).div_ceil(128);
+        let (k, rows) = (inter as usize, hidden as usize);
+        let smem = Self::moe_mma_smem(mxfp8, k, rows, "moe_w2_mma")?;
+        let grid_x = rows as u32 / PM_MOE_ROWS;
         let mut p = [
             &mut act as *mut _ as *mut c_void,
             &mut w2_weight as *mut _ as *mut c_void,
@@ -1970,7 +2075,7 @@ impl InklingKernels {
             &mut part_f32 as *mut _ as *mut c_void,
         ];
         let func = if mxfp8 { self.moe_mxfp8_w2_mma } else { self.moe_nvfp4_w2_mma };
-        launch_raw(func, (grid_x, max_work, 1), (256, 1, 1), stream, &mut p)
+        launch_raw_smem(func, (grid_x, max_work, 1), (256, 1, 1), smem, stream, &mut p)
     }
 
     /// Tensor-core causal / sliding-window prefill attention (head_dim 128), writing the
@@ -2010,7 +2115,58 @@ impl InklingKernels {
             &mut lse_f32 as *mut _ as *mut c_void,
         ];
         let grid = ((m_tokens.max(1) as u32).div_ceil(64), num_q_heads as u32, 1);
-        launch_raw(self.attention_prefill_mma, grid, (128, 1, 1), stream, &mut p)
+        launch_raw_smem(self.attention_prefill_mma, grid, (128, 1, 1), PM_ATTN_SMEM as u32, stream, &mut p)
+    }
+
+    /// `attention_prefill_mma` with the relative-position bias computed in-kernel from
+    /// `rel_r` [m][heads][16] and the layer's `rel_proj` [16][rel_extent] (bias =
+    /// bf16(r . proj[:, d]), as `rel_logits_proj_batch` + the precomputed-bias kernel).
+    pub fn attention_prefill_mma_relproj(
+        &self,
+        stream: &CudaStream,
+        mut m_tokens: i32,
+        mut q: u64,
+        mut k_cache: u64,
+        mut v_cache: u64,
+        mut rel_r: u64,
+        mut rel_proj: u64,
+        mut base_pos_ptr: u64,
+        mut num_q_heads: i32,
+        mut num_kv_heads: i32,
+        mut rel_extent: i32,
+        mut window_size: i32,
+        mut kv_cap: i32,
+        mut attn_scale: f32,
+        mut out_f32: u64,
+        mut lse_f32: u64,
+    ) -> Result<(), CudaError> {
+        if rel_extent % 8 != 0 {
+            return Err(CudaError {
+                code: -1,
+                name: String::from("SHAPE"),
+                message: format!("attention_prefill_mma_relproj needs rel_extent % 8 == 0 (got {rel_extent})"),
+                op: "attention_prefill_mma_relproj",
+            });
+        }
+        let mut p = [
+            &mut q as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut rel_r as *mut _ as *mut c_void,
+            &mut rel_proj as *mut _ as *mut c_void,
+            &mut base_pos_ptr as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut num_q_heads as *mut _ as *mut c_void,
+            &mut num_kv_heads as *mut _ as *mut c_void,
+            &mut rel_extent as *mut _ as *mut c_void,
+            &mut window_size as *mut _ as *mut c_void,
+            &mut kv_cap as *mut _ as *mut c_void,
+            &mut attn_scale as *mut _ as *mut c_void,
+            &mut out_f32 as *mut _ as *mut c_void,
+            &mut lse_f32 as *mut _ as *mut c_void,
+        ];
+        let grid = ((m_tokens.max(1) as u32).div_ceil(64), num_q_heads as u32, 1);
+        launch_raw_smem(self.attention_prefill_mma_relproj, grid, (128, 1, 1), PM_ATTN_SMEM as u32, stream, &mut p)
     }
 
     /// Tensor-core NVFP4 dense GEMM for batched prefill (BF16 out, per-tensor global scale).
