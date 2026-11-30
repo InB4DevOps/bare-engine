@@ -1702,17 +1702,57 @@ impl InklingEngine {
                         self.ctrl_concat_bf16,
                     )
                     .map_err(|e| e.to_string())?;
-                self.kernels
-                    .linear_bf16_batched(
-                        &self.stream,
-                        self.ctrl_concat_bf16,
-                        c.down,
-                        m,
-                        2 * h,
-                        rank,
-                        self.ctrl_latent_bf16,
-                    )
-                    .map_err(|e| e.to_string())?;
+                if let (Some(fp8), Some(fp8k), Some(c_fp8)) = (
+                    self.fp8_dense.as_ref(),
+                    self.fp8_kernels.as_ref(),
+                    self.fp8_dense
+                        .as_ref()
+                        .and_then(|f| f.layers[layer_idx].controllers.as_ref()),
+                ) {
+                    if m_tokens <= 8 {
+                        let _ = fp8;
+                        let mat = match slot {
+                            0 => c_fp8.attn_down,
+                            1 => c_fp8.k_down,
+                            _ => c_fp8.v_down,
+                        };
+                        fp8k.linear_fp8_batched_bf16(
+                            &self.stream,
+                            self.ctrl_concat_bf16,
+                            mat.weight,
+                            mat.scale,
+                            m,
+                            2 * h,
+                            rank,
+                            self.ctrl_latent_bf16,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    } else {
+                        self.kernels
+                            .linear_bf16_batched(
+                                &self.stream,
+                                self.ctrl_concat_bf16,
+                                c.down,
+                                m,
+                                2 * h,
+                                rank,
+                                self.ctrl_latent_bf16,
+                            )
+                            .map_err(|e| e.to_string())?;
+                    }
+                } else {
+                    self.kernels
+                        .linear_bf16_batched(
+                            &self.stream,
+                            self.ctrl_concat_bf16,
+                            c.down,
+                            m,
+                            2 * h,
+                            rank,
+                            self.ctrl_latent_bf16,
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
                 self.kernels
                     .controller_mix_apply_batch(
                         &self.stream,
@@ -2356,17 +2396,53 @@ impl InklingEngine {
                     self.ctrl_concat_bf16,
                 )
                 .map_err(|e| e.to_string())?;
-            self.kernels
-                .linear_bf16_batched(
-                    &self.stream,
-                    self.ctrl_concat_bf16,
-                    ctrls.mlp.down,
-                    m,
-                    2 * h,
-                    rank,
-                    self.ctrl_latent_bf16,
-                )
-                .map_err(|e| e.to_string())?;
+            if let (Some(fp8), Some(fp8k), Some(c_fp8)) = (
+                self.fp8_dense.as_ref(),
+                self.fp8_kernels.as_ref(),
+                self.fp8_dense
+                    .as_ref()
+                    .and_then(|f| f.layers[layer_idx].controllers.as_ref()),
+            ) {
+                if m_tokens <= 8 {
+                    let _ = fp8;
+                    let mat = c_fp8.mlp_down;
+                    fp8k.linear_fp8_batched_bf16(
+                        &self.stream,
+                        self.ctrl_concat_bf16,
+                        mat.weight,
+                        mat.scale,
+                        m,
+                        2 * h,
+                        rank,
+                        self.ctrl_latent_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    self.kernels
+                        .linear_bf16_batched(
+                            &self.stream,
+                            self.ctrl_concat_bf16,
+                            ctrls.mlp.down,
+                            m,
+                            2 * h,
+                            rank,
+                            self.ctrl_latent_bf16,
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+            } else {
+                self.kernels
+                    .linear_bf16_batched(
+                        &self.stream,
+                        self.ctrl_concat_bf16,
+                        ctrls.mlp.down,
+                        m,
+                        2 * h,
+                        rank,
+                        self.ctrl_latent_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
             self.kernels
                 .controller_mix_apply_batch(
                     &self.stream,

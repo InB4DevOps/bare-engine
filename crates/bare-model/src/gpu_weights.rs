@@ -381,6 +381,13 @@ pub struct GpuFp8Mat {
     pub scale: u64,
 }
 
+pub struct GpuFp8PassControllers {
+    pub attn_down: GpuFp8Mat,
+    pub k_down: GpuFp8Mat,
+    pub v_down: GpuFp8Mat,
+    pub mlp_down: GpuFp8Mat,
+}
+
 pub struct GpuFp8LayerDense {
     pub wq_du: GpuFp8Mat,
     pub wk_dv: GpuFp8Mat,
@@ -391,6 +398,7 @@ pub struct GpuFp8LayerDense {
     pub wo_ud: GpuFp8Mat,
     pub k_sconv_dyn: Option<GpuFp8Mat>,
     pub v_sconv_dyn: Option<GpuFp8Mat>,
+    pub controllers: Option<GpuFp8PassControllers>,
 }
 
 pub struct GpuFp8DenseStore {
@@ -413,15 +421,20 @@ impl GpuFp8DenseStore {
         let kv_dim = tc.num_key_value_heads * tc.head_dim;
         let r_dim = tc.num_attention_heads * tc.d_rel;
         let dyn_rows = tc.num_key_value_heads * tc.sconv_kernel_size;
+        let ctrl_rank = tc.loop_config.gate_rank;
 
         let per_layer_elems =
             (q_dim + kv_dim + kv_dim + r_dim + q_dim + tc.num_attention_heads + 2 * dyn_rows) * h
                 + h * q_dim;
         let per_layer_rows =
             q_dim + kv_dim + kv_dim + r_dim + q_dim + tc.num_attention_heads + 2 * dyn_rows + h;
+        let n_ctrl_layers = weights.layers.iter().filter(|l| l.controllers.is_some()).count();
+        let ctrl_bytes =
+            n_ctrl_layers * 4 * (ctrl_rank * 2 * h + ctrl_rank * 4 + 2 * DEFAULT_ARENA_ALIGN);
         let total_bytes = tc.vocab_size * h
             + tc.vocab_size * 4
             + weights.layers.len() * (per_layer_elems + per_layer_rows * 4)
+            + ctrl_bytes
             + 512 * DEFAULT_ARENA_ALIGN;
 
         let mut arena =
@@ -460,6 +473,15 @@ impl GpuFp8DenseStore {
                 GpuSconv::Dynamic { weight_proj, .. } => Some(q_mat(weight_proj, dyn_rows, h)?),
                 GpuSconv::Static { .. } => None,
             };
+            let controllers = match l.controllers.as_ref() {
+                Some(c) => Some(GpuFp8PassControllers {
+                    attn_down: q_mat(c.attn.down, ctrl_rank, 2 * h)?,
+                    k_down: q_mat(c.k.down, ctrl_rank, 2 * h)?,
+                    v_down: q_mat(c.v.down, ctrl_rank, 2 * h)?,
+                    mlp_down: q_mat(c.mlp.down, ctrl_rank, 2 * h)?,
+                }),
+                None => None,
+            };
             layers.push(GpuFp8LayerDense {
                 wq_du: q_mat(l.wq_du, q_dim, h)?,
                 wk_dv: q_mat(l.wk_dv, kv_dim, h)?,
@@ -470,6 +492,7 @@ impl GpuFp8DenseStore {
                 wo_ud: q_mat(l.wo_ud, h, q_dim)?,
                 k_sconv_dyn,
                 v_sconv_dyn,
+                controllers,
             });
         }
         stream.synchronize().map_err(|e| e.to_string())?;

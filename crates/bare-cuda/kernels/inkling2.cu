@@ -3161,7 +3161,7 @@ extern "C" __global__ void moe_nvfp4_w13_grouped_prefill_bf16(
 #undef W13_CORE
 }
 
-extern "C" __global__ void moe_nvfp4_w13_grouped_bf16(
+extern "C" __global__ __launch_bounds__(256, 2) void moe_nvfp4_w13_grouped_bf16(
     const uint16_t* __restrict__ x,
     const uint8_t* __restrict__ w13_weight,
     const uint8_t* __restrict__ w13_scale,
@@ -3188,16 +3188,6 @@ extern "C" __global__ void moe_nvfp4_w13_grouped_bf16(
     int cnt = group_counts[u];
     if (cnt > 8) cnt = 8;
 
-    int slots[8];
-    int toks[8];
-    float gammas[8];
-    for (int c = 0; c < cnt; ++c) {
-        int sl = group_slots[u * 8 + c];
-        slots[c] = sl;
-        toks[c] = sl >> 3;
-        gammas[c] = topk_weights[sl];
-    }
-
     int k_packed = hidden >> 1;
     int k_blocks = hidden >> 4;
     float global_scale = w13_amax[e] / w13_outer_denom[0];
@@ -3208,6 +3198,79 @@ extern "C" __global__ void moe_nvfp4_w13_grouped_bf16(
     const uint2* wu2 = reinterpret_cast<const uint2*>(w13_weight + row_u * k_packed);
     const uint8_t* sg = w13_scale + row_g * k_blocks;
     const uint8_t* su = w13_scale + row_u * k_blocks;
+
+    if ((k_blocks & 1) == 0 && cnt == 1) {
+        int sl0 = group_slots[u * 8];
+        int tok0 = sl0 >> 3;
+        float gamma0 = topk_weights[sl0];
+        int k_b2 = k_blocks >> 1;
+        const uint4* wg4 = reinterpret_cast<const uint4*>(w13_weight + row_g * k_packed);
+        const uint4* wu4 = reinterpret_cast<const uint4*>(w13_weight + row_u * k_packed);
+        const uint16_t* sg2 = reinterpret_cast<const uint16_t*>(sg);
+        const uint16_t* su2 = reinterpret_cast<const uint16_t*>(su);
+        float acc_g0 = 0.0f;
+        float acc_u0 = 0.0f;
+
+        for (int b2 = lane; b2 < k_b2; b2 += 32) {
+            float2 sg_f2 = fp8x2_to_f32x2(__ldg(&sg2[b2]));
+            float2 su_f2 = fp8x2_to_f32x2(__ldg(&su2[b2]));
+            float sg0 = sg_f2.x * global_scale;
+            float sg1 = sg_f2.y * global_scale;
+            float su0 = su_f2.x * global_scale;
+            float su1 = su_f2.y * global_scale;
+            uint4 vg = __ldg(&wg4[b2]);
+            uint4 vu = __ldg(&wu4[b2]);
+            const uint8_t* wgb = reinterpret_cast<const uint8_t*>(&vg);
+            const uint8_t* wub = reinterpret_cast<const uint8_t*>(&vu);
+
+            #pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                float scale_g = (sub == 0) ? sg0 : sg1;
+                float scale_u = (sub == 0) ? su0 : su1;
+                int base = ((b2 << 1) + sub) << 4;
+                const uint8_t* wgb_s = wgb + sub * 8;
+                const uint8_t* wub_s = wub + sub * 8;
+                const uint4* xb = reinterpret_cast<const uint4*>(x + (size_t)tok0 * hidden + base);
+                uint4 xv0 = __ldg(&xb[0]);
+                uint4 xv1 = __ldg(&xb[1]);
+                const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+                const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+                float pg = 0.0f, pu = 0.0f;
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    float2 f0 = __bfloat1622float2(xp0[q]);
+                    float2 f1 = __bfloat1622float2(xp1[q]);
+                    float2 g0 = e2m1x2_to_f32x2(wgb_s[q]);
+                    float2 g1 = e2m1x2_to_f32x2(wgb_s[4 + q]);
+                    float2 u0 = e2m1x2_to_f32x2(wub_s[q]);
+                    float2 u1 = e2m1x2_to_f32x2(wub_s[4 + q]);
+                    pg += f0.x * g0.x + f0.y * g0.y + f1.x * g1.x + f1.y * g1.y;
+                    pu += f0.x * u0.x + f0.y * u0.y + f1.x * u1.x + f1.y * u1.y;
+                }
+                acc_g0 += pg * scale_g;
+                acc_u0 += pu * scale_u;
+            }
+        }
+        float g = warp_reduce_sum(acc_g0);
+        float uval = warp_reduce_sum(acc_u0);
+        if (lane == 0) {
+            float sig = sigmoidf(g);
+            float g_cap = (gate_cap > 0.0f) ? (gate_cap * tanhf(g / gate_cap)) : g;
+            float u_cap = (up_cap > 0.0f) ? (up_cap * tanhf(uval / up_cap)) : uval;
+            act_out[(size_t)sl0 * inter + warp] = f32_to_bf16(g_cap * sig * u_cap * gamma0);
+        }
+        return;
+    }
+
+    int slots[8];
+    int toks[8];
+    float gammas[8];
+    for (int c = 0; c < cnt; ++c) {
+        int sl = group_slots[u * 8 + c];
+        slots[c] = sl;
+        toks[c] = sl >> 3;
+        gammas[c] = topk_weights[sl];
+    }
 
     float acc_g[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     float acc_u[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -3238,16 +3301,12 @@ extern "C" __global__ void moe_nvfp4_w13_grouped_bf16(
                 const uint8_t* wgb_s = wgb + sub * 8;
                 const uint8_t* wub_s = wub + sub * 8;
 
-                float wg_f[16];
-                float wu_f[16];
+                float2 wg_p[8];
+                float2 wu_p[8];
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    float2 g2 = e2m1x2_to_f32x2(wgb_s[j]);
-                    float2 u2 = e2m1x2_to_f32x2(wub_s[j]);
-                    wg_f[2 * j]     = g2.x * scale_g;
-                    wg_f[2 * j + 1] = g2.y * scale_g;
-                    wu_f[2 * j]     = u2.x * scale_u;
-                    wu_f[2 * j + 1] = u2.y * scale_u;
+                    wg_p[j] = e2m1x2_to_f32x2(wgb_s[j]);
+                    wu_p[j] = e2m1x2_to_f32x2(wub_s[j]);
                 }
 
                 for (int c = 0; c < cnt; ++c) {
@@ -3261,13 +3320,13 @@ extern "C" __global__ void moe_nvfp4_w13_grouped_bf16(
                     for (int q = 0; q < 4; ++q) {
                         float2 f0 = __bfloat1622float2(xp0[q]);
                         float2 f1 = __bfloat1622float2(xp1[q]);
-                        pg += f0.x * wg_f[2 * q] + f0.y * wg_f[2 * q + 1]
-                            + f1.x * wg_f[8 + 2 * q] + f1.y * wg_f[8 + 2 * q + 1];
-                        pu += f0.x * wu_f[2 * q] + f0.y * wu_f[2 * q + 1]
-                            + f1.x * wu_f[8 + 2 * q] + f1.y * wu_f[8 + 2 * q + 1];
+                        pg += f0.x * wg_p[q].x + f0.y * wg_p[q].y
+                            + f1.x * wg_p[4 + q].x + f1.y * wg_p[4 + q].y;
+                        pu += f0.x * wu_p[q].x + f0.y * wu_p[q].y
+                            + f1.x * wu_p[4 + q].x + f1.y * wu_p[4 + q].y;
                     }
-                    acc_g[c] += pg;
-                    acc_u[c] += pu;
+                    acc_g[c] += pg * scale_g;
+                    acc_u[c] += pu * scale_u;
                 }
             }
         }
@@ -3519,7 +3578,7 @@ __device__ __forceinline__ void moe_nvfp4_w2_grouped_impl(
 }
 
 
-extern "C" __global__ void moe_nvfp4_w2_grouped_f32(
+extern "C" __global__ __launch_bounds__(128, 4) void moe_nvfp4_w2_grouped_f32(
     const uint16_t* __restrict__ act,
     const uint8_t* __restrict__ w2_weight,
     const uint8_t* __restrict__ w2_scale,
@@ -3580,25 +3639,20 @@ extern "C" __global__ void moe_nvfp4_w2_grouped_f32(
                     const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
                     const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
                     // Must stay arithmetically identical to the cnt > 1 path below
-                    // (pre-scaled weights, same sum order): a token's MoE output must
-                    // not depend on whether another token in the verify block shares
-                    // its expert, or greedy output changes with the draft length K.
-                    float wf[16];
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        float2 f2 = e2m1x2_to_f32x2(wb_s[j]);
-                        wf[2 * j]     = f2.x * sc;
-                        wf[2 * j + 1] = f2.y * sc;
-                    }
+                    // (same sum order): a token's MoE output must not depend on
+                    // whether another token in the verify block shares its expert,
+                    // or greedy output changes with the draft length K.
                     float p = 0.0f;
                     #pragma unroll
                     for (int q = 0; q < 4; ++q) {
                         float2 f0 = __bfloat1622float2(xp0[q]);
                         float2 f1 = __bfloat1622float2(xp1[q]);
-                        p += f0.x * wf[2 * q] + f0.y * wf[2 * q + 1]
-                           + f1.x * wf[8 + 2 * q] + f1.y * wf[8 + 2 * q + 1];
+                        float2 w0 = e2m1x2_to_f32x2(wb_s[q]);
+                        float2 w1 = e2m1x2_to_f32x2(wb_s[4 + q]);
+                        p += f0.x * w0.x + f0.y * w0.y
+                           + f1.x * w1.x + f1.y * w1.y;
                     }
-                    acc0 += p;
+                    acc0 += p * sc;
                 }
             }
             acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 4);
@@ -3620,12 +3674,10 @@ extern "C" __global__ void moe_nvfp4_w2_grouped_f32(
                 int base = ((b2 << 1) + sub) << 4;
                 const uint8_t* wb_s = wb + sub * 8;
 
-                float wf[16];
+                float2 wp[8];
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    float2 f2 = e2m1x2_to_f32x2(wb_s[j]);
-                    wf[2 * j]     = f2.x * sc;
-                    wf[2 * j + 1] = f2.y * sc;
+                    wp[j] = e2m1x2_to_f32x2(wb_s[j]);
                 }
 
                 for (int c = 0; c < cnt; ++c) {
@@ -3639,10 +3691,10 @@ extern "C" __global__ void moe_nvfp4_w2_grouped_f32(
                     for (int q = 0; q < 4; ++q) {
                         float2 f0 = __bfloat1622float2(xp0[q]);
                         float2 f1 = __bfloat1622float2(xp1[q]);
-                        p += f0.x * wf[2 * q] + f0.y * wf[2 * q + 1]
-                           + f1.x * wf[8 + 2 * q] + f1.y * wf[8 + 2 * q + 1];
+                        p += f0.x * wp[q].x + f0.y * wp[q].y
+                           + f1.x * wp[4 + q].x + f1.y * wp[4 + q].y;
                     }
-                    acc[c] += p;
+                    acc[c] += p * sc;
                 }
             }
         }
