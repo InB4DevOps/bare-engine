@@ -1,0 +1,1600 @@
+//! Incremental JSON grammar and token filtering for structured chat completions.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::rc::Rc;
+
+use serde_json::{Map, Value};
+
+const MAX_DEPTH: usize = 64;
+const OBJECT: u8 = 1;
+const ARRAY: u8 = 2;
+const STRING: u8 = 4;
+const NUMBER: u8 = 8;
+const INTEGER: u8 = 16;
+const BOOLEAN: u8 = 32;
+const NULL: u8 = 64;
+const ALL: u8 = 127;
+
+#[derive(Debug)]
+pub enum Schema {
+    Any,
+    Never,
+    Constraints(Box<Constraints>),
+}
+
+#[derive(Debug)]
+pub struct Constraints {
+    types: u8,
+    properties: BTreeMap<String, Schema>,
+    required: BTreeSet<String>,
+    additional: Schema,
+    items: Schema,
+    choices: Option<Vec<Value>>,
+    constant: Option<Value>,
+    any_of: Vec<Schema>,
+    one_of: Vec<Schema>,
+    minimum: Option<f64>,
+    maximum: Option<f64>,
+    min_length: usize,
+    max_length: Option<usize>,
+}
+
+impl Default for Constraints {
+    fn default() -> Self {
+        Self {
+            types: ALL,
+            properties: BTreeMap::new(),
+            required: BTreeSet::new(),
+            additional: Schema::Any,
+            items: Schema::Any,
+            choices: None,
+            constant: None,
+            any_of: Vec::new(),
+            one_of: Vec::new(),
+            minimum: None,
+            maximum: None,
+            min_length: 0,
+            max_length: None,
+        }
+    }
+}
+
+fn type_bit(value: &Value) -> Result<u8, String> {
+    match value.as_str() {
+        Some("object") => Ok(OBJECT),
+        Some("array") => Ok(ARRAY),
+        Some("string") => Ok(STRING),
+        Some("number") => Ok(NUMBER | INTEGER),
+        Some("integer") => Ok(INTEGER),
+        Some("boolean") => Ok(BOOLEAN),
+        Some("null") => Ok(NULL),
+        _ => Err(format!("unsupported schema type {value}")),
+    }
+}
+
+impl Schema {
+    pub fn object() -> Self {
+        Self::Constraints(Box::new(Constraints {
+            types: OBJECT,
+            ..Constraints::default()
+        }))
+    }
+
+    pub fn compile(value: &Value) -> Result<Self, String> {
+        Self::compile_at(value, 0)
+    }
+
+    fn compile_at(value: &Value, depth: usize) -> Result<Self, String> {
+        if depth >= MAX_DEPTH {
+            return Err("schema nesting limit exceeded".into());
+        }
+        if let Some(allow) = value.as_bool() {
+            return Ok(if allow { Self::Any } else { Self::Never });
+        }
+        let object = value
+            .as_object()
+            .ok_or("expected a schema object or boolean")?;
+        if object.is_empty() {
+            return Ok(Self::Any);
+        }
+        let mut rules = Constraints::default();
+        for (key, value) in object {
+            match key.as_str() {
+                "type" => {
+                    rules.types = if let Some(types) = value.as_array() {
+                        if types.is_empty() {
+                            return Err("type must contain at least one type".into());
+                        }
+                        types
+                            .iter()
+                            .try_fold(0, |bits, ty| Ok::<_, String>(bits | type_bit(ty)?))?
+                    } else {
+                        type_bit(value)?
+                    };
+                }
+                "properties" => {
+                    for (name, schema) in value.as_object().ok_or("properties must be an object")? {
+                        rules.properties.insert(
+                            name.clone(),
+                            Self::compile_at(schema, depth + 1)
+                                .map_err(|e| format!("properties.{name}: {e}"))?,
+                        );
+                    }
+                }
+                "required" => {
+                    for name in value.as_array().ok_or("required must be an array")? {
+                        let name = name.as_str().ok_or("required entries must be strings")?;
+                        if !rules.required.insert(name.to_owned()) {
+                            return Err(format!("duplicate required property {name:?}"));
+                        }
+                    }
+                }
+                "additionalProperties" => {
+                    rules.additional = Self::compile_at(value, depth + 1)
+                        .map_err(|e| format!("additionalProperties: {e}"))?
+                }
+                "items" => {
+                    rules.items =
+                        Self::compile_at(value, depth + 1).map_err(|e| format!("items: {e}"))?
+                }
+                "enum" => {
+                    let values = value
+                        .as_array()
+                        .filter(|v| !v.is_empty())
+                        .ok_or("enum must be a nonempty array")?;
+                    rules.choices = Some(values.clone());
+                }
+                "const" => rules.constant = Some(value.clone()),
+                "anyOf" | "oneOf" => {
+                    let variants = value
+                        .as_array()
+                        .filter(|v| !v.is_empty())
+                        .ok_or_else(|| format!("{key} must be a nonempty array"))?;
+                    let compiled = variants
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            Self::compile_at(v, depth + 1).map_err(|e| format!("{key}[{i}]: {e}"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if key == "anyOf" {
+                        rules.any_of = compiled;
+                    } else {
+                        rules.one_of = compiled;
+                    }
+                }
+                "minimum" | "maximum" => {
+                    let bound = value
+                        .as_f64()
+                        .filter(|n| n.is_finite())
+                        .ok_or_else(|| format!("{key} must be a finite number"))?;
+                    if key == "minimum" {
+                        rules.minimum = Some(bound);
+                    } else {
+                        rules.maximum = Some(bound);
+                    }
+                }
+                "minLength" | "maxLength" => {
+                    let bound = value
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| format!("{key} must be a nonnegative integer"))?;
+                    if key == "minLength" {
+                        rules.min_length = bound;
+                    } else {
+                        rules.max_length = Some(bound);
+                    }
+                }
+                "title" | "description" | "$comment" if value.is_string() => {}
+                "default" => {}
+                "examples" if value.is_array() => {}
+                _ => return Err(format!("unsupported or malformed schema keyword {key:?}")),
+            }
+        }
+        if matches!((rules.minimum, rules.maximum), (Some(min), Some(max)) if min > max) {
+            return Err("minimum exceeds maximum".into());
+        }
+        if rules.max_length.is_some_and(|max| rules.min_length > max) {
+            return Err("minLength exceeds maxLength".into());
+        }
+        if matches!(rules.additional, Self::Never)
+            && rules
+                .required
+                .iter()
+                .any(|name| !rules.properties.contains_key(name))
+        {
+            return Err("required property is forbidden by additionalProperties".into());
+        }
+        Ok(Self::Constraints(Box::new(rules)))
+    }
+
+    fn matches(&self, value: &Value) -> bool {
+        let rules = match self {
+            Self::Any => return true,
+            Self::Never => return false,
+            Self::Constraints(rules) => rules,
+        };
+        let ty = match value {
+            Value::Object(_) => OBJECT,
+            Value::Array(_) => ARRAY,
+            Value::String(_) => STRING,
+            Value::Bool(_) => BOOLEAN,
+            Value::Null => NULL,
+            Value::Number(n) => {
+                if n.is_i64() || n.is_u64() || n.as_f64().is_some_and(|v| v.fract() == 0.0) {
+                    INTEGER
+                } else {
+                    NUMBER
+                }
+            }
+        };
+        if rules.types & ty == 0
+            || rules
+                .constant
+                .as_ref()
+                .is_some_and(|v| !json_equal(v, value))
+            || rules
+                .choices
+                .as_ref()
+                .is_some_and(|vs| !vs.iter().any(|v| json_equal(v, value)))
+        {
+            return false;
+        }
+        let local = match value {
+            Value::Object(entries) => {
+                rules.required.iter().all(|name| entries.contains_key(name))
+                    && entries
+                        .iter()
+                        .all(|(name, val)| rules.property(name).matches(val))
+            }
+            Value::Array(values) => values.iter().all(|value| rules.items.matches(value)),
+            Value::String(s) => {
+                let len = s.chars().count();
+                len >= rules.min_length && rules.max_length.is_none_or(|max| len <= max)
+            }
+            Value::Number(n) => n.as_f64().is_some_and(|n| {
+                rules.minimum.is_none_or(|min| n >= min) && rules.maximum.is_none_or(|max| n <= max)
+            }),
+            _ => true,
+        };
+        local
+            && (rules.any_of.is_empty() || rules.any_of.iter().any(|s| s.matches(value)))
+            && (rules.one_of.is_empty()
+                || rules
+                    .one_of
+                    .iter()
+                    .filter(|s| s.matches(value))
+                    .take(2)
+                    .count()
+                    == 1)
+    }
+
+    fn viable(&self, parser: &JsonState<'_>, at: usize) -> bool {
+        let rules = match self {
+            Self::Any => return true,
+            Self::Never => return false,
+            Self::Constraints(rules) => rules,
+        };
+        if self.type_viable(rules, parser, at)
+            && rules
+                .constant
+                .as_ref()
+                .is_none_or(|v| parser.matches_prefix(v, at))
+            && rules
+                .choices
+                .as_ref()
+                .is_none_or(|vs| vs.iter().any(|v| parser.matches_prefix(v, at)))
+        {
+            (rules.any_of.is_empty() || rules.any_of.iter().any(|s| s.viable(parser, at)))
+                && (rules.one_of.is_empty() || rules.one_of.iter().any(|s| s.viable(parser, at)))
+        } else {
+            false
+        }
+    }
+
+    fn type_viable(&self, rules: &Constraints, parser: &JsonState<'_>, at: usize) -> bool {
+        match parser.frames.get(at) {
+            Some(Frame::Object {
+                entries,
+                key,
+                phase,
+            }) => {
+                if rules.types & OBJECT == 0
+                    || !entries
+                        .iter()
+                        .all(|(name, v)| rules.property(name).matches(v))
+                {
+                    return false;
+                }
+                if let Some(name) = key {
+                    return rules.property(name).viable(parser, at + 1);
+                }
+                let restricted = matches!(rules.additional, Self::Never);
+                let prefix = match &parser.lex {
+                    Lex::String(s, true) if at + 1 == parser.frames.len() => Some(s),
+                    _ => None,
+                };
+                !restricted
+                    || (prefix.is_none() && *phase != Phase::Key)
+                    || rules.properties.iter().any(|(name, s)| {
+                        prefix.is_none_or(|prefix| prefix.is_prefix_of(name))
+                            && !entries.contains_key(name)
+                            && !matches!(s, Self::Never)
+                    })
+            }
+            Some(Frame::Array { entries, phase }) => {
+                rules.types & ARRAY != 0
+                    && entries.iter().all(|value| rules.items.matches(value))
+                    && (!phase.expects_value()
+                        || rules.items.viable(parser, at + 1)
+                        || (*phase == Phase::First
+                            && parser.lex.is_idle()
+                            && at + 1 == parser.frames.len()))
+            }
+            None => match &parser.lex {
+                Lex::String(s, false) => {
+                    rules.types & STRING != 0
+                        && rules.max_length.is_none_or(|max| {
+                            s.len + usize::from(s.tail != StringTail::Normal) <= max
+                        })
+                }
+                Lex::Number(text, _) => {
+                    let negative = text.starts_with('-');
+                    rules.types & (INTEGER | NUMBER) != 0
+                        && !rules.maximum.is_some_and(|max| max < 0.0 && !negative)
+                        && !rules.minimum.is_some_and(|min| min > 0.0 && negative)
+                        && (rules.types & NUMBER != 0
+                            || bounded_integer_prefix(text, rules.minimum, rules.maximum))
+                }
+                Lex::Literal(text, _) => {
+                    rules.types & if *text == b"null" { NULL } else { BOOLEAN } != 0
+                }
+                _ => true,
+            },
+        }
+    }
+}
+
+// For bounded integer schemas prefer decimal whole-number spellings. The
+// interval test admits a prefix only when some append-only digit sequence
+// intersects the schema's integer range. Extreme bounds are checked on close.
+fn bounded_integer_prefix(text: &str, min: Option<f64>, max: Option<f64>) -> bool {
+    const LIMIT: f64 = 9_007_199_254_740_991.0;
+    if min.is_none() && max.is_none()
+        || min.is_some_and(|n| n.abs() > LIMIT)
+        || max.is_some_and(|n| n.abs() > LIMIT)
+    {
+        return true;
+    }
+    let lower = min.map_or(i64::MIN.into(), |v| v.ceil() as i128);
+    let upper = max.map_or(u64::MAX.into(), |v| v.floor() as i128);
+    if lower > upper {
+        return false;
+    }
+    let (digits, low, high) = if let Some(digits) = text.strip_prefix('-') {
+        (digits, (-upper).max(0), -lower)
+    } else {
+        (text, lower.max(0), upper)
+    };
+    if high < low {
+        return false;
+    }
+    if digits.is_empty() {
+        return true;
+    }
+    if digits == "0" {
+        return low == 0;
+    }
+    let Ok(mut start) = digits.parse::<i128>() else {
+        return false;
+    };
+    let mut end = start;
+    while start <= high {
+        if end >= low {
+            return true;
+        }
+        start *= 10;
+        end = end * 10 + 9;
+    }
+    false
+}
+
+impl Constraints {
+    fn property(&self, name: &str) -> &Schema {
+        self.properties.get(name).unwrap_or(&self.additional)
+    }
+}
+
+fn json_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) if a.is_f64() || b.is_f64() => {
+            a.as_f64() == b.as_f64()
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| json_equal(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, x)| b.get(key).is_some_and(|y| json_equal(x, y)))
+        }
+        _ => a == b,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    First,
+    Key,
+    Colon,
+    Value,
+    After,
+}
+
+impl Phase {
+    fn expects_value(self) -> bool {
+        matches!(self, Self::First | Self::Value)
+    }
+}
+
+#[derive(Clone)]
+enum Frame {
+    Object {
+        entries: Rc<Map<String, Value>>,
+        key: Option<String>,
+        phase: Phase,
+    },
+    Array {
+        entries: Rc<Vec<Value>>,
+        phase: Phase,
+    },
+}
+
+#[derive(Clone)]
+enum Lex {
+    Idle,
+    String(JsonString, bool),
+    Number(String, NumberState),
+    Literal(&'static [u8], usize),
+}
+
+impl Lex {
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NumberState {
+    Sign,
+    Zero,
+    Int,
+    Dot,
+    Fraction,
+    Exp,
+    ExpSign,
+    ExpDigits,
+}
+
+impl NumberState {
+    fn next(self, byte: u8) -> Option<Self> {
+        use NumberState::*;
+        Some(match (self, byte) {
+            (Sign, b'0') => Zero,
+            (Sign, b'1'..=b'9') | (Int, b'0'..=b'9') => Int,
+            (Zero | Int, b'.') => Dot,
+            (Dot | Fraction, b'0'..=b'9') => Fraction,
+            (Zero | Int | Fraction, b'e' | b'E') => Exp,
+            (Exp, b'+' | b'-') => ExpSign,
+            (Exp | ExpSign | ExpDigits, b'0'..=b'9') => ExpDigits,
+            _ => return None,
+        })
+    }
+
+    fn complete(self) -> bool {
+        matches!(
+            self,
+            Self::Zero | Self::Int | Self::Fraction | Self::ExpDigits
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringTail {
+    Normal,
+    Escape,
+    Hex { high: u16, value: u16, digits: u8 },
+    LowSlash(u16),
+    LowU(u16),
+    Utf8 { bytes: [u8; 4], len: u8, total: u8 },
+}
+
+#[derive(Clone)]
+struct JsonString {
+    text: Rc<String>,
+    len: usize,
+    tail: StringTail,
+}
+
+impl JsonString {
+    fn new() -> Self {
+        Self {
+            text: Rc::new(String::new()),
+            len: 0,
+            tail: StringTail::Normal,
+        }
+    }
+
+    fn append(&mut self, ch: char) {
+        Rc::make_mut(&mut self.text).push(ch);
+        self.len += 1;
+        self.tail = StringTail::Normal;
+    }
+
+    /// Returns true for a closing quote.
+    fn push(&mut self, byte: u8) -> Result<bool, ()> {
+        use StringTail::*;
+        match self.tail {
+            Normal => match byte {
+                b'"' => return Ok(true),
+                b'\\' => self.tail = Escape,
+                0..=31 => return Err(()),
+                32..=127 => self.append(char::from(byte)),
+                0xc2..=0xf4 => {
+                    let total = if byte < 0xe0 {
+                        2
+                    } else if byte < 0xf0 {
+                        3
+                    } else {
+                        4
+                    };
+                    self.tail = Utf8 {
+                        bytes: [byte, 0, 0, 0],
+                        len: 1,
+                        total,
+                    };
+                }
+                _ => return Err(()),
+            },
+            Utf8 {
+                mut bytes,
+                len,
+                total,
+            } => {
+                bytes[usize::from(len)] = byte;
+                let len = len + 1;
+                match std::str::from_utf8(&bytes[..usize::from(len)]) {
+                    Ok(s) if len == total => self.append(s.chars().next().ok_or(())?),
+                    Err(e) if len < total && e.error_len().is_none() => {
+                        self.tail = Utf8 { bytes, len, total }
+                    }
+                    _ => return Err(()),
+                }
+            }
+            Escape => match byte {
+                b'"' | b'\\' | b'/' => self.append(char::from(byte)),
+                b'b' => self.append('\u{0008}'),
+                b'f' => self.append('\u{000c}'),
+                b'n' => self.append('\n'),
+                b'r' => self.append('\r'),
+                b't' => self.append('\t'),
+                b'u' => {
+                    self.tail = Hex {
+                        high: 0,
+                        value: 0,
+                        digits: 0,
+                    }
+                }
+                _ => return Err(()),
+            },
+            Hex {
+                high,
+                value,
+                digits,
+            } => {
+                let nibble = char::from(byte).to_digit(16).ok_or(())? as u16;
+                let value = value * 16 + nibble;
+                let digits = digits + 1;
+                if digits < 4 {
+                    self.tail = Hex {
+                        high,
+                        value,
+                        digits,
+                    };
+                } else if high != 0 {
+                    if !(0xdc00..=0xdfff).contains(&value) {
+                        return Err(());
+                    }
+                    let scalar =
+                        0x10000 + (u32::from(high - 0xd800) << 10) + u32::from(value - 0xdc00);
+                    self.append(char::from_u32(scalar).ok_or(())?);
+                } else if (0xd800..=0xdbff).contains(&value) {
+                    self.tail = LowSlash(value);
+                } else {
+                    self.append(char::from_u32(u32::from(value)).ok_or(())?);
+                }
+            }
+            LowSlash(high) if byte == b'\\' => self.tail = LowU(high),
+            LowU(high) if byte == b'u' => {
+                self.tail = Hex {
+                    high,
+                    value: 0,
+                    digits: 0,
+                }
+            }
+            _ => return Err(()),
+        }
+        Ok(false)
+    }
+
+    fn is_prefix_of(&self, target: &str) -> bool {
+        let Some(rest) = target.strip_prefix(self.text.as_str()) else {
+            return false;
+        };
+        if self.tail == StringTail::Normal {
+            return true;
+        }
+        let Some(next) = rest.chars().next() else {
+            return false;
+        };
+        let mut utf8 = [0; 4];
+        let mut utf16 = [0; 2];
+        let code_units = next.encode_utf16(&mut utf16);
+        match self.tail {
+            StringTail::Normal => true,
+            StringTail::Utf8 { bytes, len, .. } => next
+                .encode_utf8(&mut utf8)
+                .as_bytes()
+                .starts_with(&bytes[..len as usize]),
+            StringTail::Escape => true,
+            StringTail::Hex {
+                high,
+                value,
+                digits,
+            } => {
+                let unit = if high == 0 {
+                    code_units[0]
+                } else if code_units.len() == 2 && code_units[0] == high {
+                    code_units[1]
+                } else {
+                    return false;
+                };
+                u32::from(unit) >> (4 * (4 - digits)) == u32::from(value)
+            }
+            StringTail::LowSlash(high) | StringTail::LowU(high) => {
+                code_units.len() == 2 && code_units[0] == high
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct JsonState<'a> {
+    schema: &'a Schema,
+    frames: Vec<Frame>,
+    lex: Lex,
+    root: Option<Rc<Value>>,
+}
+
+impl<'a> JsonState<'a> {
+    pub fn new(schema: &'a Schema) -> Self {
+        Self {
+            schema,
+            frames: Vec::new(),
+            lex: Lex::Idle,
+            root: None,
+        }
+    }
+
+    pub fn complete(&self) -> bool {
+        self.root.is_some()
+    }
+
+    pub fn can_finish(&self) -> bool {
+        if self.complete() {
+            return true;
+        }
+        matches!(&self.lex, Lex::Number(text, state) if self.frames.is_empty()
+            && state.complete()
+            && serde_json::from_str::<Value>(text).is_ok_and(|value| self.schema.matches(&value)))
+    }
+
+    fn viable(&self) -> bool {
+        if let Some(value) = &self.root {
+            return self.schema.matches(value);
+        }
+        self.schema.viable(self, 0)
+    }
+
+    pub fn advance(&self, bytes: &[u8]) -> Option<Self> {
+        let mut next = self.clone();
+        for &byte in bytes {
+            next.push(byte).ok()?;
+        }
+        next.viable().then_some(next)
+    }
+
+    fn matches_prefix(&self, value: &Value, at: usize) -> bool {
+        match self.frames.get(at) {
+            Some(Frame::Object {
+                entries,
+                key,
+                phase,
+            }) => {
+                let Some(want) = value.as_object() else {
+                    return false;
+                };
+                if !entries
+                    .iter()
+                    .all(|(name, v)| want.get(name).is_some_and(|w| json_equal(w, v)))
+                {
+                    return false;
+                }
+                if let Some(key) = key {
+                    return want
+                        .get(key)
+                        .is_some_and(|child| self.matches_prefix(child, at + 1));
+                }
+                match &self.lex {
+                    Lex::String(s, true) if at + 1 == self.frames.len() => want
+                        .keys()
+                        .any(|key| !entries.contains_key(key) && s.is_prefix_of(key)),
+                    _ => *phase != Phase::Key || entries.len() < want.len(),
+                }
+            }
+            Some(Frame::Array { entries, phase }) => {
+                let Some(want) = value.as_array() else {
+                    return false;
+                };
+                if entries.len() > want.len()
+                    || !entries.iter().zip(want).all(|(v, w)| json_equal(v, w))
+                {
+                    return false;
+                }
+                if *phase == Phase::Value || at + 1 < self.frames.len() || !self.lex.is_idle() {
+                    return want
+                        .get(entries.len())
+                        .is_some_and(|child| self.matches_prefix(child, at + 1));
+                }
+                true
+            }
+            None => match &self.lex {
+                Lex::String(s, false) => value.as_str().is_some_and(|want| s.is_prefix_of(want)),
+                Lex::Number(text, _) => {
+                    value.is_number()
+                        && (value.to_string().starts_with(text)
+                            || serde_json::from_str::<Value>(text)
+                                .is_ok_and(|got| json_equal(&got, value)))
+                }
+                Lex::Literal(text, _) => match value {
+                    Value::Null => *text == b"null",
+                    Value::Bool(true) => *text == b"true",
+                    Value::Bool(false) => *text == b"false",
+                    _ => false,
+                },
+                _ => true,
+            },
+        }
+    }
+
+    fn push(&mut self, byte: u8) -> Result<(), ()> {
+        match &mut self.lex {
+            Lex::String(s, key) => {
+                if s.push(byte)? {
+                    let text = std::mem::take(Rc::make_mut(&mut s.text));
+                    let is_key = *key;
+                    self.lex = Lex::Idle;
+                    if is_key {
+                        let Some(Frame::Object {
+                            entries,
+                            key,
+                            phase,
+                        }) = self.frames.last_mut()
+                        else {
+                            return Err(());
+                        };
+                        if entries.contains_key(&text) {
+                            return Err(());
+                        }
+                        *key = Some(text);
+                        *phase = Phase::Colon;
+                    } else {
+                        self.value(Value::String(text))?;
+                    }
+                }
+                return Ok(());
+            }
+            Lex::Number(text, state) => {
+                if let Some(next) = state.next(byte) {
+                    text.push(char::from(byte));
+                    *state = next;
+                    return Ok(());
+                }
+                if !state.complete()
+                    || !matches!(byte, b',' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    return Err(());
+                }
+                let value = serde_json::from_str(text).map_err(|_| ())?;
+                self.lex = Lex::Idle;
+                self.value(value)?;
+            }
+            Lex::Literal(text, pos) => {
+                if text[*pos] != byte {
+                    return Err(());
+                }
+                *pos += 1;
+                if *pos == text.len() {
+                    let value = if *text == b"null" {
+                        Value::Null
+                    } else {
+                        Value::Bool(*text == b"true")
+                    };
+                    self.lex = Lex::Idle;
+                    self.value(value)?;
+                }
+                return Ok(());
+            }
+            Lex::Idle => {}
+        }
+
+        if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+            return Ok(());
+        }
+        match self.frames.last_mut() {
+            Some(Frame::Object { phase, .. }) => match (*phase, byte) {
+                (Phase::First | Phase::After, b'}') => self.close(),
+                (Phase::After, b',') => {
+                    *phase = Phase::Key;
+                    Ok(())
+                }
+                (Phase::First | Phase::Key, b'"') => {
+                    self.lex = Lex::String(JsonString::new(), true);
+                    Ok(())
+                }
+                (Phase::Colon, b':') => {
+                    *phase = Phase::Value;
+                    Ok(())
+                }
+                (Phase::Value, _) => self.start_value(byte),
+                _ => Err(()),
+            },
+            Some(Frame::Array { phase, .. }) => match (*phase, byte) {
+                (Phase::First | Phase::After, b']') => self.close(),
+                (Phase::After, b',') => {
+                    *phase = Phase::Value;
+                    Ok(())
+                }
+                (Phase::First | Phase::Value, _) => {
+                    *phase = Phase::Value;
+                    self.start_value(byte)
+                }
+                _ => Err(()),
+            },
+            None if self.root.is_none() => self.start_value(byte),
+            None => Err(()),
+        }
+    }
+
+    fn start_value(&mut self, byte: u8) -> Result<(), ()> {
+        if self.frames.len() >= MAX_DEPTH {
+            return Err(());
+        }
+        match byte {
+            b'{' => self.frames.push(Frame::Object {
+                entries: Rc::default(),
+                key: None,
+                phase: Phase::First,
+            }),
+            b'[' => self.frames.push(Frame::Array {
+                entries: Rc::default(),
+                phase: Phase::First,
+            }),
+            b'"' => self.lex = Lex::String(JsonString::new(), false),
+            b't' => self.lex = Lex::Literal(b"true", 1),
+            b'f' => self.lex = Lex::Literal(b"false", 1),
+            b'n' => self.lex = Lex::Literal(b"null", 1),
+            b'-' => self.lex = Lex::Number("-".into(), NumberState::Sign),
+            b'0' => self.lex = Lex::Number("0".into(), NumberState::Zero),
+            b'1'..=b'9' => self.lex = Lex::Number(char::from(byte).to_string(), NumberState::Int),
+            _ => return Err(()),
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), ()> {
+        match self.frames.pop().ok_or(())? {
+            Frame::Object { entries, .. } => {
+                self.value(Value::Object(Rc::unwrap_or_clone(entries)))
+            }
+            Frame::Array { entries, .. } => self.value(Value::Array(Rc::unwrap_or_clone(entries))),
+        }
+    }
+
+    fn value(&mut self, value: Value) -> Result<(), ()> {
+        match self.frames.last_mut() {
+            Some(Frame::Object {
+                entries,
+                key,
+                phase,
+            }) if *phase == Phase::Value => {
+                Rc::make_mut(entries).insert(key.take().ok_or(())?, value);
+                *phase = Phase::After;
+            }
+            Some(Frame::Array { entries, phase }) if *phase == Phase::Value => {
+                Rc::make_mut(entries).push(value);
+                *phase = Phase::After;
+            }
+            None if self.root.is_none() => self.root = Some(Rc::new(value)),
+            _ => return Err(()),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct TrieNode {
+    children: Vec<(u8, usize)>,
+    tokens: Vec<u32>,
+}
+
+struct TokenTrie(Vec<TrieNode>);
+
+impl TokenTrie {
+    fn new() -> Self {
+        Self(vec![TrieNode::default()])
+    }
+
+    fn insert(&mut self, bytes: &[u8], token: u32) {
+        let mut index = 0;
+        for &byte in bytes {
+            index = match self.0[index]
+                .children
+                .binary_search_by_key(&byte, |&(key, _)| key)
+            {
+                Ok(i) => self.0[index].children[i].1,
+                Err(i) => {
+                    let child = self.0.len();
+                    self.0.push(TrieNode::default());
+                    self.0[index].children.insert(i, (byte, child));
+                    child
+                }
+            };
+        }
+        self.0[index].tokens.push(token);
+    }
+
+    fn allow(&self, index: usize, state: &JsonState<'_>, logits: &[f32], masked: &mut [f32]) {
+        let node = &self.0[index];
+        if !node.tokens.is_empty() && state.viable() {
+            for &token in &node.tokens {
+                let token = token as usize;
+                if token < masked.len() {
+                    masked[token] = logits[token];
+                }
+            }
+        }
+        for &(byte, child) in &node.children {
+            let mut next = state.clone();
+            // Check viability at complete token boundaries. Some partial numbers
+            // can only be evaluated once their last byte is known.
+            if next.push(byte).is_ok() {
+                self.allow(child, &next, logits, masked);
+            }
+        }
+    }
+}
+
+/// Raw pieces of a ByteLevel BPE vocabulary. Decoding a single token through the
+/// tokenizer would replace partial UTF-8 sequences and lose their original bytes.
+pub struct TokenVocabulary {
+    pieces: Vec<Option<Box<[u8]>>>,
+    plain_ids: Vec<u32>,
+    plain: TokenTrie,
+    syntax: TokenTrie,
+}
+
+impl TokenVocabulary {
+    pub fn from_dir(dir: &Path) -> Result<Self, String> {
+        let file = std::fs::File::open(dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
+        let json =
+            serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
+        Self::from_json(&json)
+    }
+
+    fn from_json(json: &Value) -> Result<Self, String> {
+        if json["decoder"]["type"] != "ByteLevel" || json["model"]["type"] != "BPE" {
+            return Err("structured decoding requires a ByteLevel BPE tokenizer".into());
+        }
+        let vocab = json["model"]["vocab"]
+            .as_object()
+            .ok_or("missing tokenizer vocabulary")?;
+        let ids = |value: &Value| {
+            value
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or("invalid tokenizer vocabulary id")
+        };
+        let mut added = BTreeMap::new();
+        if let Some(tokens) = json["added_tokens"].as_array() {
+            for token in tokens {
+                let id = ids(&token["id"])?;
+                let entry = if token["special"] == true {
+                    None
+                } else {
+                    Some(
+                        token["content"]
+                            .as_str()
+                            .ok_or("missing added token content")?,
+                    )
+                };
+                added.insert(id, entry);
+            }
+        }
+        let mut pieces = Vec::new();
+        let mut next = 256;
+        let alphabet: BTreeMap<char, u8> = (0..=255u8)
+            .map(|byte| {
+                let code = if matches!(byte, 33..=126 | 161..=172 | 174..=255) {
+                    u32::from(byte)
+                } else {
+                    let code = next;
+                    next += 1;
+                    code
+                };
+                (char::from_u32(code).unwrap(), byte)
+            })
+            .collect();
+        let mut insert = |id: u32, bytes: Vec<u8>| -> Result<(), String> {
+            let id = id as usize;
+            if id >= vocab.len() + added.len() + 4096 {
+                return Err("tokenizer vocabulary id is out of range".into());
+            }
+            if id >= pieces.len() {
+                pieces.resize_with(id + 1, || None);
+            }
+            if !bytes.is_empty() {
+                pieces[id] = Some(bytes.into_boxed_slice());
+            }
+            Ok(())
+        };
+        for (piece, id) in vocab {
+            let id = ids(id)?;
+            if added.contains_key(&id) {
+                continue;
+            }
+            let bytes = piece
+                .chars()
+                .map(|c| {
+                    alphabet
+                        .get(&c)
+                        .copied()
+                        .ok_or("invalid ByteLevel character")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            insert(id, bytes)?;
+        }
+        for (&id, &text) in &added {
+            if let Some(text) = text {
+                let bytes = text
+                    .chars()
+                    .map(|c| alphabet.get(&c).copied())
+                    .collect::<Option<Vec<_>>>()
+                    .unwrap_or_else(|| text.as_bytes().to_vec());
+                insert(id, bytes)?;
+            }
+        }
+        Ok(Self::new(pieces))
+    }
+
+    fn new(pieces: Vec<Option<Box<[u8]>>>) -> Self {
+        let mut plain_ids = Vec::new();
+        let mut plain = TokenTrie::new();
+        let mut syntax = TokenTrie::new();
+        for (id, token) in pieces.iter().enumerate() {
+            if let Some(piece) = token {
+                let id = id as u32;
+                if std::str::from_utf8(piece).is_ok()
+                    && piece.iter().all(|b| !matches!(b, 0..=31 | b'"' | b'\\'))
+                {
+                    plain_ids.push(id);
+                    plain.insert(piece, id);
+                } else {
+                    syntax.insert(piece, id);
+                }
+            }
+        }
+        Self {
+            pieces,
+            plain_ids,
+            plain,
+            syntax,
+        }
+    }
+
+    fn piece(&self, token: u32) -> Option<&[u8]> {
+        self.pieces.get(token as usize)?.as_deref()
+    }
+
+    fn mask(&self, state: &JsonState<'_>, logits: &[f32], masked: &mut [f32]) {
+        if state.unrestricted_string() {
+            for &token in &self.plain_ids {
+                let token = token as usize;
+                if token < masked.len() {
+                    masked[token] = logits[token];
+                }
+            }
+        } else {
+            self.plain.allow(0, state, logits, masked);
+        }
+        self.syntax.allow(0, state, logits, masked);
+    }
+}
+
+impl JsonState<'_> {
+    fn unrestricted_string(&self) -> bool {
+        matches!(&self.lex, Lex::String(s, false) if s.tail == StringTail::Normal)
+            && self.schema.permits_string_extension(self, 0)
+    }
+}
+
+impl Schema {
+    fn permits_string_extension(&self, state: &JsonState<'_>, at: usize) -> bool {
+        let r = match self {
+            Schema::Any => return true,
+            Schema::Never => return false,
+            Schema::Constraints(r) => r,
+        };
+        if r.constant.is_some()
+            || r.choices.is_some()
+            || !r.any_of.is_empty()
+            || !r.one_of.is_empty()
+        {
+            return false;
+        }
+        match state.frames.get(at) {
+            Some(Frame::Object {
+                key: Some(name), ..
+            }) => r.property(name).permits_string_extension(state, at + 1),
+            Some(Frame::Array { .. }) => r.items.permits_string_extension(state, at + 1),
+            Some(_) => false,
+            None => r.max_length.is_none(),
+        }
+    }
+}
+
+use crate::sampling::{logits_to_probs, sample_from_probs, Rng, SamplingParams};
+
+pub enum StructuredEvent {
+    Reasoning(String),
+    Content(String),
+    Boundary,
+    End,
+}
+
+/// Sampling state is scoped to a single completion, including its reasoning span.
+pub struct StructuredSampler<'a> {
+    state: JsonState<'a>,
+    vocabulary: &'a TokenVocabulary,
+    boundary: Option<u32>,
+    reasoning_controls: &'a [u32],
+    stop_ids: &'a [u32],
+    pending: Vec<u8>,
+    masked: Vec<f32>,
+    rng: Rng,
+}
+
+impl<'a> StructuredSampler<'a> {
+    pub fn new(
+        schema: &'a Schema,
+        vocabulary: &'a TokenVocabulary,
+        boundary: Option<u32>,
+        reasoning_controls: &'a [u32],
+        stop_ids: &'a [u32],
+        seed: Option<u64>,
+    ) -> Self {
+        Self {
+            state: JsonState::new(schema),
+            vocabulary,
+            boundary,
+            reasoning_controls,
+            stop_ids,
+            pending: Vec::new(),
+            masked: Vec::new(),
+            rng: Rng::from_seed(seed),
+        }
+    }
+
+    pub fn complete(&self) -> bool {
+        self.boundary.is_none() && self.state.can_finish()
+    }
+
+    pub fn closed(&self) -> bool {
+        self.state.complete()
+    }
+
+    pub fn next(
+        &mut self,
+        logits: &[f32],
+        vocab_size: usize,
+        params: &SamplingParams,
+    ) -> Result<u32, String> {
+        let logits = &logits[..logits.len().min(vocab_size)];
+        let free_string = self.boundary.is_none() && self.state.unrestricted_string();
+        let can_finish = self.boundary.is_none() && self.state.can_finish();
+        let accepts = |token: u32| {
+            if let Some(boundary) = self.boundary {
+                token == boundary
+                    || self.reasoning_controls.contains(&token)
+                    || (!self.stop_ids.contains(&token) && self.vocabulary.piece(token).is_some())
+            } else if self.stop_ids.contains(&token) {
+                can_finish
+            } else {
+                self.vocabulary.piece(token).is_some_and(|bytes| {
+                    (free_string && self.vocabulary.is_plain(token))
+                        || self.state.advance(bytes).is_some()
+                })
+            }
+        };
+        let no_candidate = || "no finite logits satisfy the structured output grammar".to_string();
+        if params.is_greedy() {
+            // Equivalent to argmax after masking. Lower-scoring tokens cannot win,
+            // so only evaluate a transition when it can change the argmax.
+            let mut best = None::<(u32, f32)>;
+            for (token, &score) in logits.iter().enumerate() {
+                if score.is_finite()
+                    && best.is_none_or(|(_, high)| score > high)
+                    && accepts(token as u32)
+                {
+                    best = Some((token as u32, score));
+                }
+            }
+            return best.map(|(token, _)| token).ok_or_else(no_candidate);
+        }
+
+        self.masked.resize(logits.len(), f32::NEG_INFINITY);
+        self.masked.fill(f32::NEG_INFINITY);
+        if self.boundary.is_some() {
+            for (token, &score) in logits.iter().enumerate() {
+                if accepts(token as u32) {
+                    self.masked[token] = score;
+                }
+            }
+        } else {
+            self.vocabulary.mask(&self.state, logits, &mut self.masked);
+            for &id in self.stop_ids {
+                if let Some(mask) = self.masked.get_mut(id as usize) {
+                    *mask = if can_finish {
+                        logits[id as usize]
+                    } else {
+                        f32::NEG_INFINITY
+                    };
+                }
+            }
+        }
+        if !self.masked.iter().any(|score| score.is_finite()) {
+            return Err(no_candidate());
+        }
+        let probs = logits_to_probs(
+            &self.masked,
+            self.masked.len(),
+            params.temperature,
+            params.top_p,
+        );
+        Ok(sample_from_probs(&probs, &mut self.rng))
+    }
+
+    pub fn accept(&mut self, token: u32) -> Result<StructuredEvent, String> {
+        if let Some(boundary) = self.boundary {
+            if token == boundary {
+                self.boundary = None;
+                self.pending.clear();
+                return Ok(StructuredEvent::Boundary);
+            }
+            if self.reasoning_controls.contains(&token) {
+                return Ok(StructuredEvent::Boundary);
+            }
+            let bytes = self
+                .vocabulary
+                .piece(token)
+                .ok_or("missing reasoning token bytes")?;
+            return Ok(StructuredEvent::Reasoning(self.decode_chunk(bytes, true)?));
+        }
+        if self.stop_ids.contains(&token) && self.state.can_finish() {
+            return Ok(StructuredEvent::End);
+        }
+        let bytes = self
+            .vocabulary
+            .piece(token)
+            .ok_or("missing structured token bytes")?;
+        self.state = self
+            .state
+            .advance(bytes)
+            .ok_or("sampled token violates structured output grammar")?;
+        Ok(StructuredEvent::Content(self.decode_chunk(bytes, false)?))
+    }
+
+    fn decode_chunk(&mut self, bytes: &[u8], reasoning: bool) -> Result<String, String> {
+        self.pending.extend_from_slice(bytes);
+        let prefix = match std::str::from_utf8(&self.pending) {
+            Ok(text) => {
+                let text = text.to_owned();
+                self.pending.clear();
+                return Ok(text);
+            }
+            Err(err) if err.error_len().is_none() => err.valid_up_to(),
+            Err(_) if reasoning => {
+                let text = String::from_utf8_lossy(&self.pending).into_owned();
+                self.pending.clear();
+                return Ok(text);
+            }
+            Err(_) => return Err("structured token produced invalid UTF-8".into()),
+        };
+        let text = std::str::from_utf8(&self.pending[..prefix])
+            .map_err(|e| e.to_string())?
+            .to_owned();
+        self.pending.drain(..prefix);
+        Ok(text)
+    }
+}
+
+impl TokenVocabulary {
+    fn is_plain(&self, id: u32) -> bool {
+        self.plain_ids.binary_search(&id).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn feed<'a>(schema: &'a Schema, pieces: &[&[u8]]) -> Option<JsonState<'a>> {
+        pieces
+            .iter()
+            .try_fold(JsonState::new(schema), |state, piece| state.advance(piece))
+    }
+
+    #[test]
+    fn json_object_transitions_and_incomplete_numbers() {
+        let schema = Schema::object();
+        let state = feed(
+            &schema,
+            &[
+                b" \n{",
+                b"\"x\": [-",
+                b"1.",
+                b"25e",
+                b"+3",
+                b",tr",
+                b"ue,{}",
+                b"]} ",
+            ],
+        )
+        .unwrap();
+        assert!(state.complete());
+        assert!(state.advance(b"\r\n").is_some());
+        assert!(state.advance(b"false").is_none());
+        for malformed in [
+            "[{}]",
+            "{\"x\":01}",
+            "{\"x\":1e}",
+            "{\"x\":true,}",
+            "{\"x\":[0,]}",
+            "{\"x\":false,\"x\":true}",
+            "{\"x\":NaN}",
+            "{\"x\":1 2}",
+            "{\"x\":\x01}",
+        ] {
+            assert!(
+                feed(&schema, &[malformed.as_bytes()]).is_none(),
+                "{malformed}"
+            );
+        }
+        let int = Schema::compile(&json!({"type":"integer","minimum":10,"maximum":15})).unwrap();
+        assert!(!feed(&int, &[b"1"]).unwrap().can_finish());
+        assert!(feed(&int, &[b"1", b"2"]).unwrap().can_finish());
+        assert!(feed(&int, &[b"12.5"]).is_none());
+        assert!(feed(&int, &[b"0"]).is_none());
+        assert!(feed(&int, &[b"16"]).is_none());
+        assert!(feed(&int, &[b"-"]).is_none());
+    }
+
+    #[test]
+    fn nested_constraints_prune_keys_types_and_closing_delimiters() {
+        let schema = Schema::compile(&json!({
+            "type":"object", "required":["answers"], "additionalProperties":false,
+            "properties": {
+                "answers": {"type":"array","items":{"type":"object","properties":{
+                    "color":{"enum":["red","blue"]},
+                    "rank":{"type":"integer","minimum":1,"maximum":3}
+                },"required":["color","rank"],"additionalProperties":false}},
+                "note":{"type":["string","null"],"minLength":1,"maxLength":2}
+            }
+        }))
+        .unwrap();
+        let start = feed(&schema, &[br#"{"answers":[{"#]).unwrap();
+        for malformed in [
+            br#""other"#.as_slice(),
+            br#""color":"g"#,
+            br#""rank":"x"#,
+            br#""rank":4}"#,
+            br#""color":"red"}"#,
+        ] {
+            assert!(start.advance(malformed).is_none(), "{malformed:?}");
+        }
+        let complete = start
+            .advance(r#""rank":2,"color":"red"}],"note":"é🍌"}"#.as_bytes())
+            .unwrap();
+        assert!(complete.complete());
+        assert!(feed(&schema, &[br#"{"answers":[],"note":""}"#]).is_none());
+        assert!(feed(&schema, &[br#"{"answers":[],"note":null}"#])
+            .unwrap()
+            .complete());
+        assert!(feed(&schema, &[br#"{"answers":[],"note":"abc"#]).is_none());
+        assert!(feed(&schema, &[br#"{"answers":[],"note":"ab\u"#]).is_none());
+        let extras =
+            Schema::compile(&json!({"type":"object","additionalProperties":{"type":"boolean"}}))
+                .unwrap();
+        assert!(feed(&extras, &[br#"{"extra":"#, b"false}"])
+            .unwrap()
+            .complete());
+        assert!(feed(&extras, &[br#"{"extra":1"#]).is_none());
+    }
+
+    #[test]
+    fn literals_unions_and_numeric_keyword_errors() {
+        let schema = Schema::compile(&json!({
+            "type": "object",
+            "anyOf": [{"required":["a"]}, {"required":["b"]}],
+            "oneOf": [{"properties":{"a":{"const":12}},"required":["a"]},
+                      {"properties":{"b":{"const":[true, "yes"]}},"required":["b"]}]
+        }))
+        .unwrap();
+        assert!(feed(&schema, &[br#"{"a":"#, b"1", b"2}"])
+            .unwrap()
+            .complete());
+        assert!(feed(&schema, &[br#"{"b":[tru"#, br#"e,"ye"#, br#"s"]}"#])
+            .unwrap()
+            .complete());
+        assert!(feed(&schema, &[br#"{"a":3}"#]).is_none());
+        let constant = Schema::compile(&json!({"const":12})).unwrap();
+        assert!(feed(&constant, &[b"3"]).is_none());
+        assert!(feed(&schema, &[br#"{"a":12,"b":[true,"yes"]}"#]).is_none());
+        assert!(feed(&schema, &[b"{}"]).is_none());
+        for malformed in [
+            json!({"$ref":"#/$defs/x"}),
+            json!({"items":[]}),
+            json!({"type":[]}),
+            json!({"type":"date"}),
+            json!({"required":["x","x"]}),
+            json!({"required":[1]}),
+            json!({"additionalProperties":1}),
+            json!({"anyOf":[]}),
+            json!({"oneOf":[42]}),
+            json!({"minLength":-1}),
+            json!({"maxLength":1,"minLength":2}),
+            json!({"minimum":"1"}),
+            json!({"minimum":3,"maximum":2}),
+            json!({"enum":[]}),
+        ] {
+            assert!(Schema::compile(&malformed).is_err(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn unicode_and_surrogate_pairs_work_across_token_boundaries() {
+        let schema = Schema::compile(&json!({"const":"🍌"})).unwrap();
+        assert!(
+            feed(&schema, &[b"\"", &[0xf0, 0x9f], &[0x8d], &[0x8c, b'"']])
+                .unwrap()
+                .complete()
+        );
+        assert!(feed(&schema, &[br#""\uD8"#, br#"3C\"#, br#"uDF4C""#])
+            .unwrap()
+            .complete());
+        assert!(feed(&schema, &[br#""\uD83C\uDF4D""#]).is_none());
+        assert!(feed(&schema, &[b"\"", &[0xf0, 0x80]]).is_none());
+        assert!(feed(&schema, &[br#""\uDFFF""#]).is_none());
+        assert!(feed(&schema, &[br#""\uD83C""#]).is_none());
+    }
+
+    fn vocabulary(pieces: &[&[u8]]) -> TokenVocabulary {
+        TokenVocabulary::new(
+            pieces
+                .iter()
+                .map(|piece| (!piece.is_empty()).then(|| Box::<[u8]>::from(*piece)))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn token_mask_and_greedy_share_grammar() {
+        let schema = Schema::compile(&json!({"properties":{"a":{"const":true}},"required":["a"],"additionalProperties":false})).unwrap();
+        let vocab = vocabulary(&[
+            b"no",
+            br#"{"a":"#,
+            b"true}",
+            b"false}",
+            b"",
+            b"{",
+            b" ",
+            b"0",
+            b"{}",
+        ]);
+        let mut sampler = StructuredSampler::new(&schema, &vocab, None, &[], &[4], Some(11));
+        let scores = [20.0, 1.0, 2.0, 30.0, 100.0, -20.0, -21.0, -30.0, 22.0];
+        let sampling = SamplingParams {
+            temperature: 0.7,
+            top_p: 0.01,
+            ..Default::default()
+        };
+        assert_eq!(sampler.next(&scores, scores.len(), &sampling).unwrap(), 1);
+        assert_eq!(
+            sampler
+                .next(&scores, scores.len(), &SamplingParams::default())
+                .unwrap(),
+            1
+        );
+        assert!(
+            matches!(sampler.accept(1).unwrap(), StructuredEvent::Content(s) if s == r#"{"a":"#)
+        );
+        assert_eq!(sampler.next(&scores, scores.len(), &sampling).unwrap(), 2);
+        assert!(matches!(sampler.accept(2).unwrap(), StructuredEvent::Content(s) if s == "true}"));
+        assert!(sampler.closed());
+        assert!(matches!(sampler.accept(4).unwrap(), StructuredEvent::End));
+    }
+
+    #[test]
+    fn reasoning_does_not_consume_json_state_and_utf8_is_streamed_once() {
+        let schema = Schema::object();
+        let vocab = vocabulary(&[
+            b"think",
+            b"",
+            br#"{"q":""#,
+            &[0xf0, 0x9f],
+            &[0x8d, 0x8c, b'"', b'}'],
+            b"",
+        ]);
+        let mut sampler = StructuredSampler::new(&schema, &vocab, Some(1), &[], &[5], None);
+        let sampling = SamplingParams::default();
+        assert_eq!(
+            sampler
+                .next(&[4.0, 3.0, 2.0, 1.0, 0.0, 5.0], 6, &sampling)
+                .unwrap(),
+            0
+        );
+        assert!(
+            matches!(sampler.accept(0).unwrap(), StructuredEvent::Reasoning(s) if s == "think")
+        );
+        assert!(matches!(
+            sampler.accept(1).unwrap(),
+            StructuredEvent::Boundary
+        ));
+        assert_eq!(
+            sampler
+                .next(&[4.0, 3.0, 2.0, 1.0, 0.0, 5.0], 6, &sampling)
+                .unwrap(),
+            2
+        );
+        assert!(
+            matches!(sampler.accept(2).unwrap(), StructuredEvent::Content(s) if s == "{\"q\":\"")
+        );
+        assert!(matches!(sampler.accept(3).unwrap(), StructuredEvent::Content(s) if s.is_empty()));
+        assert!(matches!(sampler.accept(4).unwrap(), StructuredEvent::Content(s) if s == "🍌\"}"));
+        assert!(sampler.complete());
+    }
+
+    #[test]
+    fn bytelevel_vocabulary_keeps_raw_bytes_excludes_special_tokens() {
+        let vocab = TokenVocabulary::from_json(&json!({
+            "decoder":{"type":"ByteLevel"}, "model":{"type":"BPE","vocab":{"Ġ{":0,"Ã":1,"©":2,"<end>":3}},
+            "added_tokens":[{"id":3,"content":"<end>","special":true}]
+        })).unwrap();
+        assert_eq!(vocab.piece(0), Some(b" {".as_slice()));
+        assert_eq!(vocab.piece(1), Some([0xc3].as_slice()));
+        assert_eq!(vocab.piece(2), Some([0xa9].as_slice()));
+        assert_eq!(vocab.piece(3), None);
+    }
+}

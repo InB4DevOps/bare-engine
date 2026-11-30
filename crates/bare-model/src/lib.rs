@@ -8,6 +8,7 @@ pub mod prefix_cache;
 pub mod qwen3_moe;
 pub mod safetensors;
 pub mod sampling;
+pub mod structured;
 pub mod tokenizer;
 pub mod vision;
 pub mod weights;
