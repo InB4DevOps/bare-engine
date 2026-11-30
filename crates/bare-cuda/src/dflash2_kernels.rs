@@ -1,0 +1,446 @@
+use std::ffi::c_void;
+
+use crate::{CudaError, CudaModule, CudaStream};
+
+pub const DFLASH2_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dflash2.cubin"));
+
+pub struct Dflash2Kernels {
+    _module: CudaModule,
+    dyn_conv: *mut c_void,
+    topk16_stage1: *mut c_void,
+    topk16_stage2: *mut c_void,
+    select_step: *mut c_void,
+    mask_embed_fill: *mut c_void,
+}
+
+unsafe impl Send for Dflash2Kernels {}
+unsafe impl Sync for Dflash2Kernels {}
+
+fn launch_raw(
+    func: *mut c_void,
+    grid: (u32, u32, u32),
+    block: (u32, u32, u32),
+    stream: &CudaStream,
+    params: &mut [*mut c_void],
+) -> Result<(), CudaError> {
+    let code = unsafe {
+        crate::ffi::cuLaunchKernel(
+            func,
+            grid.0,
+            grid.1,
+            grid.2,
+            block.0,
+            block.1,
+            block.2,
+            0,
+            stream.raw(),
+            params.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    if code == crate::ffi::CUDA_SUCCESS {
+        Ok(())
+    } else {
+        Err(CudaError {
+            code,
+            name: format!("CUresult({code})"),
+            message: String::from("dflash2 kernel launch failed"),
+            op: "cuLaunchKernel",
+        })
+    }
+}
+
+impl Dflash2Kernels {
+    pub fn load() -> Result<Self, CudaError> {
+        let module = CudaModule::from_cubin(DFLASH2_CUBIN)?;
+        let get = |name: &str| module.function(name).map(|f| f.raw());
+        Ok(Self {
+            dyn_conv: get("dflash2_dyn_conv_bf16")?,
+            topk16_stage1: get("dflash2_topk16_stage1_f32")?,
+            topk16_stage2: get("dflash2_topk16_stage2_f32")?,
+            select_step: get("dflash2_select_step_f32")?,
+            mask_embed_fill: get("dflash2_mask_embed_fill_bf16")?,
+            _module: module,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dyn_conv(
+        &self,
+        stream: &CudaStream,
+        mut out: u64,
+        mut x: u64,
+        mut base_kernel: u64,
+        mut delta_w: u64,
+        mut n: i32,
+        mut d: i32,
+        mut g: i32,
+        mut group_size: i32,
+        mut stage: i32,
+    ) -> Result<(), CudaError> {
+        if n <= 0 || d <= 0 {
+            return Ok(());
+        }
+        let gx = (d as u32).div_ceil(256);
+        let gy = n as u32;
+        let mut p = [
+            &mut out as *mut _ as *mut c_void,
+            &mut x as *mut _ as *mut c_void,
+            &mut base_kernel as *mut _ as *mut c_void,
+            &mut delta_w as *mut _ as *mut c_void,
+            &mut n as *mut _ as *mut c_void,
+            &mut d as *mut _ as *mut c_void,
+            &mut g as *mut _ as *mut c_void,
+            &mut group_size as *mut _ as *mut c_void,
+            &mut stage as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.dyn_conv, (gx, gy, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn topk16(
+        &self,
+        stream: &CudaStream,
+        mut top_vals: u64,
+        mut top_ids: u64,
+        mut stage1_vals: u64,
+        mut stage1_ids: u64,
+        mut logits: u64,
+        rows: i32,
+        mut vocab: i32,
+        mut num_chunks: i32,
+    ) -> Result<(), CudaError> {
+        if rows <= 0 {
+            return Ok(());
+        }
+        let mut p1 = [
+            &mut stage1_vals as *mut _ as *mut c_void,
+            &mut stage1_ids as *mut _ as *mut c_void,
+            &mut logits as *mut _ as *mut c_void,
+            &mut vocab as *mut _ as *mut c_void,
+            &mut num_chunks as *mut _ as *mut c_void,
+        ];
+        launch_raw(
+            self.topk16_stage1,
+            (num_chunks as u32, rows as u32, 1),
+            (256, 1, 1),
+            stream,
+            &mut p1,
+        )?;
+        let mut num_candidates = num_chunks * 16;
+        let mut p2 = [
+            &mut top_vals as *mut _ as *mut c_void,
+            &mut top_ids as *mut _ as *mut c_void,
+            &mut stage1_vals as *mut _ as *mut c_void,
+            &mut stage1_ids as *mut _ as *mut c_void,
+            &mut num_candidates as *mut _ as *mut c_void,
+        ];
+        launch_raw(
+            self.topk16_stage2,
+            (rows as u32, 1, 1),
+            (256, 1, 1),
+            stream,
+            &mut p2,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_step(
+        &self,
+        stream: &CudaStream,
+        mut out_tokens: u64,
+        mut out_scores: u64,
+        mut top_ids: u64,
+        mut top_vals: u64,
+        mut h_proj: u64,
+        mut pred_cb: u64,
+        mut succ_cb: u64,
+        mut softcap: f32,
+        mut m: i32,
+    ) -> Result<(), CudaError> {
+        if m <= 0 {
+            return Ok(());
+        }
+        let mut p = [
+            &mut out_tokens as *mut _ as *mut c_void,
+            &mut out_scores as *mut _ as *mut c_void,
+            &mut top_ids as *mut _ as *mut c_void,
+            &mut top_vals as *mut _ as *mut c_void,
+            &mut h_proj as *mut _ as *mut c_void,
+            &mut pred_cb as *mut _ as *mut c_void,
+            &mut succ_cb as *mut _ as *mut c_void,
+            &mut softcap as *mut _ as *mut c_void,
+            &mut m as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.select_step, (1, 1, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    pub fn mask_embed_fill(
+        &self,
+        stream: &CudaStream,
+        mut out: u64,
+        mut embed_table: u64,
+        mut anchor_token: i32,
+        mut mask_token: i32,
+        mut b: i32,
+        mut d: i32,
+    ) -> Result<(), CudaError> {
+        if b <= 0 || d <= 0 {
+            return Ok(());
+        }
+        let gx = (d as u32).div_ceil(256);
+        let mut p = [
+            &mut out as *mut _ as *mut c_void,
+            &mut embed_table as *mut _ as *mut c_void,
+            &mut anchor_token as *mut _ as *mut c_void,
+            &mut mask_token as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+            &mut d as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.mask_embed_fill, (gx, b as u32, 1), (256, 1, 1), stream, &mut p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CudaContext, CudaDevice, DeviceBuffer};
+
+    fn f32_to_bf16(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let round = 0x7FFFu32 + ((bits >> 16) & 1);
+        ((bits.wrapping_add(round)) >> 16) as u16
+    }
+
+    fn bf16_to_f32(b: u16) -> f32 {
+        f32::from_bits((b as u32) << 16)
+    }
+
+    fn upload<T: Copy>(stream: &CudaStream, data: &[T]) -> DeviceBuffer {
+        let bytes = std::mem::size_of_val(data);
+        let mut buf = DeviceBuffer::alloc(bytes.max(4)).expect("alloc");
+        let raw = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, bytes) };
+        buf.copy_from_host(raw, stream).expect("upload");
+        buf
+    }
+
+    fn download<T: Copy + Default>(stream: &CudaStream, buf: &DeviceBuffer, len: usize) -> Vec<T> {
+        let mut out = vec![T::default(); len];
+        let bytes = std::mem::size_of_val(out.as_slice());
+        let raw = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, bytes) };
+        buf.copy_to_host(raw, stream).expect("download");
+        stream.synchronize().expect("sync");
+        out
+    }
+
+    #[test]
+    fn dflash2_dyn_conv_matches_cpu() {
+        crate::init().expect("init");
+        let dev = CudaDevice::get(0).expect("dev");
+        let _ctx = CudaContext::primary(&dev).expect("cuda init");
+        let stream = CudaStream::new().expect("stream");
+        let kernels = Dflash2Kernels::load().expect("load dflash2 cubin");
+
+        let n = 8usize;
+        let d = 64usize;
+        let group_size = 16usize;
+        let g = d / group_size;
+
+        let mut x = vec![0u16; n * d];
+        for i in 0..n {
+            for j in 0..d {
+                x[i * d + j] = f32_to_bf16((((i * 17 + j * 13) % 41) as f32 - 20.0) * 0.05);
+            }
+        }
+        let mut base = vec![0u16; 2 * 2 * d];
+        for s in 0..2 {
+            for t in 0..2 {
+                for j in 0..d {
+                    let val = if t == 0 { 1.0 } else { 0.1 } + ((s * 7 + j * 3) % 11) as f32 * 0.02;
+                    base[(s * 2 + t) * d + j] = f32_to_bf16(val);
+                }
+            }
+        }
+        let mut dw = vec![0u16; n * 2 * 2 * g];
+        for i in 0..n {
+            for s in 0..2 {
+                for t in 0..2 {
+                    for gr in 0..g {
+                        dw[((i * 2 + s) * 2 + t) * g + gr] =
+                            f32_to_bf16((((i + s + t + gr) % 9) as f32 - 4.0) * 0.03);
+                    }
+                }
+            }
+        }
+
+        let d_x = upload(&stream, &x);
+        let d_base = upload(&stream, &base);
+        let d_dw = upload(&stream, &dw);
+        let d_out = DeviceBuffer::alloc(n * d * 2).expect("alloc out");
+
+        for stage in 0..2 {
+            kernels
+                .dyn_conv(
+                    &stream,
+                    d_out.ptr,
+                    d_x.ptr,
+                    d_base.ptr,
+                    d_dw.ptr,
+                    n as i32,
+                    d as i32,
+                    g as i32,
+                    group_size as i32,
+                    stage as i32,
+                )
+                .expect("dyn_conv");
+            let gpu: Vec<u16> = download(&stream, &d_out, n * d);
+
+            for i in 0..n {
+                for j in 0..d {
+                    let gr = j / group_size;
+                    let w0 = bf16_to_f32(base[(stage * 2) * d + j])
+                        + bf16_to_f32(dw[((i * 2 + stage) * 2) * g + gr]);
+                    let mut acc = w0 * bf16_to_f32(x[i * d + j]);
+                    if i > 0 {
+                        let w1 = bf16_to_f32(base[(stage * 2 + 1) * d + j])
+                            + bf16_to_f32(dw[((i * 2 + stage) * 2 + 1) * g + gr]);
+                        acc += w1 * bf16_to_f32(x[(i - 1) * d + j]);
+                    }
+                    let got = bf16_to_f32(gpu[i * d + j]);
+                    let exp = bf16_to_f32(f32_to_bf16(acc));
+                    assert!(
+                        (got - exp).abs() <= 1e-2,
+                        "stage={stage} i={i} j={j} got={got} exp={exp}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dflash2_topk16_and_selector_match_cpu() {
+        crate::init().expect("init");
+        let dev = CudaDevice::get(0).expect("dev");
+        let _ctx = CudaContext::primary(&dev).expect("cuda init");
+        let stream = CudaStream::new().expect("stream");
+        let kernels = Dflash2Kernels::load().expect("load dflash2 cubin");
+
+        let m = 7usize;
+        let vocab = 200057usize;
+        let num_chunks = 64usize;
+        let rank = 256usize;
+        let softcap = 30.0f32;
+
+        let mut logits = vec![-5.0f32; m * vocab];
+        for r in 0..m {
+            for k in 0..24usize {
+                let idx = (r * 1337 + k * 7919 + 42) % vocab;
+                logits[r * vocab + idx] = 10.0 - (k as f32) * 0.37;
+            }
+        }
+
+        let d_logits = upload(&stream, &logits);
+        let d_s1_v = DeviceBuffer::alloc(m * num_chunks * 16 * 4).expect("s1v");
+        let d_s1_i = DeviceBuffer::alloc(m * num_chunks * 16 * 4).expect("s1i");
+        let d_top_v = DeviceBuffer::alloc(m * 16 * 4).expect("tv");
+        let d_top_i = DeviceBuffer::alloc(m * 16 * 4).expect("ti");
+
+        kernels
+            .topk16(
+                &stream,
+                d_top_v.ptr,
+                d_top_i.ptr,
+                d_s1_v.ptr,
+                d_s1_i.ptr,
+                d_logits.ptr,
+                m as i32,
+                vocab as i32,
+                num_chunks as i32,
+            )
+            .expect("topk16");
+
+        let gpu_vals: Vec<f32> = download(&stream, &d_top_v, m * 16);
+        let gpu_ids: Vec<i32> = download(&stream, &d_top_i, m * 16);
+
+        for r in 0..m {
+            let mut pairs: Vec<(f32, i32)> = (0..vocab)
+                .map(|v| (logits[r * vocab + v], v as i32))
+                .collect();
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for k in 0..16 {
+                assert_eq!(gpu_ids[r * 16 + k], pairs[k].1, "row={r} k={k}");
+                assert!((gpu_vals[r * 16 + k] - pairs[k].0).abs() < 1e-5);
+            }
+        }
+
+        let mut h_proj = vec![0u16; m * rank];
+        for i in 0..h_proj.len() {
+            h_proj[i] = f32_to_bf16((((i * 7) % 19) as f32 - 9.0) * 0.05);
+        }
+        let mut pred_cb = vec![0u16; vocab * rank];
+        let mut succ_cb = vec![0u16; vocab * rank];
+        for i in 0..vocab {
+            for r in 0..4 {
+                pred_cb[i * rank + r] = f32_to_bf16(((i + r) % 13) as f32 * 0.1);
+                succ_cb[i * rank + r] = f32_to_bf16(((i * 3 + r) % 11) as f32 * 0.1);
+            }
+        }
+
+        let anchor = 123i32;
+        let mut out_tokens_init = vec![0i32; m + 1];
+        out_tokens_init[0] = anchor;
+        let d_out_tokens = upload(&stream, &out_tokens_init);
+        let d_out_scores = DeviceBuffer::alloc(m * 16 * 4).expect("scores");
+        let d_h_proj = upload(&stream, &h_proj);
+        let d_pred_cb = upload(&stream, &pred_cb);
+        let d_succ_cb = upload(&stream, &succ_cb);
+
+        kernels
+            .select_step(
+                &stream,
+                d_out_tokens.ptr,
+                d_out_scores.ptr,
+                d_top_i.ptr,
+                d_top_v.ptr,
+                d_h_proj.ptr,
+                d_pred_cb.ptr,
+                d_succ_cb.ptr,
+                softcap,
+                m as i32,
+            )
+            .expect("select_step");
+
+        let gpu_tokens: Vec<i32> = download(&stream, &d_out_tokens, m + 1);
+        let gpu_scores: Vec<f32> = download(&stream, &d_out_scores, m * 16);
+
+        let mut prev = anchor;
+        for p in 0..m {
+            let mut best_s = f32::NEG_INFINITY;
+            let mut best_id = i32::MAX;
+            for j in 0..16 {
+                let cand = gpu_ids[p * 16 + j];
+                let mut dot = 0.0f32;
+                for r in 0..rank {
+                    let q = bf16_to_f32(pred_cb[prev as usize * rank + r])
+                        * bf16_to_f32(h_proj[p * rank + r]);
+                    dot += q * bf16_to_f32(succ_cb[cand as usize * rank + r]);
+                }
+                let mut sc = gpu_vals[p * 16 + j] + dot;
+                if softcap > 0.0 {
+                    sc = softcap * (sc / softcap).tanh();
+                }
+                assert!(
+                    (gpu_scores[p * 16 + j] - sc).abs() < 1e-3,
+                    "p={p} j={j} got={} exp={sc}",
+                    gpu_scores[p * 16 + j]
+                );
+                if sc > best_s || (sc == best_s && cand < best_id) {
+                    best_s = sc;
+                    best_id = cand;
+                }
+            }
+            assert_eq!(gpu_tokens[p + 1], best_id, "step {p}");
+            prev = best_id;
+        }
+    }
+}

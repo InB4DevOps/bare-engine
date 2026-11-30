@@ -1,3 +1,4 @@
+pub mod dflash2_kernels;
 pub mod dspark_kernels;
 pub mod ffi;
 pub mod fp8_kernels;

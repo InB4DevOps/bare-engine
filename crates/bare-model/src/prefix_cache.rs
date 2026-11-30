@@ -8,7 +8,7 @@
 
 use bare_runtime::mem_guard::MemoryGuard;
 
-use crate::dspark::{DsparkEngine, DsparkSnapshot};
+use crate::dflash2::{SpecDrafter, SpecSnapshot};
 use crate::engine::{EngineSnapshot, InklingEngine};
 
 /// The state operations the LRU policy needs; implemented for the real engines and by a
@@ -114,10 +114,10 @@ impl PrefixLru {
 
 struct Slot {
     eng: EngineSnapshot,
-    ds: Option<DsparkSnapshot>,
+    ds: Option<SpecSnapshot>,
 }
 
-/// GPU-backed prefix cache for an `InklingEngine` (+ optional DSpark context KV).
+/// GPU-backed prefix cache for an `InklingEngine` (+ optional drafter context KV).
 pub struct PrefixCache {
     lru: PrefixLru,
     slots: Vec<Slot>,
@@ -125,7 +125,7 @@ pub struct PrefixCache {
 
 impl PrefixCache {
     /// Bytes each stored slot needs.
-    pub fn slot_bytes(engine: &InklingEngine, dspark: Option<&DsparkEngine>) -> usize {
+    pub fn slot_bytes(engine: &InklingEngine, dspark: Option<&SpecDrafter>) -> usize {
         engine.snapshot_bytes() + dspark.map_or(0, |d| d.ctx_snapshot_bytes(engine))
     }
 
@@ -133,7 +133,7 @@ impl PrefixCache {
     pub fn new(
         total: usize,
         engine: &InklingEngine,
-        dspark: Option<&DsparkEngine>,
+        dspark: Option<&SpecDrafter>,
         guard: &MemoryGuard,
     ) -> Result<Self, String> {
         let lru = PrefixLru::new(total);
@@ -156,7 +156,7 @@ impl PrefixCache {
     pub fn prepare(
         &mut self,
         engine: &mut InklingEngine,
-        dspark: Option<&mut DsparkEngine>,
+        dspark: Option<&mut SpecDrafter>,
         prompt: &[u32],
         has_visual: bool,
     ) -> Result<PrefixPick, String> {
@@ -167,7 +167,7 @@ impl PrefixCache {
 
 struct GpuStore<'a> {
     engine: &'a mut InklingEngine,
-    dspark: Option<&'a mut DsparkEngine>,
+    dspark: Option<&'a mut SpecDrafter>,
     slots: &'a mut Vec<Slot>,
 }
 

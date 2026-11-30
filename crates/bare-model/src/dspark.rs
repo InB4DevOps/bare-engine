@@ -1043,7 +1043,7 @@ impl DsparkEngine {
 
 pub fn generate_speculative_greedy(
     engine: &mut InklingEngine,
-    dspark: &mut DsparkEngine,
+    dspark: &mut crate::dflash2::SpecDrafter,
     prompt_ids: &[u32],
     max_new_tokens: usize,
 ) -> Result<SpecGenOutput, String> {
@@ -1060,7 +1060,7 @@ pub fn generate_speculative_greedy(
 
 pub fn generate_speculative_stream(
     engine: &mut InklingEngine,
-    dspark: &mut DsparkEngine,
+    dspark: &mut crate::dflash2::SpecDrafter,
     prompt_ids: &[u32],
     max_new_tokens: usize,
     on_tokens: &mut dyn FnMut(&[u32]) -> bool,
@@ -1078,7 +1078,7 @@ pub fn generate_speculative_stream(
 
 pub fn generate_speculative_multimodal_stream(
     engine: &mut InklingEngine,
-    dspark: &mut DsparkEngine,
+    dspark: &mut crate::dflash2::SpecDrafter,
     prompt_ids: &[u32],
     visual_spans: &[(usize, u64, usize)],
     max_new_tokens: usize,
@@ -1269,7 +1269,7 @@ pub fn generate_speculative_multimodal_stream(
 
 pub fn generate_speculative_sampled_stream(
     engine: &mut InklingEngine,
-    dspark: &mut DsparkEngine,
+    dspark: &mut crate::dflash2::SpecDrafter,
     prompt_ids: &[u32],
     visual_spans: &[(usize, u64, usize)],
     max_new_tokens: usize,

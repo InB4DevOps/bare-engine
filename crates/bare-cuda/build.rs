@@ -62,6 +62,7 @@ fn main() {
     compile_kernel(&nvcc, "kernels/prefill_mma.cu", "prefill_mma.cubin", &out_dir);
     compile_kernel(&nvcc, "kernels/qwen.cu", "qwen.cubin", &out_dir);
     compile_kernel(&nvcc, "kernels/dspark.cu", "dspark.cubin", &out_dir);
+    compile_kernel(&nvcc, "kernels/dflash2.cu", "dflash2.cubin", &out_dir);
     compile_kernel(&nvcc, "kernels/vision.cu", "vision.cubin", &out_dir);
 
     println!("cargo:rustc-link-search=native=/lib/aarch64-linux-gnu");

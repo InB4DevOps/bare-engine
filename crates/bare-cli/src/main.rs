@@ -9,9 +9,10 @@ use bare_cuda::{CudaContext, CudaDevice, DeviceBuffer};
 use bare_model::{
     find_stop_suffix, format_chat_prompt, generate_speculative_sampled_stream,
     image_placeholder_token_id, load_image_source, parse_reasoning_effort_str, render_chat_prompt,
-    BareTokenizer, DsparkEngine, DsparkWeights, InklingEngine, InklingModelConfig,
-    InklingStreamParser, InklingTextWeights, ParsedDelta, QuantConfig, SafetensorsArchive,
-    ModelKind, PrefixCache, SamplingParams, ShardConfig, VisionEngine, DRAFT_STEPS_AUTO, MAX_PREFILL_B,
+    BareTokenizer, DFlash2Engine, DsparkEngine, DsparkWeights, InklingEngine, InklingModelConfig,
+    InklingStreamParser, InklingTextWeights, ModelKind, ParsedDelta, PrefixCache, QuantConfig,
+    SafetensorsArchive, SamplingParams, ShardConfig, SpecDrafter, VisionEngine, DRAFT_STEPS_AUTO,
+    MAX_PREFILL_B,
 };
 use bare_runtime::comm::NoopCommunicator;
 use bare_runtime::diag::run_system_diag;
@@ -80,6 +81,72 @@ fn parse_prefill_chunk_flag(args: &[String], idx: &mut usize) -> Result<usize, S
 }
 
 /// Qwen3-MoE has no DSpark draft model: speculative flags are ignored.
+#[derive(Clone, Debug)]
+enum DrafterChoice {
+    Dspark,
+    Dflash2(Option<PathBuf>),
+}
+
+fn parse_drafter_flag(args: &[String], idx: &mut usize) -> Result<DrafterChoice, String> {
+    let v = parse_str_flag(args, idx, "--drafter")?;
+    match v.as_str() {
+        "dspark" => Ok(DrafterChoice::Dspark),
+        "dflash2" => Ok(DrafterChoice::Dflash2(None)),
+        other => Ok(DrafterChoice::Dflash2(Some(PathBuf::from(other)))),
+    }
+}
+
+fn resolve_dflash2_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        if p.join("config.json").is_file() && p.join("model.safetensors").is_file() {
+            return Ok(p.to_path_buf());
+        }
+        return Err(format!(
+            "DFlash2 model directory {} missing config.json or model.safetensors",
+            p.display()
+        ));
+    }
+    let home = env::var("HOME").map_err(|_| String::from("HOME not set"))?;
+    let snapshots = PathBuf::from(home)
+        .join(".cache/huggingface/hub/models--incoai--Inkling-2-Mini-DFlash2/snapshots");
+    if let Ok(entries) = fs::read_dir(&snapshots) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.join("config.json").is_file() && p.join("model.safetensors").is_file() {
+                return Ok(p);
+            }
+        }
+    }
+    Err(format!(
+        "DFlash2 checkpoint not found in {} (pass --drafter <path>)",
+        snapshots.display()
+    ))
+}
+
+fn load_drafter(
+    choice: &DrafterChoice,
+    target_dir: &Path,
+    cfg: &InklingModelConfig,
+    engine: &InklingEngine,
+    guard: &MemoryGuard,
+    max_seq_len: usize,
+) -> Result<SpecDrafter, String> {
+    match choice {
+        DrafterChoice::Dspark => {
+            let mtp_st = SafetensorsArchive::open(target_dir.join("mtp.safetensors"))?;
+            let dspark_w =
+                DsparkWeights::bind(&mtp_st, &cfg.mtp_config, cfg.text_config.vocab_size)?;
+            let ds = DsparkEngine::load(&mtp_st, &dspark_w, engine, guard, max_seq_len)?;
+            Ok(SpecDrafter::Dspark(Box::new(ds)))
+        }
+        DrafterChoice::Dflash2(explicit) => {
+            let d2_dir = resolve_dflash2_dir(explicit.as_deref())?;
+            let d2 = DFlash2Engine::load(&d2_dir, engine, guard, max_seq_len)?;
+            Ok(SpecDrafter::Dflash2(Box::new(d2)))
+        }
+    }
+}
+
 fn warn_no_spec(use_spec: bool, draft_steps: usize) {
     if use_spec || draft_steps != DRAFT_STEPS_AUTO {
         eprintln!("note: --spec / --draft-steps apply to Inkling's DSpark drafter; qwen3_moe decodes without speculation");
@@ -413,6 +480,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut exact_prefill = false;
     let mut fp8_dense = false;
     let mut use_spec = false;
+    let mut drafter_choice = DrafterChoice::Dspark;
     let mut sampling = SamplingParams::default();
     let mut reasoning_effort: f32 = 0.0;
     let mut mem_cfg = MemoryGuardConfig::default();
@@ -434,6 +502,10 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--prefill-chunk" => prefill_chunk = Some(parse_prefill_chunk_flag(args, &mut i)?),
             "--exact-prefill" => exact_prefill = true,
             "--fp8-dense" => fp8_dense = true,
+            "--drafter" => {
+                drafter_choice = parse_drafter_flag(args, &mut i)?;
+                use_spec = true;
+            }
             "--temperature" => sampling.temperature = parse_f32_flag(args, &mut i, "--temperature")?,
             "--top-p" => sampling.top_p = parse_f32_flag(args, &mut i, "--top-p")?,
             "--seed" => sampling.seed = Some(parse_u64_flag(args, &mut i, "--seed")?),
@@ -506,12 +578,10 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     engine.set_exact_prefill(exact_prefill);
 
     let mut dspark_opt = if use_spec {
-        let mtp_st = SafetensorsArchive::open(dir.join("mtp.safetensors"))?;
-        let dspark_w =
-            DsparkWeights::bind(&mtp_st, &cfg.mtp_config, cfg.text_config.vocab_size)?;
-        Some(DsparkEngine::load(
-            &mtp_st,
-            &dspark_w,
+        Some(load_drafter(
+            &drafter_choice,
+            &dir,
+            &cfg,
             &engine,
             &guard,
             eff_max_seq_len,
@@ -612,6 +682,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let mut exact_prefill = false;
     let mut fp8_dense = false;
     let mut use_spec = false;
+    let mut drafter_choice = DrafterChoice::Dspark;
     let mut mem_cfg = MemoryGuardConfig::default();
 
     let mut i = 0;
@@ -627,6 +698,10 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             "--prefill-chunk" => prefill_chunk = Some(parse_prefill_chunk_flag(args, &mut i)?),
             "--exact-prefill" => exact_prefill = true,
             "--fp8-dense" => fp8_dense = true,
+            "--drafter" => {
+                drafter_choice = parse_drafter_flag(args, &mut i)?;
+                use_spec = true;
+            }
             "--prompt" => prompt = parse_str_flag(args, &mut i, "--prompt")?,
             "--spec" => use_spec = true,
             "--max-mem-gb" => {
@@ -691,12 +766,10 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     engine.set_exact_prefill(exact_prefill);
 
     let mut dspark_opt = if use_spec {
-        let mtp_st = SafetensorsArchive::open(dir.join("mtp.safetensors"))?;
-        let dspark_w =
-            DsparkWeights::bind(&mtp_st, &cfg.mtp_config, cfg.text_config.vocab_size)?;
-        Some(DsparkEngine::load(
-            &mtp_st,
-            &dspark_w,
+        Some(load_drafter(
+            &drafter_choice,
+            &dir,
+            &cfg,
             &engine,
             &guard,
             eff_max_seq_len,
@@ -778,7 +851,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
 
 struct BareBackend {
     vision: Option<VisionEngine>,
-    dspark: Option<DsparkEngine>,
+    dspark: Option<SpecDrafter>,
     engine: InklingEngine,
     tokenizer: BareTokenizer,
     model_id: String,
@@ -980,6 +1053,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut fp8_dense = false;
     let mut draft_steps: usize = DRAFT_STEPS_AUTO;
     let mut use_spec = false;
+    let mut drafter_choice = DrafterChoice::Dspark;
     let mut api_key: Option<String> = env::var("BARE_API_KEY").ok().filter(|s| !s.is_empty());
     let mut max_queue: usize = 32;
     let mut mem_cfg = MemoryGuardConfig::default();
@@ -997,6 +1071,10 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
             "--exact-prefill" => exact_prefill = true,
             "--fp8-dense" => fp8_dense = true,
+            "--drafter" => {
+                drafter_choice = parse_drafter_flag(args, &mut i)?;
+                use_spec = true;
+            }
             "--prefix-slots" => prefix_slots = Some(parse_u64_flag(args, &mut i, "--prefix-slots")? as usize),
             "--api-key" => api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
             "--max-queue" => max_queue = parse_u64_flag(args, &mut i, "--max-queue")? as usize,
@@ -1076,12 +1154,10 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     engine.set_exact_prefill(exact_prefill);
 
     let dspark = if use_spec {
-        let mtp_st = SafetensorsArchive::open(dir.join("mtp.safetensors"))?;
-        let dspark_w =
-            DsparkWeights::bind(&mtp_st, &cfg.mtp_config, cfg.text_config.vocab_size)?;
-        Some(DsparkEngine::load(
-            &mtp_st,
-            &dspark_w,
+        Some(load_drafter(
+            &drafter_choice,
+            &dir,
+            &cfg,
             &engine,
             &guard,
             eff_max_seq_len,

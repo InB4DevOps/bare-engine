@@ -1,4 +1,5 @@
 pub mod config;
+pub mod dflash2;
 pub mod dspark;
 pub mod engine;
 pub mod gpu_weights;
@@ -16,6 +17,7 @@ pub use config::{
     ExpertQuantKind, InklingModelConfig, LoopConfig, MtpConfig, QuantConfig, TextConfig,
     VisionConfig,
 };
+pub use dflash2::{DFlash2Config, DFlash2Engine, SpecDrafter, SpecSnapshot};
 pub use dspark::{
     generate_speculative_greedy, generate_speculative_multimodal_stream,
     generate_speculative_sampled_stream, generate_speculative_stream, DraftLenController, DsparkEngine,
