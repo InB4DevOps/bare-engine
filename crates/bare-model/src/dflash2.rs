@@ -13,7 +13,7 @@ use crate::engine::InklingEngine;
 use crate::safetensors::{SafetensorsArchive, TensorView};
 use crate::sampling::{logits_to_probs, sample_from_probs, Rng, SamplingParams};
 
-const CTX_BATCH: usize = 8;
+const CTX_PREFILL_BATCH: usize = 1024;
 const TOPK_CHUNKS: usize = 64;
 const TOP_K: usize = 16;
 
@@ -214,6 +214,25 @@ fn linear_bf16_or_fp8(
     }
 }
 
+fn linear_ctx(
+    engine: &InklingEngine,
+    mat: DenseMat,
+    x: u64,
+    m: i32,
+    k: i32,
+    n: i32,
+    out: u64,
+) -> Result<(), String> {
+    if m <= 8 {
+        linear_bf16_or_fp8(engine, mat, x, m, k, n, out)
+    } else {
+        engine
+            .inkling_kernels()
+            .linear_bf16_batched(engine.stream(), x, mat.bf16, m, k, n, out)
+            .map_err(|e| e.to_string())
+    }
+}
+
 impl DFlash2Engine {
     pub fn load(
         dir: &Path,
@@ -246,7 +265,7 @@ impl DFlash2Engine {
         let tensor_count = archive.len();
         let kv_bytes = cfg.num_hidden_layers * 2 * max_seq_len * kv_dim * 2;
         let logits_bytes = blk * valid_vocab_size * 4;
-        let scratch_bytes = 32 * 1024 * 1024;
+        let scratch_bytes = 48 * 1024 * 1024;
         let arena_bytes = total_weight_bytes
             + kv_bytes
             + logits_bytes
@@ -409,9 +428,9 @@ impl DFlash2Engine {
             .map_err(|e| e.to_string())?;
         engine.stream().synchronize().map_err(|e| e.to_string())?;
 
-        let ctx_fc_out = alloc(CTX_BATCH * h * 2)?;
-        let ctx_k = alloc(CTX_BATCH * kv_dim * 2)?;
-        let ctx_v = alloc(CTX_BATCH * kv_dim * 2)?;
+        let ctx_fc_out = alloc(CTX_PREFILL_BATCH * h * 2)?;
+        let ctx_k = alloc(CTX_PREFILL_BATCH * kv_dim * 2)?;
+        let ctx_v = alloc(CTX_PREFILL_BATCH * kv_dim * 2)?;
 
         let dw_dim = 2 * 2 * (h / cfg.conv_group_size);
         let blk_hidden = alloc(blk * h * 2)?;
@@ -562,13 +581,13 @@ impl DFlash2Engine {
 
         let mut done = 0usize;
         while done < count {
-            let m_usize = (count - done).min(CTX_BATCH);
+            let m_usize = (count - done).min(CTX_PREFILL_BATCH);
             let m = m_usize as i32;
             let m_u32 = m_usize as u32;
             let pos = start_pos + done;
             let taps_chunk = taps_bf16 + (done * 4 * self.cfg.hidden_size * 2) as u64;
 
-            linear_bf16_or_fp8(engine, self.fc, taps_chunk, m, 4 * h, h, self.ctx_fc_out)?;
+            linear_ctx(engine, self.fc, taps_chunk, m, 4 * h, h, self.ctx_fc_out)?;
             ik.rms_norm_bf16(
                 stream,
                 m_u32,
@@ -585,8 +604,8 @@ impl DFlash2Engine {
             }
 
             for (i, l) in self.layers.iter().enumerate() {
-                linear_bf16_or_fp8(engine, l.k_proj, self.ctx_fc_out, m, h, kv_dim, self.ctx_k)?;
-                linear_bf16_or_fp8(engine, l.v_proj, self.ctx_fc_out, m, h, kv_dim, self.ctx_v)?;
+                linear_ctx(engine, l.k_proj, self.ctx_fc_out, m, h, kv_dim, self.ctx_k)?;
+                linear_ctx(engine, l.v_proj, self.ctx_fc_out, m, h, kv_dim, self.ctx_v)?;
                 ik.rms_norm_bf16(
                     stream,
                     m_u32 * self.cfg.num_key_value_heads as u32,
