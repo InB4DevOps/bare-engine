@@ -89,6 +89,17 @@ impl Qwen3MoeConfig {
         self.num_key_value_heads * self.head_dim
     }
 
+    /// Device bytes for K and V across all layers at the configured context capacity.
+    pub fn kv_cache_bytes(&self, max_seq_len: usize) -> Option<usize> {
+        self.num_key_value_heads
+            .checked_mul(self.head_dim)?
+            .checked_mul(size_of::<u16>())?
+            .checked_mul(max_seq_len)?
+            .checked_next_multiple_of(DEFAULT_ARENA_ALIGN)?
+            .checked_mul(2)?
+            .checked_mul(self.num_hidden_layers)
+    }
+
     /// Rejects configurations the kernels do not implement.
     pub fn validate(&self) -> Result<(), String> {
         let fail = |m: String| Err(format!("unsupported qwen3_moe config: {m}"));
@@ -530,6 +541,36 @@ fn binding_bytes(cfg: &Qwen3MoeConfig, st: &ShardedSafetensors, b: &QwenBinding)
 // ---------------------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------------------
+
+fn exchange_kv_rows<E>(
+    live_k: &[u64],
+    live_v: &[u64],
+    stored: &[(u64, u64)],
+    bytes: usize,
+    mut swap: impl FnMut(u64, u64, usize) -> Result<(), E>,
+) -> Result<(), E> {
+    for ((&live_k, &live_v), &(stored_k, stored_v)) in live_k.iter().zip(live_v).zip(stored) {
+        swap(live_k, stored_k, bytes)?;
+        swap(live_v, stored_v, bytes)?;
+    }
+    Ok(())
+}
+
+/// A stored conversation with its own device KV buffers and host token history.
+pub struct QwenSnapshot {
+    _arena: UnifiedArena,
+    kv: Vec<(u64, u64)>,
+    owner: u64,
+    max_seq_len: usize,
+    cached_tokens: Vec<u32>,
+    pos: usize,
+}
+
+impl QwenSnapshot {
+    pub fn prefix_reuse_len(&self, prompt: &[u32]) -> usize {
+        compute_prefix_reuse_len(&self.cached_tokens, false, self.pos, prompt, false)
+    }
+}
 
 pub struct Qwen3MoeEngine {
     stream: CudaStream,
@@ -1114,6 +1155,66 @@ impl Qwen3MoeEngine {
         Ok(())
     }
 
+    /// Device bytes each stored conversation requires at the live context capacity.
+    pub fn snapshot_bytes(&self) -> usize {
+        self.cfg.kv_cache_bytes(self.max_seq_len).expect("live KV layout must fit in usize")
+    }
+
+    pub fn alloc_snapshot(&self, guard: &MemoryGuard) -> Result<QwenSnapshot, String> {
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        let capacity = self.snapshot_bytes();
+        if capacity == 0 {
+            return Err("Qwen stored prefixes require a nonempty KV cache".into());
+        }
+        let mut arena = UnifiedArena::allocate_device(capacity, guard)
+            .map_err(|e| e.to_string())?;
+        let layer_bytes = self.max_seq_len * self.cfg.kv_dim() * size_of::<u16>();
+        let mut alloc = || {
+            arena.alloc_aligned(layer_bytes, DEFAULT_ARENA_ALIGN)
+                .map(|s| s.device_ptr)
+                .map_err(|e| e.to_string())
+        };
+        let kv = (0..self.k_caches.len())
+            .map(|_| Ok((alloc()?, alloc()?)))
+            .collect::<Result<_, String>>()?;
+        Ok(QwenSnapshot {
+            _arena: arena,
+            kv,
+            owner: self.tok_ids.as_device_ptr(),
+            max_seq_len: self.max_seq_len,
+            cached_tokens: Vec::new(),
+            pos: 0,
+        })
+    }
+
+    /// Exchanges populated KV rows without changing the engine's device addresses.
+    pub fn swap_state(&mut self, snap: &mut QwenSnapshot) -> Result<(), String> {
+        if snap.owner != self.tok_ids.as_device_ptr() || snap.max_seq_len != self.max_seq_len {
+            return Err("Qwen snapshot does not belong to this engine's KV layout".into());
+        }
+        let rows = self.pos.max(snap.pos);
+        if rows > self.max_seq_len {
+            return Err("Qwen snapshot position exceeds the KV cache capacity".into());
+        }
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        let bytes = rows * self.cfg.kv_dim() * size_of::<u16>();
+        let launches = exchange_kv_rows(
+            &self.k_caches, &self.v_caches, &snap.kv, bytes,
+            |live, stored, bytes| self.ik.swap_bytes(&self.stream, live, stored, bytes),
+        );
+        let sync = self.stream.synchronize();
+        if let Err(e) = launches.and(sync) {
+            // A partial exchange can leave both sides with mixed KV rows.
+            self.reset_caches()?;
+            snap.pos = 0;
+            snap.cached_tokens.clear();
+            return Err(e.to_string());
+        }
+        std::mem::swap(&mut self.pos, &mut snap.pos);
+        std::mem::swap(&mut self.resident_tokens, &mut snap.cached_tokens);
+        Ok(())
+    }
+
     pub fn prefix_reuse_len(&self, prompt: &[u32]) -> usize {
         compute_prefix_reuse_len(&self.resident_tokens, false, self.pos, prompt, false)
     }
@@ -1232,6 +1333,32 @@ mod tests {
         assert_eq!((c.q_dim(), c.kv_dim(), c.eos_token_id, c.vocab_size), (4096, 512, 151645, 151936));
         assert!(c.norm_topk_prob);
         assert_eq!(c.rope_theta, 1e6);
+    }
+
+    #[test]
+    fn qwen_30b_snapshot_layout_holds_all_layers() {
+        let cfg = Qwen3MoeConfig::from_json(REAL_CONFIG).unwrap();
+        assert_eq!(cfg.kv_cache_bytes(1), Some(96 * 1024));
+        assert_eq!(cfg.kv_cache_bytes(2048), Some(192 * 1024 * 1024));
+        assert_eq!(cfg.kv_cache_bytes(32768), Some(3 * 1024 * 1024 * 1024));
+        assert_eq!(cfg.kv_cache_bytes(usize::MAX), None);
+    }
+
+    #[test]
+    fn exchanges_key_and_value_rows_in_each_layer_only_to_the_high_water_mark() {
+        // Index the simulated allocations by their address. The CUDA path uses
+        // the same pairs and byte length with live and stored device pointers.
+        let mut cache: [[u8; 8]; 8] = std::array::from_fn(|i| [i as u8; 8]);
+        let populated = 1usize.max(3) * 2;
+        exchange_kv_rows(&[0, 2], &[1, 3], &[(4, 5), (6, 7)], populated, |live, stored, bytes| {
+            let (before, stored) = cache.split_at_mut(stored as usize);
+            before[live as usize][..bytes].swap_with_slice(&mut stored[0][..bytes]);
+            Ok::<(), ()>(())
+        }).unwrap();
+        for (i, rows) in cache.iter().enumerate() {
+            assert_eq!(rows[..populated], [((i + 4) % 8) as u8; 6]);
+            assert_eq!(rows[populated..], [i as u8; 2]);
+        }
     }
 
     #[test]

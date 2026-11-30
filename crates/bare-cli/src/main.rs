@@ -1179,6 +1179,7 @@ impl InferenceBackend for BareBackend {
 }
 
 struct QwenServingBackend {
+    prefix: bare_model::QwenPrefixCache,
     q: qwen_cli::LoadedQwen,
     model_id: String,
     vocabulary: TokenVocabulary,
@@ -1216,12 +1217,7 @@ impl InferenceBackend for QwenServingBackend {
             params.prompt.clone()
         };
         let prompt = self.q.tokenizer.encode(&text, false)?;
-        let reuse = self.q.engine.prefix_reuse_len(&prompt);
-        if reuse == 0 {
-            self.q.engine.reset_caches()?;
-        } else {
-            eprintln!("[prefix-cache] reused {reuse} / {} tokens", prompt.len());
-        }
+        let reuse = qwen_cli::prepare_prefix(&mut self.prefix, &mut self.q.engine, &prompt)?;
 
         let mut in_think = params.is_chat && params.reasoning_effort > 0.0;
         if let Some(schema) = response_schema(&params.response_format)? {
@@ -1364,15 +1360,16 @@ fn run_qwen_serve(
     bind: &str,
     model_id: String,
     config: ServeConfig,
+    prefix_slots: Option<usize>,
 ) -> Result<(), String> {
     let vocabulary = match TokenVocabulary::from_dir(dir) {
         Ok(vocabulary) => vocabulary,
         Err(e) => {
             eprintln!("structured output unavailable for this tokenizer: {e}");
-            return qwen_cli::run_serve(dir, opts, bind, model_id, config);
+            return qwen_cli::run_serve(dir, opts, bind, model_id, config, prefix_slots);
         }
     };
-    let q = qwen_cli::load(dir, opts)?;
+    let (q, prefix, total) = qwen_cli::load_for_serve(dir, opts, prefix_slots)?;
     let single = |text: &str| {
         let ids = q.tokenizer.encode(text, false).ok()?;
         (ids.len() == 1).then(|| ids[0])
@@ -1382,12 +1379,13 @@ fn run_qwen_serve(
     let mut stop_ids = vec![q.engine.config().eos_token_id];
     stop_ids.extend(single("<|endoftext|>"));
     println!(
-        "bare serve listening on http://{bind} (qwen3_moe, loaded in {:.1} ms, max_seq_len={}, auth={})",
+        "bare serve listening on http://{bind} (qwen3_moe, loaded in {:.1} ms, max_seq_len={}, prefix_slots={total}, auth={})",
         q.load_ms, q.engine.max_seq_len, config.api_key.is_some()
     );
     serve_http_with_config(
         bind,
         QwenServingBackend {
+            prefix,
             q,
             model_id,
             vocabulary,
@@ -1431,7 +1429,14 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 drafter_choice = parse_drafter_flag(args, &mut i)?;
                 use_spec = true;
             }
-            "--prefix-slots" => prefix_slots = Some(parse_u64_flag(args, &mut i, "--prefix-slots")? as usize),
+            "--prefix-slots" => {
+                prefix_slots = if args.get(i + 1).is_some_and(|value| value == "auto") {
+                    i += 1;
+                    None
+                } else {
+                    Some(parse_u64_flag(args, &mut i, "--prefix-slots")? as usize)
+                };
+            }
             "--api-key" => api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
             "--max-queue" => max_queue = parse_u64_flag(args, &mut i, "--max-queue")? as usize,
             "--max-mem-gb" => {
@@ -1457,12 +1462,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
-        if prefix_slots.is_some_and(|n| n > 1) {
-            eprintln!("note: qwen3_moe keeps a single prefix-cache slot; --prefix-slots ignored");
-        }
         let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk: None, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
         let model_id = model_spec.to_string_lossy().trim_end_matches('/').to_string();
-        return run_qwen_serve(&dir, opts, &format!("{host}:{port}"), model_id, ServeConfig { api_key, max_queue });
+        return run_qwen_serve(
+            &dir, opts, &format!("{host}:{port}"), model_id, ServeConfig { api_key, max_queue },
+            prefix_slots,
+        );
     }
     let t_load = Instant::now();
 

@@ -6,9 +6,9 @@ use std::time::Instant;
 use bare_cuda::{CudaContext, CudaDevice};
 use bare_model::{
     find_stop_suffix, generate_stream, render_qwen_chat, BareTokenizer, Qwen3MoeConfig,
-    Qwen3MoeEngine, SamplingParams, ShardedSafetensors,
+    Qwen3MoeEngine, QwenPrefixCache, SamplingParams, ShardedSafetensors,
 };
-use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB, MIB};
+use bare_runtime::mem_guard::{MemoryBudget, MemoryGuard, MemoryGuardConfig, GIB, MIB};
 use bare_server::{serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, ServeConfig, StreamEvent};
 
 pub struct QwenOpts {
@@ -44,12 +44,78 @@ fn plan_max_seq_len(cfg: &Qwen3MoeConfig, guard: &MemoryGuard, weights: u64, exp
     Ok([32768usize, 16384, 8192, 4096, 2048].into_iter().find(|&t| target >= t).unwrap_or(2048))
 }
 
+fn plan_prefix_cache(
+    cfg: &Qwen3MoeConfig,
+    budget: &MemoryBudget,
+    max_seq_len: Option<usize>,
+    requested_slots: Option<usize>,
+) -> Result<(usize, usize), String> {
+    let usable = budget.kv_arena_bytes.saturating_sub(2 * GIB + 512 * MIB);
+    let default_slots = MemoryGuard::default_prefix_slots(budget);
+    let fits = |context, slots: usize| {
+        cfg.kv_cache_bytes(context)
+            .and_then(|bytes| bytes.checked_mul(slots.max(1)))
+            .is_some_and(|bytes| bytes as u64 <= usable)
+    };
+    let slots = requested_slots.unwrap_or_else(|| {
+        let context = max_seq_len.unwrap_or(2048);
+        (1..=default_slots).rev().find(|&slots| fits(context, slots)).unwrap_or(1)
+    });
+    let context = match max_seq_len {
+        Some(n) if n > 0 && n <= i32::MAX as usize && fits(n, slots) => n,
+        Some(n) => return Err(format!(
+            "Qwen context {n} with {slots} prefix slots does not fit the KV budget ({:.2} GiB usable)",
+            usable as f64 / GIB as f64,
+        )),
+        None => {
+            let max = cfg.max_position_embeddings.max(2048);
+            [32768, 16384, 8192, 4096, 2048].into_iter()
+                .find(|&n| n <= max && fits(n, slots))
+                .ok_or_else(|| format!(
+                    "Qwen prefix slots {slots} cannot fit a 2048-token context ({:.2} GiB usable)",
+                    usable as f64 / GIB as f64,
+                ))?
+        }
+    };
+    Ok((context, slots))
+}
+
+enum LoadMode {
+    Inference,
+    Serve { slots: Option<usize> },
+}
+
 pub fn load(dir: &Path, opts: QwenOpts) -> Result<LoadedQwen, String> {
+    load_inner(dir, opts, LoadMode::Inference).map(|(qwen, _, _)| qwen)
+}
+
+pub fn load_for_serve(
+    dir: &Path,
+    opts: QwenOpts,
+    slots: Option<usize>,
+) -> Result<(LoadedQwen, QwenPrefixCache, usize), String> {
+    let (q, guard, total) = load_inner(dir, opts, LoadMode::Serve { slots })?;
+    let prefix = QwenPrefixCache::new(total, &q.engine, &guard)?;
+    Ok((q, prefix, total))
+}
+
+fn load_inner(
+    dir: &Path,
+    opts: QwenOpts,
+    mode: LoadMode,
+) -> Result<(LoadedQwen, MemoryGuard, usize), String> {
     let t0 = Instant::now();
     let cfg = Qwen3MoeConfig::from_file(dir.join("config.json"))?;
     let tokenizer = BareTokenizer::from_dir(dir)?;
     let guard = MemoryGuard::new(opts.mem_cfg);
-    let max_seq_len = plan_max_seq_len(&cfg, &guard, weights_bytes(dir)?, opts.max_seq_len)?;
+    let weights = weights_bytes(dir)?;
+    let (max_seq_len, total_slots) = match mode {
+        LoadMode::Inference => (plan_max_seq_len(&cfg, &guard, weights, opts.max_seq_len)?, 1),
+        LoadMode::Serve { slots } => {
+            let budget = guard.compute_budget(weights).map_err(|e| e.to_string())?;
+            plan_prefix_cache(&cfg, &budget, opts.max_seq_len, slots)?
+        }
+    };
     let dev = CudaDevice::get(0).map_err(|e| e.to_string())?;
     let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
     let mut engine = Qwen3MoeEngine::load(dir, ctx, &guard, max_seq_len)?;
@@ -60,7 +126,8 @@ pub fn load(dir: &Path, opts: QwenOpts) -> Result<LoadedQwen, String> {
     if opts.fp8_lm_head {
         engine.enable_fp8_lm_head(&guard)?;
     }
-    Ok(LoadedQwen { engine, tokenizer, load_ms: t0.elapsed().as_secs_f64() * 1000.0 })
+    let q = LoadedQwen { engine, tokenizer, load_ms: t0.elapsed().as_secs_f64() * 1000.0 };
+    Ok((q, guard, total_slots))
 }
 
 fn fnv1a(ids: &[u32]) -> u64 {
@@ -158,6 +225,8 @@ impl Detok {
 }
 
 pub struct QwenBackend {
+    // Drop snapshots before the engine releases its CUDA context.
+    prefix: QwenPrefixCache,
     q: LoadedQwen,
     model_id: String,
     think_start: Option<u32>,
@@ -166,14 +235,14 @@ pub struct QwenBackend {
 }
 
 impl QwenBackend {
-    pub fn new(q: LoadedQwen, model_id: String) -> Result<Self, String> {
+    pub fn new(q: LoadedQwen, prefix: QwenPrefixCache, model_id: String) -> Result<Self, String> {
         let single = |s: &str| -> Option<u32> {
             let ids = q.tokenizer.encode(s, false).ok()?;
             (ids.len() == 1).then(|| ids[0])
         };
         let mut stop_ids = vec![q.engine.config().eos_token_id];
         stop_ids.extend(single("<|endoftext|>"));
-        Ok(Self { think_start: single("<think>"), think_end: single("</think>"), stop_ids, q, model_id })
+        Ok(Self { think_start: single("<think>"), think_end: single("</think>"), stop_ids, prefix, q, model_id })
     }
 }
 
@@ -203,12 +272,7 @@ impl InferenceBackend for QwenBackend {
         };
         let ids = self.q.tokenizer.encode(&text, false)?;
         let prompt_tokens = ids.len();
-        let reuse = self.q.engine.prefix_reuse_len(&ids);
-        if reuse == 0 {
-            self.q.engine.reset_caches()?;
-        } else {
-            eprintln!("[prefix-cache] reused {reuse} / {prompt_tokens} tokens");
-        }
+        let reuse = prepare_prefix(&mut self.prefix, &mut self.q.engine, &ids)?;
         let sampling = SamplingParams {
             temperature: params.temperature,
             top_p: params.top_p,
@@ -295,13 +359,85 @@ impl InferenceBackend for QwenBackend {
     }
 }
 
-pub fn run_serve(dir: &Path, opts: QwenOpts, bind_addr: &str, model_id: String, config: ServeConfig) -> Result<(), String> {
-    let q = load(dir, opts)?;
+pub fn prepare_prefix(
+    cache: &mut QwenPrefixCache,
+    engine: &mut Qwen3MoeEngine,
+    prompt: &[u32],
+) -> Result<usize, String> {
+    let pick = cache.prepare(engine, prompt)?;
+    let reuse = pick.reuse;
+    if let Some(i) = pick.restored_slot {
+        eprintln!("[prefix-cache] restored slot {i}: reused {reuse} / {} tokens", prompt.len());
+    } else if reuse > 0 {
+        eprintln!("[prefix-cache] reused {reuse} / {} tokens", prompt.len());
+    }
+    Ok(reuse)
+}
+
+pub fn run_serve(
+    dir: &Path,
+    opts: QwenOpts,
+    bind_addr: &str,
+    model_id: String,
+    config: ServeConfig,
+    prefix_slots: Option<usize>,
+) -> Result<(), String> {
+    let (q, prefix, total) = load_for_serve(dir, opts, prefix_slots)?;
     println!(
-        "bare serve listening on http://{bind_addr} (qwen3_moe, loaded in {:.1} ms, max_seq_len={}, auth={})",
+        "bare serve listening on http://{bind_addr} (qwen3_moe, loaded in {:.1} ms, max_seq_len={}, prefix_slots={total}, auth={})",
         q.load_ms,
         q.engine.max_seq_len,
         config.api_key.is_some()
     );
-    serve_http_with_config(bind_addr, QwenBackend::new(q, model_id)?, config)
+    serve_http_with_config(bind_addr, QwenBackend::new(q, prefix, model_id)?, config)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bare_runtime::mem_guard::{HostMemInfo, MemoryProfile};
+
+    fn plan_fixture() -> (Qwen3MoeConfig, MemoryBudget) {
+        let cfg = Qwen3MoeConfig::from_json(r#"{
+            "model_type": "qwen3_moe", "bos_token_id": 151643, "eos_token_id": 151645,
+            "hidden_size": 2048, "moe_intermediate_size": 768, "head_dim": 128,
+            "num_attention_heads": 32, "num_key_value_heads": 4, "num_experts": 128,
+            "num_experts_per_tok": 8, "num_hidden_layers": 48, "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0, "vocab_size": 151936, "max_position_embeddings": 40960
+        }"#).unwrap();
+        let guard = MemoryGuard::new(MemoryGuardConfig::default());
+        let info = HostMemInfo::parse(
+            "MemTotal: 134217728 kB\nMemAvailable: 37224448 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+        ).unwrap();
+        let mut budget = guard.compute_budget_from_info(&info, 18 * GIB).unwrap();
+        budget.kv_arena_bytes = 5 * GIB + 512 * MIB; // 3 GiB after scratch and safety.
+        (cfg, budget)
+    }
+
+    #[test]
+    fn qwen_serve_budget_counts_live_and_stored_slots() {
+        let (cfg, mut budget) = plan_fixture();
+        assert!(matches!(budget.profile, MemoryProfile::Spark128GB));
+        assert_eq!(plan_prefix_cache(&cfg, &budget, None, None).unwrap(), (16384, 2));
+        assert_eq!(plan_prefix_cache(&cfg, &budget, None, Some(4)).unwrap(), (8192, 4));
+        assert_eq!(plan_prefix_cache(&cfg, &budget, None, Some(1)).unwrap(), (32768, 1));
+        assert_eq!(plan_prefix_cache(&cfg, &budget, None, Some(0)).unwrap(), (32768, 0));
+
+        budget.profile = MemoryProfile::Spark64GB;
+        assert_eq!(plan_prefix_cache(&cfg, &budget, None, None).unwrap(), (32768, 1));
+    }
+
+    #[test]
+    fn qwen_serve_auto_slots_respect_explicit_context_and_budget() {
+        let (cfg, mut budget) = plan_fixture();
+        assert_eq!(plan_prefix_cache(&cfg, &budget, Some(32768), None).unwrap(), (32768, 1));
+        assert!(plan_prefix_cache(&cfg, &budget, Some(32768), Some(2)).is_err());
+        assert!(plan_prefix_cache(&cfg, &budget, None, Some(usize::MAX)).is_err());
+        assert!(plan_prefix_cache(&cfg, &budget, Some(0), None).is_err());
+
+        budget.kv_arena_bytes = 2 * GIB + 768 * MIB;
+        assert_eq!(plan_prefix_cache(&cfg, &budget, None, None).unwrap(), (2048, 1));
+        assert!(plan_prefix_cache(&cfg, &budget, None, Some(2)).is_err());
+    }
 }

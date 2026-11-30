@@ -10,6 +10,7 @@ use bare_runtime::mem_guard::MemoryGuard;
 
 use crate::dflash2::{SpecDrafter, SpecSnapshot};
 use crate::engine::{EngineSnapshot, InklingEngine};
+use crate::qwen3_moe::{Qwen3MoeEngine, QwenSnapshot};
 
 /// The state operations the LRU policy needs; implemented for the real engines and by a
 /// host-only fake in the tests.
@@ -198,6 +199,78 @@ impl PrefixStore for GpuStore<'_> {
     }
 }
 
+/// GPU-backed prefix cache for a Qwen3-MoE engine. The live engine is slot zero.
+pub struct QwenPrefixCache {
+    lru: PrefixLru,
+    slots: Vec<QwenSnapshot>,
+}
+
+impl QwenPrefixCache {
+    pub fn slot_bytes(engine: &Qwen3MoeEngine) -> usize {
+        engine.snapshot_bytes()
+    }
+
+    /// `total` retained conversations including the live one (0 = off, 1 = live only).
+    pub fn new(
+        total: usize,
+        engine: &Qwen3MoeEngine,
+        guard: &MemoryGuard,
+    ) -> Result<Self, String> {
+        let stored = total.saturating_sub(1);
+        if stored > 0 {
+            let slot_bytes = Self::slot_bytes(engine);
+            if slot_bytes == 0 {
+                return Err("Qwen stored prefixes require a nonempty KV cache".into());
+            }
+            let bytes = slot_bytes.checked_mul(stored).ok_or("Qwen prefix cache size overflow")?;
+            guard.check_headroom(bytes as u64).map_err(|e| e.to_string())?;
+        }
+        let slots = (0..stored).map(|_| engine.alloc_snapshot(guard))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { lru: PrefixLru::new(total), slots })
+    }
+
+    pub fn stored_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn prepare(
+        &mut self,
+        engine: &mut Qwen3MoeEngine,
+        prompt: &[u32],
+    ) -> Result<PrefixPick, String> {
+        let mut store = QwenStore { engine, slots: &mut self.slots };
+        self.lru.prepare(&mut store, prompt, false)
+    }
+}
+
+struct QwenStore<'a> {
+    engine: &'a mut Qwen3MoeEngine,
+    slots: &'a mut [QwenSnapshot],
+}
+
+impl PrefixStore for QwenStore<'_> {
+    fn live_reuse(&self, prompt: &[u32], _: bool) -> usize {
+        self.engine.prefix_reuse_len(prompt)
+    }
+
+    fn live_nonempty(&self) -> bool {
+        self.engine.pos > 0
+    }
+
+    fn slot_reuse(&self, i: usize, prompt: &[u32], _: bool) -> usize {
+        self.slots[i].prefix_reuse_len(prompt)
+    }
+
+    fn swap(&mut self, i: usize) -> Result<(), String> {
+        self.engine.swap_state(&mut self.slots[i])
+    }
+
+    fn reset_live(&mut self) -> Result<(), String> {
+        self.engine.reset_caches()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,11 +284,7 @@ mod tests {
     }
 
     fn reuse(resident: &[u32], prompt: &[u32]) -> usize {
-        if !resident.is_empty() && prompt.len() > resident.len() && prompt[..resident.len()] == resident[..] {
-            resident.len()
-        } else {
-            0
-        }
+        crate::engine::compute_prefix_reuse_len(resident, false, resident.len(), prompt, false)
     }
 
     impl PrefixStore for FakeStore {
@@ -268,6 +337,27 @@ mod tests {
         // B turn 2 hits too.
         let b2: Vec<u32> = vec![9, 8, 7, 6];
         assert_eq!(request(&mut lru, &mut st, &b2, &[1]).reuse, 3);
+    }
+
+    #[test]
+    fn restored_conversation_keeps_its_own_position_and_requires_an_extension() {
+        let mut lru = PrefixLru::new(2);
+        let mut st = FakeStore { slots: vec![Vec::new()], ..Default::default() };
+        request(&mut lru, &mut st, &[101, 102], &[103, 104, 105]);
+        request(&mut lru, &mut st, &[201], &[202]);
+        // Qwen still needs at least one prompt token to produce fresh logits.
+        assert_eq!(st.slot_reuse(0, &[101, 102, 103, 104, 105], false), 0);
+        assert_eq!(st.slot_reuse(0, &[101, 102, 999, 104, 105, 106], false), 0);
+
+        let pick = lru.prepare(&mut st, &[101, 102, 103, 104, 105, 106], false).unwrap();
+        assert_eq!((pick.reuse, pick.restored_slot), (5, Some(0)));
+        assert_eq!(st.live, [101, 102, 103, 104, 105]);
+        assert_eq!(st.slots[0], [201, 202]);
+
+        let pick = lru.prepare(&mut st, &[201, 202, 203], false).unwrap();
+        assert_eq!((pick.reuse, pick.restored_slot), (2, Some(0)));
+        assert_eq!(st.live, [201, 202]);
+        assert_eq!(st.slots[0], [101, 102, 103, 104, 105]);
     }
 
     #[test]
