@@ -29,6 +29,82 @@ impl Default for ServeConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum ResponseFormat {
+    #[default]
+    Text,
+    JsonObject,
+    JsonSchema(Value),
+}
+
+impl ResponseFormat {
+    pub fn is_structured(&self) -> bool {
+        !matches!(self, Self::Text)
+    }
+
+    fn parse(value: Value) -> Result<Self, String> {
+        let object = value
+            .as_object()
+            .ok_or("response_format must be an object")?;
+        let ty = value["type"]
+            .as_str()
+            .ok_or("response_format.type must be a string")?;
+        let extra = object
+            .keys()
+            .any(|key| key != "type" && !(ty == "json_schema" && key == "json_schema"));
+        if extra {
+            return Err("unexpected response_format field".into());
+        }
+        match ty {
+            "text" => Ok(Self::Text),
+            "json_object" => Ok(Self::JsonObject),
+            "json_schema" => {
+                let spec = value["json_schema"]
+                    .as_object()
+                    .ok_or("response_format.json_schema must be an object")?;
+                if spec
+                    .keys()
+                    .any(|k| !matches!(k.as_str(), "name" | "description" | "schema" | "strict"))
+                {
+                    return Err("unexpected response_format.json_schema field".into());
+                }
+                let name = spec
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or("json_schema.name must be a string")?;
+                if name.is_empty()
+                    || name.len() > 64
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    return Err("json_schema.name must be 1–64 ASCII letters, digits, underscores or hyphens".into());
+                }
+                if spec.get("strict").is_some_and(|v| !v.is_boolean())
+                    || spec.get("description").is_some_and(|v| !v.is_string())
+                {
+                    return Err(
+                        "json_schema.strict must be boolean and description must be a string"
+                            .into(),
+                    );
+                }
+                let schema = spec
+                    .get("schema")
+                    .filter(|v| v.is_object())
+                    .ok_or("json_schema.schema must be an object")?;
+                Ok(Self::JsonSchema(schema.clone()))
+            }
+            _ => Err(format!("unsupported response_format.type {ty:?}")),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ResponseFormat {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::parse(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GenerateParams {
     pub prompt: String,
@@ -43,6 +119,7 @@ pub struct GenerateParams {
     pub stop: Vec<String>,
     pub reasoning_effort: f32,
     pub image_urls: Vec<String>,
+    pub response_format: ResponseFormat,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +152,17 @@ pub struct GenerateStats {
 
 pub trait InferenceBackend {
     fn model_id(&self) -> &str;
+
+    fn validate_response_format(format: &ResponseFormat) -> Result<(), String>
+    where
+        Self: Sized,
+    {
+        if format.is_structured() {
+            Err("structured output is unavailable on this backend".into())
+        } else {
+            Ok(())
+        }
+    }
     fn generate_stream(
         &mut self,
         params: &GenerateParams,
@@ -120,6 +208,50 @@ struct ChatCompletionReq {
     tools: Option<Vec<Value>>,
     #[serde(default)]
     tool_choice: Option<Value>,
+    #[serde(default)]
+    response_format: ResponseFormat,
+}
+
+fn parse_chat_request<B: InferenceBackend>(body: &[u8]) -> Result<(GenerateParams, bool), String> {
+    let parsed: ChatCompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let reasoning_effort = parse_effort(parsed.reasoning_effort.as_ref())?;
+    let stop = parse_stop_sequences(parsed.stop.as_ref());
+    if parsed.response_format.is_structured() {
+        if !stop.is_empty() {
+            return Err(
+                "stop sequences cannot be combined with a structured response_format".into(),
+            );
+        }
+        if parsed.tools.as_ref().is_some_and(|tools| !tools.is_empty())
+            && parsed.tool_choice.as_ref().and_then(Value::as_str) != Some("none")
+        {
+            return Err(
+                "structured response_format requires tool_choice: none when tools are present"
+                    .into(),
+            );
+        }
+        B::validate_response_format(&parsed.response_format)
+            .map_err(|e| format!("invalid response_format: {e}"))?;
+    }
+    let (_, prompt, image_urls) = extract_chat_multimodal(&parsed.messages).unwrap_or_default();
+    Ok((
+        GenerateParams {
+            prompt,
+            messages: parsed.messages,
+            tools: parsed.tools,
+            tool_choice: parsed.tool_choice,
+            is_chat: true,
+            max_tokens: parsed.max_tokens,
+            temperature: parsed.temperature.unwrap_or(0.0),
+            top_p: parsed.top_p.unwrap_or(1.0),
+            seed: parsed.seed,
+            stop,
+            reasoning_effort,
+            image_urls,
+            response_format: parsed.response_format,
+        },
+        parsed.stream,
+    ))
 }
 
 fn default_max_tokens() -> usize {
@@ -357,9 +489,9 @@ pub fn serve_http(
     serve_http_with_config(bind_addr, backend, ServeConfig::default())
 }
 
-pub fn serve_http_with_config(
+pub fn serve_http_with_config<B: InferenceBackend + Send + 'static>(
     bind_addr: &str,
-    mut backend: impl InferenceBackend + Send + 'static,
+    mut backend: B,
     config: ServeConfig,
 ) -> Result<(), String> {
     let listener =
@@ -457,6 +589,7 @@ pub fn serve_http_with_config(
                     stop: parse_stop_sequences(parsed.stop.as_ref()),
                     reasoning_effort: 0.0,
                     image_urls: Vec::new(),
+                    response_format: ResponseFormat::Text,
                 };
                 if let Err(e) = tx.try_send(QueuedJob {
                     stream,
@@ -468,51 +601,22 @@ pub fn serve_http_with_config(
                 }
             }
             ("POST", "/v1/chat/completions") => {
-                let parsed: ChatCompletionReq = match serde_json::from_slice(&req.body) {
+                let (params, streaming) = match parse_chat_request::<B>(&req.body) {
                     Ok(v) => v,
                     Err(e) => {
                         write_json_response(
                             &mut stream,
                             "400 Bad Request",
-                            &json!({"error": e.to_string()}).to_string(),
+                            &json!({"error": {"message": e, "type": "invalid_request_error"}}).to_string(),
                         );
                         continue;
                     }
-                };
-                let effort = match parse_effort(parsed.reasoning_effort.as_ref()) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        write_json_response(
-                            &mut stream,
-                            "400 Bad Request",
-                            &json!({"error": e}).to_string(),
-                        );
-                        continue;
-                    }
-                };
-                let (_, user, image_urls) = match extract_chat_multimodal(&parsed.messages) {
-                    Ok(v) => v,
-                    Err(_) => (None, String::new(), Vec::new()),
-                };
-                let params = GenerateParams {
-                    prompt: user,
-                    messages: parsed.messages,
-                    tools: parsed.tools,
-                    tool_choice: parsed.tool_choice,
-                    is_chat: true,
-                    max_tokens: parsed.max_tokens,
-                    temperature: parsed.temperature.unwrap_or(0.0),
-                    top_p: parsed.top_p.unwrap_or(1.0),
-                    seed: parsed.seed,
-                    stop: parse_stop_sequences(parsed.stop.as_ref()),
-                    reasoning_effort: effort,
-                    image_urls,
                 };
                 if let Err(e) = tx.try_send(QueuedJob {
                     stream,
                     params,
                     is_chat: true,
-                    streaming: parsed.stream,
+                    streaming,
                 }) {
                     reject_queued_job(e);
                 }
@@ -618,6 +722,13 @@ fn handle_generation(
                     s.prompt_tokens,
                     s.completion_tokens,
                 ),
+                Err(e) if params.response_format.is_structured() => {
+                    let payload = json!({"error": {"message": e, "type": "server_error"}}).to_string();
+                    let _ = stream.write_all(format_sse_data(&payload).as_bytes());
+                    let _ = stream.write_all(format_sse_data("[DONE]").as_bytes());
+                    let _ = stream.flush();
+                    return;
+                }
                 Err(_) => (String::from("stop"), 0, 0),
             };
             if is_chat {
@@ -758,5 +869,185 @@ mod tests {
         assert_eq!(parse_effort(Some(&json!("low"))).unwrap(), 0.2);
         assert_eq!(parse_effort(Some(&json!(0.5))).unwrap(), 0.5);
         assert!(parse_effort(Some(&json!(1.5))).is_err());
+    }
+
+    struct StructuredFixture {
+        fail: bool,
+    }
+
+    impl InferenceBackend for StructuredFixture {
+        fn model_id(&self) -> &str {
+            "fixture"
+        }
+
+        fn validate_response_format(format: &ResponseFormat) -> Result<(), String> {
+            if let ResponseFormat::JsonSchema(schema) = format {
+                if schema["type"] != "object" {
+                    return Err("fixture expects an object schema".into());
+                }
+            }
+            Ok(())
+        }
+
+        fn generate_stream(
+            &mut self,
+            params: &GenerateParams,
+            on_event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            assert!(params.response_format.is_structured());
+            on_event(StreamEvent::Reasoning("private calculation".into()));
+            if self.fail {
+                return Err("grammar exhausted".into());
+            }
+            on_event(StreamEvent::Content("{\"ok\":".into()));
+            on_event(StreamEvent::Content("true}".into()));
+            Ok(GenerateStats {
+                prompt_tokens: 9,
+                completion_tokens: 4,
+                finish_reason: "stop".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn chat_body(format: Value, stream: bool) -> Value {
+        json!({
+            "messages": [{"role":"user","content":"Return JSON."}],
+            "response_format":format,
+            "stream":stream
+        })
+    }
+
+    #[test]
+    fn parses_response_format_and_rejects_bad_envelopes_and_schemas() {
+        for stream in [false, true] {
+            let spec = json!({
+                "type":"json_schema",
+                "json_schema":{"name":"result_1","description":"example","strict":true,"schema":{"type":"object"}}
+            });
+            let body = chat_body(spec, stream).to_string();
+            let (params, parsed_stream) =
+                parse_chat_request::<StructuredFixture>(body.as_bytes()).unwrap();
+            assert_eq!(parsed_stream, stream);
+            assert_eq!(params.prompt, "Return JSON.");
+            assert_eq!(
+                params.response_format,
+                ResponseFormat::JsonSchema(json!({"type":"object"}))
+            );
+        }
+
+        for format in [
+            Value::Null,
+            json!("json_object"),
+            json!({}),
+            json!({"type":"csv"}),
+            json!({"type":"json_object","json_schema":{}}),
+            json!({"type":"json_schema"}),
+            json!({"type":"json_schema","json_schema":{"schema":{}}}),
+            json!({"type":"json_schema","json_schema":{"name":"with space","schema":{}}}),
+            json!({"type":"json_schema","json_schema":{"name":"x","schema":[]}}),
+            json!({"type":"json_schema","json_schema":{"name":"x","schema":{"type":"object"},"strict":"true"}}),
+            json!({"type":"json_schema","json_schema":{"name":"x","schema":{"type":"typo"}}}),
+        ] {
+            for stream in [false, true] {
+                assert!(
+                    parse_chat_request::<StructuredFixture>(
+                        chat_body(format.clone(), stream).to_string().as_bytes()
+                    )
+                    .is_err(),
+                    "{format}"
+                );
+            }
+        }
+
+        let mut body = chat_body(json!({"type":"json_object"}), false);
+        assert_eq!(
+            parse_chat_request::<StructuredFixture>(body.to_string().as_bytes())
+                .unwrap()
+                .0
+                .response_format,
+            ResponseFormat::JsonObject
+        );
+        body["stop"] = json!("}");
+        assert!(parse_chat_request::<StructuredFixture>(body.to_string().as_bytes()).is_err());
+        body["response_format"] = json!({"type":"text"});
+        assert_eq!(
+            parse_chat_request::<StructuredFixture>(body.to_string().as_bytes())
+                .unwrap()
+                .0
+                .response_format,
+            ResponseFormat::Text
+        );
+        body.as_object_mut().unwrap().remove("response_format");
+        assert_eq!(
+            parse_chat_request::<StructuredFixture>(body.to_string().as_bytes())
+                .unwrap()
+                .0
+                .response_format,
+            ResponseFormat::Text
+        );
+    }
+
+    fn fixture_http_response(body: Value, fail: bool) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        let (params, stream) =
+            parse_chat_request::<StructuredFixture>(body.to_string().as_bytes()).unwrap();
+        handle_generation(
+            &mut socket,
+            &mut StructuredFixture { fail },
+            &params,
+            true,
+            stream,
+        );
+        drop(socket);
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn structured_completion_in_sse_and_non_streaming_envelopes() {
+        let sse = fixture_http_response(chat_body(json!({"type":"json_object"}), true), false);
+        assert!(
+            sse.starts_with("HTTP/1.1 200 OK") && sse.contains("Content-Type: text/event-stream")
+        );
+        let mut collected = String::new();
+        let mut saw_reasoning = false;
+        let mut saw_finish = false;
+        for line in sse.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            if line == "[DONE]" {
+                break;
+            }
+            let chunk: Value = serde_json::from_str(line).unwrap();
+            let choice = &chunk["choices"][0];
+            if let Some(delta) = choice["delta"]["content"].as_str() {
+                collected.push_str(delta);
+            }
+            saw_reasoning |= choice["delta"]["reasoning_content"] == "private calculation";
+            saw_finish |= choice["finish_reason"] == "stop" && chunk["usage"]["total_tokens"] == 13;
+        }
+        assert!(saw_reasoning && saw_finish && sse.ends_with("data: [DONE]\n\n"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&collected).unwrap(),
+            json!({"ok":true})
+        );
+
+        let full = fixture_http_response(chat_body(json!({"type":"json_object"}), false), false);
+        let full: Value = serde_json::from_str(full.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(full["choices"][0]["message"]["content"], "{\"ok\":true}");
+        assert_eq!(
+            full["choices"][0]["message"]["reasoning_content"],
+            "private calculation"
+        );
+        assert_eq!(full["choices"][0]["finish_reason"], "stop");
+
+        let error = fixture_http_response(chat_body(json!({"type":"json_object"}), true), true);
+        assert!(error.contains("grammar exhausted") && error.ends_with("data: [DONE]\n\n"));
+        assert!(!error.contains("\"finish_reason\":\"stop\""));
     }
 }

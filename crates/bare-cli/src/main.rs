@@ -6,10 +6,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bare_cuda::{CudaContext, CudaDevice, DeviceBuffer};
+use bare_model::structured::{Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
+use bare_model::tokenizer::{
+    TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_END_SAMPLING, TOK_MSG_MODEL,
+};
 use bare_model::{
     find_stop_suffix, format_chat_prompt, generate_speculative_sampled_stream,
     image_placeholder_token_id, load_image_source, parse_reasoning_effort_str, render_chat_prompt,
-    BareTokenizer, DFlash2Engine, DsparkEngine, DsparkWeights, InklingEngine, InklingModelConfig,
+    BareModelEngine, BareTokenizer, DFlash2Engine, DsparkEngine, DsparkWeights, InklingEngine, InklingModelConfig,
     InklingStreamParser, InklingTextWeights, ModelKind, ParsedDelta, PrefixCache, QuantConfig,
     SafetensorsArchive, SamplingParams, ShardConfig, SpecDrafter, VisionEngine, DRAFT_STEPS_AUTO,
     MAX_PREFILL_B,
@@ -18,7 +22,7 @@ use bare_runtime::comm::NoopCommunicator;
 use bare_runtime::diag::run_system_diag;
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB, MIB};
 use bare_server::{
-    serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, ServeConfig,
+    serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, ResponseFormat, ServeConfig,
     StreamEvent,
 };
 
@@ -849,6 +853,85 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn response_schema(format: &ResponseFormat) -> Result<Option<Schema>, String> {
+    match format {
+        ResponseFormat::Text => Ok(None),
+        ResponseFormat::JsonObject => Ok(Some(Schema::object())),
+        ResponseFormat::JsonSchema(value) => Schema::compile(value).map(Some),
+    }
+}
+
+/// Shared, non-speculative target decoding from the already-prefilled logits.
+fn decode_structured(
+    engine: &mut dyn BareModelEngine,
+    initial_logits: Option<Vec<f32>>,
+    sampler: &mut StructuredSampler<'_>,
+    params: &GenerateParams,
+    prompt_tokens: usize,
+    t_request: Instant,
+    on_event: &mut dyn FnMut(StreamEvent) -> bool,
+) -> Result<GenerateStats, String> {
+    let sampling = SamplingParams {
+        temperature: params.temperature,
+        top_p: params.top_p,
+        seed: params.seed,
+        stop: Vec::new(),
+    };
+    let started = Instant::now();
+    let mut stats = GenerateStats {
+        prompt_tokens,
+        finish_reason: "length".into(),
+        ..Default::default()
+    };
+    for step in 0..params.max_tokens {
+        let logits = if step == 0 {
+            initial_logits.as_deref()
+        } else {
+            None
+        };
+        let token = sampler.next(
+            logits.unwrap_or_else(|| engine.logits()),
+            engine.vocab_size(),
+            &sampling,
+        )?;
+        stats.completion_tokens += 1;
+        let event = match sampler.accept(token)? {
+            StructuredEvent::Boundary => None,
+            StructuredEvent::Reasoning(text) if !text.is_empty() => {
+                Some(StreamEvent::Reasoning(text))
+            }
+            StructuredEvent::Content(text) if !text.is_empty() => Some(StreamEvent::Content(text)),
+            StructuredEvent::End => {
+                stats.finish_reason = "stop".into();
+                break;
+            }
+            _ => None,
+        };
+        if let Some(event) = event {
+            stats
+                .ttft_ms
+                .get_or_insert_with(|| t_request.elapsed().as_secs_f64() * 1000.0);
+            if !on_event(event) {
+                break;
+            }
+        }
+        if sampler.closed() {
+            stats.finish_reason = "stop".into();
+            break;
+        }
+        if step + 1 == params.max_tokens || engine.pos() >= engine.max_seq_len() {
+            if sampler.complete() {
+                stats.finish_reason = "stop".into();
+            }
+            break;
+        }
+        engine.decode_step(token)?;
+    }
+    stats.decode_tok_s =
+        Some(stats.completion_tokens.saturating_sub(1) as f64 / started.elapsed().as_secs_f64());
+    Ok(stats)
+}
+
 struct BareBackend {
     vision: Option<VisionEngine>,
     dspark: Option<SpecDrafter>,
@@ -859,9 +942,14 @@ struct BareBackend {
     guard: MemoryGuard,
     draft_steps: usize,
     prefix: PrefixCache,
+    structured_vocab: std::sync::OnceLock<Result<TokenVocabulary, String>>,
 }
 
 impl InferenceBackend for BareBackend {
+    fn validate_response_format(format: &ResponseFormat) -> Result<(), String> {
+        response_schema(format).map(|_| ())
+    }
+
     fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -872,7 +960,7 @@ impl InferenceBackend for BareBackend {
         on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
         let t_request = Instant::now();
-        let (prompt_ids, _vis_bufs, vis_spans) = if !params.image_urls.is_empty() {
+        let (mut prompt_ids, _vis_bufs, vis_spans) = if !params.image_urls.is_empty() {
             if self.vision.is_none() {
                 let vcfg = self
                     .engine
@@ -907,6 +995,53 @@ impl InferenceBackend for BareBackend {
             };
             (self.tokenizer.encode(&formatted, false)?, Vec::new(), Vec::new())
         };
+        if let Some(schema) = response_schema(&params.response_format)? {
+            let vocabulary = self
+                .structured_vocab
+                .get_or_init(|| TokenVocabulary::from_dir(&self.model_dir))
+                .as_ref()
+                .map_err(Clone::clone)?;
+            let boundary = if params.reasoning_effort > 0.0 {
+                Some(TOK_CONTENT_TEXT)
+            } else {
+                // Start the answer span in the prompt. The first sampled token
+                // then belongs to the JSON grammar.
+                prompt_ids.push(TOK_CONTENT_TEXT);
+                None
+            };
+            let stop_ids = [
+                self.engine.config().eos_token_id,
+                TOK_END_SAMPLING,
+                TOK_END_MESSAGE,
+            ];
+            let mut sampler = StructuredSampler::new(
+                &schema,
+                vocabulary,
+                boundary,
+                &[TOK_CONTENT_THINKING, TOK_MSG_MODEL, TOK_END_MESSAGE],
+                &stop_ids,
+                params.seed,
+            );
+            // Structured turns do not have drafter context. Isolate their target
+            // KV state from the saved speculative conversations.
+            self.engine.reset_caches()?;
+            let result = (|| {
+                self.engine
+                    .prefill_chunked(&prompt_ids, &vis_spans, |_, _, _, _| Ok(()))?;
+                let logits = self.engine.prefill_logits().to_vec();
+                decode_structured(
+                    &mut self.engine,
+                    Some(logits),
+                    &mut sampler,
+                    params,
+                    prompt_ids.len(),
+                    t_request,
+                    on_event,
+                )
+            })();
+            let reset = self.engine.reset_caches();
+            return result.and_then(|stats| reset.map(|_| stats));
+        }
         let prompt_tokens = prompt_ids.len();
 
         let pick = self
@@ -1043,6 +1178,227 @@ impl InferenceBackend for BareBackend {
     }
 }
 
+struct QwenServingBackend {
+    q: qwen_cli::LoadedQwen,
+    model_id: String,
+    vocabulary: TokenVocabulary,
+    think_start: Option<u32>,
+    think_end: Option<u32>,
+    stop_ids: Vec<u32>,
+}
+
+impl InferenceBackend for QwenServingBackend {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn validate_response_format(format: &ResponseFormat) -> Result<(), String> {
+        response_schema(format).map(|_| ())
+    }
+
+    fn generate_stream(
+        &mut self,
+        params: &GenerateParams,
+        on_event: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<GenerateStats, String> {
+        let t_request = Instant::now();
+        if !params.image_urls.is_empty() {
+            return Err("qwen3_moe is text-only".into());
+        }
+        let text = if params.is_chat {
+            if params.messages.is_empty() {
+                let messages = [serde_json::json!({"role":"user","content":params.prompt})];
+                bare_model::render_qwen_chat(&messages, params.reasoning_effort)
+            } else {
+                bare_model::render_qwen_chat(&params.messages, params.reasoning_effort)
+            }
+        } else {
+            params.prompt.clone()
+        };
+        let prompt = self.q.tokenizer.encode(&text, false)?;
+        let reuse = self.q.engine.prefix_reuse_len(&prompt);
+        if reuse == 0 {
+            self.q.engine.reset_caches()?;
+        } else {
+            eprintln!("[prefix-cache] reused {reuse} / {} tokens", prompt.len());
+        }
+
+        let mut in_think = params.is_chat && params.reasoning_effort > 0.0;
+        if let Some(schema) = response_schema(&params.response_format)? {
+            let boundary = if in_think {
+                Some(
+                    self.think_end
+                        .ok_or("Qwen tokenizer does not define </think>")?,
+                )
+            } else {
+                None
+            };
+            let controls: Vec<_> = self.think_start.into_iter().collect();
+            let mut sampler = StructuredSampler::new(
+                &schema,
+                &self.vocabulary,
+                boundary,
+                &controls,
+                &self.stop_ids,
+                params.seed,
+            );
+            self.q.engine.prefill(&prompt[reuse..])?;
+            let mut stats = decode_structured(
+                &mut self.q.engine,
+                None,
+                &mut sampler,
+                params,
+                prompt.len(),
+                t_request,
+                on_event,
+            )?;
+            stats.prefix_cache_hit = Some(reuse > 0);
+            return Ok(stats);
+        }
+
+        let sampling = SamplingParams {
+            temperature: params.temperature,
+            top_p: params.top_p,
+            seed: params.seed,
+            stop: params.stop.clone(),
+        };
+        let mut utf8_tokens = Vec::new();
+        let mut read = 0;
+        let mut prefix = 0;
+        let mut ttft_ms = None;
+        let mut content = String::new();
+        let mut content_started = false;
+        let mut stopped = false;
+        let tokenizer = &self.q.tokenizer;
+        let generated = bare_model::generate_stream(
+            &mut self.q.engine,
+            &prompt[reuse..],
+            params.max_tokens,
+            &sampling,
+            &mut |tokens| {
+                ttft_ms.get_or_insert_with(|| t_request.elapsed().as_secs_f64() * 1000.0);
+                for &token in tokens {
+                    if self.stop_ids.contains(&token) {
+                        stopped = true;
+                        return false;
+                    }
+                    if Some(token) == self.think_start {
+                        in_think = true;
+                        continue;
+                    }
+                    if Some(token) == self.think_end {
+                        in_think = false;
+                        continue;
+                    }
+
+                    utf8_tokens.push(token);
+                    let prev = tokenizer
+                        .decode(&utf8_tokens[prefix..read], false)
+                        .unwrap_or_default();
+                    let now = tokenizer
+                        .decode(&utf8_tokens[prefix..], false)
+                        .unwrap_or_default();
+                    if now.ends_with('\u{FFFD}') {
+                        continue;
+                    }
+                    let Some(delta) = now.get(prev.len()..).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    prefix = read;
+                    read = utf8_tokens.len();
+                    if in_think {
+                        if !on_event(StreamEvent::Reasoning(delta.into())) {
+                            return false;
+                        }
+                        continue;
+                    }
+
+                    let delta = if content_started {
+                        delta
+                    } else {
+                        delta.trim_start_matches('\n')
+                    };
+                    if delta.is_empty() {
+                        continue;
+                    }
+                    content_started = true;
+                    if !params.stop.is_empty() {
+                        content.push_str(delta);
+                        if let Some(cut) = find_stop_suffix(&content, &params.stop) {
+                            let emit = delta.len().saturating_sub(content.len() - cut);
+                            if emit > 0 {
+                                on_event(StreamEvent::Content(delta[..emit].into()));
+                            }
+                            stopped = true;
+                            return false;
+                        }
+                    }
+                    if !on_event(StreamEvent::Content(delta.into())) {
+                        return false;
+                    }
+                }
+                true
+            },
+        )?;
+        let completion_tokens = generated.token_ids.len();
+        let finish = if completion_tokens >= params.max_tokens && !stopped {
+            "length"
+        } else {
+            "stop"
+        };
+        Ok(GenerateStats {
+            prompt_tokens: prompt.len(),
+            completion_tokens,
+            finish_reason: finish.into(),
+            ttft_ms,
+            decode_tok_s: Some(generated.decode_tok_s),
+            prefix_cache_hit: Some(reuse > 0),
+            ..Default::default()
+        })
+    }
+}
+
+fn run_qwen_serve(
+    dir: &Path,
+    opts: qwen_cli::QwenOpts,
+    bind: &str,
+    model_id: String,
+    config: ServeConfig,
+) -> Result<(), String> {
+    let vocabulary = match TokenVocabulary::from_dir(dir) {
+        Ok(vocabulary) => vocabulary,
+        Err(e) => {
+            eprintln!("structured output unavailable for this tokenizer: {e}");
+            return qwen_cli::run_serve(dir, opts, bind, model_id, config);
+        }
+    };
+    let q = qwen_cli::load(dir, opts)?;
+    let single = |text: &str| {
+        let ids = q.tokenizer.encode(text, false).ok()?;
+        (ids.len() == 1).then(|| ids[0])
+    };
+    let think_start = single("<think>");
+    let think_end = single("</think>");
+    let mut stop_ids = vec![q.engine.config().eos_token_id];
+    stop_ids.extend(single("<|endoftext|>"));
+    println!(
+        "bare serve listening on http://{bind} (qwen3_moe, loaded in {:.1} ms, max_seq_len={}, auth={})",
+        q.load_ms, q.engine.max_seq_len, config.api_key.is_some()
+    );
+    serve_http_with_config(
+        bind,
+        QwenServingBackend {
+            q,
+            model_id,
+            vocabulary,
+            think_start,
+            think_end,
+            stop_ids,
+        },
+        config,
+    )
+}
+
 fn run_serve(args: &[String]) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = None;
     let mut host = String::from("0.0.0.0");
@@ -1106,7 +1462,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         }
         let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk: None, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
         let model_id = model_spec.to_string_lossy().trim_end_matches('/').to_string();
-        return qwen_cli::run_serve(&dir, opts, &format!("{host}:{port}"), model_id, ServeConfig { api_key, max_queue });
+        return run_qwen_serve(&dir, opts, &format!("{host}:{port}"), model_id, ServeConfig { api_key, max_queue });
     }
     let t_load = Instant::now();
 
@@ -1185,6 +1541,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         guard,
         draft_steps,
         prefix,
+        structured_vocab: std::sync::OnceLock::new(),
     };
     serve_http_with_config(&bind_addr, backend, ServeConfig { api_key, max_queue })
 }
