@@ -153,6 +153,8 @@ pub struct InklingKernels {
     moe_mxfp8_w2_mma: *mut c_void,
     attention_prefill_mma: *mut c_void,
     attention_prefill_mma_relproj: *mut c_void,
+    attn_res_prefill: *mut c_void,
+    controller_mix_apply_prefill: *mut c_void,
     moe_w2_reduce_prefill: *mut c_void,
     linear_nvfp4_mma_prefill: *mut c_void,
     /// Batched prefill (M > 8) runs dense GEMMs on tensor cores (default). Off selects the
@@ -205,6 +207,8 @@ fn set_max_dyn_smem(func: *mut c_void, bytes: usize, op: &'static str) -> Result
 const PM_LIN_TILE: u32 = 128;
 const PM_LIN_SMEM: usize = 4 * (128 + 128) * 32 * 2;
 const PM_MOE_ROWS: u32 = 128;
+/// Batches up to this size are speculative verify / decode; larger ones are prefill.
+const MAX_VERIFY_ROWS: i32 = 8;
 const PM_ATTN_SMEM: usize = (2 * 64 * 128 + 16 * 152 + 4 * 16 * 88) * 2;
 const PM_MOE_NVFP4_SMEM: usize = 3 * (64 * 64 * 2 + 128 * 32 + 128 * 4);
 /// Largest reduction length the MXFP8 MoE kernels accept (their block scales live in shared memory).
@@ -340,6 +344,8 @@ impl InklingKernels {
             moe_mxfp8_w2_mma: get_mma("moe_mxfp8_w2_mma")?,
             attention_prefill_mma: get_mma("attention_prefill_mma_f32")?,
             attention_prefill_mma_relproj: get_mma("attention_prefill_mma_relproj_f32")?,
+            attn_res_prefill: get_mma("attn_res_prefill_f32")?,
+            controller_mix_apply_prefill: get_mma("controller_mix_apply_prefill_f32")?,
             moe_w2_reduce_prefill: get_mma("moe_w2_reduce_prefill_bf16")?,
             linear_nvfp4_mma_prefill: get_mma("linear_nvfp4_mma_prefill_bf16")?,
             mma_prefill: AtomicBool::new(true),
@@ -1026,6 +1032,22 @@ impl InklingKernels {
             &mut eps as *mut _ as *mut c_void,
             &mut out as *mut _ as *mut c_void,
         ];
+        // Batched prefill on the tensor-core path: vectorized single-pass kernel (one
+        // thread per 8 hidden elements).
+        let aligned = sources.ptrs[..n_sources.clamp(0, 16) as usize].iter().all(|&s| s % 16 == 0)
+            && partial_addend % 16 == 0
+            && queries_scaled % 16 == 0
+            && out % 16 == 0;
+        if m_tokens > MAX_VERIFY_ROWS
+            && self.mma_prefill()
+            && hidden % 256 == 0
+            && hidden / 8 <= 1024
+            && (1..=16).contains(&n_sources)
+            && (1..=3).contains(&n_queries)
+            && aligned
+        {
+            return launch_raw(self.attn_res_prefill, (m_tokens as u32, 1, 1), ((hidden / 8) as u32, 1, 1), stream, &mut p);
+        }
         launch_raw(self.attn_res_batch, (m_tokens as u32, 1, 1), (256, 1, 1), stream, &mut p)
     }
 
@@ -1101,6 +1123,28 @@ impl InklingKernels {
         mut rank: i32,
         mut out_f32: u64,
     ) -> Result<(), CudaError> {
+        // Batched prefill on the tensor-core path: rank-64 gain / forget products on MMA.
+        if m_tokens > MAX_VERIFY_ROWS
+            && self.mma_prefill()
+            && rank == 64
+            && hidden % 64 == 0
+            && [dest_bf16, dest_f32, msg_f32, out_f32].iter().all(|&ptr| ptr % 8 == 0)
+            && [latent_bf16, gain_w, forget_w].iter().all(|&ptr| ptr % 16 == 0)
+        {
+            let mut q = [
+                &mut dest_bf16 as *mut _ as *mut c_void,
+                &mut dest_f32 as *mut _ as *mut c_void,
+                &mut msg_f32 as *mut _ as *mut c_void,
+                &mut latent_bf16 as *mut _ as *mut c_void,
+                &mut gain_w as *mut _ as *mut c_void,
+                &mut forget_w as *mut _ as *mut c_void,
+                &mut m_tokens as *mut _ as *mut c_void,
+                &mut hidden as *mut _ as *mut c_void,
+                &mut out_f32 as *mut _ as *mut c_void,
+            ];
+            let grid = ((hidden / 64) as u32, (m_tokens as u32).div_ceil(64), 1);
+            return launch_raw(self.controller_mix_apply_prefill, grid, (128, 1, 1), stream, &mut q);
+        }
         let grid = (hidden as u32).div_ceil(32);
         let tiles = (m_tokens.max(1) as u32).div_ceil(8);
         let mut p = [

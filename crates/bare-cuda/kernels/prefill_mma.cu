@@ -1367,3 +1367,248 @@ extern "C" __global__ void __launch_bounds__(PM_THREADS) linear_nvfp4_mma_prefil
         }
     }
 }
+
+// =======================================================================================
+// Prefill-only glue kernels (batched prefill, M > 8, tensor-core path). Same math as the
+// CUDA-core *_batch kernels in inkling2.cu; reductions are regrouped (not bit-identical),
+// which the tensor-core prefill path already tolerates.
+// =======================================================================================
+
+struct AttnResSources {
+    const uint16_t* ptrs[16];
+};
+
+__device__ __forceinline__ void p2_bf16x8_to_f32(uint4 u, float (&v)[8]) {
+    const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&u);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 f = __bfloat1622float2(p[j]);
+        v[2 * j] = f.x;
+        v[2 * j + 1] = f.y;
+    }
+}
+
+// Attention residual over n_sources (<= 16) blocks and n_queries (<= 3) queries for one
+// token per CTA (as attn_res_batch_f32). Each thread owns 8 contiguous hidden elements
+// (uint4 / float4 I/O); one pass over the sources produces every source's sum of squares
+// and query dots, reduced with a single barrier; a second pass mixes all queries at once.
+// Block: hidden / 8 threads (a multiple of 32, <= 1024); grid: m_tokens.
+extern "C" __global__ void __launch_bounds__(1024) attn_res_prefill_f32(
+    AttnResSources sources,
+    int n_sources,
+    const uint16_t* __restrict__ partial_addend,
+    const float* __restrict__ queries_scaled,
+    int n_queries,
+    int m_tokens,
+    int hidden,
+    int normalize_values,
+    float eps,
+    float* __restrict__ out
+) {
+    __shared__ float red[32][16][4];   // [warp][source][sum_sq, dot q0..q2]
+    __shared__ float rstd_s[16];
+    __shared__ float logit_s[16][3];
+    int t = blockIdx.x;
+    int c = threadIdx.x;                // 8-element chunk
+    int warp = c >> 5;
+    int lane = c & 31;
+    int nwarps = blockDim.x >> 5;
+    size_t tok_off = (size_t)t * hidden + (size_t)c * 8;
+
+    float qv[3][8];
+    #pragma unroll
+    for (int q = 0; q < 3; ++q) {
+        if (q < n_queries) {
+            const float4* qp = reinterpret_cast<const float4*>(queries_scaled + (size_t)q * hidden + c * 8);
+            float4 a = qp[0], b = qp[1];
+            qv[q][0] = a.x; qv[q][1] = a.y; qv[q][2] = a.z; qv[q][3] = a.w;
+            qv[q][4] = b.x; qv[q][5] = b.y; qv[q][6] = b.z; qv[q][7] = b.w;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) qv[q][j] = 0.0f;
+        }
+    }
+
+    auto load_src = [&](int s, float (&v)[8]) {
+        p2_bf16x8_to_f32(*reinterpret_cast<const uint4*>(sources.ptrs[s] + tok_off), v);
+        if (partial_addend != nullptr && s == n_sources - 1) {
+            float a[8];
+            p2_bf16x8_to_f32(*reinterpret_cast<const uint4*>(partial_addend + tok_off), a);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] += a[j];
+        }
+    };
+
+    for (int s = 0; s < n_sources; ++s) {
+        float v[8];
+        load_src(s, v);
+        float r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            r[0] += v[j] * v[j];
+            r[1] += v[j] * qv[0][j];
+            r[2] += v[j] * qv[1][j];
+            r[3] += v[j] * qv[2][j];
+        }
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) r[k] += __shfl_xor_sync(0xFFFFFFFFu, r[k], o);
+        }
+        if (lane == 0) {
+            red[warp][s][0] = r[0];
+            red[warp][s][1] = r[1];
+            red[warp][s][2] = r[2];
+            red[warp][s][3] = r[3];
+        }
+    }
+    __syncthreads();
+    if (c < n_sources) {
+        float ss = 0.0f, d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
+        for (int w = 0; w < nwarps; ++w) {
+            ss += red[w][c][0];
+            d0 += red[w][c][1];
+            d1 += red[w][c][2];
+            d2 += red[w][c][3];
+        }
+        float rstd = rsqrtf(ss / (float)hidden + eps);
+        rstd_s[c] = rstd;
+        logit_s[c][0] = d0 * rstd;
+        logit_s[c][1] = d1 * rstd;
+        logit_s[c][2] = d2 * rstd;
+    }
+    __syncthreads();
+    if (c < n_queries) {
+        float mx = -1e30f;
+        for (int s = 0; s < n_sources; ++s) mx = fmaxf(mx, logit_s[s][c]);
+        float denom = 0.0f;
+        for (int s = 0; s < n_sources; ++s) {
+            float p = expf(logit_s[s][c] - mx);
+            logit_s[s][c] = p;
+            denom += p;
+        }
+        float inv = 1.0f / denom;
+        for (int s = 0; s < n_sources; ++s) logit_s[s][c] *= inv;
+    }
+    __syncthreads();
+
+    float acc[3][8];
+    #pragma unroll
+    for (int q = 0; q < 3; ++q)
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[q][j] = 0.0f;
+    for (int s = 0; s < n_sources; ++s) {
+        float v[8];
+        load_src(s, v);
+        float nrm = normalize_values ? rstd_s[s] : 1.0f;
+        #pragma unroll
+        for (int q = 0; q < 3; ++q) {
+            if (q < n_queries) {
+                float w = logit_s[s][q] * nrm;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) acc[q][j] += w * v[j];
+            }
+        }
+    }
+    #pragma unroll
+    for (int q = 0; q < 3; ++q) {
+        if (q < n_queries) {
+            float4* oq = reinterpret_cast<float4*>(out + ((size_t)q * m_tokens + t) * hidden + c * 8);
+            oq[0] = make_float4(acc[q][0], acc[q][1], acc[q][2], acc[q][3]);
+            oq[1] = make_float4(acc[q][4], acc[q][5], acc[q][6], acc[q][7]);
+        }
+    }
+}
+
+// Loop-controller mix for batched prefill (as controller_mix_apply_batch_f32 with rank 64):
+// g = latent . gain[i], f = latent . forget[i] on tensor cores (BF16 MMA, FP32 accumulate),
+// out = (1 - tanh f) * dest + tanh g * msg. CTA: 64 tokens x 64 hidden columns, 4 warps of
+// 16 tokens; gain / forget tiles staged in padded shared memory. hidden % 64 == 0.
+// Grid: (hidden / 64, ceil(m / 64)), block 128.
+#define CM_LD 72
+extern "C" __global__ void __launch_bounds__(128) controller_mix_apply_prefill_f32(
+    const uint16_t* __restrict__ dest_bf16,
+    const float* __restrict__ dest_f32,
+    const float* __restrict__ msg_f32,
+    const uint16_t* __restrict__ latent_bf16,   // [m][64]
+    const uint16_t* __restrict__ gain_w,        // [hidden][64]
+    const uint16_t* __restrict__ forget_w,      // [hidden][64]
+    int m_tokens,
+    int hidden,
+    float* __restrict__ out_f32
+) {
+    __shared__ __align__(16) uint16_t Gs[64 * CM_LD];
+    __shared__ __align__(16) uint16_t Fs[64 * CM_LD];
+    int i0 = blockIdx.x * 64;
+    int t0 = blockIdx.y * 64;
+    int tid = threadIdx.x;
+    // 64 rows x 8 chunks of 16 B per matrix: 4 + 4 per thread.
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int idx = tid + k * 128;
+        int r = idx >> 3;
+        int ch = idx & 7;
+        *reinterpret_cast<uint4*>(Gs + r * CM_LD + ch * 8) = __ldg(reinterpret_cast<const uint4*>(gain_w + (size_t)(i0 + r) * 64 + ch * 8));
+        *reinterpret_cast<uint4*>(Fs + r * CM_LD + ch * 8) = __ldg(reinterpret_cast<const uint4*>(forget_w + (size_t)(i0 + r) * 64 + ch * 8));
+    }
+    __syncthreads();
+
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int gid = lane >> 2;
+    int tq = lane & 3;
+    int tr0 = t0 + warp * 16 + gid;
+    int tr1 = tr0 + 8;
+    bool l0 = tr0 < m_tokens;
+    bool l1 = tr1 < m_tokens;
+    if (t0 + warp * 16 >= m_tokens) return;
+
+    uint32_t a[4][4];
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        int kc = ks * 16 + tq * 2;
+        a[ks][0] = l0 ? *reinterpret_cast<const uint32_t*>(latent_bf16 + (size_t)tr0 * 64 + kc) : 0u;
+        a[ks][1] = l1 ? *reinterpret_cast<const uint32_t*>(latent_bf16 + (size_t)tr1 * 64 + kc) : 0u;
+        a[ks][2] = l0 ? *reinterpret_cast<const uint32_t*>(latent_bf16 + (size_t)tr0 * 64 + kc + 8) : 0u;
+        a[ks][3] = l1 ? *reinterpret_cast<const uint32_t*>(latent_bf16 + (size_t)tr1 * 64 + kc + 8) : 0u;
+    }
+    float g[8][4], f[8][4];
+    #pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            g[nt][q] = 0.0f;
+            f[nt][q] = 0.0f;
+        }
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const uint16_t* gr = Gs + (nt * 8 + gid) * CM_LD + ks * 16 + tq * 2;
+            const uint16_t* fr = Fs + (nt * 8 + gid) * CM_LD + ks * 16 + tq * 2;
+            uint32_t bg[2] = {*reinterpret_cast<const uint32_t*>(gr), *reinterpret_cast<const uint32_t*>(gr + 8)};
+            uint32_t bfv[2] = {*reinterpret_cast<const uint32_t*>(fr), *reinterpret_cast<const uint32_t*>(fr + 8)};
+            pm_mma_16816(g[nt], a[ks], bg);
+            pm_mma_16816(f[nt], a[ks], bfv);
+        }
+    }
+    #pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        int col = i0 + nt * 8 + tq * 2;
+        #pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            int t = hh ? tr1 : tr0;
+            if (!(hh ? l1 : l0)) continue;
+            size_t off = (size_t)t * hidden + col;
+            float2 d;
+            if (dest_f32) {
+                d = *reinterpret_cast<const float2*>(dest_f32 + off);
+            } else {
+                d = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(dest_bf16 + off));
+            }
+            float2 mm = *reinterpret_cast<const float2*>(msg_f32 + off);
+            float2 o;
+            o.x = (1.0f - tanhf(f[nt][2 * hh])) * d.x + tanhf(g[nt][2 * hh]) * mm.x;
+            o.y = (1.0f - tanhf(f[nt][2 * hh + 1])) * d.y + tanhf(g[nt][2 * hh + 1]) * mm.y;
+            *reinterpret_cast<float2*>(out_f32 + off) = o;
+        }
+    }
+}

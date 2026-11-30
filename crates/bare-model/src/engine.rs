@@ -20,7 +20,12 @@ use crate::weights::InklingTextWeights;
 pub const MAX_VERIFY_B: usize = 8;
 /// Largest batched-prefill chunk. Per-token scratch, conv save slots, taps and the local
 /// sliding-window KV rings are sized for this.
-pub const MAX_PREFILL_B: usize = 1024;
+pub const MAX_PREFILL_B: usize = 2048;
+/// Largest chunk of the CUDA-core batched-prefill path (`--exact-prefill`, or attention
+/// shapes the tensor-core kernels do not cover). Scratch only that path uses (the
+/// [m][heads][rel_extent] relative-bias tensor and split-K attention partials) is sized
+/// for this, and prefill chunks are capped to it whenever that path runs.
+pub const MAX_EXACT_PREFILL_B: usize = 1024;
 
 /// Which rows of a forward batch run through the LM head.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -219,14 +224,21 @@ impl InklingEngine {
             + (2 * q_dim + r_dim) * 2 + q_dim * 2 + q_dim * 4        // q, gate, r, gated, attn_out
             + 4 * kv_dim * 2                                         // k, v, k_conv, v_conv
             + heads * 2 + 2 * kv_heads * tc.sconv_kernel_size * 2   // sinks, dyn weights
-            + heads * tc.rel_extent * 2 + heads * 4                  // rel bias, lse
-            + heads * 12 * (tc.head_dim + 2) * 4                     // split-K partials
+            + heads * 4                                              // lse
             + tc.n_routed_experts * 4 + 2 * topk * 4                 // router logits, top-k
-            + topk * (tc.intermediate_size * 2 + h * 4 + 4)          // moe act, w2 partials, perm
+            + topk * (tc.intermediate_size * 2 + 4)                  // moe act, perm
             + 2 * h * 2 + tc.loop_config.gate_rank * 2               // controller concat/latent
             + 4 * h * 2;                                             // taps
         let moe_groups = Self::moe_max_groups_for(tc.n_routed_experts, MAX_B);
+        // CUDA-core-only scratch (relative-bias tensor, split-K m / l) is sized for
+        // MAX_EXACT_PREFILL_B rows; the split-K output partials share one buffer with the
+        // MoE W2 partials (never live at the same time).
+        const EXACT_B: usize = MAX_EXACT_PREFILL_B;
+        let split_out_bytes = EXACT_B * heads * 12 * tc.head_dim * 4;
+        let w2_part_bytes = MAX_B * topk * h * 4;
         let scratch_est = MAX_B * per_row_bytes
+            + EXACT_B * (heads * tc.rel_extent * 2 + 2 * heads * 12 * 4)
+            + split_out_bytes.max(w2_part_bytes)
             + moe_groups * 10 * 4
             + MAX_B * topk * 4
             + InklingKernels::moe_mma_max_work(tc.n_routed_experts, MAX_B) * 16
@@ -293,12 +305,15 @@ impl InklingEngine {
         let v_dyn_bf16 = alloc(MAX_B * tc.num_key_value_heads * tc.sconv_kernel_size * 2)?;
         let k_conv_bf16 = alloc(MAX_B * kv_dim * 2)?;
         let v_conv_bf16 = alloc(MAX_B * kv_dim * 2)?;
-        let rel_bias_bf16 = alloc(MAX_B * tc.num_attention_heads * tc.rel_extent * 2)?;
+        let rel_bias_bf16 = alloc(EXACT_B * tc.num_attention_heads * tc.rel_extent * 2)?;
         let attn_out_f32 = alloc(MAX_B * q_dim * 4)?;
         let lse_f32 = alloc(MAX_B * tc.num_attention_heads * 4)?;
-        let attn_part_out_f32 = alloc(MAX_B * tc.num_attention_heads * 12 * tc.head_dim * 4)?;
-        let attn_part_m_f32 = alloc(MAX_B * tc.num_attention_heads * 12 * 4)?;
-        let attn_part_l_f32 = alloc(MAX_B * tc.num_attention_heads * 12 * 4)?;
+        // Split-K attention output partials and MoE W2 partials share one buffer: within
+        // a layer the attention (split-K + reduce) finishes before the MoE starts, on the
+        // same stream, and nothing reads either across that boundary.
+        let attn_part_out_f32 = alloc(split_out_bytes.max(w2_part_bytes))?;
+        let attn_part_m_f32 = alloc(EXACT_B * tc.num_attention_heads * 12 * 4)?;
+        let attn_part_l_f32 = alloc(EXACT_B * tc.num_attention_heads * 12 * 4)?;
         let gated_bf16 = alloc(MAX_B * q_dim * 2)?;
         let attn_proj_bf16 = alloc(MAX_B * h * 2)?;
         let attn_sconv_bf16 = alloc(MAX_B * h * 2)?;
@@ -309,7 +324,8 @@ impl InklingEngine {
         let moe_act_bf16 = alloc(MAX_B * tc.num_experts_per_tok * tc.intermediate_size * 2)?;
         let moe_slots = MAX_B * tc.num_experts_per_tok;
         let moe_max_groups = Self::moe_max_groups_for(tc.n_routed_experts, MAX_B);
-        let moe_w2_part_f32 = alloc(moe_slots * h * 4)?;
+        let moe_w2_part_f32 = attn_part_out_f32;
+        debug_assert!(moe_slots * h * 4 <= split_out_bytes.max(w2_part_bytes));
         let moe_tok_perm_i32 = alloc(moe_slots * 4)?;
         let moe_unique_e = alloc(moe_max_groups * 4)?;
         let moe_group_counts = alloc(moe_max_groups * 4)?;
@@ -3125,6 +3141,19 @@ impl InklingEngine {
     /// `true` runs batched prefill on the bit-exact CUDA-core kernels (KV, logits and greedy
     /// output identical to 8-token chunks); `false` (default) uses tensor-core MMA kernels.
     /// Speculative verify / decode (M <= 8) is unaffected either way.
+    /// Largest batched-prefill chunk the current path supports: MAX_PREFILL_B on the
+    /// tensor-core path (in-kernel relative bias, no split-K scratch), else
+    /// MAX_EXACT_PREFILL_B.
+    fn max_prefill_rows(&self) -> usize {
+        let tc = &self.cfg.text_config;
+        let tensor_core = self.kernels.mma_prefill()
+            && tc.head_dim == 128
+            && tc.num_attention_heads % tc.num_key_value_heads == 0
+            && tc.d_rel == 16
+            && tc.rel_extent % 8 == 0;
+        if tensor_core { MAX_PREFILL_B } else { MAX_EXACT_PREFILL_B }
+    }
+
     pub fn set_exact_prefill(&mut self, exact: bool) {
         self.kernels.set_mma_prefill(!exact);
     }
@@ -3148,8 +3177,9 @@ impl InklingEngine {
         last: bool,
     ) -> Result<(u32, u64), String> {
         let m_tokens = tokens.len();
-        if m_tokens == 0 || m_tokens > MAX_PREFILL_B {
-            return Err(format!("prefill_batch expects 1..={MAX_PREFILL_B} tokens, got {m_tokens}"));
+        let max_rows = self.max_prefill_rows();
+        if m_tokens == 0 || m_tokens > max_rows {
+            return Err(format!("prefill_batch expects 1..={max_rows} tokens, got {m_tokens}"));
         }
         if self.pos + m_tokens > self.max_seq_len {
             return Err(format!(
@@ -3208,7 +3238,7 @@ impl InklingEngine {
             return Err(String::from("prefill_chunked: empty tokens"));
         }
         let h_bytes = self.cfg.text_config.hidden_size * 2;
-        let chunk_len = self.prefill_chunk;
+        let chunk_len = self.prefill_chunk.min(self.max_prefill_rows());
         let n_chunks = tokens.len().div_ceil(chunk_len);
         let mut last_tok = 0u32;
         let mut offset = 0usize;

@@ -827,3 +827,105 @@ fn kbench_attention_relproj_prefill_accuracy() {
         assert!(r_out < 1e-4 && max_lse < 1e-3, "m={m} base={base} window={window}: rel {r_out} lse {max_lse}");
     }
 }
+
+/// Prefill-only glue kernels (`attn_res_prefill_f32`, `controller_mix_apply_prefill_f32`,
+/// selected for M > 8 on the tensor-core path) vs the CUDA-core batch kernels, at Inkling
+/// shapes (hidden 2304, controller rank 64).
+#[test]
+#[ignore]
+fn kbench_prefill_glue_accuracy() {
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let k = InklingKernels::load().unwrap();
+    let s = CudaStream::new().unwrap();
+    let (m, h, rank) = (1024usize, 2304usize, 64usize);
+    let alloc = |n: usize| DeviceBuffer::alloc_managed(n).unwrap();
+    let d = |b: &DeviceBuffer| b.as_device_ptr();
+
+    // attn_res: n_sources in {2, 7, 13}, n_queries in {1, 3}, with / without the partial addend.
+    let mut srcs = Vec::new();
+    for i in 0..13 {
+        let mut b = alloc(m * h * 2);
+        fill_bf16(&mut b, m * h, 100 + i);
+        srcs.push(b);
+    }
+    let mut partial = alloc(m * h * 2);
+    fill_bf16(&mut partial, m * h, 7);
+    let mut queries = alloc(3 * h * 4);
+    unsafe {
+        let mut x = 99u32;
+        for v in queries.as_host_slice_mut::<f32>()[..3 * h].iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *v = ((x & 0xFFFF) as f32 / 65536.0 - 0.5) * 0.05;
+        }
+    }
+    let (out_a, out_b) = (alloc(3 * m * h * 4), alloc(3 * m * h * 4));
+    for (ns, nq, add, norm) in [(2usize, 1usize, false, 1), (7, 3, true, 1), (13, 3, true, 0)] {
+        let mut src = AttnResSources { ptrs: [0; 16] };
+        for i in 0..ns {
+            src.ptrs[i] = d(&srcs[i]);
+        }
+        let pa = if add { d(&partial) } else { 0 };
+        let run = |out: &DeviceBuffer| {
+            k.attn_res_batch(&s, src, ns as i32, pa, d(&queries), nq as i32, m as i32, h as i32, norm, 1e-6, d(out)).unwrap()
+        };
+        k.set_mma_prefill(false);
+        run(&out_a);
+        let t_old = time(&s, 10, || run(&out_a));
+        k.set_mma_prefill(true);
+        run(&out_b);
+        let t_new = time(&s, 10, || run(&out_b));
+        s.synchronize().unwrap();
+        let (a, b) = unsafe { (&out_a.as_host_slice::<f32>()[..nq * m * h], &out_b.as_host_slice::<f32>()[..nq * m * h]) };
+        let (rms, _) = rel_err(b, a);
+        println!("attn_res m={m} sources={ns} queries={nq} add={add}: rel rms={rms:.2e} | {t_old:.3} -> {t_new:.3} ms");
+        assert!(rms < 1e-5, "attn_res sources={ns}: {rms}");
+    }
+
+    // controller_mix_apply: dest as f32 and as bf16.
+    let mut latent = alloc(m * rank * 2);
+    fill_bf16(&mut latent, m * rank, 31);
+    let mut gain = alloc(h * rank * 2);
+    let mut forget = alloc(h * rank * 2);
+    fill_bf16(&mut gain, h * rank, 37);
+    fill_bf16(&mut forget, h * rank, 41);
+    unsafe {
+        // Center the weights around zero so tanh stays in its sensitive range.
+        for b in [&mut gain, &mut forget, &mut latent] {
+            for v in b.as_host_slice_mut::<u16>().iter_mut() {
+                let f = f32::from_bits((*v as u32) << 16) - 1.5;
+                *v = (f.to_bits() >> 16) as u16;
+            }
+        }
+    }
+    let mut dest_bf = alloc(m * h * 2);
+    fill_bf16(&mut dest_bf, m * h, 43);
+    let (msg, dest_f) = (alloc(m * h * 4), alloc(m * h * 4));
+    unsafe {
+        let (mv, dv) = (msg.as_host_slice::<f32>().as_ptr() as *mut f32, dest_f.as_host_slice::<f32>().as_ptr() as *mut f32);
+        for i in 0..m * h {
+            *mv.add(i) = ((i * 7919 % 1000) as f32 / 1000.0) - 0.5;
+            *dv.add(i) = ((i * 104729 % 1000) as f32 / 500.0) - 1.0;
+        }
+    }
+    let (ca, cb) = (alloc(m * h * 4), alloc(m * h * 4));
+    for use_f32 in [true, false] {
+        let (db, df) = if use_f32 { (0, d(&dest_f)) } else { (d(&dest_bf), 0) };
+        let run = |out: &DeviceBuffer| {
+            k.controller_mix_apply_batch(&s, db, df, d(&msg), d(&latent), d(&gain), d(&forget), m as i32, h as i32, rank as i32, d(out)).unwrap()
+        };
+        k.set_mma_prefill(false);
+        run(&ca);
+        let t_old = time(&s, 10, || run(&ca));
+        k.set_mma_prefill(true);
+        run(&cb);
+        let t_new = time(&s, 10, || run(&cb));
+        s.synchronize().unwrap();
+        let (a, b) = unsafe { (&ca.as_host_slice::<f32>()[..m * h], &cb.as_host_slice::<f32>()[..m * h]) };
+        let (rms, _) = rel_err(b, a);
+        println!("controller_mix_apply m={m} dest_f32={use_f32}: rel rms={rms:.2e} | {t_old:.3} -> {t_new:.3} ms");
+        assert!(rms < 1e-4, "controller_mix_apply: {rms}");
+    }
+}
