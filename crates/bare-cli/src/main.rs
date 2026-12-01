@@ -526,7 +526,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=1024>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--spec]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--spec]"
                 );
                 return Ok(());
             }
@@ -714,7 +714,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=1024>] [--exact-prefill] [--prompt <text>] [--spec]"
+                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>] [--spec]"
                 );
                 return Ok(());
             }
@@ -803,6 +803,11 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         println!("Prompt Toks    : {}", prompt_ids.len());
         println!("Generated Toks : {}", gen.token_ids.len());
         println!("Prefill        : {:.1} ms", gen.prefill_ms);
+        println!(
+            "Prefill Chunk  : {} rows (engine arena {:.0} MiB)",
+            engine.prefill_chunk().min(engine.prefill_capacity()),
+            engine.arena_bytes() as f64 / (1024.0 * 1024.0)
+        );
         println!(
             "Decode         : {} tokens in {:.1} ms ({:.2} tok/s | steps={} | tokens/step={:.2})",
             gen.token_ids.len(),

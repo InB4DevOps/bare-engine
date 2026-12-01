@@ -19,7 +19,11 @@ use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::mem_guard::MemoryGuard;
 use serde::Deserialize;
 
-use crate::engine::{argmax_f32, compute_prefix_reuse_len, MAX_PREFILL_B, MAX_VERIFY_B};
+use crate::engine::{argmax_f32, compute_prefix_reuse_len, DEFAULT_PREFILL_B, MAX_VERIFY_B};
+
+/// Qwen3-MoE batched-prefill chunk. It stays at DEFAULT_PREFILL_B: 4096-row chunks
+/// measured ~1% faster at 8K for twice the per-batch scratch.
+const MAX_PREFILL_B: usize = DEFAULT_PREFILL_B;
 use crate::safetensors::{DType, SafetensorsArchive, TensorView};
 
 // ---------------------------------------------------------------------------------------
@@ -976,10 +980,11 @@ impl Qwen3MoeEngine {
                 .kv_cache_write_batch(s, self.k, self.v, self.k_caches[li], self.v_caches[li], base_pos_ptr, m as i32, kvd as i32, self.max_seq_len as i32)
                 .map_err(e)?;
             if mma {
+                // BF16 output straight from the kernel (same values as F32 + f32_to_bf16).
                 self.ik
-                    .attention_prefill_mma(
+                    .attention_prefill_mma_bf16(
                         s, m as i32, self.q, self.k_caches[li], self.v_caches[li], self.q, base_pos_ptr, heads, kv_heads, 0, -1,
-                        self.max_seq_len as i32, attn_scale, self.attn_out_f32, self.lse_f32,
+                        self.max_seq_len as i32, attn_scale, self.attn_bf16, self.lse_f32,
                     )
                     .map_err(e)?;
             } else {
@@ -1004,8 +1009,8 @@ impl Qwen3MoeEngine {
                         .map_err(e)?;
                     t0 += mt;
                 }
+                self.ik.f32_to_bf16(s, self.attn_out_f32, (m * qd) as i32, self.attn_bf16).map_err(e)?;
             }
-            self.ik.f32_to_bf16(s, self.attn_out_f32, (m * qd) as i32, self.attn_bf16).map_err(e)?;
             self.linear_nvfp4(self.attn_bf16, &l.o, m, qd, h, self.proj_out)?;
             self.qk.residual_add(s, self.hidden, self.proj_out, (m * h) as i32).map_err(e)?;
 

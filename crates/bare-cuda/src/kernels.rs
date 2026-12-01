@@ -25,6 +25,17 @@ pub struct AttnResNormTargets {
     pub out: [u64; 3],
 }
 
+/// Controller-norm operands of `attn_res_cmn_prefill_f32` (layout of prefill_mma.cu's
+/// ArCmnArgs).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ArCmnArgs {
+    dest_bf16: u64,
+    dest_f32: u64,
+    concat: u64,
+    eps: f32,
+}
+
 pub const GEMM_MAX_SEGS: usize = 8;
 
 /// Up to [`GEMM_MAX_SEGS`] independent projections concatenated into a single
@@ -164,10 +175,17 @@ pub struct InklingKernels {
     moe_mxfp8_w2_mma: *mut c_void,
     attention_prefill_mma: *mut c_void,
     attention_prefill_mma_relproj: *mut c_void,
+    attention_prefill_mma_bf16: *mut c_void,
     attn_res_prefill: *mut c_void,
     controller_mix_apply_prefill: *mut c_void,
     moe_w2_reduce_prefill: *mut c_void,
     linear_nvfp4_mma_prefill: *mut c_void,
+    // Vectorized prefill glue (prefill_mma.cu), bit-identical to the scalar kernels they replace.
+    attn_res_norm_prefill: *mut c_void,
+    attn_res_cmn_prefill: *mut c_void,
+    rms_norm_f32_to_bf16_prefill: *mut c_void,
+    rms_norm_bf16_rows128_prefill: *mut c_void,
+    controller_mix_norm_prefill: *mut c_void,
     /// Batched prefill (M > 8) runs dense GEMMs on tensor cores (default). Off selects the
     /// bit-exact CUDA-core kernels (`--exact-prefill`). Never affects M <= 8 launches.
     mma_prefill: AtomicBool,
@@ -269,6 +287,8 @@ const DV_MAX_W13_K: i32 = 3072;
 const DV_MAX_W2_K: i32 = 1280;
 /// Largest hidden size of attn_res_norm_batch_f32 (its static row buffer).
 const ARN_MAX_HIDDEN: i32 = 3072;
+/// Longest row the prefill glue kernels' shared-memory row buffers hold (PM_ROW_MAX).
+const PM_ROW_MAX: i32 = 4096;
 const PM_ATTN_SMEM: usize = (2 * 64 * 128 + 16 * 152 + 4 * 16 * 88) * 2;
 const PM_MOE_NVFP4_SMEM: usize = 3 * (64 * 64 * 2 + 128 * 32 + 128 * 4);
 /// Largest reduction length the MXFP8 MoE kernels accept (their block scales live in shared memory).
@@ -277,6 +297,15 @@ const PM_MOE_MXFP8_MAX_K: usize = 4096;
 /// Dynamic shared memory of the MXFP8 MoE MMA kernels for reduction length `k`.
 fn pm_moe_mxfp8_smem(k: usize) -> usize {
     3 * (64 * 64 * 2 + 128 * 64) + 128 * (k / 32)
+}
+
+/// Block size of the row-per-CTA prefill glue kernels (one thread per 8 elements, at least
+/// `min_threads` for the replayed reduction), or None when `n` or a pointer does not fit them.
+fn pm_row_threads(n: i32, min_threads: u32, ptrs: &[u64]) -> Option<u32> {
+    if n <= 0 || n % 8 != 0 || n > PM_ROW_MAX || !ptrs.iter().all(|&p| p % 16 == 0) {
+        return None;
+    }
+    Some(((n / 8) as u32).max(min_threads).next_multiple_of(32))
 }
 
 fn launch_raw_smem(
@@ -323,13 +352,26 @@ impl InklingKernels {
         for name in ["linear_bf16_mma_prefill_bf16", "linear_bf16_mma_prefill_f32"] {
             set_max_dyn_smem(get_mma(name)?, PM_LIN_SMEM, "linear_bf16_mma_prefill")?;
         }
-        for name in ["attention_prefill_mma_f32", "attention_prefill_mma_relproj_f32"] {
+        for name in ["attention_prefill_mma_f32", "attention_prefill_mma_relproj_f32", "attention_prefill_mma_bf16"] {
             set_max_dyn_smem(get_mma(name)?, PM_ATTN_SMEM, "attention_prefill_mma")?;
         }
         for name in ["moe_mxfp8_w13_mma", "moe_mxfp8_w2_mma"] {
             set_max_dyn_smem(get_mma(name)?, pm_moe_mxfp8_smem(PM_MOE_MXFP8_MAX_K), "moe_mxfp8_mma")?;
         }
         prefer_l1(get("attn_res_norm_batch_f32")?, "attn_res_norm_batch_f32")?;
+        // Minimum shared-memory carveout (more L1) where it measured faster: the prefill glue
+        // kernels. The MMA GEMM / MoE / attention kernels need their shared memory for
+        // occupancy and run slower with it.
+        for name in [
+            "attn_res_prefill_f32",
+            "attn_res_norm_prefill_f32",
+            "attn_res_cmn_prefill_f32",
+            "controller_mix_apply_prefill_f32",
+            "rms_norm_f32_to_bf16_prefill",
+            "controller_mix_norm_prefill_bf16",
+        ] {
+            prefer_l1(get_mma(name)?, "prefill glue")?;
+        }
         Ok(Self {
             copy_bf16_vec: get("copy_bf16_vec")?,
             embed_lookup: get("embed_lookup_bf16")?,
@@ -405,10 +447,16 @@ impl InklingKernels {
             moe_mxfp8_w2_mma: get_mma("moe_mxfp8_w2_mma")?,
             attention_prefill_mma: get_mma("attention_prefill_mma_f32")?,
             attention_prefill_mma_relproj: get_mma("attention_prefill_mma_relproj_f32")?,
+            attention_prefill_mma_bf16: get_mma("attention_prefill_mma_bf16")?,
             attn_res_prefill: get_mma("attn_res_prefill_f32")?,
             controller_mix_apply_prefill: get_mma("controller_mix_apply_prefill_f32")?,
             moe_w2_reduce_prefill: get_mma("moe_w2_reduce_prefill_bf16")?,
             linear_nvfp4_mma_prefill: get_mma("linear_nvfp4_mma_prefill_bf16")?,
+            attn_res_norm_prefill: get_mma("attn_res_norm_prefill_f32")?,
+            attn_res_cmn_prefill: get_mma("attn_res_cmn_prefill_f32")?,
+            rms_norm_f32_to_bf16_prefill: get_mma("rms_norm_f32_to_bf16_prefill")?,
+            rms_norm_bf16_rows128_prefill: get_mma("rms_norm_bf16_rows128_prefill")?,
+            controller_mix_norm_prefill: get_mma("controller_mix_norm_prefill_bf16")?,
             mma_prefill: AtomicBool::new(true),
             moe_w2_reduce: get("moe_w2_reduce_bf16")?,
             moe_nvfp4_w13_grouped: get("moe_nvfp4_w13_grouped_bf16")?,
@@ -500,6 +548,21 @@ impl InklingKernels {
             &mut eps as *mut _ as *mut c_void,
             &mut out as *mut _ as *mut c_void,
         ];
+        // Per-head norms (n = 128) of batched prefill: one warp per row, same reduction tree.
+        // (Full-width BF16 rows stay on the scalar kernel: a vectorized one measured slower.)
+        if rows as i32 > MAX_VERIFY_ROWS && self.mma_prefill() {
+            if n == 128 && [x, w, out].iter().all(|&ptr| ptr % 2 == 0) {
+                let mut r = rows as i32;
+                let mut q = [
+                    &mut x as *mut _ as *mut c_void,
+                    &mut w as *mut _ as *mut c_void,
+                    &mut r as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut out as *mut _ as *mut c_void,
+                ];
+                return launch_raw(self.rms_norm_bf16_rows128_prefill, (rows.div_ceil(8), 1, 1), (256, 1, 1), stream, &mut q);
+            }
+        }
         launch_raw(self.rms_norm_bf16, (rows, 1, 1), (128, 1, 1), stream, &mut p)
     }
 
@@ -520,6 +583,11 @@ impl InklingKernels {
             &mut eps as *mut _ as *mut c_void,
             &mut out as *mut _ as *mut c_void,
         ];
+        if rows as i32 > MAX_VERIFY_ROWS && self.mma_prefill() {
+            if let Some(threads) = pm_row_threads(n, 128, &[x, w, out]) {
+                return launch_raw(self.rms_norm_f32_to_bf16_prefill, (rows, 1, 1), (threads, 1, 1), stream, &mut p);
+            }
+        }
         launch_raw(self.rms_norm_f32_to_bf16, (rows, 1, 1), (128, 1, 1), stream, &mut p)
     }
 
@@ -1102,18 +1170,7 @@ impl InklingKernels {
         ];
         // Batched prefill on the tensor-core path: vectorized single-pass kernel (one
         // thread per 8 hidden elements).
-        let aligned = sources.ptrs[..n_sources.clamp(0, 16) as usize].iter().all(|&s| s % 16 == 0)
-            && partial_addend % 16 == 0
-            && queries_scaled % 16 == 0
-            && out % 16 == 0;
-        if m_tokens > MAX_VERIFY_ROWS
-            && self.mma_prefill()
-            && hidden % 256 == 0
-            && hidden / 8 <= 1024
-            && (1..=16).contains(&n_sources)
-            && (1..=3).contains(&n_queries)
-            && aligned
-        {
+        if self.attn_res_prefill_fits(&sources, n_sources, partial_addend, queries_scaled, n_queries, m_tokens, hidden, out) {
             return launch_raw(self.attn_res_prefill, (m_tokens as u32, 1, 1), ((hidden / 8) as u32, 1, 1), stream, &mut p);
         }
         if self.arn_fits(m_tokens, n_sources, n_queries, hidden) {
@@ -1131,9 +1188,36 @@ impl InklingKernels {
                 out,
                 AttnResNormTargets::default(),
                 eps,
+                true,
             );
         }
         launch_raw(self.attn_res_batch, (m_tokens as u32, 1, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    /// Shapes the vectorized batched-prefill attn_res kernels cover.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_res_prefill_fits(
+        &self,
+        sources: &AttnResSources,
+        n_sources: i32,
+        partial_addend: u64,
+        queries_scaled: u64,
+        n_queries: i32,
+        m_tokens: i32,
+        hidden: i32,
+        out: u64,
+    ) -> bool {
+        let aligned = sources.ptrs[..n_sources.clamp(0, 16) as usize].iter().all(|&s| s % 16 == 0)
+            && partial_addend % 16 == 0
+            && queries_scaled % 16 == 0
+            && out % 16 == 0;
+        m_tokens > MAX_VERIFY_ROWS
+            && self.mma_prefill()
+            && hidden % 256 == 0
+            && hidden / 8 <= 1024
+            && (1..=16).contains(&n_sources)
+            && (1..=3).contains(&n_queries)
+            && aligned
     }
 
     /// Shapes `attn_res_norm_batch_f32` covers (verify batches of Inkling-sized models).
@@ -1148,8 +1232,10 @@ impl InklingKernels {
 
     /// `attn_res_batch` followed by `rms_norm_f32_to_bf16` on the query slots named in
     /// `norms`, bit-identical to issuing those launches separately. Verify batches
-    /// (M <= 8) run one fused kernel with a CTA per (token, query slot); other shapes
-    /// fall back to the separate kernels.
+    /// (M <= 8) run one fused kernel with a CTA per (token, query slot); batched prefill
+    /// on the tensor-core path runs `attn_res_norm_prefill_f32` (a CTA per token), which
+    /// skips the F32 output when `keep_f32` is false and every slot is normalized; other
+    /// shapes fall back to the separate kernels. `keep_f32` never changes the M <= 8 launch.
     #[allow(clippy::too_many_arguments)]
     pub fn attn_res_norm_batch(
         &self,
@@ -1166,7 +1252,35 @@ impl InklingKernels {
         mut out: u64,
         mut norms: AttnResNormTargets,
         mut norm_eps: f32,
+        keep_f32: bool,
     ) -> Result<(), CudaError> {
+        let nq_slots = n_queries.clamp(0, 3) as usize;
+        let any_norm = norms.out[..nq_slots].iter().any(|&o| o != 0);
+        if any_norm
+            && hidden / 8 >= 128
+            && hidden <= PM_ROW_MAX
+            && norms.out[..nq_slots].iter().zip(&norms.w[..nq_slots]).all(|(&o, &w)| o % 16 == 0 && w % 16 == 0)
+            && self.attn_res_prefill_fits(&sources, n_sources, partial_addend, queries_scaled, n_queries, m_tokens, hidden, out)
+        {
+            let mut nq = n_queries;
+            let mut write_f32: i32 = (keep_f32 || norms.out[..nq_slots].iter().any(|&o| o == 0)) as i32;
+            let mut p = [
+                &mut sources as *mut _ as *mut c_void,
+                &mut n_sources as *mut _ as *mut c_void,
+                &mut partial_addend as *mut _ as *mut c_void,
+                &mut queries_scaled as *mut _ as *mut c_void,
+                &mut nq as *mut _ as *mut c_void,
+                &mut m_tokens as *mut _ as *mut c_void,
+                &mut hidden as *mut _ as *mut c_void,
+                &mut normalize_values as *mut _ as *mut c_void,
+                &mut eps as *mut _ as *mut c_void,
+                &mut out as *mut _ as *mut c_void,
+                &mut norms as *mut _ as *mut c_void,
+                &mut norm_eps as *mut _ as *mut c_void,
+                &mut write_f32 as *mut _ as *mut c_void,
+            ];
+            return launch_raw(self.attn_res_norm_prefill, (m_tokens as u32, 1, 1), ((hidden / 8) as u32, 1, 1), stream, &mut p);
+        }
         if !self.arn_fits(m_tokens, n_sources, n_queries, hidden) {
             self.attn_res_batch(
                 stream,
@@ -1213,6 +1327,50 @@ impl InklingKernels {
             &mut norm_eps as *mut _ as *mut c_void,
         ];
         launch_raw(self.attn_res_norm_batch, (m_tokens as u32, n_queries as u32, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    /// A loop controller's message attn_res (one query, no addend) into `msg_out` followed by
+    /// `controller_mix_norm_batch(dest, msg_out)` into `concat`, bit-identical to issuing the
+    /// two launches. Batched prefill on the tensor-core path runs one fused kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_res_controller_norm_batch(
+        &self,
+        stream: &CudaStream,
+        mut sources: AttnResSources,
+        mut n_sources: i32,
+        mut queries_scaled: u64,
+        mut m_tokens: i32,
+        mut hidden: i32,
+        mut normalize_values: i32,
+        mut eps: f32,
+        mut msg_out: u64,
+        dest_bf16: u64,
+        dest_f32: u64,
+        concat: u64,
+    ) -> Result<(), CudaError> {
+        if hidden / 8 >= 256
+            && hidden <= PM_ROW_MAX
+            && [dest_bf16, dest_f32, concat].iter().all(|&p| p % 16 == 0)
+            && self.attn_res_prefill_fits(&sources, n_sources, 0, queries_scaled, 1, m_tokens, hidden, msg_out)
+        {
+            let mut zero = 0u64;
+            let mut args = ArCmnArgs { dest_bf16, dest_f32, concat, eps };
+            let mut p = [
+                &mut sources as *mut _ as *mut c_void,
+                &mut n_sources as *mut _ as *mut c_void,
+                &mut zero as *mut _ as *mut c_void,
+                &mut queries_scaled as *mut _ as *mut c_void,
+                &mut m_tokens as *mut _ as *mut c_void,
+                &mut hidden as *mut _ as *mut c_void,
+                &mut normalize_values as *mut _ as *mut c_void,
+                &mut eps as *mut _ as *mut c_void,
+                &mut msg_out as *mut _ as *mut c_void,
+                &mut args as *mut _ as *mut c_void,
+            ];
+            return launch_raw(self.attn_res_cmn_prefill, (m_tokens as u32, 1, 1), ((hidden / 8) as u32, 1, 1), stream, &mut p);
+        }
+        self.attn_res_batch(stream, sources, n_sources, 0, queries_scaled, 1, m_tokens, hidden, normalize_values, eps, msg_out)?;
+        self.controller_mix_norm_batch(stream, m_tokens as u32, dest_bf16, dest_f32, msg_out, hidden, eps, concat)
     }
 
     pub fn controller_mix_batch(
@@ -1264,6 +1422,11 @@ impl InklingKernels {
             &mut eps as *mut _ as *mut c_void,
             &mut concat_norm_bf16 as *mut _ as *mut c_void,
         ];
+        if m_tokens as i32 > MAX_VERIFY_ROWS && self.mma_prefill() {
+            if let Some(threads) = pm_row_threads(hidden, 256, &[dest_bf16, dest_f32, msg_f32, concat_norm_bf16]) {
+                return launch_raw(self.controller_mix_norm_prefill, (m_tokens, 1, 1), (threads, 1, 1), stream, &mut p);
+            }
+        }
         launch_raw(
             self.controller_mix_norm_batch,
             (m_tokens, 1, 1),
@@ -2290,6 +2453,47 @@ impl InklingKernels {
         ];
         let grid = ((m_tokens.max(1) as u32).div_ceil(64), num_q_heads as u32, 1);
         launch_raw_smem(self.attention_prefill_mma, grid, (128, 1, 1), PM_ATTN_SMEM as u32, stream, &mut p)
+    }
+
+    /// `attention_prefill_mma` writing its output as BF16 to `out_bf16` [m][heads][128]:
+    /// identical to the F32 launch followed by `f32_to_bf16` (same F32 values, same rounding).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_prefill_mma_bf16(
+        &self,
+        stream: &CudaStream,
+        mut m_tokens: i32,
+        mut q: u64,
+        mut k_cache: u64,
+        mut v_cache: u64,
+        mut rel_bias: u64,
+        mut base_pos_ptr: u64,
+        mut num_q_heads: i32,
+        mut num_kv_heads: i32,
+        mut rel_extent: i32,
+        mut window_size: i32,
+        mut kv_cap: i32,
+        mut attn_scale: f32,
+        mut out_bf16: u64,
+        mut lse_f32: u64,
+    ) -> Result<(), CudaError> {
+        let mut p = [
+            &mut q as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut rel_bias as *mut _ as *mut c_void,
+            &mut base_pos_ptr as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut num_q_heads as *mut _ as *mut c_void,
+            &mut num_kv_heads as *mut _ as *mut c_void,
+            &mut rel_extent as *mut _ as *mut c_void,
+            &mut window_size as *mut _ as *mut c_void,
+            &mut kv_cap as *mut _ as *mut c_void,
+            &mut attn_scale as *mut _ as *mut c_void,
+            &mut out_bf16 as *mut _ as *mut c_void,
+            &mut lse_f32 as *mut _ as *mut c_void,
+        ];
+        let grid = ((m_tokens.max(1) as u32).div_ceil(64), num_q_heads as u32, 1);
+        launch_raw_smem(self.attention_prefill_mma_bf16, grid, (128, 1, 1), PM_ATTN_SMEM as u32, stream, &mut p)
     }
 
     /// `attention_prefill_mma` with the relative-position bias computed in-kernel from

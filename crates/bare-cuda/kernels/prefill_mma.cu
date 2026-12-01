@@ -953,7 +953,7 @@ __device__ __forceinline__ void p2_ldsm_x4_trans(uint32_t (&r)[4], uint32_t addr
                  : "r"(addr));
 }
 
-template <bool RELPROJ>
+template <bool RELPROJ, bool OUT_BF16 = false>
 __device__ __forceinline__ void attention_prefill_mma_impl(
     const uint16_t* __restrict__ q,         // [m][num_q_heads][128]
     const uint16_t* __restrict__ k_cache,   // [kv_cap][num_kv_heads * 128]
@@ -1234,11 +1234,17 @@ __device__ __forceinline__ void attention_prefill_mma_impl(
     for (int row = 0; row < 2; ++row) {
         if (!live[row]) continue;
         float inv = lrow[row] > 0.0f ? 1.0f / lrow[row] : 0.0f;
-        float* orow = out_f32 + ((size_t)tr[row] * num_q_heads + h) * 128;
+        size_t obase = ((size_t)tr[row] * num_q_heads + h) * 128;
         #pragma unroll
         for (int dn = 0; dn < 16; ++dn) {
             float2 v = make_float2(o[dn][2 * row] * inv, o[dn][2 * row + 1] * inv);
-            *reinterpret_cast<float2*>(orow + dn * 8 + tq * 2) = v;
+            if constexpr (OUT_BF16) {
+                // out_f32 carries a BF16 [m][heads][128] buffer: f32_to_bf16 of the F32 output.
+                uint32_t packed = (uint32_t)f32_to_bf16(v.x) | ((uint32_t)f32_to_bf16(v.y) << 16);
+                *reinterpret_cast<uint32_t*>(reinterpret_cast<uint16_t*>(out_f32) + obase + dn * 8 + tq * 2) = packed;
+            } else {
+                *reinterpret_cast<float2*>(out_f32 + obase + dn * 8 + tq * 2) = v;
+            }
         }
         if (tq == 0) {
             lse_f32[(size_t)tr[row] * num_q_heads + h] = lrow[row] > 0.0f ? mrow[row] + logf(lrow[row]) : -1e30f;
@@ -1265,6 +1271,29 @@ extern "C" __global__ void __launch_bounds__(128, 2) attention_prefill_mma_f32(
     attention_prefill_mma_impl<false>(q, k_cache, v_cache, rel_bias, nullptr, nullptr, base_pos_ptr, m_tokens,
                                       num_q_heads, num_kv_heads, rel_extent, window_size, kv_cap, attn_scale,
                                       out_f32, lse_f32);
+}
+
+// attention_prefill_mma_f32 writing BF16 output (bf16 of the same F32 values, i.e. the F32
+// kernel followed by f32_to_bf16_vec) to out_bf16 [m][num_q_heads][128].
+extern "C" __global__ void __launch_bounds__(128, 2) attention_prefill_mma_bf16(
+    const uint16_t* __restrict__ q,
+    const uint16_t* __restrict__ k_cache,
+    const uint16_t* __restrict__ v_cache,
+    const uint16_t* __restrict__ rel_bias,
+    const int* __restrict__ base_pos_ptr,
+    int m_tokens,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    int window_size,
+    int kv_cap,
+    float attn_scale,
+    uint16_t* __restrict__ out_bf16,
+    float* __restrict__ lse_f32
+) {
+    attention_prefill_mma_impl<false, true>(q, k_cache, v_cache, rel_bias, nullptr, nullptr, base_pos_ptr, m_tokens,
+                                            num_q_heads, num_kv_heads, rel_extent, window_size, kv_cap, attn_scale,
+                                            reinterpret_cast<float*>(out_bf16), lse_f32);
 }
 
 // As attention_prefill_mma_f32, with the relative-position bias computed in-kernel from
@@ -1393,8 +1422,98 @@ __device__ __forceinline__ void p2_bf16x8_to_f32(uint4 u, float (&v)[8]) {
 // (uint4 / float4 I/O); one pass over the sources produces every source's sum of squares
 // and query dots, reduced with a single barrier; a second pass mixes all queries at once.
 // Block: hidden / 8 threads (a multiple of 32, <= 1024); grid: m_tokens.
-extern "C" __global__ void __launch_bounds__(1024) attn_res_prefill_f32(
-    AttnResSources sources,
+// RMSNorm targets of the fused attn_res + RMSNorm launch, one per query slot (out == nullptr:
+// that slot is not normalized; w == nullptr: no gamma). Same layout as inkling2.cu's.
+struct AttnResNormTargets {
+    const uint16_t* w[3];
+    uint16_t* out[3];
+};
+
+#define PM_ROW_MAX 4096   // largest row the shared-memory row buffers below hold
+
+__device__ __forceinline__ float pm_warp_sum_down(float val) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+    return val;
+}
+
+// Exact replay of inkling2.cu's rms / norm reductions on a row staged in shared memory: thread
+// j < NT accumulates acc += v * v over i = j, j + NT, ... (ascending), then block_reduce_sum's
+// tree (warp shfl_down tree; warp 0 reduces the NT / 32 warp sums the same way). Every thread
+// of the block must call it; it returns the total to all of them. red: >= NT / 32 + 1 floats.
+template <int NT>
+__device__ __forceinline__ float pm_exact_sumsq(const float* row_s, int n, float* red) {
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    if (tid < NT) {
+        float s = 0.0f;
+        for (int i = tid; i < n; i += NT) {
+            float v = row_s[i];
+            s += v * v;
+        }
+        s = pm_warp_sum_down(s);
+        if (lane == 0) red[warp] = s;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float total = (lane < NT / 32) ? red[lane] : 0.0f;
+        total = pm_warp_sum_down(total);
+        if (lane == 0) red[NT / 32] = total;
+    }
+    __syncthreads();
+    return red[NT / 32];
+}
+
+// out[c * 8 .. c * 8 + 7] = bf16((x * rstd) * gamma), as rms_norm_f32_to_bf16.
+__device__ __forceinline__ void pm_store_norm8(const float (&x)[8], float rstd, const uint16_t* w, size_t off, uint16_t* out) {
+    float g[8];
+    if (w != nullptr) {
+        p2_bf16x8_to_f32(*reinterpret_cast<const uint4*>(w + off), g);
+    }
+    uint32_t packed[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float a = x[2 * j] * rstd;
+        float b = x[2 * j + 1] * rstd;
+        if (w != nullptr) {
+            a *= g[2 * j];
+            b *= g[2 * j + 1];
+        }
+        packed[j] = (uint32_t)f32_to_bf16(a) | ((uint32_t)f32_to_bf16(b) << 16);
+    }
+    *reinterpret_cast<uint4*>(out) = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+}
+
+template <bool IN_F32>
+__device__ __forceinline__ void pm_load8(const void* base, size_t off, float (&v)[8]) {
+    if constexpr (IN_F32) {
+        const float4* p = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(base) + off);
+        float4 a = p[0], b = p[1];
+        v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+        v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+    } else {
+        p2_bf16x8_to_f32(*reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(base) + off), v);
+    }
+}
+
+// Epilogues of the batched-prefill attn_res kernel.
+#define AR_PLAIN 0   // F32 output only (attn_res_prefill_f32)
+#define AR_NORM 1    // + rms_norm_f32_to_bf16 of the normalized slots (attn_res_norm_prefill_f32)
+#define AR_CMN 2     // + controller_mix_norm_batch_bf16 of (dest, slot 0) (attn_res_cmn_prefill_f32)
+
+// Controller-norm epilogue operands (AR_CMN): the controller's dest row (F32, else BF16) and
+// the [m][2 * hidden] concat output.
+struct ArCmnArgs {
+    const uint16_t* dest_bf16;
+    const float* dest_f32;
+    uint16_t* concat;
+    float eps;
+};
+
+template <int MODE>
+__device__ __forceinline__ void attn_res_prefill_body(
+    const AttnResSources& sources,
     int n_sources,
     const uint16_t* __restrict__ partial_addend,
     const float* __restrict__ queries_scaled,
@@ -1403,8 +1522,13 @@ extern "C" __global__ void __launch_bounds__(1024) attn_res_prefill_f32(
     int hidden,
     int normalize_values,
     float eps,
-    float* __restrict__ out
+    float* __restrict__ out,
+    const AttnResNormTargets& nt,
+    float norm_eps,
+    int write_f32,
+    const ArCmnArgs& cmn
 ) {
+    constexpr bool NORM = MODE == AR_NORM;
     __shared__ float red[32][16][4];   // [warp][source][sum_sq, dot q0..q2]
     __shared__ float rstd_s[16];
     __shared__ float logit_s[16][3];
@@ -1512,12 +1636,115 @@ extern "C" __global__ void __launch_bounds__(1024) attn_res_prefill_f32(
     }
     #pragma unroll
     for (int q = 0; q < 3; ++q) {
-        if (q < n_queries) {
+        if (q < n_queries && (!NORM || write_f32)) {
             float4* oq = reinterpret_cast<float4*>(out + ((size_t)q * m_tokens + t) * hidden + c * 8);
             oq[0] = make_float4(acc[q][0], acc[q][1], acc[q][2], acc[q][3]);
             oq[1] = make_float4(acc[q][4], acc[q][5], acc[q][6], acc[q][7]);
         }
     }
+    if constexpr (NORM) {
+        // Fused rms_norm_f32_to_bf16 of each normalized slot (its 128-thread reduction,
+        // replayed exactly on the row staged in shared memory).
+        __shared__ float row_s[PM_ROW_MAX];
+        __shared__ float nred[8];
+        #pragma unroll
+        for (int q = 0; q < 3; ++q) {
+            if (q >= n_queries || nt.out[q] == nullptr) continue;
+            float4* rs = reinterpret_cast<float4*>(row_s + c * 8);
+            rs[0] = make_float4(acc[q][0], acc[q][1], acc[q][2], acc[q][3]);
+            rs[1] = make_float4(acc[q][4], acc[q][5], acc[q][6], acc[q][7]);
+            __syncthreads();
+            float total = pm_exact_sumsq<128>(row_s, hidden, nred);
+            float rstd = rsqrtf(total / (float)hidden + norm_eps);
+            pm_store_norm8(acc[q], rstd, nt.w[q], (size_t)c * 8, nt.out[q] + tok_off);
+        }
+    }
+    if constexpr (MODE == AR_CMN) {
+        // Fused controller_mix_norm_batch_bf16 on (dest, msg = slot 0): both 256-thread
+        // reductions replayed exactly on rows staged in shared memory.
+        __shared__ float d_s[PM_ROW_MAX];
+        __shared__ float m_s[PM_ROW_MAX];
+        __shared__ float cred[2][16];
+        float d[8];
+        if (cmn.dest_f32 != nullptr) pm_load8<true>(cmn.dest_f32, tok_off, d);
+        else pm_load8<false>(cmn.dest_bf16, tok_off, d);
+        float4* ds = reinterpret_cast<float4*>(d_s + c * 8);
+        float4* ms = reinterpret_cast<float4*>(m_s + c * 8);
+        ds[0] = make_float4(d[0], d[1], d[2], d[3]);
+        ds[1] = make_float4(d[4], d[5], d[6], d[7]);
+        ms[0] = make_float4(acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
+        ms[1] = make_float4(acc[0][4], acc[0][5], acc[0][6], acc[0][7]);
+        __syncthreads();
+        float d_sq = pm_exact_sumsq<256>(d_s, hidden, cred[0]);
+        float m_sq = pm_exact_sumsq<256>(m_s, hidden, cred[1]);
+        float dr = rsqrtf(d_sq / (float)hidden + cmn.eps);
+        float mr = rsqrtf(m_sq / (float)hidden + cmn.eps);
+        uint16_t* o = cmn.concat + (size_t)t * (2 * hidden) + (size_t)c * 8;
+        pm_store_norm8(d, dr, nullptr, 0, o);
+        pm_store_norm8(acc[0], mr, nullptr, 0, o + hidden);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(1024) attn_res_prefill_f32(
+    AttnResSources sources,
+    int n_sources,
+    const uint16_t* __restrict__ partial_addend,
+    const float* __restrict__ queries_scaled,
+    int n_queries,
+    int m_tokens,
+    int hidden,
+    int normalize_values,
+    float eps,
+    float* __restrict__ out
+) {
+    AttnResNormTargets none = {};
+    ArCmnArgs no_cmn = {};
+    attn_res_prefill_body<AR_PLAIN>(sources, n_sources, partial_addend, queries_scaled, n_queries, m_tokens, hidden,
+                                    normalize_values, eps, out, none, 0.0f, 1, no_cmn);
+}
+
+// attn_res_prefill_f32 followed by rms_norm_f32_to_bf16 on the slots named in nt, bit-identical
+// to the two launches. write_f32 == 0 skips the F32 output (when only the norm reads it).
+// Block: max(hidden / 8, 128) threads (hidden <= PM_ROW_MAX); grid: m_tokens.
+extern "C" __global__ void __launch_bounds__(1024) attn_res_norm_prefill_f32(
+    AttnResSources sources,
+    int n_sources,
+    const uint16_t* __restrict__ partial_addend,
+    const float* __restrict__ queries_scaled,
+    int n_queries,
+    int m_tokens,
+    int hidden,
+    int normalize_values,
+    float eps,
+    float* __restrict__ out,
+    AttnResNormTargets nt,
+    float norm_eps,
+    int write_f32
+) {
+    ArCmnArgs no_cmn = {};
+    attn_res_prefill_body<AR_NORM>(sources, n_sources, partial_addend, queries_scaled, n_queries, m_tokens, hidden,
+                                   normalize_values, eps, out, nt, norm_eps, write_f32, no_cmn);
+}
+
+// Loop-controller message attn_res (one query) fused with the controller_mix_norm_batch_bf16
+// that consumes it: out (the F32 message) as attn_res_prefill_f32, concat as
+// controller_mix_norm_batch_bf16(dest, out); bit-identical to the two launches.
+// Block: hidden / 8 threads (>= 256, hidden <= PM_ROW_MAX); grid: m_tokens.
+extern "C" __global__ void __launch_bounds__(1024) attn_res_cmn_prefill_f32(
+    AttnResSources sources,
+    int n_sources,
+    const uint16_t* __restrict__ partial_addend,
+    const float* __restrict__ queries_scaled,
+    int m_tokens,
+    int hidden,
+    int normalize_values,
+    float eps,
+    float* __restrict__ out,
+    ArCmnArgs cmn
+) {
+    AttnResNormTargets none = {};
+    attn_res_prefill_body<AR_CMN>(sources, n_sources, partial_addend, queries_scaled, 1, m_tokens, hidden,
+                                  normalize_values, eps, out, none, 0.0f, 1, cmn);
 }
 
 // Loop-controller mix for batched prefill (as controller_mix_apply_batch_f32 with rank 64):
@@ -1563,6 +1790,28 @@ extern "C" __global__ void __launch_bounds__(128) controller_mix_apply_prefill_f
     bool l1 = tr1 < m_tokens;
     if (t0 + warp * 16 >= m_tokens) return;
 
+    // Issue the epilogue's dest / msg loads before the MMAs (they do not depend on them),
+    // so their latency overlaps the gain / forget products.
+    float2 dv[8][2], mv[8][2];
+    #pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        int col = i0 + nt * 8 + tq * 2;
+        #pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            int t = hh ? tr1 : tr0;
+            dv[nt][hh] = make_float2(0.0f, 0.0f);
+            mv[nt][hh] = make_float2(0.0f, 0.0f);
+            if (!(hh ? l1 : l0)) continue;
+            size_t off = (size_t)t * hidden + col;
+            if (dest_f32) {
+                dv[nt][hh] = *reinterpret_cast<const float2*>(dest_f32 + off);
+            } else {
+                dv[nt][hh] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(dest_bf16 + off));
+            }
+            mv[nt][hh] = *reinterpret_cast<const float2*>(msg_f32 + off);
+        }
+    }
+
     uint32_t a[4][4];
     #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
@@ -1598,17 +1847,119 @@ extern "C" __global__ void __launch_bounds__(128) controller_mix_apply_prefill_f
             int t = hh ? tr1 : tr0;
             if (!(hh ? l1 : l0)) continue;
             size_t off = (size_t)t * hidden + col;
-            float2 d;
-            if (dest_f32) {
-                d = *reinterpret_cast<const float2*>(dest_f32 + off);
-            } else {
-                d = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(dest_bf16 + off));
-            }
-            float2 mm = *reinterpret_cast<const float2*>(msg_f32 + off);
+            float2 d = dv[nt][hh];
+            float2 mm = mv[nt][hh];
             float2 o;
             o.x = (1.0f - tanhf(f[nt][2 * hh])) * d.x + tanhf(g[nt][2 * hh]) * mm.x;
             o.y = (1.0f - tanhf(f[nt][2 * hh + 1])) * d.y + tanhf(g[nt][2 * hh + 1]) * mm.y;
             *reinterpret_cast<float2*>(out_f32 + off) = o;
         }
+    }
+}
+
+// =======================================================================================
+// Vectorized prefill RMSNorms, bit-identical to inkling2.cu's rms_norm_f32_to_bf16 /
+// rms_norm_bf16 (128 threads per row) and controller_mix_norm_batch_bf16 (256 threads):
+// rows are read with 16-byte loads (one thread per 8 elements) into shared memory, the
+// reduction replays the scalar kernel's per-thread order and tree from there, and the
+// BF16 output is written 8 elements per store.
+// Block: max(n / 8, 128) threads (n % 8 == 0, n <= PM_ROW_MAX); grid: rows.
+// =======================================================================================
+template <bool IN_F32>
+__device__ __forceinline__ void rms_norm_prefill_body(const void* x, const uint16_t* w, int n, float eps, uint16_t* out) {
+    __shared__ float row_s[PM_ROW_MAX];
+    __shared__ float red[8];
+    int c = threadIdx.x;
+    bool own = c * 8 < n;
+    size_t off = (size_t)blockIdx.x * n + (size_t)c * 8;
+    float v[8];
+    if (own) {
+        pm_load8<IN_F32>(x, off, v);
+        float4* rs = reinterpret_cast<float4*>(row_s + c * 8);
+        rs[0] = make_float4(v[0], v[1], v[2], v[3]);
+        rs[1] = make_float4(v[4], v[5], v[6], v[7]);
+    }
+    __syncthreads();
+    float total = pm_exact_sumsq<128>(row_s, n, red);
+    float rstd = rsqrtf(total / (float)n + eps);
+    if (own) pm_store_norm8(v, rstd, w, (size_t)c * 8, out + off);
+}
+
+extern "C" __global__ void __launch_bounds__(1024) rms_norm_f32_to_bf16_prefill(
+    const float* __restrict__ x, const uint16_t* __restrict__ w, int n, float eps, uint16_t* __restrict__ out) {
+    rms_norm_prefill_body<true>(x, w, n, eps, out);
+}
+
+// rms_norm_bf16 over rows of exactly 128 elements (per-head q / k norms), one warp per row:
+// lane l holds elements l, l + 32, l + 64, l + 96, i.e. the scalar kernel's 4 warps; each is
+// reduced with the warp tree and the 4 warp sums combined as warp 0 combines them there:
+// (s0 + s2) + (s1 + s3). Block 256 (8 rows); grid: ceil(rows / 8).
+extern "C" __global__ void __launch_bounds__(256) rms_norm_bf16_rows128_prefill(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w, int rows, float eps, uint16_t* __restrict__ out) {
+    int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const uint16_t* rx = x + (size_t)row * 128;
+    float v[4];
+    float s[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        v[k] = bf16_to_f32(rx[lane + 32 * k]);
+        float a = 0.0f;
+        a += v[k] * v[k];
+        s[k] = pm_warp_sum_down(a);
+    }
+    // Warp 0 of the scalar kernel: lanes 0..3 hold s0..s3, the shfl_down tree adds
+    // lane 2 into 0 and 3 into 1 at offset 2, then lane 1 into lane 0.
+    float total = (s[0] + s[2]) + (s[1] + s[3]);
+    total = __shfl_sync(0xFFFFFFFFu, total, 0);
+    float rstd = rsqrtf(total / 128.0f + eps);
+    uint16_t* ry = out + (size_t)row * 128;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float o = v[k] * rstd;
+        if (w != nullptr) o *= bf16_to_f32(w[lane + 32 * k]);
+        ry[lane + 32 * k] = f32_to_bf16(o);
+    }
+}
+
+// controller_mix_norm_batch_bf16 for batched prefill: concat = [bf16(d * rstd_d), bf16(m * rstd_m)]
+// with dest d (F32 or BF16) and message m (F32), both reductions replayed in that kernel's
+// 256-thread order. Block: max(hidden / 8, 256) threads; grid: m_tokens.
+extern "C" __global__ void __launch_bounds__(1024) controller_mix_norm_prefill_bf16(
+    const uint16_t* __restrict__ dest_bf16,
+    const float* __restrict__ dest_f32,
+    const float* __restrict__ msg_f32,
+    int hidden,
+    float eps,
+    uint16_t* __restrict__ concat_norm_bf16
+) {
+    __shared__ float d_s[PM_ROW_MAX];
+    __shared__ float m_s[PM_ROW_MAX];
+    __shared__ float red[2][16];
+    int c = threadIdx.x;
+    bool own = c * 8 < hidden;
+    size_t off = (size_t)blockIdx.x * hidden + (size_t)c * 8;
+    float d[8], m[8];
+    if (own) {
+        if (dest_f32 != nullptr) pm_load8<true>(dest_f32, off, d);
+        else pm_load8<false>(dest_bf16, off, d);
+        pm_load8<true>(msg_f32, off, m);
+        float4* ds = reinterpret_cast<float4*>(d_s + c * 8);
+        float4* ms = reinterpret_cast<float4*>(m_s + c * 8);
+        ds[0] = make_float4(d[0], d[1], d[2], d[3]);
+        ds[1] = make_float4(d[4], d[5], d[6], d[7]);
+        ms[0] = make_float4(m[0], m[1], m[2], m[3]);
+        ms[1] = make_float4(m[4], m[5], m[6], m[7]);
+    }
+    __syncthreads();
+    float d_sq = pm_exact_sumsq<256>(d_s, hidden, red[0]);
+    float m_sq = pm_exact_sumsq<256>(m_s, hidden, red[1]);
+    float dr = rsqrtf(d_sq / (float)hidden + eps);
+    float mr = rsqrtf(m_sq / (float)hidden + eps);
+    if (own) {
+        uint16_t* o = concat_norm_bf16 + (size_t)blockIdx.x * (2 * hidden) + (size_t)c * 8;
+        pm_store_norm8(d, dr, nullptr, 0, o);
+        pm_store_norm8(m, mr, nullptr, 0, o + hidden);
     }
 }

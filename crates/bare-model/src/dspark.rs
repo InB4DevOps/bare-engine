@@ -403,7 +403,7 @@ impl DsparkEngine {
         let rnn_concat_bf16 = alloc((2 * mr + 2 * h) * 2)?;
         let rnn_proj_out_bf16 = alloc(3 * mr * 2)?;
         // Context projection scratch covers a whole batched-prefill chunk.
-        let ctx_rows = blk.max(crate::engine::MAX_PREFILL_B);
+        let ctx_rows = blk.max(engine.prefill_capacity());
         let ctx_mixed = alloc(ctx_rows * h * 2)?;
         let ctx_k = alloc(ctx_rows * kv_dim * 2)?;
         let ctx_v = alloc(ctx_rows * kv_dim * 2)?;

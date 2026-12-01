@@ -6,7 +6,7 @@ use bare_cuda::kernels::{AttnResNormTargets, AttnResSources, GemmSegsDesc, Inkli
 use bare_cuda::{CudaContext, CudaGraphExec, CudaStream, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::comm::Communicator;
-use bare_runtime::mem_guard::MemoryGuard;
+use bare_runtime::mem_guard::{MemoryGuard, MemoryProfile, GIB};
 
 use crate::config::InklingModelConfig;
 use crate::gpu_weights::{
@@ -18,9 +18,15 @@ use crate::weights::InklingTextWeights;
 /// Largest speculative verify batch (K + 1 for K <= 7). Verify CUDA graphs, logits rows
 /// and argmax ids are sized for this.
 pub const MAX_VERIFY_B: usize = 8;
-/// Largest batched-prefill chunk. Per-token scratch, conv save slots, taps and the local
-/// sliding-window KV rings are sized for this.
-pub const MAX_PREFILL_B: usize = 2048;
+/// Largest batched-prefill chunk. The engine sizes its per-token scratch, taps and local
+/// sliding-window KV rings for this many rows when the memory budget allows it (see
+/// `InklingEngine::new`), else for DEFAULT_PREFILL_B.
+pub const MAX_PREFILL_B: usize = 4096;
+/// Batched-prefill chunk on tight memory budgets (the 64 GB profile, or too little headroom).
+pub const DEFAULT_PREFILL_B: usize = 2048;
+/// Unified memory the 4096-row prefill arena must leave free (FP8 dense weights, drafter,
+/// vision tower and CUDA graphs are allocated after the engine arena).
+const LARGE_PREFILL_RESERVE: u64 = 16 * GIB;
 /// Largest chunk of the CUDA-core batched-prefill path (`--exact-prefill`, or attention
 /// shapes the tensor-core kernels do not cover). Scratch only that path uses (the
 /// [m][heads][rel_extent] relative-bias tensor and split-K attention partials) is sized
@@ -164,6 +170,10 @@ pub struct InklingEngine {
     resident_tokens: Vec<u32>,
     resident_multimodal: bool,
     prefill_chunk: usize,
+    /// Rows the per-batch scratch was sized for (MAX_PREFILL_B or DEFAULT_PREFILL_B).
+    max_prefill_b: usize,
+    /// Bytes of the engine's device arena (KV, conv state, per-batch scratch).
+    arena_bytes: usize,
     prefill_logits_row: usize,
     /// Logits row of the last `BareModelEngine` call (None = prefill logits).
     trait_logits_row: Option<usize>,
@@ -171,40 +181,25 @@ pub struct InklingEngine {
 }
 
 impl InklingEngine {
-    pub fn new(
-        ctx: CudaContext,
-        archive: &SafetensorsArchive,
-        text_weights: &InklingTextWeights<'_>,
-        cfg: InklingModelConfig,
-        guard: &MemoryGuard,
-        comm: Arc<dyn Communicator>,
-        max_seq_len: usize,
-    ) -> Result<Self, String> {
-        ctx.set_current().map_err(|e| e.to_string())?;
-        let stream = CudaStream::new().map_err(|e| e.to_string())?;
-        let kernels = InklingKernels::load().map_err(|e| e.to_string())?;
-        let weights = GpuWeightStore::load(archive, text_weights, &cfg, guard, &stream)?;
-
-        let tc = &cfg.text_config;
+    /// Device arena layout for batched-prefill chunks of up to `max_b` rows: the KV
+    /// capacity of every effective layer and the arena size (KV, conv state, scratch).
+    fn arena_plan(tc: &crate::config::TextConfig, max_seq_len: usize, max_b: usize) -> (Vec<usize>, usize) {
         let eff_layers = tc.effective_num_layers();
         let h = tc.hidden_size;
         let q_dim = tc.num_attention_heads * tc.head_dim;
         let kv_dim = tc.num_key_value_heads * tc.head_dim;
         let r_dim = tc.num_attention_heads * tc.d_rel;
-
-        // Per-token scratch is sized for the largest batch (batched prefill).
-        const MAX_B: usize = MAX_PREFILL_B;
         let mut kv_caps = Vec::with_capacity(eff_layers);
         let mut total_kv = 0usize;
         for eff in 0..eff_layers {
             let (phys, _) = tc.effective_to_physical(eff);
-            // Local ring buffers hold the window plus MAX_PREFILL_B - 1 slots: a batch
-            // writes all M <= MAX_PREFILL_B rows' KV before attention, and with
+            // Local ring buffers hold the window plus max_b - 1 slots: a batch
+            // writes all M <= max_b rows' KV before attention, and with
             // cap == window the newest rows would evict the oldest in-window KV that
             // earlier rows of the same batch still read (a lookahead leak that also made
             // outputs depend on M).
             let cap = if tc.is_local_layer(phys) {
-                (tc.sliding_window_size + MAX_B - 1).min(max_seq_len).max(1)
+                (tc.sliding_window_size + max_b - 1).min(max_seq_len).max(1)
             } else {
                 max_seq_len
             };
@@ -229,23 +224,69 @@ impl InklingEngine {
             + topk * (tc.intermediate_size * 2 + 4)                  // moe act, perm
             + 2 * h * 2 + tc.loop_config.gate_rank * 2               // controller concat/latent
             + 4 * h * 2;                                             // taps
-        let moe_groups = Self::moe_max_groups_for(tc.n_routed_experts, MAX_B);
+        let moe_groups = Self::moe_max_groups_for(tc.n_routed_experts, max_b);
         // CUDA-core-only scratch (relative-bias tensor, split-K m / l) is sized for
         // MAX_EXACT_PREFILL_B rows; the split-K output partials share one buffer with the
         // MoE W2 partials (never live at the same time).
         const EXACT_B: usize = MAX_EXACT_PREFILL_B;
         let split_out_bytes = EXACT_B * heads * 12 * tc.head_dim * 4;
-        let w2_part_bytes = MAX_B * topk * h * 4;
-        let scratch_est = MAX_B * per_row_bytes
+        let w2_part_bytes = max_b * topk * h * 4;
+        let scratch_est = max_b * per_row_bytes
             + EXACT_B * (heads * tc.rel_extent * 2 + 2 * heads * 12 * 4)
             + split_out_bytes.max(w2_part_bytes)
             + moe_groups * 10 * 4
-            + MAX_B * topk * 4
-            + InklingKernels::moe_mma_max_work(tc.n_routed_experts, MAX_B) * 16
+            + max_b * topk * 4
+            + InklingKernels::moe_mma_max_work(tc.n_routed_experts, max_b) * 16
             + MAX_VERIFY_B * tc.vocab_size * 4
             + 256 * DEFAULT_ARENA_ALIGN
             + 16 * 1024 * 1024;
         let arena_bytes = total_kv + total_conv + scratch_est + 4 * 1024 * 1024;
+        (kv_caps, arena_bytes)
+    }
+
+    pub fn new(
+        ctx: CudaContext,
+        archive: &SafetensorsArchive,
+        text_weights: &InklingTextWeights<'_>,
+        cfg: InklingModelConfig,
+        guard: &MemoryGuard,
+        comm: Arc<dyn Communicator>,
+        max_seq_len: usize,
+    ) -> Result<Self, String> {
+        ctx.set_current().map_err(|e| e.to_string())?;
+        let stream = CudaStream::new().map_err(|e| e.to_string())?;
+        let kernels = InklingKernels::load().map_err(|e| e.to_string())?;
+        let weights = GpuWeightStore::load(archive, text_weights, &cfg, guard, &stream)?;
+
+        let tc = &cfg.text_config;
+        let eff_layers = tc.effective_num_layers();
+        let h = tc.hidden_size;
+        let q_dim = tc.num_attention_heads * tc.head_dim;
+        let kv_dim = tc.num_key_value_heads * tc.head_dim;
+        let r_dim = tc.num_attention_heads * tc.d_rel;
+
+        // Per-token scratch is sized for the largest batched-prefill chunk: MAX_PREFILL_B
+        // rows when the memory budget (after --max-mem-gb) is the 128 GB profile and keeps
+        // LARGE_PREFILL_RESERVE free beyond the larger arena, else DEFAULT_PREFILL_B. Larger
+        // chunks stream the MoE / dense weights fewer times per prompt; per-row results do
+        // not depend on the chunk size.
+        let (large_caps, large_bytes) = Self::arena_plan(tc, max_seq_len, MAX_PREFILL_B);
+        let large_ok = guard.compute_budget(text_weights.total_bytes as u64).is_ok_and(|b| {
+            b.profile == MemoryProfile::Spark128GB && large_bytes as u64 + LARGE_PREFILL_RESERVE <= b.kv_arena_bytes
+        });
+        let (max_b, kv_caps, arena_bytes) = if large_ok {
+            (MAX_PREFILL_B, large_caps, large_bytes)
+        } else {
+            let (caps, bytes) = Self::arena_plan(tc, max_seq_len, DEFAULT_PREFILL_B);
+            (DEFAULT_PREFILL_B, caps, bytes)
+        };
+        let conv_kv_per_layer = 3 * kv_dim * 2;
+        let conv_h_per_layer = 3 * h * 2;
+        const EXACT_B: usize = MAX_EXACT_PREFILL_B;
+        let heads = tc.num_attention_heads;
+        let topk = tc.num_experts_per_tok;
+        let split_out_bytes = EXACT_B * heads * 12 * tc.head_dim * 4;
+        let w2_part_bytes = max_b * topk * h * 4;
 
         let mut arena =
             UnifiedArena::allocate_device(arena_bytes, guard).map_err(|e| e.to_string())?;
@@ -283,47 +324,47 @@ impl InklingEngine {
 
         let mut block_slots = Vec::with_capacity(16);
         for _ in 0..16 {
-            block_slots.push(alloc(MAX_B * h * 2)?);
+            block_slots.push(alloc(max_b * h * 2)?);
         }
-        let partial_buf = alloc(MAX_B * h * 2)?;
-        let prelude_partial_buf = alloc(MAX_B * h * 2)?;
-        let bank_slots = [alloc(MAX_B * h * 2)?, alloc(MAX_B * h * 2)?];
+        let partial_buf = alloc(max_b * h * 2)?;
+        let prelude_partial_buf = alloc(max_b * h * 2)?;
+        let bank_slots = [alloc(max_b * h * 2)?, alloc(max_b * h * 2)?];
 
-        let attn_res_out_f32 = alloc(3 * MAX_B * h * 4)?;
-        let msg_out_f32 = alloc(3 * MAX_B * h * 4)?;
-        let ctrl_out_f32 = alloc(3 * MAX_B * h * 4)?;
-        let q_src_bf16 = alloc(MAX_B * h * 2)?;
-        let k_src_bf16 = alloc(MAX_B * h * 2)?;
-        let v_src_bf16 = alloc(MAX_B * h * 2)?;
-        let q_bf16 = alloc(MAX_B * q_dim * 2)?;
-        let k_bf16 = alloc(MAX_B * kv_dim * 2)?;
-        let v_bf16 = alloc(MAX_B * kv_dim * 2)?;
-        let r_bf16 = alloc(MAX_B * r_dim * 2)?;
-        let gate_bf16 = alloc(MAX_B * q_dim * 2)?;
-        let sinks_bf16 = alloc(MAX_B * tc.num_attention_heads * 2)?;
-        let k_dyn_bf16 = alloc(MAX_B * tc.num_key_value_heads * tc.sconv_kernel_size * 2)?;
-        let v_dyn_bf16 = alloc(MAX_B * tc.num_key_value_heads * tc.sconv_kernel_size * 2)?;
-        let k_conv_bf16 = alloc(MAX_B * kv_dim * 2)?;
-        let v_conv_bf16 = alloc(MAX_B * kv_dim * 2)?;
+        let attn_res_out_f32 = alloc(3 * max_b * h * 4)?;
+        let msg_out_f32 = alloc(3 * max_b * h * 4)?;
+        let ctrl_out_f32 = alloc(3 * max_b * h * 4)?;
+        let q_src_bf16 = alloc(max_b * h * 2)?;
+        let k_src_bf16 = alloc(max_b * h * 2)?;
+        let v_src_bf16 = alloc(max_b * h * 2)?;
+        let q_bf16 = alloc(max_b * q_dim * 2)?;
+        let k_bf16 = alloc(max_b * kv_dim * 2)?;
+        let v_bf16 = alloc(max_b * kv_dim * 2)?;
+        let r_bf16 = alloc(max_b * r_dim * 2)?;
+        let gate_bf16 = alloc(max_b * q_dim * 2)?;
+        let sinks_bf16 = alloc(max_b * tc.num_attention_heads * 2)?;
+        let k_dyn_bf16 = alloc(max_b * tc.num_key_value_heads * tc.sconv_kernel_size * 2)?;
+        let v_dyn_bf16 = alloc(max_b * tc.num_key_value_heads * tc.sconv_kernel_size * 2)?;
+        let k_conv_bf16 = alloc(max_b * kv_dim * 2)?;
+        let v_conv_bf16 = alloc(max_b * kv_dim * 2)?;
         let rel_bias_bf16 = alloc(EXACT_B * tc.num_attention_heads * tc.rel_extent * 2)?;
-        let attn_out_f32 = alloc(MAX_B * q_dim * 4)?;
-        let lse_f32 = alloc(MAX_B * tc.num_attention_heads * 4)?;
+        let attn_out_f32 = alloc(max_b * q_dim * 4)?;
+        let lse_f32 = alloc(max_b * tc.num_attention_heads * 4)?;
         // Split-K attention output partials and MoE W2 partials share one buffer: within
         // a layer the attention (split-K + reduce) finishes before the MoE starts, on the
         // same stream, and nothing reads either across that boundary.
         let attn_part_out_f32 = alloc(split_out_bytes.max(w2_part_bytes))?;
         let attn_part_m_f32 = alloc(EXACT_B * tc.num_attention_heads * 12 * 4)?;
         let attn_part_l_f32 = alloc(EXACT_B * tc.num_attention_heads * 12 * 4)?;
-        let gated_bf16 = alloc(MAX_B * q_dim * 2)?;
-        let attn_proj_bf16 = alloc(MAX_B * h * 2)?;
-        let attn_sconv_bf16 = alloc(MAX_B * h * 2)?;
-        let mlp_in_bf16 = alloc(MAX_B * h * 2)?;
-        let router_logits_f32 = alloc(MAX_B * tc.n_routed_experts * 4)?;
-        let topk_ids_i32 = alloc(MAX_B * tc.num_experts_per_tok * 4)?;
-        let topk_weights_f32 = alloc(MAX_B * tc.num_experts_per_tok * 4)?;
-        let moe_act_bf16 = alloc(MAX_B * tc.num_experts_per_tok * tc.intermediate_size * 2)?;
-        let moe_slots = MAX_B * tc.num_experts_per_tok;
-        let moe_max_groups = Self::moe_max_groups_for(tc.n_routed_experts, MAX_B);
+        let gated_bf16 = alloc(max_b * q_dim * 2)?;
+        let attn_proj_bf16 = alloc(max_b * h * 2)?;
+        let attn_sconv_bf16 = alloc(max_b * h * 2)?;
+        let mlp_in_bf16 = alloc(max_b * h * 2)?;
+        let router_logits_f32 = alloc(max_b * tc.n_routed_experts * 4)?;
+        let topk_ids_i32 = alloc(max_b * tc.num_experts_per_tok * 4)?;
+        let topk_weights_f32 = alloc(max_b * tc.num_experts_per_tok * 4)?;
+        let moe_act_bf16 = alloc(max_b * tc.num_experts_per_tok * tc.intermediate_size * 2)?;
+        let moe_slots = max_b * tc.num_experts_per_tok;
+        let moe_max_groups = Self::moe_max_groups_for(tc.n_routed_experts, max_b);
         let moe_w2_part_f32 = attn_part_out_f32;
         debug_assert!(moe_slots * h * 4 <= split_out_bytes.max(w2_part_bytes));
         let moe_tok_perm_i32 = alloc(moe_slots * 4)?;
@@ -332,20 +373,20 @@ impl InklingEngine {
         let moe_group_slots = alloc(moe_max_groups * 8 * 4)?;
         let moe_num_unique = alloc(4)?;
         let moe_sorted_slots = alloc(moe_slots * 4)?;
-        let moe_work = alloc(InklingKernels::moe_mma_max_work(tc.n_routed_experts, MAX_B) * 16)?;
-        let ctrl_concat_bf16 = alloc(MAX_B * 2 * h * 2)?;
-        let ctrl_latent_bf16 = alloc(MAX_B * tc.loop_config.gate_rank * 2)?;
-        let mlp_proj_bf16 = alloc(MAX_B * h * 2)?;
-        let mlp_sconv_bf16 = alloc(MAX_B * h * 2)?;
-        let final_hidden_bf16 = alloc(MAX_B * h * 2)?;
+        let moe_work = alloc(InklingKernels::moe_mma_max_work(tc.n_routed_experts, max_b) * 16)?;
+        let ctrl_concat_bf16 = alloc(max_b * 2 * h * 2)?;
+        let ctrl_latent_bf16 = alloc(max_b * tc.loop_config.gate_rank * 2)?;
+        let mlp_proj_bf16 = alloc(max_b * h * 2)?;
+        let mlp_sconv_bf16 = alloc(max_b * h * 2)?;
+        let final_hidden_bf16 = alloc(max_b * h * 2)?;
         // Logits stay in host-visible managed memory: the non-speculative decode
         // path reads the argmax row straight from the host.
         let logits_host =
             DeviceBuffer::alloc_managed(MAX_VERIFY_B * tc.vocab_size * 4).map_err(|e| e.to_string())?;
         let logits_f32 = logits_host.as_device_ptr();
-        let taps_bf16 = alloc(MAX_B * 4 * h * 2)?;
+        let taps_bf16 = alloc(max_b * 4 * h * 2)?;
         let step_args = DeviceBuffer::alloc_managed(8).map_err(|e| e.to_string())?;
-        let batch_tok_ids = DeviceBuffer::alloc_managed(MAX_B * 4).map_err(|e| e.to_string())?;
+        let batch_tok_ids = DeviceBuffer::alloc_managed(max_b * 4).map_err(|e| e.to_string())?;
         let batch_base_pos = DeviceBuffer::alloc_managed(4).map_err(|e| e.to_string())?;
         let batch_argmax_ids =
             DeviceBuffer::alloc_managed(MAX_VERIFY_B * 4).map_err(|e| e.to_string())?;
@@ -435,6 +476,8 @@ impl InklingEngine {
             resident_tokens: Vec::new(),
             resident_multimodal: false,
             prefill_chunk: MAX_PREFILL_B,
+            max_prefill_b: max_b,
+            arena_bytes,
             prefill_logits_row: 0,
             trait_logits_row: None,
         };
@@ -1678,6 +1721,8 @@ impl InklingEngine {
                     self.attn_res_out_f32,
                     norms,
                     eps,
+                    // The loop controllers read attn_res_out; otherwise only the fused norms do.
+                    has_messages,
                 )
                 .map_err(|e| e.to_string())?;
         }
@@ -1694,24 +1739,6 @@ impl InklingEngine {
             bank_srcs.ptrs[1] = self.bank_slots[1];
             let slot_bytes = m_tokens * tc.hidden_size * 4;
 
-            for (slot, q_ptr) in [(0usize, lq[0]), (1usize, lq[1]), (2usize, lq[2])] {
-                self.kernels
-                    .attn_res_batch(
-                        &self.stream,
-                        bank_srcs,
-                        2,
-                        0,
-                        q_ptr,
-                        1,
-                        m,
-                        h,
-                        1,
-                        eps,
-                        self.msg_out_f32 + (slot * slot_bytes) as u64,
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
-
             let ctrl_list = [&ctrls.attn, &ctrls.k, &ctrls.v];
             for (slot, c) in ctrl_list.into_iter().enumerate() {
                 let dest_bf16 = if use_attn_res { 0 } else { self.partial_buf };
@@ -1724,15 +1751,20 @@ impl InklingEngine {
                 let msg_ptr = self.msg_out_f32 + (slot * slot_bytes) as u64;
                 let out_ptr = self.ctrl_out_f32 + (slot * slot_bytes) as u64;
                 let rank = tc.loop_config.gate_rank as i32;
+                // This slot's message (bank attn_res, query lq[slot]) and its controller norm.
                 self.kernels
-                    .controller_mix_norm_batch(
+                    .attn_res_controller_norm_batch(
                         &self.stream,
-                        m_u32,
+                        bank_srcs,
+                        2,
+                        lq[slot],
+                        m,
+                        h,
+                        1,
+                        eps,
+                        msg_ptr,
                         dest_bf16,
                         dest_f32,
-                        msg_ptr,
-                        h,
-                        eps,
                         self.ctrl_concat_bf16,
                     )
                     .map_err(|e| e.to_string())?;
@@ -2280,7 +2312,7 @@ impl InklingEngine {
                 .map_err(|e| e.to_string())?;
         } else if tc.head_dim == 128
             && tc.num_attention_heads % tc.num_key_value_heads == 0
-            && m_tokens <= MAX_PREFILL_B
+            && m_tokens <= MAX_EXACT_PREFILL_B
         {
             const NUM_SPLITS: i32 = 12;
             self.kernels
@@ -2427,6 +2459,7 @@ impl InklingEngine {
                 self.attn_res_out_f32,
                 mlp_norm,
                 eps,
+                has_messages,
             )
             .map_err(|e| e.to_string())?;
 
@@ -2437,19 +2470,20 @@ impl InklingEngine {
             let mut bank_srcs = AttnResSources { ptrs: [0; 16] };
             bank_srcs.ptrs[0] = self.bank_slots[0];
             bank_srcs.ptrs[1] = self.bank_slots[1];
-            self.kernels
-                .attn_res_batch(&self.stream, bank_srcs, 2, 0, lq[3], 1, m, h, 1, eps, self.msg_out_f32)
-                .map_err(|e| e.to_string())?;
             let rank = tc.loop_config.gate_rank as i32;
             self.kernels
-                .controller_mix_norm_batch(
+                .attn_res_controller_norm_batch(
                     &self.stream,
-                    m_u32,
+                    bank_srcs,
+                    2,
+                    lq[3],
+                    m,
+                    h,
+                    1,
+                    eps,
+                    self.msg_out_f32,
                     0,
                     self.attn_res_out_f32,
-                    self.msg_out_f32,
-                    h,
-                    eps,
                     self.ctrl_concat_bf16,
                 )
                 .map_err(|e| e.to_string())?;
@@ -2928,6 +2962,7 @@ impl InklingEngine {
                 self.attn_res_out_f32,
                 final_norm,
                 tc.rms_norm_eps,
+                false,
             )
             .map_err(|e| e.to_string())?;
 
@@ -3134,7 +3169,8 @@ impl InklingEngine {
         Ok((argmax_ids, self.taps_bf16))
     }
 
-    /// Sets the prefill chunk size (clamped to `1..=MAX_PREFILL_B`). Chunks <= 8 use the
+    /// Sets the prefill chunk size (clamped to `1..=MAX_PREFILL_B`; prefill further caps it
+    /// at `prefill_capacity()`, or MAX_EXACT_PREFILL_B on the exact path). Chunks <= 8 use the
     /// speculative verify path (CUDA graphs, all-row LM head); larger chunks use batched
     /// prefill. Both produce bit-identical KV, taps and final logits.
     pub fn set_prefill_chunk(&mut self, n: usize) {
@@ -3145,12 +3181,23 @@ impl InklingEngine {
         self.prefill_chunk
     }
 
+    /// Rows the batched-prefill scratch was sized for at load (MAX_PREFILL_B when the
+    /// memory budget allowed it, else DEFAULT_PREFILL_B).
+    pub fn prefill_capacity(&self) -> usize {
+        self.max_prefill_b
+    }
+
+    /// Bytes of the engine's device arena (KV caches, conv state, per-batch scratch).
+    pub fn arena_bytes(&self) -> usize {
+        self.arena_bytes
+    }
+
     /// `true` runs batched prefill on the bit-exact CUDA-core kernels (KV, logits and greedy
     /// output identical to 8-token chunks); `false` (default) uses tensor-core MMA kernels.
     /// Speculative verify / decode (M <= 8) is unaffected either way.
-    /// Largest batched-prefill chunk the current path supports: MAX_PREFILL_B on the
-    /// tensor-core path (in-kernel relative bias, no split-K scratch), else
-    /// MAX_EXACT_PREFILL_B.
+    /// Largest batched-prefill chunk the current path supports: the rows the scratch was
+    /// sized for (MAX_PREFILL_B or DEFAULT_PREFILL_B) on the tensor-core path (in-kernel
+    /// relative bias, no split-K scratch), else MAX_EXACT_PREFILL_B.
     fn max_prefill_rows(&self) -> usize {
         let tc = &self.cfg.text_config;
         let tensor_core = self.kernels.mma_prefill()
@@ -3158,7 +3205,7 @@ impl InklingEngine {
             && tc.num_attention_heads % tc.num_key_value_heads == 0
             && tc.d_rel == 16
             && tc.rel_extent % 8 == 0;
-        if tensor_core { MAX_PREFILL_B } else { MAX_EXACT_PREFILL_B }
+        if tensor_core { self.max_prefill_b } else { MAX_EXACT_PREFILL_B }
     }
 
     pub fn set_exact_prefill(&mut self, exact: bool) {

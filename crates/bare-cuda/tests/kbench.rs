@@ -1097,7 +1097,7 @@ fn kbench_verify_v2_bitexact() {
             }
             for (j, (v2, out)) in [(false, &o1), (true, &o2)].into_iter().enumerate() {
                 k.set_verify_v2(v2);
-                k.attn_res_norm_batch(&s, src, ns as i32, pa, d(&queries), nq as i32, m as i32, h as i32, norm_vals, 1e-6, d(out), tg[j], 1e-6).unwrap();
+                k.attn_res_norm_batch(&s, src, ns as i32, pa, d(&queries), nq as i32, m as i32, h as i32, norm_vals, 1e-6, d(out), tg[j], 1e-6, true).unwrap();
             }
             k.set_verify_v2(true);
             s.synchronize().unwrap();
@@ -1107,4 +1107,277 @@ fn kbench_verify_v2_bitexact() {
             assert_eq!((df, dn), (0, 0), "attn_res_norm M={m} sources={ns} queries={nq}");
         }
     }
+}
+
+/// Prefill step-3 glue kernels (M > 8, tensor-core path) vs the launches they replace, bit
+/// for bit: the vectorized RMSNorms and controller norm vs the scalar inkling2.cu kernels,
+/// the fused attn_res + RMSNorm and attn_res + controller norm vs the separate launches,
+/// and BF16-output prefill attention vs the F32 kernel + f32_to_bf16. Also reports
+/// max |diff| (0 when bit-identical) and timings.
+#[test]
+#[ignore]
+fn kbench_prefill_step3_bitexact() {
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let k = InklingKernels::load().unwrap();
+    let s = CudaStream::new().unwrap();
+    let alloc = |n: usize| DeviceBuffer::alloc_managed(n.max(16)).unwrap();
+    let d = |b: &DeviceBuffer| b.as_device_ptr();
+    let mut rng = 0x2545F491u32;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        rng
+    };
+    // Centered values in [-scale, scale): bf16 / f32 buffers.
+    let mut bf16_buf = |n: usize, scale: f32| {
+        let mut b = alloc(n * 2);
+        unsafe {
+            for v in b.as_host_slice_mut::<u16>()[..n].iter_mut() {
+                let f = ((next() & 0xFFFF) as f32 / 32768.0 - 1.0) * scale;
+                *v = (f.to_bits() >> 16) as u16;
+            }
+        }
+        b
+    };
+    let mut seed = 0x1234567u32;
+    let mut f32_buf = |n: usize, scale: f32| {
+        let mut b = alloc(n * 4);
+        unsafe {
+            for v in b.as_host_slice_mut::<f32>()[..n].iter_mut() {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *v = ((seed & 0xFFFFFF) as f32 / 8388608.0 - 1.0) * scale;
+            }
+        }
+        b
+    };
+    let diff_bits = |a: &DeviceBuffer, b: &DeviceBuffer, bytes: usize| -> usize {
+        unsafe {
+            let (x, y) = (&a.as_host_slice::<u8>()[..bytes], &b.as_host_slice::<u8>()[..bytes]);
+            x.iter().zip(y).filter(|(p, q)| p != q).count()
+        }
+    };
+    let max_abs_bf16 = |a: &DeviceBuffer, b: &DeviceBuffer, n: usize| -> f32 {
+        unsafe {
+            let (x, y) = (&a.as_host_slice::<u16>()[..n], &b.as_host_slice::<u16>()[..n]);
+            let f = |v: u16| f32::from_bits((v as u32) << 16);
+            x.iter().zip(y).map(|(&p, &q)| (f(p) - f(q)).abs()).fold(0f32, f32::max)
+        }
+    };
+    let max_abs_f32 = |a: &DeviceBuffer, b: &DeviceBuffer, n: usize| -> f32 {
+        unsafe {
+            let (x, y) = (&a.as_host_slice::<f32>()[..n], &b.as_host_slice::<f32>()[..n]);
+            x.iter().zip(y).map(|(&p, &q)| (p - q).abs()).fold(0f32, f32::max)
+        }
+    };
+    let mut fails = Vec::new();
+    let mut check = |name: String, bits: usize, max_abs: f32, tol: f32| {
+        println!("{name}: differing bytes {bits}, max |diff| {max_abs:.3e}");
+        if bits != 0 || max_abs > tol {
+            fails.push(name);
+        }
+    };
+
+    for (m, h) in [(1024usize, 2304usize), (300, 2048), (2136, 2304)] {
+        // ---- rms_norm_f32_to_bf16 / rms_norm_bf16: scalar (mma_prefill off) vs vectorized ----
+        let xf = f32_buf(m * h, 3.0);
+        let xb = bf16_buf(m * h, 3.0);
+        let gamma = bf16_buf(h, 1.5);
+        let (oa, ob) = (alloc(m * h * 2), alloc(m * h * 2));
+        for g in [true, false] {
+            let w = if g { d(&gamma) } else { 0 };
+            for f32_in in [true, false] {
+                let run = |out: &DeviceBuffer| {
+                    if f32_in {
+                        k.rms_norm_f32_to_bf16(&s, m as u32, d(&xf), w, h as i32, 1e-6, d(out)).unwrap()
+                    } else {
+                        k.rms_norm_bf16(&s, m as u32, d(&xb), w, h as i32, 1e-6, d(out)).unwrap()
+                    }
+                };
+                k.set_mma_prefill(false);
+                run(&oa);
+                let t_old = time(&s, 10, || run(&oa));
+                k.set_mma_prefill(true);
+                run(&ob);
+                let t_new = time(&s, 10, || run(&ob));
+                s.synchronize().unwrap();
+                let name = format!(
+                    "rms_norm_{} m={m} h={h} gamma={g} ({t_old:.3} -> {t_new:.3} ms)",
+                    if f32_in { "f32_to_bf16" } else { "bf16" }
+                );
+                check(name, diff_bits(&oa, &ob, m * h * 2), max_abs_bf16(&oa, &ob, m * h), 1e-2);
+            }
+        }
+        // Per-head norms (n = 128), in place as Qwen runs them.
+        let rows = m * 16;
+        let heads_src = bf16_buf(rows * 128, 4.0);
+        let gamma128 = bf16_buf(128, 1.5);
+        let (mut ha, mut hb) = (alloc(rows * 256), alloc(rows * 256));
+        for buf in [&mut ha, &mut hb] {
+            unsafe { buf.as_host_slice_mut::<u8>()[..rows * 256].copy_from_slice(&heads_src.as_host_slice::<u8>()[..rows * 256]) };
+        }
+        k.set_mma_prefill(false);
+        k.rms_norm_bf16(&s, rows as u32, d(&ha), d(&gamma128), 128, 1e-6, d(&ha)).unwrap();
+        k.set_mma_prefill(true);
+        k.rms_norm_bf16(&s, rows as u32, d(&hb), d(&gamma128), 128, 1e-6, d(&hb)).unwrap();
+        s.synchronize().unwrap();
+        check(format!("rms_norm_bf16 rows128 in-place rows={rows}"), diff_bits(&ha, &hb, rows * 256), max_abs_bf16(&ha, &hb, rows * 128), 1e-2);
+
+        // ---- controller_mix_norm_batch: scalar vs vectorized, dest F32 and BF16 ----
+        let dest_f = f32_buf(m * h, 2.0);
+        let dest_b = bf16_buf(m * h, 2.0);
+        let msg = f32_buf(m * h, 0.5);
+        let (ca, cb) = (alloc(m * 2 * h * 2), alloc(m * 2 * h * 2));
+        for use_f32 in [true, false] {
+            let (db, df) = if use_f32 { (0, d(&dest_f)) } else { (d(&dest_b), 0) };
+            let run = |out: &DeviceBuffer| k.controller_mix_norm_batch(&s, m as u32, db, df, d(&msg), h as i32, 1e-6, d(out)).unwrap();
+            k.set_mma_prefill(false);
+            run(&ca);
+            let t_old = time(&s, 10, || run(&ca));
+            k.set_mma_prefill(true);
+            run(&cb);
+            let t_new = time(&s, 10, || run(&cb));
+            s.synchronize().unwrap();
+            check(
+                format!("controller_mix_norm m={m} h={h} dest_f32={use_f32} ({t_old:.3} -> {t_new:.3} ms)"),
+                diff_bits(&ca, &cb, m * 2 * h * 2),
+                max_abs_bf16(&ca, &cb, m * 2 * h),
+                1e-2,
+            );
+        }
+
+        // ---- attn_res + RMSNorm: separate prefill launches vs the fused kernel ----
+        let srcs: Vec<DeviceBuffer> = (0..13).map(|_| bf16_buf(m * h, 2.0)).collect();
+        let addend = bf16_buf(m * h, 1.0);
+        let queries = f32_buf(3 * h, 0.05);
+        let gammas: Vec<DeviceBuffer> = (0..3).map(|_| bf16_buf(h, 1.5)).collect();
+        let (fa, fb) = (alloc(3 * m * h * 4), alloc(3 * m * h * 4));
+        let na: Vec<DeviceBuffer> = (0..3).map(|_| alloc(m * h * 2)).collect();
+        let nb: Vec<DeviceBuffer> = (0..3).map(|_| alloc(m * h * 2)).collect();
+        // (sources, queries, addend, normalize values, gamma, normalized slots, keep F32)
+        let cfgs = [
+            (2usize, 1usize, true, 1, true, 0b001u32, false),
+            (5, 1, false, 1, false, 0b001, true),
+            (7, 3, true, 1, true, 0b111, false),
+            (13, 3, false, 0, true, 0b111, true),
+            (9, 3, true, 1, true, 0b001, false),
+        ];
+        for (ns, nq, add, nv, g, slots, keep) in cfgs {
+            let mut src = AttnResSources { ptrs: [0; 16] };
+            for i in 0..ns {
+                src.ptrs[i] = d(&srcs[i]);
+            }
+            let pa = if add { d(&addend) } else { 0 };
+            let mut tg = [AttnResNormTargets::default(), AttnResNormTargets::default()];
+            for q in 0..nq {
+                if slots & (1 << q) != 0 {
+                    for (j, outs) in [&na, &nb].into_iter().enumerate() {
+                        tg[j].w[q] = if g { d(&gammas[q]) } else { 0 };
+                        tg[j].out[q] = d(&outs[q]);
+                    }
+                }
+            }
+            let sep = || {
+                k.attn_res_batch(&s, src, ns as i32, pa, d(&queries), nq as i32, m as i32, h as i32, nv, 1e-6, d(&fa)).unwrap();
+                for q in 0..nq {
+                    if tg[0].out[q] != 0 {
+                        k.rms_norm_f32_to_bf16(&s, m as u32, d(&fa) + (q * m * h * 4) as u64, tg[0].w[q], h as i32, 1e-5, tg[0].out[q]).unwrap();
+                    }
+                }
+            };
+            let fused = || {
+                k.attn_res_norm_batch(&s, src, ns as i32, pa, d(&queries), nq as i32, m as i32, h as i32, nv, 1e-6, d(&fb), tg[1], 1e-5, keep)
+                    .unwrap()
+            };
+            sep();
+            let t_old = time(&s, 10, sep);
+            fused();
+            let t_new = time(&s, 10, fused);
+            s.synchronize().unwrap();
+            let tag = format!("attn_res_norm m={m} h={h} sources={ns} queries={nq} add={add} slots={slots:03b} keep_f32={keep}");
+            let mut bits = 0;
+            let mut worst = 0f32;
+            for q in 0..nq {
+                if slots & (1 << q) != 0 {
+                    bits += diff_bits(&na[q], &nb[q], m * h * 2);
+                    worst = worst.max(max_abs_bf16(&na[q], &nb[q], m * h));
+                }
+            }
+            // The F32 output is written when asked for or when a slot is not normalized.
+            let all_normed = (0..nq).all(|q| slots & (1 << q) != 0);
+            if keep || !all_normed {
+                bits += diff_bits(&fa, &fb, nq * m * h * 4);
+                worst = worst.max(max_abs_f32(&fa, &fb, nq * m * h));
+            }
+            check(format!("{tag} ({t_old:.3} -> {t_new:.3} ms)"), bits, worst, 1e-5);
+        }
+
+        // ---- loop-controller message attn_res + controller norm: separate vs fused ----
+        let bank = AttnResSources {
+            ptrs: {
+                let mut p = [0u64; 16];
+                p[0] = d(&srcs[0]);
+                p[1] = d(&srcs[1]);
+                p
+            },
+        };
+        let (ma, mb) = (alloc(m * h * 4), alloc(m * h * 4));
+        for use_f32 in [true, false] {
+            let (db, df) = if use_f32 { (0, d(&dest_f)) } else { (d(&dest_b), 0) };
+            let sep = || {
+                k.attn_res_batch(&s, bank, 2, 0, d(&queries), 1, m as i32, h as i32, 1, 1e-6, d(&ma)).unwrap();
+                k.controller_mix_norm_batch(&s, m as u32, db, df, d(&ma), h as i32, 1e-6, d(&ca)).unwrap();
+            };
+            let fused = || {
+                k.attn_res_controller_norm_batch(&s, bank, 2, d(&queries), m as i32, h as i32, 1, 1e-6, d(&mb), db, df, d(&cb)).unwrap()
+            };
+            sep();
+            let t_old = time(&s, 10, sep);
+            fused();
+            let t_new = time(&s, 10, fused);
+            s.synchronize().unwrap();
+            let bits = diff_bits(&ma, &mb, m * h * 4) + diff_bits(&ca, &cb, m * 2 * h * 2);
+            let worst = max_abs_f32(&ma, &mb, m * h).max(max_abs_bf16(&ca, &cb, m * 2 * h));
+            check(format!("attn_res_controller_norm m={m} h={h} dest_f32={use_f32} ({t_old:.3} -> {t_new:.3} ms)"), bits, worst, 1e-5);
+        }
+    }
+
+    // ---- prefill attention: F32 + f32_to_bf16 vs BF16 output (Qwen3-MoE shape) ----
+    let (heads, kv_heads) = (32usize, 4usize);
+    for (m, base) in [(300usize, 0i32), (1100, 0), (257, 1500)] {
+        let kv_cap = base as usize + m + 8;
+        let kv_dim = kv_heads * 128;
+        let q = bf16_buf(m * heads * 128, 1.0);
+        let kc = bf16_buf(kv_cap * kv_dim, 1.0);
+        let vc = bf16_buf(kv_cap * kv_dim, 1.0);
+        let mut pos = alloc(16);
+        unsafe { pos.as_host_slice_mut::<i32>()[0] = base };
+        let (of, oa, ob) = (alloc(m * heads * 128 * 4), alloc(m * heads * 128 * 2), alloc(m * heads * 128 * 2));
+        let lse = alloc(m * heads * 4);
+        let scale = (128f32).powf(-0.5);
+        let sep = || {
+            k.attention_prefill_mma(&s, m as i32, d(&q), d(&kc), d(&vc), d(&q), d(&pos), heads as i32, kv_heads as i32, 0, -1,
+                kv_cap as i32, scale, d(&of), d(&lse)).unwrap();
+            k.f32_to_bf16(&s, d(&of), (m * heads * 128) as i32, d(&oa)).unwrap();
+        };
+        let fused = || {
+            k.attention_prefill_mma_bf16(&s, m as i32, d(&q), d(&kc), d(&vc), d(&q), d(&pos), heads as i32, kv_heads as i32, 0, -1,
+                kv_cap as i32, scale, d(&ob), d(&lse)).unwrap()
+        };
+        sep();
+        let t_old = time(&s, 10, sep);
+        fused();
+        let t_new = time(&s, 10, fused);
+        s.synchronize().unwrap();
+        check(
+            format!("attention_prefill bf16-out m={m} base={base} ({t_old:.3} -> {t_new:.3} ms)"),
+            diff_bits(&oa, &ob, m * heads * 128 * 2),
+            max_abs_bf16(&oa, &ob, m * heads * 128),
+            1e-2,
+        );
+    }
+    assert!(fails.is_empty(), "not bit-identical: {fails:#?}");
 }

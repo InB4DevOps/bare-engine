@@ -24,7 +24,7 @@ pub use dspark::{
     generate_speculative_sampled_stream, generate_speculative_stream, DraftLenController, DsparkEngine,
     SpecGenOutput, DRAFT_STEPS_AUTO,
 };
-pub use engine::{EngineSnapshot, GenOutput, InklingEngine, MAX_PREFILL_B, MAX_VERIFY_B};
+pub use engine::{EngineSnapshot, GenOutput, InklingEngine, DEFAULT_PREFILL_B, MAX_PREFILL_B, MAX_VERIFY_B};
 pub use model_engine::{generate_stream, BareModelEngine, ModelKind};
 pub use prefix_cache::{PrefixCache, PrefixLru, PrefixPick, PrefixStore, QwenPrefixCache};
 pub use qwen3_moe::{render_qwen_chat, Qwen3MoeConfig, Qwen3MoeEngine, QwenBinding, QwenSnapshot, ShardedSafetensors};
