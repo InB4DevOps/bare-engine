@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bare_cuda::fp8_kernels::{Fp8DenseKernels, GemmSegsFp8Desc};
-use bare_cuda::kernels::{AttnResSources, GemmSegsDesc, InklingKernels};
+use bare_cuda::kernels::{AttnResNormTargets, AttnResSources, GemmSegsDesc, InklingKernels};
 use bare_cuda::{CudaContext, CudaGraphExec, CudaStream, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::comm::Communicator;
@@ -1641,14 +1641,30 @@ impl InklingEngine {
 
         let n_q_attn = if is_local { 1 } else { 3 };
         let use_attn_res = *num_blocks > 0;
+        // Without loop messages the attention-input RMSNorms read attn_res_out directly:
+        // fuse them into the attn_res launch (bit-identical; slots >= n_q_attn, if any,
+        // keep their separate launches below).
+        let fused_attn_norm = use_attn_res && !has_messages;
+        let attn_norm_slots: &[(u64, u64)] = &match lw.attn_norm {
+            GpuAttnNorm::Shared(w) => [(w, self.q_src_bf16), (0, 0), (0, 0)],
+            GpuAttnNorm::Split { q, k, v } => [(q, self.q_src_bf16), (k, self.k_src_bf16), (v, self.v_src_bf16)],
+        };
+        let attn_norm_fused = |slot: usize| fused_attn_norm && (slot as i32) < n_q_attn;
         if use_attn_res {
             let mut srcs = AttnResSources { ptrs: [0; 16] };
             for i in 0..*num_blocks {
                 srcs.ptrs[i] = self.block_slots[i];
             }
             srcs.ptrs[*num_blocks] = self.partial_buf;
+            let mut norms = AttnResNormTargets::default();
+            for (slot, &(w, out)) in attn_norm_slots.iter().enumerate() {
+                if out != 0 && attn_norm_fused(slot) {
+                    norms.w[slot] = w;
+                    norms.out[slot] = out;
+                }
+            }
             self.kernels
-                .attn_res_batch(
+                .attn_res_norm_batch(
                     &self.stream,
                     srcs,
                     (*num_blocks + 1) as i32,
@@ -1660,6 +1676,8 @@ impl InklingEngine {
                     normalize_vals,
                     eps,
                     self.attn_res_out_f32,
+                    norms,
+                    eps,
                 )
                 .map_err(|e| e.to_string())?;
         }
@@ -1820,17 +1838,19 @@ impl InklingEngine {
             match lw.attn_norm {
                 GpuAttnNorm::Shared(w) => {
                     if use_attn_res {
-                        self.kernels
-                            .rms_norm_f32_to_bf16(
-                                &self.stream,
-                                m_u32,
-                                self.attn_res_out_f32,
-                                w,
-                                h,
-                                eps,
-                                self.q_src_bf16,
-                            )
-                            .map_err(|e| e.to_string())?;
+                        if !attn_norm_fused(0) {
+                            self.kernels
+                                .rms_norm_f32_to_bf16(
+                                    &self.stream,
+                                    m_u32,
+                                    self.attn_res_out_f32,
+                                    w,
+                                    h,
+                                    eps,
+                                    self.q_src_bf16,
+                                )
+                                .map_err(|e| e.to_string())?;
+                        }
                     } else {
                         self.kernels
                             .rms_norm_bf16(&self.stream, m_u32, self.partial_buf, w, h, eps, self.q_src_bf16)
@@ -1839,39 +1859,25 @@ impl InklingEngine {
                 }
                 GpuAttnNorm::Split { q, k, v } => {
                     if use_attn_res {
-                        self.kernels
-                            .rms_norm_f32_to_bf16(
-                                &self.stream,
-                                m_u32,
-                                self.attn_res_out_f32,
-                                q,
-                                h,
-                                eps,
-                                self.q_src_bf16,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        self.kernels
-                            .rms_norm_f32_to_bf16(
-                                &self.stream,
-                                m_u32,
-                                self.attn_res_out_f32 + slot_bytes as u64,
-                                k,
-                                h,
-                                eps,
-                                self.k_src_bf16,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        self.kernels
-                            .rms_norm_f32_to_bf16(
-                                &self.stream,
-                                m_u32,
-                                self.attn_res_out_f32 + (2 * slot_bytes) as u64,
-                                v,
-                                h,
-                                eps,
-                                self.v_src_bf16,
-                            )
-                            .map_err(|e| e.to_string())?;
+                        for (slot, (w, out)) in [(q, self.q_src_bf16), (k, self.k_src_bf16), (v, self.v_src_bf16)]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            if attn_norm_fused(slot) {
+                                continue;
+                            }
+                            self.kernels
+                                .rms_norm_f32_to_bf16(
+                                    &self.stream,
+                                    m_u32,
+                                    self.attn_res_out_f32 + (slot * slot_bytes) as u64,
+                                    w,
+                                    h,
+                                    eps,
+                                    out,
+                                )
+                                .map_err(|e| e.to_string())?;
+                        }
                     } else {
                         self.kernels
                             .rms_norm_bf16(&self.stream, m_u32, self.partial_buf, q, h, eps, self.q_src_bf16)
@@ -2400,8 +2406,14 @@ impl InklingEngine {
         } else {
             ((*num_blocks + 1) as i32, self.attn_sconv_bf16)
         };
+        // Without loop messages mlp_norm reads attn_res_out directly: fuse it.
+        let mut mlp_norm = AttnResNormTargets::default();
+        if !has_messages {
+            mlp_norm.w[0] = lw.mlp_norm;
+            mlp_norm.out[0] = self.mlp_in_bf16;
+        }
         self.kernels
-            .attn_res_batch(
+            .attn_res_norm_batch(
                 &self.stream,
                 mlp_srcs,
                 n_mlp_srcs,
@@ -2413,6 +2425,8 @@ impl InklingEngine {
                 normalize_vals,
                 eps,
                 self.attn_res_out_f32,
+                mlp_norm,
+                eps,
             )
             .map_err(|e| e.to_string())?;
 
@@ -2506,9 +2520,11 @@ impl InklingEngine {
             self.attn_res_out_f32
         };
 
-        self.kernels
-            .rms_norm_f32_to_bf16(&self.stream, m_u32, mlp_src_f32, lw.mlp_norm, h, eps, self.mlp_in_bf16)
-            .map_err(|e| e.to_string())?;
+        if has_messages {
+            self.kernels
+                .rms_norm_f32_to_bf16(&self.stream, m_u32, mlp_src_f32, lw.mlp_norm, h, eps, self.mlp_in_bf16)
+                .map_err(|e| e.to_string())?;
+        }
 
         self.kernels
             .linear_f32_batched(
@@ -2836,7 +2852,6 @@ impl InklingEngine {
     fn enqueue_forward_from_partial(&self, m_tokens: usize, lm: LmHead) -> Result<(), String> {
         let tc = &self.cfg.text_config;
         let m = m_tokens as i32;
-        let m_u32 = m_tokens as u32;
         let h = tc.hidden_size as i32;
         let mh = m * h;
         let base_pos_ptr = self.batch_base_pos.as_device_ptr();
@@ -2897,8 +2912,9 @@ impl InklingEngine {
             out_srcs.ptrs[i] = self.block_slots[i];
         }
         out_srcs.ptrs[num_blocks] = self.partial_buf;
+        let final_norm = AttnResNormTargets { w: [self.weights.norm, 0, 0], out: [self.final_hidden_bf16, 0, 0] };
         self.kernels
-            .attn_res_batch(
+            .attn_res_norm_batch(
                 &self.stream,
                 out_srcs,
                 (num_blocks + 1) as i32,
@@ -2910,17 +2926,8 @@ impl InklingEngine {
                 if tc.attn_res_normalize_values { 1 } else { 0 },
                 tc.rms_norm_eps,
                 self.attn_res_out_f32,
-            )
-            .map_err(|e| e.to_string())?;
-        self.kernels
-            .rms_norm_f32_to_bf16(
-                &self.stream,
-                m_u32,
-                self.attn_res_out_f32,
-                self.weights.norm,
-                h,
+                final_norm,
                 tc.rms_norm_eps,
-                self.final_hidden_bf16,
             )
             .map_err(|e| e.to_string())?;
 

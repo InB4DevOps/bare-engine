@@ -4241,3 +4241,895 @@ extern "C" __global__ void bw_read_u4_unroll(
     if (m == 0xDEADBEEFu) sink[0] = 1.0f;
 }
 
+
+// ============================================================================
+// Speculative-verify (M <= 8) grouped MoE kernels, v2.
+//
+// Bit-identical to the v1 kernels (moe_*_grouped_{bf16,f32}): each output row is still reduced by one
+// warp (W13) or one 8-lane subwarp (W2) with the same lane -> k-chunk assignment, the
+// same per-lane accumulation order and the same shuffle tree, so a token's result
+// never depends on cnt or on which other tokens share its expert (K-invariance).
+// Only the schedule changes:
+//   * persistent warps walk a flat (group, row) work list sized by *num_unique, so no
+//     CTA is launched for an empty group;
+//   * software pipeline: while a warp computes row i, the weight / scale words of its
+//     next row are already in flight (a whole row fits in registers: one batch);
+//   * weight words are streamed (evict-first), leaving L1 to the group's x / act rows
+//     that every output row re-reads (with default caching the weight stream evicted
+//     them);
+//   * cnt == 1 has its own instantiation; larger groups run one guarded loop whose
+//     accumulators stay in registers.
+// The host uses these for verify batches of >= 3 tokens (smaller batches are already
+// at the bandwidth limit with v1) and falls back to v1 for shapes beyond the register
+// tiles below.
+// ============================================================================
+#define DV_W13NV_NB 3   // uint4 per lane per row: hidden <= 32 * 3 * 32 = 3072
+#define DV_W2NV_NB 5    // uint4 per lane per row: inter <= 8 * 5 * 32 = 1280
+#define DV_W13MX_NB 3   // 32-blocks per lane per row: hidden <= 32 * 3 * 32 = 3072
+#define DV_W2MX_NB 5    // 32-blocks per lane per row: inter <= 8 * 5 * 32 = 1280
+
+
+// Weight-stream loads: each weight word is read exactly once per call, so stream it
+// (ld.global.cs: evict-first in L1 and L2). That leaves L1 to the group's x / act rows,
+// which every output row re-reads; with default caching the weight stream kept evicting
+// them (measured: -6..-17% kernel time vs __ldg, same bits).
+__device__ __forceinline__ uint4 dv_ldw4(const uint4* p) { return __ldcs(p); }
+__device__ __forceinline__ uint16_t dv_ldw2(const uint16_t* p) { return __ldcs(reinterpret_cast<const unsigned short*>(p)); }
+__device__ __forceinline__ uint8_t dv_ldw1(const uint8_t* p) { return __ldcs(reinterpret_cast<const unsigned char*>(p)); }
+
+// ---------------------------------------------------------------------------
+// NVFP4 W13
+// ---------------------------------------------------------------------------
+struct DvW13NvRow {
+    uint4 g[DV_W13NV_NB];
+    uint4 u[DV_W13NV_NB];
+    uint16_t sg[DV_W13NV_NB];
+    uint16_t su[DV_W13NV_NB];
+};
+
+__device__ __forceinline__ void dv_w13nv_issue(
+    DvW13NvRow& L, const uint8_t* __restrict__ w13_weight, const uint8_t* __restrict__ w13_scale,
+    int e, int row, int lane, int hidden, int inter
+) {
+    int k_packed = hidden >> 1;
+    int k_blocks = hidden >> 4;
+    int k_b2 = k_blocks >> 1;
+    size_t row_g = (size_t)e * (2 * inter) + (2 * row);
+    const uint4* wg4 = reinterpret_cast<const uint4*>(w13_weight + row_g * k_packed);
+    const uint4* wu4 = reinterpret_cast<const uint4*>(w13_weight + (row_g + 1) * k_packed);
+    const uint16_t* sg2 = reinterpret_cast<const uint16_t*>(w13_scale + row_g * k_blocks);
+    const uint16_t* su2 = reinterpret_cast<const uint16_t*>(w13_scale + (row_g + 1) * k_blocks);
+    #pragma unroll
+    for (int j = 0; j < DV_W13NV_NB; ++j) {
+        int b2 = lane + 32 * j;
+        if (b2 < k_b2) {
+            L.g[j] = dv_ldw4(&wg4[b2]);
+            L.u[j] = dv_ldw4(&wu4[b2]);
+            L.sg[j] = dv_ldw2(&sg2[b2]);
+            L.su[j] = dv_ldw2(&su2[b2]);
+        }
+    }
+}
+
+template <int CNT>
+__device__ __forceinline__ void dv_w13nv_compute(
+    const DvW13NvRow& L, int cnt_dyn,
+    const uint16_t* __restrict__ x, float global_scale, const int* __restrict__ gslots,
+    const float* __restrict__ topk_weights, int row, int lane, int hidden, int inter,
+    float gate_cap, float up_cap, uint16_t* __restrict__ act_out
+) {
+    constexpr int CAP = CNT ? CNT : 8;
+    const int ncnt = CNT ? CNT : cnt_dyn;
+    int k_b2 = hidden >> 5;
+    int slots[CAP];
+    const uint16_t* xr[CAP];
+    float acc_g[CAP];
+    float acc_u[CAP];
+    #pragma unroll
+    for (int c = 0; c < CAP; ++c) {
+        acc_g[c] = 0.0f;
+        acc_u[c] = 0.0f;
+        if (c >= ncnt) break;
+        slots[c] = gslots[c];
+        xr[c] = x + (size_t)(slots[c] >> 3) * hidden;
+    }
+    #pragma unroll
+    for (int j = 0; j < DV_W13NV_NB; ++j) {
+        int b2 = lane + 32 * j;
+        if (b2 >= k_b2) break;
+        float2 sg_f2 = fp8x2_to_f32x2(L.sg[j]);
+        float2 su_f2 = fp8x2_to_f32x2(L.su[j]);
+        float sg0 = sg_f2.x * global_scale;
+        float sg1 = sg_f2.y * global_scale;
+        float su0 = su_f2.x * global_scale;
+        float su1 = su_f2.y * global_scale;
+        const uint8_t* wgb = reinterpret_cast<const uint8_t*>(&L.g[j]);
+        const uint8_t* wub = reinterpret_cast<const uint8_t*>(&L.u[j]);
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            float scale_g = (sub == 0) ? sg0 : sg1;
+            float scale_u = (sub == 0) ? su0 : su1;
+            int base = ((b2 << 1) + sub) << 4;
+            const uint8_t* wgb_s = wgb + sub * 8;
+            const uint8_t* wub_s = wub + sub * 8;
+            float2 wg_p[8];
+            float2 wu_p[8];
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                wg_p[q] = e2m1x2_to_f32x2(wgb_s[q]);
+                wu_p[q] = e2m1x2_to_f32x2(wub_s[q]);
+            }
+            #pragma unroll
+            for (int c = 0; c < CAP; ++c) {
+                if (c >= ncnt) break;
+                const uint4* xb = reinterpret_cast<const uint4*>(xr[c] + base);
+                uint4 xv0 = __ldg(&xb[0]);
+                uint4 xv1 = __ldg(&xb[1]);
+                const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+                const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+                float pg = 0.0f, pu = 0.0f;
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    float2 f0 = __bfloat1622float2(xp0[q]);
+                    float2 f1 = __bfloat1622float2(xp1[q]);
+                    pg += f0.x * wg_p[q].x + f0.y * wg_p[q].y
+                        + f1.x * wg_p[4 + q].x + f1.y * wg_p[4 + q].y;
+                    pu += f0.x * wu_p[q].x + f0.y * wu_p[q].y
+                        + f1.x * wu_p[4 + q].x + f1.y * wu_p[4 + q].y;
+                }
+                acc_g[c] += pg * scale_g;
+                acc_u[c] += pu * scale_u;
+            }
+        }
+    }
+    #pragma unroll
+    for (int c = 0; c < CAP; ++c) {
+        if (c >= ncnt) break;
+        float g = warp_reduce_sum(acc_g[c]);
+        float uval = warp_reduce_sum(acc_u[c]);
+        if (lane == 0) {
+            float sig = sigmoidf(g);
+            float g_cap = (gate_cap > 0.0f) ? (gate_cap * tanhf(g / gate_cap)) : g;
+            float u_cap = (up_cap > 0.0f) ? (up_cap * tanhf(uval / up_cap)) : uval;
+            act_out[(size_t)slots[c] * inter + row] = f32_to_bf16(g_cap * sig * u_cap * topk_weights[slots[c]]);
+        }
+    }
+}
+
+// Persistent: grid = (n_ctas, 1). Requires hidden % 32 == 0 and hidden <= 3072.
+extern "C" __global__ __launch_bounds__(256, 1) void moe_nvfp4_w13_grouped_bf16_v2(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ w13_weight,
+    const uint8_t* __restrict__ w13_scale,
+    const float* __restrict__ w13_amax,
+    const float* __restrict__ w13_outer_denom,
+    const int* __restrict__ unique_e,
+    const int* __restrict__ group_counts,
+    const int* __restrict__ group_slots,
+    const int* __restrict__ num_unique,
+    const float* __restrict__ topk_weights,
+    int hidden,
+    int inter,
+    float gate_cap,
+    float up_cap,
+    uint16_t* __restrict__ act_out
+) {
+    int lane = threadIdx.x & 31;
+    int wi = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int total = *num_unique * inter;
+    if (wi >= total) return;
+    int u = wi / inter;
+    int row = wi - u * inter;
+    int e = unique_e[u];
+    DvW13NvRow cur;
+    dv_w13nv_issue(cur, w13_weight, w13_scale, e, row, lane, hidden, inter);
+    for (;;) {
+        int nwi = wi + nw;
+        bool more = nwi < total;
+        int nu = 0, nrow = 0, ne = 0;
+        DvW13NvRow nxt;
+        if (more) {
+            nu = nwi / inter;
+            nrow = nwi - nu * inter;
+            ne = unique_e[nu];
+            dv_w13nv_issue(nxt, w13_weight, w13_scale, ne, nrow, lane, hidden, inter);
+        }
+        int cnt = group_counts[u];
+        if (cnt > 8) cnt = 8;
+        float gs = w13_amax[e] / w13_outer_denom[0];
+        const int* gsl = group_slots + u * 8;
+        if (cnt == 1) {
+            dv_w13nv_compute<1>(cur, 1, x, gs, gsl, topk_weights, row, lane, hidden, inter, gate_cap, up_cap, act_out);
+        } else {
+            dv_w13nv_compute<0>(cur, cnt, x, gs, gsl, topk_weights, row, lane, hidden, inter, gate_cap, up_cap, act_out);
+        }
+        if (!more) break;
+        wi = nwi; u = nu; row = nrow; e = ne; cur = nxt;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NVFP4 W2: one warp = 4 output rows of one group, one 8-lane subwarp per row.
+// ---------------------------------------------------------------------------
+struct DvW2NvRow {
+    uint4 w[DV_W2NV_NB];
+    uint16_t s[DV_W2NV_NB];
+};
+
+__device__ __forceinline__ void dv_w2nv_issue(
+    DvW2NvRow& L, const uint8_t* __restrict__ w2_weight, const uint8_t* __restrict__ w2_scale,
+    int e, int q_id, int q_lane, int hidden, int inter
+) {
+    int k_packed = inter >> 1;
+    int k_blocks = inter >> 4;
+    int k_b2 = k_blocks >> 1;
+    size_t row = (size_t)e * hidden + q_id;
+    const uint4* w2_row4 = reinterpret_cast<const uint4*>(w2_weight + row * k_packed);
+    const uint16_t* s2 = reinterpret_cast<const uint16_t*>(w2_scale + row * k_blocks);
+    #pragma unroll
+    for (int j = 0; j < DV_W2NV_NB; ++j) {
+        int b2 = q_lane + 8 * j;
+        if (b2 < k_b2) {
+            L.w[j] = dv_ldw4(&w2_row4[b2]);
+            L.s[j] = dv_ldw2(&s2[b2]);
+        }
+    }
+}
+
+template <int CNT>
+__device__ __forceinline__ void dv_w2nv_compute(
+    const DvW2NvRow& L, int cnt_dyn,
+    const uint16_t* __restrict__ act, float global_scale, const int* __restrict__ gslots,
+    int q_id, int q_lane, int hidden, int inter, float* __restrict__ part_f32
+) {
+    constexpr int CAP = CNT ? CNT : 8;
+    const int ncnt = CNT ? CNT : cnt_dyn;
+    int k_b2 = inter >> 5;
+    int slots[CAP];
+    const uint16_t* ar[CAP];
+    float acc[CAP];
+    #pragma unroll
+    for (int c = 0; c < CAP; ++c) {
+        acc[c] = 0.0f;
+        if (c >= ncnt) break;
+        slots[c] = gslots[c];
+        ar[c] = act + (size_t)slots[c] * inter;
+    }
+    #pragma unroll
+    for (int j = 0; j < DV_W2NV_NB; ++j) {
+        int b2 = q_lane + 8 * j;
+        if (b2 >= k_b2) break;
+        float2 sc_f2 = fp8x2_to_f32x2(L.s[j]);
+        float sc0 = sc_f2.x * global_scale;
+        float sc1 = sc_f2.y * global_scale;
+        const uint8_t* wb = reinterpret_cast<const uint8_t*>(&L.w[j]);
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            float sc = (sub == 0) ? sc0 : sc1;
+            int base = ((b2 << 1) + sub) << 4;
+            const uint8_t* wb_s = wb + sub * 8;
+            float2 wp[8];
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) wp[q] = e2m1x2_to_f32x2(wb_s[q]);
+            #pragma unroll
+            for (int c = 0; c < CAP; ++c) {
+                if (c >= ncnt) break;
+                const uint4* xb = reinterpret_cast<const uint4*>(ar[c] + base);
+                uint4 xv0 = __ldg(&xb[0]);
+                uint4 xv1 = __ldg(&xb[1]);
+                const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+                const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+                float p = 0.0f;
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    float2 f0 = __bfloat1622float2(xp0[q]);
+                    float2 f1 = __bfloat1622float2(xp1[q]);
+                    p += f0.x * wp[q].x + f0.y * wp[q].y
+                       + f1.x * wp[4 + q].x + f1.y * wp[4 + q].y;
+                }
+                acc[c] += p * sc;
+            }
+        }
+    }
+    #pragma unroll
+    for (int c = 0; c < CAP; ++c) {
+        if (c >= ncnt) break;
+        float sum = acc[c];
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, 4);
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, 2);
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, 1);
+        if (q_lane == 0) part_f32[(size_t)slots[c] * hidden + q_id] = sum;
+    }
+}
+
+// Persistent. Requires hidden % 4 == 0, inter % 32 == 0 and inter <= 1280.
+extern "C" __global__ __launch_bounds__(128, 4) void moe_nvfp4_w2_grouped_f32_v2(
+    const uint16_t* __restrict__ act,
+    const uint8_t* __restrict__ w2_weight,
+    const uint8_t* __restrict__ w2_scale,
+    const float* __restrict__ w2_amax,
+    const float* __restrict__ w2_outer_denom,
+    const int* __restrict__ unique_e,
+    const int* __restrict__ group_counts,
+    const int* __restrict__ group_slots,
+    const int* __restrict__ num_unique,
+    int hidden,
+    int inter,
+    float* __restrict__ part_f32
+) {
+    int lane = threadIdx.x & 31;
+    int q_lane = lane & 7;
+    int wi = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int rows4 = hidden >> 2;
+    int total = *num_unique * rows4;
+    if (wi >= total) return;
+    int u = wi / rows4;
+    int q_id = ((wi - u * rows4) << 2) + (lane >> 3);
+    int e = unique_e[u];
+    DvW2NvRow cur;
+    dv_w2nv_issue(cur, w2_weight, w2_scale, e, q_id, q_lane, hidden, inter);
+    for (;;) {
+        int nwi = wi + nw;
+        bool more = nwi < total;
+        int nu = 0, nq = 0, ne = 0;
+        DvW2NvRow nxt;
+        if (more) {
+            nu = nwi / rows4;
+            nq = ((nwi - nu * rows4) << 2) + (lane >> 3);
+            ne = unique_e[nu];
+            dv_w2nv_issue(nxt, w2_weight, w2_scale, ne, nq, q_lane, hidden, inter);
+        }
+        int cnt = group_counts[u];
+        if (cnt > 8) cnt = 8;
+        float gs = w2_amax[e] / w2_outer_denom[0];
+        const int* gsl = group_slots + u * 8;
+        if (cnt == 1) {
+            dv_w2nv_compute<1>(cur, 1, act, gs, gsl, q_id, q_lane, hidden, inter, part_f32);
+        } else {
+            dv_w2nv_compute<0>(cur, cnt, act, gs, gsl, q_id, q_lane, hidden, inter, part_f32);
+        }
+        if (!more) break;
+        wi = nwi; u = nu; q_id = nq; e = ne; cur = nxt;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MXFP8 W13: warp per (gate, up) row pair, lane-strided 32-element blocks as in v1.
+// Same pre-scaled arithmetic as v1 (w * ue8m0 scale, then the FMA chain).
+// ---------------------------------------------------------------------------
+struct DvW13MxRow {
+    uint4 g[DV_W13MX_NB][2];
+    uint4 u[DV_W13MX_NB][2];
+    uint8_t sg[DV_W13MX_NB];
+    uint8_t su[DV_W13MX_NB];
+};
+
+__device__ __forceinline__ void dv_w13mx_issue(
+    DvW13MxRow& L, const uint8_t* __restrict__ w13_weight, const uint8_t* __restrict__ w13_scale,
+    int e, int row, int lane, int hidden, int inter
+) {
+    int k_blocks = hidden >> 5;
+    size_t row_g = (size_t)e * (2 * inter) + (2 * row);
+    const uint4* wg4 = reinterpret_cast<const uint4*>(w13_weight + row_g * hidden);
+    const uint4* wu4 = reinterpret_cast<const uint4*>(w13_weight + (row_g + 1) * hidden);
+    const uint8_t* sg = w13_scale + row_g * k_blocks;
+    const uint8_t* su = w13_scale + (row_g + 1) * k_blocks;
+    #pragma unroll
+    for (int j = 0; j < DV_W13MX_NB; ++j) {
+        int b = lane + 32 * j;
+        if (b < k_blocks) {
+            L.g[j][0] = dv_ldw4(&wg4[b * 2]);
+            L.g[j][1] = dv_ldw4(&wg4[b * 2 + 1]);
+            L.u[j][0] = dv_ldw4(&wu4[b * 2]);
+            L.u[j][1] = dv_ldw4(&wu4[b * 2 + 1]);
+            L.sg[j] = dv_ldw1(&sg[b]);
+            L.su[j] = dv_ldw1(&su[b]);
+        }
+    }
+}
+
+template <int CNT>
+__device__ __forceinline__ void dv_w13mx_compute(
+    const DvW13MxRow& L, int cnt_dyn,
+    const uint16_t* __restrict__ x, const int* __restrict__ gslots, const float* __restrict__ topk_weights,
+    int row, int lane, int hidden, int inter, float gate_cap, float up_cap, uint16_t* __restrict__ act_out
+) {
+    constexpr int CAP = CNT ? CNT : 8;
+    const int ncnt = CNT ? CNT : cnt_dyn;
+    int k_blocks = hidden >> 5;
+    int slots[CAP];
+    const uint16_t* xr[CAP];
+    float acc_g[CAP];
+    float acc_u[CAP];
+    #pragma unroll
+    for (int c = 0; c < CAP; ++c) {
+        acc_g[c] = 0.0f;
+        acc_u[c] = 0.0f;
+        if (c >= ncnt) break;
+        slots[c] = gslots[c];
+        xr[c] = x + (size_t)(slots[c] >> 3) * hidden;
+    }
+    #pragma unroll
+    for (int j = 0; j < DV_W13MX_NB; ++j) {
+        int b = lane + 32 * j;
+        if (b >= k_blocks) break;
+        float scale_g = ue8m0_to_f32(L.sg[j]);
+        float scale_u = ue8m0_to_f32(L.su[j]);
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const uint16_t* wgb16 = reinterpret_cast<const uint16_t*>(&L.g[j][half]);
+            const uint16_t* wub16 = reinterpret_cast<const uint16_t*>(&L.u[j][half]);
+            int base = b * 32 + half * 16;
+            float2 wg_p[8];
+            float2 wu_p[8];
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                wg_p[q] = fp8x2_to_f32x2(wgb16[q]);
+                wu_p[q] = fp8x2_to_f32x2(wub16[q]);
+                wg_p[q].x *= scale_g; wg_p[q].y *= scale_g;
+                wu_p[q].x *= scale_u; wu_p[q].y *= scale_u;
+            }
+            #pragma unroll
+            for (int c = 0; c < CAP; ++c) {
+                if (c >= ncnt) break;
+                const uint4* xb = reinterpret_cast<const uint4*>(xr[c] + base);
+                uint4 xv0 = __ldg(&xb[0]);
+                uint4 xv1 = __ldg(&xb[1]);
+                const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+                const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+                float pg = 0.0f, pu = 0.0f;
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    float2 f0 = __bfloat1622float2(xp0[q]);
+                    float2 f1 = __bfloat1622float2(xp1[q]);
+                    pg += f0.x * wg_p[q].x + f0.y * wg_p[q].y
+                        + f1.x * wg_p[4 + q].x + f1.y * wg_p[4 + q].y;
+                    pu += f0.x * wu_p[q].x + f0.y * wu_p[q].y
+                        + f1.x * wu_p[4 + q].x + f1.y * wu_p[4 + q].y;
+                }
+                acc_g[c] += pg;
+                acc_u[c] += pu;
+            }
+        }
+    }
+    #pragma unroll
+    for (int c = 0; c < CAP; ++c) {
+        if (c >= ncnt) break;
+        float g = warp_reduce_sum(acc_g[c]);
+        float uval = warp_reduce_sum(acc_u[c]);
+        if (lane == 0) {
+            float sig = sigmoidf(g);
+            float g_cap = (gate_cap > 0.0f) ? (gate_cap * tanhf(g / gate_cap)) : g;
+            float u_cap = (up_cap > 0.0f) ? (up_cap * tanhf(uval / up_cap)) : uval;
+            act_out[(size_t)slots[c] * inter + row] = f32_to_bf16(g_cap * sig * u_cap * topk_weights[slots[c]]);
+        }
+    }
+}
+
+// Persistent. Requires hidden % 32 == 0 and hidden <= 3072.
+extern "C" __global__ __launch_bounds__(256, 1) void moe_mxfp8_w13_grouped_bf16_v2(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ w13_weight,
+    const uint8_t* __restrict__ w13_scale,
+    const int* __restrict__ unique_e,
+    const int* __restrict__ group_counts,
+    const int* __restrict__ group_slots,
+    const int* __restrict__ num_unique,
+    const float* __restrict__ topk_weights,
+    int hidden,
+    int inter,
+    float gate_cap,
+    float up_cap,
+    uint16_t* __restrict__ act_out
+) {
+    int lane = threadIdx.x & 31;
+    int wi = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int total = *num_unique * inter;
+    if (wi >= total) return;
+    int u = wi / inter;
+    int row = wi - u * inter;
+    int e = unique_e[u];
+    DvW13MxRow cur;
+    dv_w13mx_issue(cur, w13_weight, w13_scale, e, row, lane, hidden, inter);
+    for (;;) {
+        int nwi = wi + nw;
+        bool more = nwi < total;
+        int nu = 0, nrow = 0, ne = 0;
+        DvW13MxRow nxt;
+        if (more) {
+            nu = nwi / inter;
+            nrow = nwi - nu * inter;
+            ne = unique_e[nu];
+            dv_w13mx_issue(nxt, w13_weight, w13_scale, ne, nrow, lane, hidden, inter);
+        }
+        int cnt = group_counts[u];
+        if (cnt > 8) cnt = 8;
+        const int* gsl = group_slots + u * 8;
+        if (cnt == 1) {
+            dv_w13mx_compute<1>(cur, 1, x, gsl, topk_weights, row, lane, hidden, inter, gate_cap, up_cap, act_out);
+        } else {
+            dv_w13mx_compute<0>(cur, cnt, x, gsl, topk_weights, row, lane, hidden, inter, gate_cap, up_cap, act_out);
+        }
+        if (!more) break;
+        wi = nwi; u = nu; row = nrow; e = ne; cur = nxt;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MXFP8 W2: 8-lane subwarp per output row (4 rows per warp, 16 per 128-thread CTA).
+// Subwarp lane q plays v1 lanes q, q+8, q+16, q+24 (one accumulator each, same per-lane
+// block order vl, vl+32), and the v1 shfl_down tree (16, 8, 4, 2, 1) is replayed
+// exactly: 16 and 8 in registers, then 4 / 2 / 1 as shuffles.
+// ---------------------------------------------------------------------------
+struct DvW2MxRow {
+    uint4 w[DV_W2MX_NB][2];
+    uint8_t s[DV_W2MX_NB];
+};
+
+// Block of slot j for subwarp lane q: j < 4 -> q + 8j (v1 lane q+8j, first pass);
+// j == 4 -> q + 32 (v1 lane q, second pass). Covers inter <= 1280 (k_blocks <= 40).
+__device__ __forceinline__ int dv_w2mx_block(int q_lane, int j) {
+    return j < 4 ? q_lane + 8 * j : q_lane + 32;
+}
+
+__device__ __forceinline__ void dv_w2mx_issue(
+    DvW2MxRow& L, const uint8_t* __restrict__ w2_weight, const uint8_t* __restrict__ w2_scale,
+    int e, int q_id, int q_lane, int hidden, int inter
+) {
+    int k_blocks = inter >> 5;
+    size_t row = (size_t)e * hidden + q_id;
+    const uint4* w4 = reinterpret_cast<const uint4*>(w2_weight + row * inter);
+    const uint8_t* s = w2_scale + row * k_blocks;
+    #pragma unroll
+    for (int j = 0; j < DV_W2MX_NB; ++j) {
+        int b = dv_w2mx_block(q_lane, j);
+        if (b < k_blocks) {
+            L.w[j][0] = dv_ldw4(&w4[b * 2]);
+            L.w[j][1] = dv_ldw4(&w4[b * 2 + 1]);
+            L.s[j] = dv_ldw1(&s[b]);
+        }
+    }
+}
+
+template <int CNT>
+__device__ __forceinline__ void dv_w2mx_compute(
+    const DvW2MxRow& L, int cnt_dyn,
+    const uint16_t* __restrict__ act, const int* __restrict__ gslots,
+    int q_id, int q_lane, int hidden, int inter, float* __restrict__ part_f32
+) {
+    constexpr int CAP = CNT ? CNT : 8;
+    const int ncnt = CNT ? CNT : cnt_dyn;
+    int k_blocks = inter >> 5;
+    int slots[CAP];
+    const uint16_t* ar[CAP];
+    float acc[4][CAP];
+    #pragma unroll
+    for (int c = 0; c < CAP; ++c) {
+        acc[0][c] = 0.0f; acc[1][c] = 0.0f; acc[2][c] = 0.0f; acc[3][c] = 0.0f;
+        if (c >= ncnt) break;
+        slots[c] = gslots[c];
+        ar[c] = act + (size_t)slots[c] * inter;
+    }
+    // v1 order per lane vl: block vl, then block vl + 32 -> slots j = 0..3, then j = 4 (r = 0).
+    #pragma unroll
+    for (int j = 0; j < DV_W2MX_NB; ++j) {
+        int b = dv_w2mx_block(q_lane, j);
+        if (b >= k_blocks) continue;
+        const int r = j < 4 ? j : 0;
+        float sc = ue8m0_to_f32(L.s[j]);
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const uint16_t* wb16 = reinterpret_cast<const uint16_t*>(&L.w[j][half]);
+            int base = b * 32 + half * 16;
+            float wf[16];
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                float2 f2 = fp8x2_to_f32x2(wb16[q]);
+                wf[2 * q]     = f2.x * sc;
+                wf[2 * q + 1] = f2.y * sc;
+            }
+            #pragma unroll
+            for (int c = 0; c < CAP; ++c) {
+                if (c >= ncnt) break;
+                const uint4* xb = reinterpret_cast<const uint4*>(ar[c] + base);
+                uint4 xv0 = __ldg(&xb[0]);
+                uint4 xv1 = __ldg(&xb[1]);
+                const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
+                const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
+                float p = 0.0f;
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    float2 f0 = __bfloat1622float2(xp0[q]);
+                    float2 f1 = __bfloat1622float2(xp1[q]);
+                    p += f0.x * wf[2 * q] + f0.y * wf[2 * q + 1]
+                       + f1.x * wf[8 + 2 * q] + f1.y * wf[8 + 2 * q + 1];
+                }
+                acc[r][c] += p;
+            }
+        }
+    }
+    #pragma unroll
+    for (int c = 0; c < CAP; ++c) {
+        if (c >= ncnt) break;
+        float sum = (acc[0][c] + acc[2][c]) + (acc[1][c] + acc[3][c]);
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, 4);
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, 2);
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, 1);
+        if (q_lane == 0) part_f32[(size_t)slots[c] * hidden + q_id] = sum;
+    }
+}
+
+// Persistent. Requires hidden % 4 == 0, inter % 32 == 0 and inter <= 1280.
+extern "C" __global__ __launch_bounds__(128, 2) void moe_mxfp8_w2_grouped_f32_v2(
+    const uint16_t* __restrict__ act,
+    const uint8_t* __restrict__ w2_weight,
+    const uint8_t* __restrict__ w2_scale,
+    const int* __restrict__ unique_e,
+    const int* __restrict__ group_counts,
+    const int* __restrict__ group_slots,
+    const int* __restrict__ num_unique,
+    int hidden,
+    int inter,
+    float* __restrict__ part_f32
+) {
+    int lane = threadIdx.x & 31;
+    int q_lane = lane & 7;
+    int wi = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int nw = (gridDim.x * blockDim.x) >> 5;
+    int rows4 = hidden >> 2;
+    int total = *num_unique * rows4;
+    if (wi >= total) return;
+    int u = wi / rows4;
+    int q_id = ((wi - u * rows4) << 2) + (lane >> 3);
+    int e = unique_e[u];
+    DvW2MxRow cur;
+    dv_w2mx_issue(cur, w2_weight, w2_scale, e, q_id, q_lane, hidden, inter);
+    for (;;) {
+        int nwi = wi + nw;
+        bool more = nwi < total;
+        int nu = 0, nq = 0, ne = 0;
+        DvW2MxRow nxt;
+        if (more) {
+            nu = nwi / rows4;
+            nq = ((nwi - nu * rows4) << 2) + (lane >> 3);
+            ne = unique_e[nu];
+            dv_w2mx_issue(nxt, w2_weight, w2_scale, ne, nq, q_lane, hidden, inter);
+        }
+        int cnt = group_counts[u];
+        if (cnt > 8) cnt = 8;
+        const int* gsl = group_slots + u * 8;
+        if (cnt == 1) {
+            dv_w2mx_compute<1>(cur, 1, act, gsl, q_id, q_lane, hidden, inter, part_f32);
+        } else {
+            dv_w2mx_compute<0>(cur, cnt, act, gsl, q_id, q_lane, hidden, inter, part_f32);
+        }
+        if (!more) break;
+        wi = nwi; u = nu; q_id = nq; e = ne; cur = nxt;
+    }
+}
+
+
+// ============================================================================
+// Speculative-verify (M <= 8) Block Attention Residuals, optionally fused with the
+// RMSNorm that consumes them. Bit-identical to attn_res_batch_f32 followed by
+// rms_norm_f32_to_bf16:
+//   * every reduction keeps v1's thread layout (256 threads, element i owned by thread
+//     i % 256, ascending i per thread), the same per-thread expressions and the same
+//     block_reduce_sum tree (warp shfl_down tree, then warp 0 over the 8 warp sums);
+//   * all sources' sum-of-squares share one pass and one barrier (v1: two barriers per
+//     source), likewise all dot products of the CTA's query;
+//   * grid = (m_tokens, n_queries): each CTA owns one query slot of one token (v1 ran
+//     every query of a token in one CTA), so up to 24 CTAs instead of 8;
+//   * the fused RMSNorm replays rms_norm_f32_to_bf16's 128-thread layout and reduction
+//     tree on the row held in shared memory, so the F32 row is not re-read from DRAM.
+// ============================================================================
+#define ARN_THREADS 256
+#define ARN_SC 4         // sources per register batch
+#define ARN_MAX_HIDDEN 3072
+
+struct AttnResNormTargets {
+    const uint16_t* w[3];   // RMSNorm gamma per query slot (nullptr: no gamma)
+    uint16_t* out[3];       // BF16 output per query slot (nullptr: no norm for this slot)
+};
+
+// Global (BF16) sources. With a partial addend the last source's values
+// v = bf16(src) + bf16(addend) live in shared memory (same floats) and are handled
+// by separate single-source loops, so the hot loops carry no per-source branch.
+__device__ __forceinline__ float arn_g(const AttnResSources& sources, int s, int i, size_t tok_off) {
+    return bf16_to_f32(sources.ptrs[s][tok_off + i]);
+}
+
+extern "C" __global__ __launch_bounds__(ARN_THREADS) void attn_res_norm_batch_f32(
+    AttnResSources sources,
+    int n_sources,
+    const uint16_t* __restrict__ partial_addend,
+    const float* __restrict__ queries_scaled,
+    int n_queries,
+    int m_tokens,
+    int hidden,
+    int normalize_values,
+    float eps,
+    float* __restrict__ out,
+    AttnResNormTargets nt,
+    float norm_eps
+) {
+    __shared__ float red[16 * 8];
+    __shared__ float rstd_s[16];
+    __shared__ float prob_s[16];
+    __shared__ float rms_red[4];
+    // Static, not dynamic: on GB10 a dynamic-smem launch costs ~6 us extra inside a graph.
+    __shared__ float row_s[ARN_MAX_HIDDEN];
+    __shared__ float add_s[ARN_MAX_HIDDEN];
+    const int t = blockIdx.x;
+    const int q = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const size_t tok_off = (size_t)t * hidden;
+    (void)n_queries;
+    const float* last_s = nullptr;
+    if (partial_addend != nullptr) {
+        const uint16_t* ls = sources.ptrs[n_sources - 1] + tok_off;
+        const uint16_t* la = partial_addend + tok_off;
+        for (int i = tid; i < hidden; i += ARN_THREADS) {
+            float v = bf16_to_f32(ls[i]);
+            v += bf16_to_f32(la[i]);
+            add_s[i] = v;
+        }
+        __syncthreads();
+        last_s = add_s;
+    }
+    const int ns_g = (last_s != nullptr) ? n_sources - 1 : n_sources;
+
+    // Pass 1: sum of squares of every source (v1 order per source).
+    for (int s0 = 0; s0 < ns_g; s0 += ARN_SC) {
+        float part[ARN_SC];
+        #pragma unroll
+        for (int k = 0; k < ARN_SC; ++k) part[k] = 0.0f;
+        for (int i = tid; i < hidden; i += ARN_THREADS) {
+            #pragma unroll
+            for (int k = 0; k < ARN_SC; ++k) {
+                if (s0 + k < ns_g) {
+                    float v = arn_g(sources, s0 + k, i, tok_off);
+                    part[k] += v * v;
+                }
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < ARN_SC; ++k) {
+            if (s0 + k < ns_g) {
+                float w = warp_reduce_sum(part[k]);
+                if (lane == 0) red[(s0 + k) * 8 + warp] = w;
+            }
+        }
+    }
+    if (last_s != nullptr) {
+        float part = 0.0f;
+        for (int i = tid; i < hidden; i += ARN_THREADS) {
+            float v = last_s[i];
+            part += v * v;
+        }
+        float w = warp_reduce_sum(part);
+        if (lane == 0) red[ns_g * 8 + warp] = w;
+    }
+    __syncthreads();
+    for (int s = warp; s < n_sources; s += ARN_THREADS / 32) {
+        float total = (lane < ARN_THREADS / 32) ? red[s * 8 + lane] : 0.0f;
+        total = warp_reduce_sum(total);
+        if (lane == 0) rstd_s[s] = rsqrtf(total / (float)hidden + eps);
+    }
+    __syncthreads();
+
+    // Pass 2: logits of this CTA's query.
+    const float* qptr = queries_scaled + (size_t)q * hidden;
+    for (int s0 = 0; s0 < ns_g; s0 += ARN_SC) {
+        float part[ARN_SC];
+        float rs[ARN_SC];
+        #pragma unroll
+        for (int k = 0; k < ARN_SC; ++k) {
+            part[k] = 0.0f;
+            rs[k] = (s0 + k < ns_g) ? rstd_s[s0 + k] : 0.0f;
+        }
+        for (int i = tid; i < hidden; i += ARN_THREADS) {
+            float qv = qptr[i];
+            #pragma unroll
+            for (int k = 0; k < ARN_SC; ++k) {
+                if (s0 + k < ns_g) {
+                    float v = arn_g(sources, s0 + k, i, tok_off);
+                    part[k] += (v * rs[k]) * qv;
+                }
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < ARN_SC; ++k) {
+            if (s0 + k < ns_g) {
+                float w = warp_reduce_sum(part[k]);
+                if (lane == 0) red[(s0 + k) * 8 + warp] = w;
+            }
+        }
+    }
+    if (last_s != nullptr) {
+        float part = 0.0f;
+        float rs = rstd_s[ns_g];
+        for (int i = tid; i < hidden; i += ARN_THREADS) {
+            float v = last_s[i];
+            part += (v * rs) * qptr[i];
+        }
+        float w = warp_reduce_sum(part);
+        if (lane == 0) red[ns_g * 8 + warp] = w;
+    }
+    __syncthreads();
+    for (int s = warp; s < n_sources; s += ARN_THREADS / 32) {
+        float total = (lane < ARN_THREADS / 32) ? red[s * 8 + lane] : 0.0f;
+        total = warp_reduce_sum(total);
+        if (lane == 0) prob_s[s] = total;
+    }
+    __syncthreads();
+
+    // Softmax over sources (v1: thread 0, same loop order).
+    if (tid == 0) {
+        float mx = -1e30f;
+        for (int s = 0; s < n_sources; ++s) mx = fmaxf(mx, prob_s[s]);
+        float denom = 0.0f;
+        for (int s = 0; s < n_sources; ++s) {
+            float p = expf(prob_s[s] - mx);
+            prob_s[s] = p;
+            denom += p;
+        }
+        float inv = 1.0f / denom;
+        for (int s = 0; s < n_sources; ++s) prob_s[s] *= inv;
+    }
+    __syncthreads();
+
+    // Mix (v1 per-element order: ascending s).
+    uint16_t* nout = nt.out[q];
+    float* oq = out + ((size_t)q * m_tokens + t) * hidden;
+    for (int i = tid; i < hidden; i += ARN_THREADS) {
+        float acc = 0.0f;
+        for (int s = 0; s < ns_g; ++s) {
+            float v = arn_g(sources, s, i, tok_off);
+            float prob = prob_s[s];
+            if (normalize_values) prob *= rstd_s[s];
+            acc += prob * v;
+        }
+        if (last_s != nullptr) {
+            float v = last_s[i];
+            float prob = prob_s[ns_g];
+            if (normalize_values) prob *= rstd_s[ns_g];
+            acc += prob * v;
+        }
+        oq[i] = acc;
+        if (nout != nullptr) row_s[i] = acc;
+    }
+    if (nout == nullptr) return;
+    __syncthreads();
+
+    // Fused rms_norm_f32_to_bf16 (v1: 128 threads per row).
+    if (tid < 128) {
+        float sum_sq = 0.0f;
+        for (int i = tid; i < hidden; i += 128) {
+            float v = row_s[i];
+            sum_sq += v * v;
+        }
+        sum_sq = warp_reduce_sum(sum_sq);
+        if (lane == 0) rms_red[warp] = sum_sq;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float total = (lane < 4) ? rms_red[lane] : 0.0f;
+        total = warp_reduce_sum(total);
+        if (lane == 0) rms_red[0] = total;
+    }
+    __syncthreads();
+    float rstd = rsqrtf(rms_red[0] / (float)hidden + norm_eps);
+    const uint16_t* w = nt.w[q];
+    uint16_t* ry = nout + tok_off;
+    for (int i = tid; i < hidden; i += ARN_THREADS) {
+        float v = row_s[i] * rstd;
+        if (w != nullptr) v *= bf16_to_f32(w[i]);
+        ry[i] = f32_to_bf16(v);
+    }
+}
