@@ -10,6 +10,7 @@ pub struct Dflash2Kernels {
     topk16_stage1: *mut c_void,
     topk16_stage2: *mut c_void,
     select_step: *mut c_void,
+    select_step_tree: *mut c_void,
     mask_embed_fill: *mut c_void,
     rope_neox_posptr: *mut c_void,
     attn_flash_splitk_posptr: *mut c_void,
@@ -64,6 +65,7 @@ impl Dflash2Kernels {
             topk16_stage1: get("dflash2_topk16_stage1_f32")?,
             topk16_stage2: get("dflash2_topk16_stage2_f32")?,
             select_step: get("dflash2_select_step_f32")?,
+            select_step_tree: get("dflash2_select_step_tree_f32")?,
             mask_embed_fill: get("dflash2_mask_embed_fill_bf16")?,
             rope_neox_posptr: get("dflash2_rope_neox_posptr_bf16")?,
             attn_flash_splitk_posptr: get("dflash2_attn_flash_splitk_posptr_bf16")?,
@@ -191,6 +193,42 @@ impl Dflash2Kernels {
             &mut m as *mut _ as *mut c_void,
         ];
         launch_raw(self.select_step, (1, 1, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    /// `select_step` plus per-step runner-up, its greedy successor and the top-1 / top-2
+    /// margin, written to `tree_out` (i32 [0..8) alt, [8..16) alt successor or -1,
+    /// f32 [16..24) margin).
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_step_tree(
+        &self,
+        stream: &CudaStream,
+        mut out_tokens: u64,
+        mut out_scores: u64,
+        mut tree_out: u64,
+        mut top_ids: u64,
+        mut top_vals: u64,
+        mut h_proj: u64,
+        mut pred_cb: u64,
+        mut succ_cb: u64,
+        mut softcap: f32,
+        mut m: i32,
+    ) -> Result<(), CudaError> {
+        if m <= 0 || m > 8 {
+            return Ok(());
+        }
+        let mut p = [
+            &mut out_tokens as *mut _ as *mut c_void,
+            &mut out_scores as *mut _ as *mut c_void,
+            &mut tree_out as *mut _ as *mut c_void,
+            &mut top_ids as *mut _ as *mut c_void,
+            &mut top_vals as *mut _ as *mut c_void,
+            &mut h_proj as *mut _ as *mut c_void,
+            &mut pred_cb as *mut _ as *mut c_void,
+            &mut succ_cb as *mut _ as *mut c_void,
+            &mut softcap as *mut _ as *mut c_void,
+            &mut m as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.select_step_tree, (1, 1, 1), (256, 1, 1), stream, &mut p)
     }
 
     pub fn mask_embed_fill(

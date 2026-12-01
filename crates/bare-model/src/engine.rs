@@ -2,7 +2,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bare_cuda::fp8_kernels::{Fp8DenseKernels, GemmSegsFp8Desc};
-use bare_cuda::kernels::{AttnResNormTargets, AttnResSources, GemmSegsDesc, InklingKernels};
+use bare_cuda::kernels::{
+    AttnResNormTargets, AttnResSources, ClipDesc, GemmSegsDesc, InklingKernels, KvPtrs, SconvDesc, TREE_META_INTS,
+};
 use bare_cuda::{CudaContext, CudaGraphExec, CudaStream, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::comm::Communicator;
@@ -96,6 +98,13 @@ pub struct InklingEngine {
     unique_experts_counter: DeviceBuffer,
     decode_graph: Option<CudaGraphExec>,
     verify_graphs: [Option<CudaGraphExec>; 9],
+    /// Token-tree verify graphs (read `tree_meta`), by node count.
+    tree_graphs: [Option<CudaGraphExec>; 9],
+    tree_meta: DeviceBuffer,  // [TREE_META_INTS] i32
+    tree_moves: DeviceBuffer, // [8][2] i32 (src row, dst row)
+    kv_ptrs: DeviceBuffer,    // KvPtrs
+    /// Parents of the last verified tree (empty after a chain commit).
+    last_tree_parents: Vec<i32>,
     pub graph_capture_ms: f64,
 
     k_caches: Vec<u64>,
@@ -391,6 +400,10 @@ impl InklingEngine {
         let batch_argmax_ids =
             DeviceBuffer::alloc_managed(MAX_VERIFY_B * 4).map_err(|e| e.to_string())?;
         let unique_experts_counter = DeviceBuffer::alloc_managed(4).map_err(|e| e.to_string())?;
+        let tree_meta = DeviceBuffer::alloc_managed(TREE_META_INTS * 4).map_err(|e| e.to_string())?;
+        let tree_moves = DeviceBuffer::alloc_managed(MAX_VERIFY_B * 2 * 4).map_err(|e| e.to_string())?;
+        let kv_ptrs =
+            DeviceBuffer::alloc_managed(std::mem::size_of::<KvPtrs>()).map_err(|e| e.to_string())?;
 
         let mut engine = Self {
             ctx,
@@ -409,6 +422,11 @@ impl InklingEngine {
             unique_experts_counter,
             decode_graph: None,
             verify_graphs: [None, None, None, None, None, None, None, None, None],
+            tree_graphs: [None, None, None, None, None, None, None, None, None],
+            tree_meta,
+            tree_moves,
+            kv_ptrs,
+            last_tree_parents: Vec::new(),
             graph_capture_ms: 0.0,
             k_caches,
             v_caches,
@@ -536,7 +554,7 @@ impl InklingEngine {
         self.fp8_kernels = Some(fp8k);
         self.fp8_dense = Some(store);
         self.decode_graph = None;
-        for g in &mut self.verify_graphs {
+        for g in self.verify_graphs.iter_mut().chain(self.tree_graphs.iter_mut()) {
             *g = None;
         }
         Ok(())
@@ -1660,6 +1678,29 @@ impl InklingEngine {
             .map_err(|e| e.to_string())
     }
 
+    /// Static k = 4 short conv over hidden-width rows (attention / MLP output convs).
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_hidden_sconv(
+        &self,
+        m: i32,
+        x: u64,
+        weight: u64,
+        cache: u64,
+        scale: f32,
+        out: u64,
+        saved: u64,
+        tree: u64,
+    ) -> Result<(), String> {
+        let h = self.cfg.text_config.hidden_size as i32;
+        if m as usize <= MAX_VERIFY_B {
+            let d = SconvDesc { x, w: weight, dyn_w: 0, cache, out, saved, scale, pad: 0 };
+            self.kernels.sconv_tree(&self.stream, &[d], m, h, h, tree)
+        } else {
+            self.kernels.sconv_static_batch(&self.stream, x, weight, cache, m, h, scale, out, saved)
+        }
+        .map_err(|e| e.to_string())
+    }
+
     fn enqueue_layer_batch(
         &self,
         layer_idx: usize,
@@ -1668,9 +1709,13 @@ impl InklingEngine {
         base_pos_ptr: u64,
         num_blocks: &mut usize,
         has_messages: bool,
+        tree: u64,
     ) -> Result<(), String> {
         let tc = &self.cfg.text_config;
         let m = m_tokens as i32;
+        // Verify/decode batches run the fused tree-aware kernels (tree == 0: linear chain).
+        let small = m_tokens <= MAX_VERIFY_B;
+        debug_assert!(small || tree == 0);
         let m_u32 = m_tokens as u32;
         let h = tc.hidden_size as i32;
         let q_dim = (tc.num_attention_heads * tc.head_dim) as i32;
@@ -2089,141 +2134,239 @@ impl InklingEngine {
             }
         }
 
-        match lw.k_sconv {
-            GpuSconv::Static { weight } => {
-                let scale = (tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
-                self.kernels
-                    .sconv_static_batch(
-                        &self.stream,
-                        self.k_bf16,
-                        weight,
-                        self.k_conv_caches[eff_id],
-                        m,
-                        kv_dim,
-                        scale,
-                        self.k_conv_bf16,
-                        self.saved_k_conv[eff_id],
-                    )
-                    .map_err(|e| e.to_string())?;
+        let sconv_desc = |sc: &GpuSconv, x: u64, dyn_x: u64, cache: u64, out: u64, saved: u64| match *sc {
+            GpuSconv::Static { weight } => SconvDesc {
+                x,
+                w: weight,
+                dyn_w: 0,
+                cache,
+                out,
+                saved,
+                scale: (tc.sconv_kernel_size as f32 + 1.0).powf(-0.5),
+                pad: 0,
+            },
+            GpuSconv::Dynamic { static_w, .. } => SconvDesc {
+                x,
+                w: static_w,
+                dyn_w: dyn_x,
+                cache,
+                out,
+                saved,
+                scale: (2.0 * tc.sconv_kernel_size as f32 + 1.0).powf(-0.5),
+                pad: 0,
+            },
+        };
+        if small {
+            let kd = sconv_desc(
+                &lw.k_sconv,
+                self.k_bf16,
+                self.k_dyn_bf16,
+                self.k_conv_caches[eff_id],
+                self.k_conv_bf16,
+                self.saved_k_conv[eff_id],
+            );
+            let vd = sconv_desc(
+                &lw.v_sconv,
+                self.v_bf16,
+                self.v_dyn_bf16,
+                self.v_conv_caches[eff_id],
+                self.v_conv_bf16,
+                self.saved_v_conv[eff_id],
+            );
+            self.kernels
+                .sconv_tree(&self.stream, &[kd, vd], m, kv_dim, tc.head_dim as i32, tree)
+                .map_err(|e| e.to_string())?;
+        } else {
+            match lw.k_sconv {
+                GpuSconv::Static { weight } => {
+                    let scale = (tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
+                    self.kernels
+                        .sconv_static_batch(
+                            &self.stream,
+                            self.k_bf16,
+                            weight,
+                            self.k_conv_caches[eff_id],
+                            m,
+                            kv_dim,
+                            scale,
+                            self.k_conv_bf16,
+                            self.saved_k_conv[eff_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                GpuSconv::Dynamic { static_w, .. } => {
+                    let scale = (2.0 * tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
+                    self.kernels
+                        .sconv_dynamic_batch(
+                            &self.stream,
+                            self.k_bf16,
+                            static_w,
+                            self.k_dyn_bf16,
+                            self.k_conv_caches[eff_id],
+                            m,
+                            kv_dim,
+                            tc.head_dim as i32,
+                            scale,
+                            self.k_conv_bf16,
+                            self.saved_k_conv[eff_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
             }
-            GpuSconv::Dynamic { static_w, .. } => {
-                let scale = (2.0 * tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
-                self.kernels
-                    .sconv_dynamic_batch(
-                        &self.stream,
-                        self.k_bf16,
-                        static_w,
-                        self.k_dyn_bf16,
-                        self.k_conv_caches[eff_id],
-                        m,
-                        kv_dim,
-                        tc.head_dim as i32,
-                        scale,
-                        self.k_conv_bf16,
-                        self.saved_k_conv[eff_id],
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-        match lw.v_sconv {
-            GpuSconv::Static { weight } => {
-                let scale = (tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
-                self.kernels
-                    .sconv_static_batch(
-                        &self.stream,
-                        self.v_bf16,
-                        weight,
-                        self.v_conv_caches[eff_id],
-                        m,
-                        kv_dim,
-                        scale,
-                        self.v_conv_bf16,
-                        self.saved_v_conv[eff_id],
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
-            GpuSconv::Dynamic { static_w, .. } => {
-                let scale = (2.0 * tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
-                self.kernels
-                    .sconv_dynamic_batch(
-                        &self.stream,
-                        self.v_bf16,
-                        static_w,
-                        self.v_dyn_bf16,
-                        self.v_conv_caches[eff_id],
-                        m,
-                        kv_dim,
-                        tc.head_dim as i32,
-                        scale,
-                        self.v_conv_bf16,
-                        self.saved_v_conv[eff_id],
-                    )
-                    .map_err(|e| e.to_string())?;
+            match lw.v_sconv {
+                GpuSconv::Static { weight } => {
+                    let scale = (tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
+                    self.kernels
+                        .sconv_static_batch(
+                            &self.stream,
+                            self.v_bf16,
+                            weight,
+                            self.v_conv_caches[eff_id],
+                            m,
+                            kv_dim,
+                            scale,
+                            self.v_conv_bf16,
+                            self.saved_v_conv[eff_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                GpuSconv::Dynamic { static_w, .. } => {
+                    let scale = (2.0 * tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
+                    self.kernels
+                        .sconv_dynamic_batch(
+                            &self.stream,
+                            self.v_bf16,
+                            static_w,
+                            self.v_dyn_bf16,
+                            self.v_conv_caches[eff_id],
+                            m,
+                            kv_dim,
+                            tc.head_dim as i32,
+                            scale,
+                            self.v_conv_bf16,
+                            self.saved_v_conv[eff_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
             }
         }
 
         let is_global = if is_local { 0 } else { 1 };
-        self.kernels
-            .qk_l2_clip_batch(
-                &self.stream,
-                m_u32,
-                self.q_bf16,
-                lw.q_l2_clip,
-                tc.num_attention_heads as i32,
-                tc.head_dim as i32,
-                tc.qk_l2_clip_threshold,
-                1e-6,
-                base_pos_ptr,
-                is_global,
-                tc.log_scaling_n_floor as i32,
-                tc.log_scaling_alpha,
-            )
-            .map_err(|e| e.to_string())?;
-        self.kernels
-            .qk_l2_clip_batch(
-                &self.stream,
-                m_u32,
-                self.k_conv_bf16,
-                0,
-                tc.num_key_value_heads as i32,
-                tc.head_dim as i32,
-                tc.qk_l2_clip_threshold,
-                1e-6,
-                base_pos_ptr,
-                0,
-                tc.log_scaling_n_floor as i32,
-                tc.log_scaling_alpha,
-            )
-            .map_err(|e| e.to_string())?;
-        if tc.use_value_norm_no_gamma {
+        if small {
+            let clips = [
+                ClipDesc {
+                    x: self.q_bf16,
+                    scale: lw.q_l2_clip,
+                    n_heads: tc.num_attention_heads as i32,
+                    head_dim: tc.head_dim as i32,
+                    threshold: tc.qk_l2_clip_threshold,
+                    is_global,
+                },
+                ClipDesc {
+                    x: self.k_conv_bf16,
+                    scale: 0,
+                    n_heads: tc.num_key_value_heads as i32,
+                    head_dim: tc.head_dim as i32,
+                    threshold: tc.qk_l2_clip_threshold,
+                    is_global: 0,
+                },
+                ClipDesc {
+                    x: self.r_bf16,
+                    scale: lw.rel_l2_clip,
+                    n_heads: tc.num_attention_heads as i32,
+                    head_dim: tc.d_rel as i32,
+                    threshold: tc.rel_l2_clip_threshold,
+                    is_global,
+                },
+            ];
             self.kernels
-                .rms_norm_bf16(
+                .qk_l2_clip_tree(
                     &self.stream,
-                    m_u32 * tc.num_key_value_heads as u32,
-                    self.v_conv_bf16,
-                    0,
+                    m_u32,
+                    &clips,
+                    1e-6,
+                    base_pos_ptr,
+                    tc.log_scaling_n_floor as i32,
+                    tc.log_scaling_alpha,
+                    tree,
+                )
+                .map_err(|e| e.to_string())?;
+            if tc.use_value_norm_no_gamma {
+                self.kernels
+                    .rms_norm_bf16(
+                        &self.stream,
+                        m_u32 * tc.num_key_value_heads as u32,
+                        self.v_conv_bf16,
+                        0,
+                        tc.head_dim as i32,
+                        eps,
+                        self.v_conv_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        } else {
+            self.kernels
+                .qk_l2_clip_batch(
+                    &self.stream,
+                    m_u32,
+                    self.q_bf16,
+                    lw.q_l2_clip,
+                    tc.num_attention_heads as i32,
                     tc.head_dim as i32,
-                    eps,
-                    self.v_conv_bf16,
+                    tc.qk_l2_clip_threshold,
+                    1e-6,
+                    base_pos_ptr,
+                    is_global,
+                    tc.log_scaling_n_floor as i32,
+                    tc.log_scaling_alpha,
+                )
+                .map_err(|e| e.to_string())?;
+            self.kernels
+                .qk_l2_clip_batch(
+                    &self.stream,
+                    m_u32,
+                    self.k_conv_bf16,
+                    0,
+                    tc.num_key_value_heads as i32,
+                    tc.head_dim as i32,
+                    tc.qk_l2_clip_threshold,
+                    1e-6,
+                    base_pos_ptr,
+                    0,
+                    tc.log_scaling_n_floor as i32,
+                    tc.log_scaling_alpha,
+                )
+                .map_err(|e| e.to_string())?;
+            if tc.use_value_norm_no_gamma {
+                self.kernels
+                    .rms_norm_bf16(
+                        &self.stream,
+                        m_u32 * tc.num_key_value_heads as u32,
+                        self.v_conv_bf16,
+                        0,
+                        tc.head_dim as i32,
+                        eps,
+                        self.v_conv_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            self.kernels
+                .qk_l2_clip_batch(
+                    &self.stream,
+                    m_u32,
+                    self.r_bf16,
+                    lw.rel_l2_clip,
+                    tc.num_attention_heads as i32,
+                    tc.d_rel as i32,
+                    tc.rel_l2_clip_threshold,
+                    1e-6,
+                    base_pos_ptr,
+                    is_global,
+                    tc.log_scaling_n_floor as i32,
+                    tc.log_scaling_alpha,
                 )
                 .map_err(|e| e.to_string())?;
         }
-        self.kernels
-            .qk_l2_clip_batch(
-                &self.stream,
-                m_u32,
-                self.r_bf16,
-                lw.rel_l2_clip,
-                tc.num_attention_heads as i32,
-                tc.d_rel as i32,
-                tc.rel_l2_clip_threshold,
-                1e-6,
-                base_pos_ptr,
-                is_global,
-                tc.log_scaling_n_floor as i32,
-                tc.log_scaling_alpha,
-            )
-            .map_err(|e| e.to_string())?;
         // Tensor-core batched prefill computes the relative-position bias inside the
         // attention kernel from r and the projection, so the [m][heads][rel_extent] bias
         // tensor is only materialized for the CUDA-core paths.
@@ -2267,6 +2410,10 @@ impl InklingEngine {
             -1
         };
         let attn_scale = (tc.head_dim as f32).powf(-0.5);
+        if tree != 0 && !(tc.head_dim == 128 && tc.num_attention_heads % tc.num_key_value_heads == 0) {
+            return Err(String::from("tree verification needs head_dim 128 GQA attention"));
+        }
+        let mut gated_fused = false;
         // Flash Split-K tiles tokens 8 per block over grid.z, so it covers both verify
         // batches and batched prefill with identical per-row arithmetic.
         if fused_rel {
@@ -2310,6 +2457,45 @@ impl InklingEngine {
                     self.lse_f32,
                 )
                 .map_err(|e| e.to_string())?;
+        } else if small && tc.head_dim == 128 && tc.num_attention_heads % tc.num_key_value_heads == 0 {
+            const NUM_SPLITS: i32 = 12;
+            self.kernels
+                .attention_gqa_flash_splitk_tree(
+                    &self.stream,
+                    m,
+                    self.q_bf16,
+                    self.k_caches[eff_id],
+                    self.v_caches[eff_id],
+                    self.rel_bias_bf16,
+                    base_pos_ptr,
+                    tc.num_attention_heads as i32,
+                    tc.num_key_value_heads as i32,
+                    tc.rel_extent as i32,
+                    window,
+                    self.kv_caps[eff_id] as i32,
+                    NUM_SPLITS,
+                    attn_scale,
+                    self.attn_part_out_f32,
+                    self.attn_part_m_f32,
+                    self.attn_part_l_f32,
+                    tree,
+                )
+                .map_err(|e| e.to_string())?;
+            self.kernels
+                .attention_splitk_reduce_gate(
+                    &self.stream,
+                    m_u32,
+                    self.attn_part_out_f32,
+                    self.attn_part_m_f32,
+                    self.attn_part_l_f32,
+                    self.gate_bf16,
+                    self.sinks_bf16,
+                    tc.num_attention_heads as i32,
+                    NUM_SPLITS,
+                    self.gated_bf16,
+                )
+                .map_err(|e| e.to_string())?;
+            gated_fused = true;
         } else if tc.head_dim == 128
             && tc.num_attention_heads % tc.num_key_value_heads == 0
             && m_tokens <= MAX_EXACT_PREFILL_B
@@ -2372,19 +2558,21 @@ impl InklingEngine {
                 .map_err(|e| e.to_string())?;
         }
 
-        self.kernels
-            .gate_sink_batch(
-                &self.stream,
-                self.attn_out_f32,
-                self.gate_bf16,
-                self.lse_f32,
-                self.sinks_bf16,
-                m,
-                tc.num_attention_heads as i32,
-                tc.head_dim as i32,
-                self.gated_bf16,
-            )
-            .map_err(|e| e.to_string())?;
+        if !gated_fused {
+            self.kernels
+                .gate_sink_batch(
+                    &self.stream,
+                    self.attn_out_f32,
+                    self.gate_bf16,
+                    self.lse_f32,
+                    self.sinks_bf16,
+                    m,
+                    tc.num_attention_heads as i32,
+                    tc.head_dim as i32,
+                    self.gated_bf16,
+                )
+                .map_err(|e| e.to_string())?;
+        }
         if m_tokens <= 8 {
             if let (Some(fp8k), Some(fp8)) = (self.fp8_kernels.as_ref(), self.fp8_dense.as_ref()) {
                 let wo = fp8.layers[layer_idx].wo_ud;
@@ -2412,19 +2600,16 @@ impl InklingEngine {
         self.comm
             .all_reduce_bf16(self.attn_proj_bf16, m_tokens * tc.hidden_size, &self.stream)?;
         let h_sconv_scale = (tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
-        self.kernels
-            .sconv_static_batch(
-                &self.stream,
-                self.attn_proj_bf16,
-                lw.attn_sconv,
-                self.attn_conv_caches[eff_id],
-                m,
-                h,
-                h_sconv_scale,
-                self.attn_sconv_bf16,
-                self.saved_attn_conv[eff_id],
-            )
-            .map_err(|e| e.to_string())?;
+        self.enqueue_hidden_sconv(
+            m,
+            self.attn_proj_bf16,
+            lw.attn_sconv,
+            self.attn_conv_caches[eff_id],
+            h_sconv_scale,
+            self.attn_sconv_bf16,
+            self.saved_attn_conv[eff_id],
+            tree,
+        )?;
 
         let is_boundary = layer_idx % tc.n_layers_per_attn_res_block == 0;
         let mut mlp_srcs = AttnResSources { ptrs: [0; 16] };
@@ -2817,19 +3002,16 @@ impl InklingEngine {
 
         self.comm
             .all_reduce_bf16(self.mlp_proj_bf16, m_tokens * tc.hidden_size, &self.stream)?;
-        self.kernels
-            .sconv_static_batch(
-                &self.stream,
-                self.mlp_proj_bf16,
-                lw.mlp_sconv,
-                self.mlp_conv_caches[eff_id],
-                m,
-                h,
-                h_sconv_scale,
-                self.mlp_sconv_bf16,
-                self.saved_mlp_conv[eff_id],
-            )
-            .map_err(|e| e.to_string())?;
+        self.enqueue_hidden_sconv(
+            m,
+            self.mlp_proj_bf16,
+            lw.mlp_sconv,
+            self.mlp_conv_caches[eff_id],
+            h_sconv_scale,
+            self.mlp_sconv_bf16,
+            self.saved_mlp_conv[eff_id],
+            tree,
+        )?;
 
         let mh = m * h;
         if is_boundary {
@@ -2862,7 +3044,7 @@ impl InklingEngine {
         Ok(())
     }
 
-    fn enqueue_verify_block(&self, m_tokens: usize) -> Result<(), String> {
+    fn enqueue_verify_block(&self, m_tokens: usize, tree: u64) -> Result<(), String> {
         let tc = &self.cfg.text_config;
         let m_u32 = m_tokens as u32;
         let h = tc.hidden_size as i32;
@@ -2880,10 +3062,10 @@ impl InklingEngine {
             )
             .map_err(|e| e.to_string())?;
 
-        self.enqueue_forward_from_partial(m_tokens, LmHead::AllRows)
+        self.enqueue_forward_from_partial(m_tokens, LmHead::AllRows, tree)
     }
 
-    fn enqueue_forward_from_partial(&self, m_tokens: usize, lm: LmHead) -> Result<(), String> {
+    fn enqueue_forward_from_partial(&self, m_tokens: usize, lm: LmHead, tree: u64) -> Result<(), String> {
         let tc = &self.cfg.text_config;
         let m = m_tokens as i32;
         let h = tc.hidden_size as i32;
@@ -2899,7 +3081,7 @@ impl InklingEngine {
             if visit == 5 {
                 self.capture_tap(self.partial_buf, 0, m_tokens)?;
             }
-            self.enqueue_layer_batch(l, 0, m_tokens, base_pos_ptr, &mut num_blocks, false)?;
+            self.enqueue_layer_batch(l, 0, m_tokens, base_pos_ptr, &mut num_blocks, false, tree)?;
             visit += 1;
         }
 
@@ -2932,13 +3114,13 @@ impl InklingEngine {
                 } else if visit == 41 {
                     self.capture_tap(self.partial_buf, 2, m_tokens)?;
                 }
-                self.enqueue_layer_batch(l, pass_idx, m_tokens, base_pos_ptr, &mut num_blocks, pass_idx > 0)?;
+                self.enqueue_layer_batch(l, pass_idx, m_tokens, base_pos_ptr, &mut num_blocks, pass_idx > 0, tree)?;
                 visit += 1;
             }
         }
 
         for l in ce..tc.num_hidden_layers {
-            self.enqueue_layer_batch(l, 0, m_tokens, base_pos_ptr, &mut num_blocks, false)?;
+            self.enqueue_layer_batch(l, 0, m_tokens, base_pos_ptr, &mut num_blocks, false, tree)?;
         }
 
         let mut out_srcs = AttnResSources { ptrs: [0; 16] };
@@ -3043,7 +3225,7 @@ impl InklingEngine {
         }
         let mut capture_err: Option<String> = None;
         let graph = CudaGraphExec::capture(&self.stream, || {
-            if let Err(e) = self.enqueue_verify_block(m_tokens) {
+            if let Err(e) = self.enqueue_verify_block(m_tokens, 0) {
                 capture_err = Some(e);
                 return Err(bare_cuda::CudaError {
                     code: -1,
@@ -3160,7 +3342,7 @@ impl InklingEngine {
                 )
                 .map_err(|e| e.to_string())?;
         }
-        self.enqueue_forward_from_partial(m_tokens, LmHead::AllRows)?;
+        self.enqueue_forward_from_partial(m_tokens, LmHead::AllRows, 0)?;
         self.stream.synchronize().map_err(|e| e.to_string())?;
         let argmax_ids = unsafe {
             let s = self.batch_argmax_ids.as_host_slice::<i32>();
@@ -3269,7 +3451,7 @@ impl InklingEngine {
                 .map_err(|e| e.to_string())?;
         }
         let lm = if last { LmHead::LastRow } else { LmHead::Skip };
-        self.enqueue_forward_from_partial(m_tokens, lm)?;
+        self.enqueue_forward_from_partial(m_tokens, lm, 0)?;
         self.stream.synchronize().map_err(|e| e.to_string())?;
         let tok = if last {
             unsafe { self.batch_argmax_ids.as_host_slice::<i32>()[0] as u32 }
@@ -3343,11 +3525,18 @@ impl InklingEngine {
         if accepted_len == 0 || accepted_len > MAX_VERIFY_B {
             return Err(format!("invalid accepted_len {accepted_len}"));
         }
+        self.last_tree_parents.clear();
+        self.enqueue_conv_commit(accepted_len - 1)?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        self.pos += accepted_len;
+        Ok(())
+    }
+
+    /// Restores every layer's four conv states from the save slot of verify row `slot`.
+    fn enqueue_conv_commit(&self, slot: usize) -> Result<(), String> {
         let tc = &self.cfg.text_config;
         let kv_elems = 3 * tc.num_key_value_heads * tc.head_dim;
         let h_elems = 3 * tc.hidden_size;
-        let slot = accepted_len - 1;
-
         for i in 0..tc.effective_num_layers() {
             self.kernels
                 .copy_bf16(
@@ -3382,8 +3571,162 @@ impl InklingEngine {
                 )
                 .map_err(|e| e.to_string())?;
         }
+        Ok(())
+    }
+
+    /// Fills the device token-tree metadata for `parents` (see `bare_cuda::kernels::tree_meta`).
+    fn write_tree_meta(&mut self, parents: &[i32]) -> Result<(), String> {
+        let meta = bare_cuda::kernels::tree_meta(parents)?;
+        unsafe { self.tree_meta.as_host_slice_mut::<i32>()[..TREE_META_INTS].copy_from_slice(&meta) };
+        Ok(())
+    }
+
+    fn ensure_tree_graph(&mut self, m_tokens: usize) -> Result<(), String> {
+        if self.tree_graphs[m_tokens].is_some() {
+            return Ok(());
+        }
+        let tree = self.tree_meta.as_device_ptr();
+        let mut capture_err: Option<String> = None;
+        let graph = CudaGraphExec::capture(&self.stream, || {
+            if let Err(e) = self.enqueue_verify_block(m_tokens, tree) {
+                capture_err = Some(e);
+                return Err(bare_cuda::CudaError {
+                    code: -1,
+                    name: String::from("CAPTURE_ABORT"),
+                    message: String::from("enqueue_verify_block (tree) failed"),
+                    op: "enqueue_verify_block",
+                });
+            }
+            Ok(())
+        })
+        .map_err(|e| capture_err.unwrap_or_else(|| e.to_string()))?;
+        self.tree_graphs[m_tokens] = Some(graph);
+        Ok(())
+    }
+
+    /// Captures (without executing) the token-tree verify graphs for each node count in `ms`.
+    pub fn prewarm_tree_graphs(&mut self, ms: impl IntoIterator<Item = usize>) -> Result<(), String> {
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        for m in ms {
+            if !(1..=MAX_VERIFY_B).contains(&m) {
+                return Err(format!("prewarm_tree_graphs expects 1..=8 nodes, got {m}"));
+            }
+            self.ensure_tree_graph(m)?;
+        }
+        Ok(())
+    }
+
+    /// Verifies a token tree of 1..=8 nodes at `self.pos` without advancing it. Node 0 is
+    /// the anchor (logical position `pos`); node `j > 0` extends `parents[j] < j` and sits
+    /// at `pos + depth(j)`. Each node attends to the context and its own ancestors only,
+    /// and its short convs read its ancestors' rows, so node `j`'s argmax, logits row and
+    /// taps row are bit-identical to an M = 1 forward along its root-to-node path.
+    /// Returns `(argmax per node, taps_bf16 [node][4][hidden])`.
+    pub fn verify_tree_argmax(&mut self, tokens: &[u32], parents: &[i32]) -> Result<(Vec<u32>, u64), String> {
+        let m_tokens = tokens.len();
+        if m_tokens == 0 || m_tokens > MAX_VERIFY_B || parents.len() != m_tokens {
+            return Err(format!(
+                "verify_tree_argmax expects 1..=8 nodes with one parent each, got {m_tokens} / {}",
+                parents.len()
+            ));
+        }
+        if self.pos + m_tokens > self.max_seq_len {
+            return Err(format!(
+                "sequence length {} exceeded max_seq_len {}",
+                self.pos + m_tokens,
+                self.max_seq_len
+            ));
+        }
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        self.write_tree_meta(parents)?;
+        unsafe {
+            let ids = self.batch_tok_ids.as_host_slice_mut::<i32>();
+            for (i, &tok) in tokens.iter().enumerate() {
+                ids[i] = tok as i32;
+            }
+            self.batch_base_pos.as_host_slice_mut::<i32>()[0] = self.pos as i32;
+        }
+        self.ensure_tree_graph(m_tokens)?;
+        self.tree_graphs[m_tokens]
+            .as_ref()
+            .unwrap()
+            .launch(&self.stream)
+            .map_err(|e| e.to_string())?;
         self.stream.synchronize().map_err(|e| e.to_string())?;
-        self.pos += accepted_len;
+        self.last_tree_parents = parents.to_vec();
+        let argmax_ids = unsafe {
+            let s = self.batch_argmax_ids.as_host_slice::<i32>();
+            s[..m_tokens].iter().map(|&v| v as u32).collect()
+        };
+        Ok((argmax_ids, self.taps_bf16))
+    }
+
+    /// Commits a root path `accepted` (node indices of the last `verify_tree_argmax`,
+    /// starting at 0, each the child of the previous) as `accepted.len()` consecutive
+    /// positions: KV rows of every layer and the taps rows are compacted in path order
+    /// (so `taps_bf16` rows `0..len` are the accepted tokens' taps) and the conv states
+    /// become those after the last accepted node. Afterwards the engine state is
+    /// bit-identical to committing the path with sequential M = 1 steps.
+    pub fn commit_verified_tree(&mut self, accepted: &[usize]) -> Result<(), String> {
+        let n = accepted.len();
+        if n == 0 || n > MAX_VERIFY_B || accepted[0] != 0 {
+            return Err(format!("invalid accepted tree path {accepted:?}"));
+        }
+        for d in 1..n {
+            let (a, prev) = (accepted[d], accepted[d - 1]);
+            if a >= self.last_tree_parents.len() || self.last_tree_parents[a] != prev as i32 {
+                return Err(format!("accepted tree path {accepted:?} is not a root path of the verified tree"));
+            }
+        }
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        self.enqueue_conv_commit(accepted[n - 1])?;
+        let moves: Vec<(usize, usize)> = (0..n).filter(|&d| accepted[d] != d).map(|d| (accepted[d], d)).collect();
+        if !moves.is_empty() {
+            let tc = &self.cfg.text_config;
+            let n_layers = tc.effective_num_layers();
+            if n_layers > 64 {
+                return Err(format!("tree commit supports <= 64 KV layers, got {n_layers}"));
+            }
+            unsafe {
+                let kp = &mut *(self.kv_ptrs.as_host_slice_mut::<u8>().as_mut_ptr() as *mut KvPtrs);
+                for i in 0..n_layers {
+                    kp.k[i] = self.k_caches[i];
+                    kp.v[i] = self.v_caches[i];
+                    kp.cap[i] = self.kv_caps[i] as i32;
+                }
+                let mv = self.tree_moves.as_host_slice_mut::<i32>();
+                for (i, &(src, dst)) in moves.iter().enumerate() {
+                    mv[2 * i] = src as i32;
+                    mv[2 * i + 1] = dst as i32;
+                }
+            }
+            let kv_dim = (tc.num_key_value_heads * tc.head_dim) as i32;
+            self.kernels
+                .tree_kv_compact(
+                    &self.stream,
+                    self.kv_ptrs.as_device_ptr(),
+                    n_layers as u32,
+                    self.pos as i32,
+                    kv_dim,
+                    self.tree_moves.as_device_ptr(),
+                    moves.len() as i32,
+                )
+                .map_err(|e| e.to_string())?;
+            let row = 4 * tc.hidden_size;
+            for &(src, dst) in &moves {
+                self.kernels
+                    .copy_bf16(
+                        &self.stream,
+                        self.taps_bf16 + (src * row * 2) as u64,
+                        self.taps_bf16 + (dst * row * 2) as u64,
+                        row as i32,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        self.last_tree_parents.clear();
+        self.pos += n;
         Ok(())
     }
 
@@ -3541,5 +3884,207 @@ mod tests {
         assert_eq!(compute_prefix_reuse_len(&resident, true, 4, &[10, 20, 30, 40, 50], false), 0);
         assert_eq!(compute_prefix_reuse_len(&resident, false, 4, &[10, 20, 30, 40, 50], true), 0);
         assert_eq!(compute_prefix_reuse_len(&resident, false, 3, &[10, 20, 30, 40, 50], false), 0);
+    }
+}
+
+/// Token-tree verification on the real model (needs a GB10 GPU and Inkling-2-Mini weights;
+/// `$BARE_MODEL_DIR` or the Hugging Face cache snapshot):
+/// `cargo test --release -p bare-model --lib tree_tests -- --ignored --nocapture`
+#[cfg(test)]
+mod tree_tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use bare_cuda::{CudaContext, CudaDevice};
+    use bare_runtime::comm::NoopCommunicator;
+    use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig};
+
+    use super::InklingEngine;
+    use crate::{BareTokenizer, InklingModelConfig, InklingTextWeights, QuantConfig, SafetensorsArchive, ShardConfig};
+
+    fn model_dir() -> Option<PathBuf> {
+        if let Ok(d) = std::env::var("BARE_MODEL_DIR") {
+            return Some(PathBuf::from(d));
+        }
+        let home = std::env::var("HOME").ok()?;
+        let snaps = PathBuf::from(home).join(".cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots");
+        std::fs::read_dir(snaps).ok()?.flatten().map(|e| e.path()).find(|p| {
+            p.join("config.json").exists() && p.join("model-00001-of-00001.safetensors").exists()
+        })
+    }
+
+    fn dev_bytes(ptr: u64, n: usize) -> Vec<u8> {
+        let mut v = vec![0u8; n];
+        bare_cuda::copy_from_device_sync(&mut v, ptr).unwrap();
+        v
+    }
+
+    fn path_of(parents: &[i32], j: usize) -> Vec<usize> {
+        let mut p = vec![j];
+        while parents[*p.last().unwrap()] >= 0 {
+            p.push(parents[*p.last().unwrap()] as usize);
+        }
+        p.reverse();
+        p
+    }
+
+    /// KV rows `pos0..pos0 + n` of every layer, all four conv states, taps rows `0..n`.
+    fn committed_state(e: &InklingEngine, pos0: usize, n: usize) -> Vec<u8> {
+        let tc = &e.cfg.text_config;
+        let kv_row = e.kv_row_bytes();
+        let kv_conv = 3 * tc.num_key_value_heads * tc.head_dim * 2;
+        let h_conv = 3 * tc.hidden_size * 2;
+        let mut out = Vec::new();
+        for i in 0..tc.effective_num_layers() {
+            for p in pos0..pos0 + n {
+                let slot = (p % e.kv_caps[i]) * kv_row;
+                out.extend(dev_bytes(e.k_caches[i] + slot as u64, kv_row));
+                out.extend(dev_bytes(e.v_caches[i] + slot as u64, kv_row));
+            }
+            out.extend(dev_bytes(e.k_conv_caches[i], kv_conv));
+            out.extend(dev_bytes(e.v_conv_caches[i], kv_conv));
+            out.extend(dev_bytes(e.attn_conv_caches[i], h_conv));
+            out.extend(dev_bytes(e.mlp_conv_caches[i], h_conv));
+        }
+        out.extend(dev_bytes(e.taps_bf16, n * 4 * tc.hidden_size * 2));
+        out
+    }
+
+    fn bits(x: &[f32]) -> Vec<u32> {
+        x.iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    #[ignore = "needs GPU + Inkling-2-Mini weights"]
+    fn tree_verify_matches_sequential() {
+        let Some(dir) = model_dir() else {
+            eprintln!("skipping: no model directory");
+            return;
+        };
+        let cfg = InklingModelConfig::from_file(dir.join("config.json")).unwrap();
+        let quant = QuantConfig::from_file(dir.join("hf_quant_config.json")).unwrap();
+        let st = SafetensorsArchive::open(dir.join("model-00001-of-00001.safetensors")).unwrap();
+        let tw = InklingTextWeights::bind(&st, &cfg, &quant, ShardConfig::default()).unwrap();
+        let tok = BareTokenizer::from_dir(&dir).unwrap();
+        let guard = MemoryGuard::new(MemoryGuardConfig::default());
+        let dev = CudaDevice::get(0).unwrap();
+        let ctx = CudaContext::primary(&dev).unwrap();
+        let mut eng = InklingEngine::new(ctx, &st, &tw, cfg.clone(), &guard, Arc::new(NoopCommunicator), 4096).unwrap();
+        if std::env::var("BARE_TREE_TEST_FP8").is_ok() {
+            eng.enable_fp8_dense(&guard).unwrap();
+        }
+        let h = cfg.text_config.hidden_size;
+        let vocab = cfg.text_config.vocab_size;
+
+        let unit = "fn verify(draft: &[u32], target: &[u32]) -> usize {\n    draft.iter().zip(target)\
+                    .take_while(|(a, b)| a == b).count()\n}\n// Sliding-window layers keep a ring of KV rows. ";
+        let mut text = String::new();
+        while tok.encode(&text, false).unwrap().len() < 1100 {
+            text.push_str(unit);
+        }
+        let mut ids = tok.encode(&text, false).unwrap();
+        // Crosses the 1024-token window; the tree tokens are a continuation of the text.
+        let nodes: Vec<u32> = ids[1030..1046].to_vec();
+        ids.truncate(1027);
+        let base = ids.len();
+        let prefill = |e: &mut InklingEngine| {
+            e.reset_caches().unwrap();
+            e.prefill_chunked(&ids, &[], |_, _, _, _| Ok(())).unwrap();
+            assert_eq!(e.pos, base);
+        };
+
+        let trees: Vec<Vec<i32>> = vec![
+            vec![-1, 0, 1, 2, 3, 4, 5, 6],
+            vec![-1, 0, 1, 2, 3, 4, 1, 6],
+            vec![-1, 0, 1, 2, 3, 2, 5, 6],
+            vec![-1, 0, 1, 2, 3, 4, 5, 4],
+            vec![-1, 0, 0, 2, 3, 4, 5, 6],
+            vec![-1, 0, 1, 1, 3, 4, 5],
+            vec![-1, 0, 0],
+        ];
+        let mut checked = 0usize;
+        for (ti, parents) in trees.iter().enumerate() {
+            let m = parents.len();
+            // Siblings get different tokens (branch nodes draw from the second half).
+            let toks: Vec<u32> = (0..m)
+                .map(|j| {
+                    let d = path_of(parents, j).len() - 1;
+                    let on_main = path_of(parents, j).iter().enumerate().all(|(i, &n)| n == i);
+                    if on_main { nodes[d] } else { nodes[8 + d] }
+                })
+                .collect();
+            prefill(&mut eng);
+            let (tree_argmax, taps) = eng.verify_tree_argmax(&toks, parents).unwrap();
+            let tree_rows: Vec<Vec<u32>> = (0..m).map(|j| bits(&eng.logits_row_slice(j)[..vocab])).collect();
+            let tree_taps = dev_bytes(taps, m * 4 * h * 2);
+
+            for j in 0..m {
+                let path = path_of(parents, j);
+                prefill(&mut eng);
+                let mut last = (0u32, Vec::new(), Vec::new());
+                for &n in &path {
+                    let (am, t) = eng.verify_block_argmax(&[toks[n]]).unwrap();
+                    last = (am[0], bits(&eng.logits_row_slice(0)[..vocab]), dev_bytes(t, 4 * h * 2));
+                    eng.commit_verified(1).unwrap();
+                }
+                assert_eq!(tree_argmax[j], last.0, "tree {ti} {parents:?}: node {j} argmax");
+                assert!(tree_rows[j] == last.1, "tree {ti} {parents:?}: node {j} logits not bit-identical");
+                assert!(
+                    tree_taps[j * 4 * h * 2..(j + 1) * 4 * h * 2] == last.2[..],
+                    "tree {ti} {parents:?}: node {j} taps not bit-identical"
+                );
+                checked += 1;
+            }
+
+            // Commit the deepest path and the deepest side-branch path (if any).
+            let mut commit_paths = vec![path_of(parents, m - 1)];
+            if let Some(j) = (0..m).rev().find(|&j| path_of(parents, j).iter().enumerate().any(|(i, &n)| n != i)) {
+                if path_of(parents, j) != commit_paths[0] {
+                    commit_paths.push(path_of(parents, j));
+                }
+            }
+            for path in commit_paths {
+                prefill(&mut eng);
+                eng.verify_tree_argmax(&toks, parents).unwrap();
+                eng.commit_verified_tree(&path).unwrap();
+                let tree_state = committed_state(&eng, base, path.len());
+                let tree_pos = eng.pos;
+                // A follow-up verify reads everything the commit left behind.
+                eng.verify_block_argmax(&nodes[..8]).unwrap();
+                let tree_next: Vec<Vec<u32>> = (0..8).map(|r| bits(&eng.logits_row_slice(r)[..vocab])).collect();
+
+                prefill(&mut eng);
+                for &n in &path {
+                    eng.verify_block_argmax(&[toks[n]]).unwrap();
+                    eng.commit_verified(1).unwrap();
+                }
+                let mut seq_state = committed_state(&eng, base, path.len());
+                // Taps: sequential steps overwrite row 0, so compare KV/conv only here and
+                // the taps rows separately above (per node).
+                let taps_len = path.len() * 4 * h * 2;
+                let cut = seq_state.len() - taps_len;
+                seq_state.truncate(cut);
+                assert_eq!(eng.pos, tree_pos);
+                assert!(tree_state[..cut] == seq_state[..], "tree {ti} {parents:?}: commit {path:?} KV / conv state differs");
+                // Compacted taps rows 0..len are the accepted nodes' taps.
+                for (d, &n) in path.iter().enumerate() {
+                    assert!(
+                        tree_state[cut + d * 4 * h * 2..cut + (d + 1) * 4 * h * 2]
+                            == tree_taps[n * 4 * h * 2..(n + 1) * 4 * h * 2],
+                        "tree {ti} {parents:?}: commit {path:?} taps row {d}"
+                    );
+                }
+                eng.verify_block_argmax(&nodes[..8]).unwrap();
+                for r in 0..8 {
+                    assert!(
+                        bits(&eng.logits_row_slice(r)[..vocab]) == tree_next[r],
+                        "tree {ti} {parents:?}: commit {path:?} follow-up row {r} differs"
+                    );
+                }
+                eprintln!("tree {ti} {parents:?}: commit {path:?} bit-identical to sequential commits");
+            }
+            eprintln!("tree {ti} {parents:?}: {m} nodes bit-identical to sequential M=1 forwards");
+        }
+        eprintln!("tree_verify_matches_sequential: {checked} nodes checked, all bit-identical");
     }
 }

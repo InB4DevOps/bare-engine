@@ -190,6 +190,8 @@ impl Nvfp4Head {
 pub struct DFlash2Engine {
     // Destroy executable graphs before releasing their modules and buffers.
     draft_graphs: [Option<CudaGraphExec>; 9],
+    /// Draft graphs ending in the tree selector (`draft_tree`), by block size.
+    tree_draft_graphs: [Option<CudaGraphExec>; 9],
     pub cfg: DFlash2Config,
     d2k: Dflash2Kernels,
     dk: DsparkKernels,
@@ -238,6 +240,8 @@ pub struct DFlash2Engine {
     topk_vals: u64,
     topk_ids: u64,
     sel_scores_f32: u64,
+    // Tree selector output: i32 alt [8], alt successor [8]; f32 margin [8].
+    tree_out_buf: DeviceBuffer,
 }
 
 fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> Result<(), String> {
@@ -480,6 +484,7 @@ impl DFlash2Engine {
 
         let mask_embed = alloc(h * 2)?;
         let pos_buf = DeviceBuffer::alloc_managed(4).map_err(|e| e.to_string())?;
+        let tree_out_buf = DeviceBuffer::alloc_managed(24 * 4).map_err(|e| e.to_string())?;
         let mut draft_toks_buf = DeviceBuffer::alloc_managed(blk * 4).map_err(|e| e.to_string())?;
         unsafe {
             draft_toks_buf.as_host_slice_mut::<i32>()[0] = cfg.mask_token_id as i32;
@@ -533,6 +538,8 @@ impl DFlash2Engine {
 
         Ok(Self {
             draft_graphs: std::array::from_fn(|_| None),
+            tree_draft_graphs: std::array::from_fn(|_| None),
+            tree_out_buf,
             cfg,
             d2k,
             dk,
@@ -1122,6 +1129,87 @@ impl DFlash2Engine {
         Ok(out)
     }
 
+    fn ensure_tree_draft_graph(&mut self, engine: &InklingEngine, blk: usize) -> Result<(), String> {
+        if self.tree_draft_graphs[blk].is_some() {
+            return Ok(());
+        }
+        let stream = engine.stream();
+        let mut launch_error = None;
+        let graph = CudaGraphExec::capture(stream, || {
+            if let Err(err) = self.run_draft_block_backbone(engine, blk) {
+                launch_error = Some(err);
+                return Err(CudaError {
+                    code: -1,
+                    name: "CAPTURE_ABORT".into(),
+                    message: "DFlash2 tree draft capture failed".into(),
+                    op: "run_draft_block_backbone",
+                });
+            }
+            self.d2k.select_step_tree(
+                stream,
+                self.draft_toks_buf.as_device_ptr(),
+                self.sel_scores_f32,
+                self.tree_out_buf.as_device_ptr(),
+                self.topk_ids,
+                self.topk_vals,
+                self.h_proj_bf16,
+                self.pred_codebook,
+                self.succ_codebook,
+                self.cfg.final_logit_softcapping,
+                (blk - 1) as i32,
+            )
+        })
+        .map_err(|e| launch_error.unwrap_or_else(|| e.to_string()))?;
+        self.tree_draft_graphs[blk] = Some(graph);
+        Ok(())
+    }
+
+    /// Captures (without executing) the tree draft graphs for each draft length in `steps`.
+    pub fn prewarm_tree_draft_graphs(
+        &mut self,
+        engine: &InklingEngine,
+        steps: impl IntoIterator<Item = usize>,
+    ) -> Result<(), String> {
+        for k in steps {
+            let blk = k.clamp(1, self.cfg.block_size - 1) + 1;
+            self.ensure_tree_draft_graph(engine, blk)?;
+        }
+        Ok(())
+    }
+
+    /// Greedy draft block (the same tokens as `draft_block`) plus, per draft step, the
+    /// selector's runner-up token, the runner-up's greedy successor and the top-1 / top-2
+    /// score margin, at no extra backbone cost.
+    pub fn draft_tree(
+        &mut self,
+        engine: &InklingEngine,
+        anchor_tok: u32,
+        start_pos: usize,
+        draft_steps: usize,
+    ) -> Result<DraftTree, String> {
+        let k_steps = draft_steps.clamp(1, self.cfg.block_size - 1);
+        let blk = k_steps + 1;
+        self.ensure_tree_draft_graph(engine, blk)?;
+        unsafe {
+            self.draft_toks_buf.as_host_slice_mut::<i32>()[0] = anchor_tok as i32;
+            self.pos_buf.as_host_slice_mut::<i32>()[0] = start_pos as i32;
+        }
+        let stream = engine.stream();
+        self.tree_draft_graphs[blk].as_ref().unwrap().launch(stream).map_err(|e| e.to_string())?;
+        stream.synchronize().map_err(|e| e.to_string())?;
+        unsafe {
+            let toks = self.draft_toks_buf.as_host_slice::<i32>();
+            let out = self.tree_out_buf.as_host_slice::<i32>();
+            let margins = self.tree_out_buf.as_host_slice::<f32>();
+            Ok(DraftTree {
+                chain: toks[..blk].iter().map(|&t| t as u32).collect(),
+                alt: out[..k_steps].iter().map(|&t| t as u32).collect(),
+                alt_next: out[8..8 + k_steps].iter().map(|&t| (t >= 0).then_some(t as u32)).collect(),
+                margin: margins[16..16 + k_steps].to_vec(),
+            })
+        }
+    }
+
     pub fn draft_block_sampled(
         &mut self,
         engine: &InklingEngine,
@@ -1254,6 +1342,20 @@ impl SpecDrafter {
         }
     }
 
+    /// Greedy draft block with tree-drafting side information (DFlash2 only).
+    pub fn draft_tree(
+        &mut self,
+        engine: &InklingEngine,
+        anchor_tok: u32,
+        start_pos: usize,
+        draft_steps: usize,
+    ) -> Result<DraftTree, String> {
+        match self {
+            Self::Dspark(_) => Err(String::from("tree drafting needs the DFlash2 drafter")),
+            Self::Dflash2(d) => d.draft_tree(engine, anchor_tok, start_pos, draft_steps),
+        }
+    }
+
     pub fn draft_block_sampled(
         &mut self,
         engine: &InklingEngine,
@@ -1301,6 +1403,466 @@ impl SpecDrafter {
             (Self::Dspark(d), SpecSnapshot::Dspark(s)) => d.swap_ctx(engine, s, rows),
             (Self::Dflash2(d), SpecSnapshot::Dflash2(s)) => d.swap_ctx(engine, s, rows),
             _ => Err(String::from("mismatched drafter and snapshot types")),
+        }
+    }
+}
+
+/// One DFlash2 draft block with tree-drafting side information (see `draft_tree`).
+#[derive(Debug, Clone)]
+pub struct DraftTree {
+    /// Anchor followed by the greedy draft tokens (`draft_steps + 1` entries).
+    pub chain: Vec<u32>,
+    /// Per draft step: the selector's runner-up token.
+    pub alt: Vec<u32>,
+    /// Per draft step: greedy successor of `alt` at the next step (None for the last step).
+    pub alt_next: Vec<Option<u32>>,
+    /// Per draft step: top-1 minus top-2 selector score.
+    pub margin: Vec<f32>,
+}
+
+/// How `generate_speculative_tree_greedy` shapes each verify block.
+#[derive(Debug, Clone, Copy)]
+pub struct TreeDraftPolicy {
+    /// Fork at the earliest draft step whose top-1 / top-2 margin is below this.
+    pub margin_threshold: f32,
+    /// Alternate-branch tokens (0 = plain chain, 1 = runner-up, 2 = runner-up + successor).
+    pub branch_len: usize,
+    /// Verify-block node budget (<= 8).
+    pub max_nodes: usize,
+    /// Shorten the chain to make room for the branch only while the recent draft
+    /// acceptance rate is below this; otherwise (a draft that is nearly always right, e.g.
+    /// copying) the branch shrinks or is dropped when the full chain fills the budget.
+    pub truncate_below_accept: f64,
+}
+
+impl Default for TreeDraftPolicy {
+    fn default() -> Self {
+        Self { margin_threshold: 2.0, branch_len: 2, max_nodes: 8, truncate_below_accept: 0.98 }
+    }
+}
+
+impl TreeDraftPolicy {
+    /// Default policy overridden by `BARE_TREE_MARGIN`, `BARE_TREE_BRANCH`, `BARE_TREE_NODES`.
+    pub fn from_env() -> Self {
+        let mut p = Self::default();
+        if let Some(v) = std::env::var("BARE_TREE_MARGIN").ok().and_then(|v| v.parse().ok()) {
+            p.margin_threshold = v;
+        }
+        if let Some(v) = std::env::var("BARE_TREE_BRANCH").ok().and_then(|v| v.parse().ok()) {
+            p.branch_len = v;
+        }
+        if let Some(v) = std::env::var("BARE_TREE_NODES").ok().and_then(|v| v.parse().ok()) {
+            p.max_nodes = v;
+        }
+        if let Some(v) = std::env::var("BARE_TREE_TRUNC_ACCEPT").ok().and_then(|v| v.parse().ok()) {
+            p.truncate_below_accept = v;
+        }
+        p.max_nodes = p.max_nodes.clamp(2, 8);
+        p.branch_len = p.branch_len.min(2);
+        p
+    }
+
+    /// Token tree for a draft block: the chain, plus (when some step is uncertain) the
+    /// runner-up branch forking at the earliest such step. `recent_accept` is the recent
+    /// draft acceptance rate (0..=1). Returns `(tokens, parents)`.
+    pub fn build(&self, d: &DraftTree, recent_accept: f64) -> (Vec<u32>, Vec<i32>) {
+        let k = d.chain.len() - 1;
+        let chain = |n: usize| -> (Vec<u32>, Vec<i32>) {
+            (d.chain[..=n].to_vec(), (0..=n as i32).map(|j| j - 1).collect())
+        };
+        let fork = if self.branch_len == 0 {
+            None
+        } else {
+            (0..k).find(|&b| d.margin[b] < self.margin_threshold)
+        };
+        let Some(b) = fork else {
+            return chain(k.min(self.max_nodes - 1));
+        };
+        let truncate = recent_accept < self.truncate_below_accept;
+        let room = self.max_nodes.saturating_sub(k + 1);
+        if !truncate && room == 0 {
+            return chain(k.min(self.max_nodes - 1));
+        }
+        let mut with_next = self.branch_len >= 2 && d.alt_next[b].is_some();
+        if !truncate && room < 2 {
+            with_next = false;
+        }
+        let branch = 1 + with_next as usize;
+        let keep = k.min(self.max_nodes - 1 - branch);
+        if b >= keep {
+            return chain(k.min(self.max_nodes - 1));
+        }
+        let (mut toks, mut parents) = chain(keep);
+        toks.push(d.alt[b]);
+        parents.push(b as i32);
+        if with_next {
+            toks.push(d.alt_next[b].unwrap());
+            parents.push(toks.len() as i32 - 2);
+        }
+        (toks, parents)
+    }
+}
+
+/// Tree-specific counters of `generate_speculative_tree_greedy`.
+#[derive(Debug, Clone, Default)]
+pub struct TreeGenStats {
+    /// Verify steps that carried an alternate branch.
+    pub tree_steps: usize,
+    /// Steps whose accepted path went through the alternate branch.
+    pub branch_hits: usize,
+    /// Mean verify-block node count.
+    pub mean_nodes: f64,
+}
+
+/// Greedy speculative decoding with depth-1 branching draft trees (DFlash2 only). Every
+/// emitted token is the target's argmax at an exactly verified position (each tree node
+/// is bit-identical to the sequential forward of its root path, see
+/// `InklingEngine::verify_tree_argmax`), so the output equals chain speculative decoding
+/// and plain greedy decoding token for token.
+pub fn generate_speculative_tree_greedy(
+    engine: &mut InklingEngine,
+    drafter: &mut SpecDrafter,
+    prompt_ids: &[u32],
+    max_new_tokens: usize,
+    draft_steps: usize,
+    policy: TreeDraftPolicy,
+) -> Result<(crate::dspark::SpecGenOutput, TreeGenStats), String> {
+    use crate::dspark::{DraftLenController, SpecGenOutput, DRAFT_STEPS_AUTO};
+    use std::time::Instant;
+
+    if prompt_ids.is_empty() {
+        return Err(String::from("prompt_ids cannot be empty"));
+    }
+    if !matches!(drafter, SpecDrafter::Dflash2(_)) {
+        return Err(String::from("tree drafting needs the DFlash2 drafter"));
+    }
+    let mut kctl = DraftLenController::new(draft_steps);
+    let cfg_draft_steps = if kctl.is_adaptive() { DRAFT_STEPS_AUTO } else { kctl.current() };
+    let eos = engine.config().eos_token_id;
+
+    let t_pre = Instant::now();
+    let first_tok = engine.prefill_chunked(prompt_ids, &[], |eng, base_pos, taps, count| {
+        drafter.commit_context(eng, taps, base_pos, count)
+    })?;
+    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+    let mut generated = Vec::with_capacity(max_new_tokens);
+    generated.push(first_tok);
+    let mut stats = TreeGenStats::default();
+    if first_tok == eos || max_new_tokens <= 1 {
+        return Ok((
+            SpecGenOutput {
+                token_ids: generated,
+                prefill_ms,
+                decode_ms: 0.0,
+                decode_tok_s: 0.0,
+                steps: 0,
+                draft_steps: cfg_draft_steps,
+                mean_draft_steps: 0.0,
+                k_switches: 0,
+                mean_accept_len: 1.0,
+                accept_rate_pct: 0.0,
+                mean_tpot_ms: 0.0,
+                median_tpot_ms: 0.0,
+                mean_unique_experts_per_layer: 0.0,
+                draft_ms: 0.0,
+                verify_ms: 0.0,
+                commit_ms: 0.0,
+            },
+            stats,
+        ));
+    }
+
+    engine.reset_unique_experts_counter();
+    let ks = kctl.possible_ks();
+    engine.prewarm_verify_graphs(ks.iter().map(|k| (k + 1).min(policy.max_nodes)))?;
+    engine.prewarm_tree_graphs(ks.iter().flat_map(|&k| (k + 2).min(policy.max_nodes)..=(k + 3).min(policy.max_nodes)))?;
+    if let SpecDrafter::Dflash2(d) = drafter {
+        d.prewarm_tree_draft_graphs(engine, ks.iter().copied())?;
+    }
+
+    let mut cur_tok = first_tok;
+    let (mut steps, mut sum_k, mut sum_nodes) = (0usize, 0usize, 0usize);
+    let (mut total_accepted_draft, mut total_drafted) = (0usize, 0usize);
+    let (mut draft_ms, mut verify_ms, mut commit_ms) = (0.0, 0.0, 0.0);
+    let mut tpot_samples_ms: Vec<f64> = Vec::new();
+    // (accepted, examined) draft tokens of the last 8 steps.
+    let mut recent: Vec<(usize, usize)> = Vec::with_capacity(8);
+    let t_dec = Instant::now();
+
+    while generated.len() < max_new_tokens {
+        let base_pos = engine.pos;
+        let t_step = Instant::now();
+        let k_steps = kctl.current();
+
+        let t0 = Instant::now();
+        let dt = drafter.draft_tree(engine, cur_tok, base_pos, k_steps)?;
+        let recent_accept = if recent.is_empty() {
+            0.0
+        } else {
+            let (a, e) = recent.iter().fold((0, 0), |(a, e), &(x, y)| (a + x, e + y));
+            if e == 0 { 1.0 } else { a as f64 / e as f64 }
+        };
+        let (toks, parents) = policy.build(&dt, recent_accept);
+        draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        let is_tree = parents.iter().enumerate().any(|(j, &p)| p != j as i32 - 1);
+
+        let t1 = Instant::now();
+        let (argmax, taps) = if is_tree {
+            engine.verify_tree_argmax(&toks, &parents)?
+        } else {
+            engine.verify_block_argmax(&toks)?
+        };
+        verify_ms += t1.elapsed().as_secs_f64() * 1000.0;
+
+        // Walk the tree along the target's argmax.
+        let step_start = generated.len();
+        let mut path = vec![0usize];
+        let (mut accepted, mut examined) = (0usize, 0usize);
+        let mut hit_eos = false;
+        loop {
+            let cur = *path.last().unwrap();
+            let t = argmax[cur];
+            generated.push(t);
+            if t == eos || generated.len() >= max_new_tokens {
+                hit_eos = true;
+                break;
+            }
+            let children: Vec<usize> = (0..toks.len()).filter(|&c| parents[c] == cur as i32).collect();
+            if children.is_empty() {
+                break;
+            }
+            examined += 1;
+            match children.into_iter().find(|&c| toks[c] == t) {
+                Some(c) => {
+                    accepted += 1;
+                    path.push(c);
+                }
+                None => break,
+            }
+        }
+        let n_commit = path.len();
+        if is_tree {
+            stats.tree_steps += 1;
+            if path.iter().enumerate().any(|(d, &n)| n != d) {
+                stats.branch_hits += 1;
+            }
+        }
+
+        let t2 = Instant::now();
+        if is_tree {
+            engine.commit_verified_tree(&path)?;
+        } else {
+            engine.commit_verified(n_commit)?;
+        }
+        let committed: Vec<u32> = path.iter().map(|&n| toks[n]).collect();
+        engine.record_committed_tokens(&committed, false);
+        drafter.commit_decode_context(engine, taps, base_pos, n_commit, hit_eos)?;
+        commit_ms += t2.elapsed().as_secs_f64() * 1000.0;
+
+        let emitted = generated.len() - step_start;
+        let per_tok_ms = t_step.elapsed().as_secs_f64() * 1000.0 / emitted.max(1) as f64;
+        tpot_samples_ms.extend(std::iter::repeat(per_tok_ms).take(emitted));
+        total_accepted_draft += accepted;
+        total_drafted += examined;
+        kctl.observe(accepted, examined);
+        if recent.len() == 8 {
+            recent.remove(0);
+        }
+        recent.push((accepted, examined));
+        sum_k += k_steps;
+        sum_nodes += toks.len();
+        steps += 1;
+        cur_tok = *generated.last().unwrap();
+        if hit_eos {
+            break;
+        }
+    }
+
+    let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+    let decode_toks = generated.len().saturating_sub(1);
+    tpot_samples_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_tpot_ms = match tpot_samples_ms.len() {
+        0 => 0.0,
+        n if n % 2 == 0 => 0.5 * (tpot_samples_ms[n / 2 - 1] + tpot_samples_ms[n / 2]),
+        n => tpot_samples_ms[n / 2],
+    };
+    let eff_layers = engine.config().text_config.effective_num_layers();
+    stats.mean_nodes = if steps > 0 { sum_nodes as f64 / steps as f64 } else { 0.0 };
+    let out = SpecGenOutput {
+        token_ids: generated,
+        prefill_ms,
+        decode_ms,
+        decode_tok_s: if decode_ms > 0.0 { decode_toks as f64 / (decode_ms / 1000.0) } else { 0.0 },
+        steps,
+        draft_steps: cfg_draft_steps,
+        mean_draft_steps: if steps > 0 { sum_k as f64 / steps as f64 } else { 0.0 },
+        k_switches: kctl.switches(),
+        mean_accept_len: if steps > 0 { decode_toks as f64 / steps as f64 } else { 0.0 },
+        accept_rate_pct: if total_drafted > 0 {
+            total_accepted_draft as f64 * 100.0 / total_drafted as f64
+        } else {
+            0.0
+        },
+        mean_tpot_ms: if decode_toks > 0 { decode_ms / decode_toks as f64 } else { 0.0 },
+        median_tpot_ms,
+        mean_unique_experts_per_layer: if steps > 0 && eff_layers > 0 {
+            engine.unique_experts_total() as f64 / (steps * eff_layers) as f64
+        } else {
+            0.0
+        },
+        draft_ms,
+        verify_ms,
+        commit_ms,
+    };
+    Ok((out, stats))
+}
+
+/// Chain vs tree speculative decoding on the real model (GB10 + Inkling-2-Mini + DFlash2):
+/// `BARE_TREE_PROMPTS=a.txt,b.txt cargo test --release -p bare-model --lib tree_bench -- --ignored --nocapture`
+/// Optional: `BARE_TREE_TOKENS` (512), `BARE_TREE_K` (auto), `BARE_TREE_RUNS` (1),
+/// `BARE_TREE_MODES` (chain,tree), `BARE_TREE_M1=1` (also K=1 speculative and plain M = 1
+/// greedy decode through the verify path, the FP8-dense reference),
+/// `BARE_TREE_MARGIN` / `BARE_TREE_BRANCH` / `BARE_TREE_NODES` (policy).
+#[cfg(test)]
+mod tree_bench {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use bare_cuda::{CudaContext, CudaDevice};
+    use bare_runtime::comm::NoopCommunicator;
+    use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig};
+
+    use super::{generate_speculative_tree_greedy, DFlash2Engine, SpecDrafter, TreeDraftPolicy};
+    use crate::{
+        generate_speculative_multimodal_stream, BareTokenizer, InklingEngine, InklingModelConfig, InklingTextWeights,
+        QuantConfig, SafetensorsArchive, ShardConfig, DRAFT_STEPS_AUTO,
+    };
+
+    fn snapshot(repo: &str, file: &str) -> Option<PathBuf> {
+        let home = std::env::var("HOME").ok()?;
+        let snaps = PathBuf::from(home).join(format!(".cache/huggingface/hub/models--{repo}/snapshots"));
+        std::fs::read_dir(snaps).ok()?.flatten().map(|e| e.path()).find(|p| p.join(file).exists())
+    }
+
+    fn fnv1a(ids: &[u32]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for id in ids {
+            for b in id.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    #[test]
+    #[ignore = "needs GPU + Inkling-2-Mini + DFlash2 weights"]
+    fn tree_bench() {
+        let (Some(dir), Some(d2_dir)) = (
+            std::env::var("BARE_MODEL_DIR")
+                .ok()
+                .map(PathBuf::from)
+                .or_else(|| snapshot("thinkingmachines--Inkling-2-Mini", "model-00001-of-00001.safetensors")),
+            snapshot("incoai--Inkling-2-Mini-DFlash2", "model.safetensors"),
+        ) else {
+            eprintln!("skipping: model directories not found");
+            return;
+        };
+        let Ok(prompts) = std::env::var("BARE_TREE_PROMPTS") else {
+            eprintln!("skipping: BARE_TREE_PROMPTS not set");
+            return;
+        };
+        let env_usize = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let n_tokens = env_usize("BARE_TREE_TOKENS", 512);
+        let runs = env_usize("BARE_TREE_RUNS", 1);
+        let k = match std::env::var("BARE_TREE_K").as_deref() {
+            Ok("auto") | Err(_) => DRAFT_STEPS_AUTO,
+            Ok(v) => v.parse().unwrap(),
+        };
+        let modes = std::env::var("BARE_TREE_MODES").unwrap_or_else(|_| String::from("chain,tree"));
+        let policy = TreeDraftPolicy::from_env();
+
+        let cfg = InklingModelConfig::from_file(dir.join("config.json")).unwrap();
+        let quant = QuantConfig::from_file(dir.join("hf_quant_config.json")).unwrap();
+        let st = SafetensorsArchive::open(dir.join("model-00001-of-00001.safetensors")).unwrap();
+        let tw = InklingTextWeights::bind(&st, &cfg, &quant, ShardConfig::default()).unwrap();
+        let tok = BareTokenizer::from_dir(&dir).unwrap();
+        let guard = MemoryGuard::new(MemoryGuardConfig::default());
+        let dev = CudaDevice::get(0).unwrap();
+        let ctx = CudaContext::primary(&dev).unwrap();
+        let max_seq = 16384;
+        let mut eng = InklingEngine::new(ctx, &st, &tw, cfg.clone(), &guard, Arc::new(NoopCommunicator), max_seq).unwrap();
+        eng.enable_fp8_dense(&guard).unwrap();
+        let d2 = DFlash2Engine::load(&d2_dir, &eng, &guard, max_seq).unwrap();
+        let mut drafter = SpecDrafter::Dflash2(Box::new(d2));
+        eprintln!("policy {policy:?} K={k} tokens={n_tokens}");
+
+        for path in prompts.split(',') {
+            let name = std::path::Path::new(path).file_stem().unwrap().to_string_lossy().to_string();
+            let ids = tok.encode(&std::fs::read_to_string(path).unwrap(), false).unwrap();
+            let mut hashes = Vec::new();
+            for _ in 0..runs {
+                for mode in modes.split(',') {
+                    eng.reset_caches().unwrap();
+                    let (out, extra) = match mode {
+                        "chain" => {
+                            let o = generate_speculative_multimodal_stream(
+                                &mut eng, &mut drafter, &ids, &[], n_tokens, k, &mut |_| true,
+                            )
+                            .unwrap();
+                            (o, String::new())
+                        }
+                        "tree" => {
+                            let (o, s) =
+                                generate_speculative_tree_greedy(&mut eng, &mut drafter, &ids, n_tokens, k, policy).unwrap();
+                            let e = format!(
+                                " | nodes={:.2} tree_steps={} branch_hits={}",
+                                s.mean_nodes, s.tree_steps, s.branch_hits
+                            );
+                            (o, e)
+                        }
+                        other => panic!("unknown mode {other}"),
+                    };
+                    let h = fnv1a(&out.token_ids);
+                    hashes.push(h);
+                    eprintln!(
+                        "{name} {mode:5} {:7.2} tok/s | tokens/step={:.2} steps={} mean_K={:.2} | draft={:.0} verify={:.0} commit={:.0} ms | verify/step={:.2} ms | hash={h:016x}{extra}",
+                        out.decode_tok_s,
+                        out.mean_accept_len,
+                        out.steps,
+                        out.mean_draft_steps,
+                        out.draft_ms,
+                        out.verify_ms,
+                        out.commit_ms,
+                        out.verify_ms / out.steps.max(1) as f64,
+                    );
+                }
+            }
+            if std::env::var("BARE_TREE_M1").is_ok() {
+                eng.reset_caches().unwrap();
+                let o = generate_speculative_multimodal_stream(&mut eng, &mut drafter, &ids, &[], n_tokens, 1, &mut |_| true)
+                    .unwrap();
+                let h = fnv1a(&o.token_ids);
+                eprintln!("{name} K=1 speculative hash={h:016x}");
+                hashes.push(h);
+                // Target-only greedy, one M = 1 verify forward per token (same FP8-dense
+                // numerics as the speculative paths; the single-token step_one_token path
+                // ignores --fp8-dense and runs BF16 dense GEMMs).
+                eng.reset_caches().unwrap();
+                let eos = eng.config().eos_token_id;
+                let mut out = vec![eng.prefill_chunked(&ids, &[], |_, _, _, _| Ok(())).unwrap()];
+                while out.len() < n_tokens && *out.last().unwrap() != eos {
+                    let (am, _) = eng.verify_block_argmax(&[*out.last().unwrap()]).unwrap();
+                    eng.commit_verified(1).unwrap();
+                    out.push(am[0]);
+                }
+                let h = fnv1a(&out);
+                eprintln!("{name} M=1 greedy hash={h:016x}");
+                hashes.push(h);
+            }
+            assert!(hashes.windows(2).all(|w| w[0] == w[1]), "{name}: output hashes differ: {hashes:x?}");
+            eprintln!("{name}: all {} runs identical ({:016x})", hashes.len(), hashes[0]);
         }
     }
 }
