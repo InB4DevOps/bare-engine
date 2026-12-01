@@ -14,6 +14,8 @@ pub struct Dflash2Kernels {
     rope_neox_posptr: *mut c_void,
     attn_flash_splitk_posptr: *mut c_void,
     write_context_kv: *mut c_void,
+    quantize_nvfp4: *mut c_void,
+    linear_nvfp4: [*mut c_void; 7],
 }
 
 unsafe impl Send for Dflash2Kernels {}
@@ -66,6 +68,16 @@ impl Dflash2Kernels {
             rope_neox_posptr: get("dflash2_rope_neox_posptr_bf16")?,
             attn_flash_splitk_posptr: get("dflash2_attn_flash_splitk_posptr_bf16")?,
             write_context_kv: get("dflash2_write_context_kv_bf16")?,
+            quantize_nvfp4: get("dflash2_quantize_bf16_to_nvfp4")?,
+            linear_nvfp4: [
+                get("dflash2_linear_nvfp4_batched_f32_m1")?,
+                get("dflash2_linear_nvfp4_batched_f32_m2")?,
+                get("dflash2_linear_nvfp4_batched_f32_m3")?,
+                get("dflash2_linear_nvfp4_batched_f32_m4")?,
+                get("dflash2_linear_nvfp4_batched_f32_m5")?,
+                get("dflash2_linear_nvfp4_batched_f32_m6")?,
+                get("dflash2_linear_nvfp4_batched_f32_m7")?,
+            ],
             _module: module,
         })
     }
@@ -312,6 +324,71 @@ impl Dflash2Kernels {
             &mut p,
         )
     }
+
+    pub fn quantize_bf16_to_nvfp4(
+        &self,
+        stream: &CudaStream,
+        mut weight: u64,
+        n: i32,
+        mut k: i32,
+        mut packed: u64,
+        mut block_scales: u64,
+        mut row_scales: u64,
+    ) -> Result<(), CudaError> {
+        nvfp4_head_shape(n, k, 1)?;
+        let mut p = [
+            &mut weight as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut packed as *mut _ as *mut c_void,
+            &mut block_scales as *mut _ as *mut c_void,
+            &mut row_scales as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.quantize_nvfp4, (n as u32, 1, 1), (128, 1, 1), stream, &mut p)
+    }
+
+    pub fn linear_nvfp4_batched_f32(
+        &self,
+        stream: &CudaStream,
+        mut x: u64,
+        mut packed: u64,
+        mut block_scales: u64,
+        mut row_scales: u64,
+        m: i32,
+        mut k: i32,
+        mut n: i32,
+        mut out: u64,
+    ) -> Result<(), CudaError> {
+        nvfp4_head_shape(n, k, m)?;
+        let mut p = [
+            &mut x as *mut _ as *mut c_void,
+            &mut packed as *mut _ as *mut c_void,
+            &mut block_scales as *mut _ as *mut c_void,
+            &mut row_scales as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut n as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+        ];
+        launch_raw(
+            self.linear_nvfp4[(m - 1) as usize],
+            ((n as u32).div_ceil(8), 1, 1),
+            (256, 1, 1),
+            stream,
+            &mut p,
+        )
+    }
+}
+
+fn nvfp4_head_shape(n: i32, k: i32, m: i32) -> Result<(), CudaError> {
+    if n > 0 && k > 0 && k % 16 == 0 && (1..=7).contains(&m) {
+        return Ok(());
+    }
+    Err(CudaError {
+        code: -1,
+        name: "SHAPE".into(),
+        message: format!("NVFP4 head needs N > 0, positive K divisible by 16 and 1 <= M <= 7 (M={m}, N={n}, K={k})"),
+        op: "dflash2 NVFP4 head",
+    })
+
 }
 
 #[cfg(test)]
@@ -615,6 +692,136 @@ mod tests {
             assert_eq!(download::<u16>(&stream, &q, q_len), download::<u16>(&stream, &reference_q, q_len));
             for i in 0..sizes.len() {
                 assert_eq!(download::<u32>(&stream, &got[i], sizes[i]), download::<u32>(&stream, &want[i], sizes[i]));
+            }
+        }
+    }
+
+    #[test]
+    fn dflash2_nvfp4_quantizer_and_head_match_cpu() {
+        const K: usize = 2304;
+        const N: usize = 13;
+        const M: usize = 7;
+        const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+
+        fn decode_e4m3(bits: u8) -> f32 {
+            let exponent = (bits >> 3) as i32;
+            let mantissa = (bits & 7) as f32 / 8.0;
+            if exponent == 0 {
+                mantissa * 2.0f32.powi(-6)
+            } else {
+                (1.0 + mantissa) * 2.0f32.powi(exponent - 7)
+            }
+        }
+        fn distance(value: f32, quantized: f32) -> f32 {
+            (value - quantized).abs()
+        }
+
+        let dev = CudaDevice::get(0).unwrap();
+        let _ctx = CudaContext::primary(&dev).unwrap();
+        let kernels = Dflash2Kernels::load().unwrap();
+        let stream = CudaStream::new().unwrap();
+        let weight: Vec<_> = (0..N * K)
+            .map(|i| {
+                let row = i / K;
+                let group = (i % K) / 16;
+                let value = ((i * 73 % 311) as f32 - 155.0) * 2.0f32.powi(-(group as i32 % 6));
+                f32_to_bf16(if row == 0 || group == 9 {
+                    0.0
+                } else {
+                    value / 512.0
+                })
+            })
+            .collect();
+        let x: Vec<_> = (0..M * K)
+            .map(|i| f32_to_bf16(((i * 143 % 499) as f32 - 249.0) / 443.0))
+            .collect();
+        let wb = upload(&stream, &weight);
+        let xb = upload(&stream, &x);
+        let packed = DeviceBuffer::alloc(N * K / 2).unwrap();
+        let block = DeviceBuffer::alloc(N * K / 16).unwrap();
+        let row = DeviceBuffer::alloc(N * 4).unwrap();
+        let out = DeviceBuffer::alloc(M * N * 4).unwrap();
+        kernels
+            .quantize_bf16_to_nvfp4(
+                &stream,
+                wb.as_device_ptr(),
+                N as i32,
+                K as i32,
+                packed.as_device_ptr(),
+                block.as_device_ptr(),
+                row.as_device_ptr(),
+            )
+            .unwrap();
+
+        let packed_bytes = download::<u8>(&stream, &packed, N * K / 2);
+        let block_bytes = download::<u8>(&stream, &block, N * K / 16);
+        let row_scales = download::<f32>(&stream, &row, N);
+        let mut decoded = vec![0.0; weight.len()];
+        for r in 0..N {
+            let weights = &weight[r * K..(r + 1) * K];
+            let peak = weights
+                .iter()
+                .map(|&w| bf16_to_f32(w).abs())
+                .fold(0.0, f32::max);
+            let expected = if peak == 0.0 { 1.0 } else { peak / 2688.0 };
+            assert_eq!(row_scales[r], expected);
+            for (g, group) in weights.chunks_exact(16).enumerate() {
+                let want = group
+                    .iter()
+                    .map(|&w| bf16_to_f32(w).abs() * row_scales[r].recip())
+                    .fold(0.0, f32::max)
+                    / 6.0;
+                let scale = decode_e4m3(block_bytes[r * (K / 16) + g]);
+                assert!((0..=126).all(
+                    |bits| distance(want, scale) <= distance(want, decode_e4m3(bits)) + 0.00004
+                ));
+                for (i, &w) in group.iter().enumerate() {
+                    let index = r * K + 16 * g + i;
+                    let code = (packed_bytes[index / 2] >> (4 * (index % 2))) & 15;
+                    let magnitude = E2M1[(code & 7) as usize];
+                    let got = if code & 8 == 0 { magnitude } else { -magnitude };
+                    let target = if scale == 0.0 {
+                        0.0
+                    } else {
+                        bf16_to_f32(w) * row_scales[r].recip() * scale.recip()
+                    };
+                    assert!(E2M1.iter().all(|&v| {
+                        distance(target, got) <= distance(target, v) + 1e-6
+                            && distance(target, got) <= distance(target, -v) + 1e-6
+                    }));
+                    decoded[index] = got * scale * row_scales[r];
+                }
+            }
+        }
+
+        for m in [1, 5, 7] {
+            kernels
+                .linear_nvfp4_batched_f32(
+                    &stream,
+                    xb.as_device_ptr(),
+                    packed.as_device_ptr(),
+                    block.as_device_ptr(),
+                    row.as_device_ptr(),
+                    m,
+                    K as i32,
+                    N as i32,
+                    out.as_device_ptr(),
+                )
+                .unwrap();
+            let logits = download::<f32>(&stream, &out, m as usize * N);
+            for t in 0..m as usize {
+                for r in 0..N {
+                    let expected = (0..K)
+                        .map(|i| {
+                            f64::from(bf16_to_f32(x[t * K + i])) * f64::from(decoded[r * K + i])
+                        })
+                        .sum::<f64>();
+                    let got = f64::from(logits[t * N + r]);
+                    assert!(
+                        (got - expected).abs() < 2e-5,
+                        "m={m} row {r}, token {t}: {got} vs {expected}"
+                    );
+                }
             }
         }
     }

@@ -1,4 +1,6 @@
 #include <cuda_bf16.h>
+#include <cuda_fp4.h>
+#include <cuda_fp8.h>
 #include <math.h>
 #include <stdint.h>
 
@@ -485,3 +487,132 @@ extern "C" __global__ void dflash2_write_context_kv_bf16(
     k_cache[dst] = k[src];
     v_cache[dst] = v[src];
 }
+
+__device__ __forceinline__ float dflash2_e4m3(uint8_t bits) {
+    auto raw = __nv_cvt_fp8x2_to_halfraw2(bits, __NV_E4M3);
+    return __half2float(__low2half(__half2(raw)));
+}
+
+// One CTA per vocabulary row, one thread per block of sixteen weights.
+extern "C" __global__ void dflash2_quantize_bf16_to_nvfp4(
+    const uint16_t* __restrict__ weight,
+    int k,
+    uint8_t* __restrict__ packed,
+    uint8_t* __restrict__ block_scales,
+    float* __restrict__ row_scales
+) {
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    const uint16_t* src = weight + (size_t)row * k;
+    int groups = k / 16;
+    uint2* dst = reinterpret_cast<uint2*>(packed) + (size_t)row * groups;
+    uint8_t* scales = block_scales + (size_t)row * groups;
+    float peak = 0.0f;
+    for (int i = tid; i < k; i += blockDim.x)
+        peak = fmaxf(peak, fabsf(bf16_to_f32(src[i])));
+    for (int shift = 16; shift; shift >>= 1)
+        peak = fmaxf(peak, __shfl_down_sync(0xffffffff, peak, shift));
+
+    __shared__ float warp_peaks[4];
+    __shared__ float inv_row_scale;
+    if ((tid & 31) == 0) warp_peaks[tid / 32] = peak;
+    __syncthreads();
+    if (tid == 0) {
+        float row_peak = fmaxf(fmaxf(warp_peaks[0], warp_peaks[1]), fmaxf(warp_peaks[2], warp_peaks[3]));
+        float scale = row_peak > 0.0f ? fmaxf(row_peak / (6.0f * 448.0f), 0x1p-126f) : 1.0f;
+        inv_row_scale = 1.0f / scale;
+        row_scales[row] = scale;
+    }
+    __syncthreads();
+
+    for (int group = tid; group < groups; group += blockDim.x) {
+        float values[16];
+        float block_peak = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            float value = bf16_to_f32(src[group * 16 + i]) * inv_row_scale;
+            values[i] = value;
+            block_peak = fmaxf(block_peak, fabsf(value));
+        }
+        uint8_t bits = __nv_cvt_float_to_fp8(block_peak / 6.0f, __NV_SATFINITE, __NV_E4M3);
+        scales[group] = bits;
+        float scale = dflash2_e4m3(bits);
+        float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+        uint32_t words[2] = {};
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint8_t pair = __nv_cvt_float2_to_fp4x2(
+                make_float2(values[2*i] * inv, values[2*i+1] * inv),
+                __NV_E2M1, cudaRoundNearest);
+            words[i / 4] |= (uint32_t)pair << (8 * (i % 4));
+        }
+        dst[group] = make_uint2(words[0], words[1]);
+    }
+}
+
+template <int M>
+__device__ __forceinline__ void dflash2_nvfp4_head(
+    const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ block_scales,
+    const float* __restrict__ row_scales,
+    int k, int n, float* __restrict__ out
+) {
+    // Eight warps per CTA, each responsible for one vocabulary row.
+    int row = blockIdx.x * 8 + threadIdx.x / 32;
+    int lane = threadIdx.x & 31;
+    if (row >= n) return;
+    int groups = k / 16;
+    const uint2* wrow = reinterpret_cast<const uint2*>(w) + (size_t)row * groups;
+    const uint8_t* scales = block_scales + (size_t)row * groups;
+    float accum[M] = {};
+    for (int group = lane; group < groups; group += 32) {
+        uint2 packed = __ldg(wrow + group);
+        float scale = dflash2_e4m3(__ldg(scales + group));
+        float2 weights[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint8_t pair = (i < 4 ? packed.x : packed.y) >> (8 * (i % 4));
+            auto raw = __nv_cvt_fp4x2_to_halfraw2(pair, __NV_E2M1);
+            weights[i] = __half22float2(__half2(raw));
+        }
+        #pragma unroll
+        for (int t = 0; t < M; ++t) {
+            const uint4* src = reinterpret_cast<const uint4*>(x + (size_t)t * k) + group * 2;
+            uint4 lo = __ldg(src);
+            uint4 hi = __ldg(src + 1);
+            const auto* xp0 = reinterpret_cast<const __nv_bfloat162*>(&lo);
+            const auto* xp1 = reinterpret_cast<const __nv_bfloat162*>(&hi);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float2 value = __bfloat1622float2(i < 4 ? xp0[i] : xp1[i - 4]);
+                dot = fmaf(value.x, weights[i].x, dot);
+                dot = fmaf(value.y, weights[i].y, dot);
+            }
+            accum[t] = fmaf(dot, scale, accum[t]);
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < M; ++t) {
+        float result = warp_reduce_sum(accum[t]);
+        if (lane == 0) out[(size_t)t * n + row] = result * row_scales[row];
+    }
+}
+
+#define DFLASH2_NVFP4_HEAD(M) \
+extern "C" __global__ void dflash2_linear_nvfp4_batched_f32_m##M( \
+    const uint16_t* x, const uint8_t* w, const uint8_t* block_scales, \
+    const float* row_scales, int k, int n, float* out \
+) { \
+    dflash2_nvfp4_head<M>(x, w, block_scales, row_scales, k, n, out); \
+}
+DFLASH2_NVFP4_HEAD(1)
+DFLASH2_NVFP4_HEAD(2)
+DFLASH2_NVFP4_HEAD(3)
+DFLASH2_NVFP4_HEAD(4)
+DFLASH2_NVFP4_HEAD(5)
+DFLASH2_NVFP4_HEAD(6)
+DFLASH2_NVFP4_HEAD(7)
+#undef DFLASH2_NVFP4_HEAD

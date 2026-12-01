@@ -129,6 +129,64 @@ pub struct Dflash2Snapshot {
     v_ctx_caches: Vec<u64>,
 }
 
+struct Nvfp4Head {
+    _arena: UnifiedArena,
+    packed: u64,
+    block_scales: u64,
+    row_scales: u64,
+}
+
+impl Nvfp4Head {
+    fn load(
+        engine: &InklingEngine,
+        kernels: &Dflash2Kernels,
+        guard: &MemoryGuard,
+        n: usize,
+        k: usize,
+    ) -> Result<Self, String> {
+        if k == 0 || k % 16 != 0 {
+            return Err(format!(
+                "DFlash2 NVFP4 head requires K divisible by 16, got {k}"
+            ));
+        }
+        let weights = n.checked_mul(k).ok_or("DFlash2 NVFP4 head size overflow")?;
+        let sizes = [weights / 2, weights / 16, n * size_of::<f32>()];
+        let bytes = sizes
+            .iter()
+            .map(|n| n.next_multiple_of(DEFAULT_ARENA_ALIGN))
+            .sum();
+        let mut arena = UnifiedArena::allocate_device(bytes, guard).map_err(|e| e.to_string())?;
+        let mut alloc = |size| {
+            arena
+                .alloc_aligned(size, DEFAULT_ARENA_ALIGN)
+                .map(|s| s.device_ptr)
+                .map_err(|e| e.to_string())
+        };
+        let (packed, block_scales, row_scales) =
+            (alloc(sizes[0])?, alloc(sizes[1])?, alloc(sizes[2])?);
+        let stream = engine.stream();
+        kernels
+            .quantize_bf16_to_nvfp4(
+                stream,
+                engine.unembed_ptr(),
+                n as i32,
+                k as i32,
+                packed,
+                block_scales,
+                row_scales,
+            )
+            .map_err(|e| e.to_string())?;
+        stream.synchronize().map_err(|e| e.to_string())?;
+        eprintln!("DFlash2 drafter NVFP4 head allocated {bytes} device bytes");
+        Ok(Self {
+            _arena: arena,
+            packed,
+            block_scales,
+            row_scales,
+        })
+    }
+}
+
 pub struct DFlash2Engine {
     // Destroy executable graphs before releasing their modules and buffers.
     draft_graphs: [Option<CudaGraphExec>; 9],
@@ -137,6 +195,7 @@ pub struct DFlash2Engine {
     dk: DsparkKernels,
     _arena: UnifiedArena,
     _fp8_arena: Option<UnifiedArena>,
+    nvfp4_head: Option<Nvfp4Head>,
     valid_vocab_size: usize,
     fc: DenseMat,
     hidden_norm: u64,
@@ -397,6 +456,14 @@ impl DFlash2Engine {
             None
         };
 
+        let nvfp4_head = if engine.fp8_unembed().is_some()
+            && std::env::var("BARE_DFLASH2_FP4_HEAD").as_deref() == Ok("1")
+        {
+            Some(Nvfp4Head::load(engine, &d2k, guard, valid_vocab_size, h)?)
+        } else {
+            None
+        };
+
         let mut alloc = |bytes: usize| -> Result<u64, String> {
             arena
                 .alloc_aligned(bytes.max(16), DEFAULT_ARENA_ALIGN)
@@ -471,6 +538,7 @@ impl DFlash2Engine {
             dk,
             _arena: arena,
             _fp8_arena: fp8_arena,
+            nvfp4_head,
             valid_vocab_size,
             fc,
             hidden_norm,
@@ -921,10 +989,15 @@ impl DFlash2Engine {
         )
         .map_err(|e| e.to_string())?;
 
-        // Project rows 1..blk-1 through target lm_head + selector.hidden_projection + topk16.
+        // Project rows 1..blk-1 through the draft head and selector.
         let m_draft = (blk - 1) as i32;
         let h_draft = self.blk_normed + (self.cfg.hidden_size * 2) as u64;
-        if let (Some((u_fp8, u_scales)), Some(fk)) = (engine.fp8_unembed(), engine.fp8_kernels()) {
+        if let Some(head) = &self.nvfp4_head {
+            self.d2k.linear_nvfp4_batched_f32(
+                stream, h_draft, head.packed, head.block_scales, head.row_scales,
+                m_draft, h, self.valid_vocab_size as i32, self.logits_f32,
+            ).map_err(|e| e.to_string())?;
+        } else if let (Some((u_fp8, u_scales)), Some(fk)) = (engine.fp8_unembed(), engine.fp8_kernels()) {
             fk.linear_fp8_batched_f32(
                 stream,
                 h_draft,
