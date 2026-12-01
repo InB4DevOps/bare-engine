@@ -457,7 +457,7 @@ impl DFlash2Engine {
         };
 
         let nvfp4_head = if engine.fp8_unembed().is_some()
-            && std::env::var("BARE_DFLASH2_FP4_HEAD").as_deref() == Ok("1")
+            && std::env::var("BARE_DFLASH2_FP4_HEAD").as_deref() != Ok("0")
         {
             Some(Nvfp4Head::load(engine, &d2k, guard, valid_vocab_size, h)?)
         } else {
