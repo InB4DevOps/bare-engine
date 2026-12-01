@@ -2,7 +2,7 @@
 //! `cargo test -p bare-cuda --release --test kbench -- --ignored --nocapture`
 
 use bare_cuda::kernels::{
-    AttnResSources, GemmSegsDesc, InklingKernels, SegVariant, GEMM_MAX_SEGS,
+    AttnResNormTargets, AttnResSources, GemmSegsDesc, InklingKernels, SegVariant, GEMM_MAX_SEGS,
 };
 use bare_cuda::{CudaContext, CudaDevice, CudaEvent, CudaStream, DeviceBuffer};
 
@@ -927,5 +927,184 @@ fn kbench_prefill_glue_accuracy() {
         let (rms, _) = rel_err(b, a);
         println!("controller_mix_apply m={m} dest_f32={use_f32}: rel rms={rms:.2e} | {t_old:.3} -> {t_new:.3} ms");
         assert!(rms < 1e-4, "controller_mix_apply: {rms}");
+    }
+}
+
+/// Verify-batch (M = 1..8) v2 kernels against the v1 kernels they replace, bit for bit:
+/// persistent grouped MoE (NVFP4 / MXFP8, W13 / W2) at Inkling (2304 / 1152) and
+/// Qwen3-MoE (2048 / 768) shapes, and the fused attn_res + RMSNorm vs `attn_res_batch`
+/// followed by `rms_norm_f32_to_bf16`. Any differing bit would break K-invariance or the
+/// 929d64b output hashes.
+#[test]
+#[ignore]
+fn kbench_verify_v2_bitexact() {
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let k = InklingKernels::load().unwrap();
+    let s = CudaStream::new().unwrap();
+    let alloc = |n: usize| DeviceBuffer::alloc_managed(n.max(16)).unwrap();
+    let d = |b: &DeviceBuffer| b.as_device_ptr();
+    let mut rng = 0x9E3779B9u32;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        rng
+    };
+    let bits_eq = |a: &DeviceBuffer, b: &DeviceBuffer, n: usize| -> usize {
+        unsafe {
+            let (x, y) = (&a.as_host_slice::<u8>()[..n], &b.as_host_slice::<u8>()[..n]);
+            x.iter().zip(y).filter(|(p, q)| p != q).count()
+        }
+    };
+    let poison = |b: &mut DeviceBuffer, n: usize| unsafe {
+        for v in b.as_host_slice_mut::<u8>()[..n].iter_mut() {
+            *v = 0xA5;
+        }
+    };
+
+    // ---- grouped MoE ----
+    let e_n = 24usize;
+    for (hidden, inter) in [(2304usize, 1152usize), (2048, 768)] {
+        let mut fill = |n: usize, f: &mut dyn FnMut(u32) -> u8| {
+            let mut b = alloc(n);
+            unsafe {
+                for v in b.as_host_slice_mut::<u8>()[..n].iter_mut() {
+                    *v = f(next());
+                }
+            }
+            b
+        };
+        let nv13 = fill(e_n * 2 * inter * hidden / 2, &mut |r| r as u8);
+        let nv13s = fill(e_n * 2 * inter * hidden / 16, &mut |r| 0x30 + (r % 16) as u8);
+        let nv2 = fill(e_n * hidden * inter / 2, &mut |r| r as u8);
+        let nv2s = fill(e_n * hidden * inter / 16, &mut |r| 0x30 + (r % 16) as u8);
+        // e4m3 weights without NaN codes; ue8m0 scales around 2^-5.
+        let mx13 = fill(e_n * 2 * inter * hidden, &mut |r| if r & 0x7F == 0x7F { 0x7E } else { r as u8 });
+        let mx13s = fill(e_n * 2 * inter * hidden / 32, &mut |r| 120 + (r % 6) as u8);
+        let mx2 = fill(e_n * hidden * inter, &mut |r| if r & 0x7F == 0x7F { 0x7E } else { r as u8 });
+        let mx2s = fill(e_n * hidden * inter / 32, &mut |r| 120 + (r % 6) as u8);
+        let mut amax = alloc(e_n * 4);
+        let mut denom = alloc(16);
+        unsafe {
+            for (i, v) in amax.as_host_slice_mut::<f32>()[..e_n].iter_mut().enumerate() {
+                *v = 1.0 + 0.07 * i as f32;
+            }
+            denom.as_host_slice_mut::<f32>()[0] = 448.0 * 6.0;
+        }
+        let mut x = alloc(8 * hidden * 2);
+        fill_bf16_full(&mut x, 8 * hidden, 5);
+        unsafe {
+            // Keep activations finite and O(1) (fill_bf16_full also yields inf / NaN).
+            for v in x.as_host_slice_mut::<u16>()[..8 * hidden].iter_mut() {
+                *v = (*v & 0x807F) | 0x3F00;
+            }
+        }
+        let mut act_in = alloc(64 * inter * 2);
+        fill_bf16(&mut act_in, 64 * inter, 9);
+        for m in 1..=8usize {
+            let (ids, wts) = (alloc(m * 8 * 4), alloc(m * 8 * 4));
+            unsafe {
+                let (iv, wv) = (ids.as_host_slice::<i32>().as_ptr() as *mut i32, wts.as_host_slice::<f32>().as_ptr() as *mut f32);
+                for t in 0..m {
+                    let mut picked: Vec<i32> = Vec::new();
+                    while picked.len() < 8 {
+                        // Skewed: tokens of one verify block share hot experts.
+                        let r = next();
+                        let e = if r % 3 == 0 { (r >> 8) % 4 } else { (r >> 8) % e_n as u32 } as i32;
+                        if !picked.contains(&e) {
+                            picked.push(e);
+                        }
+                    }
+                    for j in 0..8 {
+                        *iv.add(t * 8 + j) = picked[j];
+                        *wv.add(t * 8 + j) = 0.05 + (next() % 100) as f32 / 400.0;
+                    }
+                }
+            }
+            let (ue, cnt, slots, ng, perm) = (alloc(64 * 4), alloc(64 * 4), alloc(64 * 8 * 4), alloc(4), alloc(m * 8 * 4));
+            k.moe_group_experts(&s, d(&ids), m as i32, d(&ue), d(&cnt), d(&slots), d(&ng), d(&perm), 0).unwrap();
+            let n_act = m * 8 * inter * 2;
+            let n_part = m * 8 * hidden * 4;
+            let (mut a1, mut a2, mut p1, mut p2) = (alloc(n_act), alloc(n_act), alloc(n_part), alloc(n_part));
+            for (fmt, (w13, s13, w2, s2)) in [("nvfp4", (&nv13, &nv13s, &nv2, &nv2s)), ("mxfp8", (&mx13, &mx13s, &mx2, &mx2s))] {
+                for b in [&mut a1, &mut a2] {
+                    poison(b, n_act);
+                }
+                for b in [&mut p1, &mut p2] {
+                    poison(b, n_part);
+                }
+                for (v2, act, part) in [(false, &a1, &p1), (true, &a2, &p2)] {
+                    k.set_verify_v2(v2);
+                    if fmt == "nvfp4" {
+                        k.moe_nvfp4_w13_grouped(&s, 64, false, d(&x), d(w13), d(s13), d(&amax), d(&denom), d(&ue), d(&cnt), d(&slots), d(&ng), d(&wts), hidden as i32, inter as i32, 4.0, 25.0, d(act)).unwrap();
+                        k.moe_nvfp4_w2_grouped(&s, 64, false, d(&act_in), d(w2), d(s2), d(&amax), d(&denom), d(&ue), d(&cnt), d(&slots), d(&ng), hidden as i32, inter as i32, d(part)).unwrap();
+                    } else {
+                        k.moe_mxfp8_w13_grouped(&s, 64, d(&x), d(w13), d(s13), d(&ue), d(&cnt), d(&slots), d(&ng), d(&wts), hidden as i32, inter as i32, 4.0, 25.0, d(act)).unwrap();
+                        k.moe_mxfp8_w2_grouped(&s, 64, d(&act_in), d(w2), d(s2), d(&ue), d(&cnt), d(&slots), d(&ng), hidden as i32, inter as i32, d(part)).unwrap();
+                    }
+                }
+                k.set_verify_v2(true);
+                s.synchronize().unwrap();
+                let nu = unsafe { ng.as_host_slice::<i32>()[0] };
+                let (da, dp) = (bits_eq(&a1, &a2, n_act), bits_eq(&p1, &p2, n_part));
+                println!("moe {fmt} hidden={hidden} inter={inter} M={m} groups={nu}: differing bytes act={da} part={dp}");
+                assert_eq!((da, dp), (0, 0), "{fmt} M={m} hidden={hidden}");
+            }
+        }
+    }
+
+    // ---- attn_res + RMSNorm ----
+    let h = 2304usize;
+    let mut srcs = Vec::new();
+    for i in 0..16 {
+        let mut b = alloc(8 * h * 2);
+        fill_bf16(&mut b, 8 * h, 200 + i);
+        srcs.push(b);
+    }
+    let mut addend = alloc(8 * h * 2);
+    fill_bf16(&mut addend, 8 * h, 3);
+    let mut queries = alloc(3 * h * 4);
+    let mut gammas = Vec::new();
+    unsafe {
+        for v in queries.as_host_slice_mut::<f32>()[..3 * h].iter_mut() {
+            *v = ((next() & 0xFFFF) as f32 / 65536.0 - 0.5) * 0.05;
+        }
+    }
+    for i in 0..3 {
+        let mut g = alloc(h * 2);
+        fill_bf16(&mut g, h, 50 + i);
+        gammas.push(g);
+    }
+    let (o1, o2) = (alloc(3 * 8 * h * 4), alloc(3 * 8 * h * 4));
+    let n1: Vec<DeviceBuffer> = (0..3).map(|_| alloc(8 * h * 2)).collect();
+    let n2: Vec<DeviceBuffer> = (0..3).map(|_| alloc(8 * h * 2)).collect();
+    for m in [1usize, 5, 8] {
+        for (ns, nq, add, norm_vals, gamma) in
+            [(2usize, 1usize, false, 1, true), (6, 1, true, 1, true), (6, 3, false, 1, true), (10, 3, true, 0, false), (16, 1, false, 1, true)]
+        {
+            let mut src = AttnResSources { ptrs: [0; 16] };
+            for i in 0..ns {
+                src.ptrs[i] = d(&srcs[i]);
+            }
+            let pa = if add { d(&addend) } else { 0 };
+            let mut tg = [AttnResNormTargets::default(), AttnResNormTargets::default()];
+            for q in 0..nq {
+                for (j, outs) in [&n1, &n2].into_iter().enumerate() {
+                    tg[j].w[q] = if gamma { d(&gammas[q]) } else { 0 };
+                    tg[j].out[q] = d(&outs[q]);
+                }
+            }
+            for (j, (v2, out)) in [(false, &o1), (true, &o2)].into_iter().enumerate() {
+                k.set_verify_v2(v2);
+                k.attn_res_norm_batch(&s, src, ns as i32, pa, d(&queries), nq as i32, m as i32, h as i32, norm_vals, 1e-6, d(out), tg[j], 1e-6).unwrap();
+            }
+            k.set_verify_v2(true);
+            s.synchronize().unwrap();
+            let df = bits_eq(&o1, &o2, nq * m * h * 4);
+            let dn: usize = (0..nq).map(|q| bits_eq(&n1[q], &n2[q], m * h * 2)).sum();
+            println!("attn_res_norm M={m} sources={ns} queries={nq} add={add}: differing bytes f32={df} bf16={dn}");
+            assert_eq!((df, dn), (0, 0), "attn_res_norm M={m} sources={ns} queries={nq}");
+        }
     }
 }

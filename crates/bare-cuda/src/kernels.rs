@@ -14,6 +14,17 @@ pub struct AttnResSources {
     pub ptrs: [u64; 16],
 }
 
+/// RMSNorm epilogue of [`InklingKernels::attn_res_norm_batch`]: for query slot `q`,
+/// `out[q]` (BF16 `[m_tokens, hidden]`) receives `rms_norm(attn_res_out[q]) * w[q]`
+/// exactly as `rms_norm_f32_to_bf16` would. `out[q] == 0` skips the slot; `w[q] == 0`
+/// means no gamma.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct AttnResNormTargets {
+    pub w: [u64; 3],
+    pub out: [u64; 3],
+}
+
 pub const GEMM_MAX_SEGS: usize = 8;
 
 /// Up to [`GEMM_MAX_SEGS`] independent projections concatenated into a single
@@ -165,6 +176,16 @@ pub struct InklingKernels {
     moe_nvfp4_w2_grouped: *mut c_void,
     moe_mxfp8_w13_grouped: *mut c_void,
     moe_mxfp8_w2_grouped: *mut c_void,
+    // Verify-batch (M <= 8) v2 kernels: persistent, bit-identical to the v1 kernels above.
+    moe_nvfp4_w13_grouped_v2: *mut c_void,
+    moe_nvfp4_w2_grouped_v2: *mut c_void,
+    moe_mxfp8_w13_grouped_v2: *mut c_void,
+    moe_mxfp8_w2_grouped_v2: *mut c_void,
+    attn_res_norm_batch: *mut c_void,
+    sm_count: u32,
+    /// Verify-batch v2 kernels on (default). Off runs the v1 kernels they reproduce bit for
+    /// bit (A/B tests and benchmarks).
+    verify_v2: AtomicBool,
     linear_seg_bf16: [*mut c_void; 3],
     linear_seg_bf16_m: [*mut c_void; 5],
     linear_seg_f32: [*mut c_void; 3],
@@ -190,8 +211,38 @@ pub const DEFAULT_DYN_SMEM_LIMIT: usize = 48 * 1024;
 
 extern "C" {
     fn cuFuncSetAttribute(hfunc: *mut c_void, attrib: std::ffi::c_int, value: std::ffi::c_int) -> crate::ffi::CUresult;
+    fn cuCtxGetDevice(device: *mut crate::ffi::CUdevice) -> crate::ffi::CUresult;
 }
 const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: std::ffi::c_int = 8;
+const CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: std::ffi::c_int = 9;
+
+/// Asks for the smallest shared-memory carveout `func` can run with, leaving the rest of
+/// the SM's unified L1 / shared storage to L1. (attn_res_norm_batch_f32 re-reads its
+/// sources three times; with the default occupancy-driven carveout its ~13 KiB of static
+/// shared memory shrank L1 enough to double its run time.)
+fn prefer_l1(func: *mut c_void, op: &'static str) -> Result<(), CudaError> {
+    let code = unsafe { cuFuncSetAttribute(func, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 0) };
+    if code == crate::ffi::CUDA_SUCCESS {
+        Ok(())
+    } else {
+        Err(CudaError { code, name: format!("CUresult({code})"), message: String::from("cuFuncSetAttribute failed"), op })
+    }
+}
+
+/// Multiprocessor count of the current context's device (persistent-kernel grid size).
+fn current_sm_count() -> Result<u32, CudaError> {
+    let mut dev: crate::ffi::CUdevice = 0;
+    let mut n: std::ffi::c_int = 0;
+    let code = unsafe { cuCtxGetDevice(&mut dev) };
+    if code != crate::ffi::CUDA_SUCCESS {
+        return Err(CudaError { code, name: format!("CUresult({code})"), message: String::from("cuCtxGetDevice failed"), op: "cuCtxGetDevice" });
+    }
+    let code = unsafe { crate::ffi::cuDeviceGetAttribute(&mut n, crate::ffi::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) };
+    if code != crate::ffi::CUDA_SUCCESS || n <= 0 {
+        return Err(CudaError { code, name: format!("CUresult({code})"), message: String::from("cuDeviceGetAttribute failed"), op: "cuDeviceGetAttribute" });
+    }
+    Ok(n as u32)
+}
 
 /// Opts `func` in to `bytes` of dynamic shared memory (needed above 48 KiB).
 fn set_max_dyn_smem(func: *mut c_void, bytes: usize, op: &'static str) -> Result<(), CudaError> {
@@ -209,6 +260,15 @@ const PM_LIN_SMEM: usize = 4 * (128 + 128) * 32 * 2;
 const PM_MOE_ROWS: u32 = 128;
 /// Batches up to this size are speculative verify / decode; larger ones are prefill.
 const MAX_VERIFY_ROWS: i32 = 8;
+// Persistent verify-batch MoE kernels (inkling2.cu, *_grouped_*_v2): CTAs per SM and the
+// largest reduction lengths their per-row register tiles cover.
+const DV_W13_CTAS_PER_SM: u32 = 1;
+const DV_W2NV_CTAS_PER_SM: u32 = 4;
+const DV_W2MX_CTAS_PER_SM: u32 = 2;
+const DV_MAX_W13_K: i32 = 3072;
+const DV_MAX_W2_K: i32 = 1280;
+/// Largest hidden size of attn_res_norm_batch_f32 (its static row buffer).
+const ARN_MAX_HIDDEN: i32 = 3072;
 const PM_ATTN_SMEM: usize = (2 * 64 * 128 + 16 * 152 + 4 * 16 * 88) * 2;
 const PM_MOE_NVFP4_SMEM: usize = 3 * (64 * 64 * 2 + 128 * 32 + 128 * 4);
 /// Largest reduction length the MXFP8 MoE kernels accept (their block scales live in shared memory).
@@ -269,6 +329,7 @@ impl InklingKernels {
         for name in ["moe_mxfp8_w13_mma", "moe_mxfp8_w2_mma"] {
             set_max_dyn_smem(get_mma(name)?, pm_moe_mxfp8_smem(PM_MOE_MXFP8_MAX_K), "moe_mxfp8_mma")?;
         }
+        prefer_l1(get("attn_res_norm_batch_f32")?, "attn_res_norm_batch_f32")?;
         Ok(Self {
             copy_bf16_vec: get("copy_bf16_vec")?,
             embed_lookup: get("embed_lookup_bf16")?,
@@ -354,6 +415,13 @@ impl InklingKernels {
             moe_nvfp4_w2_grouped: get("moe_nvfp4_w2_grouped_f32")?,
             moe_mxfp8_w13_grouped: get("moe_mxfp8_w13_grouped_bf16")?,
             moe_mxfp8_w2_grouped: get("moe_mxfp8_w2_grouped_f32")?,
+            moe_nvfp4_w13_grouped_v2: get("moe_nvfp4_w13_grouped_bf16_v2")?,
+            moe_nvfp4_w2_grouped_v2: get("moe_nvfp4_w2_grouped_f32_v2")?,
+            moe_mxfp8_w13_grouped_v2: get("moe_mxfp8_w13_grouped_bf16_v2")?,
+            moe_mxfp8_w2_grouped_v2: get("moe_mxfp8_w2_grouped_f32_v2")?,
+            attn_res_norm_batch: get("attn_res_norm_batch_f32")?,
+            sm_count: current_sm_count()?,
+            verify_v2: AtomicBool::new(true),
             linear_seg_bf16: [
                 get("linear_seg_bf16_m8")?,
                 get("linear_seg_bf16_m8_r4")?,
@@ -1048,7 +1116,103 @@ impl InklingKernels {
         {
             return launch_raw(self.attn_res_prefill, (m_tokens as u32, 1, 1), ((hidden / 8) as u32, 1, 1), stream, &mut p);
         }
+        if self.arn_fits(m_tokens, n_sources, n_queries, hidden) {
+            return self.attn_res_norm_batch(
+                stream,
+                sources,
+                n_sources,
+                partial_addend,
+                queries_scaled,
+                n_queries,
+                m_tokens,
+                hidden,
+                normalize_values,
+                eps,
+                out,
+                AttnResNormTargets::default(),
+                eps,
+            );
+        }
         launch_raw(self.attn_res_batch, (m_tokens as u32, 1, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    /// Shapes `attn_res_norm_batch_f32` covers (verify batches of Inkling-sized models).
+    fn arn_fits(&self, m_tokens: i32, n_sources: i32, n_queries: i32, hidden: i32) -> bool {
+        self.verify_v2()
+            && (1..=MAX_VERIFY_ROWS).contains(&m_tokens)
+            && (1..=16).contains(&n_sources)
+            && (1..=3).contains(&n_queries)
+            && hidden > 0
+            && hidden <= ARN_MAX_HIDDEN
+    }
+
+    /// `attn_res_batch` followed by `rms_norm_f32_to_bf16` on the query slots named in
+    /// `norms`, bit-identical to issuing those launches separately. Verify batches
+    /// (M <= 8) run one fused kernel with a CTA per (token, query slot); other shapes
+    /// fall back to the separate kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_res_norm_batch(
+        &self,
+        stream: &CudaStream,
+        mut sources: AttnResSources,
+        mut n_sources: i32,
+        mut partial_addend: u64,
+        mut queries_scaled: u64,
+        n_queries: i32,
+        mut m_tokens: i32,
+        mut hidden: i32,
+        mut normalize_values: i32,
+        mut eps: f32,
+        mut out: u64,
+        mut norms: AttnResNormTargets,
+        mut norm_eps: f32,
+    ) -> Result<(), CudaError> {
+        if !self.arn_fits(m_tokens, n_sources, n_queries, hidden) {
+            self.attn_res_batch(
+                stream,
+                sources,
+                n_sources,
+                partial_addend,
+                queries_scaled,
+                n_queries,
+                m_tokens,
+                hidden,
+                normalize_values,
+                eps,
+                out,
+            )?;
+            let slot_bytes = m_tokens.max(0) as u64 * hidden.max(0) as u64 * 4;
+            for q in 0..(n_queries.clamp(0, 3) as usize) {
+                if norms.out[q] != 0 {
+                    self.rms_norm_f32_to_bf16(
+                        stream,
+                        m_tokens as u32,
+                        out + q as u64 * slot_bytes,
+                        norms.w[q],
+                        hidden,
+                        norm_eps,
+                        norms.out[q],
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        let mut nq = n_queries;
+        let mut p = [
+            &mut sources as *mut _ as *mut c_void,
+            &mut n_sources as *mut _ as *mut c_void,
+            &mut partial_addend as *mut _ as *mut c_void,
+            &mut queries_scaled as *mut _ as *mut c_void,
+            &mut nq as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut hidden as *mut _ as *mut c_void,
+            &mut normalize_values as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut norms as *mut _ as *mut c_void,
+            &mut norm_eps as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.attn_res_norm_batch, (m_tokens as u32, n_queries as u32, 1), (256, 1, 1), stream, &mut p)
     }
 
     pub fn controller_mix_batch(
@@ -1944,6 +2108,16 @@ impl InklingKernels {
     }
 
     /// Whether batched prefill uses tensor-core kernels (see `mma_prefill`).
+    /// Selects the verify-batch (M <= 8) v2 kernels (persistent grouped MoE, fused
+    /// attn_res + RMSNorm) or the v1 kernels; both produce identical bits.
+    pub fn set_verify_v2(&self, on: bool) {
+        self.verify_v2.store(on, Ordering::Relaxed);
+    }
+
+    pub fn verify_v2(&self) -> bool {
+        self.verify_v2.load(Ordering::Relaxed)
+    }
+
     pub fn mma_prefill(&self) -> bool {
         self.mma_prefill.load(Ordering::Relaxed)
     }
@@ -2326,12 +2500,16 @@ impl InklingKernels {
         ];
         // `stage`: batched-prefill kernel sharing the group's input rows through
         // shared memory (8 * hidden * 2 bytes); identical results.
-        let (func, smem) = if stage {
-            (self.moe_nvfp4_w13_grouped_prefill, Self::moe_stage_bytes(hidden)?)
-        } else {
-            (self.moe_nvfp4_w13_grouped, 0)
-        };
-        launch_raw_smem(func, (grid_x, max_groups, 1), (256, 1, 1), smem, stream, &mut p)
+        if stage {
+            let smem = Self::moe_stage_bytes(hidden)?;
+            return launch_raw_smem(self.moe_nvfp4_w13_grouped_prefill, (grid_x, max_groups, 1), (256, 1, 1), smem, stream, &mut p);
+        }
+        if self.verify_v2() && hidden % 32 == 0 && hidden <= DV_MAX_W13_K {
+            // Persistent v2 (bit-identical): walks *num_unique groups, no dead CTAs.
+            let grid = self.sm_count * DV_W13_CTAS_PER_SM;
+            return launch_raw(self.moe_nvfp4_w13_grouped_v2, (grid, 1, 1), (256, 1, 1), stream, &mut p);
+        }
+        launch_raw(self.moe_nvfp4_w13_grouped, (grid_x, max_groups, 1), (256, 1, 1), stream, &mut p)
     }
 
     pub fn moe_nvfp4_w2_grouped(
@@ -2367,12 +2545,15 @@ impl InklingKernels {
             &mut inter as *mut _ as *mut c_void,
             &mut out_f32 as *mut _ as *mut c_void,
         ];
-        let (func, smem) = if stage {
-            (self.moe_nvfp4_w2_grouped_prefill, Self::moe_stage_bytes(inter)?)
-        } else {
-            (self.moe_nvfp4_w2_grouped, 0)
-        };
-        launch_raw_smem(func, (grid_x, max_groups, 1), (128, 1, 1), smem, stream, &mut p)
+        if stage {
+            let smem = Self::moe_stage_bytes(inter)?;
+            return launch_raw_smem(self.moe_nvfp4_w2_grouped_prefill, (grid_x, max_groups, 1), (128, 1, 1), smem, stream, &mut p);
+        }
+        if self.verify_v2() && hidden % 4 == 0 && inter % 32 == 0 && inter <= DV_MAX_W2_K {
+            let grid = self.sm_count * DV_W2NV_CTAS_PER_SM;
+            return launch_raw(self.moe_nvfp4_w2_grouped_v2, (grid, 1, 1), (128, 1, 1), stream, &mut p);
+        }
+        launch_raw(self.moe_nvfp4_w2_grouped, (grid_x, max_groups, 1), (128, 1, 1), stream, &mut p)
     }
 
     pub fn moe_mxfp8_w13_grouped(
@@ -2409,6 +2590,10 @@ impl InklingKernels {
             &mut up_cap as *mut _ as *mut c_void,
             &mut act_out as *mut _ as *mut c_void,
         ];
+        if self.verify_v2() && hidden % 32 == 0 && hidden <= DV_MAX_W13_K {
+            let grid = self.sm_count * DV_W13_CTAS_PER_SM;
+            return launch_raw(self.moe_mxfp8_w13_grouped_v2, (grid, 1, 1), (256, 1, 1), stream, &mut p);
+        }
         launch_raw(
             self.moe_mxfp8_w13_grouped,
             (grid_x, max_groups, 1),
@@ -2446,6 +2631,10 @@ impl InklingKernels {
             &mut inter as *mut _ as *mut c_void,
             &mut out_f32 as *mut _ as *mut c_void,
         ];
+        if self.verify_v2() && hidden % 4 == 0 && inter % 32 == 0 && inter <= DV_MAX_W2_K {
+            let grid = self.sm_count * DV_W2MX_CTAS_PER_SM;
+            return launch_raw(self.moe_mxfp8_w2_grouped_v2, (grid, 1, 1), (128, 1, 1), stream, &mut p);
+        }
         launch_raw(
             self.moe_mxfp8_w2_grouped,
             (grid_x, max_groups, 1),
