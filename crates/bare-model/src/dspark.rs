@@ -1132,6 +1132,7 @@ pub fn generate_speculative_multimodal_stream(
     let mut commit_ms = 0.0;
     // Capture every verify graph this run can use before timing starts (no kernels execute).
     engine.prewarm_verify_graphs(kctl.possible_ks().into_iter().map(|k| k + 1))?;
+    dspark.prewarm_draft_graphs(engine, kctl.possible_ks())?;
     let mut sum_k = 0usize;
     let t_dec = Instant::now();
 
@@ -1189,7 +1190,7 @@ pub fn generate_speculative_multimodal_stream(
         let t2 = Instant::now();
         engine.commit_verified(accepted_in_step)?;
         engine.record_committed_tokens(&draft[..accepted_in_step], false);
-        dspark.commit_context(engine, taps, base_pos, accepted_in_step)?;
+        dspark.commit_decode_context(engine, taps, base_pos, accepted_in_step, hit_eos)?;
         commit_ms += t2.elapsed().as_secs_f64() * 1000.0;
 
         let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
@@ -1344,6 +1345,7 @@ pub fn generate_speculative_sampled_stream(
     let mut commit_ms = 0.0;
     // Capture every verify graph this run can use before timing starts (no kernels execute).
     engine.prewarm_verify_graphs(kctl.possible_ks().into_iter().map(|k| k + 1))?;
+    dspark.prewarm_draft_graphs(engine, kctl.possible_ks())?;
     let mut sum_k = 0usize;
     let t_dec = Instant::now();
 
@@ -1424,7 +1426,7 @@ pub fn generate_speculative_sampled_stream(
         let t2 = Instant::now();
         engine.commit_verified(accepted_in_step)?;
         engine.record_committed_tokens(&draft[..accepted_in_step], false);
-        dspark.commit_context(engine, taps, base_pos, accepted_in_step)?;
+        dspark.commit_decode_context(engine, taps, base_pos, accepted_in_step, hit_eos)?;
         commit_ms += t2.elapsed().as_secs_f64() * 1000.0;
 
         let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;

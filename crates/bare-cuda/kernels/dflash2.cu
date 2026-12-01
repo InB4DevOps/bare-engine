@@ -318,3 +318,170 @@ extern "C" __global__ void dflash2_mask_embed_fill_bf16(
     int32_t tok = (b == 0) ? anchor_token : mask_token;
     out[(size_t)b * (size_t)D + d] = embed_table[(size_t)tok * (size_t)D + d];
 }
+
+// Keep arithmetic and launch geometry in sync with the DSpark references.
+extern "C" __global__ void dflash2_rope_neox_posptr_bf16(
+    uint16_t* __restrict__ x,
+    const int* __restrict__ position,
+    int m_tokens,
+    int n_heads,
+    int head_dim,
+    float rope_theta
+) {
+    int base_pos = *position;
+    int half = head_dim >> 1;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = m_tokens * n_heads * half;
+    if (idx >= total) return;
+
+    int t = idx / (n_heads * half);
+    int rem = idx % (n_heads * half);
+    int h = rem / half;
+    int d = rem % half;
+
+    float pos = (float)(base_pos + t);
+    float freq = powf(rope_theta, -2.0f * (float)d / (float)head_dim);
+    float angle = pos * freq;
+    float c, s;
+    sincosf(angle, &s, &c);
+
+    uint16_t* xh = x + ((size_t)t * n_heads + h) * head_dim;
+    float x0 = bf16_to_f32(xh[d]);
+    float x1 = bf16_to_f32(xh[d + half]);
+    xh[d]        = f32_to_bf16(x0 * c - x1 * s);
+    xh[d + half] = f32_to_bf16(x1 * c + x0 * s);
+}
+
+extern "C" __global__ void dflash2_attn_flash_splitk_posptr_bf16(
+    const uint16_t* __restrict__ q,
+    const uint16_t* __restrict__ k_ctx,
+    const uint16_t* __restrict__ v_ctx,
+    const uint16_t* __restrict__ k_blk,
+    const uint16_t* __restrict__ v_blk,
+    const int* __restrict__ position,
+    int blk_len,
+    int num_q_heads,
+    int num_kv_heads,
+    int window_size,
+    int num_splits,
+    float attn_scale,
+    float* __restrict__ part_out,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l
+) {
+    int ctx_len = *position;
+    int kv_h = blockIdx.x;
+    int split = blockIdx.y;
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int G = num_q_heads / num_kv_heads;
+    int g = warp_id % G;
+    int t_tok = warp_id / G;
+    if (t_tok >= blk_len) return;
+    int h = kv_h * G + g;
+    int kv_dim = num_kv_heads * 128;
+
+    const uint2* qh2 = reinterpret_cast<const uint2*>(
+        q + ((size_t)t_tok * num_q_heads + h) * 128);
+    uint2 qv = __ldg(&qh2[lane]);
+    const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
+    float2 q0 = __bfloat1622float2(qp[0]);
+    float2 q1 = __bfloat1622float2(qp[1]);
+    float q_reg[4] = {
+        q0.x * attn_scale, q0.y * attn_scale,
+        q1.x * attn_scale, q1.y * attn_scale
+    };
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    int ctx_start = (window_size > 0 && ctx_len > window_size) ? (ctx_len - window_size) : 0;
+    int ctx_count = ctx_len - ctx_start;
+    int total_kv = ctx_count + blk_len;
+    int chunk = (total_kv + num_splits - 1) / num_splits;
+    int t_begin = split * chunk;
+    int t_end = min(total_kv, t_begin + chunk);
+
+    float m = -1e30f;
+    float l = 0.0f;
+
+    __shared__ uint4 smem_k[16][16];
+    __shared__ uint4 smem_v[16][16];
+
+    for (int t_tile = t_begin; t_tile < t_end; t_tile += 16) {
+        int tile_len = min(16, t_end - t_tile);
+        int total_vec = tile_len * 16;
+        for (int idx = threadIdx.x; idx < 2 * total_vec; idx += blockDim.x) {
+            bool is_v = idx >= total_vec;
+            int idx2 = is_v ? (idx - total_vec) : idx;
+            int ti = idx2 >> 4;
+            int vi = idx2 & 15;
+            int kv_idx = t_tile + ti;
+            const uint16_t* base_ptr;
+            if (kv_idx < ctx_count) {
+                int t = ctx_start + kv_idx;
+                base_ptr = (is_v ? v_ctx : k_ctx) + (size_t)t * kv_dim + kv_h * 128;
+            } else {
+                int b = kv_idx - ctx_count;
+                base_ptr = (is_v ? v_blk : k_blk) + (size_t)b * kv_dim + kv_h * 128;
+            }
+            uint4 val = __ldg(reinterpret_cast<const uint4*>(base_ptr) + vi);
+            if (is_v) smem_v[ti][vi] = val;
+            else smem_k[ti][vi] = val;
+        }
+        __syncthreads();
+
+        for (int ti = 0; ti < tile_len; ++ti) {
+            const uint2* sm_k2 = reinterpret_cast<const uint2*>(smem_k[ti]);
+            uint2 kv = sm_k2[lane];
+            const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
+            float2 k0 = __bfloat1622float2(kp[0]);
+            float2 k1 = __bfloat1622float2(kp[1]);
+            float dot = q_reg[0] * k0.x + q_reg[1] * k0.y + q_reg[2] * k1.x + q_reg[3] * k1.y;
+            float score = __shfl_sync(0xFFFFFFFFu, warp_reduce_sum(dot), 0);
+            float m_new = fmaxf(m, score);
+            float alpha = (l > 0.0f) ? __expf(m - m_new) : 0.0f;
+            float p = __expf(score - m_new);
+            l = l * alpha + p;
+            m = m_new;
+            const uint2* sm_v2 = reinterpret_cast<const uint2*>(smem_v[ti]);
+            uint2 vv = sm_v2[lane];
+            const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vv);
+            float2 v0 = __bfloat1622float2(vp[0]);
+            float2 v1 = __bfloat1622float2(vp[1]);
+            acc[0] = acc[0] * alpha + p * v0.x;
+            acc[1] = acc[1] * alpha + p * v0.y;
+            acc[2] = acc[2] * alpha + p * v1.x;
+            acc[3] = acc[3] * alpha + p * v1.y;
+        }
+        __syncthreads();
+    }
+
+    size_t part_idx = ((size_t)t_tok * num_q_heads + h) * num_splits + split;
+    float4* po = reinterpret_cast<float4*>(part_out + part_idx * 128);
+    po[lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    if (lane == 0) {
+        part_m[part_idx] = m;
+        part_l[part_idx] = l;
+    }
+}
+
+// Launch-time position keeps context writes stream ordered without a host buffer.
+extern "C" __global__ void dflash2_write_context_kv_bf16(
+    const uint16_t* __restrict__ k,
+    const uint16_t* __restrict__ v,
+    uint16_t* __restrict__ k_cache,
+    uint16_t* __restrict__ v_cache,
+    int base_pos,
+    int m_tokens,
+    int kv_dim,
+    int kv_cap
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kv_dim) return;
+    int t = blockIdx.y;
+    if (t >= m_tokens) return;
+    int slot = (base_pos + t) % kv_cap;
+    size_t dst = (size_t)slot * kv_dim + i;
+    size_t src = (size_t)t * kv_dim + i;
+    k_cache[dst] = k[src];
+    v_cache[dst] = v[src];
+}

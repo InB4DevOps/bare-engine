@@ -11,6 +11,9 @@ pub struct Dflash2Kernels {
     topk16_stage2: *mut c_void,
     select_step: *mut c_void,
     mask_embed_fill: *mut c_void,
+    rope_neox_posptr: *mut c_void,
+    attn_flash_splitk_posptr: *mut c_void,
+    write_context_kv: *mut c_void,
 }
 
 unsafe impl Send for Dflash2Kernels {}
@@ -60,6 +63,9 @@ impl Dflash2Kernels {
             topk16_stage2: get("dflash2_topk16_stage2_f32")?,
             select_step: get("dflash2_select_step_f32")?,
             mask_embed_fill: get("dflash2_mask_embed_fill_bf16")?,
+            rope_neox_posptr: get("dflash2_rope_neox_posptr_bf16")?,
+            attn_flash_splitk_posptr: get("dflash2_attn_flash_splitk_posptr_bf16")?,
+            write_context_kv: get("dflash2_write_context_kv_bf16")?,
             _module: module,
         })
     }
@@ -198,6 +204,113 @@ impl Dflash2Kernels {
             &mut d as *mut _ as *mut c_void,
         ];
         launch_raw(self.mask_embed_fill, (gx, b as u32, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    pub fn rope_neox_posptr(
+        &self,
+        stream: &CudaStream,
+        mut x: u64,
+        mut base_pos: u64,
+        mut m_tokens: i32,
+        mut n_heads: i32,
+        mut head_dim: i32,
+        mut rope_theta: f32,
+    ) -> Result<(), CudaError> {
+        let total = (m_tokens * n_heads * (head_dim / 2)) as u32;
+        let mut p = [
+            &mut x as *mut _ as *mut c_void,
+            &mut base_pos as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut n_heads as *mut _ as *mut c_void,
+            &mut head_dim as *mut _ as *mut c_void,
+            &mut rope_theta as *mut _ as *mut c_void,
+        ];
+        launch_raw(
+            self.rope_neox_posptr,
+            (total.div_ceil(256), 1, 1),
+            (256, 1, 1),
+            stream,
+            &mut p,
+        )
+    }
+
+    pub fn attn_flash_splitk_posptr(
+        &self,
+        stream: &CudaStream,
+        mut q: u64,
+        mut k_ctx: u64,
+        mut v_ctx: u64,
+        mut k_blk: u64,
+        mut v_blk: u64,
+        mut ctx_len: u64,
+        mut blk_len: i32,
+        mut num_q_heads: i32,
+        mut num_kv_heads: i32,
+        mut window_size: i32,
+        mut num_splits: i32,
+        mut attn_scale: f32,
+        mut part_out: u64,
+        mut part_m: u64,
+        mut part_l: u64,
+    ) -> Result<(), CudaError> {
+        let g = num_q_heads / num_kv_heads;
+        let threads = (32 * g * blk_len) as u32;
+        let mut p = [
+            &mut q as *mut _ as *mut c_void,
+            &mut k_ctx as *mut _ as *mut c_void,
+            &mut v_ctx as *mut _ as *mut c_void,
+            &mut k_blk as *mut _ as *mut c_void,
+            &mut v_blk as *mut _ as *mut c_void,
+            &mut ctx_len as *mut _ as *mut c_void,
+            &mut blk_len as *mut _ as *mut c_void,
+            &mut num_q_heads as *mut _ as *mut c_void,
+            &mut num_kv_heads as *mut _ as *mut c_void,
+            &mut window_size as *mut _ as *mut c_void,
+            &mut num_splits as *mut _ as *mut c_void,
+            &mut attn_scale as *mut _ as *mut c_void,
+            &mut part_out as *mut _ as *mut c_void,
+            &mut part_m as *mut _ as *mut c_void,
+            &mut part_l as *mut _ as *mut c_void,
+        ];
+        launch_raw(
+            self.attn_flash_splitk_posptr,
+            (num_kv_heads as u32, num_splits as u32, 1),
+            (threads, 1, 1),
+            stream,
+            &mut p,
+        )
+    }
+
+    pub fn write_context_kv(
+        &self,
+        stream: &CudaStream,
+        mut k: u64,
+        mut v: u64,
+        mut k_cache: u64,
+        mut v_cache: u64,
+        mut base_pos: i32,
+        mut m_tokens: i32,
+        mut kv_dim: i32,
+        mut kv_cap: i32,
+    ) -> Result<(), CudaError> {
+        let grid_x = (kv_dim as u32).div_ceil(256);
+        let mut p = [
+            &mut k as *mut _ as *mut c_void,
+            &mut v as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut base_pos as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut kv_dim as *mut _ as *mut c_void,
+            &mut kv_cap as *mut _ as *mut c_void,
+        ];
+        launch_raw(
+            self.write_context_kv,
+            (grid_x, m_tokens as u32, 1),
+            (256, 1, 1),
+            stream,
+            &mut p,
+        )
     }
 }
 
@@ -441,6 +554,68 @@ mod tests {
             }
             assert_eq!(gpu_tokens[p + 1], best_id, "step {p}");
             prev = best_id;
+        }
+    }
+
+    #[test]
+    fn dflash2_position_graph_replays_with_bit_exact_rope_and_attention() {
+        let dev = CudaDevice::get(0).unwrap();
+        let _ctx = CudaContext::primary(&dev).unwrap();
+        let stream = CudaStream::new().unwrap();
+        let position_kernels = Dflash2Kernels::load().unwrap();
+        let reference = crate::dspark_kernels::DsparkKernels::load().unwrap();
+        let (blk, q_heads, kv_heads, dim, splits, window) = (4, 4, 2, 128, 8, 33);
+        let q_len = (blk * q_heads * dim) as usize;
+        let ctx_len = (57 * kv_heads * dim) as usize;
+        let block_len = (blk * kv_heads * dim) as usize;
+        let sequence = |n, salt| (0..n).map(|i| {
+            f32_to_bf16((((i * 131 + salt) % 127) as f32 - 63.0) / 131.0)
+        }).collect::<Vec<_>>();
+        let q_bits = sequence(q_len, 1);
+        let q = upload(&stream, &q_bits);
+        let reference_q = upload(&stream, &q_bits);
+        let k = upload(&stream, &sequence(ctx_len, 5));
+        let v = upload(&stream, &sequence(ctx_len, 17));
+        let bk = upload(&stream, &sequence(block_len, 27));
+        let bv = upload(&stream, &sequence(block_len, 36));
+        let mut pos = DeviceBuffer::alloc_managed(4).unwrap();
+        let rows = (blk * q_heads * splits) as usize;
+        let sizes = [rows * dim as usize, rows, rows];
+        let partials = || sizes.map(|len| DeviceBuffer::alloc(len * 4).unwrap());
+        let got = partials();
+        let want = partials();
+        let scale = (dim as f32).powf(-0.5);
+
+        let graph = crate::CudaGraphExec::capture(&stream, || {
+            position_kernels.rope_neox_posptr(
+                &stream, q.as_device_ptr(), pos.as_device_ptr(), blk, q_heads, dim, 10000.0,
+            )?;
+            position_kernels.attn_flash_splitk_posptr(
+                &stream, q.as_device_ptr(), k.as_device_ptr(), v.as_device_ptr(),
+                bk.as_device_ptr(), bv.as_device_ptr(), pos.as_device_ptr(),
+                blk, q_heads, kv_heads, window, splits, scale,
+                got[0].as_device_ptr(), got[1].as_device_ptr(), got[2].as_device_ptr(),
+            )
+        }).unwrap();
+        let q_bytes = unsafe { std::slice::from_raw_parts(q_bits.as_ptr().cast::<u8>(), q_len * 2) };
+        let (mut q, mut reference_q) = (q, reference_q);
+        for position in [0, 11, 57] {
+            q.copy_from_host(q_bytes, &stream).unwrap();
+            reference_q.copy_from_host(q_bytes, &stream).unwrap();
+            unsafe { pos.as_host_slice_mut::<i32>()[0] = position };
+            graph.launch(&stream).unwrap();
+            reference.rope_neox(
+                &stream, reference_q.as_device_ptr(), position, blk, q_heads, dim, 10000.0,
+            ).unwrap();
+            reference.dspark_attn_flash_splitk(
+                &stream, reference_q.as_device_ptr(), k.as_device_ptr(), v.as_device_ptr(),
+                bk.as_device_ptr(), bv.as_device_ptr(), position, blk, q_heads, kv_heads, window,
+                splits, scale, want[0].as_device_ptr(), want[1].as_device_ptr(), want[2].as_device_ptr(),
+            ).unwrap();
+            assert_eq!(download::<u16>(&stream, &q, q_len), download::<u16>(&stream, &reference_q, q_len));
+            for i in 0..sizes.len() {
+                assert_eq!(download::<u32>(&stream, &got[i], sizes[i]), download::<u32>(&stream, &want[i], sizes[i]));
+            }
         }
     }
 }

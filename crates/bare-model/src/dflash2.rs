@@ -4,7 +4,7 @@ use std::path::Path;
 
 use bare_cuda::dflash2_kernels::Dflash2Kernels;
 use bare_cuda::dspark_kernels::DsparkKernels;
-use bare_cuda::DeviceBuffer;
+use bare_cuda::{CudaError, CudaGraphExec, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::mem_guard::MemoryGuard;
 use serde::Deserialize;
@@ -130,6 +130,8 @@ pub struct Dflash2Snapshot {
 }
 
 pub struct DFlash2Engine {
+    // Destroy executable graphs before releasing their modules and buffers.
+    draft_graphs: [Option<CudaGraphExec>; 9],
     pub cfg: DFlash2Config,
     d2k: Dflash2Kernels,
     dk: DsparkKernels,
@@ -146,7 +148,7 @@ pub struct DFlash2Engine {
     mask_embed: u64,
     k_ctx_caches: Vec<u64>,
     v_ctx_caches: Vec<u64>,
-    anchor_tok_buf: DeviceBuffer,
+    pos_buf: DeviceBuffer,
     draft_toks_buf: DeviceBuffer,
     // Context commit scratch
     ctx_fc_out: u64,
@@ -242,6 +244,9 @@ impl DFlash2Engine {
     ) -> Result<Self, String> {
         engine.ctx().set_current().map_err(|e| e.to_string())?;
         let cfg = DFlash2Config::from_dir(dir)?;
+        if !(2..=8).contains(&cfg.block_size) {
+            return Err(format!("DFlash2 block_size must be in 2..=8, got {}", cfg.block_size));
+        }
         if cfg.selector_rank != 256 || cfg.selector_top_k != TOP_K {
             return Err(format!(
                 "DFlash2 expects selector_rank=256 and selector_top_k=16, got {} and {}",
@@ -407,11 +412,10 @@ impl DFlash2Engine {
         }
 
         let mask_embed = alloc(h * 2)?;
-        let mut anchor_tok_buf = DeviceBuffer::alloc_managed(4).map_err(|e| e.to_string())?;
+        let pos_buf = DeviceBuffer::alloc_managed(4).map_err(|e| e.to_string())?;
         let mut draft_toks_buf = DeviceBuffer::alloc_managed(blk * 4).map_err(|e| e.to_string())?;
         unsafe {
-            anchor_tok_buf.as_host_slice_mut::<i32>()[0] = cfg.mask_token_id as i32;
-            draft_toks_buf.as_host_slice_mut::<i32>().fill(0);
+            draft_toks_buf.as_host_slice_mut::<i32>()[0] = cfg.mask_token_id as i32;
         }
         // Precompute mask_embed using InklingEngine's embed + embed_norm convention.
         engine
@@ -420,7 +424,7 @@ impl DFlash2Engine {
                 engine.stream(),
                 engine.embed_ptr(),
                 engine.embed_norm_ptr(),
-                anchor_tok_buf.as_device_ptr(),
+                draft_toks_buf.as_device_ptr(),
                 h as i32,
                 engine.config().text_config.rms_norm_eps,
                 mask_embed,
@@ -461,6 +465,7 @@ impl DFlash2Engine {
         let sel_scores_f32 = alloc(m_draft * TOP_K * 4)?;
 
         Ok(Self {
+            draft_graphs: std::array::from_fn(|_| None),
             cfg,
             d2k,
             dk,
@@ -477,7 +482,7 @@ impl DFlash2Engine {
             mask_embed,
             k_ctx_caches,
             v_ctx_caches,
-            anchor_tok_buf,
+            pos_buf,
             draft_toks_buf,
             ctx_fc_out,
             ctx_k,
@@ -573,6 +578,17 @@ impl DFlash2Engine {
         if count == 0 {
             return Ok(());
         }
+        self.enqueue_context(engine, taps_bf16, start_pos, count)?;
+        engine.stream().synchronize().map_err(|e| e.to_string())
+    }
+
+    fn enqueue_context(
+        &self,
+        engine: &InklingEngine,
+        taps_bf16: u64,
+        start_pos: usize,
+        count: usize,
+    ) -> Result<(), String> {
         let stream = engine.stream();
         let ik = engine.inkling_kernels();
         let h = self.cfg.hidden_size as i32;
@@ -599,10 +615,6 @@ impl DFlash2Engine {
             )
             .map_err(|e| e.to_string())?;
 
-            unsafe {
-                self.anchor_tok_buf.as_host_slice_mut::<i32>()[0] = pos as i32;
-            }
-
             for (i, l) in self.layers.iter().enumerate() {
                 linear_ctx(engine, l.k_proj, self.ctx_fc_out, m, h, kv_dim, self.ctx_k)?;
                 linear_ctx(engine, l.v_proj, self.ctx_fc_out, m, h, kv_dim, self.ctx_v)?;
@@ -627,13 +639,13 @@ impl DFlash2Engine {
                         self.cfg.rope_theta,
                     )
                     .map_err(|e| e.to_string())?;
-                ik.kv_cache_write_batch(
+                self.d2k.write_context_kv(
                     stream,
                     self.ctx_k,
                     self.ctx_v,
                     self.k_ctx_caches[i],
                     self.v_ctx_caches[i],
-                    self.anchor_tok_buf.as_device_ptr(),
+                    pos as i32,
                     m,
                     kv_dim,
                     engine.max_seq_len as i32,
@@ -642,17 +654,14 @@ impl DFlash2Engine {
             }
 
             done += m_usize;
-            stream.synchronize().map_err(|e| e.to_string())?;
         }
 
         Ok(())
     }
 
     fn run_draft_block_backbone(
-        &mut self,
+        &self,
         engine: &InklingEngine,
-        anchor_tok: u32,
-        start_pos: usize,
         blk: usize,
     ) -> Result<(), String> {
         let stream = engine.stream();
@@ -670,14 +679,11 @@ impl DFlash2Engine {
         let attn_scale = (self.cfg.head_dim as f32).powf(-0.5);
         let win = self.cfg.sliding_window as i32;
 
-        unsafe {
-            self.anchor_tok_buf.as_host_slice_mut::<i32>()[0] = anchor_tok as i32;
-        }
         ik.embed_lookup(
             stream,
             engine.embed_ptr(),
             engine.embed_norm_ptr(),
-            self.anchor_tok_buf.as_device_ptr(),
+            self.draft_toks_buf.as_device_ptr(),
             h,
             eps,
             self.blk_hidden,
@@ -758,22 +764,22 @@ impl DFlash2Engine {
             )
             .map_err(|e| e.to_string())?;
 
-            self.dk
-                .rope_neox(
+            self.d2k
+                .rope_neox_posptr(
                     stream,
                     self.blk_q,
-                    start_pos as i32,
+                    self.pos_buf.as_device_ptr(),
                     m,
                     self.cfg.num_attention_heads as i32,
                     self.cfg.head_dim as i32,
                     self.cfg.rope_theta,
                 )
                 .map_err(|e| e.to_string())?;
-            self.dk
-                .rope_neox(
+            self.d2k
+                .rope_neox_posptr(
                     stream,
                     self.blk_k,
-                    start_pos as i32,
+                    self.pos_buf.as_device_ptr(),
                     m,
                     self.cfg.num_key_value_heads as i32,
                     self.cfg.head_dim as i32,
@@ -782,15 +788,15 @@ impl DFlash2Engine {
                 .map_err(|e| e.to_string())?;
 
             const NUM_SPLITS: i32 = 8;
-            self.dk
-                .dspark_attn_flash_splitk(
+            self.d2k
+                .attn_flash_splitk_posptr(
                     stream,
                     self.blk_q,
                     self.k_ctx_caches[i],
                     self.v_ctx_caches[i],
                     self.blk_k,
                     self.blk_v,
-                    start_pos as i32,
+                    self.pos_buf.as_device_ptr(),
                     m,
                     self.cfg.num_attention_heads as i32,
                     self.cfg.num_key_value_heads as i32,
@@ -969,6 +975,58 @@ impl DFlash2Engine {
             .map_err(|e| e.to_string())
     }
 
+    fn ensure_draft_graph(&mut self, engine: &InklingEngine, blk: usize) -> Result<(), String> {
+        if self.draft_graphs[blk].is_some() {
+            return Ok(());
+        }
+        let stream = engine.stream();
+        let mut launch_error = None;
+        let graph = CudaGraphExec::capture(stream, || {
+            if let Err(err) = self.run_draft_block_backbone(engine, blk) {
+                launch_error = Some(err);
+                return Err(CudaError {
+                    code: -1,
+                    name: "CAPTURE_ABORT".into(),
+                    message: "DFlash2 draft capture failed".into(),
+                    op: "run_draft_block_backbone",
+                });
+            }
+            self.d2k.select_step(
+                stream,
+                self.draft_toks_buf.as_device_ptr(),
+                self.sel_scores_f32,
+                self.topk_ids,
+                self.topk_vals,
+                self.h_proj_bf16,
+                self.pred_codebook,
+                self.succ_codebook,
+                self.cfg.final_logit_softcapping,
+                (blk - 1) as i32,
+            )
+        }).map_err(|e| launch_error.unwrap_or_else(|| e.to_string()))?;
+        self.draft_graphs[blk] = Some(graph);
+        Ok(())
+    }
+
+    fn launch_draft_graph(
+        &mut self,
+        engine: &InklingEngine,
+        anchor_tok: u32,
+        start_pos: usize,
+        blk: usize,
+    ) -> Result<(), String> {
+        self.ensure_draft_graph(engine, blk)?;
+        // Only the preceding draft graph touches these buffers, and it was
+        // synchronized before its tokens were read. Commits use value positions.
+        unsafe {
+            self.draft_toks_buf.as_host_slice_mut::<i32>()[0] = anchor_tok as i32;
+            self.pos_buf.as_host_slice_mut::<i32>()[0] = start_pos as i32;
+        }
+        let stream = engine.stream();
+        self.draft_graphs[blk].as_ref().unwrap().launch(stream).map_err(|e| e.to_string())?;
+        stream.synchronize().map_err(|e| e.to_string())
+    }
+
     pub fn draft_block(
         &mut self,
         engine: &InklingEngine,
@@ -978,27 +1036,8 @@ impl DFlash2Engine {
     ) -> Result<Vec<u32>, String> {
         let k_steps = draft_steps.clamp(1, self.cfg.block_size - 1);
         let blk = k_steps + 1;
-        self.run_draft_block_backbone(engine, anchor_tok, start_pos, blk)?;
+        self.launch_draft_graph(engine, anchor_tok, start_pos, blk)?;
 
-        let stream = engine.stream();
-        unsafe {
-            self.draft_toks_buf.as_host_slice_mut::<i32>()[0] = anchor_tok as i32;
-        }
-        self.d2k
-            .select_step(
-                stream,
-                self.draft_toks_buf.as_device_ptr(),
-                0,
-                self.topk_ids,
-                self.topk_vals,
-                self.h_proj_bf16,
-                self.pred_codebook,
-                self.succ_codebook,
-                self.cfg.final_logit_softcapping,
-                k_steps as i32,
-            )
-            .map_err(|e| e.to_string())?;
-        stream.synchronize().map_err(|e| e.to_string())?;
 
         let mut out = Vec::with_capacity(blk);
         unsafe {
@@ -1021,27 +1060,8 @@ impl DFlash2Engine {
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
         let k_steps = draft_steps.clamp(1, self.cfg.block_size - 1);
         let blk = k_steps + 1;
-        self.run_draft_block_backbone(engine, anchor_tok, start_pos, blk)?;
+        self.launch_draft_graph(engine, anchor_tok, start_pos, blk)?;
 
-        let stream = engine.stream();
-        unsafe {
-            self.draft_toks_buf.as_host_slice_mut::<i32>()[0] = anchor_tok as i32;
-        }
-        self.d2k
-            .select_step(
-                stream,
-                self.draft_toks_buf.as_device_ptr(),
-                self.sel_scores_f32,
-                self.topk_ids,
-                self.topk_vals,
-                self.h_proj_bf16,
-                self.pred_codebook,
-                self.succ_codebook,
-                self.cfg.final_logit_softcapping,
-                k_steps as i32,
-            )
-            .map_err(|e| e.to_string())?;
-        stream.synchronize().map_err(|e| e.to_string())?;
 
         let mut top_ids = vec![0i32; k_steps * TOP_K];
         let mut sel_scores = vec![0.0f32; k_steps * TOP_K];
@@ -1103,6 +1123,35 @@ impl SpecDrafter {
         match self {
             Self::Dspark(_) => "dspark",
             Self::Dflash2(_) => "dflash2",
+        }
+    }
+
+    pub(crate) fn prewarm_draft_graphs(
+        &mut self,
+        engine: &InklingEngine,
+        steps: impl IntoIterator<Item = usize>,
+    ) -> Result<(), String> {
+        if let Self::Dflash2(d) = self {
+            for k in steps {
+                let blk = k.clamp(1, d.cfg.block_size - 1) + 1;
+                d.ensure_draft_graph(engine, blk)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_decode_context(
+        &mut self,
+        engine: &InklingEngine,
+        taps_bf16: u64,
+        start_pos: usize,
+        count: usize,
+        final_step: bool,
+    ) -> Result<(), String> {
+        match self {
+            Self::Dspark(d) => d.commit_context(engine, taps_bf16, start_pos, count),
+            Self::Dflash2(d) if final_step => d.commit_context(engine, taps_bf16, start_pos, count),
+            Self::Dflash2(d) => d.enqueue_context(engine, taps_bf16, start_pos, count),
         }
     }
 
