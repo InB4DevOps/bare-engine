@@ -5133,3 +5133,458 @@ extern "C" __global__ __launch_bounds__(ARN_THREADS) void attn_res_norm_batch_f3
         ry[i] = f32_to_bf16(v);
     }
 }
+
+// ===========================================================================
+// Verify/decode (M <= 8) fused + tree-aware kernels.
+//
+// `tree` (nullptr = linear chain) points at TREE_META_INTS int32s describing an M <= 8
+// node token tree rooted at row 0 (the anchor at base_pos):
+//   [ 0.. 8) depth[j]      logical position of row j is base_pos + depth[j]
+//   [ 8..16) anc_mask[j]   bit i set iff row i is an ancestor-or-self of row j
+//   [16..40) taps[j][3]    short-conv history of row j, oldest first: v >= 0 is the input
+//                          row of tree node v, v < 0 is conv-cache row v + 3
+//   [40..48) parent[j]     (-1 for row 0; host bookkeeping only)
+// A chain is depth[j] = j, anc_mask[j] = (2 << j) - 1, taps[j][k] = j - 3 + k, so every
+// kernel below runs the identical per-row arithmetic for chains and trees, and a tree
+// row's result equals the M = 1 sequential forward along its root-to-node path.
+// ===========================================================================
+#define TREE_DEPTH 0
+#define TREE_ANC 8
+#define TREE_TAPS 16
+
+__device__ __forceinline__ int tree_depth(const int* tree, int t) {
+    return tree ? tree[TREE_DEPTH + t] : t;
+}
+
+__device__ __forceinline__ int tree_tap(const int* tree, int t, int k) {
+    return tree ? tree[TREE_TAPS + t * 3 + k] : (t - 3 + k);
+}
+
+struct SconvDesc {
+    const uint16_t* x;        // [m, dim] input rows
+    const uint16_t* w;        // static: [dim, 4]; dynamic: static_w [4, dim]
+    const uint16_t* dyn_w;    // dynamic: [m, n_heads, 4]; nullptr = static conv
+    const uint16_t* cache;    // [3, dim] conv state before row 0
+    uint16_t* out;            // [m, dim]
+    uint16_t* saved;          // [m, 3, dim] conv state after each row
+    float scale;
+    int pad;
+};
+
+struct SconvDescs {
+    SconvDesc d[2];
+};
+
+__device__ __forceinline__ float sconv_tap(const SconvDesc& s, const int* tree, int t, int k,
+                                           int dim, int d) {
+    int v = tree_tap(tree, t, k);
+    return (v >= 0) ? bf16_to_f32(s.x[(size_t)v * dim + d])
+                    : bf16_to_f32(s.cache[(size_t)(v + 3) * dim + d]);
+}
+
+// Short convs (k = 4) of up to two same-width tensors in one launch (blockIdx.y picks the
+// descriptor). Same per-row arithmetic as sconv_static_batch_bf16 /
+// sconv_dynamic_batch_bf16. A chain carries the three history taps in registers; a tree
+// gathers each row's taps (ancestor input rows or conv cache), which yields the same
+// values, so both match the sequential forward bit for bit.
+template <bool TREE, bool DYN>
+__device__ __forceinline__ void sconv_rows(const SconvDesc& s, int m_tokens, int dim, int head_dim,
+                                           const int* __restrict__ tree, int d) {
+    float w0, w1, w2, w3;
+    int h = 0, n_heads = 1;
+    if (DYN) {
+        h = d / head_dim;
+        n_heads = dim / head_dim;
+        w0 = bf16_to_f32(s.w[0 * dim + d]);
+        w1 = bf16_to_f32(s.w[1 * dim + d]);
+        w2 = bf16_to_f32(s.w[2 * dim + d]);
+        w3 = bf16_to_f32(s.w[3 * dim + d]);
+    } else {
+        const uint16_t* w = s.w + (size_t)d * 4;
+        w0 = bf16_to_f32(w[0]);
+        w1 = bf16_to_f32(w[1]);
+        w2 = bf16_to_f32(w[2]);
+        w3 = bf16_to_f32(w[3]);
+    }
+    float c0 = bf16_to_f32(s.cache[0 * dim + d]);
+    float c1 = bf16_to_f32(s.cache[1 * dim + d]);
+    float c2 = bf16_to_f32(s.cache[2 * dim + d]);
+    for (int t = 0; t < m_tokens; ++t) {
+        if (TREE) {
+            c0 = sconv_tap(s, tree, t, 0, dim, d);
+            c1 = sconv_tap(s, tree, t, 1, dim, d);
+            c2 = sconv_tap(s, tree, t, 2, dim, d);
+        }
+        float x_cur = bf16_to_f32(s.x[(size_t)t * dim + d]);
+        float acc;
+        if (DYN) {
+            const uint16_t* dw = s.dyn_w + ((size_t)t * n_heads + h) * 4;
+            float v0 = w0 + bf16_to_f32(dw[0]);
+            float v1 = w1 + bf16_to_f32(dw[1]);
+            float v2 = w2 + bf16_to_f32(dw[2]);
+            float v3 = w3 + bf16_to_f32(dw[3]);
+            acc = v0 * x_cur + v1 * c2 + v2 * c1 + v3 * c0 + x_cur;
+        } else {
+            acc = w0 * c0 + w1 * c1 + w2 * c2 + w3 * x_cur + x_cur;
+        }
+        s.out[(size_t)t * dim + d] = f32_to_bf16(acc * s.scale);
+        c0 = c1;
+        c1 = c2;
+        c2 = x_cur;
+        uint16_t* sc = s.saved + (size_t)t * 3 * dim;
+        sc[0 * dim + d] = f32_to_bf16(c0);
+        sc[1 * dim + d] = f32_to_bf16(c1);
+        sc[2 * dim + d] = f32_to_bf16(c2);
+    }
+}
+
+extern "C" __global__ void sconv_tree_bf16(
+    SconvDescs descs,
+    int m_tokens,
+    int dim,
+    int head_dim,
+    const int* __restrict__ tree
+) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= dim) return;
+    // Constant-index selects keep the descriptors in the param space (a dynamic index
+    // would copy them to local memory).
+    const SconvDesc s = (blockIdx.y == 0) ? descs.d[0] : descs.d[1];
+    if (tree) {
+        if (s.dyn_w) sconv_rows<true, true>(s, m_tokens, dim, head_dim, tree, d);
+        else sconv_rows<true, false>(s, m_tokens, dim, head_dim, tree, d);
+    } else {
+        if (s.dyn_w) sconv_rows<false, true>(s, m_tokens, dim, head_dim, tree, d);
+        else sconv_rows<false, false>(s, m_tokens, dim, head_dim, tree, d);
+    }
+}
+
+struct ClipDesc {
+    uint16_t* x;              // [m, n_heads, head_dim], clipped in place
+    const uint16_t* scale;    // [n_heads, head_dim] or nullptr
+    int n_heads;
+    int head_dim;
+    float threshold;
+    int is_global;
+};
+
+struct ClipDescs {
+    ClipDesc d[3];
+};
+
+// q / k / r L2 clips of one layer in one launch (blockIdx.z picks the tensor). Same
+// per-head arithmetic as qk_l2_clip_batch_bf16, at each row's logical position.
+extern "C" __global__ void qk_l2_clip_tree_bf16(
+    ClipDescs descs,
+    float eps,
+    const int* __restrict__ base_pos_ptr,
+    int n_floor,
+    float alpha,
+    const int* __restrict__ tree
+) {
+    const ClipDesc c = (blockIdx.z == 0) ? descs.d[0] : ((blockIdx.z == 1) ? descs.d[1] : descs.d[2]);
+    int h = blockIdx.x;
+    if (h >= c.n_heads) return;
+    int t = blockIdx.y;
+    int lane = threadIdx.x & 31;
+    int base_pos = *base_pos_ptr;
+    int head_dim = c.head_dim;
+    uint16_t* xh = c.x + ((size_t)t * c.n_heads + h) * head_dim;
+    const uint16_t* sh = c.scale ? (c.scale + h * head_dim) : nullptr;
+    float sum_sq = 0.0f;
+    for (int i = lane; i < head_dim; i += 32) {
+        float v = bf16_to_f32(xh[i]);
+        sum_sq += v * v;
+    }
+    sum_sq = warp_reduce_sum(sum_sq);
+    float out_scale = 1.0f;
+    if (c.is_global) {
+        float ratio = fmaxf((float)(base_pos + tree_depth(tree, t) + 1) / (float)n_floor, 1.0f);
+        out_scale = 1.0f + alpha * logf(ratio);
+    }
+    float norm = (sum_sq > 0.0f) ? (sum_sq * rsqrtf(sum_sq)) : 0.0f;
+    float clip = fminf(1.0f, c.threshold / (norm + eps)) * out_scale;
+    clip = __shfl_sync(0xFFFFFFFFu, clip, 0);
+    for (int i = lane; i < head_dim; i += 32) {
+        float v = bf16_to_f32(xh[i]) * clip;
+        if (sh) v *= bf16_to_f32(sh[i]);
+        xh[i] = f32_to_bf16(v);
+    }
+}
+
+// attention_gqa_flash_splitk_f32 for M <= 8 with tree visibility. KV row base_pos + i
+// holds tree node i; query row j sees history positions < base_pos and the in-block
+// rows of its ancestors, each at its logical position, in ascending logical order (a
+// node's ancestors have smaller row indices). Split ranges are taken over logical
+// positions exactly as in the chain kernel, so results match the sequential forward.
+template <bool TREE>
+__device__ __forceinline__ void attn_splitk_tree_body(
+    const uint16_t* __restrict__ q,
+    const uint16_t* __restrict__ k_cache,
+    const uint16_t* __restrict__ v_cache,
+    const uint16_t* __restrict__ rel_bias,
+    const int* __restrict__ base_pos_ptr,
+    int m_tokens,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    int window_size,
+    int kv_cap,
+    int num_splits,
+    float attn_scale,
+    float* __restrict__ part_out,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    const int* __restrict__ tree
+) {
+    int kv_h = blockIdx.x;
+    int split = blockIdx.y;
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int G = num_q_heads / num_kv_heads;
+    int g = warp_id % G;
+    int t_tok = warp_id / G;
+    if (t_tok >= m_tokens) return;
+    int h = kv_h * G + g;
+    int kv_dim = num_kv_heads * 128;
+
+    __shared__ int s_depth[8];
+    __shared__ int s_max_depth;
+    unsigned my_anc = 0;
+    if (TREE) {
+        if (threadIdx.x < 8) {
+            s_depth[threadIdx.x] = (threadIdx.x < m_tokens) ? tree[TREE_DEPTH + threadIdx.x] : 0;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int md = 0;
+            for (int i = 0; i < m_tokens; ++i) md = max(md, s_depth[i]);
+            s_max_depth = md;
+        }
+        __syncthreads();
+        my_anc = (unsigned)tree[TREE_ANC + t_tok];
+    }
+
+    const uint2* qh2 = reinterpret_cast<const uint2*>(
+        q + ((size_t)t_tok * num_q_heads + h) * 128);
+    uint2 qv = __ldg(&qh2[lane]);
+    const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
+    float2 q0 = __bfloat1622float2(qp[0]);
+    float2 q1 = __bfloat1622float2(qp[1]);
+    float q_reg[4] = {
+        q0.x * attn_scale, q0.y * attn_scale,
+        q1.x * attn_scale, q1.y * attn_scale
+    };
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    const uint16_t* rbh = rel_bias + ((size_t)t_tok * num_q_heads + h) * rel_extent;
+    int base_pos = *base_pos_ptr;
+
+    int my_pos = base_pos + (TREE ? s_depth[t_tok] : t_tok);
+    int my_kv_start = (window_size > 0 && my_pos >= window_size) ? (my_pos - window_size + 1) : 0;
+    int my_chunk = (my_pos + 1 - my_kv_start + num_splits - 1) / num_splits;
+    int my_begin = my_kv_start + split * my_chunk;
+    int my_end = min(my_pos + 1, my_begin + my_chunk);
+
+    // Union over the block's rows: logical ranges start no earlier than row 0's (begin is
+    // monotone in position); in-block logical positions map to rows >= themselves, so a
+    // range reaching base_pos streams every in-block row.
+    int first_pos = base_pos;
+    int first_start = (window_size > 0 && first_pos >= window_size) ? (first_pos - window_size + 1) : 0;
+    int first_chunk = (first_pos + 1 - first_start + num_splits - 1) / num_splits;
+    int last_pos = base_pos + (TREE ? s_max_depth : m_tokens - 1);
+    int last_start = (window_size > 0 && last_pos >= window_size) ? (last_pos - window_size + 1) : 0;
+    int last_chunk = (last_pos + 1 - last_start + num_splits - 1) / num_splits;
+    int t_begin = first_start + split * first_chunk;
+    int t_end = min(last_pos + 1, last_start + split * last_chunk + last_chunk);
+    if (TREE && t_end > base_pos) t_end = base_pos + m_tokens;
+
+    float m = -1e30f;
+    float l = 0.0f;
+
+    __shared__ uint4 smem_k[16][16];
+    __shared__ uint4 smem_v[16][16];
+
+    for (int t_tile = t_begin; t_tile < t_end; t_tile += 16) {
+        int tile_len = min(16, t_end - t_tile);
+        int total_vec = tile_len * 16;
+        for (int idx = threadIdx.x; idx < 2 * total_vec; idx += blockDim.x) {
+            if (idx < total_vec) {
+                int ti = idx >> 4;
+                int vi = idx & 15;
+                int slot = (t_tile + ti) % kv_cap;
+                const uint4* k_ptr = reinterpret_cast<const uint4*>(
+                    k_cache + (size_t)slot * kv_dim + kv_h * 128);
+                smem_k[ti][vi] = __ldg(&k_ptr[vi]);
+            } else {
+                int idx2 = idx - total_vec;
+                int ti = idx2 >> 4;
+                int vi = idx2 & 15;
+                int slot = (t_tile + ti) % kv_cap;
+                const uint4* v_ptr = reinterpret_cast<const uint4*>(
+                    v_cache + (size_t)slot * kv_dim + kv_h * 128);
+                smem_v[ti][vi] = __ldg(&v_ptr[vi]);
+            }
+        }
+        __syncthreads();
+
+        for (int ti = 0; ti < tile_len; ++ti) {
+            int t = t_tile + ti;
+            int lt = t;
+            bool vis = true;
+            if (TREE && t >= base_pos) {
+                int i = t - base_pos;
+                vis = (my_anc >> i) & 1u;
+                lt = base_pos + s_depth[i];
+            }
+            if (vis && lt >= my_begin && lt < my_end) {
+                const uint2* sm_k2 = reinterpret_cast<const uint2*>(smem_k[ti]);
+                uint2 kv = sm_k2[lane];
+                const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
+                float2 k0 = __bfloat1622float2(kp[0]);
+                float2 k1 = __bfloat1622float2(kp[1]);
+                float dot = q_reg[0] * k0.x + q_reg[1] * k0.y + q_reg[2] * k1.x + q_reg[3] * k1.y;
+                dot = warp_reduce_sum(dot);
+                int dist = my_pos - lt;
+                if (lane == 0 && dist >= 0 && dist < rel_extent) {
+                    dot += bf16_to_f32(rbh[dist]);
+                }
+                float score = __shfl_sync(0xFFFFFFFFu, dot, 0);
+                float m_new = fmaxf(m, score);
+                float alpha = (l > 0.0f) ? __expf(m - m_new) : 0.0f;
+                float p = __expf(score - m_new);
+                l = l * alpha + p;
+                m = m_new;
+                const uint2* sm_v2 = reinterpret_cast<const uint2*>(smem_v[ti]);
+                uint2 vv = sm_v2[lane];
+                const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vv);
+                float2 v0 = __bfloat1622float2(vp[0]);
+                float2 v1 = __bfloat1622float2(vp[1]);
+                acc[0] = acc[0] * alpha + p * v0.x;
+                acc[1] = acc[1] * alpha + p * v0.y;
+                acc[2] = acc[2] * alpha + p * v1.x;
+                acc[3] = acc[3] * alpha + p * v1.y;
+            }
+        }
+        __syncthreads();
+    }
+
+    size_t part_idx = ((size_t)t_tok * num_q_heads + h) * num_splits + split;
+    float4* po = reinterpret_cast<float4*>(part_out + part_idx * 128);
+    po[lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    if (lane == 0) {
+        part_m[part_idx] = m;
+        part_l[part_idx] = l;
+    }
+}
+
+extern "C" __global__ void attention_gqa_flash_splitk_tree_f32(
+    const uint16_t* __restrict__ q,
+    const uint16_t* __restrict__ k_cache,
+    const uint16_t* __restrict__ v_cache,
+    const uint16_t* __restrict__ rel_bias,
+    const int* __restrict__ base_pos_ptr,
+    int m_tokens,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    int window_size,
+    int kv_cap,
+    int num_splits,
+    float attn_scale,
+    float* __restrict__ part_out,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    const int* __restrict__ tree
+) {
+    if (tree) {
+        attn_splitk_tree_body<true>(q, k_cache, v_cache, rel_bias, base_pos_ptr, m_tokens, num_q_heads,
+            num_kv_heads, rel_extent, window_size, kv_cap, num_splits, attn_scale, part_out, part_m,
+            part_l, tree);
+    } else {
+        attn_splitk_tree_body<false>(q, k_cache, v_cache, rel_bias, base_pos_ptr, m_tokens, num_q_heads,
+            num_kv_heads, rel_extent, window_size, kv_cap, num_splits, attn_scale, part_out, part_m,
+            part_l, tree);
+    }
+}
+
+// attention_gqa_splitk_reduce_f32 + gate_sink_batch_bf16 in one launch (head_dim 128):
+// the merged attention row is gated and written as BF16 without the f32 round trip.
+extern "C" __global__ void attention_splitk_reduce_gate_bf16(
+    const float* __restrict__ part_out,
+    const float* __restrict__ part_m,
+    const float* __restrict__ part_l,
+    const uint16_t* __restrict__ gate,
+    const uint16_t* __restrict__ sinks,
+    int num_q_heads,
+    int num_splits,
+    uint16_t* __restrict__ out
+) {
+    int h = blockIdx.x;
+    int t_tok = blockIdx.y;
+    int lane = threadIdx.x & 31;
+    size_t base_idx = ((size_t)t_tok * num_q_heads + h) * num_splits;
+
+    float m_global = -1e30f;
+    for (int s = 0; s < num_splits; ++s) {
+        if (part_l[base_idx + s] > 0.0f) {
+            m_global = fmaxf(m_global, part_m[base_idx + s]);
+        }
+    }
+
+    float l_global = 0.0f;
+    float4 sum_v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int s = 0; s < num_splits; ++s) {
+        float ls = part_l[base_idx + s];
+        if (ls > 0.0f) {
+            float w = __expf(part_m[base_idx + s] - m_global);
+            l_global += ls * w;
+            const float4* po = reinterpret_cast<const float4*>(part_out + (base_idx + s) * 128);
+            float4 pv = po[lane];
+            sum_v.x += pv.x * w;
+            sum_v.y += pv.y * w;
+            sum_v.z += pv.z * w;
+            sum_v.w += pv.w * w;
+        }
+    }
+
+    float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+    float lse = (l_global > 0.0f) ? (m_global + logf(l_global)) : -1e30f;
+    float sink_gate = sigmoidf(lse - bf16_to_f32(sinks[t_tok * num_q_heads + h]));
+    size_t row = ((size_t)t_tok * num_q_heads + h) * 128 + lane * 4;
+    float a[4] = {sum_v.x * inv_l, sum_v.y * inv_l, sum_v.z * inv_l, sum_v.w * inv_l};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float val = a[i] * sigmoidf(bf16_to_f32(gate[row + i])) * sink_gate;
+        out[row + i] = f32_to_bf16(val);
+    }
+}
+
+// Accepted-path compaction after tree verification: for every (layer, element) move KV
+// rows base_pos + src[d] -> base_pos + d (d ascending, src[d] > d) of each layer's ring.
+struct KvPtrs {
+    uint16_t* k[64];
+    uint16_t* v[64];
+    int cap[64];
+};
+
+extern "C" __global__ void tree_kv_compact_bf16(
+    const KvPtrs* __restrict__ ptrs,
+    int base_pos,
+    int kv_dim,
+    const int* __restrict__ moves,   // [n_moves][2] = (src row, dst row), dst ascending
+    int n_moves
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int layer = blockIdx.y;
+    if (i >= kv_dim) return;
+    uint16_t* kc = ptrs->k[layer];
+    uint16_t* vc = ptrs->v[layer];
+    int cap = ptrs->cap[layer];
+    for (int mv = 0; mv < n_moves; ++mv) {
+        int src = (base_pos + moves[2 * mv]) % cap;
+        int dst = (base_pos + moves[2 * mv + 1]) % cap;
+        kc[(size_t)dst * kv_dim + i] = kc[(size_t)src * kv_dim + i];
+        vc[(size_t)dst * kv_dim + i] = vc[(size_t)src * kv_dim + i];
+    }
+}

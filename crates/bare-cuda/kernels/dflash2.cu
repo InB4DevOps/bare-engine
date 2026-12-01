@@ -616,3 +616,111 @@ DFLASH2_NVFP4_HEAD(5)
 DFLASH2_NVFP4_HEAD(6)
 DFLASH2_NVFP4_HEAD(7)
 #undef DFLASH2_NVFP4_HEAD
+
+// Candidate scores of selector step p given the previous token (same arithmetic as
+// dflash2_select_step_f32). Whole block (256 threads); scores land in cand_scores[16].
+__device__ __forceinline__ void dflash2_score_step(
+    int32_t prev, int p,
+    const int32_t* __restrict__ top_ids, const float* __restrict__ top_vals,
+    const uint16_t* __restrict__ h_proj, const uint16_t* __restrict__ pred_cb,
+    const uint16_t* __restrict__ succ_cb, float softcap,
+    float* smem_q, float* cand_scores
+) {
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    float q = bf16_to_f32(pred_cb[(size_t)prev * 256 + tid]) *
+              bf16_to_f32(h_proj[(size_t)p * 256 + tid]);
+    smem_q[tid] = q;
+    __syncthreads();
+    for (int pass = 0; pass < 2; ++pass) {
+        int j = warp + pass * 8;
+        int32_t cand = top_ids[p * 16 + j];
+        float dot = 0.0f;
+        const uint16_t* s_row = succ_cb + (size_t)cand * 256;
+        for (int k = 0; k < 8; ++k) {
+            int r = lane + k * 32;
+            dot += smem_q[r] * bf16_to_f32(s_row[r]);
+        }
+        dot = warp_reduce_sum(dot);
+        if (lane == 0) {
+            float score = top_vals[p * 16 + j] + dot;
+            if (softcap > 0.0f) {
+                score = softcap * tanhf(score / softcap);
+            }
+            cand_scores[j] = score;
+        }
+    }
+    __syncthreads();
+}
+
+// Tree-drafting selector: the greedy chain of dflash2_select_step_f32 (same tokens and
+// scores) plus, for every step p, the runner-up candidate alt[p], the top-1 minus top-2
+// score margin, and the greedy successor of alt[p] at step p + 1 (one extra selector pass
+// with prev = alt[p]; -1 for the last step).
+// tree_out: int32 [0..8) alt, [8..16) alt successor; float [16..24) margin.
+extern "C" __global__ void dflash2_select_step_tree_f32(
+    int32_t* __restrict__ out_tokens,     // [M + 1]
+    float* __restrict__ out_scores,       // [M, 16] or nullptr
+    int32_t* __restrict__ tree_out,       // [24]
+    const int32_t* __restrict__ top_ids,  // [M, 16]
+    const float* __restrict__ top_vals,   // [M, 16]
+    const uint16_t* __restrict__ h_proj,  // [M, 256] BF16
+    const uint16_t* __restrict__ pred_cb, // [V_pad, 256] BF16
+    const uint16_t* __restrict__ succ_cb, // [V_pad, 256] BF16
+    float softcap,
+    int M
+) {
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    __shared__ float smem_q[256];
+    __shared__ float cand_scores[16];
+    __shared__ int32_t prev_token;
+    __shared__ int32_t s_alt[8];
+
+    if (tid == 0) {
+        prev_token = out_tokens[0];
+    }
+    __syncthreads();
+
+    for (int p = 0; p < M; ++p) {
+        dflash2_score_step(prev_token, p, top_ids, top_vals, h_proj, pred_cb, succ_cb, softcap,
+                           smem_q, cand_scores);
+        if (warp == 0) {
+            float v = (lane < 16) ? cand_scores[lane] : -INFINITY;
+            int32_t id = (lane < 16) ? top_ids[p * 16 + lane] : INT32_MAX;
+            if (out_scores != nullptr && lane < 16) out_scores[p * 16 + lane] = v;
+            float bv = v;
+            int32_t bi = id;
+            warp_reduce_argmax(bv, bi);
+            bv = __shfl_sync(0xFFFFFFFFu, bv, 0);
+            bi = __shfl_sync(0xFFFFFFFFu, bi, 0);
+            float v2 = (lane < 16 && id != bi) ? v : -INFINITY;
+            int32_t i2 = (lane < 16 && id != bi) ? id : INT32_MAX;
+            warp_reduce_argmax(v2, i2);
+            if (lane == 0) {
+                out_tokens[p + 1] = bi;
+                prev_token = bi;
+                s_alt[p] = i2;
+                tree_out[p] = i2;
+                reinterpret_cast<float*>(tree_out)[16 + p] = bv - v2;
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int p = 0; p + 1 < M; ++p) {
+        dflash2_score_step(s_alt[p], p + 1, top_ids, top_vals, h_proj, pred_cb, succ_cb, softcap,
+                           smem_q, cand_scores);
+        if (warp == 0) {
+            float v = (lane < 16) ? cand_scores[lane] : -INFINITY;
+            int32_t id = (lane < 16) ? top_ids[(p + 1) * 16 + lane] : INT32_MAX;
+            warp_reduce_argmax(v, id);
+            if (lane == 0) tree_out[8 + p] = id;
+        }
+        __syncthreads();
+    }
+    if (tid == 0 && M >= 1) tree_out[8 + M - 1] = -1;
+}

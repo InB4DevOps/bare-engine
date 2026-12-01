@@ -38,6 +38,97 @@ struct ArCmnArgs {
 
 pub const GEMM_MAX_SEGS: usize = 8;
 
+/// Int32s in a token-tree metadata buffer (layout documented in inkling2.cu above
+/// `sconv_tree_bf16`): depth [8], ancestor mask [8], short-conv taps [8][3], parent [8].
+pub const TREE_META_INTS: usize = 48;
+
+/// Host-side token-tree metadata for `parents` (`parents[0] == -1`, `0 <= parents[j] < j`,
+/// at most 8 nodes) in the TREE_META_INTS layout the tree-aware kernels read.
+pub fn tree_meta(parents: &[i32]) -> Result<[i32; TREE_META_INTS], String> {
+    let m = parents.len();
+    if m == 0 || m > 8 || parents[0] != -1 {
+        return Err(format!("invalid token tree parents {parents:?}"));
+    }
+    let mut depth = [0i32; 8];
+    let mut anc = [0i32; 8];
+    anc[0] = 1;
+    for j in 1..m {
+        let p = parents[j];
+        if p < 0 || p as usize >= j {
+            return Err(format!("invalid token tree parents {parents:?}"));
+        }
+        depth[j] = depth[p as usize] + 1;
+        anc[j] = anc[p as usize] | (1 << j);
+    }
+    let mut meta = [0i32; TREE_META_INTS];
+    for j in 0..m {
+        meta[j] = depth[j];
+        meta[8 + j] = anc[j];
+        meta[40 + j] = parents[j];
+        // Node at each depth of j's root path.
+        let mut path = [0i32; 8];
+        let mut n = j as i32;
+        while n >= 0 {
+            path[depth[n as usize] as usize] = n;
+            n = parents[n as usize];
+        }
+        for k in 0..3 {
+            let v = depth[j] - 3 + k as i32;
+            meta[16 + j * 3 + k] = if v >= 0 { path[v as usize] } else { v };
+        }
+    }
+    Ok(meta)
+}
+
+/// One short conv of [`InklingKernels::sconv_tree`] (layout of inkling2.cu's SconvDesc).
+/// `dyn_w == 0` selects the static conv (`w` = [dim][4]); otherwise `w` is the dynamic
+/// conv's static weight [4][dim] and `dyn_w` its per-row [m][heads][4] delta.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SconvDesc {
+    pub x: u64,
+    pub w: u64,
+    pub dyn_w: u64,
+    pub cache: u64,
+    pub out: u64,
+    pub saved: u64,
+    pub scale: f32,
+    pub pad: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SconvDescs {
+    d: [SconvDesc; 2],
+}
+
+/// One in-place L2 clip of [`InklingKernels::qk_l2_clip_tree`] (layout of ClipDesc).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ClipDesc {
+    pub x: u64,
+    pub scale: u64,
+    pub n_heads: i32,
+    pub head_dim: i32,
+    pub threshold: f32,
+    pub is_global: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ClipDescs {
+    d: [ClipDesc; 3],
+}
+
+/// Per-layer KV ring pointers for [`InklingKernels::tree_kv_compact`] (layout of KvPtrs).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvPtrs {
+    pub k: [u64; 64],
+    pub v: [u64; 64],
+    pub cap: [i32; 64],
+}
+
 /// Up to [`GEMM_MAX_SEGS`] independent projections concatenated into a single
 /// launch. All segments must share the same reduction length `k`; each one
 /// picks its activation rows from one of three `x` buffers.
@@ -145,6 +236,11 @@ pub struct InklingKernels {
     attention_gqa_flash_splitk: *mut c_void,
     attention_gqa_splitk_reduce: *mut c_void,
     gate_sink_batch: *mut c_void,
+    sconv_tree: *mut c_void,
+    qk_l2_clip_tree: *mut c_void,
+    attention_gqa_flash_splitk_tree: *mut c_void,
+    attention_splitk_reduce_gate: *mut c_void,
+    tree_kv_compact: *mut c_void,
     moe_route_topk8_batch: *mut c_void,
     moe_nvfp4_w13_swiglu_batch: *mut c_void,
     moe_nvfp4_w2_batch: *mut c_void,
@@ -417,6 +513,11 @@ impl InklingKernels {
             attention_gqa_flash_splitk: get("attention_gqa_flash_splitk_f32")?,
             attention_gqa_splitk_reduce: get("attention_gqa_splitk_reduce_f32")?,
             gate_sink_batch: get("gate_sink_batch_bf16")?,
+            sconv_tree: get("sconv_tree_bf16")?,
+            qk_l2_clip_tree: get("qk_l2_clip_tree_bf16")?,
+            attention_gqa_flash_splitk_tree: get("attention_gqa_flash_splitk_tree_f32")?,
+            attention_splitk_reduce_gate: get("attention_splitk_reduce_gate_bf16")?,
+            tree_kv_compact: get("tree_kv_compact_bf16")?,
             moe_route_topk8_batch: get("moe_route_topk8_batch_f32")?,
             moe_nvfp4_w13_swiglu_batch: get("moe_nvfp4_w13_swiglu_batch_bf16")?,
             moe_nvfp4_w2_batch: get("moe_nvfp4_w2_batch_bf16")?,
@@ -1898,6 +1999,183 @@ impl InklingKernels {
             self.attention_gqa_splitk_reduce,
             (num_q_heads as u32, m_tokens, 1),
             (32, 1, 1),
+            stream,
+            &mut p,
+        )
+    }
+
+    /// Up to two same-width k = 4 short convs (M <= 8) in one launch; `tree` = 0 for a
+    /// chain, else a TREE_META_INTS device buffer. Bit-identical to sconv_*_batch per row.
+    pub fn sconv_tree(
+        &self,
+        stream: &CudaStream,
+        descs: &[SconvDesc],
+        mut m_tokens: i32,
+        mut dim: i32,
+        mut head_dim: i32,
+        mut tree: u64,
+    ) -> Result<(), CudaError> {
+        assert!((1..=2).contains(&descs.len()) && (1..=8).contains(&m_tokens));
+        let mut d = SconvDescs::default();
+        d.d[..descs.len()].copy_from_slice(descs);
+        let mut p = [
+            &mut d as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut dim as *mut _ as *mut c_void,
+            &mut head_dim as *mut _ as *mut c_void,
+            &mut tree as *mut _ as *mut c_void,
+        ];
+        let grid = (dim as u32).div_ceil(256);
+        launch_raw(self.sconv_tree, (grid, descs.len() as u32, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    /// Up to three per-head L2 clips (M <= 8) in one launch at each row's logical position.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_l2_clip_tree(
+        &self,
+        stream: &CudaStream,
+        m_tokens: u32,
+        descs: &[ClipDesc],
+        mut eps: f32,
+        mut base_pos_ptr: u64,
+        mut n_floor: i32,
+        mut alpha: f32,
+        mut tree: u64,
+    ) -> Result<(), CudaError> {
+        assert!((1..=3).contains(&descs.len()) && (1..=8).contains(&m_tokens));
+        let mut d = ClipDescs::default();
+        d.d[..descs.len()].copy_from_slice(descs);
+        let max_heads = descs.iter().map(|c| c.n_heads).max().unwrap_or(1) as u32;
+        let mut p = [
+            &mut d as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+            &mut base_pos_ptr as *mut _ as *mut c_void,
+            &mut n_floor as *mut _ as *mut c_void,
+            &mut alpha as *mut _ as *mut c_void,
+            &mut tree as *mut _ as *mut c_void,
+        ];
+        launch_raw(
+            self.qk_l2_clip_tree,
+            (max_heads, m_tokens, descs.len() as u32),
+            (32, 1, 1),
+            stream,
+            &mut p,
+        )
+    }
+
+    /// Flash split-K attention (M <= 8, head_dim 128) with optional token-tree visibility.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_gqa_flash_splitk_tree(
+        &self,
+        stream: &CudaStream,
+        mut m_tokens: i32,
+        mut q: u64,
+        mut k_cache: u64,
+        mut v_cache: u64,
+        mut rel_bias: u64,
+        mut base_pos_ptr: u64,
+        mut num_q_heads: i32,
+        mut num_kv_heads: i32,
+        mut rel_extent: i32,
+        mut window_size: i32,
+        mut kv_cap: i32,
+        mut num_splits: i32,
+        mut attn_scale: f32,
+        mut part_out: u64,
+        mut part_m: u64,
+        mut part_l: u64,
+        mut tree: u64,
+    ) -> Result<(), CudaError> {
+        assert!((1..=8).contains(&m_tokens));
+        let g = num_q_heads / num_kv_heads;
+        let threads = (32 * g * m_tokens) as u32;
+        let mut p = [
+            &mut q as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut rel_bias as *mut _ as *mut c_void,
+            &mut base_pos_ptr as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut num_q_heads as *mut _ as *mut c_void,
+            &mut num_kv_heads as *mut _ as *mut c_void,
+            &mut rel_extent as *mut _ as *mut c_void,
+            &mut window_size as *mut _ as *mut c_void,
+            &mut kv_cap as *mut _ as *mut c_void,
+            &mut num_splits as *mut _ as *mut c_void,
+            &mut attn_scale as *mut _ as *mut c_void,
+            &mut part_out as *mut _ as *mut c_void,
+            &mut part_m as *mut _ as *mut c_void,
+            &mut part_l as *mut _ as *mut c_void,
+            &mut tree as *mut _ as *mut c_void,
+        ];
+        launch_raw(
+            self.attention_gqa_flash_splitk_tree,
+            (num_kv_heads as u32, num_splits as u32, 1),
+            (threads, 1, 1),
+            stream,
+            &mut p,
+        )
+    }
+
+    /// Split-K merge fused with the sigmoid output gate and attention sink (head_dim 128):
+    /// writes the gated BF16 rows `gate_sink_batch` would produce.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_splitk_reduce_gate(
+        &self,
+        stream: &CudaStream,
+        m_tokens: u32,
+        mut part_out: u64,
+        mut part_m: u64,
+        mut part_l: u64,
+        mut gate: u64,
+        mut sinks: u64,
+        mut num_q_heads: i32,
+        mut num_splits: i32,
+        mut out: u64,
+    ) -> Result<(), CudaError> {
+        let mut p = [
+            &mut part_out as *mut _ as *mut c_void,
+            &mut part_m as *mut _ as *mut c_void,
+            &mut part_l as *mut _ as *mut c_void,
+            &mut gate as *mut _ as *mut c_void,
+            &mut sinks as *mut _ as *mut c_void,
+            &mut num_q_heads as *mut _ as *mut c_void,
+            &mut num_splits as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+        ];
+        launch_raw(
+            self.attention_splitk_reduce_gate,
+            (num_q_heads as u32, m_tokens, 1),
+            (32, 1, 1),
+            stream,
+            &mut p,
+        )
+    }
+
+    /// Moves KV rows `base_pos + src -> base_pos + dst` (pairs in `moves`, a device
+    /// `[n][2]` i32 buffer, dst ascending) in each of `n_layers` rings of `ptrs` (a device
+    /// [`KvPtrs`]).
+    pub fn tree_kv_compact(
+        &self,
+        stream: &CudaStream,
+        mut ptrs: u64,
+        n_layers: u32,
+        mut base_pos: i32,
+        mut kv_dim: i32,
+        mut moves: u64,
+        mut n_moves: i32,
+    ) -> Result<(), CudaError> {
+        let mut p = [
+            &mut ptrs as *mut _ as *mut c_void,
+            &mut base_pos as *mut _ as *mut c_void,
+            &mut kv_dim as *mut _ as *mut c_void,
+            &mut moves as *mut _ as *mut c_void,
+            &mut n_moves as *mut _ as *mut c_void,
+        ];
+        launch_raw(
+            self.tree_kv_compact,
+            ((kv_dim as u32).div_ceil(256), n_layers, 1),
+            (256, 1, 1),
             stream,
             &mut p,
         )

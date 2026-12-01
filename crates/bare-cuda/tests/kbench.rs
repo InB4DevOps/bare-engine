@@ -2,7 +2,8 @@
 //! `cargo test -p bare-cuda --release --test kbench -- --ignored --nocapture`
 
 use bare_cuda::kernels::{
-    AttnResNormTargets, AttnResSources, GemmSegsDesc, InklingKernels, SegVariant, GEMM_MAX_SEGS,
+    tree_meta, AttnResNormTargets, AttnResSources, ClipDesc, GemmSegsDesc, InklingKernels, SconvDesc, SegVariant,
+    GEMM_MAX_SEGS, TREE_META_INTS,
 };
 use bare_cuda::{CudaContext, CudaDevice, CudaEvent, CudaStream, DeviceBuffer};
 
@@ -1380,4 +1381,295 @@ fn kbench_prefill_step3_bitexact() {
         );
     }
     assert!(fails.is_empty(), "not bit-identical: {fails:#?}");
+}
+
+/// Fused / tree-aware verify kernels (sconv_tree, qk_l2_clip_tree,
+/// attention_gqa_flash_splitk_tree, attention_splitk_reduce_gate):
+/// (a) chain mode (tree = 0) is byte-identical to the separate launches it replaces;
+/// (b) every node of a token tree is byte-identical to the chain kernels run on its
+///     root-to-node path (the sequential forward of that path).
+#[test]
+#[ignore]
+fn kbench_tree_verify_bitexact() {
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let k = InklingKernels::load().unwrap();
+    let s = CudaStream::new().unwrap();
+    let alloc = |n: usize| DeviceBuffer::alloc_managed(n.max(16)).unwrap();
+    let d = |b: &DeviceBuffer| b.as_device_ptr();
+    let sync = || s.synchronize().unwrap();
+    let bytes = |b: &DeviceBuffer, off: usize, n: usize| -> Vec<u8> {
+        unsafe { b.as_host_slice::<u8>()[off..off + n].to_vec() }
+    };
+    let diff = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+    let copy_into = |dst: &mut DeviceBuffer, doff: usize, src: &DeviceBuffer, soff: usize, n: usize| unsafe {
+        let v = src.as_host_slice::<u8>()[soff..soff + n].to_vec();
+        dst.as_host_slice_mut::<u8>()[doff..doff + n].copy_from_slice(&v);
+    };
+    let mut total_bad = 0usize;
+    let mut report = |what: &str, bad: usize| {
+        if bad != 0 {
+            println!("MISMATCH {what}: {bad} bytes");
+        }
+        total_bad += bad;
+    };
+
+    let trees: Vec<Vec<i32>> = vec![
+        vec![-1, 0, 1, 2, 3, 4, 5, 6],
+        vec![-1, 0, 1, 2, 3, 4, 1, 6],
+        vec![-1, 0, 1, 2, 3, 2, 5, 6],
+        vec![-1, 0, 1, 2, 3, 4, 5, 4],
+        vec![-1, 0, 0, 2, 3, 4, 5, 6],
+        vec![-1, 0, 1, 1, 2, 3, 4, 5],
+        vec![-1, 0, 0, 1, 2, 3],
+        vec![-1, 0, 0],
+    ];
+    let path_of = |parents: &[i32], j: usize| -> Vec<usize> {
+        let mut p = vec![j];
+        while parents[*p.last().unwrap()] >= 0 {
+            p.push(parents[*p.last().unwrap()] as usize);
+        }
+        p.reverse();
+        p
+    };
+    let mut meta = alloc(TREE_META_INTS * 4);
+    let set_meta = |meta: &mut DeviceBuffer, parents: &[i32]| unsafe {
+        meta.as_host_slice_mut::<i32>()[..TREE_META_INTS].copy_from_slice(&tree_meta(parents).unwrap());
+    };
+
+    // ---- short convs ----
+    for (dim, head_dim, dynamic) in [(2304usize, 2304usize, false), (1024, 128, false), (1024, 128, true)] {
+        let n_heads = dim / head_dim;
+        let mut x = alloc(8 * dim * 2);
+        let mut w = alloc(dim * 4 * 2);
+        let mut dw = alloc(8 * n_heads * 4 * 2);
+        let mut cache = alloc(3 * dim * 2);
+        fill_bf16(&mut x, 8 * dim, 11 + dim as u32);
+        fill_bf16(&mut w, dim * 4, 12);
+        fill_bf16(&mut dw, 8 * n_heads * 4, 13);
+        fill_bf16(&mut cache, 3 * dim, 14);
+        let (out_a, sv_a) = (alloc(8 * dim * 2), alloc(8 * 3 * dim * 2));
+        let (out_b, sv_b) = (alloc(8 * dim * 2), alloc(8 * 3 * dim * 2));
+        let scale = if dynamic { 9f32.powf(-0.5) } else { 5f32.powf(-0.5) };
+        let desc = |x: u64, out: u64, saved: u64| SconvDesc {
+            x,
+            w: d(&w),
+            dyn_w: if dynamic { d(&dw) } else { 0 },
+            cache: d(&cache),
+            out,
+            saved,
+            scale,
+            pad: 0,
+        };
+        let old = |x: u64, m: i32, out: u64, saved: u64| {
+            if dynamic {
+                k.sconv_dynamic_batch(&s, x, d(&w), d(&dw), d(&cache), m, dim as i32, head_dim as i32, scale, out, saved)
+            } else {
+                k.sconv_static_batch(&s, x, d(&w), d(&cache), m, dim as i32, scale, out, saved)
+            }
+            .unwrap()
+        };
+        for m in 1..=8usize {
+            old(d(&x), m as i32, d(&out_a), d(&sv_a));
+            k.sconv_tree(&s, &[desc(d(&x), d(&out_b), d(&sv_b))], m as i32, dim as i32, head_dim as i32, 0).unwrap();
+            sync();
+            report(
+                &format!("sconv chain dim={dim} dyn={dynamic} m={m}"),
+                diff(&bytes(&out_a, 0, m * dim * 2), &bytes(&out_b, 0, m * dim * 2))
+                    + diff(&bytes(&sv_a, 0, m * 3 * dim * 2), &bytes(&sv_b, 0, m * 3 * dim * 2)),
+            );
+        }
+        // Tree nodes vs the chain kernel on their root path (dynamic weights follow the node).
+        let mut xp = alloc(8 * dim * 2);
+        for parents in &trees {
+            let m = parents.len();
+            set_meta(&mut meta, parents);
+            k.sconv_tree(&s, &[desc(d(&x), d(&out_b), d(&sv_b))], m as i32, dim as i32, head_dim as i32, d(&meta))
+                .unwrap();
+            sync();
+            for j in 0..m {
+                let path = path_of(parents, j);
+                let dd = path.len() - 1;
+                for (r, &n) in path.iter().enumerate() {
+                    copy_into(&mut xp, r * dim * 2, &x, n * dim * 2, dim * 2);
+                }
+                let mut dwp = alloc(8 * n_heads * 4 * 2);
+                for (r, &n) in path.iter().enumerate() {
+                    copy_into(&mut dwp, r * n_heads * 8, &dw, n * n_heads * 8, n_heads * 8);
+                }
+                if dynamic {
+                    k.sconv_dynamic_batch(&s, d(&xp), d(&w), d(&dwp), d(&cache), path.len() as i32, dim as i32, head_dim as i32, scale, d(&out_a), d(&sv_a)).unwrap();
+                } else {
+                    old(d(&xp), path.len() as i32, d(&out_a), d(&sv_a));
+                }
+                sync();
+                report(
+                    &format!("sconv tree dim={dim} dyn={dynamic} {parents:?} node {j}"),
+                    diff(&bytes(&out_a, dd * dim * 2, dim * 2), &bytes(&out_b, j * dim * 2, dim * 2))
+                        + diff(&bytes(&sv_a, dd * 3 * dim * 2, 3 * dim * 2), &bytes(&sv_b, j * 3 * dim * 2, 3 * dim * 2)),
+                );
+            }
+        }
+    }
+
+    // ---- L2 clips (q / k / r) ----
+    let (hq, hkv, hd, d_rel) = (24usize, 8usize, 128usize, 16usize);
+    let (n_floor, alpha, eps) = (8192, 0.1f32, 1e-6f32);
+    let (thr_qk, thr_r) = (22.627417f32, 8.0f32);
+    let mut q0 = alloc(8 * hq * hd * 2);
+    let mut k0 = alloc(8 * hkv * hd * 2);
+    let mut r0 = alloc(8 * hq * d_rel * 2);
+    let mut qs = alloc(hq * hd * 2);
+    let mut rs = alloc(hq * d_rel * 2);
+    fill_bf16_full(&mut q0, 8 * hq * hd, 21);
+    unsafe {
+        for v in q0.as_host_slice_mut::<u16>()[..8 * hq * hd].iter_mut() {
+            *v = (*v & 0x80FF) | 0x4000; // finite, ~[2, 4), some norms above threshold
+        }
+    }
+    fill_bf16(&mut k0, 8 * hkv * hd, 22);
+    fill_bf16(&mut r0, 8 * hq * d_rel, 23);
+    fill_bf16(&mut qs, hq * hd, 24);
+    fill_bf16(&mut rs, hq * d_rel, 25);
+    let mut bp = alloc(4);
+    let mut bp1 = alloc(4);
+    for base in [100i32, 9000] {
+        unsafe { bp.as_host_slice_mut::<i32>()[0] = base };
+        for is_global in [0, 1] {
+            for m in 1..=8usize {
+                let (mut qa, mut ka, mut ra) = (alloc(8 * hq * hd * 2), alloc(8 * hkv * hd * 2), alloc(8 * hq * d_rel * 2));
+                let (mut qb, mut kb, mut rb) = (alloc(8 * hq * hd * 2), alloc(8 * hkv * hd * 2), alloc(8 * hq * d_rel * 2));
+                for (dst, src, n) in [(&mut qa, &q0, hq * hd), (&mut ka, &k0, hkv * hd), (&mut ra, &r0, hq * d_rel)] {
+                    copy_into(dst, 0, src, 0, 8 * n * 2);
+                }
+                for (dst, src, n) in [(&mut qb, &q0, hq * hd), (&mut kb, &k0, hkv * hd), (&mut rb, &r0, hq * d_rel)] {
+                    copy_into(dst, 0, src, 0, 8 * n * 2);
+                }
+                k.qk_l2_clip_batch(&s, m as u32, d(&qa), d(&qs), hq as i32, hd as i32, thr_qk, eps, d(&bp), is_global, n_floor, alpha).unwrap();
+                k.qk_l2_clip_batch(&s, m as u32, d(&ka), 0, hkv as i32, hd as i32, thr_qk, eps, d(&bp), 0, n_floor, alpha).unwrap();
+                k.qk_l2_clip_batch(&s, m as u32, d(&ra), d(&rs), hq as i32, d_rel as i32, thr_r, eps, d(&bp), is_global, n_floor, alpha).unwrap();
+                let clips = [
+                    ClipDesc { x: d(&qb), scale: d(&qs), n_heads: hq as i32, head_dim: hd as i32, threshold: thr_qk, is_global },
+                    ClipDesc { x: d(&kb), scale: 0, n_heads: hkv as i32, head_dim: hd as i32, threshold: thr_qk, is_global: 0 },
+                    ClipDesc { x: d(&rb), scale: d(&rs), n_heads: hq as i32, head_dim: d_rel as i32, threshold: thr_r, is_global },
+                ];
+                k.qk_l2_clip_tree(&s, m as u32, &clips, eps, d(&bp), n_floor, alpha, 0).unwrap();
+                sync();
+                report(
+                    &format!("clip chain base={base} g={is_global} m={m}"),
+                    diff(&bytes(&qa, 0, m * hq * hd * 2), &bytes(&qb, 0, m * hq * hd * 2))
+                        + diff(&bytes(&ka, 0, m * hkv * hd * 2), &bytes(&kb, 0, m * hkv * hd * 2))
+                        + diff(&bytes(&ra, 0, m * hq * d_rel * 2), &bytes(&rb, 0, m * hq * d_rel * 2)),
+                );
+            }
+            for parents in &trees {
+                let m = parents.len();
+                set_meta(&mut meta, parents);
+                let mut qb = alloc(8 * hq * hd * 2);
+                copy_into(&mut qb, 0, &q0, 0, 8 * hq * hd * 2);
+                let clips = [ClipDesc { x: d(&qb), scale: d(&qs), n_heads: hq as i32, head_dim: hd as i32, threshold: thr_qk, is_global }];
+                k.qk_l2_clip_tree(&s, m as u32, &clips, eps, d(&bp), n_floor, alpha, d(&meta)).unwrap();
+                sync();
+                for j in 0..m {
+                    let depth = path_of(parents, j).len() as i32 - 1;
+                    let mut qa = alloc(hq * hd * 2);
+                    copy_into(&mut qa, 0, &q0, j * hq * hd * 2, hq * hd * 2);
+                    unsafe { bp1.as_host_slice_mut::<i32>()[0] = base + depth };
+                    k.qk_l2_clip_batch(&s, 1, d(&qa), d(&qs), hq as i32, hd as i32, thr_qk, eps, d(&bp1), is_global, n_floor, alpha).unwrap();
+                    sync();
+                    report(
+                        &format!("clip tree base={base} g={is_global} {parents:?} node {j}"),
+                        diff(&bytes(&qa, 0, hq * hd * 2), &bytes(&qb, j * hq * hd * 2, hq * hd * 2)),
+                    );
+                }
+            }
+        }
+    }
+
+    // ---- split-K attention + gated reduce ----
+    let (rel_extent, splits) = (1024usize, 12i32);
+    let kv_dim = hkv * hd;
+    let scale = (hd as f32).powf(-0.5);
+    let mut qa = alloc(8 * hq * hd * 2);
+    let mut rel = alloc(8 * hq * rel_extent * 2);
+    let mut gate = alloc(8 * hq * hd * 2);
+    let mut sinks = alloc(8 * hq * 2);
+    fill_bf16(&mut qa, 8 * hq * hd, 31);
+    fill_bf16(&mut rel, 8 * hq * rel_extent, 32);
+    fill_bf16(&mut gate, 8 * hq * hd, 33);
+    fill_bf16(&mut sinks, 8 * hq, 34);
+    let part = 8 * hq * splits as usize;
+    let (po_a, pm_a, pl_a) = (alloc(part * 128 * 4), alloc(part * 4), alloc(part * 4));
+    let (po_b, pm_b, pl_b) = (alloc(part * 128 * 4), alloc(part * 4), alloc(part * 4));
+    let (attn_out, lse) = (alloc(8 * hq * hd * 4), alloc(8 * hq * 4));
+    let (gated_a, gated_b) = (alloc(8 * hq * hd * 2), alloc(8 * hq * hd * 2));
+    // (window, cap, base): global, local ring wrapped, short context (in-block splits).
+    for (window, cap, base) in [(-1i32, 12000usize, 9000i32), (1024, 1031, 5000), (-1, 64, 3), (1024, 1031, 17)] {
+        let mut kc = alloc(cap * kv_dim * 2);
+        let mut vc = alloc(cap * kv_dim * 2);
+        fill_bf16(&mut kc, cap * kv_dim, 41 + cap as u32);
+        fill_bf16(&mut vc, cap * kv_dim, 42 + cap as u32);
+        unsafe { bp.as_host_slice_mut::<i32>()[0] = base };
+        let attn = |kc: &DeviceBuffer, vc: &DeviceBuffer, q: u64, rel: u64, m: i32, tree: u64, po: u64, pm: u64, pl: u64| {
+            if tree == u64::MAX {
+                k.attention_gqa_flash_splitk(&s, m, q, d(kc), d(vc), rel, d(&bp), hq as i32, hkv as i32, rel_extent as i32, window, cap as i32, splits, scale, po, pm, pl)
+            } else {
+                k.attention_gqa_flash_splitk_tree(&s, m, q, d(kc), d(vc), rel, d(&bp), hq as i32, hkv as i32, rel_extent as i32, window, cap as i32, splits, scale, po, pm, pl, tree)
+            }
+            .unwrap()
+        };
+        for m in 1..=8i32 {
+            attn(&kc, &vc, d(&qa), d(&rel), m, u64::MAX, d(&po_a), d(&pm_a), d(&pl_a));
+            attn(&kc, &vc, d(&qa), d(&rel), m, 0, d(&po_b), d(&pm_b), d(&pl_b));
+            k.attention_gqa_splitk_reduce(&s, m as u32, d(&po_a), d(&pm_a), d(&pl_a), hq as i32, splits, d(&attn_out), d(&lse)).unwrap();
+            k.gate_sink_batch(&s, d(&attn_out), d(&gate), d(&lse), d(&sinks), m, hq as i32, hd as i32, d(&gated_a)).unwrap();
+            k.attention_splitk_reduce_gate(&s, m as u32, d(&po_a), d(&pm_a), d(&pl_a), d(&gate), d(&sinks), hq as i32, splits, d(&gated_b)).unwrap();
+            sync();
+            let n = m as usize * hq * splits as usize;
+            report(
+                &format!("attn chain w={window} base={base} m={m}"),
+                diff(&bytes(&po_a, 0, n * 512), &bytes(&po_b, 0, n * 512))
+                    + diff(&bytes(&pm_a, 0, n * 4), &bytes(&pm_b, 0, n * 4))
+                    + diff(&bytes(&pl_a, 0, n * 4), &bytes(&pl_b, 0, n * 4)),
+            );
+            report(
+                &format!("reduce+gate m={m}"),
+                diff(&bytes(&gated_a, 0, m as usize * hq * hd * 2), &bytes(&gated_b, 0, m as usize * hq * hd * 2)),
+            );
+        }
+        for parents in &trees {
+            let m = parents.len();
+            set_meta(&mut meta, parents);
+            attn(&kc, &vc, d(&qa), d(&rel), m as i32, d(&meta), d(&po_b), d(&pm_b), d(&pl_b));
+            sync();
+            for j in 0..m {
+                let path = path_of(parents, j);
+                let dd = path.len() - 1;
+                // Sequential reference: path nodes' KV / q / bias at consecutive rows.
+                let mut kr = alloc(cap * kv_dim * 2);
+                let mut vr = alloc(cap * kv_dim * 2);
+                copy_into(&mut kr, 0, &kc, 0, cap * kv_dim * 2);
+                copy_into(&mut vr, 0, &vc, 0, cap * kv_dim * 2);
+                let (mut qp, mut rp) = (alloc(8 * hq * hd * 2), alloc(8 * hq * rel_extent * 2));
+                for (r, &n) in path.iter().enumerate() {
+                    let (src, dst) = ((base as usize + n) % cap, (base as usize + r) % cap);
+                    copy_into(&mut kr, dst * kv_dim * 2, &kc, src * kv_dim * 2, kv_dim * 2);
+                    copy_into(&mut vr, dst * kv_dim * 2, &vc, src * kv_dim * 2, kv_dim * 2);
+                    copy_into(&mut qp, r * hq * hd * 2, &qa, n * hq * hd * 2, hq * hd * 2);
+                    copy_into(&mut rp, r * hq * rel_extent * 2, &rel, n * hq * rel_extent * 2, hq * rel_extent * 2);
+                }
+                attn(&kr, &vr, d(&qp), d(&rp), path.len() as i32, u64::MAX, d(&po_a), d(&pm_a), d(&pl_a));
+                sync();
+                let n = hq * splits as usize;
+                report(
+                    &format!("attn tree w={window} base={base} {parents:?} node {j}"),
+                    diff(&bytes(&po_a, dd * n * 512, n * 512), &bytes(&po_b, j * n * 512, n * 512))
+                        + diff(&bytes(&pm_a, dd * n * 4, n * 4), &bytes(&pm_b, j * n * 4, n * 4))
+                        + diff(&bytes(&pl_a, dd * n * 4, n * 4), &bytes(&pl_b, j * n * 4, n * 4)),
+                );
+            }
+        }
+    }
+    println!("kbench_tree_verify_bitexact: {total_bad} differing bytes");
+    assert_eq!(total_bad, 0);
 }
