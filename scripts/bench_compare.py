@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import signal
 import statistics
 import subprocess
@@ -86,6 +87,195 @@ CODE_2K_PROMPT = (
     + CODE_SNIPPET * 4
     + "\nProvide the complete refactored implementation and unit tests:"
 )
+
+COPY_2K_PROMPT = (
+    "Copy the text below verbatim, with no commentary:\n\n"
+    + "The quick brown fox jumps over the lazy dog.\n" * 153
+)
+
+CODE_RUST_IMPL_PROMPT = """
+You are adding a private module to the Rust 2021 crate below. Its upstream
+callers produce timestamped events from a local indexer. Rebuilds must be
+reproducible, including tie breaks. The crate uses only the standard library.
+
+Here are the existing public types from src/model.rs:
+
+    use std::cmp::Ordering;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct StreamId(pub u32);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub struct Cursor {
+        pub epoch: u32,
+        pub offset: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Change {
+        Insert,
+        Update,
+        Delete,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Event {
+        pub stream: StreamId,
+        pub cursor: Cursor,
+        pub change: Change,
+        pub payload: Vec<u8>,
+    }
+
+    impl Event {
+        pub fn checkpoint_key(&self) -> (StreamId, Cursor) {
+            (self.stream, self.cursor)
+        }
+
+        pub fn estimated_bytes(&self) -> usize {
+            self.payload.len().saturating_add(24)
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct OrderKey {
+        pub cursor: Cursor,
+        pub stream: StreamId,
+    }
+
+    impl Ord for OrderKey {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.cursor.cmp(&other.cursor)
+                .then_with(|| self.stream.cmp(&other.stream))
+        }
+    }
+
+    impl PartialOrd for OrderKey {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+Existing bounds and error reporting in src/policy.rs:
+
+    use crate::model::{Cursor, StreamId};
+    use std::fmt;
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct Budget {
+        pub records: usize,
+        pub bytes: usize,
+    }
+
+    impl Default for Budget {
+        fn default() -> Self {
+            Self { records: 256, bytes: 128 * 1024 }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ReplayError {
+        UnknownStream(StreamId),
+        Backwards {
+            stream: StreamId,
+            previous: Cursor,
+            received: Cursor,
+        },
+        RecordTooLarge {
+            stream: StreamId,
+            size: usize,
+            budget: usize,
+        },
+        ConflictingRetry {
+            stream: StreamId,
+            cursor: Cursor,
+        },
+    }
+
+    impl fmt::Display for ReplayError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::UnknownStream(stream) => write!(f, "unknown stream {}", stream.0),
+                Self::Backwards { stream, previous, received } =>
+                    write!(f, "{} moved from {previous:?} to {received:?}", stream.0),
+                Self::RecordTooLarge { stream, size, budget } =>
+                    write!(f, "{} needs {size} bytes with budget {budget}", stream.0),
+                Self::ConflictingRetry { stream, cursor } =>
+                    write!(f, "{} has a conflicting retry at {cursor:?}", stream.0),
+            }
+        }
+    }
+
+    impl std::error::Error for ReplayError {}
+
+A caller builds a batch and then records its checkpoints through a separate
+transaction layer. The caller owns commit/rollback of that transaction.
+
+    use crate::model::{Event, StreamId};
+    use crate::policy::{Budget, ReplayError};
+    use crate::replay::ReplayBuilder;
+
+    fn next_batch(
+        selected: &[StreamId],
+        incoming: impl Iterator<Item = Event>,
+    ) -> Result<Vec<Event>, ReplayError> {
+        let mut replay = ReplayBuilder::new(selected.iter().copied(), Budget::default());
+        for event in incoming {
+            replay.push(event)?;
+        }
+        Ok(replay.drain_batch())
+    }
+
+This is the contract for the missing src/replay.rs module.
+
+1. Provide ReplayBuilder::new(streams: impl IntoIterator<Item = StreamId>,
+   budget: Budget) -> Self. Repeated declared stream IDs name the same stream.
+   Track the latest accepted record per stream, including after a batch drains.
+2. Implement push(&mut self, event: Event) -> Result<(), ReplayError>. Reject
+   unknown streams, records larger than the byte budget, and cursors older
+   than the latest cursor for their stream. A retry at the latest cursor with
+   identical change and payload succeeds without enqueuing again. A different
+   record at that cursor is ConflictingRetry. A rejected push must preserve
+   both the queue and the latest record for that stream.
+3. Implement drain_batch(&mut self) -> Vec<Event>. Return at most the record
+   and byte budgets, in ascending OrderKey order among currently queued events.
+   Leave the first event that would exceed the budget and all later events
+   for the next batch. A zero-record budget returns an empty batch. A single
+   oversized event was already rejected by push, so a positive record budget
+   can always drain the first pending event. Draining an empty queue succeeds.
+4. Inbound streams may interleave in any order. Within a stream, a greater
+   epoch wins regardless of its offset. Arrival order must never break ties
+   across streams. Do not drop pending events simply because a later event
+   from that stream arrives. Own all returned Event values.
+5. Use a data structure that does not sort the entire queue on every push or
+   drain. Do not thread the module or introduce external dependencies. Handle
+   a large payload length defensively when summing a batch's estimated bytes.
+   The public API is single-threaded and synchronous.
+
+For clarity, these two examples describe legitimate input order and results.
+A retry is checked against the last successful push, even before a drain.
+
+    push(stream = 3, cursor = (1, 9), change = Insert, payload = [9])
+    push(stream = 2, cursor = (1, 9), change = Update, payload = [4])
+    push(stream = 3, cursor = (1, 9), change = Insert, payload = [9])
+    drain with room for two -> [(2, (1, 9)), (3, (1, 9))]
+    drain again -> []
+
+    push(stream = 1, cursor = (1, 20), change = Insert, payload = [1, 2])
+    push(stream = 1, cursor = (2, 0), change = Delete, payload = [])
+    push(stream = 1, cursor = (1, 21), change = Insert, payload = [])
+        -> Backwards { previous: (2, 0), received: (1, 21), ... }
+    drain with room for one -> [(1, (1, 20))]
+    drain again -> [(1, (2, 0))]
+
+For the unit tests inside replay.rs, build Event values from a common fixture.
+Include cross-stream ordering with identical cursors, retries before and after
+drain, conflicting retries, cursor rejection followed by a valid record,
+epoch rollover, byte limits, a zero-record budget, and an empty drain. Test
+the public methods rather than the implementation's private queue shape.
+The module must compile against the exact existing types shown above. Write
+the complete src/replay.rs as Rust code, with imports and the tests. Start
+with the first Rust line and emit no markdown fences or explanation.
+""".strip()
 
 
 def read_mem_used_gib() -> float:
@@ -290,7 +480,7 @@ def fmt_dec(d: dict) -> str:
 
 def render_workload_rows(lines: list[str], label: str, a: dict, b: dict | None) -> None:
     wa, wb = a[label], (b[label] if b else None)
-    title = "Prose" if label == "prose" else "Code"
+    title = {"prose": "Prose", "code": "Code", "rust_impl": "Rust Implementation"}[label]
     ptoks = wa.get("prompt_tokens") or ("~2,100" if label == "prose" else "~1,800")
     if wb is None:
         lines.append(f"| **{title} Cold TTFT** ({ptoks} tok) | {wa['greedy_128']['ttft_ms']:.1f} ms |")
@@ -318,7 +508,7 @@ def render_workload_rows(lines: list[str], label: str, a: dict, b: dict | None) 
 def render_markdown(primary: dict, secondary: dict | None = None) -> str:
     lines = ["# BARE v0.1 vs. vLLM Benchmark (DGX Spark / GB10)\n"]
     lines.append(f"- **Model:** `{primary['model']}`")
-    lines.append("- **Workloads:** 2K Technical Prose + Multi-Function Rust/Python Code (`/v1/chat/completions`, streaming)\n")
+    lines.append("- **Workloads:** 2K Technical Prose + Rust/Python Code + Rust Implementation (`/v1/chat/completions`, streaming)\n")
 
     if secondary is None:
         lines.append(f"## {primary['name']} HTTP Streaming Results\n")
@@ -328,6 +518,8 @@ def render_markdown(primary: dict, secondary: dict | None = None) -> str:
         lines.append(f"| Peak Unified Memory Delta | {primary['peak_mem_gib']:.2f} GiB |")
         render_workload_rows(lines, "prose", primary, None)
         render_workload_rows(lines, "code", primary, None)
+        if "rust_impl" in primary:
+            render_workload_rows(lines, "rust_impl", primary, None)
     else:
         lines.append(f"| Metric | {primary['name']} | {secondary['name']} |")
         lines.append("| :--- | :--- | :--- |")
@@ -335,6 +527,12 @@ def render_markdown(primary: dict, secondary: dict | None = None) -> str:
         lines.append(f"| Peak Unified Memory Delta | {primary['peak_mem_gib']:.2f} GiB | {secondary['peak_mem_gib']:.2f} GiB |")
         render_workload_rows(lines, "prose", primary, secondary)
         render_workload_rows(lines, "code", primary, secondary)
+        if "rust_impl" in primary and "rust_impl" in secondary:
+            render_workload_rows(lines, "rust_impl", primary, secondary)
+        elif "rust_impl" in primary or "rust_impl" in secondary:
+            available = primary if "rust_impl" in primary else secondary
+            lines.extend(["", f"## {available['name']} Rust implementation", "", "| Metric | Value |", "| :--- | :--- |"])
+            render_workload_rows(lines, "rust_impl", available, None)
 
     return "\n".join(lines) + "\n"
 
@@ -346,19 +544,28 @@ def main() -> None:
     ap.add_argument("--model", default="thinkingmachines/Inkling-2-Mini")
     ap.add_argument("--api-key", default=None)
     ap.add_argument("--spawn-cmd", default=None, help="Optional shell command to start the server")
+    ap.add_argument("--drafter", help="Drafter name or checkpoint passed to the spawned BARE server")
+    ap.add_argument("--fp8-dense", action="store_true", help="Enable FP8 dense projections on the spawned BARE server")
     ap.add_argument("--cold-boot-s", type=float, default=None)
     ap.add_argument("--save-json", default=None)
     ap.add_argument("--compare-json", default=None, help="Second engine JSON to compare side-by-side")
     ap.add_argument("--output-md", default=None)
     args = ap.parse_args()
+    if (args.drafter or args.fp8_dense) and not args.spawn_cmd:
+        ap.error("--drafter and --fp8-dense require --spawn-cmd to configure BARE")
+    spawn_cmd = args.spawn_cmd
+    if spawn_cmd and args.drafter:
+        spawn_cmd += " --drafter " + shlex.quote(args.drafter)
+    if spawn_cmd and args.fp8_dense:
+        spawn_cmd += " --fp8-dense"
 
     mem_mon = MemMonitor()
     mem_mon.start()
     proc = None
     try:
-        if args.spawn_cmd:
+        if spawn_cmd:
             proc = subprocess.Popen(
-                args.spawn_cmd,
+                spawn_cmd,
                 shell=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -383,6 +590,13 @@ def main() -> None:
             CODE_2K_PROMPT,
             "Explain the time complexity of `verify_step` in one sentence.",
         )
+        rust_impl_res = bench_workload(
+            args.url,
+            args.model,
+            args.api_key,
+            CODE_RUST_IMPL_PROMPT,
+            "Add a test that a conflicting retry leaves the pending batch unchanged.",
+        )
     finally:
         peak_mem_gib = mem_mon.stop()
         if proc is not None:
@@ -402,6 +616,7 @@ def main() -> None:
         "peak_mem_gib": round(peak_mem_gib, 2),
         "prose": prose_res,
         "code": code_res,
+        "rust_impl": rust_impl_res,
     }
 
     if args.save_json:

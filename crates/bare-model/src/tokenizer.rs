@@ -66,6 +66,9 @@ pub fn format_chat_prompt(system: Option<&str>, user: &str, reasoning_effort: f3
     out.push_str("<|message_user|><|content_text|>");
     out.push_str(user);
     out.push_str("<|end_message|><|message_model|>");
+    if eff == 0.0 {
+        out.push_str("<|content_text|>");
+    }
     out
 }
 
@@ -356,6 +359,9 @@ pub fn render_chat_prompt(
     }
 
     out.push_str("<|message_model|>");
+    if reasoning_effort.clamp(0.0, 0.99) == 0.0 && tools.is_none_or(|list| list.is_empty()) {
+        out.push_str("<|content_text|>");
+    }
     Ok(out)
 }
 
@@ -392,8 +398,16 @@ pub struct InklingStreamParser {
 
 impl InklingStreamParser {
     pub fn new(is_chat: bool) -> Self {
+        Self::for_prompt(is_chat, &[])
+    }
+
+    pub fn for_prompt(is_chat: bool, prompt: &[u32]) -> Self {
         Self {
-            span: if is_chat { StreamSpan::Idle } else { StreamSpan::Content },
+            span: if is_chat && prompt.last() != Some(&TOK_CONTENT_TEXT) {
+                StreamSpan::Idle
+            } else {
+                StreamSpan::Content
+            },
             span_tokens: Vec::new(),
             emitted_bytes: 0,
             tool_count: 0,
@@ -518,7 +532,8 @@ mod tests {
         let p = format_chat_prompt(Some("Be concise."), "Hello", 0.0);
         assert!(p.starts_with("<|message_system|><|content_text|>Be concise.<|end_message|>"));
         assert!(p.contains("Thinking effort level: 0<|end_message|>"));
-        assert!(p.ends_with("<|message_user|><|content_text|>Hello<|end_message|><|message_model|>"));
+        assert!(p.ends_with("<|message_user|><|content_text|>Hello<|end_message|><|message_model|><|content_text|>"));
+        assert!(format_chat_prompt(None, "Hello", 0.2).ends_with("<|message_model|>"));
     }
 
     #[test]
@@ -554,6 +569,30 @@ mod tests {
         assert!(rendered.contains("<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>"));
         assert!(rendered.contains("<|message_tool|>get_weather<|content_text|>20C<|end_message|>"));
         assert!(rendered.ends_with("<|message_model|>"));
+    }
+
+    #[test]
+    fn render_effort_none_prefills_only_without_declared_tools() {
+        let msgs = [serde_json::json!({"role":"user", "content":"Hello"})];
+        for tools in [None, Some(&[][..])] {
+            let prompt = render_chat_prompt(&msgs, tools, None, 0.0).unwrap();
+            assert!(prompt.ends_with("<|message_model|><|content_text|>"));
+        }
+        let tools = [serde_json::json!({"type":"function","function":{"name":"weather"}})];
+        assert!(render_chat_prompt(&msgs, Some(&tools), None, 0.0)
+            .unwrap().ends_with("<|message_model|>"));
+        assert!(render_chat_prompt(&msgs, None, None, 0.2)
+            .unwrap().ends_with("<|message_model|>"));
+    }
+
+    #[test]
+    fn prefilled_content_stream_emits_first_sampled_token() {
+        let vocab = [("Paris".into(), 0)].into_iter().collect();
+        let model = tokenizers::models::wordlevel::WordLevel::builder().vocab(vocab).build().unwrap();
+        let tok = BareTokenizer { inner: Tokenizer::new(model) };
+        let mut parser = InklingStreamParser::for_prompt(true, &[TOK_MSG_MODEL, TOK_CONTENT_TEXT]);
+        assert_eq!(parser.push_token(0, &tok), vec![ParsedDelta::Content("Paris".into())]);
+        assert!(InklingStreamParser::for_prompt(true, &[TOK_MSG_MODEL]).push_token(0, &tok).is_empty());
     }
 
     #[test]

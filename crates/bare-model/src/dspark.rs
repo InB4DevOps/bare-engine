@@ -36,6 +36,8 @@ pub struct SpecGenOutput {
     pub decode_ms: f64,
     pub decode_tok_s: f64,
     pub steps: usize,
+    /// Greedy lookup proposals, when lookup was enabled for the request.
+    pub lookup_steps: Option<usize>,
     /// Configured draft length: `1..=7` for a fixed K, `DRAFT_STEPS_AUTO` (0) for adaptive.
     pub draft_steps: usize,
     /// Mean K actually drafted per verify step (equals `draft_steps` when fixed).
@@ -1085,17 +1087,39 @@ pub fn generate_speculative_multimodal_stream(
     draft_steps: usize,
     on_tokens: &mut dyn FnMut(&[u32]) -> bool,
 ) -> Result<SpecGenOutput, String> {
+    generate_speculative_with_lookup_history(
+        engine, dspark, prompt_ids, prompt_ids, visual_spans, max_new_tokens, draft_steps, on_tokens,
+    )
+}
+
+/// Greedy speculation with a full prompt for lookup when prefill reuses cached KV.
+pub fn generate_speculative_with_lookup_history(
+    engine: &mut InklingEngine,
+    dspark: &mut crate::dflash2::SpecDrafter,
+    prompt_ids: &[u32],
+    lookup_history: &[u32],
+    visual_spans: &[(usize, u64, usize)],
+    max_new_tokens: usize,
+    draft_steps: usize,
+    on_tokens: &mut dyn FnMut(&[u32]) -> bool,
+) -> Result<SpecGenOutput, String> {
     if prompt_ids.is_empty() {
         return Err(String::from("prompt_ids cannot be empty"));
     }
     let mut kctl = DraftLenController::new(draft_steps);
     let cfg_draft_steps = if kctl.is_adaptive() { DRAFT_STEPS_AUTO } else { kctl.current() };
     let eos = engine.config().eos_token_id;
+    let lookup_enabled = std::env::var("BARE_NO_LOOKUP").as_deref() != Ok("1");
 
     let t_pre = Instant::now();
     let first_tok = engine.prefill_chunked(prompt_ids, visual_spans, |eng, base_pos, taps, count| {
         dspark.commit_context(eng, taps, base_pos, count)
     })?;
+    let mut lookup = lookup_enabled.then(|| {
+        let mut index = crate::lookup::SuffixLookup::new(lookup_history);
+        index.push_tokens(&[first_tok]);
+        index
+    });
     let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
 
     let mut generated = Vec::with_capacity(max_new_tokens);
@@ -1107,6 +1131,7 @@ pub fn generate_speculative_multimodal_stream(
             decode_ms: 0.0,
             decode_tok_s: 0.0,
             steps: 0,
+            lookup_steps: lookup_enabled.then_some(0),
             draft_steps: cfg_draft_steps,
             mean_draft_steps: 0.0,
             k_switches: 0,
@@ -1124,6 +1149,7 @@ pub fn generate_speculative_multimodal_stream(
     engine.reset_unique_experts_counter();
     let mut cur_tok = first_tok;
     let mut steps = 0usize;
+    let mut lookup_steps = 0usize;
     let mut total_accepted_draft = 0usize;
     let mut total_drafted = 0usize;
     let mut tpot_samples_ms: Vec<f64> = Vec::new();
@@ -1131,7 +1157,12 @@ pub fn generate_speculative_multimodal_stream(
     let mut verify_ms = 0.0;
     let mut commit_ms = 0.0;
     // Capture every verify graph this run can use before timing starts (no kernels execute).
-    engine.prewarm_verify_graphs(kctl.possible_ks().into_iter().map(|k| k + 1))?;
+    if lookup_enabled {
+        let max_k = kctl.possible_ks().into_iter().max().unwrap_or(1);
+        engine.prewarm_verify_graphs(2..=(max_k + 1))?;
+    } else {
+        engine.prewarm_verify_graphs(kctl.possible_ks().into_iter().map(|k| k + 1))?;
+    }
     dspark.prewarm_draft_graphs(engine, kctl.possible_ks())?;
     let mut sum_k = 0usize;
     let t_dec = Instant::now();
@@ -1139,15 +1170,29 @@ pub fn generate_speculative_multimodal_stream(
     while generated.len() < max_new_tokens {
         let base_pos = engine.pos;
         let t_step = Instant::now();
-        let k_steps = kctl.current();
+        let requested_k = kctl.current();
         let accepted_before = total_accepted_draft;
         let drafted_before = total_drafted;
         let t0 = Instant::now();
-        let draft = dspark.draft_block(engine, cur_tok, base_pos, k_steps)?;
+        let proposal = lookup.as_ref().and_then(|index| index.propose(requested_k));
+        let from_lookup = proposal.is_some();
+        let mut lookup_draft = [0u32; 8];
+        let native_draft;
+        let draft = if let Some(continuation) = proposal {
+            lookup_draft[0] = cur_tok;
+            let end = continuation.len() + 1;
+            lookup_draft[1..end].copy_from_slice(continuation);
+            lookup_steps += 1;
+            &lookup_draft[..end]
+        } else {
+            native_draft = dspark.draft_block(engine, cur_tok, base_pos, requested_k)?;
+            &native_draft[..]
+        };
+        let k_steps = draft.len() - 1;
         draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = Instant::now();
-        let (argmax_ids, taps) = engine.verify_block_argmax(&draft)?;
+        let (argmax_ids, taps) = engine.verify_block_argmax(draft)?;
         verify_ms += t1.elapsed().as_secs_f64() * 1000.0;
 
         let mut accepted_in_step = 0usize;
@@ -1199,7 +1244,15 @@ pub fn generate_speculative_multimodal_stream(
             tpot_samples_ms.push(per_tok_ms);
         }
 
-        kctl.observe(total_accepted_draft - accepted_before, total_drafted - drafted_before);
+        let matched = total_accepted_draft - accepted_before;
+        if let Some(index) = lookup.as_mut() {
+            // The shifted target outputs include the next anchor. Never index rejected candidates.
+            index.push_tokens(&generated[step_start_idx..]);
+            if from_lookup {
+                index.observe(matched, k_steps);
+            }
+        }
+        kctl.observe(matched, total_drafted - drafted_before);
         sum_k += k_steps;
         steps += 1;
         cur_tok = next_anchor;
@@ -1254,6 +1307,7 @@ pub fn generate_speculative_multimodal_stream(
         decode_ms,
         decode_tok_s,
         steps,
+        lookup_steps: lookup_enabled.then_some(lookup_steps),
         draft_steps: cfg_draft_steps,
         mean_draft_steps: if steps > 0 { sum_k as f64 / steps as f64 } else { 0.0 },
         k_switches: kctl.switches(),
@@ -1320,6 +1374,7 @@ pub fn generate_speculative_sampled_stream(
             decode_ms: 0.0,
             decode_tok_s: 0.0,
             steps: 0,
+            lookup_steps: None,
             draft_steps: cfg_draft_steps,
             mean_draft_steps: 0.0,
             k_switches: 0,
@@ -1490,6 +1545,7 @@ pub fn generate_speculative_sampled_stream(
         decode_ms,
         decode_tok_s,
         steps,
+        lookup_steps: None,
         draft_steps: cfg_draft_steps,
         mean_draft_steps: if steps > 0 { sum_k as f64 / steps as f64 } else { 0.0 },
         k_switches: kctl.switches(),

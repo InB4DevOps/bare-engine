@@ -12,6 +12,7 @@ use bare_model::tokenizer::{
 };
 use bare_model::{
     find_stop_suffix, format_chat_prompt, generate_speculative_sampled_stream,
+    generate_speculative_with_lookup_history,
     image_placeholder_token_id, load_image_source, parse_reasoning_effort_str, render_chat_prompt,
     BareModelEngine, BareTokenizer, DFlash2Engine, DsparkEngine, DsparkWeights, InklingEngine, InklingModelConfig,
     InklingStreamParser, InklingTextWeights, ModelKind, ParsedDelta, PrefixCache, QuantConfig,
@@ -464,8 +465,9 @@ fn build_multimodal_prompt(
         ids.extend_from_slice(&suffix);
     }
 
+    let suffix = if reasoning_effort == 0.0 { "<|content_text|>" } else { "" };
     let text_turn = tokenizer.encode(
-        &format!("<|message_user|><|content_text|>{text}<|end_message|><|message_model|><|content_text|>"),
+        &format!("<|message_user|><|content_text|>{text}<|end_message|><|message_model|>{suffix}"),
         false,
     )?;
     ids.extend_from_slice(&text_turn);
@@ -682,6 +684,8 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let mut max_seq_len: Option<usize> = None;
     let mut draft_steps: usize = DRAFT_STEPS_AUTO;
     let mut prompt = String::from("The capital of France is");
+    let mut chat = false;
+    let mut reasoning_effort = None;
     let mut prefill_chunk: Option<usize> = None;
     let mut exact_prefill = false;
     let mut fp8_dense = false;
@@ -707,6 +711,11 @@ fn run_bench(args: &[String]) -> Result<(), String> {
                 use_spec = true;
             }
             "--prompt" => prompt = parse_str_flag(args, &mut i, "--prompt")?,
+            "--chat" => chat = true,
+            "--reasoning-effort" => {
+                let value = parse_str_flag(args, &mut i, "--reasoning-effort")?;
+                reasoning_effort = Some(parse_reasoning_effort_str(&value)?);
+            }
             "--spec" => use_spec = true,
             "--max-mem-gb" => {
                 let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
@@ -714,7 +723,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>] [--spec]"
+                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>] [--chat [--reasoning-effort <level>]] [--spec | --drafter <name-or-path>] [--fp8-dense]"
                 );
                 return Ok(());
             }
@@ -726,11 +735,23 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    if !chat && reasoning_effort.is_some() {
+        return Err("--reasoning-effort requires --chat in bare bench".into());
+    }
+    let reasoning_effort = reasoning_effort.unwrap_or(0.9);
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare bench <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
         let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
+        let prompt = if chat {
+            bare_model::render_qwen_chat(
+                &[serde_json::json!({"role": "user", "content": prompt})],
+                reasoning_effort,
+            )
+        } else {
+            prompt
+        };
         return qwen_cli::run_bench(&dir, opts, &prompt, tokens);
     }
     let t_load = Instant::now();
@@ -783,6 +804,11 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     };
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
+    let prompt = if chat {
+        format_chat_prompt(None, &prompt, reasoning_effort)
+    } else {
+        prompt
+    };
     let prompt_ids = tokenizer.encode(&prompt, false)?;
     if let Some(dspark) = dspark_opt.as_mut() {
         let gen = generate_speculative_sampled_stream(
@@ -827,6 +853,9 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             "Draft Length   : mean_K={:.2} | k_switches={}",
             gen.mean_draft_steps, gen.k_switches
         );
+        if let Some(lookup_steps) = gen.lookup_steps {
+            println!("Suffix Lookup  : lookup_steps={lookup_steps}/{}", gen.steps);
+        }
         println!("Output Hash    : {:016x}", fnv1a_tokens(&gen.token_ids));
         println!(
             "Breakdown      : draft={:.1} ms | verify={:.1} ms | commit={:.1} ms",
@@ -1006,11 +1035,12 @@ impl InferenceBackend for BareBackend {
                 .get_or_init(|| TokenVocabulary::from_dir(&self.model_dir))
                 .as_ref()
                 .map_err(Clone::clone)?;
-            let boundary = if params.reasoning_effort > 0.0 {
+            let boundary = if prompt_ids.last() == Some(&TOK_CONTENT_TEXT) {
+                None
+            } else if params.reasoning_effort > 0.0 {
                 Some(TOK_CONTENT_TEXT)
             } else {
-                // Start the answer span in the prompt. The first sampled token
-                // then belongs to the JSON grammar.
+                // Tool declarations can leave the chat template at the model marker.
                 prompt_ids.push(TOK_CONTENT_TEXT);
                 None
             };
@@ -1070,7 +1100,7 @@ impl InferenceBackend for BareBackend {
             stop: params.stop.clone(),
         };
 
-        let mut parser = InklingStreamParser::new(params.is_chat);
+        let mut parser = InklingStreamParser::for_prompt(params.is_chat, &prompt_ids);
         let tokenizer = &self.tokenizer;
         let stops = &params.stop;
         let mut content_tail = String::new();
@@ -1134,16 +1164,23 @@ impl InferenceBackend for BareBackend {
         };
 
         let (completion_tokens, decode_tok_s, accept_rate_pct, mean_k) = if let Some(dspark) = self.dspark.as_mut() {
-            let gen = generate_speculative_sampled_stream(
-                &mut self.engine,
-                dspark,
-                active_prompt,
-                &vis_spans,
-                params.max_tokens,
-                self.draft_steps,
-                &sampling,
-                &mut handle_toks,
-            )?;
+            let gen = if sampling.is_greedy() {
+                generate_speculative_with_lookup_history(
+                    &mut self.engine, dspark, active_prompt, &prompt_ids, &vis_spans,
+                    params.max_tokens, self.draft_steps, &mut handle_toks,
+                )?
+            } else {
+                generate_speculative_sampled_stream(
+                    &mut self.engine,
+                    dspark,
+                    active_prompt,
+                    &vis_spans,
+                    params.max_tokens,
+                    self.draft_steps,
+                    &sampling,
+                    &mut handle_toks,
+                )?
+            };
             let spec = gen.steps > 0;
             (
                 gen.token_ids.len(),
