@@ -14,11 +14,11 @@ impl Occurrences {
     }
 }
 
-/// Incremental 3-, 4-, and 5-token suffix index. Positions identify the first
+/// Incremental 3-, 4-, 5-, and 10-token suffix index. Positions identify the first
 /// continuation token in already verified request history.
 pub struct SuffixLookup {
     tokens: Vec<u32>,
-    occurrences: [HashMap<[u32; 5], Occurrences>; 3],
+    occurrences: [HashMap<[u32; 10], Occurrences>; 4],
     retry_at: usize,
     misses: u32,
 }
@@ -35,10 +35,14 @@ impl SuffixLookup {
         lookup
     }
 
-    fn key(tokens: &[u32], length: usize) -> [u32; 5] {
-        let mut key = [0; 5];
+    fn key(tokens: &[u32], length: usize) -> [u32; 10] {
+        let mut key = [0; 10];
         key[..length].copy_from_slice(&tokens[tokens.len() - length..]);
         key
+    }
+
+    fn slot_lens() -> [usize; 4] {
+        [3, 4, 5, 10]
     }
 
     /// Append only target-verified tokens. Each new token makes the preceding
@@ -46,11 +50,13 @@ impl SuffixLookup {
     pub fn push_tokens(&mut self, tokens: &[u32]) {
         for &token in tokens {
             let index = self.tokens.len();
-            for len in 3..=5.min(index) {
-                self.occurrences[len - 3]
-                    .entry(Self::key(&self.tokens, len))
-                    .or_default()
-                    .record(index);
+            for (slot, len) in Self::slot_lens().into_iter().enumerate() {
+                if len <= index {
+                    self.occurrences[slot]
+                        .entry(Self::key(&self.tokens, len))
+                        .or_default()
+                        .record(index);
+                }
             }
             self.tokens.push(token);
         }
@@ -93,6 +99,30 @@ impl SuffixLookup {
                         return Some(continuation);
                     }
                 }
+            }
+        }
+        None
+    }
+
+    /// High-confidence proposal worthy of skipping a fast neural GPU drafter (DFlash2):
+    /// requires a 10-token verbatim suffix match with at least 6 continuation tokens
+    /// (or `limit` if smaller), eliminating short-idiom false positives on fresh code.
+    pub fn propose_skip_drafter(&self, limit: usize) -> Option<&[u32]> {
+        let end = self.tokens.len();
+        if end < self.retry_at || limit == 0 || end < 10 {
+            return None;
+        }
+        let &anchor = self.tokens.last()?;
+        let min_span = limit.min(6);
+        let suffix = &self.tokens[end - 10..];
+        if suffix.iter().all(|&t| t == anchor) {
+            return None;
+        }
+        let entry = self.occurrences[3].get(&Self::key(&self.tokens, 10))?;
+        for start in [entry.recent, entry.previous].into_iter().flatten() {
+            let continuation = &self.tokens[start..end.min(start.saturating_add(limit))];
+            if continuation.len() >= min_span && continuation.iter().any(|&t| t != anchor) {
+                return Some(continuation);
             }
         }
         None

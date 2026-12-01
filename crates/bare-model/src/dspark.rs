@@ -1156,14 +1156,34 @@ pub fn generate_speculative_with_lookup_history(
     let mut draft_ms = 0.0;
     let mut verify_ms = 0.0;
     let mut commit_ms = 0.0;
-    // Capture every verify graph this run can use before timing starts (no kernels execute).
+    let is_dflash2 = matches!(dspark, crate::dflash2::SpecDrafter::Dflash2(_));
+    let tree_enabled = is_dflash2 && std::env::var("BARE_NO_TREE").as_deref() != Ok("1");
+    let aggressive_lookup = std::env::var("BARE_LOOKUP_AGGRESSIVE").as_deref() == Ok("1");
+    let tree_policy = crate::dflash2::TreeDraftPolicy::from_env();
+    // Capture every verify and draft graph this run can use before timing starts (no kernels execute).
+    let ks = kctl.possible_ks();
+    let max_k = ks.iter().copied().max().unwrap_or(1);
     if lookup_enabled {
-        let max_k = kctl.possible_ks().into_iter().max().unwrap_or(1);
-        engine.prewarm_verify_graphs(2..=(max_k + 1))?;
+        let hi = if tree_enabled {
+            (max_k + 1).max(tree_policy.max_nodes)
+        } else {
+            max_k + 1
+        };
+        engine.prewarm_verify_graphs(2..=hi)?;
+    } else if tree_enabled {
+        engine.prewarm_verify_graphs(ks.iter().map(|&k| (k + 1).min(tree_policy.max_nodes)))?;
     } else {
-        engine.prewarm_verify_graphs(kctl.possible_ks().into_iter().map(|k| k + 1))?;
+        engine.prewarm_verify_graphs(ks.iter().map(|&k| k + 1))?;
     }
-    dspark.prewarm_draft_graphs(engine, kctl.possible_ks())?;
+    if tree_enabled {
+        engine.prewarm_tree_graphs(3..=tree_policy.max_nodes)?;
+        if let crate::dflash2::SpecDrafter::Dflash2(d) = dspark {
+            d.prewarm_tree_draft_graphs(engine, ks.iter().copied())?;
+        }
+    } else {
+        dspark.prewarm_draft_graphs(engine, ks)?;
+    }
+    let mut recent: Vec<(usize, usize)> = Vec::with_capacity(8);
     let mut sum_k = 0usize;
     let t_dec = Instant::now();
 
@@ -1171,60 +1191,81 @@ pub fn generate_speculative_with_lookup_history(
         let base_pos = engine.pos;
         let t_step = Instant::now();
         let requested_k = kctl.current();
-        let accepted_before = total_accepted_draft;
-        let drafted_before = total_drafted;
         let t0 = Instant::now();
-        let proposal = lookup.as_ref().and_then(|index| index.propose(requested_k));
+        let proposal = lookup.as_ref().and_then(|index| {
+            if is_dflash2 && !aggressive_lookup {
+                index.propose_skip_drafter(requested_k)
+            } else {
+                index.propose(requested_k)
+            }
+        });
         let from_lookup = proposal.is_some();
-        let mut lookup_draft = [0u32; 8];
-        let native_draft;
-        let draft = if let Some(continuation) = proposal {
-            lookup_draft[0] = cur_tok;
-            let end = continuation.len() + 1;
-            lookup_draft[1..end].copy_from_slice(continuation);
+        let (toks, parents, k_steps) = if let Some(continuation) = proposal {
+            let mut v = Vec::with_capacity(continuation.len() + 1);
+            v.push(cur_tok);
+            v.extend_from_slice(continuation);
+            let p: Vec<i32> = (0..v.len() as i32).map(|j| j - 1).collect();
+            let k = continuation.len();
             lookup_steps += 1;
-            &lookup_draft[..end]
+            (v, p, k)
+        } else if tree_enabled {
+            let dt = dspark.draft_tree(engine, cur_tok, base_pos, requested_k)?;
+            let recent_accept = if recent.is_empty() {
+                0.0
+            } else {
+                let (a, e) = recent.iter().fold((0, 0), |(a, e), &(x, y)| (a + x, e + y));
+                if e == 0 { 1.0 } else { a as f64 / e as f64 }
+            };
+            let (v, p) = tree_policy.build(&dt, recent_accept);
+            (v, p, requested_k)
         } else {
-            native_draft = dspark.draft_block(engine, cur_tok, base_pos, requested_k)?;
-            &native_draft[..]
+            let v = dspark.draft_block(engine, cur_tok, base_pos, requested_k)?;
+            let p: Vec<i32> = (0..v.len() as i32).map(|j| j - 1).collect();
+            let k = v.len() - 1;
+            (v, p, k)
         };
-        let k_steps = draft.len() - 1;
+        let is_tree = parents.iter().enumerate().any(|(j, &p)| p != j as i32 - 1);
         draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = Instant::now();
-        let (argmax_ids, taps) = engine.verify_block_argmax(draft)?;
+        let (argmax_ids, taps) = if is_tree {
+            engine.verify_tree_argmax(&toks, &parents)?
+        } else {
+            engine.verify_block_argmax(&toks)?
+        };
         verify_ms += t1.elapsed().as_secs_f64() * 1000.0;
 
-        let mut accepted_in_step = 0usize;
-        let mut hit_eos = false;
-        let mut next_anchor = 0u32;
         let step_start_idx = generated.len();
+        let mut path = Vec::with_capacity(8);
+        path.push(0usize);
+        let mut accepted = 0usize;
+        let mut examined = 0usize;
+        let mut hit_eos = false;
 
-        for i in 0..k_steps {
-            let target_tok = argmax_ids[i];
-            accepted_in_step += 1;
+        loop {
+            let cur = *path.last().unwrap();
+            let target_tok = argmax_ids[cur];
             generated.push(target_tok);
-            next_anchor = target_tok;
-            total_drafted += 1;
             if target_tok == eos || generated.len() >= max_new_tokens {
-                if target_tok == draft[i + 1] {
-                    total_accepted_draft += 1;
+                if (0..toks.len()).any(|c| parents[c] == cur as i32 && toks[c] == target_tok) {
+                    examined += 1;
+                    accepted += 1;
+                } else if (0..toks.len()).any(|c| parents[c] == cur as i32) {
+                    examined += 1;
                 }
                 hit_eos = true;
                 break;
             }
-            if target_tok != draft[i + 1] {
+            let has_children = (0..toks.len()).any(|c| parents[c] == cur as i32);
+            if !has_children {
                 break;
             }
-            total_accepted_draft += 1;
-            if i + 1 == k_steps {
-                let bonus_tok = argmax_ids[k_steps];
-                accepted_in_step += 1;
-                generated.push(bonus_tok);
-                next_anchor = bonus_tok;
-                if bonus_tok == eos || generated.len() >= max_new_tokens {
-                    hit_eos = true;
-                }
+            examined += 1;
+            if let Some(c) = (0..toks.len()).find(|&c| parents[c] == cur as i32 && toks[c] == target_tok) {
+                accepted += 1;
+                path.push(c);
+            } else {
+                break;
             }
         }
 
@@ -1232,30 +1273,42 @@ pub fn generate_speculative_with_lookup_history(
             hit_eos = true;
         }
 
+        let n_commit = path.len();
+        let emitted = generated.len() - step_start_idx;
         let t2 = Instant::now();
-        engine.commit_verified(accepted_in_step)?;
-        engine.record_committed_tokens(&draft[..accepted_in_step], false);
-        dspark.commit_decode_context(engine, taps, base_pos, accepted_in_step, hit_eos)?;
+        if is_tree {
+            engine.commit_verified_tree(&path)?;
+        } else {
+            engine.commit_verified(n_commit)?;
+        }
+        let committed: Vec<u32> = path.iter().map(|&n| toks[n]).collect();
+        engine.record_committed_tokens(&committed, false);
+        dspark.commit_decode_context(engine, taps, base_pos, n_commit, hit_eos)?;
         commit_ms += t2.elapsed().as_secs_f64() * 1000.0;
 
         let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
-        let per_tok_ms = step_ms / accepted_in_step.max(1) as f64;
-        for _ in 0..accepted_in_step {
+        let per_tok_ms = step_ms / emitted.max(1) as f64;
+        for _ in 0..emitted {
             tpot_samples_ms.push(per_tok_ms);
         }
 
-        let matched = total_accepted_draft - accepted_before;
+        total_accepted_draft += accepted;
+        total_drafted += examined;
         if let Some(index) = lookup.as_mut() {
             // The shifted target outputs include the next anchor. Never index rejected candidates.
             index.push_tokens(&generated[step_start_idx..]);
             if from_lookup {
-                index.observe(matched, k_steps);
+                index.observe(accepted, k_steps);
             }
         }
-        kctl.observe(matched, total_drafted - drafted_before);
+        kctl.observe(accepted, examined);
+        if recent.len() == 8 {
+            recent.remove(0);
+        }
+        recent.push((accepted, examined));
         sum_k += k_steps;
         steps += 1;
-        cur_tok = next_anchor;
+        cur_tok = *generated.last().unwrap();
         if hit_eos {
             break;
         }

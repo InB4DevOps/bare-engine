@@ -1470,7 +1470,7 @@ impl TreeDraftPolicy {
         let chain = |n: usize| -> (Vec<u32>, Vec<i32>) {
             (d.chain[..=n].to_vec(), (0..=n as i32).map(|j| j - 1).collect())
         };
-        let fork = if self.branch_len == 0 {
+        let fork = if self.branch_len == 0 || k < 5 || (recent_accept > 0.0 && recent_accept < 0.40) {
             None
         } else {
             (0..k).find(|&b| d.margin[b] < self.margin_threshold)
@@ -1557,6 +1557,7 @@ pub fn generate_speculative_tree_greedy(
                 decode_ms: 0.0,
                 decode_tok_s: 0.0,
                 steps: 0,
+                lookup_steps: None,
                 draft_steps: cfg_draft_steps,
                 mean_draft_steps: 0.0,
                 k_switches: 0,
@@ -1695,6 +1696,7 @@ pub fn generate_speculative_tree_greedy(
         decode_ms,
         decode_tok_s: if decode_ms > 0.0 { decode_toks as f64 / (decode_ms / 1000.0) } else { 0.0 },
         steps,
+        lookup_steps: None,
         draft_steps: cfg_draft_steps,
         mean_draft_steps: if steps > 0 { sum_k as f64 / steps as f64 } else { 0.0 },
         k_switches: kctl.switches(),

@@ -822,7 +822,8 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             &mut |_| true,
         )?;
         println!(
-            "=== BARE Benchmark (DSpark Speculative, K={}) ===",
+            "=== BARE Benchmark ({} Speculative, K={}) ===",
+            dspark.name(),
             format_draft_steps(gen.draft_steps)
         );
         println!("Cold Load      : {:.1} ms (mode={})", load_ms, engine.load_mode());
