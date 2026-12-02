@@ -737,19 +737,20 @@ pub fn serve_http_with_config<B: BatchInferenceBackend + Send + 'static>(
     backend: B,
     config: ServeConfig,
 ) -> Result<(), String> {
-    if let Some(origin) = config.cors_origin.as_deref() {
-        validate_cors_origin(origin)?;
-    }
     let listener =
         TcpListener::bind(bind_addr).map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
     serve_connections(listener.incoming(), backend, config)
 }
 
-fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
+/// Serves an externally supplied stream of accepted TCP connections.
+pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     connections: impl IntoIterator<Item = std::io::Result<TcpStream>>,
     backend: B,
     config: ServeConfig,
 ) -> Result<(), String> {
+    if let Some(origin) = config.cors_origin.as_deref() {
+        validate_cors_origin(origin)?;
+    }
     let model_id: Arc<str> = Arc::from(backend.model_id());
     let (tx, rx) = mpsc::sync_channel(config.max_queue.max(1));
     let metrics = Arc::new(ServerMetrics::new());

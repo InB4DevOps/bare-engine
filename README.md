@@ -30,10 +30,19 @@ bare diag
 # 2. Start the OpenAI + Anthropic HTTP/SSE server (port 8080)
 bare serve <model_dir_or_hf_repo> --fp8-dense --ssd-cache-dir ~/.cache/bare/ssd
 
-# 3. Inspect or clear NVMe SSD prefix cache entries
+# 3. In another terminal, chat with the server
+bare chat
+
+# 4. Inspect or clear NVMe SSD prefix cache entries
 bare cache status --dir ~/.cache/bare/ssd
 bare cache clear  --dir ~/.cache/bare/ssd
 ```
+
+To load a model directly for an interactive session, run `bare chat <model_dir_or_hf_repo> --fp8-dense`. A standalone session reuses the model's live KV cache as the conversation grows.
+
+HTTP mode connects to `http://127.0.0.1:8080` by default. For a different server, use `--url http://host:port/v1` or set `BARE_CHAT_URL`. Set `BARE_API_KEY` or pass `--api-key` for an authenticated server. The client discovers the model at startup. Use `--model <id>` to override it.
+
+Inside the REPL, enter `/help` for commands, `/clear` to restart the conversation, or `/exit` to quit. End a line with a backslash to continue the same prompt on the next line. Chat defaults to reasoning effort `none`, temperature `0`, top-p `1`, and at most `2048` completion tokens per turn. Run `bare chat --help` for flags.
 
 See turnkey model playbooks in [recipes/inkling-2-mini.md](recipes/inkling-2-mini.md) (also available as the standalone `inkling-2-mini-bare-dgx-spark` recipe) and [recipes/qwen3-30b-a3b.md](recipes/qwen3-30b-a3b.md).
 
@@ -59,6 +68,8 @@ See turnkey model playbooks in [recipes/inkling-2-mini.md](recipes/inkling-2-min
 | `bare run <model>` | Single-prompt CLI generation (chat or `--raw`, text or `--image`) |
 | `bare bench <model>` | Measure cold load, prefill `tok/s`, decode `tok/s`, TPOT, acceptance rate, and token hash |
 | `bare serve <model>` | Run the OpenAI- and Anthropic-compatible HTTP/SSE server |
+| `bare chat` | Start an interactive chat with a running HTTP server |
+| `bare chat <model>` | Run an interactive chat with a locally loaded model |
 | `bare cache <status\|clear>` | Validate, inspect, or prune `.bssd` NVMe prefix-cache files |
 
 ### `bare serve` / `bare run` / `bare bench` Flags

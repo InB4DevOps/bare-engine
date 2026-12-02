@@ -28,6 +28,7 @@ use bare_server::{
     ResponseFormat, ServeConfig, StreamEvent,
 };
 
+mod chat_cli;
 mod qwen_cli;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -36,7 +37,7 @@ fn print_help() {
     println!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Run prefill and decode throughput benchmark\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    cache    Inspect or clear NVMe SSD prefix cache files\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --fp8-dense                       FP8 dense projections / LM head\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Run prefill and decode throughput benchmark\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect or clear NVMe SSD prefix cache files\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --fp8-dense                       FP8 dense projections / LM head\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version"
     );
 }
@@ -1842,6 +1843,158 @@ fn run_qwen_serve(
     )
 }
 
+struct EngineOptions {
+    max_seq_len: Option<usize>,
+    ssd_dir: Option<PathBuf>,
+    ssd_bytes: Option<u64>,
+    exact_prefill: bool,
+    fp8_dense: bool,
+    draft_steps: usize,
+    use_spec: bool,
+    drafter_choice: DrafterChoice,
+    mem_cfg: MemoryGuardConfig,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            max_seq_len: None,
+            ssd_dir: None,
+            ssd_bytes: None,
+            exact_prefill: false,
+            fp8_dense: false,
+            draft_steps: DRAFT_STEPS_AUTO,
+            use_spec: false,
+            drafter_choice: DrafterChoice::Dspark,
+            mem_cfg: MemoryGuardConfig::default(),
+        }
+    }
+}
+
+impl EngineOptions {
+    fn parse_flag(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
+        match args[*i].as_str() {
+            "--max-seq-len" => self.max_seq_len = Some(parse_u64_flag(args, i, "--max-seq-len")? as usize),
+            "--draft-steps" => self.draft_steps = parse_draft_steps_flag(args, i)?,
+            "--exact-prefill" => self.exact_prefill = true,
+            "--fp8-dense" => self.fp8_dense = true,
+            "--drafter" => {
+                self.drafter_choice = parse_drafter_flag(args, i)?;
+                self.use_spec = true;
+            }
+            "--spec" => self.use_spec = true,
+            "--ssd-cache-dir" => self.ssd_dir = Some(PathBuf::from(parse_str_flag(args, i, "--ssd-cache-dir")?)),
+            "--ssd-cache-gb" => self.ssd_bytes = Some(parse_ssd_gib(&parse_str_flag(args, i, "--ssd-cache-gb")?)?),
+            "--max-mem-gb" => {
+                self.mem_cfg.max_mem_bytes = Some(parse_u64_flag(args, i, "--max-mem-gb")?.saturating_mul(GIB));
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn ssd_config(&self) -> Result<Option<SsdCacheConfig>, String> {
+        if self.ssd_dir.is_none() && self.ssd_bytes.is_none() {
+            return Ok(None);
+        }
+        let dir = self.ssd_dir.clone().or_else(ssd_dir_from_env).filter(|p| !p.as_os_str().is_empty())
+            .ok_or("SSD cache options require a directory from --ssd-cache-dir or BARE_SSD_CACHE_DIR")?;
+        Ok(Some(SsdCacheConfig::new(dir, self.ssd_bytes.unwrap_or_else(ssd_budget_from_env))))
+    }
+
+    fn qwen_options(&self) -> qwen_cli::QwenOpts {
+        qwen_cli::QwenOpts {
+            max_seq_len: self.max_seq_len,
+            prefill_chunk: None,
+            exact_prefill: self.exact_prefill,
+            fp8_lm_head: self.fp8_dense,
+            mem_cfg: self.mem_cfg.clone(),
+        }
+    }
+}
+
+fn load_inkling_backend(
+    dir: PathBuf,
+    options: &EngineOptions,
+    prefix_slots: Option<usize>,
+    batch_lanes: usize,
+    ssd: Option<SsdCacheConfig>,
+) -> Result<(BareBackend, usize), String> {
+    let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
+    let quant = QuantConfig::from_file(dir.join("hf_quant_config.json"))?;
+    let main_st = SafetensorsArchive::open(dir.join("model-00001-of-00001.safetensors"))?;
+    let text_weights = InklingTextWeights::bind(&main_st, &cfg, &quant, ShardConfig::default())?;
+    let tokenizer = BareTokenizer::from_dir(&dir)?;
+
+    let guard = MemoryGuard::new(options.mem_cfg.clone());
+    // Prefix-cache conversations retained (live + stored): auto-sized by memory profile.
+    // When multi-lane batching is active, reserve memory for the 262K paged KV pool unless
+    // `--prefix-slots` was explicitly requested.
+    let prefix_slots = match prefix_slots {
+        Some(n) => n,
+        None if batch_lanes > 1 => 1,
+        None => {
+            let budget = guard
+                .compute_budget(text_weights.total_bytes as u64)
+                .map_err(|e| e.to_string())?;
+            MemoryGuard::default_prefix_slots(&budget)
+        }
+    };
+    let eff_max_seq_len = resolve_max_seq_len_for_copies(
+        options.max_seq_len,
+        &guard,
+        text_weights.total_bytes as u64,
+        options.use_spec,
+        prefix_slots.max(1),
+    )?;
+    let dev = CudaDevice::get(0).map_err(|e| e.to_string())?;
+    let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
+    let comm = Arc::new(NoopCommunicator);
+
+    let mut engine = InklingEngine::new(
+        ctx,
+        &main_st,
+        &text_weights,
+        cfg.clone(),
+        &guard,
+        comm,
+        eff_max_seq_len,
+    )?;
+    if options.fp8_dense {
+        engine.enable_fp8_dense(&guard)?;
+    }
+
+    engine.set_exact_prefill(options.exact_prefill);
+
+    let dspark = if options.use_spec {
+        Some(load_drafter(
+            &options.drafter_choice,
+            &dir,
+            &cfg,
+            &engine,
+            &guard,
+            eff_max_seq_len,
+        )?)
+    } else {
+        None
+    };
+
+    let prefix = PrefixCache::new_with_ssd_config(prefix_slots, &engine, dspark.as_ref(), &guard, ssd)?;
+    let backend = BareBackend {
+        vision: None,
+        dspark,
+        engine,
+        tokenizer,
+        model_id: String::from("thinkingmachines/Inkling-2-Mini"),
+        model_dir: dir,
+        guard,
+        draft_steps: options.draft_steps,
+        prefix,
+        structured_vocab: std::sync::OnceLock::new(),
+    };
+    Ok((backend, prefix_slots))
+}
+
 fn run_serve(args: &[String]) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = None;
     // Loopback unless the operator opts in to network exposure (--host or BARE_HOST).
@@ -1851,37 +2004,21 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| String::from("127.0.0.1"));
     let mut port: u64 = 8080;
     let mut cors_origin: Option<String> = env::var("BARE_CORS_ORIGIN").ok().filter(|s| !s.is_empty());
-    let mut max_seq_len: Option<usize> = None;
     let mut prefix_slots: Option<usize> = None;
-    let mut ssd_dir = None;
-    let mut ssd_bytes = None;
-    let mut exact_prefill = false;
-    let mut fp8_dense = false;
-    let mut draft_steps: usize = DRAFT_STEPS_AUTO;
-    let mut use_spec = false;
-    let mut drafter_choice = DrafterChoice::Dspark;
     let mut api_key: Option<String> = env::var("BARE_API_KEY").ok().filter(|s| !s.is_empty());
     let mut max_queue: usize = 32;
     let mut batch_lanes: usize = 1;
-    let mut mem_cfg = MemoryGuardConfig::default();
 
+    let mut engine_options = EngineOptions::default();
     let mut i = 0;
     while i < args.len() {
+        if engine_options.parse_flag(args, &mut i)? {
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--host" => host = parse_str_flag(args, &mut i, "--host")?,
             "--port" => port = parse_u64_flag(args, &mut i, "--port")?,
-            "--max-seq-len" => {
-                max_seq_len = Some(parse_u64_flag(args, &mut i, "--max-seq-len")? as usize);
-            }
-            "--draft-steps" => {
-                draft_steps = parse_draft_steps_flag(args, &mut i)?;
-            }
-            "--exact-prefill" => exact_prefill = true,
-            "--fp8-dense" => fp8_dense = true,
-            "--drafter" => {
-                drafter_choice = parse_drafter_flag(args, &mut i)?;
-                use_spec = true;
-            }
             "--prefix-slots" => {
                 prefix_slots = if args.get(i + 1).is_some_and(|value| value == "auto") {
                     i += 1;
@@ -1889,12 +2026,6 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 } else {
                     Some(parse_u64_flag(args, &mut i, "--prefix-slots")? as usize)
                 };
-            }
-            "--ssd-cache-dir" => {
-                ssd_dir = Some(PathBuf::from(parse_str_flag(args, &mut i, "--ssd-cache-dir")?));
-            }
-            "--ssd-cache-gb" => {
-                ssd_bytes = Some(parse_ssd_gib(&parse_str_flag(args, &mut i, "--ssd-cache-gb")?)?);
             }
             "--api-key" => api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
             "--cors-origin" => cors_origin = Some(parse_str_flag(args, &mut i, "--cors-origin")?),
@@ -1905,11 +2036,6 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     return Err(format!("--batch-lanes must be 1..={MAX_LANES}, got {batch_lanes}"));
                 }
             }
-            "--max-mem-gb" => {
-                let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
-                mem_cfg.max_mem_bytes = Some(gb.saturating_mul(GIB));
-            }
-            "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
                     "USAGE: bare serve <model_dir_or_hf_repo> [--host 127.0.0.1] [--port 8080] [--spec | --drafter <name>] [--draft-steps auto|1..=7] [--batch-lanes 1..=8] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--cors-origin <origin>] [--max-queue 32]"
@@ -1933,18 +2059,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         eprintln!("{warning}");
     }
 
-    let ssd = if ssd_dir.is_some() || ssd_bytes.is_some() {
-        let dir = ssd_dir.or_else(ssd_dir_from_env).filter(|p| !p.as_os_str().is_empty())
-            .ok_or("--ssd-cache-gb requires --ssd-cache-dir or BARE_SSD_CACHE_DIR")?;
-        Some(SsdCacheConfig::new(dir, ssd_bytes.unwrap_or_else(ssd_budget_from_env)))
-    } else {
-        None
-    };
+    let ssd = engine_options.ssd_config()?;
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
-    let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
+    let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec)?;
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
-        warn_no_spec(use_spec, draft_steps);
-        let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk: None, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
+        warn_no_spec(engine_options.use_spec, engine_options.draft_steps);
+        let opts = engine_options.qwen_options();
         let model_id = model_spec.to_string_lossy().trim_end_matches('/').to_string();
         return run_qwen_serve(
             &dir, opts, &bind_addr, model_id, serve_config,
@@ -1953,68 +2073,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     }
     let t_load = Instant::now();
 
-    let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
-    let quant = QuantConfig::from_file(dir.join("hf_quant_config.json"))?;
-    let main_st = SafetensorsArchive::open(dir.join("model-00001-of-00001.safetensors"))?;
-    let text_weights = InklingTextWeights::bind(&main_st, &cfg, &quant, ShardConfig::default())?;
-    let tokenizer = BareTokenizer::from_dir(&dir)?;
-
-    let guard = MemoryGuard::new(mem_cfg);
-    // Prefix-cache conversations retained (live + stored): auto-sized by memory profile.
-    // When multi-lane batching is active, reserve memory for the 262K paged KV pool unless
-    // `--prefix-slots` was explicitly requested.
-    let prefix_slots = match prefix_slots {
-        Some(n) => n,
-        None if batch_lanes > 1 => 1,
-        None => {
-            let budget = guard
-                .compute_budget(text_weights.total_bytes as u64)
-                .map_err(|e| e.to_string())?;
-            MemoryGuard::default_prefix_slots(&budget)
-        }
-    };
-    let eff_max_seq_len = resolve_max_seq_len_for_copies(
-        max_seq_len,
-        &guard,
-        text_weights.total_bytes as u64,
-        use_spec,
-        prefix_slots.max(1),
-    )?;
-    let dev = CudaDevice::get(0).map_err(|e| e.to_string())?;
-    let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
-    let comm = Arc::new(NoopCommunicator);
-
-    let mut engine = InklingEngine::new(
-        ctx,
-        &main_st,
-        &text_weights,
-        cfg.clone(),
-        &guard,
-        comm,
-        eff_max_seq_len,
-    )?;
-    if fp8_dense {
-        engine.enable_fp8_dense(&guard)?;
-    }
-
-    engine.set_exact_prefill(exact_prefill);
-
-    let dspark = if use_spec {
-        Some(load_drafter(
-            &drafter_choice,
-            &dir,
-            &cfg,
-            &engine,
-            &guard,
-            eff_max_seq_len,
-        )?)
-    } else {
-        None
-    };
-
-    let prefix = PrefixCache::new_with_ssd_config(prefix_slots, &engine, dspark.as_ref(), &guard, ssd)?;
+    let (backend, prefix_slots) = load_inkling_backend(dir, &engine_options, prefix_slots, batch_lanes, ssd)?;
+    let use_spec = engine_options.use_spec;
+    let draft_steps = engine_options.draft_steps;
+    let eff_max_seq_len = backend.engine.max_seq_len;
     let batch = if batch_lanes > 1 {
-        Some(InklingBatchEngine::new(&engine, &guard, batch_lanes, DEFAULT_POOL_TOKENS)?)
+        Some(InklingBatchEngine::new(&backend.engine, &backend.guard, batch_lanes, DEFAULT_POOL_TOKENS)?)
     } else {
         None
     };
@@ -2035,18 +2099,6 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         );
     }
 
-    let backend = BareBackend {
-        vision: None,
-        dspark,
-        engine,
-        tokenizer,
-        model_id: String::from("thinkingmachines/Inkling-2-Mini"),
-        model_dir: dir,
-        guard,
-        draft_steps,
-        prefix,
-        structured_vocab: std::sync::OnceLock::new(),
-    };
     if let Some(batch) = batch {
         serve_http_with_config(
             &bind_addr,
@@ -2225,6 +2277,13 @@ fn main() -> ExitCode {
             }
         },
         "cache" => match cache_command(&args[1..], &mut std::io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        "chat" => match chat_cli::run(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("error: {e}");
