@@ -1,13 +1,15 @@
 [Unit]
-Description=BARE Inference Server (Inkling-2-Mini on GB10)
+Description=BARE Inference Server (NVIDIA GB10)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-# Optional: set BARE_API_KEY=your-secret-key and BARE_SSD_CACHE_DIR=/var/cache/bare in /etc/default/bare
+# Configure BARE_MODEL, BARE_ARGS, BARE_API_KEY, and BARE_SSD_CACHE_DIR in /etc/default/bare
+Environment="BARE_MODEL=thinkingmachines/Inkling-2-Mini"
+Environment="BARE_ARGS=--drafter dflash2 --fp8-dense --host 0.0.0.0 --port 8080"
 EnvironmentFile=-/etc/default/bare
-ExecStart=/usr/local/bin/bare serve thinkingmachines/Inkling-2-Mini --drafter dflash2 --fp8-dense --host 0.0.0.0 --port 8080
+ExecStart=/bin/sh -c 'exec /usr/local/bin/bare serve "$BARE_MODEL" $BARE_ARGS'
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65536

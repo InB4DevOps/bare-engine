@@ -2,153 +2,153 @@
 
 **A single static ARM64 Rust + native Blackwell CUDA (`sm_121a`) inference engine built exclusively for NVIDIA GB10 (DGX Spark & ASUS Ascent GX10, 64 GB & 128 GB).**
 
-Zero Python. Zero PyTorch. Zero cuBLAS/cuDNN. Zero Docker. One ~11 MB native binary that cold-loads **Inkling-2-Mini** in **2.2 seconds**, prefills 2K tokens in **502 ms (`3,989 tok/s`)**, decodes single-stream at **91–140 tok/s**, scales to **188.6 tok/s** across 8 concurrent lanes on a shared **262K paged KV pool**, and serves both **OpenAI** and **Anthropic (`/v1/messages`)** clients with zero quality loss.
+Zero Python. Zero PyTorch. Zero cuBLAS/cuDNN. Zero Docker. One ~11 MB native binary with custom `sm_121a` Tensor-Core prefill, CUDA-graphed speculative decoding, a shared 262K paged KV pool, zero-copy `O_DIRECT` NVMe SSD prefix caching, and native OpenAI + Anthropic (`/v1/messages`) HTTP/SSE serving.
 
 ![BARE v0.4 Benchmark Card](benchmarks/bare-v0.4-benchmark.png)
 
 ---
 
-## Performance on 1× NVIDIA DGX Spark (GB10, 128 GB Unified LPDDR5X)
+## Supported Model Architectures
 
-All single-stream greedy modes are **100% lossless and K-invariant** (every emitted token is verified by the target model's exact argmax).
+Because BARE compiles handwritten `sm_121a` CUDA kernels directly into a single static binary without Python or PyTorch, **models must match a built-in architecture** (auto-detected from `config.json`, loaded from a local directory or auto-downloaded from Hugging Face):
 
-| Model & Mode | Workload | Prefill | Decode (512 gen) | Cold Load |
-| :--- | :--- | :---: | :---: | :---: |
-| **Inkling-2-Mini** (`DFlash2 + Lookup + FP8`) | 2K Copy (`2,003` tok) | **502 ms · 3,989 tok/s** | **140.3 tok/s** (`7.86` tok/step) | **2.27 s** |
-| **Inkling-2-Mini** (`DFlash2 + Tree + FP8`) | 2K Code — Raw (`2,361` tok) | **607 ms · 3,890 tok/s** | **128.9 tok/s** (`7.63` tok/step) | **2.22 s** |
-| **Inkling-2-Mini** (`DFlash2 + Tree + FP8`) | 2K Rust — Chat (`2,041` tok, `effort=none`) | **527 ms · 3,872 tok/s** | **90.8 tok/s** (`5.44` tok/step) | **2.22 s** |
-| **Inkling-2-Mini** (`DFlash2 + Attn v2 + FP8`) | 2K Prose (`2,136` tok) | **557 ms · 3,835 tok/s** | **79.0 tok/s** (`4.48` tok/step) | **2.28 s** |
-| **Inkling-2-Mini** (`DFlash2 + Attn v2 + FP8`) | 8K Long-Context (`8,544` tok) | **2.21 s · 3,867 tok/s** | **110.7 tok/s** (`6.20` tok/step) | **2.30 s** |
-| **Inkling-2-Mini** (`DFlash2 + GPU Argmax + FP8`) | Structured `json_schema` (HTTP SSE) | — | **72.6 tok/s** (`1.71×` vs 1-tok) | **2.28 s** |
-| **Inkling-2-Mini** (`--batch-lanes 8`, `262K` KV) | 8× Concurrent Lanes (Shared / Distinct) | — | **188.6 / 109.9 tok/s** | **2.65 s** |
-| **Qwen3-30B-A3B-NVFP4** (`--fp8-dense`) | 2K Code / 2K Prose (`1,697` / `2,019` tok) | **293 ms · 5,786 tok/s** / **342 ms · 5,900 tok/s** | **72.7 / 70.5 tok/s** | **3.18 s** |
+| Architecture (`model_type`) | Reference Checkpoint & Fine-Tunes | Weights & Quantization | Speculative Decoding | Recipe Guide |
+| :--- | :--- | :--- | :--- | :--- |
+| **`inkling2_loop`** | `thinkingmachines/Inkling-2-Mini` *(+ compatible fine-tunes, text + ViT vision)* | NVFP4 (L0–19) + MXFP8 (L20–23) MoE, BF16 or `--fp8-dense` trunk | `DFlash2` (`--drafter dflash2`), `DSpark` (`--drafter dspark`), Tree + Suffix Lookup | [recipes/inkling-2-mini.md](recipes/inkling-2-mini.md) |
+| **`qwen3_moe`** | `nvidia/Qwen3-30B-A3B-NVFP4` *(+ compatible ModelOpt NVFP4 Qwen3-MoE checkpoints)* | ModelOpt NVFP4 linears & MoE, BF16 or `--fp8-dense` LM head | Plain greedy / sampled (no drafter required) | [recipes/qwen3-30b-a3b.md](recipes/qwen3-30b-a3b.md) |
 
-> Historical benchmark progression (`v0.1` → `v0.4`) and side-by-side harness instructions: [benchmarks/README.md](benchmarks/README.md) and [benchmarks/v0.1-dgx-spark.md](benchmarks/v0.1-dgx-spark.md).
+> **What isn't supported yet:** Arbitrary Hugging Face checkpoints with other `model_type` architectures (e.g., Llama, Gemma, Mistral, Mamba/Nemotron) or `.gguf` files are rejected cleanly at startup until their architecture is wired into `BareModelEngine`.
 
 ---
 
-## 30-Second Quickstart
+## Quickstart
 
 ```bash
-# 1. Verify GB10 CUDA driver & Anti-Zombie unified memory budget
+# 1. Check GB10 CUDA driver & unified memory budget
 bare diag
 
-# 2. Serve Inkling-2-Mini with DFlash2 speculative decoding, FP8 trunk, and NVMe SSD prefix tier
-bare serve thinkingmachines/Inkling-2-Mini \
-  --drafter dflash2 \
-  --fp8-dense \
-  --ssd-cache-dir ~/.cache/bare/ssd
+# 2. Start the OpenAI + Anthropic HTTP/SSE server (port 8080)
+bare serve <model_dir_or_hf_repo> --fp8-dense --ssd-cache-dir ~/.cache/bare/ssd
 
-# 3. Or serve with 8-lane continuous batching & shared 262K paged KV pool
-bare serve thinkingmachines/Inkling-2-Mini \
-  --drafter dflash2 \
-  --fp8-dense \
-  --batch-lanes 8
-
-# 4. Serve Qwen3-30B-A3B-NVFP4 (auto-downloads 18.1 GB shards)
-bare serve nvidia/Qwen3-30B-A3B-NVFP4 --fp8-dense --ssd-cache-dir ~/.cache/bare/ssd
+# 3. Inspect or clear NVMe SSD prefix cache entries
+bare cache status --dir ~/.cache/bare/ssd
+bare cache clear  --dir ~/.cache/bare/ssd
 ```
 
-> **Systemd (Headless DGX Spark / GX10):** Copy [deploy/bare.service](deploy/bare.service) to `/etc/systemd/system/bare.service` (optionally set `BARE_API_KEY=...` in `/etc/default/bare`) and run `sudo systemctl enable --now bare`.
+See turnkey model playbooks in [recipes/inkling-2-mini.md](recipes/inkling-2-mini.md) (also available as the standalone `inkling-2-mini-bare-dgx-spark` recipe) and [recipes/qwen3-30b-a3b.md](recipes/qwen3-30b-a3b.md).
 
 ---
 
-## Architecture & Key Features
+## Core Engine Capabilities
 
-### Speed & `sm_121a` GPU Kernels
-- **DFlash2 + Depth-1 Token-Tree Speculative Verification:** Supports both `incoai/Inkling-2-Mini-DFlash2` (`--drafter dflash2`, position-pointer CUDA graphs + NVFP4 drafter head) and bundled DSpark (`--drafter dspark`), with adaptive draft length (`--draft-steps auto|1..=7`), depth-1 runner-up branching trees, and zero-VRAM **10-gram verbatim suffix lookup**.
-- **Fused Device-Resident Draft Acceptance (`verify_accept_commit`):** Captures target verification, greedy chain/tree acceptance, and conv/KV/taps state compaction inside a single CUDA graph with one host sync per step (10× lower commit overhead).
-- **Native Blackwell Block-Scaled Tensor-Core Prefill:** Uses GB10's 5th-gen `mma.sync.aligned.block_scale` (`m16n8k64` `kind::mxf4nvf4` with checkpoint-exact `fouroversix_mae` activation quantization on layers 0–19, and `m16n8k32` `kind::mxf8f6f4` MXFP8 on layers 20–23) across adaptive 4,096-token chunks (`2,048` under 64 GB caps; `--exact-prefill` retains CUDA-core prefill).
-- **Shared-KV Multi-Row Verify Attention v2:** Double-buffered `cp.async` Split-K FlashDecoding with fused sigmoid output gate, short-conv fusion, and bit-exact paged & tree visibility masks.
-- **Speculative Structured Outputs (`response_format`):** Byte-level incremental JSON Schema / `json_object` FSM (`structured.rs`) verified across `DFlash2` draft blocks with an $O(1)$ GPU `argmax` fast-path (**72.6 tok/s**, byte-identical greedy JSON) plus exact grammar-masked rejection sampling for `temperature > 0`.
-
-### Memory, Context & Tiered Prefix Caching
-- **Shared 262K Paged Global-KV Pool (`--batch-lanes 1..=8`):** Only Inkling's 8 global-attention visits allocate 64-token pages (`32 KiB/token` = **8.00 GiB** at `262,144` tokens), while the 40 local visits use bounded sliding-window rings; automatically scales down under `MemoryGuard` (`--max-mem-gb 64`).
-- **Zero-Copy Unified-Memory NVMe SSD Prefix Tier (`--ssd-cache-dir`, `--ssd-cache-gb`):** Spills evicted `Inkling + DFlash2` and `Qwen3-30B-A3B` conversations via `O_DIRECT` through CUDA `DEVICEMAP`-registered unified memory (zero host-to-device `memcpy`; restores 260 MiB in **53.8 ms** vs. 357 ms re-prefill with **0 differing bytes**). Inspect or prune disk entries anytime via `bare cache status` and `bare cache clear`.
-- **Message-Boundary & Disconnect Checkpointing:** Retains reusable prefix checkpoints at multi-turn chat boundaries and across mid-stream SSE client disconnects, reporting `cached_tokens` / `cache_read_input_tokens` in usage responses.
-
-### Agentic HTTP Server (`bare serve`)
-- **Dual OpenAI + Anthropic Native Protocol:**
-  - `POST /v1/chat/completions` (`n = 1..=8` choices, SSE streaming, `reasoning_content`, `tool_calls`, `response_format`, base64 vision images) & `POST /v1/completions`
-  - `POST /v1/messages` & `POST /v1/messages/count_tokens` (native Anthropic SSE lifecycle with `thinking_delta`, `text_delta`, and `input_json_delta` tool streaming)
-  - Auth via `Authorization: Bearer <key>` or `x-api-key: <key>`, HTTP `429` queue backpressure (`--max-queue`), and Prometheus `/metrics` (`bare_ssd_spills_total`, `bare_ssd_restores_total`, `bare_prefix_cached_tokens_total`, `bare_active_requests`, `MemAvailable`).
-- **Stateless Tool-Refusal Guard:** Automatically detects repeated identical tool-permission denials in the current user turn (injecting a nudge at 3× and cleanly stopping at 8×; opt-out via `"refusal_guard": false`) so local coding agents never spin on unapproved shell commands.
+- **Native Blackwell `sm_121a` Kernels:** Block-scaled `mma.sync.aligned.block_scale` (`m16n8k64` NVFP4 with `fouroversix_mae` activation quantization & `m16n8k32` MXFP8), double-buffered `cp.async` Split-K FlashDecoding v2, streaming `__ldcs` grouped MoE, and GB10 L1-preserving shared-memory carveouts.
+- **Lossless Speculative Decoding:** Position-pointer CUDA-graphed `DFlash2` and `DSpark` drafters, depth-1 runner-up token-tree verification, zero-VRAM 10-gram verbatim suffix lookup, fused on-device `verify_accept_commit` graphs, and exact speculative rejection sampling (`temperature > 0`).
+- **Tiered Memory & 262K Paged KV Pool:** Anti-Zombie `MemoryGuard` (auto-sizing for 64 GB and 128 GB systems), shared 64-token paged global KV pool (`--batch-lanes 1..=8` up to `262,144` tokens), multi-slot L1 GPU LRU prefix cache, message-boundary & disconnect checkpoints, and zero-copy `O_DIRECT` NVMe SSD spill/restore (`DEVICEMAP` unified memory, 0 differing bytes).
+- **Agentic HTTP/SSE Server:** OpenAI (`/v1/chat/completions`, `/v1/completions`, `n = 1..=8`, `response_format` JSON Schema with GPU `argmax` fast-path, `tool_calls`, vision) + native Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), stateless tool-refusal loop guard, HTTP `429` queue backpressure, and Prometheus `/metrics`.
 
 ---
 
-## Agent & Client Setup
+## Complete CLI & Configuration Reference
 
-### Claude Code (Native Anthropic `/v1/messages`)
+### Commands
+
+| Command | Purpose |
+| :--- | :--- |
+| `bare diag` | Probe GB10 CUDA driver, unified memory headroom, and 64/128 GB `MemoryGuard` profile |
+| `bare inspect <model>` | Zero-copy `mmap` validation of checkpoint safetensors, quantization config, and tokenizer |
+| `bare run <model>` | Single-prompt CLI generation (chat or `--raw`, text or `--image`) |
+| `bare bench <model>` | Measure cold load, prefill `tok/s`, decode `tok/s`, TPOT, acceptance rate, and token hash |
+| `bare serve <model>` | Run the OpenAI- and Anthropic-compatible HTTP/SSE server |
+| `bare cache <status\|clear>` | Validate, inspect, or prune `.bssd` NVMe prefix-cache files |
+
+### `bare serve` / `bare run` / `bare bench` Flags
+
+| Flag | Default | Applies To | Description |
+| :--- | :---: | :---: | :--- |
+| `--host <ip>` | `0.0.0.0` | `serve` | Bind address for HTTP server |
+| `--port <port>` | `8080` | `serve` | TCP port for HTTP server |
+| `--api-key <key>` | `BARE_API_KEY` | `serve` | Require `Authorization: Bearer <key>` or `x-api-key: <key>` on `/v1/*` |
+| `--max-queue <N>` | `32` | `serve` | Max queued HTTP requests before returning `429 Too Many Requests` |
+| `--drafter <dflash2\|dspark\|path>` | off | Inkling | Enable speculative decoding with `DFlash2` (HF or local dir) or bundled `DSpark` |
+| `--spec` | off | Inkling | Shorthand for `--drafter dspark` |
+| `--draft-steps <auto\|1..=7>` | `auto` | Inkling | Adaptive draft length controller (`auto`) or fixed draft length `K` |
+| `--fp8-dense` | off | Both | Quantize dense trunk projections (Inkling) or LM head (Qwen) to E4M3 FP8 at load |
+| `--batch-lanes <1..=8>` | `1` | `serve` (Inkling) | Enable multi-lane continuous batching backed by the shared `262K` paged KV pool |
+| `--max-seq-len <N>` | `auto` | Both | Max sequence context length (auto-sized by `MemoryGuard` when omitted) |
+| `--prefix-slots <auto\|0..N>` | `auto` (`2` on 128G, `1` on 64G) | `serve` | Retained L1 GPU prefix-cache conversations (`0` disables prefix reuse) |
+| `--ssd-cache-dir <path>` | `BARE_SSD_CACHE_DIR` | `serve` | Directory for zero-copy `O_DIRECT` NVMe SSD prefix cache tier |
+| `--ssd-cache-gb <float>` | `32.0` | `serve` | Disk cap in GiB for LRU eviction in `--ssd-cache-dir` |
+| `--prefill-chunk <1..=4096>` | `4096` (128G) / `2048` (64G) | `run`, `bench` | Max tokens per batched prefill chunk (`1024` when `--exact-prefill` is set) |
+| `--exact-prefill` | off | Both | Use CUDA-core prefill instead of Tensor-Core MMA prefill |
+| `--max-mem-gb <N>` | system RAM | All | Cap total unified memory budget in GiB (e.g. `64` to coexist with other workloads) |
+| `--os-reserve-gb <N>` | `12` (128G) / `8` (64G) | `diag` | Override OS unified-memory safety reserve |
+| `--chat` / `--raw` | raw (`bench`), chat (`run`) | `bench`, `run` | Toggle chat template formatting on CLI prompts |
+| `--reasoning-effort <level>` | `0.9` | `run`, `bench --chat` | `none` (`0.0`), `minimal` (`0.1`), `low` (`0.2`), `medium` (`0.5`), `high` (`0.8`), `xhigh`/`max` (`0.95`), or `0.0..=0.99` |
+
+### Environment Variables
+
+| Variable | Default | Description |
+| :--- | :---: | :--- |
+| `HF_TOKEN` | unset | Hugging Face token for gated/private model auto-downloads |
+| `BARE_API_KEY` | unset | Default bearer / `x-api-key` secret for `bare serve` |
+| `BARE_SSD_CACHE_DIR` | unset | Default NVMe SSD prefix-cache directory |
+| `BARE_SSD_CACHE_GB` | `32.0` | Default NVMe SSD cache capacity in GiB |
+| `BARE_NO_LOOKUP` | `0` | Set `1` to disable CPU prompt/history suffix lookup |
+| `BARE_NO_TREE` | `0` | Set `1` to force chain-only `DFlash2` verification |
+| `BARE_HOST_ACCEPT` | `0` | Set `1` to use host-side draft walk instead of fused device `verify_accept_commit` |
+| `BARE_BF16_MOE_PREFILL` | `0` | Set `1` to use BF16-dequantized MoE prefill instead of native `sm_121a` FP4/MXFP8 MMA |
+| `BARE_ATTN_V1` | `0` | Set `1` to use legacy Split-K verify attention kernel |
+
+### Per-Request HTTP API Parameters
+
+Supported dynamically per request without restarting `bare serve`:
+
+| Parameter | Endpoints | Description |
+| :--- | :--- | :--- |
+| `messages`, `system` | `/v1/chat/completions`, `/v1/messages` | Conversation turns (text, base64 images, tool calls, tool results, prior reasoning) |
+| `stream` | All generation routes | `true` for Server-Sent Events (OpenAI chunks or Anthropic `message_start`..`message_stop`) |
+| `max_tokens` / `max_completion_tokens` | All generation routes | Maximum generated tokens |
+| `temperature`, `top_p`, `seed` | All generation routes | Greedy (`temperature: 0`) or exact sampled decoding |
+| `n` (`1..=8`) | `/v1/chat/completions`, `/v1/completions` | Parallel non-streaming completions reusing the prefilled prompt |
+| `stop` / `stop_sequences` | All generation routes | Custom string stop sequences |
+| `reasoning_effort` | `/v1/chat/completions` | `"none"` (skips thinking completely), `"minimal"`, `"low"`, `"medium"`, `"high"`, `"max"` |
+| `thinking` | `/v1/messages` | `{"type": "disabled"}` or `{"type": "enabled", "budget_tokens": N}` |
+| `response_format` | `/v1/chat/completions` | `{"type": "text"}`, `{"type": "json_object"}`, or strict `{"type": "json_schema", ...}` |
+| `tools`, `tool_choice` | `/v1/chat/completions`, `/v1/messages` | Function/tool definitions (`auto`, `none`, `any`, or specific tool) |
+| `refusal_guard` | `/v1/chat/completions`, `/v1/messages` | Default `true` (3× nudge / 8× stop on repeated identical tool-permission denials); `false` disables |
+
+---
+
+## HTTP Endpoints & Client Examples
+
+| Method & Path | Description |
+| :--- | :--- |
+| `POST /v1/chat/completions` | OpenAI Chat Completions (streaming SSE, tools, `response_format`, vision, `cached_tokens`) |
+| `POST /v1/completions` | OpenAI Text Completions |
+| `POST /v1/messages` | Anthropic Messages API (Claude Code compatible) |
+| `POST /v1/messages/count_tokens` | Anthropic prompt token counter |
+| `GET /v1/models` | Active model metadata |
+| `GET /health` | Readiness probe (`200 OK`) |
+| `GET /metrics` | Prometheus text metrics |
+
 ```bash
+# Connect Claude Code directly to local BARE
 ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \
 ANTHROPIC_API_KEY=bare-local \
-claude --model thinkingmachines/Inkling-2-Mini
-```
-
-### OpenCode / OpenAI Tool Calling & Structured JSON
-Point any OpenAI-compatible client (OpenCode, Aider, Open WebUI, Python SDK) at `http://<spark-ip>:8080/v1`:
-```bash
-curl -s http://127.0.0.1:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "thinkingmachines/Inkling-2-Mini",
-    "reasoning_effort": "none",
-    "messages": [{"role": "user", "content": "Return a JSON summary of GB10 memory bandwidth."}],
-    "response_format": {
-      "type": "json_schema",
-      "json_schema": {
-        "name": "gb10_spec",
-        "strict": true,
-        "schema": {
-          "type": "object",
-          "required": ["chip", "bandwidth_gb_s"],
-          "additionalProperties": false,
-          "properties": {
-            "chip": {"type": "string"},
-            "bandwidth_gb_s": {"type": "number"}
-          }
-        }
-      }
-    }
-  }'
-```
-
-### Multimodal Vision (Base64 / Local Image)
-```python
-from openai import OpenAI
-
-client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="bare-local")
-resp = client.chat.completions.create(
-    model="thinkingmachines/Inkling-2-Mini",
-    messages=[{
-        "role": "user",
-        "content": [
-            {"type": "text", "text": "What is shown in this diagram?"},
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,<BASE64_PNG>"}},
-        ],
-    }],
-    extra_body={"reasoning_effort": "low"},
-)
-print(resp.choices[0].message.content)
+claude --model <served-model-id>
 ```
 
 ---
 
-## Build & Verify from Source
+## Build from Source
 
 ```bash
 export PATH="$HOME/.cargo/bin:/usr/local/cuda/bin:$PATH"
 cargo test --workspace
 cargo build --release --locked
-
-# Native CLI benchmark (raw or chat-formatted)
-./target/release/bare bench thinkingmachines/Inkling-2-Mini \
-  --drafter dflash2 --fp8-dense --chat --reasoning-effort none \
-  --tokens 512 --prompt "Implement a lock-free ring buffer in Rust."
 ```
 
-## Roadmap
-- **Dual-Spark ConnectX-7 Tensor/Expert Parallelism (`--tp 2`):** 200 Gb/s RDMA all-reduce across two linked DGX Sparks (`ShardConfig` / communicator hooks already wired).
+Benchmark harness and historical progression (`v0.1` → `v0.4`): [benchmarks/README.md](benchmarks/README.md) and [benchmarks/v0.1-dgx-spark.md](benchmarks/v0.1-dgx-spark.md).
 
 ## License
 Apache-2.0 — see [LICENSE](LICENSE).
