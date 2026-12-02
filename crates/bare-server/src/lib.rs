@@ -11,9 +11,10 @@ pub mod metrics;
 mod refusal_guard;
 pub mod scheduler;
 
-use scheduler::{BatchInferenceBackend, BatchRequest, ResponseEvents, ServerChunk};
+use scheduler::{ResponseEvents, ServerChunk};
 
 pub use metrics::{MetricsBackend, ServerMetrics};
+pub use scheduler::{BatchInferenceBackend, BatchRequest};
 
 pub fn server_banner() -> &'static str {
     "bare-server v0.1 (OpenAI HTTP/SSE)"

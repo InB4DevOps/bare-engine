@@ -155,6 +155,22 @@ pub(crate) fn run(
         if !first.is_cancelled() {
             jobs.push(first);
         }
+        if capacity > 1 {
+            let deadline = std::time::Instant::now() + Duration::from_millis(2);
+            while jobs.len() < capacity {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                match rx.recv_timeout(rem) {
+                    Ok(next) => {
+                        if !next.is_cancelled() {
+                            jobs.push(next);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
         while jobs.len() < capacity {
             let Ok(next) = rx.try_recv() else { break };
             if !next.is_cancelled() {

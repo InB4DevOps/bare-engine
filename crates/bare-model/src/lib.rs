@@ -27,6 +27,7 @@ pub use dspark::{
     DraftLenController, DsparkEngine,
     SpecGenOutput, DRAFT_STEPS_AUTO,
 };
+pub use engine::paged_batch::{InklingBatchEngine, PagedKvPool, DEFAULT_POOL_TOKENS, MAX_LANES};
 pub use engine::{EngineSnapshot, GenOutput, InklingEngine, DEFAULT_PREFILL_B, MAX_PREFILL_B, MAX_VERIFY_B};
 pub use lookup::SuffixLookup;
 pub use model_engine::{generate_stream, BareModelEngine, ModelKind};

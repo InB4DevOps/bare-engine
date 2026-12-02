@@ -15,17 +15,17 @@ use bare_model::{
     find_stop_suffix, format_chat_prompt, generate_speculative_sampled_stream,
     generate_speculative_structured_stream, generate_speculative_with_lookup_history,
     image_placeholder_token_id, load_image_source, parse_reasoning_effort_str, render_chat_prompt,
-    BareModelEngine, BareTokenizer, DFlash2Engine, DsparkEngine, DsparkWeights, InklingEngine, InklingModelConfig,
-    InklingStreamParser, InklingTextWeights, ModelKind, ParsedDelta, PrefixCache, QuantConfig,
-    SafetensorsArchive, SamplingParams, ShardConfig, SpecDrafter, VisionEngine, DRAFT_STEPS_AUTO,
-    MAX_PREFILL_B,
+    BareModelEngine, BareTokenizer, DFlash2Engine, DsparkEngine, DsparkWeights, InklingBatchEngine, InklingEngine,
+    InklingModelConfig, InklingStreamParser, InklingTextWeights, ModelKind, ParsedDelta, PrefixCache, QuantConfig,
+    SafetensorsArchive, SamplingParams, ShardConfig, SpecDrafter, VisionEngine, DEFAULT_POOL_TOKENS, DRAFT_STEPS_AUTO,
+    MAX_LANES, MAX_PREFILL_B,
 };
 use bare_runtime::comm::NoopCommunicator;
 use bare_runtime::diag::run_system_diag;
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB, MIB};
 use bare_server::{
-    serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, ResponseFormat, ServeConfig,
-    StreamEvent,
+    serve_http_with_config, BatchInferenceBackend, BatchRequest, GenerateParams, GenerateStats, InferenceBackend,
+    ResponseFormat, ServeConfig, StreamEvent,
 };
 
 mod qwen_cli;
@@ -975,6 +975,264 @@ struct BareBackend {
     structured_vocab: std::sync::OnceLock<Result<TokenVocabulary, String>>,
 }
 
+struct MultiLaneBareBackend {
+    inner: BareBackend,
+    batch: InklingBatchEngine,
+    max_lanes: usize,
+}
+
+struct ActiveHttpLane {
+    slot: usize,
+    job_idx: usize,
+    choice_idx: usize,
+    prompt_tokens: usize,
+    max_tokens: usize,
+    stops: Vec<String>,
+    parser: InklingStreamParser,
+    content_tail: String,
+    t_req: Instant,
+    t_dec: Instant,
+    ttft_ms: Option<f64>,
+    emitted: usize,
+    stopped_by_seq: bool,
+}
+
+impl MultiLaneBareBackend {
+    fn emit_lane_token(
+        tokenizer: &BareTokenizer,
+        lane: &mut ActiveHttpLane,
+        job: &BatchRequest,
+        tok: u32,
+    ) -> bool {
+        if lane.ttft_ms.is_none() {
+            lane.ttft_ms = Some(lane.t_req.elapsed().as_secs_f64() * 1000.0);
+        }
+        lane.emitted += 1;
+        for ev in lane.parser.push_token(tok, tokenizer) {
+            let mapped = match ev {
+                ParsedDelta::Reasoning(r) => StreamEvent::Reasoning(r),
+                ParsedDelta::Content(c) => {
+                    if !lane.stops.is_empty() {
+                        lane.content_tail.push_str(&c);
+                        if let Some(cut) = find_stop_suffix(&lane.content_tail, &lane.stops) {
+                            let keep_len = lane.content_tail.len() - cut;
+                            let emit_part = if c.len() > keep_len {
+                                c[..c.len() - keep_len].to_string()
+                            } else {
+                                String::new()
+                            };
+                            lane.stopped_by_seq = true;
+                            if !emit_part.is_empty() && !job.event(lane.choice_idx, StreamEvent::Content(emit_part)) {
+                                return false;
+                            }
+                            return false;
+                        }
+                        if lane.content_tail.len() > 256 {
+                            let trim = lane.content_tail.len() - 256;
+                            if lane.content_tail.is_char_boundary(trim) {
+                                lane.content_tail.drain(..trim);
+                            }
+                        }
+                    }
+                    StreamEvent::Content(c)
+                }
+                ParsedDelta::ToolCall { index, id, name, arguments } => {
+                    StreamEvent::ToolCall { index, id, name, arguments }
+                }
+            };
+            if !job.event(lane.choice_idx, mapped) {
+                return false;
+            }
+        }
+        !lane.stopped_by_seq
+    }
+
+    fn finish_lane(lane: ActiveHttpLane, job: &BatchRequest) {
+        let dec_s = lane.t_dec.elapsed().as_secs_f64();
+        let decode_tok_s = (dec_s > 0.0 && lane.emitted > 1)
+            .then_some((lane.emitted - 1) as f64 / dec_s);
+        let finish_reason = if lane.emitted >= lane.max_tokens && !lane.stopped_by_seq {
+            "length"
+        } else {
+            "stop"
+        };
+        let _ = job.finish(
+            lane.choice_idx,
+            Ok(GenerateStats {
+                prompt_tokens: lane.prompt_tokens,
+                cached_tokens: 0,
+                completion_tokens: lane.emitted,
+                finish_reason: finish_reason.into(),
+                ttft_ms: lane.ttft_ms,
+                decode_tok_s,
+                prefix_cache_hit: Some(false),
+                ..Default::default()
+            }),
+        );
+    }
+}
+
+impl BatchInferenceBackend for MultiLaneBareBackend {
+    fn model_id(&self) -> &str {
+        InferenceBackend::model_id(&self.inner)
+    }
+
+    fn max_batch_size(&self) -> usize {
+        self.max_lanes
+    }
+
+    fn validate_response_format(format: &ResponseFormat) -> Result<(), String> {
+        <BareBackend as InferenceBackend>::validate_response_format(format)
+    }
+
+    fn run_batch(&mut self, jobs: Vec<BatchRequest>) {
+        let mut batchable = Vec::new();
+        let mut solo = Vec::new();
+        for (job_idx, job) in jobs.iter().enumerate() {
+            if job.count_only {
+                job.finish_count(self.inner.count_tokens(&job.params));
+                continue;
+            }
+            for choice_idx in 0..job.choices {
+                if job.is_cancelled() {
+                    break;
+                }
+                let params = job.choice_params(choice_idx);
+                if !params.response_format.is_structured() && params.image_urls.is_empty() {
+                    batchable.push((job_idx, choice_idx, params));
+                } else {
+                    solo.push((job_idx, choice_idx, params));
+                }
+            }
+        }
+
+        if batchable.len() == 1 {
+            solo.insert(0, batchable.pop().unwrap());
+        }
+
+        for chunk in batchable.chunks(self.max_lanes) {
+            let mut active: Vec<ActiveHttpLane> = Vec::with_capacity(chunk.len());
+            for (job_idx, choice_idx, params) in chunk {
+                let job = &jobs[*job_idx];
+                if job.is_cancelled() {
+                    continue;
+                }
+                let t_req = Instant::now();
+                let prompt_ids = match inkling_request_tokens(&self.inner.tokenizer, params) {
+                    Ok(ids) if !ids.is_empty() => ids,
+                    Ok(_) => {
+                        let _ = job.finish(*choice_idx, Err("prompt produced zero tokens".into()));
+                        continue;
+                    }
+                    Err(e) => {
+                        let _ = job.finish(*choice_idx, Err(e));
+                        continue;
+                    }
+                };
+                let prompt_tokens = prompt_ids.len();
+                if !job.event(*choice_idx, StreamEvent::Start { prompt_tokens, cached_tokens: 0 }) {
+                    continue;
+                }
+                let sampling = SamplingParams {
+                    temperature: params.temperature,
+                    top_p: params.top_p,
+                    seed: params.seed,
+                    stop: params.stop.clone(),
+                };
+                let slot = match self.batch.admit_sampled(
+                    &mut self.inner.engine,
+                    &prompt_ids,
+                    params.max_tokens.max(1),
+                    sampling,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = job.finish(*choice_idx, Err(e));
+                        continue;
+                    }
+                };
+                let first_tok = self.batch.lane(slot).unwrap().generated[0];
+                let seq_done = self.batch.lane(slot).unwrap().done;
+                let mut lane = ActiveHttpLane {
+                    slot,
+                    job_idx: *job_idx,
+                    choice_idx: *choice_idx,
+                    prompt_tokens,
+                    max_tokens: params.max_tokens.max(1),
+                    stops: params.stop.clone(),
+                    parser: InklingStreamParser::for_prompt(params.is_chat, &prompt_ids),
+                    content_tail: String::new(),
+                    t_req,
+                    t_dec: Instant::now(),
+                    ttft_ms: None,
+                    emitted: 0,
+                    stopped_by_seq: false,
+                };
+                let keep_going = Self::emit_lane_token(&self.inner.tokenizer, &mut lane, job, first_tok);
+                if !keep_going || seq_done {
+                    let _ = self.batch.release(slot);
+                    if keep_going || lane.stopped_by_seq {
+                        Self::finish_lane(lane, job);
+                    }
+                } else {
+                    lane.t_dec = Instant::now();
+                    active.push(lane);
+                }
+            }
+
+            while !active.is_empty() {
+                let mut kept = Vec::with_capacity(active.len());
+                for lane in active {
+                    if jobs[lane.job_idx].is_cancelled() {
+                        let _ = self.batch.release(lane.slot);
+                    } else {
+                        kept.push(lane);
+                    }
+                }
+                active = kept;
+                if active.is_empty() {
+                    break;
+                }
+
+                if let Err(e) = self.batch.step(&mut self.inner.engine) {
+                    for lane in active.drain(..) {
+                        let _ = self.batch.release(lane.slot);
+                        let _ = jobs[lane.job_idx].finish(lane.choice_idx, Err(e.clone()));
+                    }
+                    break;
+                }
+
+                let mut next_active = Vec::with_capacity(active.len());
+                for mut lane in active {
+                    let job = &jobs[lane.job_idx];
+                    let seq = self.batch.lane(lane.slot).unwrap();
+                    let tok = *seq.generated.last().unwrap();
+                    let seq_done = seq.done;
+                    let keep_going = Self::emit_lane_token(&self.inner.tokenizer, &mut lane, job, tok);
+                    if !keep_going || seq_done {
+                        let _ = self.batch.release(lane.slot);
+                        if keep_going || lane.stopped_by_seq {
+                            Self::finish_lane(lane, job);
+                        }
+                    } else {
+                        next_active.push(lane);
+                    }
+                }
+                active = next_active;
+            }
+        }
+
+        for (job_idx, choice_idx, params) in solo {
+            let job = &jobs[job_idx];
+            if job.is_cancelled() {
+                continue;
+            }
+            let result = self.inner.generate_stream(&params, &mut |ev| job.event(choice_idx, ev));
+            let _ = job.finish(choice_idx, result);
+        }
+    }
+}
+
 fn inkling_request_tokens(tokenizer: &BareTokenizer, params: &GenerateParams) -> Result<Vec<u32>, String> {
     let formatted = if params.is_chat && !params.messages.is_empty() {
         render_chat_prompt(
@@ -1593,6 +1851,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut drafter_choice = DrafterChoice::Dspark;
     let mut api_key: Option<String> = env::var("BARE_API_KEY").ok().filter(|s| !s.is_empty());
     let mut max_queue: usize = 32;
+    let mut batch_lanes: usize = 1;
     let mut mem_cfg = MemoryGuardConfig::default();
 
     let mut i = 0;
@@ -1628,6 +1887,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
             "--api-key" => api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
             "--max-queue" => max_queue = parse_u64_flag(args, &mut i, "--max-queue")? as usize,
+            "--batch-lanes" => {
+                batch_lanes = parse_u64_flag(args, &mut i, "--batch-lanes")? as usize;
+                if !(1..=MAX_LANES).contains(&batch_lanes) {
+                    return Err(format!("--batch-lanes must be 1..={MAX_LANES}, got {batch_lanes}"));
+                }
+            }
             "--max-mem-gb" => {
                 let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
                 mem_cfg.max_mem_bytes = Some(gb.saturating_mul(GIB));
@@ -1635,7 +1900,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 0.0.0.0] [--port 8080] [--spec] [--draft-steps auto|1..=7] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--max-queue 32]"
+                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 0.0.0.0] [--port 8080] [--spec | --drafter <name>] [--draft-steps auto|1..=7] [--batch-lanes 1..=8] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--max-queue 32]"
                 );
                 println!("SSD capacity defaults to 32.0 GiB. Flags override BARE_SSD_CACHE_DIR and BARE_SSD_CACHE_GB.");
                 return Ok(());
@@ -1676,8 +1941,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
 
     let guard = MemoryGuard::new(mem_cfg);
     // Prefix-cache conversations retained (live + stored): auto-sized by memory profile.
+    // When multi-lane batching is active, reserve memory for the 262K paged KV pool unless
+    // `--prefix-slots` was explicitly requested.
     let prefix_slots = match prefix_slots {
         Some(n) => n,
+        None if batch_lanes > 1 => 1,
         None => {
             let budget = guard
                 .compute_budget(text_weights.total_bytes as u64)
@@ -1725,13 +1993,28 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     };
 
     let prefix = PrefixCache::new_with_ssd_config(prefix_slots, &engine, dspark.as_ref(), &guard, ssd)?;
+    let batch = if batch_lanes > 1 {
+        Some(InklingBatchEngine::new(&engine, &guard, batch_lanes, DEFAULT_POOL_TOKENS)?)
+    } else {
+        None
+    };
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let bind_addr = format!("{host}:{port}");
-    println!(
-        "bare serve listening on http://{bind_addr} (loaded in {load_ms:.1} ms, spec={use_spec}, K={}, max_seq_len={eff_max_seq_len}, prefix_slots={prefix_slots}, auth={})",
-        format_draft_steps(draft_steps),
-        api_key.is_some()
-    );
+    if let Some(ref b) = batch {
+        println!(
+            "bare serve listening on http://{bind_addr} (loaded in {load_ms:.1} ms, batch_lanes={batch_lanes}, paged_kv_pool={} tok ({:.2} GiB), spec={use_spec}, K={}, max_seq_len={eff_max_seq_len}, prefix_slots={prefix_slots}, auth={})",
+            b.pool().capacity_tokens(),
+            b.pool().bytes() as f64 / GIB as f64,
+            format_draft_steps(draft_steps),
+            api_key.is_some()
+        );
+    } else {
+        println!(
+            "bare serve listening on http://{bind_addr} (loaded in {load_ms:.1} ms, spec={use_spec}, K={}, max_seq_len={eff_max_seq_len}, prefix_slots={prefix_slots}, auth={})",
+            format_draft_steps(draft_steps),
+            api_key.is_some()
+        );
+    }
 
     let backend = BareBackend {
         vision: None,
@@ -1745,7 +2028,15 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         prefix,
         structured_vocab: std::sync::OnceLock::new(),
     };
-    serve_http_with_config(&bind_addr, backend, ServeConfig { api_key, max_queue })
+    if let Some(batch) = batch {
+        serve_http_with_config(
+            &bind_addr,
+            MultiLaneBareBackend { inner: backend, batch, max_lanes: batch_lanes },
+            ServeConfig { api_key, max_queue },
+        )
+    } else {
+        serve_http_with_config(&bind_addr, backend, ServeConfig { api_key, max_queue })
+    }
 }
 
 fn parse_ssd_gib(value: &str) -> Result<u64, String> {

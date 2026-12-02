@@ -1172,25 +1172,44 @@ pub fn generate_speculative_with_lookup_history(
     let mut commit_ms = 0.0;
     let is_dflash2 = matches!(dspark, crate::dflash2::SpecDrafter::Dflash2(_));
     let tree_enabled = is_dflash2 && std::env::var("BARE_NO_TREE").as_deref() != Ok("1");
+    let host_accept = std::env::var("BARE_HOST_ACCEPT").as_deref() == Ok("1");
     let aggressive_lookup = std::env::var("BARE_LOOKUP_AGGRESSIVE").as_deref() == Ok("1");
     let tree_policy = crate::dflash2::TreeDraftPolicy::from_env();
     // Capture every verify and draft graph this run can use before timing starts (no kernels execute).
     let ks = kctl.possible_ks();
     let max_k = ks.iter().copied().max().unwrap_or(1);
-    if lookup_enabled {
-        let hi = if tree_enabled {
-            (max_k + 1).max(tree_policy.max_nodes)
-        } else {
-            max_k + 1
-        };
-        engine.prewarm_verify_graphs(2..=hi)?;
-    } else if tree_enabled {
-        engine.prewarm_verify_graphs(ks.iter().map(|&k| (k + 1).min(tree_policy.max_nodes)))?;
+    let max_chain = if tree_enabled {
+        (max_k + 1).max(tree_policy.max_nodes)
     } else {
-        engine.prewarm_verify_graphs(ks.iter().map(|&k| k + 1))?;
+        max_k + 1
+    };
+    if host_accept {
+        if lookup_enabled {
+            engine.prewarm_verify_graphs(2..=max_chain)?;
+        } else if tree_enabled {
+            engine.prewarm_verify_graphs(ks.iter().map(|&k| (k + 1).min(tree_policy.max_nodes)))?;
+        } else {
+            engine.prewarm_verify_graphs(ks.iter().map(|&k| k + 1))?;
+        }
+        if tree_enabled {
+            engine.prewarm_tree_graphs(3..=tree_policy.max_nodes)?;
+        }
+    } else {
+        let chains = if lookup_enabled {
+            (2..=max_chain).collect::<Vec<_>>()
+        } else if tree_enabled {
+            ks.iter().map(|&k| (k + 1).min(tree_policy.max_nodes)).collect()
+        } else {
+            ks.iter().map(|&k| k + 1).collect()
+        };
+        engine.prewarm_accept_graphs(
+            chains
+                .into_iter()
+                .map(|m| (m, false))
+                .chain(tree_enabled.then(|| 3..=tree_policy.max_nodes).into_iter().flatten().map(|m| (m, true))),
+        )?;
     }
     if tree_enabled {
-        engine.prewarm_tree_graphs(3..=tree_policy.max_nodes)?;
         if let crate::dflash2::SpecDrafter::Dflash2(d) = dspark {
             d.prewarm_tree_draft_graphs(engine, ks.iter().copied())?;
         }
@@ -1241,62 +1260,83 @@ pub fn generate_speculative_with_lookup_history(
         let is_tree = parents.iter().enumerate().any(|(j, &p)| p != j as i32 - 1);
         draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
-        let t1 = Instant::now();
-        let (argmax_ids, taps) = if is_tree {
-            engine.verify_tree_argmax(&toks, &parents)?
-        } else {
-            engine.verify_block_argmax(&toks)?
-        };
-        verify_ms += t1.elapsed().as_secs_f64() * 1000.0;
-
         let step_start_idx = generated.len();
-        let mut path = Vec::with_capacity(8);
-        path.push(0usize);
-        let mut accepted = 0usize;
-        let mut examined = 0usize;
-        let mut hit_eos = false;
-
-        loop {
-            let cur = *path.last().unwrap();
-            let target_tok = argmax_ids[cur];
-            generated.push(target_tok);
-            if target_tok == eos || generated.len() >= max_new_tokens {
-                if (0..toks.len()).any(|c| parents[c] == cur as i32 && toks[c] == target_tok) {
-                    examined += 1;
-                    accepted += 1;
-                } else if (0..toks.len()).any(|c| parents[c] == cur as i32) {
-                    examined += 1;
-                }
-                hit_eos = true;
-                break;
-            }
-            let has_children = (0..toks.len()).any(|c| parents[c] == cur as i32);
-            if !has_children {
-                break;
-            }
-            examined += 1;
-            if let Some(c) = (0..toks.len()).find(|&c| parents[c] == cur as i32 && toks[c] == target_tok) {
-                accepted += 1;
-                path.push(c);
+        let (n_commit, taps, accepted, examined, mut hit_eos) = if host_accept {
+            let t1 = Instant::now();
+            let (argmax_ids, taps) = if is_tree {
+                engine.verify_tree_argmax(&toks, &parents)?
             } else {
-                break;
+                engine.verify_block_argmax(&toks)?
+            };
+            verify_ms += t1.elapsed().as_secs_f64() * 1000.0;
+
+            let mut path = Vec::with_capacity(8);
+            path.push(0usize);
+            let mut accepted = 0usize;
+            let mut examined = 0usize;
+            let mut hit_eos = false;
+
+            loop {
+                let cur = *path.last().unwrap();
+                let target_tok = argmax_ids[cur];
+                generated.push(target_tok);
+                if target_tok == eos || generated.len() >= max_new_tokens {
+                    if (0..toks.len()).any(|c| parents[c] == cur as i32 && toks[c] == target_tok) {
+                        examined += 1;
+                        accepted += 1;
+                    } else if (0..toks.len()).any(|c| parents[c] == cur as i32) {
+                        examined += 1;
+                    }
+                    hit_eos = true;
+                    break;
+                }
+                let has_children = (0..toks.len()).any(|c| parents[c] == cur as i32);
+                if !has_children {
+                    break;
+                }
+                examined += 1;
+                if let Some(c) = (0..toks.len()).find(|&c| parents[c] == cur as i32 && toks[c] == target_tok) {
+                    accepted += 1;
+                    path.push(c);
+                } else {
+                    break;
+                }
             }
-        }
+
+            let n_commit = path.len();
+            let t2 = Instant::now();
+            if is_tree {
+                engine.commit_verified_tree(&path)?;
+            } else {
+                engine.commit_verified(n_commit)?;
+            }
+            let committed: Vec<u32> = path.iter().map(|&n| toks[n]).collect();
+            engine.record_committed_tokens(&committed, !visual_spans.is_empty());
+            commit_ms += t2.elapsed().as_secs_f64() * 1000.0;
+            (n_commit, taps, accepted, examined, hit_eos)
+        } else {
+            let t1 = Instant::now();
+            let out = engine.verify_accept_commit(
+                &toks,
+                is_tree.then_some(&parents[..]),
+                eos,
+                max_new_tokens - generated.len(),
+            )?;
+            verify_ms += t1.elapsed().as_secs_f64() * 1000.0;
+            generated.extend_from_slice(&out.emitted);
+            let accepted = out.path.len() - 1;
+            let last = *out.path.last().unwrap();
+            let last_has_children = parents.iter().any(|&p| p == last as i32);
+            let examined = accepted + usize::from(!out.hit_stop && last_has_children);
+            (out.path.len(), out.taps, accepted, examined, out.hit_stop)
+        };
 
         if !on_tokens(&generated[step_start_idx..]) {
             hit_eos = true;
         }
 
-        let n_commit = path.len();
         let emitted = generated.len() - step_start_idx;
         let t2 = Instant::now();
-        if is_tree {
-            engine.commit_verified_tree(&path)?;
-        } else {
-            engine.commit_verified(n_commit)?;
-        }
-        let committed: Vec<u32> = path.iter().map(|&n| toks[n]).collect();
-        engine.record_committed_tokens(&committed, false);
         dspark.commit_decode_context(engine, taps, base_pos, n_commit, hit_eos)?;
         commit_ms += t2.elapsed().as_secs_f64() * 1000.0;
 
