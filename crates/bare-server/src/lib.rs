@@ -1047,7 +1047,7 @@ fn handle_generation(
         });
 
         if !aborted {
-            let (finish, prompt_toks, comp_toks, cached_tokens) = match res {
+            let (finish, prompt_toks, comp_toks, cached_tokens, decode_tok_s, ttft_ms) = match res {
                 Ok(s) => (
                     if s.finish_reason.is_empty() {
                         String::from("stop")
@@ -1057,6 +1057,8 @@ fn handle_generation(
                     s.prompt_tokens,
                     s.completion_tokens,
                     s.cached_tokens,
+                    s.decode_tok_s,
+                    s.ttft_ms,
                 ),
                 Err(e) => {
                     let payload = json!({"error": {"message": e, "type": "server_error"}}).to_string();
@@ -1067,17 +1069,24 @@ fn handle_generation(
                 }
             };
             if is_chat {
+                let mut usage = json!({
+                    "prompt_tokens": prompt_toks,
+                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                    "completion_tokens": comp_toks,
+                    "total_tokens": prompt_toks + comp_toks
+                });
+                if let Some(dps) = decode_tok_s {
+                    usage["decode_tok_s"] = json!(dps);
+                }
+                if let Some(ttft) = ttft_ms {
+                    usage["ttft_ms"] = json!(ttft);
+                }
                 let end_payload = json!({
                     "id": id,
                     "object": "chat.completion.chunk",
                     "model": model_id,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
-                    "usage": {
-                        "prompt_tokens": prompt_toks,
-                        "prompt_tokens_details": {"cached_tokens": cached_tokens},
-                        "completion_tokens": comp_toks,
-                        "total_tokens": prompt_toks + comp_toks
-                    }
+                    "usage": usage
                 })
                 .to_string();
                 let _ = stream.write_all(format_sse_data(&end_payload).as_bytes());

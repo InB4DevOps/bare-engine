@@ -455,13 +455,16 @@ fn repl(
                 history.push(assistant);
                 if settings.stats {
                     let elapsed = start.elapsed();
+                    let ttft_ms = stats.ttft_ms.or(turn.first_token_ms);
                     let speed = stats.decode_tok_s.unwrap_or_else(|| {
-                        stats.completion_tokens as f64 / elapsed.as_secs_f64().max(f64::EPSILON)
+                        if let Some(first_ms) = ttft_ms.filter(|_| stats.completion_tokens > 1) {
+                            let decode_secs = (elapsed.as_secs_f64() - first_ms * 1e-3).max(1e-3);
+                            (stats.completion_tokens - 1) as f64 / decode_secs
+                        } else {
+                            stats.completion_tokens as f64 / elapsed.as_secs_f64().max(f64::EPSILON)
+                        }
                     });
-                    let ttft = stats
-                        .ttft_ms
-                        .or(turn.first_token_ms)
-                        .map_or_else(|| "—".into(), |ms| format!("{ms:.0}ms"));
+                    let ttft = ttft_ms.map_or_else(|| "—".into(), |ms| format!("{ms:.0}ms"));
                     dim(
                         out,
                         display.color,
@@ -906,6 +909,12 @@ fn parse_sse(
         }
         if let Some(count) = usage["prompt_tokens_details"]["cached_tokens"].as_u64() {
             stats.cached_tokens = count as usize;
+        }
+        if let Some(dps) = usage["decode_tok_s"].as_f64() {
+            stats.decode_tok_s = Some(dps);
+        }
+        if let Some(ttft) = usage["ttft_ms"].as_f64() {
+            stats.ttft_ms = Some(ttft);
         }
     }
 }
