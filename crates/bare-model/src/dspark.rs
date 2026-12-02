@@ -701,9 +701,7 @@ impl DsparkEngine {
         let mut out = Vec::with_capacity(blk);
         unsafe {
             let s = self.draft_toks_buf.as_host_slice::<i32>();
-            for i in 0..blk {
-                out.push(s[i] as u32);
-            }
+            out.extend(s[..blk].iter().map(|&t| t as u32));
         }
         Ok(out)
     }
@@ -807,9 +805,7 @@ impl DsparkEngine {
         let mut out = Vec::with_capacity(blk);
         unsafe {
             let s = self.draft_toks_buf.as_host_slice::<i32>();
-            for i in 0..blk {
-                out.push(s[i] as u32);
-            }
+            out.extend(s[..blk].iter().map(|&t| t as u32));
         }
         Ok((out, q_probs))
     }
@@ -928,7 +924,7 @@ impl DsparkEngine {
                 -1
             };
             if self.cfg.head_dim == 128
-                && self.cfg.num_attention_heads % self.cfg.num_key_value_heads == 0
+                && self.cfg.num_attention_heads.is_multiple_of(self.cfg.num_key_value_heads)
                 && m <= 8
             {
                 const NUM_SPLITS: i32 = 8;
@@ -1107,6 +1103,7 @@ pub fn generate_speculative_multimodal_stream(
 }
 
 /// Greedy speculation with a full prompt for lookup when prefill reuses cached KV.
+#[allow(clippy::too_many_arguments)] // decode-loop entry point: engine, drafter, tokens and per-request knobs
 pub fn generate_speculative_with_lookup_history(
     engine: &mut InklingEngine,
     dspark: &mut crate::dflash2::SpecDrafter,
@@ -1206,7 +1203,7 @@ pub fn generate_speculative_with_lookup_history(
             chains
                 .into_iter()
                 .map(|m| (m, false))
-                .chain(tree_enabled.then(|| 3..=tree_policy.max_nodes).into_iter().flatten().map(|m| (m, true))),
+                .chain(tree_enabled.then_some(3..=tree_policy.max_nodes).into_iter().flatten().map(|m| (m, true))),
         )?;
     }
     if tree_enabled {
@@ -1326,7 +1323,7 @@ pub fn generate_speculative_with_lookup_history(
             generated.extend_from_slice(&out.emitted);
             let accepted = out.path.len() - 1;
             let last = *out.path.last().unwrap();
-            let last_has_children = parents.iter().any(|&p| p == last as i32);
+            let last_has_children = parents.contains(&(last as i32));
             let examined = accepted + usize::from(!out.hit_stop && last_has_children);
             (out.path.len(), out.taps, accepted, examined, out.hit_stop)
         };
@@ -1395,7 +1392,7 @@ pub fn generate_speculative_with_lookup_history(
     } else {
         tpot_samples_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let mid = tpot_samples_ms.len() / 2;
-        if tpot_samples_ms.len() % 2 == 0 {
+        if tpot_samples_ms.len().is_multiple_of(2) {
             0.5 * (tpot_samples_ms[mid - 1] + tpot_samples_ms[mid])
         } else {
             tpot_samples_ms[mid]
@@ -1429,6 +1426,7 @@ pub fn generate_speculative_with_lookup_history(
     })
 }
 
+#[allow(clippy::too_many_arguments)] // decode-loop entry point: engine, drafter, tokens and per-request knobs
 pub fn generate_speculative_sampled_stream(
     engine: &mut InklingEngine,
     dspark: &mut crate::dflash2::SpecDrafter,
@@ -1633,7 +1631,7 @@ pub fn generate_speculative_sampled_stream(
     } else {
         tpot_samples_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let mid = tpot_samples_ms.len() / 2;
-        if tpot_samples_ms.len() % 2 == 0 {
+        if tpot_samples_ms.len().is_multiple_of(2) {
             0.5 * (tpot_samples_ms[mid - 1] + tpot_samples_ms[mid])
         } else {
             tpot_samples_ms[mid]
@@ -1682,6 +1680,7 @@ pub struct StructuredGenOutput {
 
 /// A verified block commits the input anchor and matching candidate prefix.
 /// Its last emitted token is the anchor for the next block.
+#[allow(clippy::too_many_arguments)] // decode-loop entry point: engine, drafter, tokens and per-request knobs
 pub(crate) fn select_structured_rows<'a>(
     sampler: &mut crate::structured::StructuredSampler<'_>,
     sampling: &crate::sampling::SamplingParams,
@@ -1740,6 +1739,7 @@ pub(crate) fn select_structured_rows<'a>(
 
 /// Greedy grammar verification, or exact sampled rejection with a proposal
 /// distribution conditioned on the same grammar and candidate prefix.
+#[allow(clippy::too_many_arguments)] // decode-loop entry point: engine, drafter, tokens and per-request knobs
 pub fn generate_speculative_structured_stream(
     engine: &mut InklingEngine,
     drafter: &mut crate::dflash2::SpecDrafter,

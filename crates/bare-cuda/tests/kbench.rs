@@ -139,8 +139,7 @@ fn kbench_seg_fused_bitexact() {
     let mut ws = Vec::new();
     let mut outs_a = Vec::new();
     let mut outs_b = Vec::new();
-    for i in 0..specs.len() {
-        let (n, _) = specs[i];
+    for (i, &(n, _)) in specs.iter().enumerate() {
         let mut w = DeviceBuffer::alloc_managed(n * k * 2).unwrap();
         fill_bf16_full(&mut w, n * k, 301 + i as u32);
         ws.push(w);
@@ -564,8 +563,8 @@ fn kbench_linear() {
     }
     let aout = DeviceBuffer::alloc_managed(3 * m * hidden * 4).unwrap();
     let mut sources = AttnResSources { ptrs: [0; GEMM_MAX_SEGS * 2] };
-    for i in 0..srcs {
-        sources.ptrs[i] = src_bufs[i].as_device_ptr();
+    for (ptr, buf) in sources.ptrs.iter_mut().zip(&src_bufs).take(srcs) {
+        *ptr = buf.as_device_ptr();
     }
     let ms = time(&stream, 20, || {
         kernels
@@ -865,8 +864,8 @@ fn kbench_prefill_glue_accuracy() {
     let (out_a, out_b) = (alloc(3 * m * h * 4), alloc(3 * m * h * 4));
     for (ns, nq, add, norm) in [(2usize, 1usize, false, 1), (7, 3, true, 1), (13, 3, true, 0)] {
         let mut src = AttnResSources { ptrs: [0; 16] };
-        for i in 0..ns {
-            src.ptrs[i] = d(&srcs[i]);
+        for (ptr, buf) in src.ptrs.iter_mut().zip(&srcs).take(ns) {
+            *ptr = d(buf);
         }
         let pa = if add { d(&partial) } else { 0 };
         let run = |out: &DeviceBuffer| {
@@ -1017,8 +1016,8 @@ fn kbench_verify_v2_bitexact() {
                             picked.push(e);
                         }
                     }
-                    for j in 0..8 {
-                        *iv.add(t * 8 + j) = picked[j];
+                    for (j, &e) in picked.iter().enumerate() {
+                        *iv.add(t * 8 + j) = e;
                         *wv.add(t * 8 + j) = 0.05 + (next() % 100) as f32 / 400.0;
                     }
                 }
@@ -1085,8 +1084,8 @@ fn kbench_verify_v2_bitexact() {
             [(2usize, 1usize, false, 1, true), (6, 1, true, 1, true), (6, 3, false, 1, true), (10, 3, true, 0, false), (16, 1, false, 1, true)]
         {
             let mut src = AttnResSources { ptrs: [0; 16] };
-            for i in 0..ns {
-                src.ptrs[i] = d(&srcs[i]);
+            for (ptr, buf) in src.ptrs.iter_mut().zip(&srcs).take(ns) {
+                *ptr = d(buf);
             }
             let pa = if add { d(&addend) } else { 0 };
             let mut tg = [AttnResNormTargets::default(), AttnResNormTargets::default()];
@@ -1268,8 +1267,8 @@ fn kbench_prefill_step3_bitexact() {
         ];
         for (ns, nq, add, nv, g, slots, keep) in cfgs {
             let mut src = AttnResSources { ptrs: [0; 16] };
-            for i in 0..ns {
-                src.ptrs[i] = d(&srcs[i]);
+            for (ptr, buf) in src.ptrs.iter_mut().zip(&srcs).take(ns) {
+                *ptr = d(buf);
             }
             let pa = if add { d(&addend) } else { 0 };
             let mut tg = [AttnResNormTargets::default(), AttnResNormTargets::default()];
@@ -1949,9 +1948,9 @@ fn kbench_moe_native_accuracy() {
                 let gs13 = if mxfp8 { 1.0 } else { am13[e] as f64 / den as f64 };
                 for j in 0..inter {
                     let mut gu = [0f64; 2];
-                    for h in 0..2 {
+                    for (h, g) in gu.iter_mut().enumerate() {
                         let wr = deq(w13v, s13v, None, e * rows13 + 2 * j + h, hidden);
-                        gu[h] = xr.iter().zip(&wr).map(|(a, b)| a * b).sum::<f64>() * gs13;
+                        *g = xr.iter().zip(&wr).map(|(a, b)| a * b).sum::<f64>() * gs13;
                     }
                     let sig = 1.0 / (1.0 + (-gu[0]).exp());
                     a_ref.push((gu[0] * sig * gu[1] * wv[sl] as f64) as f32);
@@ -2003,7 +2002,7 @@ fn kbench_moe_native_speed() {
             };
             let wf = |x: u32| -> u8 {
                 let b = (x & 0xFF) as u8;
-                if mxfp8 { (b & 0xB7) as u8 } else { b } // small-magnitude e4m3 / any e2m1
+                if mxfp8 { b & 0xB7 } else { b } // small-magnitude e4m3 / any e2m1
             };
             let sf = |x: u32| -> u8 { if mxfp8 { 118 + (x % 4) as u8 } else { 0x28 + (x % 16) as u8 } };
             let w13 = mk(e_n * rows13 * hidden / wdiv, &mut rng, &wf);

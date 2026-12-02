@@ -156,6 +156,8 @@ impl BareModelEngine for InklingEngine {
     fn eos_token_id(&self) -> u32 {
         self.config().eos_token_id
     }
+    // Deliberately the unpadded size: padding rows of the LM head must never be sampled.
+    #[allow(clippy::misnamed_getters)]
     fn vocab_size(&self) -> usize {
         self.config().text_config.unpadded_vocab_size
     }

@@ -250,7 +250,7 @@ impl MemoryGuard {
             Some(cap) => cap.min(info.mem_total_bytes),
             None => info.mem_total_bytes,
         };
-        self.config.os_reserve_bytes.unwrap_or_else(|| {
+        self.config.os_reserve_bytes.unwrap_or({
             if effective_total <= 72 * GIB {
                 8 * GIB
             } else {

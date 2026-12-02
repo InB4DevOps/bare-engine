@@ -5,9 +5,17 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Configure BARE_MODEL, BARE_ARGS, BARE_API_KEY, and BARE_SSD_CACHE_DIR in /etc/default/bare
+# Configure BARE_MODEL, BARE_ARGS, BARE_API_KEY, BARE_CORS_ORIGIN and BARE_SSD_CACHE_DIR in
+# /etc/default/bare.
+#
+# Bound to loopback by default. To expose BARE on the LAN, set BOTH of these in
+# /etc/default/bare (without a key the server warns that it is unauthenticated):
+#   BARE_HOST=0.0.0.0
+#   BARE_API_KEY=<long random secret, e.g. from `openssl rand -hex 32`>
+# The key protects /v1/* and /metrics; /health stays open for probes.
 Environment="BARE_MODEL=thinkingmachines/Inkling-2-Mini"
-Environment="BARE_ARGS=--drafter dflash2 --fp8-dense --host 0.0.0.0 --port 8080"
+Environment="BARE_HOST=127.0.0.1"
+Environment="BARE_ARGS=--drafter dflash2 --fp8-dense --port 8080"
 EnvironmentFile=-/etc/default/bare
 ExecStart=/bin/sh -c 'exec /usr/local/bin/bare serve "$BARE_MODEL" $BARE_ARGS'
 Restart=on-failure

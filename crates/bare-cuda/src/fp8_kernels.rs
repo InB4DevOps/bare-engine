@@ -69,6 +69,11 @@ pub struct Fp8DenseKernels {
     linear_seg_fp8: [*mut c_void; 8],
 }
 
+// SAFETY: `Fp8DenseKernels` holds its `CudaModule`(s) (`Send + Sync`) plus `CUfunction`
+// handles looked up from it at construction; they are never mutated afterwards and
+// remain valid until the owned module(s) unload on drop. Launching a function handle
+// from several threads is thread-safe in the driver; launches carry their own
+// parameters and stream.
 unsafe impl Send for Fp8DenseKernels {}
 unsafe impl Sync for Fp8DenseKernels {}
 

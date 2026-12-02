@@ -19,6 +19,11 @@ pub struct Dflash2Kernels {
     linear_nvfp4: [*mut c_void; 7],
 }
 
+// SAFETY: `Dflash2Kernels` holds its `CudaModule`(s) (`Send + Sync`) plus `CUfunction`
+// handles looked up from it at construction; they are never mutated afterwards and
+// remain valid until the owned module(s) unload on drop. Launching a function handle
+// from several threads is thread-safe in the driver; launches carry their own
+// parameters and stream.
 unsafe impl Send for Dflash2Kernels {}
 unsafe impl Sync for Dflash2Kernels {}
 
@@ -601,10 +606,9 @@ mod tests {
             }
         }
 
-        let mut h_proj = vec![0u16; m * rank];
-        for i in 0..h_proj.len() {
-            h_proj[i] = f32_to_bf16((((i * 7) % 19) as f32 - 9.0) * 0.05);
-        }
+        let h_proj: Vec<u16> = (0..m * rank)
+            .map(|i| f32_to_bf16((((i * 7) % 19) as f32 - 9.0) * 0.05))
+            .collect();
         let mut pred_cb = vec![0u16; vocab * rank];
         let mut succ_cb = vec![0u16; vocab * rank];
         for i in 0..vocab {

@@ -20,6 +20,11 @@ pub struct DsparkKernels {
     step_logits_i8: *mut c_void,
 }
 
+// SAFETY: `DsparkKernels` holds its `CudaModule`(s) (`Send + Sync`) plus `CUfunction`
+// handles looked up from it at construction; they are never mutated afterwards and
+// remain valid until the owned module(s) unload on drop. Launching a function handle
+// from several threads is thread-safe in the driver; launches carry their own
+// parameters and stream.
 unsafe impl Send for DsparkKernels {}
 unsafe impl Sync for DsparkKernels {}
 

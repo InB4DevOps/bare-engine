@@ -93,6 +93,12 @@ pub struct MmapFile {
     len: usize,
 }
 
+// SAFETY: `MmapFile` uniquely owns a `PROT_READ`, `MAP_PRIVATE` mapping. The mapping is
+// never written through this type (only `as_slice(&self) -> &[u8]` is exposed), so
+// sharing it between threads is equivalent to sharing a `&[u8]`. `munmap` happens once,
+// in `Drop`, which requires ownership, so no borrowed slice can outlive the mapping.
+// (Concurrent truncation of the file by another process can SIGBUS any mmap reader; that
+// is outside Rust's memory model and independent of these impls.)
 unsafe impl Send for MmapFile {}
 unsafe impl Sync for MmapFile {}
 
@@ -298,7 +304,7 @@ impl SafetensorsArchive {
         if shard.world_size == 0 || shard.rank >= shard.world_size {
             return Err(format!("invalid shard config: {:?}", shard));
         }
-        if total_rows % shard.world_size != 0 {
+        if !total_rows.is_multiple_of(shard.world_size) {
             return Err(format!(
                 "cannot evenly shard {total_rows} rows across world_size {}",
                 shard.world_size

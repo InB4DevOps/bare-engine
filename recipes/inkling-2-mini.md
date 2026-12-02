@@ -42,6 +42,16 @@ bare serve thinkingmachines/Inkling-2-Mini \
 ```
 - `MemoryGuard` caps BARE to a 64 GiB envelope (retaining 1 L1 GPU slot, 2,048-token prefill chunks, and full NVMe SSD spill/restore).
 
+
+### Network Exposure, Auth & CORS
+All launches above bind **`127.0.0.1:8080`** (the default; `BARE_HOST` changes it). To serve other machines, set an API key with the host, otherwise `bare serve` warns that the endpoint is unauthenticated on the network:
+```bash
+export BARE_API_KEY="$(openssl rand -hex 32)"
+bare serve thinkingmachines/Inkling-2-Mini --drafter dflash2 --fp8-dense --host 0.0.0.0 --port 8080
+```
+- Clients send `Authorization: Bearer $BARE_API_KEY` or `x-api-key: $BARE_API_KEY`; the key also protects `GET /metrics`, while `GET /health` stays open for probes.
+- Browser clients need `--cors-origin http://localhost:3000` (or `BARE_CORS_ORIGIN`; `'*'` allows any origin). Without it no CORS headers are sent.
+
 ---
 
 ## 2. Connecting Coding Agents
@@ -52,6 +62,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \
 ANTHROPIC_API_KEY=bare-local \
 claude --model thinkingmachines/Inkling-2-Mini
 ```
+- `ANTHROPIC_API_KEY` can be any placeholder when `bare serve` runs without a key on loopback; when `--api-key`/`BARE_API_KEY` is set, use that value.
 - Tip: Disable thinking (`thinking: {"type": "disabled"}` or OpenAI `"reasoning_effort": "none"`) when you want immediate code edits without reasoning latency — BARE prefills `<|content_text|>` directly so zero tokens are spent on `<|content_thinking|>`.
 
 ### OpenCode / Aider (`/v1/chat/completions`)

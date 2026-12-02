@@ -1210,7 +1210,7 @@ impl InklingEngine {
             )
             .map_err(|e| e.to_string())?;
 
-        let is_boundary = layer_idx % tc.n_layers_per_attn_res_block == 0;
+        let is_boundary = layer_idx.is_multiple_of(tc.n_layers_per_attn_res_block);
         let mut mlp_srcs = AttnResSources { ptrs: [0; 16] };
         for i in 0..*num_blocks {
             mlp_srcs.ptrs[i] = self.block_slots[i];
@@ -1885,6 +1885,7 @@ impl InklingEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // one argument per per-layer buffer / mode of the graphed batch forward
     fn enqueue_layer_batch(
         &self,
         layer_idx: usize,
@@ -2602,10 +2603,10 @@ impl InklingEngine {
         // attention kernel from r and the projection, so the [m][heads][rel_extent] bias
         // tensor is only materialized for the CUDA-core paths.
         let mma_attn = tc.head_dim == 128
-            && tc.num_attention_heads % tc.num_key_value_heads == 0
+            && tc.num_attention_heads.is_multiple_of(tc.num_key_value_heads)
             && m_tokens > MAX_VERIFY_B
             && self.kernels.mma_prefill();
-        let fused_rel = mma_attn && tc.d_rel == 16 && tc.rel_extent % 8 == 0;
+        let fused_rel = mma_attn && tc.d_rel == 16 && tc.rel_extent.is_multiple_of(8);
         if !fused_rel {
             self.kernels
                 .rel_logits_proj_batch(
@@ -2679,7 +2680,7 @@ impl InklingEngine {
             -1
         };
         let attn_scale = (tc.head_dim as f32).powf(-0.5);
-        if tree != 0 && !(tc.head_dim == 128 && tc.num_attention_heads % tc.num_key_value_heads == 0) {
+        if tree != 0 && !(tc.head_dim == 128 && tc.num_attention_heads.is_multiple_of(tc.num_key_value_heads)) {
             return Err(String::from("tree verification needs head_dim 128 GQA attention"));
         }
         let mut gated_fused = false;
@@ -2726,7 +2727,7 @@ impl InklingEngine {
                     self.lse_f32,
                 )
                 .map_err(|e| e.to_string())?;
-        } else if small && tc.head_dim == 128 && tc.num_attention_heads % tc.num_key_value_heads == 0 {
+        } else if small && tc.head_dim == 128 && tc.num_attention_heads.is_multiple_of(tc.num_key_value_heads) {
             const NUM_SPLITS: i32 = 12;
             let heads = tc.num_attention_heads as u64;
             if multi {
@@ -2834,7 +2835,7 @@ impl InklingEngine {
                 .map_err(|e| e.to_string())?;
             gated_fused = true;
         } else if tc.head_dim == 128
-            && tc.num_attention_heads % tc.num_key_value_heads == 0
+            && tc.num_attention_heads.is_multiple_of(tc.num_key_value_heads)
             && m_tokens <= MAX_EXACT_PREFILL_B
         {
             const NUM_SPLITS: i32 = 12;
@@ -2971,7 +2972,7 @@ impl InklingEngine {
             )?;
         }
 
-        let is_boundary = layer_idx % tc.n_layers_per_attn_res_block == 0;
+        let is_boundary = layer_idx.is_multiple_of(tc.n_layers_per_attn_res_block);
         let mut mlp_srcs = AttnResSources { ptrs: [0; 16] };
         for i in 0..*num_blocks {
             mlp_srcs.ptrs[i] = self.block_slots[i];
@@ -3773,9 +3774,9 @@ impl InklingEngine {
         let tc = &self.cfg.text_config;
         let tensor_core = self.kernels.mma_prefill()
             && tc.head_dim == 128
-            && tc.num_attention_heads % tc.num_key_value_heads == 0
+            && tc.num_attention_heads.is_multiple_of(tc.num_key_value_heads)
             && tc.d_rel == 16
-            && tc.rel_extent % 8 == 0;
+            && tc.rel_extent.is_multiple_of(8);
         if tensor_core { self.max_prefill_b } else { MAX_EXACT_PREFILL_B }
     }
 
@@ -4745,9 +4746,9 @@ mod tree_tests {
                     );
                 }
                 eng.verify_block_argmax(&nodes[..8]).unwrap();
-                for r in 0..8 {
+                for (r, expected) in tree_next.iter().enumerate().take(8) {
                     assert!(
-                        bits(&eng.logits_row_slice(r)[..vocab]) == tree_next[r],
+                        bits(&eng.logits_row_slice(r)[..vocab]) == *expected,
                         "tree {ti} {parents:?}: commit {path:?} follow-up row {r} differs"
                     );
                 }

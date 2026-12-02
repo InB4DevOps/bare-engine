@@ -193,7 +193,7 @@ mod tests {
     fn validate_prometheus(text: &str) -> Vec<(String, f64)> {
         let legal = |n: &str| {
             !n.is_empty()
-                && n.chars().next().map_or(false, |c| c.is_ascii_alphabetic() || c == '_' || c == ':')
+                && n.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == ':')
                 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
         };
         let mut typed: Vec<(String, String)> = Vec::new();

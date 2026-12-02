@@ -398,6 +398,12 @@ pub struct InklingKernels {
     bw_read_u4_unroll: *mut c_void,
 }
 
+// SAFETY: `InklingKernels` holds its `CudaModule`(s) (`Send + Sync`) plus `CUfunction`
+// handles looked up from it at construction; they are never mutated afterwards (the
+// runtime mode flags `attn_v2`, `mma_prefill`, `native_moe_prefill` and `verify_v2` are
+// `AtomicBool`s) and remain valid until the owned module(s) unload on drop. Launching a
+// function handle from several threads is thread-safe in the driver; launches carry
+// their own parameters and stream.
 unsafe impl Send for InklingKernels {}
 unsafe impl Sync for InklingKernels {}
 
@@ -788,8 +794,8 @@ impl InklingKernels {
         ];
         // Per-head norms (n = 128) of batched prefill: one warp per row, same reduction tree.
         // (Full-width BF16 rows stay on the scalar kernel: a vectorized one measured slower.)
-        if rows as i32 > MAX_VERIFY_ROWS && self.mma_prefill() {
-            if n == 128 && [x, w, out].iter().all(|&ptr| ptr % 2 == 0) {
+        if rows as i32 > MAX_VERIFY_ROWS && self.mma_prefill()
+            && n == 128 && [x, w, out].iter().all(|&ptr| ptr % 2 == 0) {
                 let mut r = rows as i32;
                 let mut q = [
                     &mut x as *mut _ as *mut c_void,
@@ -800,7 +806,6 @@ impl InklingKernels {
                 ];
                 return launch_raw(self.rms_norm_bf16_rows128_prefill, (rows.div_ceil(8), 1, 1), (256, 1, 1), stream, &mut q);
             }
-        }
         launch_raw(self.rms_norm_bf16, (rows, 1, 1), (128, 1, 1), stream, &mut p)
     }
 
@@ -1446,9 +1451,9 @@ impl InklingKernels {
         out: u64,
     ) -> bool {
         let aligned = sources.ptrs[..n_sources.clamp(0, 16) as usize].iter().all(|&s| s % 16 == 0)
-            && partial_addend % 16 == 0
-            && queries_scaled % 16 == 0
-            && out % 16 == 0;
+            && partial_addend.is_multiple_of(16)
+            && queries_scaled.is_multiple_of(16)
+            && out.is_multiple_of(16);
         m_tokens > MAX_VERIFY_ROWS
             && self.mma_prefill()
             && hidden % 256 == 0
@@ -1501,7 +1506,7 @@ impl InklingKernels {
             && self.attn_res_prefill_fits(&sources, n_sources, partial_addend, queries_scaled, n_queries, m_tokens, hidden, out)
         {
             let mut nq = n_queries;
-            let mut write_f32: i32 = (keep_f32 || norms.out[..nq_slots].iter().any(|&o| o == 0)) as i32;
+            let mut write_f32: i32 = (keep_f32 || norms.out[..nq_slots].contains(&0)) as i32;
             let mut p = [
                 &mut sources as *mut _ as *mut c_void,
                 &mut n_sources as *mut _ as *mut c_void,
@@ -2996,7 +3001,7 @@ impl InklingKernels {
     /// `rows` weight rows per expert, after checking the kernels' shape requirements
     /// (`k % 128 == 0`, `rows % 128 == 0`; MXFP8 also `k <= 4096`).
     fn moe_mma_smem(mxfp8: bool, k: usize, rows: usize, op: &'static str) -> Result<u32, CudaError> {
-        if k % 128 != 0 || rows % 128 != 0 || (mxfp8 && k > PM_MOE_MXFP8_MAX_K) {
+        if !k.is_multiple_of(128) || !rows.is_multiple_of(128) || (mxfp8 && k > PM_MOE_MXFP8_MAX_K) {
             return Err(CudaError {
                 code: -1,
                 name: String::from("SHAPE"),
@@ -3139,7 +3144,7 @@ impl InklingKernels {
         mut s_out: u64,
         mut unit_out: u64,
     ) -> Result<(), CudaError> {
-        if k % 16 != 0 || src % 16 != 0 || q_out % 8 != 0 {
+        if k % 16 != 0 || !src.is_multiple_of(16) || !q_out.is_multiple_of(8) {
             return Err(shape_err("quantize_nvfp4_fouroversix", format!("k={k} must be a multiple of 16 with aligned buffers")));
         }
         if rows == 0 {
@@ -3166,7 +3171,7 @@ impl InklingKernels {
         mut q_out: u64,
         mut s_out: u64,
     ) -> Result<(), CudaError> {
-        if k % 32 != 0 || src % 16 != 0 || q_out % 16 != 0 {
+        if k % 32 != 0 || !src.is_multiple_of(16) || !q_out.is_multiple_of(16) {
             return Err(shape_err("quantize_mxfp8", format!("k={k} must be a multiple of 32 with aligned buffers")));
         }
         if rows == 0 {
@@ -3210,7 +3215,7 @@ impl InklingKernels {
     }
 
     fn nq_check(mxfp8: bool, k: usize, rows: usize, op: &'static str) -> Result<u32, CudaError> {
-        if k % 128 != 0 || rows % NQ_BN != 0 || k > PM_MOE_MXFP8_MAX_K || (mxfp8 && k > NQ_MXFP8_MAX_K) {
+        if !k.is_multiple_of(128) || !rows.is_multiple_of(NQ_BN) || k > PM_MOE_MXFP8_MAX_K || (mxfp8 && k > NQ_MXFP8_MAX_K) {
             return Err(shape_err(op, format!("needs k % 128 == 0, rows % 128 == 0, k <= {PM_MOE_MXFP8_MAX_K} ({NQ_MXFP8_MAX_K} for MXFP8); got k={k}, rows={rows}")));
         }
         Ok(nq_smem(mxfp8, k) as u32)
@@ -3319,7 +3324,7 @@ impl InklingKernels {
         mut hidden: i32,
         mut out_bf16: u64,
     ) -> Result<(), CudaError> {
-        if hidden % 8 != 0 || part_bf16 % 16 != 0 || out_bf16 % 16 != 0 {
+        if hidden % 8 != 0 || !part_bf16.is_multiple_of(16) || !out_bf16.is_multiple_of(16) {
             return Err(shape_err("moe_w2_reduce_bf16parts", format!("hidden={hidden} must be a multiple of 8 with 16 B aligned buffers")));
         }
         if m_tokens == 0 {
@@ -3506,7 +3511,7 @@ impl InklingKernels {
         if bytes == 0 {
             return Ok(());
         }
-        if bytes % 16 != 0 || a % 16 != 0 || b % 16 != 0 {
+        if !bytes.is_multiple_of(16) || !a.is_multiple_of(16) || !b.is_multiple_of(16) {
             return Err(CudaError {
                 code: -1,
                 name: String::from("SWAP_ALIGN"),

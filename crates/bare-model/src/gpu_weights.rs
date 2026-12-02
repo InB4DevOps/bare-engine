@@ -287,7 +287,9 @@ impl GpuWeightStore {
                 handles.push(s.spawn(|| -> Result<(), String> {
                     let f = File::open(file_path)
                         .map_err(|e| format!("failed to open {}: {e}", file_path.display()))?;
-                    bare_cuda::set_current_context_raw(ctx as *mut _).map_err(|e| e.to_string())?;
+                    // SAFETY: `ctx` is the caller's current context, which outlives this
+                    // scoped thread.
+                    unsafe { bare_cuda::set_current_context_raw(ctx as *mut _) }.map_err(|e| e.to_string())?;
                     let mut stage: Vec<u8> = Vec::with_capacity(1024 * 1024);
                     loop {
                         let idx = next_task.fetch_add(1, Ordering::Relaxed);

@@ -212,7 +212,7 @@ impl SsdPrefixTier {
     }
 
     fn staging(&mut self, bytes: usize) -> Result<&mut RegisteredStagingBuffer, String> {
-        if self.staging.as_ref().map_or(true, |s| s.len() < bytes) {
+        if self.staging.as_ref().is_none_or(|s| s.len() < bytes) {
             self.staging = None; // release before allocating the larger one
             self.staging = Some(RegisteredStagingBuffer::new(bytes).map_err(|e| e.to_string())?);
         }
@@ -290,7 +290,7 @@ impl SsdPrefixTier {
         let dev = buf.device_ptr();
         let bytes = buf.as_mut_slice();
         let ok = read_file(&e.path, &mut bytes[..e.file_bytes as usize]).is_ok()
-            && parse_header(&bytes[..e.header_bytes]).map_or(false, |(hfp, h)| {
+            && parse_header(&bytes[..e.header_bytes]).is_some_and(|(hfp, h)| {
                 hfp == fp && h.pos == e.pos && h.tokens == e.tokens && h.payload_bytes == e.payload_bytes
             })
             && checksum(&bytes[e.header_bytes..e.header_bytes + e.payload_bytes as usize]) == e.payload_sum;

@@ -1,3 +1,8 @@
+// Kernel launch wrappers take one Rust argument per CUDA kernel parameter so call sites
+// read like the kernel signatures they launch; bundling them into structs would only
+// move the same list elsewhere.
+#![allow(clippy::too_many_arguments)]
+
 pub mod dflash2_kernels;
 pub mod dspark_kernels;
 pub mod ffi;
@@ -180,6 +185,12 @@ pub struct CudaContext {
     ctx: CUcontext,
 }
 
+// SAFETY: `CudaContext` holds a retained reference to the device's *primary* context
+// (`cuDevicePrimaryCtxRetain`) plus the plain-integer device ordinal. The CUDA driver
+// API is thread-safe and a context handle may be made current on any thread
+// (`set_current` does that before `synchronize`). No `&self` method mutates Rust-side
+// state, and `Drop` releases the reference exactly once (by device ordinal), so moving
+// it across threads or sharing `&CudaContext` between them is sound.
 unsafe impl Send for CudaContext {}
 unsafe impl Sync for CudaContext {}
 
@@ -223,6 +234,11 @@ pub struct CudaStream {
     stream: CUstream,
 }
 
+// SAFETY: a `CUstream` is an opaque driver handle that may be used from any thread
+// (the driver serializes work submitted to one stream internally). `&self` methods only
+// pass the handle to thread-safe driver calls; the handle is destroyed once, in `Drop`,
+// which requires ownership. Ordering of the *device memory* that kernels on this stream
+// touch is the caller's responsibility, exactly as on a single thread.
 unsafe impl Send for CudaStream {}
 unsafe impl Sync for CudaStream {}
 
@@ -262,6 +278,9 @@ pub struct CudaEvent {
     event: CUevent,
 }
 
+// SAFETY: a `CUevent` is an opaque driver handle; `cuEventRecord`, `cuEventSynchronize`
+// and `cuEventElapsedTime` are thread-safe driver calls and hold no Rust-side state.
+// The handle is destroyed once, in `Drop`.
 unsafe impl Send for CudaEvent {}
 unsafe impl Sync for CudaEvent {}
 
@@ -313,6 +332,11 @@ pub struct CudaGraphExec {
     exec: CUgraphExec,
 }
 
+// SAFETY: a `CUgraphExec` is an immutable instantiated graph once `capture` returns;
+// `launch(&self)` only enqueues it with the thread-safe `cuGraphLaunch`. Concurrent
+// launches of one executable graph are serialized by the driver. Capture uses
+// `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL`, so it never observes other threads' work.
+// The handle is destroyed once, in `Drop`.
 unsafe impl Send for CudaGraphExec {}
 unsafe impl Sync for CudaGraphExec {}
 
@@ -374,6 +398,9 @@ pub struct CudaModule {
     module: CUmodule,
 }
 
+// SAFETY: a loaded `CUmodule` is immutable; `function(&self)` performs a thread-safe
+// lookup (`cuModuleGetFunction`) and the returned `CudaFunction<'_>` borrows the module,
+// so no function handle outlives it. The module is unloaded once, in `Drop`.
 unsafe impl Send for CudaModule {}
 unsafe impl Sync for CudaModule {}
 
@@ -464,7 +491,12 @@ pub fn current_context_raw() -> Result<CUcontext, CudaError> {
 }
 
 /// Binds a context to the calling thread (needed by the parallel weight loader).
-pub fn set_current_context_raw(ctx: CUcontext) -> Result<(), CudaError> {
+///
+/// # Safety
+/// `ctx` must be a live context handle (e.g. from [`current_context_raw`] on a thread
+/// whose `CudaContext` outlives every use of the handle on this thread). The driver
+/// does not validate arbitrary pointers passed as contexts.
+pub unsafe fn set_current_context_raw(ctx: CUcontext) -> Result<(), CudaError> {
     check(unsafe { cuCtxSetCurrent(ctx) }, "cuCtxSetCurrent")
 }
 
@@ -504,6 +536,13 @@ pub struct DeviceBuffer {
     managed: bool,
 }
 
+// SAFETY: `DeviceBuffer` uniquely owns a device (or managed) allocation identified by
+// an integer `CUdeviceptr`; it holds no host pointers. Rust-side state is immutable
+// after allocation, and every operation that writes the buffer from the host
+// (`copy_from_host`, `memset_zero`) takes `&mut self`. `&self` methods only read the
+// pointer or enqueue reads; kernels that write through `as_device_ptr()` are ordered by
+// CUDA streams/graphs, which the engine drives from one thread per stream. The
+// allocation is freed once, in `Drop`.
 unsafe impl Send for DeviceBuffer {}
 unsafe impl Sync for DeviceBuffer {}
 
@@ -612,16 +651,23 @@ impl DeviceBuffer {
         )
     }
 
-    /// Returns a host slice view for managed memory. Caller must synchronize GPU
-    /// work before reading/writing on CPU.
+    /// Returns a host slice view for managed memory.
+    ///
+    /// # Safety
+    /// The buffer must be managed (asserted), every GPU write to it must have completed
+    /// (synchronize the stream that wrote it), no GPU work may write it while the slice
+    /// lives, and `T` must be a plain-old-data type valid for any bit pattern.
     pub unsafe fn as_host_slice<T>(&self) -> &[T] {
         assert!(self.managed, "as_host_slice requires managed buffer");
         let count = self.bytes / std::mem::size_of::<T>();
         std::slice::from_raw_parts(self.ptr as *const T, count)
     }
 
-    /// Returns a mutable host slice view for managed memory. Caller must synchronize
-    /// GPU work before reading/writing on CPU.
+    /// Returns a mutable host slice view for managed memory.
+    ///
+    /// # Safety
+    /// As for [`DeviceBuffer::as_host_slice`], and additionally no GPU work may read or
+    /// write the buffer while the slice lives.
     pub unsafe fn as_host_slice_mut<T>(&mut self) -> &mut [T] {
         assert!(self.managed, "as_host_slice_mut requires managed buffer");
         let count = self.bytes / std::mem::size_of::<T>();
@@ -648,6 +694,11 @@ pub struct HostRegisteredBuffer<'a> {
     _lifetime: PhantomData<&'a [u8]>,
 }
 
+// SAFETY: `HostRegisteredBuffer<'a>` is a registration over a `&'a [u8]` the caller
+// keeps alive (enforced by the `PhantomData<&'a [u8]>` lifetime); it never writes
+// through `host_ptr` and only exposes the immutable device alias and length. `&[u8]`
+// is itself `Send + Sync`, `cuMemHostRegister` / `cuMemHostUnregister` are thread-safe,
+// and unregistering happens once, in `Drop`.
 unsafe impl<'a> Send for HostRegisteredBuffer<'a> {}
 unsafe impl<'a> Sync for HostRegisteredBuffer<'a> {}
 

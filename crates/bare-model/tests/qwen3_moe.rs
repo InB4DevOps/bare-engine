@@ -174,7 +174,7 @@ fn write_safetensors(path: &Path, tensors: &BTreeMap<String, (&str, Vec<usize>, 
         );
     }
     let mut h = serde_json::Value::Object(header).to_string().into_bytes();
-    while h.len() % 8 != 0 {
+    while !h.len().is_multiple_of(8) {
         h.push(b' ');
     }
     let mut out = (h.len() as u64).to_le_bytes().to_vec();
@@ -225,7 +225,7 @@ fn write_model(dir: &Path, m: &Model, skip: Option<&str>, bad_shape: Option<&str
         let entry = t.get_mut(name).expect("bad-shape target exists");
         entry.1[0] += 1;
         let extra = entry.2.len() / (entry.1[0] - 1);
-        entry.2.extend(std::iter::repeat(0u8).take(extra));
+        entry.2.extend(std::iter::repeat_n(0u8, extra));
     }
     // Two shards + index, like real checkpoints.
     let names: Vec<String> = t.keys().cloned().collect();

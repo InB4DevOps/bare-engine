@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  server-unit-tests:
+    name: bare-server unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test bare-server (no CUDA needed)
+        run: cargo test -p bare-server --locked
+
+  arm64-sm121a-build:
+    name: ARM64 sm_121a build + clippy
+    runs-on: ubuntu-24.04-arm
+    env:
+      BARE_CUDA_STUBS: "1"
+      CUDA_HOME: /usr/local/cuda
+      # sm_121 (GB10) first shipped in CUDA 12.9; 13.0 matches the toolkit BARE is verified on.
+      CUDA_PKG: "13-0"
+      CUDA_DIR: /usr/local/cuda-13.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install CUDA toolkit (ARM64 SBSA, sm_121a-capable)
+        run: |
+          set -euo pipefail
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "cuda-nvcc-${CUDA_PKG}" "cuda-cudart-dev-${CUDA_PKG}" "cuda-driver-dev-${CUDA_PKG}"
+          sudo ln -sfn "${CUDA_DIR}" /usr/local/cuda
+          /usr/local/cuda/bin/nvcc --list-gpu-arch | grep -qx compute_121
+          echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
+      - name: Provide libcuda.so stub for linking (no GPU driver on runner)
+        run: |
+          set -euo pipefail
+          for dir in /usr/local/cuda/lib64/stubs /usr/local/cuda/targets/sbsa-linux/lib/stubs; do
+            if [ -e "$dir/libcuda.so" ] && [ ! -e "$dir/libcuda.so.1" ]; then
+              sudo ln -s libcuda.so "$dir/libcuda.so.1"
+            fi
+          done
+          ls -l /usr/local/cuda/targets/sbsa-linux/lib/stubs/libcuda.so*
+          nvcc --version
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Release build
+        run: cargo build --release --locked
+      - name: Build tests (not run; needs a GB10)
+        run: cargo test --workspace --no-run --locked

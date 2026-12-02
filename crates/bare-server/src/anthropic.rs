@@ -461,7 +461,7 @@ pub(crate) fn generate(
         return;
     }
 
-    let headers = format!("HTTP/1.1 200 OK\r\n{}Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n", crate::CORS_HEADERS);
+    let headers = format!("HTTP/1.1 200 OK\r\n{}Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n", crate::cors_headers());
     if stream
         .write_all(headers.as_bytes())
         .and_then(|_| stream.flush())

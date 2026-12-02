@@ -119,7 +119,7 @@ impl Qwen3MoeConfig {
         if self.num_experts == 0 || self.num_experts > 256 {
             return fail(format!("num_experts {} (1..=256)", self.num_experts));
         }
-        if self.num_attention_heads % self.num_key_value_heads != 0 {
+        if !self.num_attention_heads.is_multiple_of(self.num_key_value_heads) {
             return fail(String::from("num_attention_heads must be a multiple of num_key_value_heads"));
         }
         if !self.mlp_only_layers.is_empty() || self.decoder_sparse_step != 1 {
@@ -395,7 +395,9 @@ fn run_copy_tasks(st: &ShardedSafetensors, tasks: &[CopyTask]) -> Result<(), Str
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 sc.spawn(|| -> Result<(), String> {
-                    bare_cuda::set_current_context_raw(ctx as *mut _).map_err(|e| e.to_string())?;
+                    // SAFETY: `ctx` is the caller's current context, which outlives this
+                    // scoped thread.
+                    unsafe { bare_cuda::set_current_context_raw(ctx as *mut _) }.map_err(|e| e.to_string())?;
                     let files = st
                         .archives
                         .iter()
@@ -1430,7 +1432,7 @@ mod tests {
         // Index the simulated allocations by their address. The CUDA path uses
         // the same pairs and byte length with live and stored device pointers.
         let mut cache: [[u8; 8]; 8] = std::array::from_fn(|i| [i as u8; 8]);
-        let populated = 1usize.max(3) * 2;
+        let populated = 3 * 2;
         exchange_kv_rows(&[0, 2], &[1, 3], &[(4, 5), (6, 7)], populated, |live, stored, bytes| {
             let (before, stored) = cache.split_at_mut(stored as usize);
             before[live as usize][..bytes].swap_with_slice(&mut stored[0][..bytes]);

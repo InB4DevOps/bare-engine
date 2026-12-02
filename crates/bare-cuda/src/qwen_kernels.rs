@@ -15,6 +15,11 @@ pub struct QwenKernels {
     residual_add: *mut c_void,
 }
 
+// SAFETY: `QwenKernels` holds its `CudaModule`(s) (`Send + Sync`) plus `CUfunction`
+// handles looked up from it at construction; they are never mutated afterwards and
+// remain valid until the owned module(s) unload on drop. Launching a function handle
+// from several threads is thread-safe in the driver; launches carry their own
+// parameters and stream.
 unsafe impl Send for QwenKernels {}
 unsafe impl Sync for QwenKernels {}
 

@@ -181,7 +181,18 @@ pub(crate) fn run(
             continue;
         }
         let _active = metrics.active(jobs.len());
-        backend.run_batch(jobs);
+        // A panicking backend must not take the worker down with it: the unwind drops
+        // the in-flight jobs (closing their channels, so each waiting connection answers
+        // 500) and the loop keeps serving later requests.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.run_batch(jobs)));
+        if let Err(payload) = outcome {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            eprintln!("bare-server: inference backend panicked ({reason}); failed the in-flight batch and kept the worker running");
+        }
     }
 }
 

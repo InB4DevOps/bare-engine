@@ -72,6 +72,8 @@ pub fn format_chat_prompt(system: Option<&str>, user: &str, reasoning_effort: f3
     out
 }
 
+// Keep in sync with `parse_effort` in crates/bare-server/src/lib.rs (HTTP `reasoning_effort`)
+// and the `--reasoning-effort` row in README.md: same names, values and 0.0..=0.99 range.
 /// Parses OpenAI/Inkling `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or float `0.0..=0.99`).
 /// Defaults to `0.9` per Inkling-2-Mini's official `chat_template.jinja`.
 pub fn parse_reasoning_effort_str(s: &str) -> Result<f32, String> {

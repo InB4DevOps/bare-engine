@@ -663,10 +663,10 @@ mod tests {
             let unpadded = eng.config().text_config.unpadded_vocab_size;
             let sp = |i: usize| crate::sampling::SamplingParams { temperature: 0.8, top_p: 0.95, seed: Some(1000 + i as u64), stop: Vec::new() };
             let mut srefs = Vec::new();
-            for i in 0..4 {
+            for (i, prompt) in prompts.iter().enumerate().take(4) {
                 let mut rng = crate::sampling::Rng::from_seed(sp(i).seed);
                 eng.reset_caches().unwrap();
-                eng.prefill_chunked(&prompts[i], &[], |_, _, _, _| Ok(())).unwrap();
+                eng.prefill_chunked(prompt, &[], |_, _, _, _| Ok(())).unwrap();
                 let mut out = vec![crate::sampling::sample_from_probs(
                     &crate::sampling::logits_to_probs(eng.prefill_logits(), unpadded, 0.8, 0.95),
                     &mut rng,

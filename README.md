@@ -65,9 +65,10 @@ See turnkey model playbooks in [recipes/inkling-2-mini.md](recipes/inkling-2-min
 
 | Flag | Default | Applies To | Description |
 | :--- | :---: | :---: | :--- |
-| `--host <ip>` | `0.0.0.0` | `serve` | Bind address for HTTP server |
+| `--host <ip>` | `BARE_HOST`, else `127.0.0.1` | `serve` | Bind address. Loopback by default; a non-loopback host without an API key prints a startup warning |
 | `--port <port>` | `8080` | `serve` | TCP port for HTTP server |
-| `--api-key <key>` | `BARE_API_KEY` | `serve` | Require `Authorization: Bearer <key>` or `x-api-key: <key>` on `/v1/*` |
+| `--api-key <key>` | `BARE_API_KEY` | `serve` | Require `Authorization: Bearer <key>` or `x-api-key: <key>` on `/v1/*` and `/metrics` (`/health` stays open) |
+| `--cors-origin <origin>` | `BARE_CORS_ORIGIN`, else off | `serve` | Send CORS headers for this origin (`'*'` or e.g. `http://localhost:3000`); off: no CORS headers and `OPTIONS` returns `405` |
 | `--max-queue <N>` | `32` | `serve` | Max queued HTTP requests before returning `429 Too Many Requests` |
 | `--drafter <dflash2\|dspark\|path>` | off | Inkling | Enable speculative decoding with `DFlash2` (HF or local dir) or bundled `DSpark` |
 | `--spec` | off | Inkling | Shorthand for `--drafter dspark` |
@@ -83,14 +84,16 @@ See turnkey model playbooks in [recipes/inkling-2-mini.md](recipes/inkling-2-min
 | `--max-mem-gb <N>` | system RAM | All | Cap total unified memory budget in GiB (e.g. `64` to coexist with other workloads) |
 | `--os-reserve-gb <N>` | `12` (128G) / `8` (64G) | `diag` | Override OS unified-memory safety reserve |
 | `--chat` / `--raw` | raw (`bench`), chat (`run`) | `bench`, `run` | Toggle chat template formatting on CLI prompts |
-| `--reasoning-effort <level>` | `0.9` | `run`, `bench --chat` | `none` (`0.0`), `minimal` (`0.1`), `low` (`0.2`), `medium` (`0.5`), `high` (`0.8`), `xhigh`/`max` (`0.95`), or `0.0..=0.99` |
+| `--reasoning-effort <level>` | `0.0` (`run`), `0.9` (`bench --chat`) | `run`, `bench --chat` | `none` (`0.0`), `minimal` (`0.1`), `low` (`0.2`), `medium` (`0.7`), `high` (`0.9`), `xhigh`/`max` (`0.99`), or `0.0..=0.99` |
 
 ### Environment Variables
 
 | Variable | Default | Description |
 | :--- | :---: | :--- |
 | `HF_TOKEN` | unset | Hugging Face token for gated/private model auto-downloads |
-| `BARE_API_KEY` | unset | Default bearer / `x-api-key` secret for `bare serve` |
+| `BARE_HOST` | `127.0.0.1` | Default `bare serve` bind address when `--host` is omitted |
+| `BARE_API_KEY` | unset | Default bearer / `x-api-key` secret for `bare serve` (also protects `/metrics`) |
+| `BARE_CORS_ORIGIN` | unset | Default `--cors-origin`; unset sends no CORS headers |
 | `BARE_SSD_CACHE_DIR` | unset | Default NVMe SSD prefix-cache directory |
 | `BARE_SSD_CACHE_GB` | `32.0` | Default NVMe SSD cache capacity in GiB |
 | `BARE_NO_LOOKUP` | `0` | Set `1` to disable CPU prompt/history suffix lookup |
@@ -111,7 +114,7 @@ Supported dynamically per request without restarting `bare serve`:
 | `temperature`, `top_p`, `seed` | All generation routes | Greedy (`temperature: 0`) or exact sampled decoding |
 | `n` (`1..=8`) | `/v1/chat/completions`, `/v1/completions` | Parallel non-streaming completions reusing the prefilled prompt |
 | `stop` / `stop_sequences` | All generation routes | Custom string stop sequences |
-| `reasoning_effort` | `/v1/chat/completions` | `"none"` (skips thinking completely), `"minimal"`, `"low"`, `"medium"`, `"high"`, `"max"` |
+| `reasoning_effort` | `/v1/chat/completions` | Default `0.9`. `"none"` (`0.0`, skips thinking completely), `"minimal"` (`0.1`), `"low"` (`0.2`), `"medium"` (`0.7`), `"high"` (`0.9`), `"xhigh"`/`"max"` (`0.99`), or a number `0.0..=0.99` |
 | `thinking` | `/v1/messages` | `{"type": "disabled"}` or `{"type": "enabled", "budget_tokens": N}` |
 | `response_format` | `/v1/chat/completions` | `{"type": "text"}`, `{"type": "json_object"}`, or strict `{"type": "json_schema", ...}` |
 | `tools`, `tool_choice` | `/v1/chat/completions`, `/v1/messages` | Function/tool definitions (`auto`, `none`, `any`, or specific tool) |
@@ -128,8 +131,10 @@ Supported dynamically per request without restarting `bare serve`:
 | `POST /v1/messages` | Anthropic Messages API (Claude Code compatible) |
 | `POST /v1/messages/count_tokens` | Anthropic prompt token counter |
 | `GET /v1/models` | Active model metadata |
-| `GET /health` | Readiness probe (`200 OK`) |
-| `GET /metrics` | Prometheus text metrics |
+| `GET /health` | Readiness probe (`200 OK`, never requires a key) |
+| `GET /metrics` | Prometheus text metrics (requires the API key when one is set) |
+
+`bare serve` binds `127.0.0.1` by default. To expose it on a LAN, set a key and a host together, e.g. `BARE_API_KEY=$(openssl rand -hex 32) bare serve <model> --host 0.0.0.0`. Requests are bounded: request line ≤ 8 KiB, ≤ 64 headers / 64 KiB, body ≤ 64 MiB (`413` above that); `Transfer-Encoding` is rejected (`501`), so clients must send `Content-Length`.
 
 ```bash
 # Connect Claude Code directly to local BARE
@@ -147,6 +152,8 @@ export PATH="$HOME/.cargo/bin:/usr/local/cuda/bin:$PATH"
 cargo test --workspace
 cargo build --release --locked
 ```
+
+Kernels are compiled only for `sm_121a` (CUDA 12.9+, 13.0 recommended; 12.8 has no `sm_121`); the build fails loudly on toolkits without it. On a machine without the NVIDIA driver (CI), set `BARE_CUDA_STUBS=1` to link against the toolkit's `libcuda.so` stub. See [CONTRIBUTING.md](CONTRIBUTING.md) for adding recipes ([template](recipes/TEMPLATE.md)) or new architectures.
 
 Benchmark harness and historical progression (`v0.1` → `v0.4`): [benchmarks/README.md](benchmarks/README.md) and [benchmarks/v0.1-dgx-spark.md](benchmarks/v0.1-dgx-spark.md).
 

@@ -144,7 +144,7 @@ impl Nvfp4Head {
         n: usize,
         k: usize,
     ) -> Result<Self, String> {
-        if k == 0 || k % 16 != 0 {
+        if k == 0 || !k.is_multiple_of(16) {
             return Err(format!(
                 "DFlash2 NVFP4 head requires K divisible by 16, got {k}"
             ));
@@ -1699,7 +1699,7 @@ pub fn generate_speculative_tree_greedy(
             // its children (every emitted token but a stop / leaf one).
             let accepted = out.path.len() - 1;
             let last = *out.path.last().unwrap();
-            let last_has_children = parents.iter().any(|&p| p == last as i32);
+            let last_has_children = parents.contains(&(last as i32));
             let examined = accepted + usize::from(!out.hit_stop && last_has_children);
             (out.path, out.taps, out.hit_stop, accepted, examined)
         };
@@ -1717,7 +1717,7 @@ pub fn generate_speculative_tree_greedy(
 
         let emitted = generated.len() - step_start;
         let per_tok_ms = t_step.elapsed().as_secs_f64() * 1000.0 / emitted.max(1) as f64;
-        tpot_samples_ms.extend(std::iter::repeat(per_tok_ms).take(emitted));
+        tpot_samples_ms.extend(std::iter::repeat_n(per_tok_ms, emitted));
         total_accepted_draft += accepted;
         total_drafted += examined;
         kctl.observe(accepted, examined);

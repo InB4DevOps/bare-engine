@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -20,10 +21,24 @@ pub fn server_banner() -> &'static str {
     "bare-server v0.4 (OpenAI + Anthropic HTTP/SSE)"
 }
 
+/// Default cap on an HTTP request body: large enough for base64 multimodal requests.
+pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Longest accepted request line (method, target, version).
+pub const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
+/// Most header lines accepted in one request.
+pub const MAX_HEADER_COUNT: usize = 64;
+/// Most header bytes (all header lines together) accepted in one request.
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
     pub api_key: Option<String>,
     pub max_queue: usize,
+    /// Requests whose `Content-Length` exceeds this are answered `413` unread.
+    pub max_body_bytes: usize,
+    /// `Access-Control-Allow-Origin` value; `None` sends no CORS headers and answers
+    /// `OPTIONS` with `405`.
+    pub cors_origin: Option<String>,
 }
 
 impl Default for ServeConfig {
@@ -31,8 +46,38 @@ impl Default for ServeConfig {
         Self {
             api_key: None,
             max_queue: 32,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            cors_origin: None,
         }
     }
+}
+
+/// Whether `host` (a `--host` value) only accepts connections from this machine.
+pub fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// `host:port` for `TcpListener::bind`, bracketing bare IPv6 literals.
+pub fn bind_address(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// The startup warning for a network-reachable server without an API key, if one applies.
+pub fn network_auth_warning(host: &str, port: u16, config: &ServeConfig) -> Option<String> {
+    (!is_loopback_host(host) && config.api_key.is_none()).then(|| {
+        format!(
+            "WARNING: bare serve is listening on {} without --api-key or BARE_API_KEY; endpoint is unauthenticated on the network.",
+            bind_address(host, port)
+        )
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -316,6 +361,9 @@ fn parse_stop_sequences(val: Option<&Value>) -> Vec<String> {
     }
 }
 
+// Keep in sync with `parse_reasoning_effort_str` in crates/bare-model/src/tokenizer.rs (CLI
+// `--reasoning-effort`; bare-server cannot depend on bare-model) and README.md: same names,
+// values and 0.0..=0.99 range. HTTP chat requests default to 0.9.
 fn parse_effort(val: Option<&Value>) -> Result<f32, String> {
     let Some(v) = val else {
         return Ok(0.9);
@@ -416,17 +464,72 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
-    let mut reader = BufReader::new(stream);
-    let mut req_line = String::new();
-    let n = reader
-        .read_line(&mut req_line)
-        .map_err(|e| format!("failed to read request line: {e}"))?;
-    if n == 0 {
-        return Err(String::from("empty request"));
+/// A request rejected while reading it, with the status to answer.
+#[derive(Debug, PartialEq, Eq)]
+struct HttpError {
+    status: &'static str,
+    message: String,
+}
+
+impl HttpError {
+    fn new(status: &'static str, message: impl Into<String>) -> Self {
+        Self { status, message: message.into() }
     }
+}
+
+const BAD_REQUEST: &str = "400 Bad Request";
+const HEADERS_TOO_LARGE: &str = "431 Request Header Fields Too Large";
+
+enum Line {
+    Complete(Vec<u8>),
+    /// The line did not end within `limit` bytes.
+    TooLong,
+    /// The peer closed the connection before the line ended.
+    Eof,
+}
+
+/// Reads one `\n`-terminated line of at most `limit` bytes (terminator included) without
+/// ever buffering more than `limit + 1` bytes, so a line with no newline cannot grow
+/// memory without bound.
+fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> Result<Line, HttpError> {
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take(limit as u64 + 1)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| HttpError::new(BAD_REQUEST, format!("failed to read request: {e}")))?;
+    Ok(if buf.last() == Some(&b'\n') && buf.len() <= limit {
+        Line::Complete(buf)
+    } else if buf.len() > limit {
+        Line::TooLong
+    } else {
+        Line::Eof
+    })
+}
+
+fn trim_line_end(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+fn read_http_request<R: BufRead>(reader: &mut R, max_body_bytes: usize) -> Result<HttpRequest, HttpError> {
+    let req_line = match read_bounded_line(reader, MAX_REQUEST_LINE_BYTES)? {
+        Line::Complete(line) => line,
+        Line::TooLong => {
+            return Err(HttpError::new(
+                BAD_REQUEST,
+                format!("request line exceeds {MAX_REQUEST_LINE_BYTES} bytes"),
+            ))
+        }
+        Line::Eof => return Err(HttpError::new(BAD_REQUEST, "empty or truncated request line")),
+    };
+    let req_line = std::str::from_utf8(trim_line_end(&req_line))
+        .map_err(|_| HttpError::new(BAD_REQUEST, "request line is not valid UTF-8"))?;
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
+    if method.is_empty() {
+        return Err(HttpError::new(BAD_REQUEST, "missing request method"));
+    }
     let path = parts
         .next()
         .unwrap_or("/")
@@ -436,31 +539,72 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         .to_string();
 
     let mut headers = HashMap::new();
-    let mut content_len = 0usize;
+    let mut content_len: Option<usize> = None;
+    let (mut header_bytes, mut header_count) = (0usize, 0usize);
     loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("failed to read header: {e}"))?;
-        if read == 0 || line == "\r\n" || line == "\n" {
+        let remaining = MAX_HEADER_BYTES - header_bytes;
+        let line = match read_bounded_line(reader, remaining)? {
+            Line::Complete(line) => line,
+            Line::TooLong => {
+                return Err(HttpError::new(
+                    HEADERS_TOO_LARGE,
+                    format!("request headers exceed {MAX_HEADER_BYTES} bytes"),
+                ))
+            }
+            Line::Eof => return Err(HttpError::new(BAD_REQUEST, "request headers ended unexpectedly")),
+        };
+        header_bytes += line.len();
+        let line = trim_line_end(&line);
+        if line.is_empty() {
             break;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_string();
-            if key == "content-length" {
-                content_len = val.parse::<usize>().unwrap_or(0);
-            }
-            headers.insert(key, val);
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            return Err(HttpError::new(
+                HEADERS_TOO_LARGE,
+                format!("more than {MAX_HEADER_COUNT} request headers"),
+            ));
         }
+        let line = std::str::from_utf8(line)
+            .map_err(|_| HttpError::new(BAD_REQUEST, "request header is not valid UTF-8"))?;
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(HttpError::new(BAD_REQUEST, "malformed request header"));
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_string();
+        match key.as_str() {
+            "transfer-encoding" => {
+                return Err(HttpError::new(
+                    "501 Not Implemented",
+                    "Transfer-Encoding is not supported; send Content-Length",
+                ))
+            }
+            "content-length" => {
+                let len = (!val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| val.parse::<usize>().ok())
+                    .flatten()
+                    .ok_or_else(|| HttpError::new(BAD_REQUEST, "invalid Content-Length"))?;
+                if content_len.is_some_and(|prev| prev != len) {
+                    return Err(HttpError::new(BAD_REQUEST, "conflicting Content-Length headers"));
+                }
+                content_len = Some(len);
+            }
+            _ => {}
+        }
+        headers.insert(key, val);
     }
 
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader
-            .read_exact(&mut body)
-            .map_err(|e| format!("failed to read body: {e}"))?;
+    let content_len = content_len.unwrap_or(0);
+    if content_len > max_body_bytes {
+        return Err(HttpError::new(
+            "413 Payload Too Large",
+            format!("request body of {content_len} bytes exceeds the {max_body_bytes}-byte limit"),
+        ));
     }
+    let mut body = vec![0u8; content_len];
+    reader
+        .read_exact(&mut body)
+        .map_err(|e| HttpError::new(BAD_REQUEST, format!("failed to read body: {e}")))?;
     Ok(HttpRequest {
         method,
         path,
@@ -469,11 +613,39 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     })
 }
 
-const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n";
+thread_local! {
+    /// CORS header block for responses written on this thread. Every connection is
+    /// handled on its own thread, which sets this from `ServeConfig::cors_origin`
+    /// before writing anything; it is empty (no CORS headers) otherwise.
+    static CORS_HEADERS: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn cors_header_block(origin: Option<&str>) -> String {
+    let Some(origin) = origin else {
+        return String::new();
+    };
+    let vary = if origin == "*" { "" } else { "Vary: Origin\r\n" };
+    format!(
+        "Access-Control-Allow-Origin: {origin}\r\n{vary}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\n"
+    )
+}
+
+/// The CORS headers configured for the current connection (possibly empty).
+pub(crate) fn cors_headers() -> String {
+    CORS_HEADERS.with(|h| h.borrow().clone())
+}
+
+fn validate_cors_origin(origin: &str) -> Result<(), String> {
+    if origin.is_empty() || origin.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return Err(format!("invalid CORS origin {origin:?}: expected '*' or an origin such as http://localhost:3000"));
+    }
+    Ok(())
+}
 
 fn write_json_response(stream: &mut TcpStream, status: &str, body: &str) {
     let resp = format!(
-        "HTTP/1.1 {status}\r\n{CORS_HEADERS}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        cors_headers(),
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -482,7 +654,8 @@ fn write_json_response(stream: &mut TcpStream, status: &str, body: &str) {
 
 fn write_text_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
     let resp = format!(
-        "HTTP/1.1 {status}\r\n{CORS_HEADERS}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\n{}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        cors_headers(),
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -490,7 +663,10 @@ fn write_text_response(stream: &mut TcpStream, status: &str, content_type: &str,
 }
 
 fn write_cors_preflight(stream: &mut TcpStream) {
-    let resp = format!("HTTP/1.1 204 No Content\r\n{CORS_HEADERS}Content-Length: 0\r\nConnection: close\r\n\r\n");
+    let resp = format!(
+        "HTTP/1.1 204 No Content\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n",
+        cors_headers()
+    );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
 }
@@ -499,16 +675,34 @@ pub fn format_sse_data(payload: &str) -> String {
     format!("data: {payload}\n\n")
 }
 
+/// Compares two byte strings in time that depends only on their lengths, never on
+/// where they first differ: every byte is XOR-accumulated with no early exit.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len().max(b.len());
+    let mut diff = std::hint::black_box((a.len() ^ b.len()) as u64);
+    for i in 0..len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff = std::hint::black_box(diff | u64::from(x ^ y));
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Accepts `x-api-key: <key>` or `Authorization: Bearer <key>`; always true without a key.
 pub fn is_authorized(headers: &HashMap<String, String>, api_key: Option<&str>) -> bool {
     let Some(expected) = api_key else {
         return true;
     };
-    headers.get("x-api-key").is_some_and(|value| value == expected)
-        || headers.get("authorization").is_some_and(|auth| {
-            auth.split_once(' ').is_some_and(|(scheme, token)| {
-                scheme.eq_ignore_ascii_case("bearer") && token == expected
-            })
+    let expected = expected.as_bytes();
+    let by_header = headers
+        .get("x-api-key")
+        .is_some_and(|value| constant_time_eq(value.as_bytes(), expected));
+    let by_bearer = headers.get("authorization").is_some_and(|auth| {
+        auth.split_once(' ').is_some_and(|(scheme, token)| {
+            scheme.eq_ignore_ascii_case("bearer") & constant_time_eq(token.trim().as_bytes(), expected)
         })
+    });
+    by_header | by_bearer
 }
 
 fn client_disconnected(stream: &TcpStream) -> bool {
@@ -543,6 +737,9 @@ pub fn serve_http_with_config<B: BatchInferenceBackend + Send + 'static>(
     backend: B,
     config: ServeConfig,
 ) -> Result<(), String> {
+    if let Some(origin) = config.cors_origin.as_deref() {
+        validate_cors_origin(origin)?;
+    }
     let listener =
         TcpListener::bind(bind_addr).map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
     serve_connections(listener.incoming(), backend, config)
@@ -577,24 +774,27 @@ fn handle_connection<B: BatchInferenceBackend>(
 ) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
-    let req = match read_http_request(&mut stream) {
+    CORS_HEADERS.with(|h| *h.borrow_mut() = cors_header_block(config.cors_origin.as_deref()));
+    let req = match read_http_request(&mut BufReader::new(&mut stream), config.max_body_bytes) {
         Ok(r) => r,
         Err(e) => {
-            write_json_response(
-                &mut stream,
-                "400 Bad Request",
-                &json!({"error": e}).to_string(),
-            );
+            write_openai_error(&mut stream, e.status, "invalid_request_error", &e.message);
+            linger_close(&mut stream);
             return;
         }
     };
 
     if req.method == "OPTIONS" {
-        write_cors_preflight(&mut stream);
+        if config.cors_origin.is_some() {
+            write_cors_preflight(&mut stream);
+        } else {
+            write_openai_error(&mut stream, "405 Method Not Allowed", "invalid_request_error", "CORS is not enabled on this server");
+        }
         return;
     }
 
-    if req.path.starts_with("/v1/") && !is_authorized(&req.headers, config.api_key.as_deref()) {
+    let needs_auth = req.path.starts_with("/v1/") || req.path == "/metrics";
+    if needs_auth && !is_authorized(&req.headers, config.api_key.as_deref()) {
         let message = "invalid or missing API key";
         let body = if matches!(req.path.as_str(), "/v1/messages" | "/v1/messages/count_tokens") {
             anthropic::error("authentication_error", message)
@@ -700,6 +900,15 @@ fn handle_connection<B: BatchInferenceBackend>(
     }
 }
 
+/// After rejecting a request whose bytes were not all read, half-close and discard a
+/// bounded amount of what the client is still sending, so the kernel does not reset
+/// the connection and destroy the error response before the client reads it.
+fn linger_close(stream: &mut TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(250)));
+    let _ = std::io::copy(&mut Read::by_ref(stream).take(1 << 20), &mut std::io::sink());
+}
+
 fn write_openai_error(stream: &mut TcpStream, status: &str, kind: &str, message: &str) {
     write_json_response(stream, status, &json!({"error":{"type":kind,"message":message}}).to_string());
 }
@@ -778,7 +987,8 @@ fn handle_generation(
     let id = format!("{}-{ordinal}", if is_chat { "bare-chat" } else { "bare-cmpl" });
     if streaming {
         let hdr = format!(
-            "HTTP/1.1 200 OK\r\n{CORS_HEADERS}Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 200 OK\r\n{}Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            cors_headers()
         );
         if stream.write_all(hdr.as_bytes()).is_err() || stream.flush().is_err() {
             return;
@@ -1152,5 +1362,239 @@ mod tests {
         let error = fixture_http_response(chat_body(json!({"type":"json_object"}), true), true);
         assert!(error.contains("grammar exhausted") && error.ends_with("data: [DONE]\n\n"));
         assert!(!error.contains("\"finish_reason\":\"stop\""));
+    }
+
+    fn parse_raw(raw: &[u8], max_body: usize) -> Result<HttpRequest, HttpError> {
+        read_http_request(&mut std::io::Cursor::new(raw), max_body)
+    }
+
+    fn status_of(raw: &[u8], max_body: usize) -> &'static str {
+        match parse_raw(raw, max_body) {
+            Ok(_) => "ok",
+            Err(e) => e.status,
+        }
+    }
+
+    #[test]
+    fn oversized_content_length_is_rejected_before_allocation() {
+        // usize::MAX would abort the test process if it were ever allocated.
+        let raw = format!("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n", usize::MAX);
+        let err = parse_raw(raw.as_bytes(), DEFAULT_MAX_BODY_BYTES).err().unwrap();
+        assert_eq!(err.status, "413 Payload Too Large");
+        assert_eq!(status_of(b"POST / HTTP/1.1\r\nContent-Length: 1025\r\n\r\n", 1024), "413 Payload Too Large");
+        let ok = parse_raw(b"POST /v1/x?q=1 HTTP/1.1\r\nContent-Length: 4\r\n\r\nbody", 4).ok().unwrap();
+        assert_eq!((ok.method.as_str(), ok.path.as_str(), ok.body.as_slice()), ("POST", "/v1/x", &b"body"[..]));
+    }
+
+    #[test]
+    fn oversized_or_unterminated_headers_are_rejected() {
+        let long_line = vec![b'G'; MAX_REQUEST_LINE_BYTES + 100];
+        assert_eq!(status_of(&long_line, 1024), "400 Bad Request");
+        assert_eq!(status_of(b"GET /health HTTP/1.1", 1024), "400 Bad Request");
+        assert_eq!(status_of(b"", 1024), "400 Bad Request");
+
+        let mut huge_header = b"GET /health HTTP/1.1\r\nX-Big: ".to_vec();
+        huge_header.extend(std::iter::repeat_n(b'a', MAX_HEADER_BYTES + 10));
+        assert_eq!(status_of(&huge_header, 1024), HEADERS_TOO_LARGE);
+
+        let mut many = String::from("GET /health HTTP/1.1\r\n");
+        for i in 0..=MAX_HEADER_COUNT {
+            many.push_str(&format!("X-H{i}: v\r\n"));
+        }
+        many.push_str("\r\n");
+        assert_eq!(status_of(many.as_bytes(), 1024), HEADERS_TOO_LARGE);
+
+        assert_eq!(status_of(b"GET /health HTTP/1.1\r\nX-Unfinished: 1", 1024), "400 Bad Request");
+        assert_eq!(
+            status_of(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", 1024),
+            "501 Not Implemented"
+        );
+        assert_eq!(
+            status_of(b"POST / HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc", 1024),
+            "400 Bad Request"
+        );
+        assert_eq!(status_of(b"POST / HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nab", 1024), "ok");
+        for bad in ["-1", "1e3", "", "12 3", "+5"] {
+            let raw = format!("POST / HTTP/1.1\r\nContent-Length: {bad}\r\n\r\n");
+            assert_eq!(status_of(raw.as_bytes(), 1024), "400 Bad Request", "{bad:?}");
+        }
+        assert_eq!(status_of(b"GET / HTTP/1.1\r\nno-colon-here\r\n\r\n", 1024), "400 Bad Request");
+    }
+
+    #[test]
+    fn constant_time_authorization() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"secret", b"secreT"));
+        assert!(!constant_time_eq(b"secret", b"secret2"));
+        assert!(!constant_time_eq(b"", b"secret"));
+
+        let auth = |pairs: &[(&str, &str)], key: Option<&str>| {
+            let hdrs: HashMap<String, String> =
+                pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            is_authorized(&hdrs, key)
+        };
+        assert!(auth(&[], None));
+        assert!(auth(&[("authorization", "Bearer anything")], None));
+        assert!(!auth(&[], Some("secret")));
+        assert!(auth(&[("authorization", "Bearer secret")], Some("secret")));
+        assert!(auth(&[("authorization", "bearer secret")], Some("secret")));
+        assert!(auth(&[("x-api-key", "secret")], Some("secret")));
+        assert!(!auth(&[("x-api-key", "secre")], Some("secret")));
+        assert!(!auth(&[("x-api-key", "secret-longer")], Some("secret")));
+        assert!(!auth(&[("authorization", "Basic secret")], Some("secret")));
+        assert!(!auth(&[("authorization", "secret")], Some("secret")));
+        assert!(!auth(&[("authorization", "Bearer ")], Some("secret")));
+        assert!(!auth(&[("x-api-key", "")], Some("secret")));
+        assert!(auth(&[("x-api-key", "wrong"), ("authorization", "Bearer secret")], Some("secret")));
+    }
+
+    #[test]
+    fn loopback_detection_and_network_warning() {
+        for host in ["127.0.0.1", "::1", "[::1]", "localhost", "LOCALHOST", "127.0.0.2"] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in ["0.0.0.0", "::", "192.168.1.10", "example.com"] {
+            assert!(!is_loopback_host(host), "{host}");
+        }
+        assert_eq!(bind_address("::1", 8080), "[::1]:8080");
+        assert_eq!(bind_address("127.0.0.1", 8080), "127.0.0.1:8080");
+        let open = ServeConfig::default();
+        let warning = network_auth_warning("0.0.0.0", 8080, &open).unwrap();
+        assert!(warning.starts_with("WARNING: bare serve is listening on 0.0.0.0:8080 without --api-key or BARE_API_KEY"));
+        assert!(network_auth_warning("127.0.0.1", 8080, &open).is_none());
+        let keyed = ServeConfig { api_key: Some("k".into()), ..Default::default() };
+        assert!(network_auth_warning("0.0.0.0", 8080, &keyed).is_none());
+        assert!(validate_cors_origin("*").is_ok());
+        assert!(validate_cors_origin("http://localhost:3000").is_ok());
+        assert!(validate_cors_origin("http://a\r\nX-Injected: 1").is_err());
+        assert!(validate_cors_origin("").is_err());
+    }
+
+    /// Echo backend whose first `panics` generations panic.
+    struct PanicFixture {
+        panics: usize,
+    }
+
+    impl InferenceBackend for PanicFixture {
+        fn model_id(&self) -> &str {
+            "panic-fixture"
+        }
+
+        fn generate_stream(
+            &mut self,
+            _params: &GenerateParams,
+            on_event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            if self.panics > 0 {
+                self.panics -= 1;
+                panic!("fixture backend panic");
+            }
+            on_event(StreamEvent::Content("pong".into()));
+            Ok(GenerateStats { prompt_tokens: 1, completion_tokens: 1, finish_reason: "stop".into(), ..Default::default() })
+        }
+    }
+
+    /// Serves `requests` sequentially on one server and returns each raw response.
+    fn serve_raw(config: ServeConfig, backend: PanicFixture, requests: &[String]) -> Vec<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let n = requests.len();
+        let server = std::thread::spawn(move || {
+            serve_connections(listener.incoming().take(n), backend, config).unwrap();
+        });
+        let responses = requests
+            .iter()
+            .map(|request| {
+                let mut client = TcpStream::connect(addr).unwrap();
+                client.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+                client.write_all(request.as_bytes()).unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).unwrap();
+                response
+            })
+            .collect();
+        server.join().unwrap();
+        responses
+    }
+
+    fn get(path: &str, extra: &str) -> String {
+        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{extra}\r\n")
+    }
+
+    fn chat_request() -> String {
+        let body = json!({"messages":[{"role":"user","content":"ping"}]}).to_string();
+        format!("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+    }
+
+    #[test]
+    fn metrics_requires_auth_only_when_a_key_is_set() {
+        let keyed = ServeConfig { api_key: Some("secret".into()), ..Default::default() };
+        let r = serve_raw(
+            keyed,
+            PanicFixture { panics: 0 },
+            &[
+                get("/metrics", ""),
+                get("/metrics", "x-api-key: wrong\r\n"),
+                get("/metrics", "Authorization: Bearer secret\r\n"),
+                get("/health", ""),
+            ],
+        );
+        assert!(r[0].starts_with("HTTP/1.1 401 Unauthorized"), "{}", r[0]);
+        assert!(r[1].starts_with("HTTP/1.1 401 Unauthorized"), "{}", r[1]);
+        assert!(r[2].starts_with("HTTP/1.1 200 OK"), "{}", r[2]);
+        assert!(r[3].starts_with("HTTP/1.1 200 OK") && r[3].contains(r#"{"status":"ok"}"#), "{}", r[3]);
+
+        let r = serve_raw(ServeConfig::default(), PanicFixture { panics: 0 }, &[get("/metrics", ""), get("/health", "")]);
+        assert!(r[0].starts_with("HTTP/1.1 200 OK"), "{}", r[0]);
+        assert!(r[1].starts_with("HTTP/1.1 200 OK"), "{}", r[1]);
+    }
+
+    #[test]
+    fn oversized_body_gets_413_over_http_even_without_auth() {
+        let keyed = ServeConfig { api_key: Some("secret".into()), max_body_bytes: 1024, ..Default::default() };
+        let r = serve_raw(
+            keyed,
+            PanicFixture { panics: 0 },
+            &[
+                format!("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n", 1u64 << 40),
+                format!("GET /health HTTP/1.1\r\nX-Big: {}\r\n\r\n", "a".repeat(MAX_HEADER_BYTES)),
+                String::from("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"),
+            ],
+        );
+        assert!(r[0].starts_with("HTTP/1.1 413 Payload Too Large"), "{}", r[0]);
+        assert!(r[1].starts_with("HTTP/1.1 431 Request Header Fields Too Large"), "{}", r[1]);
+        assert!(r[2].starts_with("HTTP/1.1 501 Not Implemented"), "{}", r[2]);
+    }
+
+    #[test]
+    fn cors_headers_are_opt_in() {
+        let preflight = String::from("OPTIONS /v1/chat/completions HTTP/1.1\r\nOrigin: http://localhost:3000\r\n\r\n");
+        let r = serve_raw(ServeConfig::default(), PanicFixture { panics: 0 }, &[get("/health", ""), preflight.clone(), chat_request()]);
+        assert!(r[0].starts_with("HTTP/1.1 200 OK"));
+        assert!(r[1].starts_with("HTTP/1.1 405 Method Not Allowed"), "{}", r[1]);
+        for response in &r {
+            assert!(!response.contains("Access-Control-Allow-"), "{response}");
+        }
+
+        let cors = ServeConfig { cors_origin: Some("http://localhost:3000".into()), ..Default::default() };
+        let r = serve_raw(cors, PanicFixture { panics: 0 }, &[get("/health", ""), preflight, chat_request()]);
+        assert!(r[1].starts_with("HTTP/1.1 204 No Content"), "{}", r[1]);
+        for response in &r {
+            assert!(response.contains("Access-Control-Allow-Origin: http://localhost:3000\r\n"), "{response}");
+            assert!(response.contains("Vary: Origin\r\n"), "{response}");
+        }
+        let any = ServeConfig { cors_origin: Some("*".into()), ..Default::default() };
+        let r = serve_raw(any, PanicFixture { panics: 0 }, &[get("/health", "")]);
+        assert!(r[0].contains("Access-Control-Allow-Origin: *\r\n") && !r[0].contains("Vary:"));
+    }
+
+    #[test]
+    fn backend_panic_fails_one_request_and_the_server_keeps_serving() {
+        let r = serve_raw(ServeConfig::default(), PanicFixture { panics: 1 }, &[chat_request(), chat_request()]);
+        assert!(r[0].starts_with("HTTP/1.1 500 Internal Server Error"), "{}", r[0]);
+        assert!(r[1].starts_with("HTTP/1.1 200 OK"), "{}", r[1]);
+        let body: Value = serde_json::from_str(r[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], "pong");
     }
 }

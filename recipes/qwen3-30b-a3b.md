@@ -19,6 +19,16 @@ bare serve nvidia/Qwen3-30B-A3B-NVFP4 \
 - **Decode (`512` tok):** **72.7 tok/s** on Code · **70.5 tok/s** on Prose (`--fp8-dense` quantizes the BF16 LM head to row-scaled E4M3 FP8; `~64.7 tok/s` in pure BF16)
 - **Prefix Caching:** Multi-slot L1 GPU LRU cache (`--prefix-slots auto|N`, 2nd-turn TTFT **~86 ms**) + zero-copy `O_DIRECT` NVMe SSD spill/restore (`0` differing bytes)
 
+
+### Network Exposure, Auth & CORS
+All launches above bind **`127.0.0.1:8080`** (the default; `BARE_HOST` changes it). To serve other machines, set an API key with the host, otherwise `bare serve` warns that the endpoint is unauthenticated on the network:
+```bash
+export BARE_API_KEY="$(openssl rand -hex 32)"
+bare serve nvidia/Qwen3-30B-A3B-NVFP4 --fp8-dense --host 0.0.0.0 --port 8080
+```
+- Clients send `Authorization: Bearer $BARE_API_KEY` or `x-api-key: $BARE_API_KEY`; the key also protects `GET /metrics`, while `GET /health` stays open for probes.
+- Browser clients need `--cors-origin http://localhost:3000` (or `BARE_CORS_ORIGIN`; `'*'` allows any origin). Without it no CORS headers are sent.
+
 ---
 
 ## 2. Chat, Thinking & Structured JSON Controls

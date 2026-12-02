@@ -435,6 +435,11 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Images spliced into a prompt: (token offset of the image, image payload, image token count).
+type ImageSpans<T> = Vec<(usize, T, usize)>;
+/// A tokenized multimodal prompt: token ids, the encoded image embeddings, and where they go.
+type MultimodalPrompt = (Vec<u32>, Vec<DeviceBuffer>, ImageSpans<u64>);
+
 fn build_multimodal_prompt(
     tokenizer: &BareTokenizer,
     text: &str,
@@ -442,7 +447,7 @@ fn build_multimodal_prompt(
     reasoning_effort: f32,
     vision: &VisionEngine,
     engine: &InklingEngine,
-) -> Result<(Vec<u32>, Vec<DeviceBuffer>, Vec<(usize, u64, usize)>), String> {
+) -> Result<MultimodalPrompt, String> {
     let mut ids = tokenizer.encode(
         &format!("<|message_system|><|content_text|>Thinking effort level: {reasoning_effort}<|end_message|>"),
         false,
@@ -898,6 +903,7 @@ fn response_schema(format: &ResponseFormat) -> Result<Option<Schema>, String> {
 }
 
 /// Shared, non-speculative target decoding from the already-prefilled logits.
+#[allow(clippy::too_many_arguments)] // engine, step closure, sampler and the request's accounting
 fn decode_structured<E: BareModelEngine>(
     engine: &mut E,
     initial_logits: Option<Vec<f32>>,
@@ -1279,7 +1285,7 @@ fn expand_request_images<T>(
     ids: Vec<u32>,
     sources: &[String],
     mut encode: impl FnMut(&[u8]) -> Result<(T, usize), String>,
-) -> Result<(Vec<u32>, Vec<(usize, T, usize)>), String> {
+) -> Result<(Vec<u32>, ImageSpans<T>), String> {
     if sources.is_empty() {
         return Ok((ids, Vec::new()));
     }
@@ -1838,8 +1844,13 @@ fn run_qwen_serve(
 
 fn run_serve(args: &[String]) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = None;
-    let mut host = String::from("0.0.0.0");
+    // Loopback unless the operator opts in to network exposure (--host or BARE_HOST).
+    let mut host = env::var("BARE_HOST")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| String::from("127.0.0.1"));
     let mut port: u64 = 8080;
+    let mut cors_origin: Option<String> = env::var("BARE_CORS_ORIGIN").ok().filter(|s| !s.is_empty());
     let mut max_seq_len: Option<usize> = None;
     let mut prefix_slots: Option<usize> = None;
     let mut ssd_dir = None;
@@ -1886,6 +1897,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 ssd_bytes = Some(parse_ssd_gib(&parse_str_flag(args, &mut i, "--ssd-cache-gb")?)?);
             }
             "--api-key" => api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
+            "--cors-origin" => cors_origin = Some(parse_str_flag(args, &mut i, "--cors-origin")?),
             "--max-queue" => max_queue = parse_u64_flag(args, &mut i, "--max-queue")? as usize,
             "--batch-lanes" => {
                 batch_lanes = parse_u64_flag(args, &mut i, "--batch-lanes")? as usize;
@@ -1900,8 +1912,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 0.0.0.0] [--port 8080] [--spec | --drafter <name>] [--draft-steps auto|1..=7] [--batch-lanes 1..=8] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--max-queue 32]"
+                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 127.0.0.1] [--port 8080] [--spec | --drafter <name>] [--draft-steps auto|1..=7] [--batch-lanes 1..=8] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--cors-origin <origin>] [--max-queue 32]"
                 );
+                println!("--host defaults to BARE_HOST, else 127.0.0.1; --api-key to BARE_API_KEY; --cors-origin to BARE_CORS_ORIGIN (unset: no CORS headers).");
                 println!("SSD capacity defaults to 32.0 GiB. Flags override BARE_SSD_CACHE_DIR and BARE_SSD_CACHE_GB.");
                 return Ok(());
             }
@@ -1911,6 +1924,13 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unexpected argument for `bare serve`: {other}")),
         }
         i += 1;
+    }
+
+    let port = u16::try_from(port).map_err(|_| format!("--port must be 0..=65535, got {port}"))?;
+    let serve_config = ServeConfig { api_key, max_queue, cors_origin, ..Default::default() };
+    let bind_addr = bare_server::bind_address(&host, port);
+    if let Some(warning) = bare_server::network_auth_warning(&host, port, &serve_config) {
+        eprintln!("{warning}");
     }
 
     let ssd = if ssd_dir.is_some() || ssd_bytes.is_some() {
@@ -1927,7 +1947,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk: None, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
         let model_id = model_spec.to_string_lossy().trim_end_matches('/').to_string();
         return run_qwen_serve(
-            &dir, opts, &format!("{host}:{port}"), model_id, ServeConfig { api_key, max_queue },
+            &dir, opts, &bind_addr, model_id, serve_config,
             prefix_slots, ssd,
         );
     }
@@ -1999,20 +2019,19 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         None
     };
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-    let bind_addr = format!("{host}:{port}");
     if let Some(ref b) = batch {
         println!(
             "bare serve listening on http://{bind_addr} (loaded in {load_ms:.1} ms, batch_lanes={batch_lanes}, paged_kv_pool={} tok ({:.2} GiB), spec={use_spec}, K={}, max_seq_len={eff_max_seq_len}, prefix_slots={prefix_slots}, auth={})",
             b.pool().capacity_tokens(),
             b.pool().bytes() as f64 / GIB as f64,
             format_draft_steps(draft_steps),
-            api_key.is_some()
+            serve_config.api_key.is_some()
         );
     } else {
         println!(
             "bare serve listening on http://{bind_addr} (loaded in {load_ms:.1} ms, spec={use_spec}, K={}, max_seq_len={eff_max_seq_len}, prefix_slots={prefix_slots}, auth={})",
             format_draft_steps(draft_steps),
-            api_key.is_some()
+            serve_config.api_key.is_some()
         );
     }
 
@@ -2032,10 +2051,10 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         serve_http_with_config(
             &bind_addr,
             MultiLaneBareBackend { inner: backend, batch, max_lanes: batch_lanes },
-            ServeConfig { api_key, max_queue },
+            serve_config,
         )
     } else {
-        serve_http_with_config(&bind_addr, backend, ServeConfig { api_key, max_queue })
+        serve_http_with_config(&bind_addr, backend, serve_config)
     }
 }
 

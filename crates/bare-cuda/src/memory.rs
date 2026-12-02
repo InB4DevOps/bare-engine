@@ -28,7 +28,12 @@ pub struct RegisteredStagingBuffer {
     dev: CUdeviceptr,
 }
 
-// The buffer owns its allocation; access goes through &self / &mut self.
+// SAFETY: the buffer uniquely owns its page-aligned heap allocation (like a `Box<[u8]>`)
+// and its registration. Host access follows Rust borrows: `as_slice(&self)` reads and
+// `as_mut_slice(&mut self)` writes, so shared `&RegisteredStagingBuffer` across threads
+// only permits concurrent reads. Device copies through `device_ptr()` are ordered by the
+// caller's stream synchronization before the host touches the bytes again. Unregister
+// and deallocation happen once, in `Drop`.
 unsafe impl Send for RegisteredStagingBuffer {}
 unsafe impl Sync for RegisteredStagingBuffer {}
 
