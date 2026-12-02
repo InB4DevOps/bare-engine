@@ -1,0 +1,7 @@
+# One compiler for local builds and CI, so a new stable release can't add
+# Clippy lints that fail CI on code that passes locally. Bump deliberately:
+# change this and the `toolchain:` lines in .github/workflows/ci.yml together.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy"]
+profile = "minimal"

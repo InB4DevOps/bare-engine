@@ -17,8 +17,10 @@ jobs:
     name: bare-server unit tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1 # keep in sync with rust-toolchain.toml
       - name: Test bare-server (no CUDA needed)
         run: cargo test -p bare-server --locked
 
@@ -32,9 +34,10 @@ jobs:
       CUDA_PKG: "13-0"
       CUDA_DIR: /usr/local/cuda-13.0
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1 # keep in sync with rust-toolchain.toml
           components: clippy
       - name: Install CUDA toolkit (ARM64 SBSA, sm_121a-capable)
         run: |
