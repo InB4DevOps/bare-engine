@@ -17,7 +17,7 @@ pub use metrics::{MetricsBackend, ServerMetrics};
 pub use scheduler::{BatchInferenceBackend, BatchRequest};
 
 pub fn server_banner() -> &'static str {
-    "bare-server v0.1 (OpenAI HTTP/SSE)"
+    "bare-server v0.4 (OpenAI + Anthropic HTTP/SSE)"
 }
 
 #[derive(Debug, Clone)]
