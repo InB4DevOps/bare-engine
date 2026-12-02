@@ -21,7 +21,7 @@ if command -v strip >/dev/null 2>&1; then
   strip --strip-unneeded "${PKG_DIR}/bare" || true
 fi
 chmod 0755 "${PKG_DIR}/bare"
-cp LICENSE README.md "${PKG_DIR}/"
+cp LICENSE NOTICE THIRD_PARTY_NOTICES.md SECURITY.md README.md "${PKG_DIR}/"
 cp deploy/bare.service "${PKG_DIR}/deploy/bare.service"
 
 mkdir -p "$DIST_DIR"

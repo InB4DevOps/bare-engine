@@ -1,6 +1,14 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bare-wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/bare-wordmark.svg">
+    <img src="assets/bare-wordmark.svg" alt="BARE" width="220">
+  </picture>
+</p>
+
 # BARE — Blackwell Accelerated Runtime Engine
 
-**A single static ARM64 Rust + native Blackwell CUDA (`sm_121a`) inference engine built exclusively for NVIDIA GB10 (DGX Spark & ASUS Ascent GX10, 64 GB & 128 GB).**
+**A single ARM64 Rust + native Blackwell CUDA (`sm_121a`) inference engine built exclusively for NVIDIA GB10 (DGX Spark & ASUS Ascent GX10, 64 GB & 128 GB).**
 
 Zero Python. Zero PyTorch. Zero cuBLAS/cuDNN. Zero Docker. One ~11 MB native binary with custom `sm_121a` Tensor-Core prefill, CUDA-graphed speculative decoding, a shared 262K paged KV pool, zero-copy `O_DIRECT` NVMe SSD prefix caching, and native OpenAI + Anthropic (`/v1/messages`) HTTP/SSE serving.
 
@@ -8,32 +16,37 @@ Zero Python. Zero PyTorch. Zero cuBLAS/cuDNN. Zero Docker. One ~11 MB native bin
 
 ---
 
-## Supported Model Architectures
+## Supported Models & Weight Formats
 
-Because BARE compiles handwritten `sm_121a` CUDA kernels directly into a single static binary without Python or PyTorch, **models must match a built-in architecture** (auto-detected from `config.json`, loaded from a local directory or auto-downloaded from Hugging Face):
+- **Checkpoint format** — Standard Hugging Face `.safetensors` repositories or local directories with `config.json`, `hf_quant_config.json`, and `tokenizer.json`. BARE memory-maps the weights directly from disk and can download them from Hugging Face. Compatible vLLM and SGLang setups can use the same checkpoints with zero weight conversion.
+- **Supported precisions** — Blackwell `NVFP4` (`e2m1` with `ue4m3` block scales), `MXFP8` (`e4m3` with `ue8m0` block scales), `FP8` (`e4m3`), and `BF16`. The available paths depend on the architecture and checkpoint layout.
 
 | Architecture (`model_type`) | Reference Checkpoint & Fine-Tunes | Weights & Quantization | Speculative Decoding | Recipe Guide |
 | :--- | :--- | :--- | :--- | :--- |
 | **`inkling2_loop`** | `thinkingmachines/Inkling-2-Mini` *(+ compatible fine-tunes, text + ViT vision)* | NVFP4 (L0–19) + MXFP8 (L20–23) MoE, BF16 or `--fp8-dense` trunk | `DFlash2` (`--drafter dflash2`), `DSpark` (`--drafter dspark`), Tree + Suffix Lookup | [recipes/inkling-2-mini.md](recipes/inkling-2-mini.md) |
 | **`qwen3_moe`** | `nvidia/Qwen3-30B-A3B-NVFP4` *(+ compatible ModelOpt NVFP4 Qwen3-MoE checkpoints)* | ModelOpt NVFP4 linears & MoE, BF16 or `--fp8-dense` LM head | Plain greedy / sampled (no drafter required) | [recipes/qwen3-30b-a3b.md](recipes/qwen3-30b-a3b.md) |
 
-> **What isn't supported yet:** Arbitrary Hugging Face checkpoints with other `model_type` architectures (e.g., Llama, Gemma, Mistral, Mamba/Nemotron) or `.gguf` files are rejected cleanly at startup until their architecture is wired into `BareModelEngine`.
+> GGUF (`llama.cpp`) and MLX (Apple Silicon) weight files are unsupported. BARE rejects unregistered Hugging Face `model_type` families such as `llama`, `gemma3`, `mistral`, and `deepseek` at startup. See [CONTRIBUTING.md](CONTRIBUTING.md) for wiring an architecture into `BareModelEngine`.
 
 ---
 
 ## Quickstart
 
 ```bash
-# 1. Check GB10 CUDA driver & unified memory budget
+# 1. Install the prebuilt GB10 binary (SHA-256 verified)
+curl -fsSL https://raw.githubusercontent.com/thefullctx/bare-engine/master/install.sh | bash
+export PATH="$HOME/.local/bin:$PATH"
+
+# 2. Check GB10 CUDA driver & unified memory budget
 bare diag
 
-# 2. Start the OpenAI + Anthropic HTTP/SSE server (port 8080)
+# 3. Start the OpenAI + Anthropic HTTP/SSE server (port 8080)
 bare serve <model_dir_or_hf_repo> --fp8-dense --ssd-cache-dir ~/.cache/bare/ssd
 
-# 3. In another terminal, chat with the server
+# 4. In another terminal, chat with the server
 bare chat
 
-# 4. Inspect or clear NVMe SSD prefix cache entries
+# 5. Inspect or clear NVMe SSD prefix cache entries
 bare cache status --dir ~/.cache/bare/ssd
 bare cache clear  --dir ~/.cache/bare/ssd
 ```
@@ -169,4 +182,4 @@ Kernels are compiled only for `sm_121a` (CUDA 12.9+, 13.0 recommended; 12.8 has 
 Benchmark harness and historical progression (`v0.1` → `v0.4`): [benchmarks/README.md](benchmarks/README.md) and [benchmarks/v0.1-dgx-spark.md](benchmarks/v0.1-dgx-spark.md).
 
 ## License
-Apache-2.0 — see [LICENSE](LICENSE).
+BARE is licensed under Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and [SECURITY.md](SECURITY.md). Model weights have their own licenses.
