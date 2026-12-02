@@ -1610,6 +1610,14 @@ pub fn generate_speculative_tree_greedy(
         d.prewarm_tree_draft_graphs(engine, ks.iter().copied())?;
     }
 
+    let host_accept = std::env::var("BARE_HOST_ACCEPT").as_deref() == Ok("1");
+    if !host_accept {
+        engine.prewarm_accept_graphs(ks.iter().flat_map(|&k| {
+            let chain = (k + 1).min(policy.max_nodes);
+            let trees = (k + 2).min(policy.max_nodes)..=(k + 3).min(policy.max_nodes);
+            std::iter::once((chain, false)).chain(trees.map(|m| (m, true)))
+        }))?;
+    }
     let mut cur_tok = first_tok;
     let (mut steps, mut sum_k, mut sum_nodes) = (0usize, 0usize, 0usize);
     let (mut total_accepted_draft, mut total_drafted) = (0usize, 0usize);
@@ -1636,40 +1644,65 @@ pub fn generate_speculative_tree_greedy(
         draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
         let is_tree = parents.iter().enumerate().any(|(j, &p)| p != j as i32 - 1);
 
-        let t1 = Instant::now();
-        let (argmax, taps) = if is_tree {
-            engine.verify_tree_argmax(&toks, &parents)?
-        } else {
-            engine.verify_block_argmax(&toks)?
-        };
-        verify_ms += t1.elapsed().as_secs_f64() * 1000.0;
-
-        // Walk the tree along the target's argmax.
+        // Verify + greedy acceptance + commit: one fused graph with a single host sync
+        // (BARE_HOST_ACCEPT=1: separate verify, host walk and commit launches).
         let step_start = generated.len();
-        let mut path = vec![0usize];
-        let (mut accepted, mut examined) = (0usize, 0usize);
-        let mut hit_eos = false;
-        loop {
-            let cur = *path.last().unwrap();
-            let t = argmax[cur];
-            generated.push(t);
-            if t == eos || generated.len() >= max_new_tokens {
-                hit_eos = true;
-                break;
-            }
-            let children: Vec<usize> = (0..toks.len()).filter(|&c| parents[c] == cur as i32).collect();
-            if children.is_empty() {
-                break;
-            }
-            examined += 1;
-            match children.into_iter().find(|&c| toks[c] == t) {
-                Some(c) => {
-                    accepted += 1;
-                    path.push(c);
+        let (path, taps, hit_eos, accepted, examined) = if host_accept {
+            let t1 = Instant::now();
+            let (argmax, taps) = if is_tree {
+                engine.verify_tree_argmax(&toks, &parents)?
+            } else {
+                engine.verify_block_argmax(&toks)?
+            };
+            verify_ms += t1.elapsed().as_secs_f64() * 1000.0;
+            // Walk the tree along the target's argmax.
+            let mut path = vec![0usize];
+            let (mut accepted, mut examined) = (0usize, 0usize);
+            let mut hit_eos = false;
+            loop {
+                let cur = *path.last().unwrap();
+                let t = argmax[cur];
+                generated.push(t);
+                if t == eos || generated.len() >= max_new_tokens {
+                    hit_eos = true;
+                    break;
                 }
-                None => break,
+                let children: Vec<usize> = (0..toks.len()).filter(|&c| parents[c] == cur as i32).collect();
+                if children.is_empty() {
+                    break;
+                }
+                examined += 1;
+                match children.into_iter().find(|&c| toks[c] == t) {
+                    Some(c) => {
+                        accepted += 1;
+                        path.push(c);
+                    }
+                    None => break,
+                }
             }
-        }
+            let t2 = Instant::now();
+            if is_tree {
+                engine.commit_verified_tree(&path)?;
+            } else {
+                engine.commit_verified(path.len())?;
+            }
+            let committed: Vec<u32> = path.iter().map(|&n| toks[n]).collect();
+            engine.record_committed_tokens(&committed, false);
+            commit_ms += t2.elapsed().as_secs_f64() * 1000.0;
+            (path, taps, hit_eos, accepted, examined)
+        } else {
+            let t1 = Instant::now();
+            let out = engine.verify_accept_commit(&toks, Some(&parents), eos, max_new_tokens - generated.len())?;
+            verify_ms += t1.elapsed().as_secs_f64() * 1000.0;
+            generated.extend_from_slice(&out.emitted);
+            // Draft tokens examined: one per node whose emitted token was checked against
+            // its children (every emitted token but a stop / leaf one).
+            let accepted = out.path.len() - 1;
+            let last = *out.path.last().unwrap();
+            let last_has_children = parents.iter().any(|&p| p == last as i32);
+            let examined = accepted + usize::from(!out.hit_stop && last_has_children);
+            (out.path, out.taps, out.hit_stop, accepted, examined)
+        };
         let n_commit = path.len();
         if is_tree {
             stats.tree_steps += 1;
@@ -1679,13 +1712,6 @@ pub fn generate_speculative_tree_greedy(
         }
 
         let t2 = Instant::now();
-        if is_tree {
-            engine.commit_verified_tree(&path)?;
-        } else {
-            engine.commit_verified(n_commit)?;
-        }
-        let committed: Vec<u32> = path.iter().map(|&n| toks[n]).collect();
-        engine.record_committed_tokens(&committed, false);
         drafter.commit_decode_context(engine, taps, base_pos, n_commit, hit_eos)?;
         commit_ms += t2.elapsed().as_secs_f64() * 1000.0;
 
