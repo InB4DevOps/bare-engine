@@ -3986,7 +3986,7 @@ impl crate::prefix_cache::ssd_cache::SsdStateSource for InklingEngine {
 impl InklingEngine {
     /// (live device address, layer, bytes) of every SSD payload region for `pos`
     /// committed positions, in payload order.
-    fn ssd_regions(&self, pos: usize) -> Vec<(u64, usize, usize)> {
+    pub(crate) fn ssd_regions(&self, pos: usize) -> Vec<(u64, usize, usize)> {
         let tc = &self.cfg.text_config;
         let kv_row = self.kv_row_bytes();
         let (conv_kv, conv_h) = (3 * kv_row, 3 * tc.hidden_size * 2);

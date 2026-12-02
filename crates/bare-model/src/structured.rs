@@ -1229,6 +1229,14 @@ impl<'a> StructuredSampler<'a> {
         }
     }
 
+    /// Fast O(1)-token check whether an unconstrained GPU argmax token already obeys the
+    /// active JSON grammar, avoiding a full-vocabulary CPU logit scan when true.
+    pub fn allows(&self, token: u32) -> bool {
+        let can_finish = self.boundary.is_none() && self.state.can_finish();
+        let free_string = self.boundary.is_none() && self.state.unrestricted_string();
+        self.accepts(token, can_finish, free_string)
+    }
+
     pub(crate) fn fork(&self) -> Self {
         Self {
             state: self.state.clone(),
@@ -1614,7 +1622,7 @@ mod tests {
             let mut incremental = sampler.fork();
             let mut output = Vec::new();
             let (tokens, n, checked, stopped) = select_structured_rows(
-                &mut sampler, &sampling, 6, draft, &[], 4, |i| &scores[i],
+                &mut sampler, &sampling, 6, draft, &[], &[], 4, |i| &scores[i],
                 &mut Rng::from_seed(Some(1)), &mut |_| true,
             ).unwrap();
             for (i, &token) in tokens.iter().enumerate() {
@@ -1647,7 +1655,7 @@ mod tests {
         let sampling = SamplingParams { temperature: 0.7, top_p: 0.1, ..Default::default() };
         let logits = [-10.0, 5.0, 1.0, 500.0];
         let (tokens, accepted, examined, stopped) = select_structured_rows(
-            &mut sampler, &sampling, 4, &[0, 2], &[proposal], 2, |_| &logits,
+            &mut sampler, &sampling, 4, &[0, 2], &[], &[proposal], 2, |_| &logits,
             &mut Rng::from_seed(Some(1)), &mut |_| true,
         ).unwrap();
         assert_eq!(tokens, [1]);

@@ -1224,6 +1224,10 @@ impl Qwen3MoeEngine {
         compute_prefix_reuse_len(&self.resident_tokens, false, self.pos, prompt, false)
     }
 
+    pub fn ctx(&self) -> &CudaContext {
+        &self.ctx
+    }
+
     /// Greedy reference loop (used by tests): `max_new` tokens after `prompt`.
     pub fn generate_greedy(&mut self, prompt: &[u32], max_new: usize) -> Result<Vec<u32>, String> {
         self.reset_caches()?;
@@ -1234,6 +1238,78 @@ impl Qwen3MoeEngine {
         }
         debug_assert_eq!(argmax_f32(self.logits()) as u32, *out.last().unwrap());
         Ok(out)
+    }
+}
+
+impl crate::prefix_cache::ssd_cache::SsdStateSource for Qwen3MoeEngine {
+    fn ssd_fingerprint(&self) -> crate::prefix_cache::ssd_cache::SsdFingerprint {
+        use crate::prefix_cache::ssd_cache::checksum;
+        let geom = format!(
+            "qwen3_moe layers={} kv_dim={} max_seq={} order=k,v",
+            self.k_caches.len(),
+            self.cfg.kv_dim(),
+            self.max_seq_len
+        );
+        let quant = format!(
+            "fp8_lm_head={} mma_prefill={}",
+            self.fp8_lm_head.is_some(),
+            self.ik.mma_prefill()
+        );
+        crate::prefix_cache::ssd_cache::SsdFingerprint {
+            model: checksum(format!("{:?}", self.cfg).as_bytes()),
+            geometry: checksum(geom.as_bytes()),
+            quant: checksum(quant.as_bytes()),
+        }
+    }
+
+    fn ssd_live(&self) -> Option<(usize, Vec<u32>)> {
+        (self.pos > 0 && self.resident_tokens.len() == self.pos)
+            .then(|| (self.pos, self.resident_tokens.clone()))
+    }
+
+    fn ssd_payload_bytes(&self, pos: usize) -> usize {
+        let row_bytes = self.cfg.kv_dim() * size_of::<u16>();
+        2 * self.k_caches.len() * pos.min(self.max_seq_len) * row_bytes
+    }
+
+    fn ssd_gather(&self, dst: u64) -> Result<(), String> {
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        let bytes = self.pos.min(self.max_seq_len) * self.cfg.kv_dim() * size_of::<u16>();
+        let mut off = 0u64;
+        for i in 0..self.k_caches.len() {
+            bare_cuda::copy_device_async(dst + off, self.k_caches[i], bytes, &self.stream)
+                .map_err(|e| e.to_string())?;
+            off += bytes as u64;
+            bare_cuda::copy_device_async(dst + off, self.v_caches[i], bytes, &self.stream)
+                .map_err(|e| e.to_string())?;
+            off += bytes as u64;
+        }
+        self.stream.synchronize().map_err(|e| e.to_string())
+    }
+
+    fn ssd_scatter(&mut self, src: u64, pos: usize, tokens: &[u32]) -> Result<(), String> {
+        if tokens.len() != pos || pos > self.max_seq_len {
+            return Err(format!(
+                "qwen ssd_scatter: {} tokens for pos {pos} (max {})",
+                tokens.len(),
+                self.max_seq_len
+            ));
+        }
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        let bytes = pos * self.cfg.kv_dim() * size_of::<u16>();
+        let mut off = 0u64;
+        for i in 0..self.k_caches.len() {
+            bare_cuda::copy_device_async(self.k_caches[i], src + off, bytes, &self.stream)
+                .map_err(|e| e.to_string())?;
+            off += bytes as u64;
+            bare_cuda::copy_device_async(self.v_caches[i], src + off, bytes, &self.stream)
+                .map_err(|e| e.to_string())?;
+            off += bytes as u64;
+        }
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        self.pos = pos;
+        self.resident_tokens = tokens.to_vec();
+        Ok(())
     }
 }
 

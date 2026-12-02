@@ -643,6 +643,20 @@ impl DFlash2Engine {
         stream.synchronize().map_err(|e| e.to_string())
     }
 
+    pub(crate) fn ssd_ctx_geom(&self) -> String {
+        format!("dflash2 layers={} row={}", self.k_ctx_caches.len(), self.ctx_row_bytes())
+    }
+
+    pub(crate) fn ssd_ctx_regions(&self, max_seq_len: usize, pos: usize) -> Vec<(u64, usize)> {
+        let bytes = pos.min(max_seq_len) * self.ctx_row_bytes();
+        let mut r = Vec::with_capacity(2 * self.k_ctx_caches.len());
+        for i in 0..self.k_ctx_caches.len() {
+            r.push((self.k_ctx_caches[i], bytes));
+            r.push((self.v_ctx_caches[i], bytes));
+        }
+        r
+    }
+
     pub fn commit_context(
         &mut self,
         engine: &InklingEngine,
@@ -1403,6 +1417,20 @@ impl SpecDrafter {
             (Self::Dspark(d), SpecSnapshot::Dspark(s)) => d.swap_ctx(engine, s, rows),
             (Self::Dflash2(d), SpecSnapshot::Dflash2(s)) => d.swap_ctx(engine, s, rows),
             _ => Err(String::from("mismatched drafter and snapshot types")),
+        }
+    }
+
+    pub(crate) fn ssd_ctx_geom(&self) -> String {
+        match self {
+            Self::Dspark(d) => d.ssd_ctx_geom(),
+            Self::Dflash2(d) => d.ssd_ctx_geom(),
+        }
+    }
+
+    pub(crate) fn ssd_ctx_regions(&self, max_seq_len: usize, pos: usize) -> Vec<(u64, usize)> {
+        match self {
+            Self::Dspark(d) => d.ssd_ctx_regions(max_seq_len, pos),
+            Self::Dflash2(d) => d.ssd_ctx_regions(max_seq_len, pos),
         }
     }
 }

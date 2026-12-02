@@ -523,6 +523,20 @@ impl DsparkEngine {
         stream.synchronize().map_err(|e| e.to_string())
     }
 
+    pub(crate) fn ssd_ctx_geom(&self) -> String {
+        format!("dspark layers={} row={}", self.k_ctx_caches.len(), self.ctx_row_bytes())
+    }
+
+    pub(crate) fn ssd_ctx_regions(&self, max_seq_len: usize, pos: usize) -> Vec<(u64, usize)> {
+        let bytes = pos.min(max_seq_len) * self.ctx_row_bytes();
+        let mut r = Vec::with_capacity(2 * self.k_ctx_caches.len());
+        for i in 0..self.k_ctx_caches.len() {
+            r.push((self.k_ctx_caches[i], bytes));
+            r.push((self.v_ctx_caches[i], bytes));
+        }
+        r
+    }
+
     pub fn commit_context(
         &mut self,
         engine: &InklingEngine,
@@ -1633,6 +1647,7 @@ pub(crate) fn select_structured_rows<'a>(
     sampling: &crate::sampling::SamplingParams,
     vocab: usize,
     draft: &[u32],
+    gpu_argmax: &[u32],
     proposal_probs: &[Vec<f32>],
     remaining: usize,
     logits: impl Fn(usize) -> &'a [f32],
@@ -1659,7 +1674,10 @@ pub(crate) fn select_structured_rows<'a>(
                 (sample_residual(&p, q, rng), false)
             }
         } else if sampling.is_greedy() {
-            let token = sampler.next(logits(row), vocab, sampling)?;
+            let token = match gpu_argmax.get(row).copied() {
+                Some(top) if (top as usize) < vocab && sampler.allows(top) => top,
+                _ => sampler.next(logits(row), vocab, sampling)?,
+            };
             (token, candidate == Some(token))
         } else {
             let p = sampler.probabilities(logits(row), vocab, sampling)?;
@@ -1757,9 +1775,9 @@ pub fn generate_speculative_structured_stream(
             }
         }
 
-        let (_, taps) = engine.verify_block_argmax(&draft)?;
+        let (argmax_ids, taps) = engine.verify_block_argmax(&draft)?;
         let (emitted, accepted, examined, stopped) = select_structured_rows(
-            sampler, sampling, vocab, &draft, &proposal_probs, remaining,
+            sampler, sampling, vocab, &draft, &argmax_ids, &proposal_probs, remaining,
             |row| engine.logits_row_slice(row), &mut rng, on_event,
         )?;
         let commit = emitted.len();

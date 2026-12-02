@@ -178,7 +178,109 @@ struct Slot {
 pub struct PrefixCache {
     lru: PrefixLru,
     slots: Vec<Slot>,
+    drafter_ssd_geom: Option<String>,
     ssd: Option<SsdPrefixTier>,
+}
+
+fn combined_inkling_fingerprint(engine: &InklingEngine, drafter_geom: Option<&str>) -> ssd_cache::SsdFingerprint {
+    use ssd_cache::checksum;
+    let mut fp = engine.ssd_fingerprint();
+    if let Some(dg) = drafter_geom {
+        let mut bytes = fp.geometry.to_le_bytes().to_vec();
+        bytes.extend_from_slice(b" + ");
+        bytes.extend_from_slice(dg.as_bytes());
+        fp.geometry = checksum(&bytes);
+    }
+    fp
+}
+
+struct InklingDrafterSsdRef<'a> {
+    engine: &'a InklingEngine,
+    dspark: Option<&'a SpecDrafter>,
+}
+
+impl ssd_cache::SsdStateSource for InklingDrafterSsdRef<'_> {
+    fn ssd_fingerprint(&self) -> ssd_cache::SsdFingerprint {
+        let dg = self.dspark.map(|d| d.ssd_ctx_geom());
+        combined_inkling_fingerprint(self.engine, dg.as_deref())
+    }
+
+    fn ssd_live(&self) -> Option<(usize, Vec<u32>)> {
+        self.engine.ssd_live()
+    }
+
+    fn ssd_payload_bytes(&self, pos: usize) -> usize {
+        let eng_bytes = self.engine.ssd_payload_bytes(pos);
+        let ds_bytes: usize = self
+            .dspark
+            .map_or(0, |d| d.ssd_ctx_regions(self.engine.max_seq_len, pos).iter().map(|r| r.1).sum());
+        eng_bytes + ds_bytes
+    }
+
+    fn ssd_gather(&self, dst: u64) -> Result<(), String> {
+        self.engine.ctx().set_current().map_err(|e| e.to_string())?;
+        let mut off = 0u64;
+        for (src, _, bytes) in self.engine.ssd_regions(self.engine.pos) {
+            bare_cuda::copy_device_async(dst + off, src, bytes, self.engine.stream())
+                .map_err(|e| e.to_string())?;
+            off += bytes as u64;
+        }
+        if let Some(d) = self.dspark {
+            for (src, bytes) in d.ssd_ctx_regions(self.engine.max_seq_len, self.engine.pos) {
+                bare_cuda::copy_device_async(dst + off, src, bytes, self.engine.stream())
+                    .map_err(|e| e.to_string())?;
+                off += bytes as u64;
+            }
+        }
+        self.engine.stream().synchronize().map_err(|e| e.to_string())
+    }
+
+    fn ssd_scatter(&mut self, _src: u64, _pos: usize, _tokens: &[u32]) -> Result<(), String> {
+        Err("immutable InklingDrafterSsdRef cannot scatter".into())
+    }
+}
+
+struct InklingDrafterSsdMut<'a> {
+    engine: &'a mut InklingEngine,
+    dspark: Option<&'a SpecDrafter>,
+}
+
+impl ssd_cache::SsdStateSource for InklingDrafterSsdMut<'_> {
+    fn ssd_fingerprint(&self) -> ssd_cache::SsdFingerprint {
+        let dg = self.dspark.map(|d| d.ssd_ctx_geom());
+        combined_inkling_fingerprint(self.engine, dg.as_deref())
+    }
+
+    fn ssd_live(&self) -> Option<(usize, Vec<u32>)> {
+        self.engine.ssd_live()
+    }
+
+    fn ssd_payload_bytes(&self, pos: usize) -> usize {
+        let eng_bytes = self.engine.ssd_payload_bytes(pos);
+        let ds_bytes: usize = self
+            .dspark
+            .map_or(0, |d| d.ssd_ctx_regions(self.engine.max_seq_len, pos).iter().map(|r| r.1).sum());
+        eng_bytes + ds_bytes
+    }
+
+    fn ssd_gather(&self, dst: u64) -> Result<(), String> {
+        InklingDrafterSsdRef { engine: self.engine, dspark: self.dspark }.ssd_gather(dst)
+    }
+
+    fn ssd_scatter(&mut self, src: u64, pos: usize, tokens: &[u32]) -> Result<(), String> {
+        let eng_bytes = self.engine.ssd_payload_bytes(pos);
+        self.engine.ssd_scatter(src, pos, tokens)?;
+        if let Some(d) = self.dspark {
+            let mut off = eng_bytes as u64;
+            for (dst, bytes) in d.ssd_ctx_regions(self.engine.max_seq_len, pos) {
+                bare_cuda::copy_device_async(dst, src + off, bytes, self.engine.stream())
+                    .map_err(|e| e.to_string())?;
+                off += bytes as u64;
+            }
+            self.engine.stream().synchronize().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
 }
 
 impl PrefixCache {
@@ -206,7 +308,8 @@ impl PrefixCache {
             };
             slots.push(Slot { eng, ds });
         }
-        let mut cache = Self { lru, slots, ssd: None };
+        let drafter_ssd_geom = dspark.map(|d| d.ssd_ctx_geom());
+        let mut cache = Self { lru, slots, drafter_ssd_geom, ssd: None };
         if let Some(cfg) = SsdCacheConfig::from_env().filter(|_| total > 0) {
             if let Err(e) = cache.attach_ssd(cfg.clone(), engine) {
                 eprintln!("[prefix-cache] SSD tier at {} disabled: {e}", cfg.dir.display());
@@ -216,7 +319,7 @@ impl PrefixCache {
     }
 
     /// Adds an SSD tier below the GPU slots (opening / indexing `cfg.dir` for this
-    /// engine's state fingerprint).
+    /// engine's state fingerprint, including the attached drafter context KV if any).
     pub fn with_ssd_tier(mut self, cfg: SsdCacheConfig, engine: &InklingEngine) -> Result<Self, String> {
         self.attach_ssd(cfg, engine)?;
         Ok(self)
@@ -224,7 +327,8 @@ impl PrefixCache {
 
     fn attach_ssd(&mut self, cfg: SsdCacheConfig, engine: &InklingEngine) -> Result<(), String> {
         engine.ctx().set_current().map_err(|e| e.to_string())?;
-        let tier = SsdPrefixTier::open(cfg, engine.ssd_fingerprint())?;
+        let fp = combined_inkling_fingerprint(engine, self.drafter_ssd_geom.as_deref());
+        let tier = SsdPrefixTier::open(cfg, fp)?;
         eprintln!(
             "[prefix-cache] SSD tier: {} ({} entries, {:.1} / {:.1} GiB)",
             tier.config().dir.display(),
@@ -289,13 +393,13 @@ impl PrefixStore for GpuStore<'_> {
         self.engine.reset_caches()
     }
 
-    // The SSD tier stores the target engine's conversation state. The drafter's context
-    // KV is private to the drafter (no byte access from here); after an SSD restore it
-    // still holds another conversation's rows, which can only lower draft acceptance for
-    // that conversation: verification is exact, so the generated tokens are unaffected.
     fn spill_live(&mut self) -> bool {
         let Some(tier) = self.ssd.as_deref_mut() else { return false };
-        match tier.spill(&*self.engine) {
+        let src = InklingDrafterSsdRef {
+            engine: &*self.engine,
+            dspark: self.dspark.as_deref(),
+        };
+        match tier.spill(&src) {
             Ok(stored) => stored,
             Err(e) => {
                 eprintln!("[prefix-cache] SSD spill failed: {e}");
@@ -309,19 +413,22 @@ impl PrefixStore for GpuStore<'_> {
     }
 
     fn ssd_restore(&mut self, prompt: &[u32], has_visual: bool) -> Result<usize, String> {
-        match self.ssd.as_deref_mut() {
-            Some(tier) => tier.restore(&mut *self.engine, prompt, has_visual),
-            None => Ok(0),
-        }
+        let Some(tier) = self.ssd.as_deref_mut() else {
+            return Ok(0);
+        };
+        let mut dst = InklingDrafterSsdMut {
+            engine: &mut *self.engine,
+            dspark: self.dspark.as_deref(),
+        };
+        tier.restore(&mut dst, prompt, has_visual)
     }
 }
 
-const QWEN_SSD_UNSUPPORTED: &str = "Qwen3MoeEngine exposes no state accessors for spill / restore";
-
-/// GPU-backed prefix cache for a Qwen3-MoE engine. The live engine is slot zero.
+/// GPU-backed prefix cache for a Qwen3-MoE engine, with an optional NVMe tier below the GPU slots.
 pub struct QwenPrefixCache {
     lru: PrefixLru,
     slots: Vec<QwenSnapshot>,
+    ssd: Option<SsdPrefixTier>,
 }
 
 impl QwenPrefixCache {
@@ -346,17 +453,37 @@ impl QwenPrefixCache {
         }
         let slots = (0..stored).map(|_| engine.alloc_snapshot(guard))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut cache = Self { lru: PrefixLru::new(total), slots, ssd: None };
         if let Some(cfg) = SsdCacheConfig::from_env().filter(|_| total > 0) {
-            eprintln!("[prefix-cache] SSD tier at {} not enabled for Qwen3-MoE: {}", cfg.dir.display(), QWEN_SSD_UNSUPPORTED);
+            if let Err(e) = cache.attach_ssd(cfg.clone(), engine) {
+                eprintln!("[prefix-cache] Qwen SSD tier at {} disabled: {e}", cfg.dir.display());
+            }
         }
-        Ok(Self { lru: PrefixLru::new(total), slots })
+        Ok(cache)
     }
 
-    /// SSD tier for Qwen3-MoE conversations. Not available yet: the engine's KV buffers
-    /// and `QwenSnapshot` are private to `qwen3_moe.rs`, which exposes no byte-level
-    /// access for a spill / restore.
-    pub fn with_ssd_tier(self, cfg: SsdCacheConfig, _engine: &Qwen3MoeEngine) -> Result<Self, String> {
-        Err(format!("SSD tier at {}: {QWEN_SSD_UNSUPPORTED}", cfg.dir.display()))
+    /// Adds an SSD tier below the GPU slots for Qwen3-MoE conversations.
+    pub fn with_ssd_tier(mut self, cfg: SsdCacheConfig, engine: &Qwen3MoeEngine) -> Result<Self, String> {
+        self.attach_ssd(cfg, engine)?;
+        Ok(self)
+    }
+
+    fn attach_ssd(&mut self, cfg: SsdCacheConfig, engine: &Qwen3MoeEngine) -> Result<(), String> {
+        engine.ctx().set_current().map_err(|e| e.to_string())?;
+        let tier = SsdPrefixTier::open(cfg, engine.ssd_fingerprint())?;
+        eprintln!(
+            "[prefix-cache] Qwen SSD tier: {} ({} entries, {:.1} / {:.1} GiB)",
+            tier.config().dir.display(),
+            tier.len(),
+            tier.used_bytes() as f64 / (1u64 << 30) as f64,
+            tier.config().max_bytes as f64 / (1u64 << 30) as f64
+        );
+        self.ssd = Some(tier);
+        Ok(())
+    }
+
+    pub fn ssd_tier(&self) -> Option<&SsdPrefixTier> {
+        self.ssd.as_ref()
     }
 
     pub fn stored_slots(&self) -> usize {
@@ -368,7 +495,7 @@ impl QwenPrefixCache {
         engine: &mut Qwen3MoeEngine,
         prompt: &[u32],
     ) -> Result<PrefixPick, String> {
-        let mut store = QwenStore { engine, slots: &mut self.slots };
+        let mut store = QwenStore { engine, slots: &mut self.slots, ssd: self.ssd.as_mut() };
         self.lru.prepare(&mut store, prompt, false)
     }
 }
@@ -376,6 +503,7 @@ impl QwenPrefixCache {
 struct QwenStore<'a> {
     engine: &'a mut Qwen3MoeEngine,
     slots: &'a mut [QwenSnapshot],
+    ssd: Option<&'a mut SsdPrefixTier>,
 }
 
 impl PrefixStore for QwenStore<'_> {
@@ -397,6 +525,28 @@ impl PrefixStore for QwenStore<'_> {
 
     fn reset_live(&mut self) -> Result<(), String> {
         self.engine.reset_caches()
+    }
+
+    fn spill_live(&mut self) -> bool {
+        let Some(tier) = self.ssd.as_deref_mut() else { return false };
+        match tier.spill(&*self.engine) {
+            Ok(stored) => stored,
+            Err(e) => {
+                eprintln!("[prefix-cache] Qwen SSD spill failed: {e}");
+                false
+            }
+        }
+    }
+
+    fn ssd_reuse(&self, prompt: &[u32], has_visual: bool) -> usize {
+        self.ssd.as_deref().map_or(0, |t| t.best_reuse(prompt, has_visual))
+    }
+
+    fn ssd_restore(&mut self, prompt: &[u32], has_visual: bool) -> Result<usize, String> {
+        match self.ssd.as_deref_mut() {
+            Some(tier) => tier.restore(&mut *self.engine, prompt, has_visual),
+            None => Ok(0),
+        }
     }
 }
 
@@ -609,11 +759,12 @@ mod gpu_ssd_tests {
         std::fs::read_dir(snaps).ok()?.flatten().map(|e| e.path()).find(|p| p.join(file).exists())
     }
 
-    /// Live engine state bytes (the SSD payload layout) for comparisons.
-    fn live_state(e: &InklingEngine) -> Vec<u8> {
-        let n = e.ssd_payload_bytes(e.pos);
+    /// Live engine + drafter context state bytes (the full SSD payload layout) for comparisons.
+    fn live_state(e: &InklingEngine, d: &SpecDrafter) -> Vec<u8> {
+        let src = super::InklingDrafterSsdRef { engine: e, dspark: Some(d) };
+        let n = src.ssd_payload_bytes(e.pos);
         let buf = RegisteredStagingBuffer::new(n).unwrap();
-        e.ssd_gather(buf.device_ptr()).unwrap();
+        src.ssd_gather(buf.device_ptr()).unwrap();
         buf.as_slice()[..n].to_vec()
     }
 
@@ -660,7 +811,7 @@ mod gpu_ssd_tests {
         // Runs one request; returns (pick, generated tokens, live state right after prepare).
         let request = |cache: &mut PrefixCache, eng: &mut InklingEngine, drafter: &mut SpecDrafter, prompt: &[u32]| {
             let pick = cache.prepare(eng, Some(drafter), prompt, false).unwrap();
-            let state = live_state(eng);
+            let state = live_state(eng, drafter);
             let out = generate_speculative_with_lookup_history(eng, drafter, &prompt[pick.reuse..], prompt, &[], gen_n, 7, &mut |_| true).unwrap();
             (pick, out.token_ids, state, out.accept_rate_pct)
         };
@@ -717,6 +868,86 @@ mod gpu_ssd_tests {
             out_ssd.len(),
             acc_l1,
             acc_ssd
+        );
+        let _ = std::fs::remove_dir_all(&ssd_dir);
+    }
+
+    #[test]
+    #[ignore = "needs GPU + Qwen3-30B-A3B-NVFP4 weights"]
+    fn qwen_ssd_restore_matches_l1_slot_hit() {
+        let qwen_dir = std::env::var("BARE_QWEN_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                let home = std::env::var("HOME").unwrap_or_default();
+                PathBuf::from(home).join(".cache/bare/models/nvidia--Qwen3-30B-A3B-NVFP4")
+            });
+        if !qwen_dir.join("config.json").exists() {
+            eprintln!("skipping: Qwen directory not found at {}", qwen_dir.display());
+            return;
+        }
+        let tok = BareTokenizer::from_dir(&qwen_dir).unwrap();
+        let guard = MemoryGuard::new(MemoryGuardConfig::default());
+        let dev = CudaDevice::get(0).unwrap();
+        let ctx = CudaContext::primary(&dev).unwrap();
+        let mut eng = crate::Qwen3MoeEngine::load(&qwen_dir, ctx, &guard, 2048).unwrap();
+
+        let a1 = tok.encode("Explain how paged KV caching works in sparse MoE models, step by step:\n1.", false).unwrap();
+        let b1 = tok.encode("Write a short haiku about unified memory.", false).unwrap();
+        let c1 = tok.encode("List three properties of prime numbers.", false).unwrap();
+
+        let qwen_live_state = |e: &crate::Qwen3MoeEngine| -> Vec<u8> {
+            let n = e.ssd_payload_bytes(e.pos);
+            let buf = RegisteredStagingBuffer::new(n).unwrap();
+            e.ssd_gather(buf.device_ptr()).unwrap();
+            buf.as_slice()[..n].to_vec()
+        };
+        let run_qwen = |cache: &mut super::QwenPrefixCache, eng: &mut crate::Qwen3MoeEngine, prompt: &[u32]| {
+            let pick = cache.prepare(eng, prompt).unwrap();
+            let state = qwen_live_state(eng);
+            let mut gen = vec![eng.prefill(&prompt[pick.reuse..]).unwrap()];
+            for _ in 1..24 {
+                gen.push(eng.decode_step(*gen.last().unwrap()).unwrap());
+            }
+            (pick, gen, state)
+        };
+
+        let mut l1 = super::QwenPrefixCache::new(3, &eng, &guard).unwrap();
+        eng.reset_caches().unwrap();
+        let (_, out_a1, _) = run_qwen(&mut l1, &mut eng, &a1);
+        let mut a2 = a1.clone();
+        a2.extend_from_slice(&out_a1);
+        a2.extend(tok.encode("\nNow summarize point 1 in one sentence:", false).unwrap());
+        run_qwen(&mut l1, &mut eng, &b1);
+        let (p_l1, out_l1, state_l1) = run_qwen(&mut l1, &mut eng, &a2);
+        assert!(p_l1.restored_slot.is_some() && p_l1.reuse > 10, "{p_l1:?}");
+        drop(l1);
+
+        let ssd_dir = std::env::temp_dir().join(format!("bare-qwen-ssd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ssd_dir);
+        let mut l2 = super::QwenPrefixCache::new(2, &eng, &guard)
+            .unwrap()
+            .with_ssd_tier(SsdCacheConfig::new(&ssd_dir, 8 << 30), &eng)
+            .unwrap();
+        eng.reset_caches().unwrap();
+        let (_, out_a1b, _) = run_qwen(&mut l2, &mut eng, &a1);
+        assert_eq!(out_a1b, out_a1);
+        run_qwen(&mut l2, &mut eng, &b1);
+        let (p_c, _, _) = run_qwen(&mut l2, &mut eng, &c1);
+        assert!(p_c.ssd_spilled, "{p_c:?}");
+        let (p_ssd, out_ssd, state_ssd) = run_qwen(&mut l2, &mut eng, &a2);
+        assert!(p_ssd.ssd_restored, "{p_ssd:?}");
+        assert_eq!(p_ssd.reuse, p_l1.reuse);
+        assert_eq!(state_ssd, state_l1, "Qwen KV state after SSD restore differs from L1");
+        assert_eq!(out_ssd, out_l1, "Qwen continuation tokens differ");
+        let stats = l2.ssd_tier().unwrap().stats();
+        println!(
+            "Qwen SSD restore: reuse={} tokens, state={:.1} MiB, spill {:.1} ms, restore {:.1} ms (O_DIRECT={}); 0 differing bytes, {} tokens identical",
+            p_ssd.reuse,
+            state_ssd.len() as f64 / (1 << 20) as f64,
+            stats.last_spill_ms,
+            stats.last_restore_ms,
+            stats.direct_io,
+            out_ssd.len()
         );
         let _ = std::fs::remove_dir_all(&ssd_dir);
     }
