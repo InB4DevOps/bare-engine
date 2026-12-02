@@ -1,0 +1,648 @@
+//! NVMe SSD tier below the GPU prefix-cache slots.
+//!
+//! A conversation evicted from the last GPU slot is written to disk; a later prompt that
+//! strictly extends it (same rule as the GPU slots) restores it instead of re-prefilling.
+//! Transfers go through one `RegisteredStagingBuffer`: on GB10 its host pages and its
+//! device pointer alias the same unified LPDDR5X, so a spill is device copies into the
+//! staging pointer followed by a file write of the very same bytes, and a restore is a
+//! file read followed by device copies straight out of the staging pointer (no separate
+//! host-to-device transfer).
+//!
+//! File layout (little endian), page aligned so it can use O_DIRECT:
+//!
+//! ```text
+//! [0, H)      header: magic "BARESSD1", version, header_len, fingerprint (model,
+//!             geometry, quant), pos, n_tokens, payload_bytes, payload checksum,
+//!             token checksum, header checksum, then the token ids; zero padded to H
+//!             (a multiple of 4096)
+//! [H, H + P)  payload: the state regions in the engine's canonical order, zero padded
+//!             to a multiple of 4096
+//! ```
+//!
+//! Entries whose header, fingerprint, length or checksums do not match are ignored and
+//! deleted (at startup and when a restore detects them). Disk usage is capped by evicting
+//! the least recently used entries.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
+
+use bare_cuda::ffi::memory::{RegisteredStagingBuffer, STAGING_ALIGN};
+
+const MAGIC: &[u8; 8] = b"BARESSD1";
+const VERSION: u32 = 1;
+/// Fixed header fields before the token ids.
+const FIXED_HEADER: usize = 96;
+const FILE_EXT: &str = "bssd";
+const DEFAULT_GB: f64 = 32.0;
+
+/// Where and how much: `BARE_SSD_CACHE_DIR` / `BARE_SSD_CACHE_GB` (default 32 GiB).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SsdCacheConfig {
+    pub dir: PathBuf,
+    pub max_bytes: u64,
+}
+
+impl SsdCacheConfig {
+    pub fn new(dir: impl Into<PathBuf>, max_bytes: u64) -> Self {
+        Self { dir: dir.into(), max_bytes }
+    }
+
+    /// `Some` when `BARE_SSD_CACHE_DIR` is set (and non-empty).
+    pub fn from_env() -> Option<Self> {
+        let dir = std::env::var("BARE_SSD_CACHE_DIR").ok().filter(|d| !d.trim().is_empty())?;
+        let gb = std::env::var("BARE_SSD_CACHE_GB").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|g| *g > 0.0);
+        let max_bytes = (gb.unwrap_or(DEFAULT_GB) * (1u64 << 30) as f64) as u64;
+        Some(Self { dir: PathBuf::from(dir), max_bytes })
+    }
+}
+
+/// Identity of the state an entry holds. `model`: weights / config identity; `geometry`:
+/// the state layout (region sizes per position); `quant`: numerics that produced the
+/// state (dense / prefill kernel modes). Any mismatch makes an entry unusable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SsdFingerprint {
+    pub model: u64,
+    pub geometry: u64,
+    pub quant: u64,
+}
+
+/// The live conversation state an SSD tier spills and restores. Regions are device
+/// address ranges in a fixed canonical order for a given `pos`.
+pub trait SsdStateSource {
+    fn ssd_fingerprint(&self) -> SsdFingerprint;
+    /// Committed positions and token history of the live conversation, or `None` when it
+    /// cannot be stored (empty, multimodal, or inconsistent).
+    fn ssd_live(&self) -> Option<(usize, Vec<u32>)>;
+    /// Total payload bytes of a state with `pos` committed positions.
+    fn ssd_payload_bytes(&self, pos: usize) -> usize;
+    /// Copies the live state (for its current position) into `dst` (device address,
+    /// `ssd_payload_bytes(pos)` bytes) and waits for completion.
+    fn ssd_gather(&self, dst: u64) -> Result<(), String>;
+    /// Replaces the live state with the payload at `src` (device address) for `pos`
+    /// committed positions and `tokens`, and waits for completion.
+    fn ssd_scatter(&mut self, src: u64, pos: usize, tokens: &[u32]) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    path: PathBuf,
+    file_bytes: u64,
+    header_bytes: usize,
+    payload_bytes: u64,
+    payload_sum: u64,
+    pos: usize,
+    tokens: Vec<u32>,
+    last_used: u64,
+}
+
+/// Counters for logging and tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SsdStats {
+    pub spills: u64,
+    pub restores: u64,
+    pub evictions: u64,
+    pub rejected: u64,
+    pub bytes_written: u64,
+    pub bytes_read: u64,
+    pub last_spill_ms: f64,
+    pub last_restore_ms: f64,
+    pub direct_io: bool,
+}
+
+/// LRU-capped directory of spilled conversation states for one fingerprint.
+pub struct SsdPrefixTier {
+    cfg: SsdCacheConfig,
+    fp: SsdFingerprint,
+    entries: Vec<Entry>,
+    clock: u64,
+    staging: Option<RegisteredStagingBuffer>,
+    stats: SsdStats,
+}
+
+impl SsdPrefixTier {
+    /// Opens (creating) `cfg.dir`, indexes the entries matching `fp` and deletes the ones
+    /// with a bad header, length or checksum; entries of other fingerprints are left
+    /// alone (another model may own them) but do not count toward this tier's budget.
+    pub fn open(cfg: SsdCacheConfig, fp: SsdFingerprint) -> Result<Self, String> {
+        fs::create_dir_all(&cfg.dir).map_err(|e| format!("ssd cache dir {}: {e}", cfg.dir.display()))?;
+        let mut found: Vec<(SystemTime, Entry)> = Vec::new();
+        let mut rejected = 0u64;
+        for de in fs::read_dir(&cfg.dir).map_err(|e| e.to_string())?.flatten() {
+            let path = de.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.ends_with(".tmp") {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some(FILE_EXT) {
+                continue;
+            }
+            match read_header(&path) {
+                Ok((efp, entry)) if efp == fp => {
+                    let mtime = de.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+                    found.push((mtime, entry));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    rejected += 1;
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        found.sort_by_key(|(t, _)| *t);
+        let mut entries = Vec::with_capacity(found.len());
+        for (i, (_, mut e)) in found.into_iter().enumerate() {
+            e.last_used = i as u64 + 1;
+            entries.push(e);
+        }
+        let clock = entries.len() as u64;
+        let mut tier = Self { cfg, fp, entries, clock, staging: None, stats: SsdStats { rejected, ..Default::default() } };
+        tier.enforce_budget(None);
+        Ok(tier)
+    }
+
+    pub fn config(&self) -> &SsdCacheConfig {
+        &self.cfg
+    }
+
+    pub fn stats(&self) -> SsdStats {
+        self.stats
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Bytes on disk held by this tier's entries.
+    pub fn used_bytes(&self) -> u64 {
+        self.entries.iter().map(|e| e.file_bytes).sum()
+    }
+
+    /// Token histories of the stored entries, least recently used first.
+    pub fn entry_tokens(&self) -> Vec<Vec<u32>> {
+        let mut v: Vec<&Entry> = self.entries.iter().collect();
+        v.sort_by_key(|e| e.last_used);
+        v.into_iter().map(|e| e.tokens.clone()).collect()
+    }
+
+    /// Prompt tokens the best stored entry could skip (0 if none).
+    pub fn best_reuse(&self, prompt: &[u32], has_visual: bool) -> usize {
+        self.best(prompt, has_visual).map_or(0, |(_, r)| r)
+    }
+
+    fn best(&self, prompt: &[u32], has_visual: bool) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, usize)> = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            let r = crate::engine::compute_prefix_reuse_len(&e.tokens, false, e.pos, prompt, has_visual);
+            let better = match best {
+                None => r > 0,
+                Some((bi, br)) => r > br || (r == br && e.last_used > self.entries[bi].last_used),
+            };
+            if better {
+                best = Some((i, r));
+            }
+        }
+        best
+    }
+
+    fn staging(&mut self, bytes: usize) -> Result<&mut RegisteredStagingBuffer, String> {
+        if self.staging.as_ref().map_or(true, |s| s.len() < bytes) {
+            self.staging = None; // release before allocating the larger one
+            self.staging = Some(RegisteredStagingBuffer::new(bytes).map_err(|e| e.to_string())?);
+        }
+        Ok(self.staging.as_mut().unwrap())
+    }
+
+    /// Writes the live conversation of `src` to disk (replacing an entry with the same
+    /// token history). Returns `Ok(false)` when there is nothing storable or it does not
+    /// fit the budget.
+    pub fn spill(&mut self, src: &dyn SsdStateSource) -> Result<bool, String> {
+        let t0 = Instant::now();
+        let Some((pos, tokens)) = src.ssd_live() else { return Ok(false) };
+        if pos == 0 || tokens.len() != pos {
+            return Ok(false);
+        }
+        let payload = src.ssd_payload_bytes(pos);
+        let header = align_up(FIXED_HEADER + 4 * tokens.len(), STAGING_ALIGN);
+        let file_bytes = (header + align_up(payload, STAGING_ALIGN)) as u64;
+        if file_bytes > self.cfg.max_bytes {
+            return Ok(false);
+        }
+        let fp = self.fp;
+        let buf = self.staging(file_bytes as usize)?;
+        let dev = buf.device_ptr();
+        src.ssd_gather(dev + header as u64)?;
+        let bytes = buf.as_mut_slice();
+        bytes[header + payload..file_bytes as usize].fill(0);
+        let payload_sum = checksum(&bytes[header..header + payload]);
+        write_header(&mut bytes[..header], fp, pos, &tokens, payload as u64, payload_sum);
+
+        // Same history already stored: replace it.
+        if let Some(i) = self.entries.iter().position(|e| e.tokens == tokens) {
+            let old = self.entries.swap_remove(i);
+            let _ = fs::remove_file(&old.path);
+        }
+        // Make room first so the cap holds while the new file is written.
+        self.enforce_budget(Some(file_bytes));
+        let name = format!("{:016x}-{:08x}-{}.{FILE_EXT}", checksum_u32s(&tokens), pos, unique_suffix());
+        let path = self.cfg.dir.join(&name);
+        let tmp = self.cfg.dir.join(format!("{name}.tmp"));
+        let data = &self.staging.as_ref().unwrap().as_slice()[..file_bytes as usize];
+        let direct = write_file(&tmp, data)?;
+        fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        self.clock += 1;
+        self.entries.push(Entry {
+            path,
+            file_bytes,
+            header_bytes: header,
+            payload_bytes: payload as u64,
+            payload_sum,
+            pos,
+            tokens,
+            last_used: self.clock,
+        });
+        self.stats.spills += 1;
+        self.stats.bytes_written += file_bytes;
+        self.stats.direct_io = direct;
+        self.stats.last_spill_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok(true)
+    }
+
+    /// Restores the best entry for `prompt` into `dst`'s live state. Returns the reusable
+    /// prompt length (0 when nothing matched or the entry was corrupt, in which case it is
+    /// deleted and the live state is left untouched).
+    pub fn restore(&mut self, dst: &mut dyn SsdStateSource, prompt: &[u32], has_visual: bool) -> Result<usize, String> {
+        let t0 = Instant::now();
+        let Some((i, reuse)) = self.best(prompt, has_visual) else { return Ok(0) };
+        let e = self.entries[i].clone();
+        if dst.ssd_payload_bytes(e.pos) as u64 != e.payload_bytes {
+            self.drop_entry(i);
+            return Ok(0);
+        }
+        let fp = self.fp;
+        let buf = self.staging(e.file_bytes as usize)?;
+        let dev = buf.device_ptr();
+        let bytes = buf.as_mut_slice();
+        let ok = read_file(&e.path, &mut bytes[..e.file_bytes as usize]).is_ok()
+            && parse_header(&bytes[..e.header_bytes]).map_or(false, |(hfp, h)| {
+                hfp == fp && h.pos == e.pos && h.tokens == e.tokens && h.payload_bytes == e.payload_bytes
+            })
+            && checksum(&bytes[e.header_bytes..e.header_bytes + e.payload_bytes as usize]) == e.payload_sum;
+        if !ok {
+            self.stats.rejected += 1;
+            self.drop_entry(i);
+            return Ok(0);
+        }
+        dst.ssd_scatter(dev + e.header_bytes as u64, e.pos, &e.tokens)?;
+        self.clock += 1;
+        self.entries[i].last_used = self.clock;
+        let _ = File::options().write(true).open(&e.path).and_then(|f| f.set_modified(SystemTime::now()));
+        self.stats.restores += 1;
+        self.stats.bytes_read += e.file_bytes;
+        self.stats.last_restore_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok(reuse)
+    }
+
+    fn drop_entry(&mut self, i: usize) {
+        let e = self.entries.swap_remove(i);
+        let _ = fs::remove_file(&e.path);
+    }
+
+    /// Evicts least recently used entries until `incoming` more bytes fit the cap.
+    fn enforce_budget(&mut self, incoming: Option<u64>) {
+        let need = incoming.unwrap_or(0);
+        while !self.entries.is_empty() && self.used_bytes() + need > self.cfg.max_bytes {
+            let lru = (0..self.entries.len()).min_by_key(|&i| self.entries[i].last_used).unwrap();
+            self.drop_entry(lru);
+            self.stats.evictions += 1;
+        }
+    }
+}
+
+fn align_up(x: usize, a: usize) -> usize {
+    x.div_ceil(a) * a
+}
+
+fn unique_suffix() -> String {
+    let ns = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("{:x}{:x}", std::process::id(), ns & 0xFFFF_FFFF_FFFF)
+}
+
+/// Fast 64-bit checksum (4 independent multiply-rotate lanes over 32-byte blocks).
+pub fn checksum(data: &[u8]) -> u64 {
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    let mut acc = [P1 ^ data.len() as u64, P2, P1.rotate_left(17), P2.rotate_left(31)];
+    let mut chunks = data.chunks_exact(32);
+    for c in &mut chunks {
+        for (l, a) in acc.iter_mut().enumerate() {
+            let w = u64::from_le_bytes(c[8 * l..8 * l + 8].try_into().unwrap());
+            *a = (*a ^ w.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        }
+    }
+    let mut h = acc[0].rotate_left(1) ^ acc[1].rotate_left(7) ^ acc[2].rotate_left(12) ^ acc[3].rotate_left(18);
+    for &b in chunks.remainder() {
+        h = (h ^ b as u64).wrapping_mul(P1).rotate_left(11);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(P2);
+    h ^ (h >> 29)
+}
+
+fn checksum_u32s(v: &[u32]) -> u64 {
+    let bytes: Vec<u8> = v.iter().flat_map(|t| t.to_le_bytes()).collect();
+    checksum(&bytes)
+}
+
+struct Header {
+    pos: usize,
+    tokens: Vec<u32>,
+    payload_bytes: u64,
+    payload_sum: u64,
+}
+
+fn write_header(h: &mut [u8], fp: SsdFingerprint, pos: usize, tokens: &[u32], payload_bytes: u64, payload_sum: u64) {
+    h.fill(0);
+    let header_len = FIXED_HEADER + 4 * tokens.len();
+    h[0..8].copy_from_slice(MAGIC);
+    h[8..12].copy_from_slice(&VERSION.to_le_bytes());
+    h[12..16].copy_from_slice(&(header_len as u32).to_le_bytes());
+    h[16..24].copy_from_slice(&fp.model.to_le_bytes());
+    h[24..32].copy_from_slice(&fp.geometry.to_le_bytes());
+    h[32..40].copy_from_slice(&fp.quant.to_le_bytes());
+    h[40..48].copy_from_slice(&(pos as u64).to_le_bytes());
+    h[48..56].copy_from_slice(&(tokens.len() as u64).to_le_bytes());
+    h[56..64].copy_from_slice(&payload_bytes.to_le_bytes());
+    h[64..72].copy_from_slice(&payload_sum.to_le_bytes());
+    for (i, t) in tokens.iter().enumerate() {
+        h[FIXED_HEADER + 4 * i..FIXED_HEADER + 4 * i + 4].copy_from_slice(&t.to_le_bytes());
+    }
+    let tok_sum = checksum(&h[FIXED_HEADER..header_len]);
+    h[72..80].copy_from_slice(&tok_sum.to_le_bytes());
+    let hdr_sum = checksum(&h[0..80]);
+    h[80..88].copy_from_slice(&hdr_sum.to_le_bytes());
+}
+
+fn rd64(h: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(h[o..o + 8].try_into().unwrap())
+}
+
+/// Parses a header block; `None` on any inconsistency.
+fn parse_header(h: &[u8]) -> Option<(SsdFingerprint, Header)> {
+    if h.len() < FIXED_HEADER || &h[0..8] != MAGIC {
+        return None;
+    }
+    if u32::from_le_bytes(h[8..12].try_into().unwrap()) != VERSION {
+        return None;
+    }
+    if checksum(&h[0..80]) != rd64(h, 80) {
+        return None;
+    }
+    let header_len = u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize;
+    let n_tokens = rd64(h, 48) as usize;
+    if header_len != FIXED_HEADER + 4 * n_tokens || header_len > h.len() {
+        return None;
+    }
+    if checksum(&h[FIXED_HEADER..header_len]) != rd64(h, 72) {
+        return None;
+    }
+    let fp = SsdFingerprint { model: rd64(h, 16), geometry: rd64(h, 24), quant: rd64(h, 32) };
+    let tokens = (0..n_tokens)
+        .map(|i| u32::from_le_bytes(h[FIXED_HEADER + 4 * i..FIXED_HEADER + 4 * i + 4].try_into().unwrap()))
+        .collect();
+    Some((fp, Header { pos: rd64(h, 40) as usize, tokens, payload_bytes: rd64(h, 56), payload_sum: rd64(h, 64) }))
+}
+
+/// Reads and validates an entry's header and file length (payload checked on restore).
+fn read_header(path: &Path) -> Result<(SsdFingerprint, Entry), String> {
+    let mut f = File::open(path).map_err(|e| e.to_string())?;
+    let file_bytes = f.metadata().map_err(|e| e.to_string())?.len();
+    let mut first = vec![0u8; FIXED_HEADER.min(file_bytes as usize)];
+    f.read_exact(&mut first).map_err(|e| e.to_string())?;
+    if first.len() < FIXED_HEADER || &first[0..8] != MAGIC {
+        return Err(String::from("bad magic"));
+    }
+    let header_len = u32::from_le_bytes(first[12..16].try_into().unwrap()) as usize;
+    let header = align_up(header_len.max(FIXED_HEADER), STAGING_ALIGN);
+    if header as u64 > file_bytes {
+        return Err(String::from("truncated header"));
+    }
+    let mut h = vec![0u8; header];
+    h[..FIXED_HEADER].copy_from_slice(&first);
+    f.read_exact(&mut h[FIXED_HEADER..]).map_err(|e| e.to_string())?;
+    let (fp, hd) = parse_header(&h).ok_or("bad header")?;
+    if hd.tokens.len() != hd.pos || file_bytes != (header + align_up(hd.payload_bytes as usize, STAGING_ALIGN)) as u64 {
+        return Err(String::from("length mismatch"));
+    }
+    Ok((
+        fp,
+        Entry {
+            path: path.to_path_buf(),
+            file_bytes,
+            header_bytes: header,
+            payload_bytes: hd.payload_bytes,
+            payload_sum: hd.payload_sum,
+            pos: hd.pos,
+            tokens: hd.tokens,
+            last_used: 0,
+        },
+    ))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_DIRECT: i32 = 0o200000;
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+const O_DIRECT: i32 = 0o40000;
+
+/// Opens with O_DIRECT where the platform and filesystem allow it.
+fn open_direct(path: &Path, write: bool) -> Option<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut o = OpenOptions::new();
+        if write {
+            o.write(true).create(true).truncate(true);
+        } else {
+            o.read(true);
+        }
+        o.custom_flags(O_DIRECT).open(path).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, write);
+        None
+    }
+}
+
+/// Writes `data` (page aligned, page-multiple length) to `path`; O_DIRECT when supported,
+/// buffered otherwise. Returns whether O_DIRECT was used.
+fn write_file(path: &Path, data: &[u8]) -> Result<bool, String> {
+    if let Some(mut f) = open_direct(path, true) {
+        if f.write_all(data).is_ok() {
+            return Ok(true);
+        }
+    }
+    let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(path).map_err(|e| e.to_string())?;
+    f.write_all(data).map_err(|e| e.to_string())?;
+    Ok(false)
+}
+
+/// Fills `buf` (page aligned, page-multiple length) with the file's bytes.
+fn read_file(path: &Path, buf: &mut [u8]) -> Result<(), String> {
+    if let Some(mut f) = open_direct(path, false) {
+        if f.read_exact(buf).is_ok() {
+            return Ok(());
+        }
+    }
+    let mut f = File::open(path).map_err(|e| e.to_string())?;
+    f.read_exact(buf).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host-memory "engine": its state is a byte vector moved through the staging
+    /// buffer's device address with driver copies, like a real engine's device copies.
+    struct FakeSource {
+        pos: usize,
+        tokens: Vec<u32>,
+        state: Vec<u8>,
+        fp: SsdFingerprint,
+        row: usize,
+    }
+
+    impl FakeSource {
+        fn new(tokens: Vec<u32>, row: usize) -> Self {
+            let pos = tokens.len();
+            let state: Vec<u8> = (0..pos * row).map(|i| (i as u32).wrapping_mul(2654435761).to_le_bytes()[1] ^ tokens[i / row] as u8).collect();
+            Self { pos, tokens, state, fp: SsdFingerprint { model: 1, geometry: row as u64, quant: 7 }, row }
+        }
+    }
+
+    impl SsdStateSource for FakeSource {
+        fn ssd_fingerprint(&self) -> SsdFingerprint {
+            self.fp
+        }
+        fn ssd_live(&self) -> Option<(usize, Vec<u32>)> {
+            (self.pos > 0).then(|| (self.pos, self.tokens.clone()))
+        }
+        fn ssd_payload_bytes(&self, pos: usize) -> usize {
+            pos * self.row
+        }
+        fn ssd_gather(&self, dst: u64) -> Result<(), String> {
+            bare_cuda::copy_to_device_sync(dst, &self.state).map_err(|e| e.to_string())
+        }
+        fn ssd_scatter(&mut self, src: u64, pos: usize, tokens: &[u32]) -> Result<(), String> {
+            self.state = vec![0; pos * self.row];
+            bare_cuda::copy_from_device_sync(&mut self.state, src).map_err(|e| e.to_string())?;
+            self.pos = pos;
+            self.tokens = tokens.to_vec();
+            Ok(())
+        }
+    }
+
+    fn cuda() -> Option<bare_cuda::CudaContext> {
+        let dev = bare_cuda::CudaDevice::get(0).ok()?;
+        let ctx = bare_cuda::CudaContext::primary(&dev).ok()?;
+        ctx.set_current().ok()?;
+        Some(ctx)
+    }
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bare-ssd-test-{tag}-{}", unique_suffix()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn checksum_detects_changes_and_lengths() {
+        let a = vec![7u8; 1000];
+        let mut b = a.clone();
+        b[999] ^= 1;
+        assert_ne!(checksum(&a), checksum(&b));
+        assert_ne!(checksum(&a[..999]), checksum(&a));
+        assert_eq!(checksum(&a), checksum(&a.clone()));
+    }
+
+    #[test]
+    fn from_env_defaults() {
+        // Not set in the test environment unless a developer exported it.
+        if std::env::var("BARE_SSD_CACHE_DIR").is_err() {
+            assert!(SsdCacheConfig::from_env().is_none());
+        }
+    }
+
+    /// Spill + restore round trip, LRU byte cap, header / payload corruption and
+    /// fingerprint isolation (needs the CUDA driver for the registered staging buffer).
+    #[test]
+    #[ignore = "needs a CUDA device (registered host memory)"]
+    fn spill_restore_lru_and_corruption() {
+        let Some(_ctx) = cuda() else { return };
+        let dir = tmpdir("lru");
+        let row = 10_000usize;
+        let a = FakeSource::new((1..=40).collect(), row);
+        let b = FakeSource::new((100..=170).collect(), row);
+        let c = FakeSource::new((200..=230).collect(), row);
+        let one = |s: &FakeSource| (align_up(FIXED_HEADER + 4 * s.pos, 4096) + align_up(s.pos * row, 4096)) as u64;
+        // Room for A + B only.
+        let cap = one(&a) + one(&b) + 4096;
+        let fp = a.fp;
+        let mut tier = SsdPrefixTier::open(SsdCacheConfig::new(&dir, cap), fp).unwrap();
+        assert!(tier.spill(&a).unwrap());
+        assert!(tier.spill(&b).unwrap());
+        assert_eq!(tier.len(), 2);
+        // Restore A into a blank source: identical bytes, history and position.
+        let mut blank = FakeSource::new(vec![9], row);
+        let mut prompt: Vec<u32> = (1..=40).collect();
+        prompt.push(41);
+        // Touch A so B becomes least recently used.
+        assert_eq!(tier.restore(&mut blank, &prompt, false).unwrap(), 40);
+        assert_eq!((blank.pos, &blank.tokens, &blank.state), (a.pos, &a.tokens, &a.state));
+        // C evicts B (LRU), not A.
+        assert!(tier.spill(&c).unwrap());
+        assert!(tier.used_bytes() <= cap);
+        let hist = tier.entry_tokens();
+        assert!(hist.contains(&a.tokens) && hist.contains(&c.tokens) && !hist.contains(&b.tokens));
+        assert_eq!(tier.stats().evictions, 1);
+        // A prompt equal to a stored history is not a strict extension: no reuse.
+        assert_eq!(tier.best_reuse(&a.tokens, false), 0);
+
+        // Corrupt C's payload: restore rejects and deletes it, leaving the target as is.
+        let c_path = tier.entries.iter().find(|e| e.tokens == c.tokens).unwrap().path.clone();
+        let mut bytes = fs::read(&c_path).unwrap();
+        let mid = bytes.len() - 5000;
+        bytes[mid] ^= 0x40;
+        fs::write(&c_path, &bytes).unwrap();
+        let before = blank.state.clone();
+        let mut pc = c.tokens.clone();
+        pc.push(1);
+        assert_eq!(tier.restore(&mut blank, &pc, false).unwrap(), 0);
+        assert_eq!(blank.state, before);
+        assert!(!c_path.exists());
+        assert_eq!(tier.stats().rejected, 1);
+
+        // Corrupt A's header on disk: a fresh open prunes it; a foreign fingerprint's file
+        // is ignored but kept.
+        let a_path = tier.entries.iter().find(|e| e.tokens == a.tokens).unwrap().path.clone();
+        let mut other = SsdPrefixTier::open(SsdCacheConfig::new(&dir, cap * 4), SsdFingerprint { model: 2, ..fp }).unwrap();
+        assert!(other.spill(&FakeSource { fp: SsdFingerprint { model: 2, ..fp }, ..FakeSource::new(vec![5, 6, 7], row) }).unwrap());
+        drop(tier);
+        let mut hb = fs::read(&a_path).unwrap();
+        hb[20] ^= 1;
+        fs::write(&a_path, &hb).unwrap();
+        let tier = SsdPrefixTier::open(SsdCacheConfig::new(&dir, cap), fp).unwrap();
+        assert_eq!(tier.len(), 0);
+        assert!(!a_path.exists());
+        assert_eq!(tier.stats().rejected, 1);
+        let other = SsdPrefixTier::open(SsdCacheConfig::new(&dir, cap * 4), SsdFingerprint { model: 2, ..fp }).unwrap();
+        assert_eq!(other.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

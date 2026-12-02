@@ -239,6 +239,10 @@ pub struct InklingKernels {
     sconv_tree: *mut c_void,
     qk_l2_clip_tree: *mut c_void,
     attention_gqa_flash_splitk_tree: *mut c_void,
+    attention_gqa_flash_splitk_v2: *mut c_void,
+    /// Verify attention (M <= 8) on the ILP-restructured shared-KV kernel, bit-identical to
+    /// `attention_gqa_flash_splitk_tree_f32` (default; `BARE_ATTN_V1=1` selects v1).
+    attn_v2: AtomicBool,
     attention_splitk_reduce_gate: *mut c_void,
     tree_kv_compact: *mut c_void,
     moe_route_topk8_batch: *mut c_void,
@@ -285,6 +289,18 @@ pub struct InklingKernels {
     /// Batched prefill (M > 8) runs dense GEMMs on tensor cores (default). Off selects the
     /// bit-exact CUDA-core kernels (`--exact-prefill`). Never affects M <= 8 launches.
     mma_prefill: AtomicBool,
+    // Native block-scaled MoE prefill (activation quantization per hf_quant_config.json).
+    quantize_nvfp4_fos: *mut c_void,
+    quantize_mxfp8: *mut c_void,
+    moe_group_experts_native: *mut c_void,
+    moe_nvfp4_w13_native: *mut c_void,
+    moe_nvfp4_w2_native: *mut c_void,
+    moe_mxfp8_w13_native: *mut c_void,
+    moe_mxfp8_w2_native: *mut c_void,
+    moe_w2_reduce_bf16parts: *mut c_void,
+    /// Batched-prefill MoE on native block-scaled tensor cores (default; off with
+    /// `BARE_BF16_MOE_PREFILL=1`). Only consulted when `mma_prefill` is on.
+    native_moe_prefill: AtomicBool,
     moe_w2_reduce: *mut c_void,
     moe_nvfp4_w13_grouped: *mut c_void,
     moe_nvfp4_w2_grouped: *mut c_void,
@@ -390,6 +406,19 @@ const PM_MOE_NVFP4_SMEM: usize = 3 * (64 * 64 * 2 + 128 * 32 + 128 * 4);
 /// Largest reduction length the MXFP8 MoE kernels accept (their block scales live in shared memory).
 const PM_MOE_MXFP8_MAX_K: usize = 4096;
 
+// Native block-scaled MoE prefill geometry (NQ_* / NqCfg in prefill_mma.cu).
+const NQ_BM: usize = 256;
+const NQ_BN: usize = 128;
+const NQ_ROWB: usize = 64;
+/// Largest reduction length of the native MXFP8 kernels (all block scales in shared memory).
+const NQ_MXFP8_MAX_K: usize = 3072;
+
+/// Dynamic shared memory of the native block-scaled MoE kernels for reduction length `k`.
+fn nq_smem(mxfp8: bool, k: usize) -> usize {
+    let stages = if mxfp8 { 2 } else { 3 };
+    stages * (NQ_BM + NQ_BN) * NQ_ROWB + if mxfp8 { (NQ_BM + NQ_BN) * (k / 32) } else { stages * (NQ_BM + NQ_BN) * 8 }
+}
+
 /// Dynamic shared memory of the MXFP8 MoE MMA kernels for reduction length `k`.
 fn pm_moe_mxfp8_smem(k: usize) -> usize {
     3 * (64 * 64 * 2 + 128 * 64) + 128 * (k / 32)
@@ -402,6 +431,10 @@ fn pm_row_threads(n: i32, min_threads: u32, ptrs: &[u64]) -> Option<u32> {
         return None;
     }
     Some(((n / 8) as u32).max(min_threads).next_multiple_of(32))
+}
+
+fn shape_err(op: &'static str, message: String) -> CudaError {
+    CudaError { code: -1, name: String::from("SHAPE"), message, op }
 }
 
 fn launch_raw_smem(
@@ -453,6 +486,12 @@ impl InklingKernels {
         }
         for name in ["moe_mxfp8_w13_mma", "moe_mxfp8_w2_mma"] {
             set_max_dyn_smem(get_mma(name)?, pm_moe_mxfp8_smem(PM_MOE_MXFP8_MAX_K), "moe_mxfp8_mma")?;
+        }
+        for name in ["moe_nvfp4_w13_native", "moe_nvfp4_w2_native"] {
+            set_max_dyn_smem(get_mma(name)?, nq_smem(false, PM_MOE_MXFP8_MAX_K), "moe_nvfp4_native")?;
+        }
+        for name in ["moe_mxfp8_w13_native", "moe_mxfp8_w2_native"] {
+            set_max_dyn_smem(get_mma(name)?, nq_smem(true, NQ_MXFP8_MAX_K), "moe_mxfp8_native")?;
         }
         prefer_l1(get("attn_res_norm_batch_f32")?, "attn_res_norm_batch_f32")?;
         // Minimum shared-memory carveout (more L1) where it measured faster: the prefill glue
@@ -516,6 +555,8 @@ impl InklingKernels {
             sconv_tree: get("sconv_tree_bf16")?,
             qk_l2_clip_tree: get("qk_l2_clip_tree_bf16")?,
             attention_gqa_flash_splitk_tree: get("attention_gqa_flash_splitk_tree_f32")?,
+            attention_gqa_flash_splitk_v2: get("attention_gqa_flash_splitk_v2_f32")?,
+            attn_v2: AtomicBool::new(std::env::var("BARE_ATTN_V1").map_or(true, |v| v != "1")),
             attention_splitk_reduce_gate: get("attention_splitk_reduce_gate_bf16")?,
             tree_kv_compact: get("tree_kv_compact_bf16")?,
             moe_route_topk8_batch: get("moe_route_topk8_batch_f32")?,
@@ -559,6 +600,15 @@ impl InklingKernels {
             rms_norm_bf16_rows128_prefill: get_mma("rms_norm_bf16_rows128_prefill")?,
             controller_mix_norm_prefill: get_mma("controller_mix_norm_prefill_bf16")?,
             mma_prefill: AtomicBool::new(true),
+            quantize_nvfp4_fos: get_mma("quantize_nvfp4_fouroversix_bf16")?,
+            quantize_mxfp8: get_mma("quantize_mxfp8_bf16")?,
+            moe_group_experts_native: get_mma("moe_group_experts_native")?,
+            moe_nvfp4_w13_native: get_mma("moe_nvfp4_w13_native")?,
+            moe_nvfp4_w2_native: get_mma("moe_nvfp4_w2_native")?,
+            moe_mxfp8_w13_native: get_mma("moe_mxfp8_w13_native")?,
+            moe_mxfp8_w2_native: get_mma("moe_mxfp8_w2_native")?,
+            moe_w2_reduce_bf16parts: get_mma("moe_w2_reduce_bf16parts_prefill")?,
+            native_moe_prefill: AtomicBool::new(std::env::var("BARE_BF16_MOE_PREFILL").map_or(true, |v| v != "1")),
             moe_w2_reduce: get("moe_w2_reduce_bf16")?,
             moe_nvfp4_w13_grouped: get("moe_nvfp4_w13_grouped_bf16")?,
             moe_nvfp4_w2_grouped: get("moe_nvfp4_w2_grouped_f32")?,
@@ -2108,8 +2158,13 @@ impl InklingKernels {
             &mut part_l as *mut _ as *mut c_void,
             &mut tree as *mut _ as *mut c_void,
         ];
+        let func = if self.attn_v2.load(Ordering::Relaxed) {
+            self.attention_gqa_flash_splitk_v2
+        } else {
+            self.attention_gqa_flash_splitk_tree
+        };
         launch_raw(
-            self.attention_gqa_flash_splitk_tree,
+            func,
             (num_kv_heads as u32, num_splits as u32, 1),
             (threads, 1, 1),
             stream,
@@ -2691,6 +2746,227 @@ impl InklingKernels {
         ];
         let func = if mxfp8 { self.moe_mxfp8_w2_mma } else { self.moe_nvfp4_w2_mma };
         launch_raw_smem(func, (grid_x, max_work, 1), (256, 1, 1), smem, stream, &mut p)
+    }
+
+    /// Selects the v2 (default) or v1 shared-KV verify attention kernel; both produce
+    /// bit-identical results.
+    pub fn set_attn_v2(&self, on: bool) {
+        self.attn_v2.store(on, Ordering::Relaxed);
+    }
+
+    pub fn native_moe_prefill(&self) -> bool {
+        self.native_moe_prefill.load(Ordering::Relaxed)
+    }
+
+    pub fn set_native_moe_prefill(&self, on: bool) {
+        self.native_moe_prefill.store(on, Ordering::Relaxed);
+    }
+
+    /// Per-row NVFP4 "fouroversix_mae" activation quantization: `[rows][k]` BF16 ->
+    /// `[rows][k/2]` packed E2M1 + `[rows][k/16]` E4M3 block scales + `[rows]` f32 unit
+    /// (row_amax / 1536). `k % 16 == 0`.
+    pub fn quantize_nvfp4_fouroversix(
+        &self,
+        stream: &CudaStream,
+        rows: u32,
+        mut src: u64,
+        mut k: i32,
+        mut q_out: u64,
+        mut s_out: u64,
+        mut unit_out: u64,
+    ) -> Result<(), CudaError> {
+        if k % 16 != 0 || src % 16 != 0 || q_out % 8 != 0 {
+            return Err(shape_err("quantize_nvfp4_fouroversix", format!("k={k} must be a multiple of 16 with aligned buffers")));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut p = [
+            &mut src as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut q_out as *mut _ as *mut c_void,
+            &mut s_out as *mut _ as *mut c_void,
+            &mut unit_out as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.quantize_nvfp4_fos, (rows, 1, 1), (128, 1, 1), stream, &mut p)
+    }
+
+    /// Per-32-value MXFP8 activation quantization: `[rows][k]` BF16 -> `[rows][k]` E4M3 +
+    /// `[rows][k/32]` UE8M0 (smallest power-of-two scale with max |x| / scale <= 448).
+    pub fn quantize_mxfp8(
+        &self,
+        stream: &CudaStream,
+        rows: u32,
+        mut src: u64,
+        mut k: i32,
+        mut q_out: u64,
+        mut s_out: u64,
+    ) -> Result<(), CudaError> {
+        if k % 32 != 0 || src % 16 != 0 || q_out % 16 != 0 {
+            return Err(shape_err("quantize_mxfp8", format!("k={k} must be a multiple of 32 with aligned buffers")));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut p = [
+            &mut src as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut q_out as *mut _ as *mut c_void,
+            &mut s_out as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.quantize_mxfp8, (rows, 1, 1), (128, 1, 1), stream, &mut p)
+    }
+
+    /// Max work items of the native MoE kernels for an M-token batch.
+    pub fn moe_native_max_work(n_experts: usize, m_tokens: usize) -> usize {
+        n_experts + (m_tokens * 8).div_ceil(NQ_BM)
+    }
+
+    /// Sorts the batch's (token, k) slots expert-major into <= 256-slot work items for the
+    /// native MoE kernels (`work` holds `moe_native_max_work` int4 items).
+    pub fn moe_group_experts_native(
+        &self,
+        stream: &CudaStream,
+        mut topk_ids: u64,
+        mut m_tokens: i32,
+        mut n_experts: i32,
+        mut sorted_slots: u64,
+        mut work: u64,
+        mut num_work: u64,
+    ) -> Result<(), CudaError> {
+        let mut p = [
+            &mut topk_ids as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut n_experts as *mut _ as *mut c_void,
+            &mut sorted_slots as *mut _ as *mut c_void,
+            &mut work as *mut _ as *mut c_void,
+            &mut num_work as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.moe_group_experts_native, (1, 1, 1), (1024, 1, 1), stream, &mut p)
+    }
+
+    fn nq_check(mxfp8: bool, k: usize, rows: usize, op: &'static str) -> Result<u32, CudaError> {
+        if k % 128 != 0 || rows % NQ_BN != 0 || k > PM_MOE_MXFP8_MAX_K || (mxfp8 && k > NQ_MXFP8_MAX_K) {
+            return Err(shape_err(op, format!("needs k % 128 == 0, rows % 128 == 0, k <= {PM_MOE_MXFP8_MAX_K} ({NQ_MXFP8_MAX_K} for MXFP8); got k={k}, rows={rows}")));
+        }
+        Ok(nq_smem(mxfp8, k) as u32)
+    }
+
+    /// Native block-scaled expert W13 + gated activation for batched prefill, on activations
+    /// quantized by `quantize_nvfp4_fouroversix` (NVFP4; `xunit` = its per-token unit) or
+    /// `quantize_mxfp8` (`mxfp8`; `xunit`, `w13_amax`, `w13_outer_denom` unused, pass 0).
+    /// Work items come from `moe_group_experts_mma`. Writes BF16 `act_out[slot][inter]`.
+    pub fn moe_w13_native(
+        &self,
+        stream: &CudaStream,
+        mxfp8: bool,
+        max_work: u32,
+        mut xq: u64,
+        mut xs: u64,
+        mut xunit: u64,
+        mut w13_weight: u64,
+        mut w13_scale: u64,
+        mut w13_amax: u64,
+        mut w13_outer_denom: u64,
+        mut sorted_slots: u64,
+        mut work: u64,
+        mut num_work: u64,
+        mut topk_weights: u64,
+        mut hidden: i32,
+        mut inter: i32,
+        mut gate_cap: f32,
+        mut up_cap: f32,
+        mut act_out: u64,
+    ) -> Result<(), CudaError> {
+        let (k, rows) = (hidden as usize, (2 * inter) as usize);
+        let smem = Self::nq_check(mxfp8, k, rows, "moe_w13_native")?;
+        let mut p = [
+            &mut xq as *mut _ as *mut c_void,
+            &mut xs as *mut _ as *mut c_void,
+            &mut xunit as *mut _ as *mut c_void,
+            &mut w13_weight as *mut _ as *mut c_void,
+            &mut w13_scale as *mut _ as *mut c_void,
+            &mut w13_amax as *mut _ as *mut c_void,
+            &mut w13_outer_denom as *mut _ as *mut c_void,
+            &mut sorted_slots as *mut _ as *mut c_void,
+            &mut work as *mut _ as *mut c_void,
+            &mut num_work as *mut _ as *mut c_void,
+            &mut topk_weights as *mut _ as *mut c_void,
+            &mut hidden as *mut _ as *mut c_void,
+            &mut inter as *mut _ as *mut c_void,
+            &mut gate_cap as *mut _ as *mut c_void,
+            &mut up_cap as *mut _ as *mut c_void,
+            &mut act_out as *mut _ as *mut c_void,
+        ];
+        let func = if mxfp8 { self.moe_mxfp8_w13_native } else { self.moe_nvfp4_w13_native };
+        launch_raw_smem(func, ((rows / NQ_BN) as u32, max_work, 1), (256, 1, 1), smem, stream, &mut p)
+    }
+
+    /// Native block-scaled expert W2 on quantized activations `[slot][inter]`, writing
+    /// per-slot BF16 partials `[slot][hidden]` (summed by `moe_w2_reduce_bf16parts`); see
+    /// `moe_w13_native`.
+    pub fn moe_w2_native(
+        &self,
+        stream: &CudaStream,
+        mxfp8: bool,
+        max_work: u32,
+        mut aq: u64,
+        mut a_s: u64,
+        mut aunit: u64,
+        mut w2_weight: u64,
+        mut w2_scale: u64,
+        mut w2_amax: u64,
+        mut w2_outer_denom: u64,
+        mut sorted_slots: u64,
+        mut work: u64,
+        mut num_work: u64,
+        mut hidden: i32,
+        mut inter: i32,
+        mut part_bf16: u64,
+    ) -> Result<(), CudaError> {
+        let (k, rows) = (inter as usize, hidden as usize);
+        let smem = Self::nq_check(mxfp8, k, rows, "moe_w2_native")?;
+        let mut p = [
+            &mut aq as *mut _ as *mut c_void,
+            &mut a_s as *mut _ as *mut c_void,
+            &mut aunit as *mut _ as *mut c_void,
+            &mut w2_weight as *mut _ as *mut c_void,
+            &mut w2_scale as *mut _ as *mut c_void,
+            &mut w2_amax as *mut _ as *mut c_void,
+            &mut w2_outer_denom as *mut _ as *mut c_void,
+            &mut sorted_slots as *mut _ as *mut c_void,
+            &mut work as *mut _ as *mut c_void,
+            &mut num_work as *mut _ as *mut c_void,
+            &mut hidden as *mut _ as *mut c_void,
+            &mut inter as *mut _ as *mut c_void,
+            &mut part_bf16 as *mut _ as *mut c_void,
+        ];
+        let func = if mxfp8 { self.moe_mxfp8_w2_native } else { self.moe_nvfp4_w2_native };
+        launch_raw_smem(func, ((rows / NQ_BN) as u32, max_work, 1), (256, 1, 1), smem, stream, &mut p)
+    }
+
+    /// `out[t] = bf16(sum_k part[t * 8 + k])` over the native W2's BF16 partials, f32
+    /// accumulation in top-k order (deterministic). `hidden % 8 == 0`.
+    pub fn moe_w2_reduce_bf16parts(
+        &self,
+        stream: &CudaStream,
+        mut part_bf16: u64,
+        m_tokens: u32,
+        mut hidden: i32,
+        mut out_bf16: u64,
+    ) -> Result<(), CudaError> {
+        if hidden % 8 != 0 || part_bf16 % 16 != 0 || out_bf16 % 16 != 0 {
+            return Err(shape_err("moe_w2_reduce_bf16parts", format!("hidden={hidden} must be a multiple of 8 with 16 B aligned buffers")));
+        }
+        if m_tokens == 0 {
+            return Ok(());
+        }
+        let mut p = [
+            &mut part_bf16 as *mut _ as *mut c_void,
+            &mut hidden as *mut _ as *mut c_void,
+            &mut out_bf16 as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.moe_w2_reduce_bf16parts, ((hidden as u32 / 8).div_ceil(128), m_tokens, 1), (128, 1, 1), stream, &mut p)
     }
 
     /// Tensor-core causal / sliding-window prefill attention (head_dim 128), writing the

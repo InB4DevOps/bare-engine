@@ -535,7 +535,8 @@ extern "C" __global__ void __launch_bounds__(LIN_THREADS) linear_bf16_mma_prefil
 #define MOE_BK 64
 #define MOE_THREADS 256
 
-extern "C" __global__ void __launch_bounds__(1024) moe_group_experts_mma(
+template <int BM>
+__device__ __forceinline__ void moe_group_experts_impl(
     const int* __restrict__ topk_ids,
     int m_tokens,
     int n_experts,
@@ -565,7 +566,7 @@ extern "C" __global__ void __launch_bounds__(1024) moe_group_experts_mma(
         for (int base = 0; base < n_experts; base += 32) {
             int e = base + tid;
             int c = e < n_experts ? cnt[e] : 0;
-            int items = (c + MOE_BM - 1) / MOE_BM;
+            int items = (c + BM - 1) / BM;
             int cs = c, is = items;
             #pragma unroll
             for (int d = 1; d < 32; d <<= 1) {
@@ -581,7 +582,7 @@ extern "C" __global__ void __launch_bounds__(1024) moe_group_experts_mma(
             if (e < n_experts) {
                 off[e] = c_ex;
                 for (int s = 0; s < items; ++s) {
-                    work[i_ex + s] = make_int4(e, c_ex + s * MOE_BM, min(MOE_BM, c - s * MOE_BM), 0);
+                    work[i_ex + s] = make_int4(e, c_ex + s * BM, min(BM, c - s * BM), 0);
                 }
             }
             o += __shfl_sync(0xFFFFFFFFu, cs, 31);
@@ -594,6 +595,13 @@ extern "C" __global__ void __launch_bounds__(1024) moe_group_experts_mma(
         int e = topk_ids[flat];
         if ((unsigned)e < (unsigned)n_experts) sorted_slots[off[e] + atomicAdd(&fill[e], 1)] = flat;
     }
+}
+
+extern "C" __global__ void __launch_bounds__(1024) moe_group_experts_mma(
+    const int* __restrict__ topk_ids, int m_tokens, int n_experts,
+    int* __restrict__ sorted_slots, int4* __restrict__ work, int* __restrict__ num_work
+) {
+    moe_group_experts_impl<MOE_BM>(topk_ids, m_tokens, n_experts, sorted_slots, work, num_work);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1962,4 +1970,488 @@ extern "C" __global__ void __launch_bounds__(1024) controller_mix_norm_prefill_b
         pm_store_norm8(d, dr, nullptr, 0, o);
         pm_store_norm8(m, mr, nullptr, 0, o + hidden);
     }
+}
+
+// =======================================================================================
+// Native block-scaled MoE prefill (sm_121a): the checkpoint's required activation
+// quantization (hf_quant_config.json) feeding single-term block-scaled tensor-core MMAs.
+//
+//  * NVFP4 experts (layers 0..19): activations quantized per token to NVFP4 with the
+//    "fouroversix_mae" rule: unit = row_amax / 1536; for every 16-value block both E4M3
+//    block scales block_max / (6 unit) and block_max / (4 unit) are tried, values rounded
+//    to nearest-even E2M1, and the scale with the smaller sum |dequant - x| kept (ties keep
+//    the /6 scale). MMA: m16n8k64 kind::mxf4nvf4 scale_vec::4X (ue4m3 per 16 values); the
+//    FP32 epilogue multiplies by unit(row) * w_amax[e] / w_outer_denom.
+//  * MXFP8 experts (layers 20..23): activations quantized per 32 values to E4M3 with the
+//    smallest power-of-two UE8M0 scale that brings max |x| / 448 into range. MMA:
+//    m16n8k32 kind::mxf8f6f4 scale_vec::1X (ue8m0 per 32 values).
+//
+// Both instructions consume 32 bytes of each A row / B column per MMA, with the same
+// register layout as a 16 x 16 BF16 tile, so A and B fragments come from ldmatrix.x4 on a
+// [rows][64 B] swizzled shared tile (two MMA K-chunks per pipeline stage).
+// Only batched prefill (M > 8) runs these; decode / verify numerics are untouched.
+// =======================================================================================
+#define NQ_BM 256            // slots per work item (moe_group_experts_native): weights read once per 256 slots
+#define NQ_BN 128            // weight rows per CTA; 8 warps = 2 (128-slot halves) x 4 (32 rows)
+#define NQ_ROWB 64           // bytes per row per pipeline stage (2 MMA K-chunks)
+#define NQ_THREADS 256
+#ifndef NQ_PF_LINES
+#define NQ_PF_LINES 2
+#endif
+#define NQ_A_STAGE (NQ_BM * NQ_ROWB)
+#define NQ_B_STAGE (NQ_BN * NQ_ROWB)
+template <int FMT> struct NqCfg;
+template <> struct NqCfg<PM_FMT_NVFP4> { static constexpr int STAGES = 3; };   // scales staged per stage
+template <> struct NqCfg<PM_FMT_MXFP8> { static constexpr int STAGES = 2; };   // scales preloaded
+
+__device__ __forceinline__ void nq_cp_async8(void* smem, const void* gmem) {
+    uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(s), "l"(gmem));
+}
+
+// Byte offset of 16-byte chunk c (0..3) of row r in a [rows][64 B] tile, XOR-swizzled so
+// the 8 row addresses of every ldmatrix phase hit distinct bank groups.
+__device__ __forceinline__ int nq_off(int r, int c) { return r * NQ_ROWB + ((c ^ ((r >> 1) & 3)) << 4); }
+
+__device__ __forceinline__ void nq_mma_nvfp4(float* c, const uint32_t (&a)[4], uint32_t b0, uint32_t b1,
+                                             uint32_t sa, uint32_t sb) {
+#if defined(__CUDA_ARCH_FEAT_SM121_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    asm volatile(
+        "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+#else
+    __trap();
+#endif
+}
+
+__device__ __forceinline__ void nq_mma_mxfp8(float* c, const uint32_t (&a)[4], uint32_t b0, uint32_t b1,
+                                             uint32_t sa, uint32_t sb) {
+#if defined(__CUDA_ARCH_FEAT_SM121_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL)
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+#else
+    __trap();
+#endif
+}
+
+// ---- Activation quantizers --------------------------------------------------------------
+
+// One 16-value fouroversix_mae block: packed e2m1 (2 words, value 2i in the low nibble of
+// byte i) and its e4m3 scale byte.
+__device__ __forceinline__ void nq_fos_block(const float (&x)[16], float unit, uint32_t (&packed)[2], uint8_t& sbyte) {
+    float bmax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) bmax = fmaxf(bmax, fabsf(x[i]));
+    float best_err = INFINITY;
+    packed[0] = packed[1] = 0u;
+    sbyte = 0;
+    #pragma unroll
+    for (int cand = 0; cand < 2; ++cand) {
+        float div = cand == 0 ? 6.0f : 4.0f;
+        uint8_t s8 = 0;
+        if (unit > 0.0f && bmax > 0.0f) s8 = (uint8_t)__nv_cvt_float_to_fp8(bmax / (div * unit), __NV_SATFINITE, __NV_E4M3);
+        float denom = __fmul_rn(fp8_e4m3_to_f32(s8), unit);
+        uint32_t w[2] = {0u, 0u};
+        float err = 0.0f;
+        if (denom > 0.0f) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float2 v = make_float2(__fdiv_rn(x[2 * i], denom), __fdiv_rn(x[2 * i + 1], denom));
+                uint8_t q = (uint8_t)__nv_cvt_float2_to_fp4x2(v, __NV_E2M1, cudaRoundNearest);
+                float2 d = e2m1x2_to_f32x2(q);
+                // Unfused (no FMA contraction): the /6 vs /4 choice is often decided by
+                // last-bit differences, so keep it a fixed, reproducible rounding sequence.
+                err = __fadd_rn(err, __fadd_rn(fabsf(__fsub_rn(__fmul_rn(d.x, denom), x[2 * i])),
+                                               fabsf(__fsub_rn(__fmul_rn(d.y, denom), x[2 * i + 1]))));
+                w[i >> 2] |= (uint32_t)q << (8 * (i & 3));
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) err = __fadd_rn(err, fabsf(x[i]));
+        }
+        if (err < best_err) {
+            best_err = err;
+            packed[0] = w[0];
+            packed[1] = w[1];
+            sbyte = s8;
+        }
+    }
+}
+
+__device__ __forceinline__ void nq_load16_bf16(const uint16_t* p, float (&x)[16]) {
+    uint4 lo = *reinterpret_cast<const uint4*>(p);
+    uint4 hi = *reinterpret_cast<const uint4*>(p + 8);
+    uint32_t w[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        x[2 * i] = __uint_as_float(w[i] << 16);
+        x[2 * i + 1] = __uint_as_float(w[i] & 0xFFFF0000u);
+    }
+}
+
+__device__ __forceinline__ float nq_block_max(float v, float* red) {
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
+    int warp = threadIdx.x >> 5;
+    if ((threadIdx.x & 31) == 0) red[warp] = v;
+    __syncthreads();
+    float m = 0.0f;
+    for (int i = 0; i < (int)(blockDim.x >> 5); ++i) m = fmaxf(m, red[i]);
+    return m;
+}
+
+// [rows][k] BF16 -> [rows][k/2] packed e2m1 + [rows][k/16] e4m3 + [rows] f32 unit.
+// Grid: rows, block 128. k % 16 == 0.
+extern "C" __global__ void __launch_bounds__(128) quantize_nvfp4_fouroversix_bf16(
+    const uint16_t* __restrict__ src, int k, uint8_t* __restrict__ q_out,
+    uint8_t* __restrict__ s_out, float* __restrict__ unit_out
+) {
+    __shared__ float red[4];
+    int row = blockIdx.x;
+    const uint16_t* x = src + (size_t)row * k;
+    int nb = k >> 4;
+    float m = 0.0f;
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
+        float v[16];
+        nq_load16_bf16(x + b * 16, v);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) m = fmaxf(m, fabsf(v[i]));
+    }
+    float amax = nq_block_max(m, red);
+    float unit = amax / 1536.0f;
+    if (threadIdx.x == 0) unit_out[row] = unit;
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
+        float v[16];
+        nq_load16_bf16(x + b * 16, v);
+        uint32_t p[2];
+        uint8_t sb;
+        nq_fos_block(v, unit, p, sb);
+        *reinterpret_cast<uint2*>(q_out + (size_t)row * (k >> 1) + b * 8) = make_uint2(p[0], p[1]);
+        s_out[(size_t)row * nb + b] = sb;
+    }
+}
+
+// [rows][k] BF16 -> [rows][k] e4m3 + [rows][k/32] ue8m0. Grid: rows, block 128. k % 32 == 0.
+extern "C" __global__ void __launch_bounds__(128) quantize_mxfp8_bf16(
+    const uint16_t* __restrict__ src, int k, uint8_t* __restrict__ q_out, uint8_t* __restrict__ s_out
+) {
+    int row = blockIdx.x;
+    const uint16_t* x = src + (size_t)row * k;
+    int nb = k >> 5;
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
+        float v[32];
+        nq_load16_bf16(x + b * 32, *reinterpret_cast<float(*)[16]>(v));
+        nq_load16_bf16(x + b * 32 + 16, *reinterpret_cast<float(*)[16]>(v + 16));
+        float bmax = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) bmax = fmaxf(bmax, fabsf(v[i]));
+        // Smallest e with bmax <= 448 * 2^e (UE8M0 range 2^-127 .. 2^127).
+        int e = -127;
+        if (bmax > 0.0f) {
+            e = ilogbf(bmax) - 8;
+            while (ldexpf(448.0f, e) < bmax) ++e;
+            while (e > -127 && ldexpf(448.0f, e - 1) >= bmax) --e;
+            e = min(e, 127);
+        }
+        uint32_t w[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint32_t lo = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(ldexpf(v[4 * i], -e), ldexpf(v[4 * i + 1], -e)), __NV_SATFINITE, __NV_E4M3);
+            uint32_t hi = (uint32_t)__nv_cvt_float2_to_fp8x2(make_float2(ldexpf(v[4 * i + 2], -e), ldexpf(v[4 * i + 3], -e)), __NV_SATFINITE, __NV_E4M3);
+            w[i] = (lo & 0xFFFFu) | (hi << 16);
+        }
+        uint4* dst = reinterpret_cast<uint4*>(q_out + (size_t)row * k + b * 32);
+        dst[0] = make_uint4(w[0], w[1], w[2], w[3]);
+        dst[1] = make_uint4(w[4], w[5], w[6], w[7]);
+        s_out[(size_t)row * nb + b] = (uint8_t)(e + 127);
+    }
+}
+
+// ---- Grouped block-scaled expert GEMMs ----------------------------------------------------
+
+struct NqArgs {
+    const uint8_t* aq;            // W13: x quantized [m][..]; W2: act quantized [slot][..]
+    const uint8_t* as;            // activation block scales
+    const float* aunit;           // NVFP4 per-row unit (null for MXFP8)
+    const uint8_t* wq;
+    const uint8_t* ws;
+    const float* amax;
+    const float* outer_denom;
+    const int* sorted_slots;
+    const int4* work;
+    const int* num_work;
+    const float* topk_weights;
+    int hidden;
+    int inter;
+    float gate_cap;
+    float up_cap;
+    uint16_t* act_out;
+    uint16_t* part_bf16;          // W2: per-slot BF16 partials [slot][hidden]
+};
+
+// Dynamic shared memory (must match nq_smem in kernels.rs).
+template <int FMT>
+__host__ __device__ constexpr int nq_smem_bytes(int k) {
+    return NqCfg<FMT>::STAGES * (NQ_A_STAGE + NQ_B_STAGE)
+        + (FMT == PM_FMT_NVFP4 ? NqCfg<FMT>::STAGES * (NQ_BM + NQ_BN) * 8 : (NQ_BM + NQ_BN) * (k / 32));
+}
+
+template <int FMT, bool W13>
+__device__ __forceinline__ void nq_body(
+    const NqArgs& g, uint8_t* smem, const int* s_slot, const int* s_arow, int e, int cnt, int r0, size_t grow0
+) {
+    constexpr bool FP4 = FMT == PM_FMT_NVFP4;
+    constexpr int STAGES = NqCfg<FMT>::STAGES;
+    const int k_dim = W13 ? g.hidden : g.inter;
+    const int row_bytes = FP4 ? (k_dim >> 1) : k_dim;
+    const int spr = FP4 ? (k_dim >> 4) : (k_dim >> 5);      // scale bytes per row
+    uint8_t* As = smem;
+    uint8_t* Bs = As + STAGES * NQ_A_STAGE;
+    uint8_t* Ss = Bs + STAGES * NQ_B_STAGE;   // NVFP4: per stage [A 256 | B 128] x 8 B; MXFP8: all, [A | B] x spr
+    int tid = threadIdx.x;
+
+    auto issue = [&](int stage, int kb) {
+        int k0 = kb * NQ_ROWB;
+        uint8_t* a = As + stage * NQ_A_STAGE;
+        for (int idx = tid; idx < cnt * 4; idx += NQ_THREADS) {
+            int r = idx >> 2;
+            int c = idx & 3;
+            pm_cp_async16(a + nq_off(r, c), g.aq + (size_t)s_arow[r] * row_bytes + k0 + c * 16, 16);
+        }
+        uint8_t* b = Bs + stage * NQ_B_STAGE;
+        {
+            // Weight rows stream 64 B per stage at a >= 576 B stride: prefetch each row's
+            // 128 B line NQ_PF_LINES lines ahead into L2 (half the rows per stage).
+            int line = (kb >> 1) + NQ_PF_LINES;
+            if (tid < NQ_BN / 2 && line * 128 < row_bytes) {
+                int r = (kb & 1) * (NQ_BN / 2) + tid;
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(g.wq + (grow0 + r) * row_bytes + (size_t)line * 128));
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int idx = tid + i * NQ_THREADS;
+            int r = idx >> 2;
+            int c = idx & 3;
+            pm_cp_async16(b + nq_off(r, c), g.wq + (grow0 + r) * row_bytes + k0 + c * 16, 16);
+        }
+        if constexpr (FP4) {
+            uint8_t* ss = Ss + stage * (NQ_BM + NQ_BN) * 8;
+            if (tid < cnt) nq_cp_async8(ss + tid * 8, g.as + (size_t)s_arow[tid] * spr + kb * 8);
+            if (tid < NQ_BN) nq_cp_async8(ss + (NQ_BM + tid) * 8, g.ws + (grow0 + tid) * spr + kb * 8);
+        }
+    };
+
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int gid = lane >> 2;
+    int tq = lane & 3;
+    int wm = warp & 1;                 // slot half: rows wm * 128 ..
+    int wn = warp >> 1;                // weight rows wn * 32 ..
+    int my_mi = min(max((cnt - wm * 128 + 15) >> 4, 0), 8);   // active 16-slot blocks of this warp
+
+    float acc[8][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 8; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) acc[mi][ni][q] = 0.0f;
+
+    int nk = row_bytes / NQ_ROWB;
+    #pragma unroll
+    for (int st = 0; st < STAGES - 1; ++st) {
+        if (st < nk) issue(st, st);
+        pm_cp_async_commit();
+    }
+
+    int ld_row = lane & 15;
+    int ld_chk = lane >> 4;
+    int sa_row = gid + (tq & 1) * 8;                         // scale-A row this lane supplies
+    for (int kb = 0; kb < nk; ++kb) {
+        p2_cp_async_wait<STAGES - 2>();
+        __syncthreads();
+        int nb = kb + STAGES - 1;
+        if (nb < nk) issue(nb % STAGES, nb);
+        pm_cp_async_commit();
+
+        int st = kb % STAGES;
+        uint32_t a_base = p2_smem_addr(As + st * NQ_A_STAGE);
+        uint32_t b_base = p2_smem_addr(Bs + st * NQ_B_STAGE);
+        const uint8_t* ss = Ss + st * (NQ_BM + NQ_BN) * 8;
+        if (my_mi == 0) continue;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            // B fragments of the warp's 32 rows: bf[h] (h = 16-row half) = {n0 lo, n1 lo, n0 hi, n1 hi}.
+            uint32_t bf[2][4];
+            p2_ldsm_x4(bf[0], b_base + nq_off(wn * 32 + ld_row, 2 * j + ld_chk));
+            p2_ldsm_x4(bf[1], b_base + nq_off(wn * 32 + 16 + ld_row, 2 * j + ld_chk));
+            uint32_t sb[4];
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                int r = wn * 32 + ni * 8 + gid;
+                if constexpr (FP4) sb[ni] = *reinterpret_cast<const uint32_t*>(ss + (NQ_BM + r) * 8 + j * 4);
+                else sb[ni] = Ss[(NQ_BM + r) * spr + kb * 2 + j];
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 8; ++mi) {
+                if (mi < my_mi) {
+                    int arow0 = wm * 128 + mi * 16;
+                    uint32_t af[4];
+                    p2_ldsm_x4(af, a_base + nq_off(arow0 + ld_row, 2 * j + ld_chk));
+                    int ar = arow0 + sa_row;
+                    uint32_t sa;
+                    if constexpr (FP4) sa = *reinterpret_cast<const uint32_t*>(ss + ar * 8 + j * 4);
+                    else sa = Ss[ar * spr + kb * 2 + j];
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        uint32_t b0 = bf[ni >> 1][ni & 1];
+                        uint32_t b1 = bf[ni >> 1][2 + (ni & 1)];
+                        if constexpr (FP4) nq_mma_nvfp4(acc[mi][ni], af, b0, b1, sa, sb[ni]);
+                        else nq_mma_mxfp8(acc[mi][ni], af, b0, b1, sa, sb[ni]);
+                    }
+                }
+            }
+        }
+    }
+    p2_cp_async_wait<0>();
+
+    float gs = 1.0f;
+    if constexpr (FP4) gs = g.amax[e] / g.outer_denom[0];
+    #pragma unroll
+    for (int mi = 0; mi < 8; ++mi) {
+        if (mi >= my_mi) continue;
+        #pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            int i = wm * 128 + mi * 16 + gid + hh * 8;
+            int sl = s_slot[i];
+            if (sl < 0) continue;
+            float sc = gs;
+            if constexpr (FP4) sc *= g.aunit[s_arow[i]];
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                int col = r0 + wn * 32 + ni * 8 + tq * 2;
+                float v0 = acc[mi][ni][2 * hh] * sc;
+                float v1 = acc[mi][ni][2 * hh + 1] * sc;
+                if constexpr (W13) {
+                    float sig = sigmoidf(v0);
+                    float g_cap = (g.gate_cap > 0.0f) ? (g.gate_cap * tanhf(v0 / g.gate_cap)) : v0;
+                    float u_cap = (g.up_cap > 0.0f) ? (g.up_cap * tanhf(v1 / g.up_cap)) : v1;
+                    g.act_out[(size_t)sl * g.inter + (col >> 1)] = f32_to_bf16(g_cap * sig * u_cap * g.topk_weights[sl]);
+                } else {
+                    *reinterpret_cast<uint32_t*>(g.part_bf16 + (size_t)sl * g.hidden + col) =
+                        (uint32_t)f32_to_bf16(v0) | ((uint32_t)f32_to_bf16(v1) << 16);
+                }
+            }
+        }
+    }
+}
+
+template <int FMT, bool W13>
+__device__ __forceinline__ void nq_impl(const NqArgs& g) {
+    if ((int)blockIdx.y >= *g.num_work) return;
+    extern __shared__ __align__(128) uint8_t nq_smem[];
+    __shared__ int s_slot[NQ_BM];
+    __shared__ int s_arow[NQ_BM];
+    const int k_dim = W13 ? g.hidden : g.inter;
+    const int rows_per_expert = W13 ? 2 * g.inter : g.hidden;
+    int4 wi = g.work[blockIdx.y];
+    int e = wi.x;
+    int cnt = wi.z;
+    int tid = threadIdx.x;
+    for (int i = tid; i < NQ_BM; i += NQ_THREADS) {
+        int sl = (i < cnt) ? g.sorted_slots[wi.y + i] : -1;
+        s_slot[i] = sl;
+        s_arow[i] = sl < 0 ? 0 : (W13 ? (sl >> 3) : sl);
+    }
+    int r0 = blockIdx.x * NQ_BN;
+    size_t grow0 = (size_t)e * rows_per_expert + r0;
+    __syncthreads();
+    if constexpr (FMT == PM_FMT_MXFP8) {
+        // All k/32 ue8m0 scales of the item's activation rows and the CTA's weight rows
+        // (k % 128 == 0: whole words); they complete with the first stage's group.
+        int spr = k_dim >> 5;
+        int words = spr >> 2;
+        uint8_t* Ss = nq_smem + NqCfg<FMT>::STAGES * (NQ_A_STAGE + NQ_B_STAGE);
+        for (int i = tid; i < (cnt + NQ_BN) * words; i += NQ_THREADS) {
+            int r = i / words;
+            int c = i - r * words;
+            const uint8_t* src = r < cnt ? g.as + (size_t)s_arow[r] * spr : g.ws + (grow0 + (r - cnt)) * spr;
+            int dr = r < cnt ? r : NQ_BM + (r - cnt);
+            p2_cp_async4(Ss + dr * spr + c * 4, src + c * 4);
+        }
+    }
+    nq_body<FMT, W13>(g, nq_smem, s_slot, s_arow, e, cnt, r0, grow0);
+}
+
+// Expert-major slot sort into <= NQ_BM-slot work items for the native kernels.
+extern "C" __global__ void __launch_bounds__(1024) moe_group_experts_native(
+    const int* __restrict__ topk_ids, int m_tokens, int n_experts,
+    int* __restrict__ sorted_slots, int4* __restrict__ work, int* __restrict__ num_work
+) {
+    moe_group_experts_impl<NQ_BM>(topk_ids, m_tokens, n_experts, sorted_slots, work, num_work);
+}
+
+#define NQ_W13_PARAMS \
+    const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs, const float* __restrict__ xunit, \
+    const uint8_t* __restrict__ w13_weight, const uint8_t* __restrict__ w13_scale, \
+    const float* __restrict__ w13_amax, const float* __restrict__ w13_outer_denom, \
+    const int* __restrict__ sorted_slots, const int4* __restrict__ work, const int* __restrict__ num_work, \
+    const float* __restrict__ topk_weights, int hidden, int inter, float gate_cap, float up_cap, \
+    uint16_t* __restrict__ act_out
+#define NQ_W13_ARGS {xq, xs, xunit, w13_weight, w13_scale, w13_amax, w13_outer_denom, sorted_slots, \
+    work, num_work, topk_weights, hidden, inter, gate_cap, up_cap, act_out, nullptr}
+#define NQ_W2_PARAMS \
+    const uint8_t* __restrict__ aq, const uint8_t* __restrict__ as, const float* __restrict__ aunit, \
+    const uint8_t* __restrict__ w2_weight, const uint8_t* __restrict__ w2_scale, \
+    const float* __restrict__ w2_amax, const float* __restrict__ w2_outer_denom, \
+    const int* __restrict__ sorted_slots, const int4* __restrict__ work, const int* __restrict__ num_work, \
+    int hidden, int inter, uint16_t* __restrict__ part_bf16
+#define NQ_W2_ARGS {aq, as, aunit, w2_weight, w2_scale, w2_amax, w2_outer_denom, sorted_slots, work, \
+    num_work, nullptr, hidden, inter, 0.0f, 0.0f, nullptr, part_bf16}
+
+// Grid: (rows / 128, max_work), block 256, dynamic smem nq_smem_bytes<FMT>(k).
+extern "C" __global__ void __launch_bounds__(NQ_THREADS, 1) moe_nvfp4_w13_native(NQ_W13_PARAMS) {
+    nq_impl<PM_FMT_NVFP4, true>(NqArgs NQ_W13_ARGS);
+}
+extern "C" __global__ void __launch_bounds__(NQ_THREADS, 1) moe_nvfp4_w2_native(NQ_W2_PARAMS) {
+    nq_impl<PM_FMT_NVFP4, false>(NqArgs NQ_W2_ARGS);
+}
+// MXFP8: xunit / aunit, amax and outer_denom unused (pass null).
+extern "C" __global__ void __launch_bounds__(NQ_THREADS, 1) moe_mxfp8_w13_native(NQ_W13_PARAMS) {
+    nq_impl<PM_FMT_MXFP8, true>(NqArgs NQ_W13_ARGS);
+}
+extern "C" __global__ void __launch_bounds__(NQ_THREADS, 1) moe_mxfp8_w2_native(NQ_W2_PARAMS) {
+    nq_impl<PM_FMT_MXFP8, false>(NqArgs NQ_W2_ARGS);
+}
+
+// Top-k sum of the native W2's BF16 per-slot partials (f32 accumulation in top-k order):
+// out[t][:] = bf16(sum_k part[t * 8 + k][:]). 8 columns per thread; hidden % 8 == 0.
+// Grid: (ceil(hidden / 8 / 128), m_tokens), block 128.
+extern "C" __global__ void __launch_bounds__(128) moe_w2_reduce_bf16parts_prefill(
+    const uint16_t* __restrict__ part, int hidden, uint16_t* __restrict__ out
+) {
+    int c = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+    int t = blockIdx.y;
+    if (c >= hidden) return;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        uint4 v = *reinterpret_cast<const uint4*>(part + (size_t)(t * 8 + k) * hidden + c);
+        uint32_t w[4] = {v.x, v.y, v.z, v.w};
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            acc[2 * i] += __uint_as_float(w[i] << 16);
+            acc[2 * i + 1] += __uint_as_float(w[i] & 0xFFFF0000u);
+        }
+    }
+    uint32_t o[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) o[i] = (uint32_t)f32_to_bf16(acc[2 * i]) | ((uint32_t)f32_to_bf16(acc[2 * i + 1]) << 16);
+    *reinterpret_cast<uint4*>(out + (size_t)t * hidden + c) = make_uint4(o[0], o[1], o[2], o[3]);
 }

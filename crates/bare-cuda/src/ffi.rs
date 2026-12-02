@@ -4,6 +4,11 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_void};
 
+/// Registered (zero-copy) host staging memory; lives here because the crate root is
+/// owned elsewhere. Reachable as `bare_cuda::ffi::memory`.
+#[path = "memory.rs"]
+pub mod memory;
+
 pub type CUresult = c_int;
 pub type CUdevice = c_int;
 pub type CUcontext = *mut c_void;

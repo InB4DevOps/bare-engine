@@ -165,6 +165,14 @@ pub struct InklingEngine {
     moe_num_unique: u64,
     moe_sorted_slots: u64,
     moe_work: u64,
+    // Native block-scaled MoE prefill: quantized activations (NVFP4 sizes cover MXFP8's
+    // e4m3 payload: [rows][k] bytes; scales [rows][k/16]; per-row f32 unit).
+    moe_xq: u64,
+    moe_xs: u64,
+    moe_xunit: u64,
+    moe_aq: u64,
+    moe_as: u64,
+    moe_aunit: u64,
     ctrl_concat_bf16: u64,
     ctrl_latent_bf16: u64,
     mlp_proj_bf16: u64,
@@ -232,7 +240,9 @@ impl InklingEngine {
             + tc.n_routed_experts * 4 + 2 * topk * 4                 // router logits, top-k
             + topk * (tc.intermediate_size * 2 + 4)                  // moe act, perm
             + 2 * h * 2 + tc.loop_config.gate_rank * 2               // controller concat/latent
-            + 4 * h * 2;                                             // taps
+            + 4 * h * 2                                              // taps
+            + h + h / 16 + 4                                         // native MoE: quantized input
+            + topk * (tc.intermediate_size + tc.intermediate_size / 16 + 4); // and activation
         let moe_groups = Self::moe_max_groups_for(tc.n_routed_experts, max_b);
         // CUDA-core-only scratch (relative-bias tensor, split-K m / l) is sized for
         // MAX_EXACT_PREFILL_B rows; the split-K output partials share one buffer with the
@@ -383,6 +393,16 @@ impl InklingEngine {
         let moe_num_unique = alloc(4)?;
         let moe_sorted_slots = alloc(moe_slots * 4)?;
         let moe_work = alloc(InklingKernels::moe_mma_max_work(tc.n_routed_experts, max_b) * 16)?;
+        debug_assert!(
+            InklingKernels::moe_native_max_work(tc.n_routed_experts, max_b)
+                <= InklingKernels::moe_mma_max_work(tc.n_routed_experts, max_b)
+        );
+        let moe_xq = alloc(max_b * h)?;
+        let moe_xs = alloc(max_b * h / 16)?;
+        let moe_xunit = alloc(max_b * 4)?;
+        let moe_aq = alloc(moe_slots * tc.intermediate_size)?;
+        let moe_as = alloc(moe_slots * tc.intermediate_size / 16)?;
+        let moe_aunit = alloc(moe_slots * 4)?;
         let ctrl_concat_bf16 = alloc(max_b * 2 * h * 2)?;
         let ctrl_latent_bf16 = alloc(max_b * tc.loop_config.gate_rank * 2)?;
         let mlp_proj_bf16 = alloc(max_b * h * 2)?;
@@ -481,6 +501,12 @@ impl InklingEngine {
             moe_num_unique,
             moe_sorted_slots,
             moe_work,
+            moe_xq,
+            moe_xs,
+            moe_xunit,
+            moe_aq,
+            moe_as,
+            moe_aunit,
             ctrl_concat_bf16,
             ctrl_latent_bf16,
             mlp_proj_bf16,
@@ -2769,234 +2795,240 @@ impl InklingEngine {
             )
             .map_err(|e| e.to_string())?;
 
-        match lw.experts {
-            GpuExperts::Nvfp4 {
-                w13_weight,
-                w13_scale,
-                w13_amax,
-                w13_outer_denom,
-                w2_weight,
-                w2_scale,
-                w2_amax,
-                w2_outer_denom,
-            } => {
-                if m_tokens > MAX_VERIFY_B && self.kernels.mma_prefill() {
-                    let max_work = InklingKernels::moe_mma_max_work(tc.n_routed_experts, m_tokens) as u32;
+        if m_tokens > MAX_VERIFY_B && self.kernels.mma_prefill() && self.kernels.native_moe_prefill() {
+            // Batched prefill on native block-scaled tensor cores with the checkpoint's
+            // required activation quantization (BARE_BF16_MOE_PREFILL=1 opts out).
+            self.enqueue_moe_native(m_tokens, lw.experts)?;
+        } else {
+            match lw.experts {
+                GpuExperts::Nvfp4 {
+                    w13_weight,
+                    w13_scale,
+                    w13_amax,
+                    w13_outer_denom,
+                    w2_weight,
+                    w2_scale,
+                    w2_amax,
+                    w2_outer_denom,
+                } => {
+                    if m_tokens > MAX_VERIFY_B && self.kernels.mma_prefill() {
+                        let max_work = InklingKernels::moe_mma_max_work(tc.n_routed_experts, m_tokens) as u32;
+                        self.kernels
+                            .moe_group_experts_mma(
+                                &self.stream,
+                                self.topk_ids_i32,
+                                m,
+                                tc.n_routed_experts as i32,
+                                self.moe_sorted_slots,
+                                self.moe_work,
+                                self.moe_num_unique,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        self.kernels
+                            .moe_w13_mma(
+                                &self.stream,
+                                false,
+                                max_work,
+                                self.mlp_in_bf16,
+                                w13_weight,
+                                w13_scale,
+                                w13_amax,
+                                w13_outer_denom,
+                                self.moe_sorted_slots,
+                                self.moe_work,
+                                self.moe_num_unique,
+                                self.topk_weights_f32,
+                                h,
+                                tc.intermediate_size as i32,
+                                tc.mlp_gate_softcap,
+                                tc.mlp_up_softcap,
+                                self.moe_act_bf16,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        self.kernels
+                            .moe_w2_mma(
+                                &self.stream,
+                                false,
+                                max_work,
+                                self.moe_act_bf16,
+                                w2_weight,
+                                w2_scale,
+                                w2_amax,
+                                w2_outer_denom,
+                                self.moe_sorted_slots,
+                                self.moe_work,
+                                self.moe_num_unique,
+                                h,
+                                tc.intermediate_size as i32,
+                                self.moe_w2_part_f32,
+                            )
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        let max_groups = self.enqueue_moe_grouping(m_tokens)?;
+                        // Batched prefill shares each group's input rows through shared memory.
+                        let stage_moe = m_tokens > MAX_VERIFY_B
+                            && InklingKernels::moe_stage_fits(h)
+                            && InklingKernels::moe_stage_fits(tc.intermediate_size as i32);
+                        self.kernels
+                            .moe_nvfp4_w13_grouped(
+                                &self.stream,
+                                max_groups,
+                                stage_moe,
+                                self.mlp_in_bf16,
+                                w13_weight,
+                                w13_scale,
+                                w13_amax,
+                                w13_outer_denom,
+                                self.moe_unique_e,
+                                self.moe_group_counts,
+                                self.moe_group_slots,
+                                self.moe_num_unique,
+                                self.topk_weights_f32,
+                                h,
+                                tc.intermediate_size as i32,
+                                tc.mlp_gate_softcap,
+                                tc.mlp_up_softcap,
+                                self.moe_act_bf16,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        self.kernels
+                            .moe_nvfp4_w2_grouped(
+                                &self.stream,
+                                max_groups,
+                                stage_moe,
+                                self.moe_act_bf16,
+                                w2_weight,
+                                w2_scale,
+                                w2_amax,
+                                w2_outer_denom,
+                                self.moe_unique_e,
+                                self.moe_group_counts,
+                                self.moe_group_slots,
+                                self.moe_num_unique,
+                                h,
+                                tc.intermediate_size as i32,
+                                self.moe_w2_part_f32,
+                            )
+                            .map_err(|e| e.to_string())?;
+                    }
                     self.kernels
-                        .moe_group_experts_mma(
+                        .moe_w2_reduce(
                             &self.stream,
-                            self.topk_ids_i32,
+                            self.moe_w2_part_f32,
+                            self.moe_tok_perm_i32,
                             m,
-                            tc.n_routed_experts as i32,
-                            self.moe_sorted_slots,
-                            self.moe_work,
-                            self.moe_num_unique,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    self.kernels
-                        .moe_w13_mma(
-                            &self.stream,
-                            false,
-                            max_work,
-                            self.mlp_in_bf16,
-                            w13_weight,
-                            w13_scale,
-                            w13_amax,
-                            w13_outer_denom,
-                            self.moe_sorted_slots,
-                            self.moe_work,
-                            self.moe_num_unique,
-                            self.topk_weights_f32,
                             h,
-                            tc.intermediate_size as i32,
-                            tc.mlp_gate_softcap,
-                            tc.mlp_up_softcap,
-                            self.moe_act_bf16,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    self.kernels
-                        .moe_w2_mma(
-                            &self.stream,
-                            false,
-                            max_work,
-                            self.moe_act_bf16,
-                            w2_weight,
-                            w2_scale,
-                            w2_amax,
-                            w2_outer_denom,
-                            self.moe_sorted_slots,
-                            self.moe_work,
-                            self.moe_num_unique,
-                            h,
-                            tc.intermediate_size as i32,
-                            self.moe_w2_part_f32,
-                        )
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    let max_groups = self.enqueue_moe_grouping(m_tokens)?;
-                    // Batched prefill shares each group's input rows through shared memory.
-                    let stage_moe = m_tokens > MAX_VERIFY_B
-                        && InklingKernels::moe_stage_fits(h)
-                        && InklingKernels::moe_stage_fits(tc.intermediate_size as i32);
-                    self.kernels
-                        .moe_nvfp4_w13_grouped(
-                            &self.stream,
-                            max_groups,
-                            stage_moe,
-                            self.mlp_in_bf16,
-                            w13_weight,
-                            w13_scale,
-                            w13_amax,
-                            w13_outer_denom,
-                            self.moe_unique_e,
-                            self.moe_group_counts,
-                            self.moe_group_slots,
-                            self.moe_num_unique,
-                            self.topk_weights_f32,
-                            h,
-                            tc.intermediate_size as i32,
-                            tc.mlp_gate_softcap,
-                            tc.mlp_up_softcap,
-                            self.moe_act_bf16,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    self.kernels
-                        .moe_nvfp4_w2_grouped(
-                            &self.stream,
-                            max_groups,
-                            stage_moe,
-                            self.moe_act_bf16,
-                            w2_weight,
-                            w2_scale,
-                            w2_amax,
-                            w2_outer_denom,
-                            self.moe_unique_e,
-                            self.moe_group_counts,
-                            self.moe_group_slots,
-                            self.moe_num_unique,
-                            h,
-                            tc.intermediate_size as i32,
-                            self.moe_w2_part_f32,
+                            self.mlp_proj_bf16,
                         )
                         .map_err(|e| e.to_string())?;
                 }
-                self.kernels
-                    .moe_w2_reduce(
-                        &self.stream,
-                        self.moe_w2_part_f32,
-                        self.moe_tok_perm_i32,
-                        m,
-                        h,
-                        self.mlp_proj_bf16,
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
-            GpuExperts::Mxfp8 {
-                w13_weight,
-                w13_scale,
-                w2_weight,
-                w2_scale,
-            } => {
-                if m_tokens > MAX_VERIFY_B && self.kernels.mma_prefill() {
-                    let max_work = InklingKernels::moe_mma_max_work(tc.n_routed_experts, m_tokens) as u32;
+                GpuExperts::Mxfp8 {
+                    w13_weight,
+                    w13_scale,
+                    w2_weight,
+                    w2_scale,
+                } => {
+                    if m_tokens > MAX_VERIFY_B && self.kernels.mma_prefill() {
+                        let max_work = InklingKernels::moe_mma_max_work(tc.n_routed_experts, m_tokens) as u32;
+                        self.kernels
+                            .moe_group_experts_mma(
+                                &self.stream,
+                                self.topk_ids_i32,
+                                m,
+                                tc.n_routed_experts as i32,
+                                self.moe_sorted_slots,
+                                self.moe_work,
+                                self.moe_num_unique,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        self.kernels
+                            .moe_w13_mma(
+                                &self.stream,
+                                true,
+                                max_work,
+                                self.mlp_in_bf16,
+                                w13_weight,
+                                w13_scale,
+                                0,
+                                0,
+                                self.moe_sorted_slots,
+                                self.moe_work,
+                                self.moe_num_unique,
+                                self.topk_weights_f32,
+                                h,
+                                tc.intermediate_size as i32,
+                                tc.mlp_gate_softcap,
+                                tc.mlp_up_softcap,
+                                self.moe_act_bf16,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        self.kernels
+                            .moe_w2_mma(
+                                &self.stream,
+                                true,
+                                max_work,
+                                self.moe_act_bf16,
+                                w2_weight,
+                                w2_scale,
+                                0,
+                                0,
+                                self.moe_sorted_slots,
+                                self.moe_work,
+                                self.moe_num_unique,
+                                h,
+                                tc.intermediate_size as i32,
+                                self.moe_w2_part_f32,
+                            )
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        let max_groups = self.enqueue_moe_grouping(m_tokens)?;
+                        self.kernels
+                            .moe_mxfp8_w13_grouped(
+                                &self.stream,
+                                max_groups,
+                                self.mlp_in_bf16,
+                                w13_weight,
+                                w13_scale,
+                                self.moe_unique_e,
+                                self.moe_group_counts,
+                                self.moe_group_slots,
+                                self.moe_num_unique,
+                                self.topk_weights_f32,
+                                h,
+                                tc.intermediate_size as i32,
+                                tc.mlp_gate_softcap,
+                                tc.mlp_up_softcap,
+                                self.moe_act_bf16,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        self.kernels
+                            .moe_mxfp8_w2_grouped(
+                                &self.stream,
+                                max_groups,
+                                self.moe_act_bf16,
+                                w2_weight,
+                                w2_scale,
+                                self.moe_unique_e,
+                                self.moe_group_counts,
+                                self.moe_group_slots,
+                                self.moe_num_unique,
+                                h,
+                                tc.intermediate_size as i32,
+                                self.moe_w2_part_f32,
+                            )
+                            .map_err(|e| e.to_string())?;
+                    }
                     self.kernels
-                        .moe_group_experts_mma(
+                        .moe_w2_reduce(
                             &self.stream,
-                            self.topk_ids_i32,
+                            self.moe_w2_part_f32,
+                            self.moe_tok_perm_i32,
                             m,
-                            tc.n_routed_experts as i32,
-                            self.moe_sorted_slots,
-                            self.moe_work,
-                            self.moe_num_unique,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    self.kernels
-                        .moe_w13_mma(
-                            &self.stream,
-                            true,
-                            max_work,
-                            self.mlp_in_bf16,
-                            w13_weight,
-                            w13_scale,
-                            0,
-                            0,
-                            self.moe_sorted_slots,
-                            self.moe_work,
-                            self.moe_num_unique,
-                            self.topk_weights_f32,
                             h,
-                            tc.intermediate_size as i32,
-                            tc.mlp_gate_softcap,
-                            tc.mlp_up_softcap,
-                            self.moe_act_bf16,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    self.kernels
-                        .moe_w2_mma(
-                            &self.stream,
-                            true,
-                            max_work,
-                            self.moe_act_bf16,
-                            w2_weight,
-                            w2_scale,
-                            0,
-                            0,
-                            self.moe_sorted_slots,
-                            self.moe_work,
-                            self.moe_num_unique,
-                            h,
-                            tc.intermediate_size as i32,
-                            self.moe_w2_part_f32,
-                        )
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    let max_groups = self.enqueue_moe_grouping(m_tokens)?;
-                    self.kernels
-                        .moe_mxfp8_w13_grouped(
-                            &self.stream,
-                            max_groups,
-                            self.mlp_in_bf16,
-                            w13_weight,
-                            w13_scale,
-                            self.moe_unique_e,
-                            self.moe_group_counts,
-                            self.moe_group_slots,
-                            self.moe_num_unique,
-                            self.topk_weights_f32,
-                            h,
-                            tc.intermediate_size as i32,
-                            tc.mlp_gate_softcap,
-                            tc.mlp_up_softcap,
-                            self.moe_act_bf16,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    self.kernels
-                        .moe_mxfp8_w2_grouped(
-                            &self.stream,
-                            max_groups,
-                            self.moe_act_bf16,
-                            w2_weight,
-                            w2_scale,
-                            self.moe_unique_e,
-                            self.moe_group_counts,
-                            self.moe_group_slots,
-                            self.moe_num_unique,
-                            h,
-                            tc.intermediate_size as i32,
-                            self.moe_w2_part_f32,
+                            self.mlp_proj_bf16,
                         )
                         .map_err(|e| e.to_string())?;
                 }
-                self.kernels
-                    .moe_w2_reduce(
-                        &self.stream,
-                        self.moe_w2_part_f32,
-                        self.moe_tok_perm_i32,
-                        m,
-                        h,
-                        self.mlp_proj_bf16,
-                    )
-                    .map_err(|e| e.to_string())?;
             }
         }
 
@@ -3388,6 +3420,56 @@ impl InklingEngine {
             && tc.d_rel == 16
             && tc.rel_extent % 8 == 0;
         if tensor_core { self.max_prefill_b } else { MAX_EXACT_PREFILL_B }
+    }
+
+    /// Batched-prefill MoE (M > 8) on native block-scaled tensor cores: quantize the MoE
+    /// input per hf_quant_config.json (NVFP4 fouroversix_mae / MXFP8), group slots into
+    /// 256-slot expert work items, W13 + gated activation, quantize the activation, W2 to
+    /// BF16 per-slot partials, deterministic top-k sum into `mlp_proj_bf16`.
+    fn enqueue_moe_native(&self, m_tokens: usize, experts: GpuExperts) -> Result<(), String> {
+        let tc = &self.cfg.text_config;
+        let (m, h, inter) = (m_tokens as i32, tc.hidden_size as i32, tc.intermediate_size as i32);
+        let slots = (m_tokens * tc.num_experts_per_tok) as u32;
+        let max_work = InklingKernels::moe_native_max_work(tc.n_routed_experts, m_tokens) as u32;
+        let e = |r: Result<(), bare_cuda::CudaError>| r.map_err(|e| e.to_string());
+        let k = &self.kernels;
+        let st = &self.stream;
+        e(k.moe_group_experts_native(st, self.topk_ids_i32, m, tc.n_routed_experts as i32, self.moe_sorted_slots, self.moe_work, self.moe_num_unique))?;
+        match experts {
+            GpuExperts::Nvfp4 { w13_weight, w13_scale, w13_amax, w13_outer_denom, w2_weight, w2_scale, w2_amax, w2_outer_denom } => {
+                e(k.quantize_nvfp4_fouroversix(st, m_tokens as u32, self.mlp_in_bf16, h, self.moe_xq, self.moe_xs, self.moe_xunit))?;
+                e(k.moe_w13_native(
+                    st, false, max_work, self.moe_xq, self.moe_xs, self.moe_xunit, w13_weight, w13_scale, w13_amax,
+                    w13_outer_denom, self.moe_sorted_slots, self.moe_work, self.moe_num_unique, self.topk_weights_f32,
+                    h, inter, tc.mlp_gate_softcap, tc.mlp_up_softcap, self.moe_act_bf16,
+                ))?;
+                e(k.quantize_nvfp4_fouroversix(st, slots, self.moe_act_bf16, inter, self.moe_aq, self.moe_as, self.moe_aunit))?;
+                e(k.moe_w2_native(
+                    st, false, max_work, self.moe_aq, self.moe_as, self.moe_aunit, w2_weight, w2_scale, w2_amax,
+                    w2_outer_denom, self.moe_sorted_slots, self.moe_work, self.moe_num_unique, h, inter, self.moe_w2_part_f32,
+                ))?;
+            }
+            GpuExperts::Mxfp8 { w13_weight, w13_scale, w2_weight, w2_scale } => {
+                e(k.quantize_mxfp8(st, m_tokens as u32, self.mlp_in_bf16, h, self.moe_xq, self.moe_xs))?;
+                e(k.moe_w13_native(
+                    st, true, max_work, self.moe_xq, self.moe_xs, 0, w13_weight, w13_scale, 0, 0, self.moe_sorted_slots,
+                    self.moe_work, self.moe_num_unique, self.topk_weights_f32, h, inter, tc.mlp_gate_softcap,
+                    tc.mlp_up_softcap, self.moe_act_bf16,
+                ))?;
+                e(k.quantize_mxfp8(st, slots, self.moe_act_bf16, inter, self.moe_aq, self.moe_as))?;
+                e(k.moe_w2_native(
+                    st, true, max_work, self.moe_aq, self.moe_as, 0, w2_weight, w2_scale, 0, 0, self.moe_sorted_slots,
+                    self.moe_work, self.moe_num_unique, h, inter, self.moe_w2_part_f32,
+                ))?;
+            }
+        }
+        e(k.moe_w2_reduce_bf16parts(st, self.moe_w2_part_f32, m_tokens as u32, h, self.mlp_proj_bf16))
+    }
+
+    /// Native block-scaled MoE for batched prefill on/off (on by default unless
+    /// `BARE_BF16_MOE_PREFILL=1`); off runs the BF16-activation tensor-core MoE.
+    pub fn set_native_moe_prefill(&mut self, on: bool) {
+        self.kernels.set_native_moe_prefill(on);
     }
 
     pub fn set_exact_prefill(&mut self, exact: bool) {
@@ -3842,6 +3924,86 @@ impl InklingEngine {
     }
 }
 
+/// The live conversation as an SSD prefix-tier payload: for every effective layer the K
+/// and V rows in use (`min(pos, cap)` rows; full rings for sliding-window layers), then its
+/// four conv states. Exactly the state `swap_state` exchanges.
+impl crate::prefix_cache::ssd_cache::SsdStateSource for InklingEngine {
+    fn ssd_fingerprint(&self) -> crate::prefix_cache::ssd_cache::SsdFingerprint {
+        use crate::prefix_cache::ssd_cache::checksum;
+        let tc = &self.cfg.text_config;
+        let mut geom = format!("inkling kv_row={} h={} caps={:?} max_seq={}", self.kv_row_bytes(), tc.hidden_size, self.kv_caps, self.max_seq_len);
+        geom.push_str(" order=k,v,kconv,vconv,aconv,mconv");
+        let quant = format!(
+            "fp8_dense={} mma_prefill={} native_moe={}",
+            self.fp8_dense.is_some(),
+            self.kernels.mma_prefill(),
+            self.kernels.native_moe_prefill()
+        );
+        crate::prefix_cache::ssd_cache::SsdFingerprint {
+            model: checksum(format!("{:?}", self.cfg).as_bytes()),
+            geometry: checksum(geom.as_bytes()),
+            quant: checksum(quant.as_bytes()),
+        }
+    }
+
+    fn ssd_live(&self) -> Option<(usize, Vec<u32>)> {
+        (self.pos > 0 && !self.resident_multimodal && self.resident_tokens.len() == self.pos)
+            .then(|| (self.pos, self.resident_tokens.clone()))
+    }
+
+    fn ssd_payload_bytes(&self, pos: usize) -> usize {
+        self.ssd_regions(pos).iter().map(|r| r.2).sum()
+    }
+
+    fn ssd_gather(&self, dst: u64) -> Result<(), String> {
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        let mut off = 0u64;
+        for (src, _, bytes) in self.ssd_regions(self.pos) {
+            bare_cuda::copy_device_async(dst + off, src, bytes, &self.stream).map_err(|e| e.to_string())?;
+            off += bytes as u64;
+        }
+        self.stream.synchronize().map_err(|e| e.to_string())
+    }
+
+    fn ssd_scatter(&mut self, src: u64, pos: usize, tokens: &[u32]) -> Result<(), String> {
+        if tokens.len() != pos || pos > self.max_seq_len {
+            return Err(format!("ssd_scatter: {} tokens for pos {pos} (max {})", tokens.len(), self.max_seq_len));
+        }
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        let mut off = 0u64;
+        for (dst, _, bytes) in self.ssd_regions(pos) {
+            bare_cuda::copy_device_async(dst, src + off, bytes, &self.stream).map_err(|e| e.to_string())?;
+            off += bytes as u64;
+        }
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        self.pos = pos;
+        self.resident_tokens = tokens.to_vec();
+        self.resident_multimodal = false;
+        Ok(())
+    }
+}
+
+impl InklingEngine {
+    /// (live device address, layer, bytes) of every SSD payload region for `pos`
+    /// committed positions, in payload order.
+    fn ssd_regions(&self, pos: usize) -> Vec<(u64, usize, usize)> {
+        let tc = &self.cfg.text_config;
+        let kv_row = self.kv_row_bytes();
+        let (conv_kv, conv_h) = (3 * kv_row, 3 * tc.hidden_size * 2);
+        let mut r = Vec::with_capacity(6 * self.kv_caps.len());
+        for i in 0..self.kv_caps.len() {
+            let kv = pos.min(self.kv_caps[i]) * kv_row;
+            r.push((self.k_caches[i], i, kv));
+            r.push((self.v_caches[i], i, kv));
+            r.push((self.k_conv_caches[i], i, conv_kv));
+            r.push((self.v_conv_caches[i], i, conv_kv));
+            r.push((self.attn_conv_caches[i], i, conv_h));
+            r.push((self.mlp_conv_caches[i], i, conv_h));
+        }
+        r
+    }
+}
+
 pub fn compute_prefix_reuse_len(
     resident: &[u32],
     resident_mm: bool,
@@ -4086,5 +4248,182 @@ mod tree_tests {
             eprintln!("tree {ti} {parents:?}: {m} nodes bit-identical to sequential M=1 forwards");
         }
         eprintln!("tree_verify_matches_sequential: {checked} nodes checked, all bit-identical");
+    }
+}
+
+#[cfg(test)]
+mod native_moe_tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use bare_cuda::{CudaContext, CudaDevice};
+    use bare_runtime::comm::NoopCommunicator;
+    use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig};
+
+    use super::InklingEngine;
+    use crate::{BareTokenizer, InklingModelConfig, InklingTextWeights, QuantConfig, SafetensorsArchive, ShardConfig};
+
+    fn model_dir() -> Option<PathBuf> {
+        if let Ok(d) = std::env::var("BARE_MODEL_DIR") {
+            return Some(PathBuf::from(d));
+        }
+        let home = std::env::var("HOME").ok()?;
+        let snaps = PathBuf::from(home).join(".cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots");
+        std::fs::read_dir(snaps).ok()?.flatten().map(|e| e.path()).find(|p| {
+            p.join("config.json").exists() && p.join("model-00001-of-00001.safetensors").exists()
+        })
+    }
+
+    fn cosine(a: &[f32], b: &[f32]) -> f64 {
+        let (mut d, mut na, mut nb) = (0f64, 0f64, 0f64);
+        // Masked vocabulary entries are -inf in every mode; compare the finite logits.
+        for (&x, &y) in a.iter().zip(b).filter(|(x, y)| x.is_finite() && y.is_finite()) {
+            d += x as f64 * y as f64;
+            na += x as f64 * x as f64;
+            nb += y as f64 * y as f64;
+        }
+        d / (na.sqrt() * nb.sqrt()).max(1e-30)
+    }
+
+    fn argmax(v: &[f32]) -> usize {
+        let mut best = 0;
+        for (i, &x) in v.iter().enumerate() {
+            if x > v[best] {
+                best = i;
+            }
+        }
+        best
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Mode {
+        Exact,
+        Bf16Mma,
+        Native,
+    }
+
+    fn set_mode(e: &mut InklingEngine, m: Mode) {
+        e.set_exact_prefill(m == Mode::Exact);
+        e.set_native_moe_prefill(m == Mode::Native);
+    }
+
+    /// Model-level parity of the native block-scaled MoE prefill against the BF16-MMA and
+    /// exact prefills: last-token logits (cosine, top-1) at several prompt lengths per
+    /// prompt, then a 64-token greedy continuation on the (identical) M = 1 decode path.
+    /// Prompts: files in BARE_PARITY_PROMPTS (comma separated), else a built-in text.
+    #[test]
+    #[ignore = "needs GPU + Inkling-2-Mini weights"]
+    fn native_moe_prefill_parity() {
+        let Some(dir) = model_dir() else {
+            eprintln!("skipping: no model directory");
+            return;
+        };
+        let cfg = InklingModelConfig::from_file(dir.join("config.json")).unwrap();
+        let quant = QuantConfig::from_file(dir.join("hf_quant_config.json")).unwrap();
+        let st = SafetensorsArchive::open(dir.join("model-00001-of-00001.safetensors")).unwrap();
+        let tw = InklingTextWeights::bind(&st, &cfg, &quant, ShardConfig::default()).unwrap();
+        let tok = BareTokenizer::from_dir(&dir).unwrap();
+        let guard = MemoryGuard::new(MemoryGuardConfig::default());
+        let dev = CudaDevice::get(0).unwrap();
+        let ctx = CudaContext::primary(&dev).unwrap();
+        let mut eng = InklingEngine::new(ctx, &st, &tw, cfg.clone(), &guard, Arc::new(NoopCommunicator), 4096).unwrap();
+        let prompts: Vec<(String, String)> = match std::env::var("BARE_PARITY_PROMPTS") {
+            Ok(list) => list.split(',').map(|p| (p.to_string(), std::fs::read_to_string(p).unwrap())).collect(),
+            Err(_) => vec![(String::from("builtin"), "The quick brown fox jumps over the lazy dog. ".repeat(200))],
+        };
+        let gen = 64usize;
+        let (mut worst_cos, mut top1_ok, mut top1_n) = ([1f64; 2], [0usize; 2], 0usize);
+        let (mut nll, mut nll_n) = ([0f64; 3], 0usize);
+        let mut nll_pos: Vec<[f64; 3]> = Vec::new();
+        let mut cos_all: Vec<[f64; 3]> = Vec::new();
+        for (name, text) in &prompts {
+            let ids_full = tok.encode(text, false).unwrap();
+            // Evenly spaced prefix lengths (each scored on the true next token), plus the
+            // full prompt (greedy continuation).
+            let points = std::env::var("BARE_PARITY_POINTS").ok().and_then(|v| v.parse().ok()).unwrap_or(24usize);
+            let mut lens: Vec<usize> = (0..points).map(|i| 48 + i * (ids_full.len() - 49) / points).collect();
+            lens.push(ids_full.len());
+            for &len in &lens {
+                let ids = &ids_full[..len];
+                let mut logits = Vec::new();
+                let mut conts = Vec::new();
+                for mode in [Mode::Exact, Mode::Bf16Mma, Mode::Native] {
+                    set_mode(&mut eng, mode);
+                    eng.reset_caches().unwrap();
+                    let mut t = eng.prefill_chunked(ids, &[], |_, _, _, _| Ok(())).unwrap();
+                    logits.push(eng.prefill_logits().to_vec());
+                    let mut cont = vec![t];
+                    if len == *lens.last().unwrap() {
+                        for _ in 1..gen {
+                            let (out, _) = eng.verify_block_argmax(&[t]).unwrap();
+                            eng.commit_verified(1).unwrap();
+                            t = out[0];
+                            cont.push(t);
+                        }
+                    }
+                    conts.push(cont);
+                }
+                if len < ids_full.len() {
+                    let target = ids_full[len] as usize;
+                    let mut row = [0f64; 3];
+                    for (mi, lg) in logits.iter().enumerate() {
+                        let mx = lg.iter().filter(|v| v.is_finite()).fold(f32::MIN, |a, &b| a.max(b)) as f64;
+                        let lse = lg.iter().filter(|v| v.is_finite()).map(|&v| (v as f64 - mx).exp()).sum::<f64>().ln() + mx;
+                        row[mi] = lse - lg[target] as f64;
+                        nll[mi] += row[mi];
+                    }
+                    nll_pos.push(row);
+                    nll_n += 1;
+                }
+                let c_nb = cosine(&logits[2], &logits[1]);
+                let c_ne = cosine(&logits[2], &logits[0]);
+                let c_be = cosine(&logits[1], &logits[0]);
+                let (a_e, a_b, a_n) = (argmax(&logits[0]), argmax(&logits[1]), argmax(&logits[2]));
+                cos_all.push([c_nb, c_ne, c_be]);
+                worst_cos[0] = worst_cos[0].min(c_nb);
+                worst_cos[1] = worst_cos[1].min(c_ne);
+                top1_ok[0] += (a_n == a_b) as usize;
+                top1_ok[1] += (a_n == a_e) as usize;
+                top1_n += 1;
+                let same = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+                println!(
+                    "{name} len={len}: cos native/bf16mma={c_nb:.6} native/exact={c_ne:.6} (bf16mma/exact={c_be:.6}) top1 e/b/n={a_e}/{a_b}/{a_n}{}",
+                    if conts[0].len() > 1 {
+                        format!(
+                            " | greedy-{gen} prefix match native/bf16mma={} native/exact={} bf16mma/exact={}",
+                            same(&conts[2], &conts[1]),
+                            same(&conts[2], &conts[0]),
+                            same(&conts[1], &conts[0])
+                        )
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+        }
+        let med = |k: usize| {
+            let mut v: Vec<f64> = cos_all.iter().map(|c| c[k]).collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+        println!(
+            "SUMMARY: mean next-token NLL over {nll_n} positions: exact={:.4} bf16mma={:.4} native={:.4}; median logit cosine native/bf16mma={:.6} native/exact={:.6} bf16mma/exact={:.6}",
+            nll[0] / nll_n as f64, nll[1] / nll_n as f64, nll[2] / nll_n as f64, med(0), med(1), med(2)
+        );
+        let med_nll = |k: usize| {
+            let mut v: Vec<f64> = nll_pos.iter().map(|r| r[k]).collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+        let closer = |a: usize, b: usize| nll_pos.iter().filter(|r| (r[a] - r[0]).abs() < (r[b] - r[0]).abs()).count();
+        let mean_abs = |k: usize| nll_pos.iter().map(|r| (r[k] - r[0]).abs()).sum::<f64>() / nll_pos.len() as f64;
+        println!(
+            "SUMMARY: median NLL exact={:.4} bf16mma={:.4} native={:.4}; mean |NLL - exact| bf16mma={:.4} native={:.4}; native closer to exact than bf16mma at {}/{} positions",
+            med_nll(0), med_nll(1), med_nll(2), mean_abs(1), mean_abs(2), closer(2, 1), nll_pos.len()
+        );
+        println!(
+            "SUMMARY: worst logit cosine native/bf16mma={:.6} native/exact={:.6}; top-1 agreement native/bf16mma={}/{top1_n} native/exact={}/{top1_n}",
+            worst_cos[0], worst_cos[1], top1_ok[0], top1_ok[1]
+        );
     }
 }
