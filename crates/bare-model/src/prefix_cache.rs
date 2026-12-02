@@ -8,7 +8,11 @@
 
 use bare_runtime::mem_guard::MemoryGuard;
 
+#[path = "ssd_cache.rs"]
+pub mod ssd_cache;
+
 use crate::dflash2::{SpecDrafter, SpecSnapshot};
+use ssd_cache::{SsdCacheConfig, SsdPrefixTier, SsdStateSource};
 use crate::engine::{EngineSnapshot, InklingEngine};
 use crate::qwen3_moe::{Qwen3MoeEngine, QwenSnapshot};
 
@@ -25,6 +29,20 @@ pub trait PrefixStore {
     fn swap(&mut self, i: usize) -> Result<(), String>;
     /// Clears the live conversation.
     fn reset_live(&mut self) -> Result<(), String>;
+    /// Writes the live conversation to the SSD tier (if any) before it is discarded.
+    /// Best effort: returns whether it was stored.
+    fn spill_live(&mut self) -> bool {
+        false
+    }
+    /// Prompt tokens the best SSD-tier entry could skip.
+    fn ssd_reuse(&self, _prompt: &[u32], _has_visual: bool) -> usize {
+        0
+    }
+    /// Replaces the live conversation with the best SSD-tier entry for `prompt`; returns
+    /// the reusable prompt length (0, live state untouched, if none was usable).
+    fn ssd_restore(&mut self, _prompt: &[u32], _has_visual: bool) -> Result<usize, String> {
+        Ok(0)
+    }
 }
 
 /// Outcome of `PrefixLru::prepare`.
@@ -36,6 +54,10 @@ pub struct PrefixPick {
     pub restored_slot: Option<usize>,
     /// Stored slot whose old content was evicted to make room, if any.
     pub evicted_slot: Option<usize>,
+    /// The live state was restored from the SSD tier.
+    pub ssd_restored: bool,
+    /// A conversation leaving the GPU slots was written to the SSD tier.
+    pub ssd_spilled: bool,
 }
 
 /// LRU bookkeeping over `n_slots` stored snapshots plus the live conversation.
@@ -63,15 +85,24 @@ impl PrefixLru {
     }
 
     /// Makes the live state the best conversation for `prompt` and returns what it reuses.
+    /// Conversations leaving the GPU slots go to the store's SSD tier (if any), and an
+    /// SSD entry that beats every GPU candidate is restored into the live state.
     pub fn prepare(
         &mut self,
         store: &mut dyn PrefixStore,
         prompt: &[u32],
         has_visual: bool,
     ) -> Result<PrefixPick, String> {
+        let pick = |reuse, restored_slot, evicted_slot, ssd_restored, ssd_spilled| PrefixPick {
+            reuse,
+            restored_slot,
+            evicted_slot,
+            ssd_restored,
+            ssd_spilled,
+        };
         if !self.enabled {
             store.reset_live()?;
-            return Ok(PrefixPick { reuse: 0, restored_slot: None, evicted_slot: None });
+            return Ok(pick(0, None, None, false, false));
         }
         self.clock += 1;
         let live = store.live_reuse(prompt, has_visual);
@@ -86,30 +117,54 @@ impl PrefixLru {
                 best = Some((i, r));
             }
         }
+        let gpu_best = live.max(best.map_or(0, |(_, r)| r));
+        if store.ssd_reuse(prompt, has_visual) > gpu_best {
+            // Keep the live conversation in the GPU slots (the LRU slot's old content goes
+            // to SSD), or on SSD itself when there are no stored slots, then restore.
+            let (evicted, spilled) = self.make_room(store)?;
+            let reuse = store.ssd_restore(prompt, has_visual)?;
+            self.live_used = self.clock;
+            if reuse > 0 {
+                return Ok(pick(reuse, None, evicted, true, spilled));
+            }
+            store.reset_live()?;
+            return Ok(pick(0, None, evicted, false, spilled));
+        }
         if let Some((i, r)) = best {
             if r > live {
                 store.swap(i)?;
                 self.slot_used[i] = self.live_used;
                 self.live_used = self.clock;
-                return Ok(PrefixPick { reuse: r, restored_slot: Some(i), evicted_slot: None });
+                return Ok(pick(r, Some(i), None, false, false));
             }
         }
         if live > 0 {
             self.live_used = self.clock;
-            return Ok(PrefixPick { reuse: live, restored_slot: None, evicted_slot: None });
+            return Ok(pick(live, None, None, false, false));
         }
         // No match anywhere: keep the live conversation by moving it into the least
-        // recently used slot (whose old content is then discarded by the reset).
+        // recently used slot (whose old content goes to SSD, if any, then is discarded).
+        let (evicted, spilled) = self.make_room(store)?;
+        store.reset_live()?;
+        self.live_used = self.clock;
+        Ok(pick(0, None, evicted, false, spilled))
+    }
+
+    /// Moves a nonempty live conversation into the LRU stored slot and spills that slot's
+    /// previous content (now live) to SSD; without stored slots the live conversation
+    /// itself is spilled. The live state is to be overwritten afterwards.
+    fn make_room(&mut self, store: &mut dyn PrefixStore) -> Result<(Option<usize>, bool), String> {
+        if !store.live_nonempty() {
+            return Ok((None, false));
+        }
         let mut evicted = None;
-        if store.live_nonempty() && !self.slot_used.is_empty() {
+        if !self.slot_used.is_empty() {
             let lru = (0..self.slot_used.len()).min_by_key(|&i| self.slot_used[i]).unwrap();
             store.swap(lru)?;
             self.slot_used[lru] = self.live_used;
             evicted = Some(lru);
         }
-        store.reset_live()?;
-        self.live_used = self.clock;
-        Ok(PrefixPick { reuse: 0, restored_slot: None, evicted_slot: evicted })
+        Ok((evicted, store.spill_live()))
     }
 }
 
@@ -118,10 +173,12 @@ struct Slot {
     ds: Option<SpecSnapshot>,
 }
 
-/// GPU-backed prefix cache for an `InklingEngine` (+ optional drafter context KV).
+/// GPU-backed prefix cache for an `InklingEngine` (+ optional drafter context KV), with
+/// an optional NVMe tier below the GPU slots.
 pub struct PrefixCache {
     lru: PrefixLru,
     slots: Vec<Slot>,
+    ssd: Option<SsdPrefixTier>,
 }
 
 impl PrefixCache {
@@ -131,6 +188,8 @@ impl PrefixCache {
     }
 
     /// `total` retained conversations including the live one (0 = off, 1 = live only).
+    /// With `BARE_SSD_CACHE_DIR` set (and reuse on), conversations leaving the GPU slots
+    /// also go to an SSD tier there (`BARE_SSD_CACHE_GB`, default 32 GiB).
     pub fn new(
         total: usize,
         engine: &InklingEngine,
@@ -147,7 +206,38 @@ impl PrefixCache {
             };
             slots.push(Slot { eng, ds });
         }
-        Ok(Self { lru, slots })
+        let mut cache = Self { lru, slots, ssd: None };
+        if let Some(cfg) = SsdCacheConfig::from_env().filter(|_| total > 0) {
+            if let Err(e) = cache.attach_ssd(cfg.clone(), engine) {
+                eprintln!("[prefix-cache] SSD tier at {} disabled: {e}", cfg.dir.display());
+            }
+        }
+        Ok(cache)
+    }
+
+    /// Adds an SSD tier below the GPU slots (opening / indexing `cfg.dir` for this
+    /// engine's state fingerprint).
+    pub fn with_ssd_tier(mut self, cfg: SsdCacheConfig, engine: &InklingEngine) -> Result<Self, String> {
+        self.attach_ssd(cfg, engine)?;
+        Ok(self)
+    }
+
+    fn attach_ssd(&mut self, cfg: SsdCacheConfig, engine: &InklingEngine) -> Result<(), String> {
+        engine.ctx().set_current().map_err(|e| e.to_string())?;
+        let tier = SsdPrefixTier::open(cfg, engine.ssd_fingerprint())?;
+        eprintln!(
+            "[prefix-cache] SSD tier: {} ({} entries, {:.1} / {:.1} GiB)",
+            tier.config().dir.display(),
+            tier.len(),
+            tier.used_bytes() as f64 / (1u64 << 30) as f64,
+            tier.config().max_bytes as f64 / (1u64 << 30) as f64
+        );
+        self.ssd = Some(tier);
+        Ok(())
+    }
+
+    pub fn ssd_tier(&self) -> Option<&SsdPrefixTier> {
+        self.ssd.as_ref()
     }
 
     pub fn stored_slots(&self) -> usize {
@@ -161,7 +251,7 @@ impl PrefixCache {
         prompt: &[u32],
         has_visual: bool,
     ) -> Result<PrefixPick, String> {
-        let mut store = GpuStore { engine, dspark, slots: &mut self.slots };
+        let mut store = GpuStore { engine, dspark, slots: &mut self.slots, ssd: self.ssd.as_mut() };
         self.lru.prepare(&mut store, prompt, has_visual)
     }
 }
@@ -170,6 +260,7 @@ struct GpuStore<'a> {
     engine: &'a mut InklingEngine,
     dspark: Option<&'a mut SpecDrafter>,
     slots: &'a mut Vec<Slot>,
+    ssd: Option<&'a mut SsdPrefixTier>,
 }
 
 impl PrefixStore for GpuStore<'_> {
@@ -197,7 +288,35 @@ impl PrefixStore for GpuStore<'_> {
     fn reset_live(&mut self) -> Result<(), String> {
         self.engine.reset_caches()
     }
+
+    // The SSD tier stores the target engine's conversation state. The drafter's context
+    // KV is private to the drafter (no byte access from here); after an SSD restore it
+    // still holds another conversation's rows, which can only lower draft acceptance for
+    // that conversation: verification is exact, so the generated tokens are unaffected.
+    fn spill_live(&mut self) -> bool {
+        let Some(tier) = self.ssd.as_deref_mut() else { return false };
+        match tier.spill(&*self.engine) {
+            Ok(stored) => stored,
+            Err(e) => {
+                eprintln!("[prefix-cache] SSD spill failed: {e}");
+                false
+            }
+        }
+    }
+
+    fn ssd_reuse(&self, prompt: &[u32], has_visual: bool) -> usize {
+        self.ssd.as_deref().map_or(0, |t| t.best_reuse(prompt, has_visual))
+    }
+
+    fn ssd_restore(&mut self, prompt: &[u32], has_visual: bool) -> Result<usize, String> {
+        match self.ssd.as_deref_mut() {
+            Some(tier) => tier.restore(&mut *self.engine, prompt, has_visual),
+            None => Ok(0),
+        }
+    }
 }
+
+const QWEN_SSD_UNSUPPORTED: &str = "Qwen3MoeEngine exposes no state accessors for spill / restore";
 
 /// GPU-backed prefix cache for a Qwen3-MoE engine. The live engine is slot zero.
 pub struct QwenPrefixCache {
@@ -227,7 +346,17 @@ impl QwenPrefixCache {
         }
         let slots = (0..stored).map(|_| engine.alloc_snapshot(guard))
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(cfg) = SsdCacheConfig::from_env().filter(|_| total > 0) {
+            eprintln!("[prefix-cache] SSD tier at {} not enabled for Qwen3-MoE: {}", cfg.dir.display(), QWEN_SSD_UNSUPPORTED);
+        }
         Ok(Self { lru: PrefixLru::new(total), slots })
+    }
+
+    /// SSD tier for Qwen3-MoE conversations. Not available yet: the engine's KV buffers
+    /// and `QwenSnapshot` are private to `qwen3_moe.rs`, which exposes no byte-level
+    /// access for a spill / restore.
+    pub fn with_ssd_tier(self, cfg: SsdCacheConfig, _engine: &Qwen3MoeEngine) -> Result<Self, String> {
+        Err(format!("SSD tier at {}: {QWEN_SSD_UNSUPPORTED}", cfg.dir.display()))
     }
 
     pub fn stored_slots(&self) -> usize {
@@ -281,6 +410,8 @@ mod tests {
         live: Vec<u32>,
         slots: Vec<Vec<u32>>,
         swaps: usize,
+        /// `Some` = an SSD tier holding token histories.
+        disk: Option<Vec<Vec<u32>>>,
     }
 
     fn reuse(resident: &[u32], prompt: &[u32]) -> usize {
@@ -305,6 +436,28 @@ mod tests {
         fn reset_live(&mut self) -> Result<(), String> {
             self.live.clear();
             Ok(())
+        }
+        fn spill_live(&mut self) -> bool {
+            match self.disk.as_mut() {
+                Some(d) if !self.live.is_empty() => {
+                    d.retain(|e| *e != self.live);
+                    d.push(self.live.clone());
+                    true
+                }
+                _ => false,
+            }
+        }
+        fn ssd_reuse(&self, prompt: &[u32], _: bool) -> usize {
+            self.disk.as_ref().map_or(0, |d| d.iter().map(|e| reuse(e, prompt)).max().unwrap_or(0))
+        }
+        fn ssd_restore(&mut self, prompt: &[u32], _: bool) -> Result<usize, String> {
+            let Some(d) = self.disk.as_ref() else { return Ok(0) };
+            let Some(best) = d.iter().max_by_key(|e| reuse(e, prompt)).cloned() else { return Ok(0) };
+            let r = reuse(&best, prompt);
+            if r > 0 {
+                self.live = best;
+            }
+            Ok(r)
         }
     }
 
@@ -376,6 +529,42 @@ mod tests {
     }
 
     #[test]
+    fn ssd_tier_restores_conversations_evicted_from_gpu_slots() {
+        let mut lru = PrefixLru::new(2);
+        let mut st = FakeStore { slots: vec![Vec::new()], disk: Some(Vec::new()), ..Default::default() };
+        request(&mut lru, &mut st, &[1, 2, 3], &[4]); // A live
+        let p = request(&mut lru, &mut st, &[9, 8], &[7]); // B live, A -> slot
+        assert_eq!((p.evicted_slot, p.ssd_spilled), (Some(0), false));
+        let p = request(&mut lru, &mut st, &[5, 5], &[6]); // C live, B -> slot, A -> SSD
+        assert_eq!((p.evicted_slot, p.ssd_spilled), (Some(0), true));
+        assert_eq!(st.disk.as_ref().unwrap(), &vec![vec![1, 2, 3, 4]]);
+        // A turn 2: only the SSD tier has it. C goes to the slot, B (its old content) to SSD.
+        let p = request(&mut lru, &mut st, &[1, 2, 3, 4, 10], &[11]);
+        assert_eq!((p.reuse, p.ssd_restored, p.restored_slot, p.evicted_slot, p.ssd_spilled), (4, true, None, Some(0), true));
+        assert_eq!(st.slots[0], vec![5, 5, 6]);
+        assert!(st.disk.as_ref().unwrap().contains(&vec![9, 8, 7]));
+        // A GPU slot beats an equal SSD entry; C turn 2 comes from the slot.
+        let p = request(&mut lru, &mut st, &[5, 5, 6, 1], &[]);
+        assert_eq!((p.reuse, p.restored_slot, p.ssd_restored), (3, Some(0), false));
+    }
+
+    #[test]
+    fn ssd_tier_without_stored_slots_spills_the_live_conversation() {
+        let mut lru = PrefixLru::new(1);
+        let mut st = FakeStore { disk: Some(Vec::new()), ..Default::default() };
+        request(&mut lru, &mut st, &[1, 2], &[3]);
+        let p = request(&mut lru, &mut st, &[7, 7], &[8]);
+        assert_eq!((p.reuse, p.ssd_spilled), (0, true));
+        let p = request(&mut lru, &mut st, &[1, 2, 3, 4], &[]);
+        assert_eq!((p.reuse, p.ssd_restored, p.ssd_spilled), (3, true, true));
+        assert_eq!(st.disk.as_ref().unwrap().len(), 2);
+        // Disabled reuse never touches the tier.
+        let mut off = PrefixLru::new(0);
+        let mut st = FakeStore { disk: Some(vec![vec![1, 2]]), ..Default::default() };
+        assert_eq!(request(&mut off, &mut st, &[1, 2, 3], &[]).reuse, 0);
+    }
+
+    #[test]
     fn single_slot_matches_legacy_behavior_and_zero_disables() {
         let mut lru = PrefixLru::new(1);
         let mut st = FakeStore::default();
@@ -388,5 +577,147 @@ mod tests {
         let mut st = FakeStore::default();
         request(&mut off, &mut st, &[1, 2], &[3]);
         assert_eq!(request(&mut off, &mut st, &[1, 2, 3, 4], &[]).reuse, 0);
+    }
+}
+
+#[cfg(test)]
+mod gpu_ssd_tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use bare_cuda::ffi::memory::RegisteredStagingBuffer;
+    use bare_cuda::{CudaContext, CudaDevice};
+    use bare_runtime::comm::NoopCommunicator;
+    use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig};
+
+    use super::ssd_cache::{SsdCacheConfig, SsdStateSource};
+    use super::PrefixCache;
+    use crate::dflash2::{DFlash2Engine, SpecDrafter};
+    use crate::engine::InklingEngine;
+    use crate::{
+        generate_speculative_with_lookup_history, BareTokenizer, InklingModelConfig, InklingTextWeights, QuantConfig,
+        SafetensorsArchive, ShardConfig,
+    };
+
+    fn snapshot_dir(var: &str, repo: &str, file: &str) -> Option<PathBuf> {
+        if let Ok(d) = std::env::var(var) {
+            return Some(PathBuf::from(d));
+        }
+        let home = std::env::var("HOME").ok()?;
+        let snaps = PathBuf::from(home).join(format!(".cache/huggingface/hub/models--{repo}/snapshots"));
+        std::fs::read_dir(snaps).ok()?.flatten().map(|e| e.path()).find(|p| p.join(file).exists())
+    }
+
+    /// Live engine state bytes (the SSD payload layout) for comparisons.
+    fn live_state(e: &InklingEngine) -> Vec<u8> {
+        let n = e.ssd_payload_bytes(e.pos);
+        let buf = RegisteredStagingBuffer::new(n).unwrap();
+        e.ssd_gather(buf.device_ptr()).unwrap();
+        buf.as_slice()[..n].to_vec()
+    }
+
+    /// An Inkling + DFlash2 conversation evicted to the SSD tier and restored produces the
+    /// same live state (byte for byte) and the same continuation tokens as the same
+    /// conversation restored from a GPU (L1) slot; reports restore latency vs re-prefill.
+    #[test]
+    #[ignore = "needs GPU + Inkling-2-Mini + DFlash2 weights"]
+    fn ssd_restore_matches_l1_slot_hit() {
+        let (Some(dir), Some(d2_dir)) = (
+            snapshot_dir("BARE_MODEL_DIR", "thinkingmachines--Inkling-2-Mini", "model-00001-of-00001.safetensors"),
+            snapshot_dir("BARE_DFLASH2_DIR", "incoai--Inkling-2-Mini-DFlash2", "model.safetensors"),
+        ) else {
+            eprintln!("skipping: model directories not found");
+            return;
+        };
+        let cfg = InklingModelConfig::from_file(dir.join("config.json")).unwrap();
+        let quant = QuantConfig::from_file(dir.join("hf_quant_config.json")).unwrap();
+        let st = SafetensorsArchive::open(dir.join("model-00001-of-00001.safetensors")).unwrap();
+        let tw = InklingTextWeights::bind(&st, &cfg, &quant, ShardConfig::default()).unwrap();
+        let tok = BareTokenizer::from_dir(&dir).unwrap();
+        let guard = MemoryGuard::new(MemoryGuardConfig::default());
+        let dev = CudaDevice::get(0).unwrap();
+        let ctx = CudaContext::primary(&dev).unwrap();
+        let max_seq = 4096;
+        let mut eng = InklingEngine::new(ctx, &st, &tw, cfg.clone(), &guard, Arc::new(NoopCommunicator), max_seq).unwrap();
+        let d2 = DFlash2Engine::load(&d2_dir, &eng, &guard, max_seq).unwrap();
+        let mut drafter = SpecDrafter::Dflash2(Box::new(d2));
+
+        let text = |seed: &str, n: usize| {
+            let mut t = String::new();
+            let mut i = 0;
+            while tok.encode(&t, false).unwrap().len() < n {
+                t.push_str(&format!("{seed} paragraph {i}: the cache keeps every conversation it can, and the rest goes to disk. "));
+                i += 1;
+            }
+            tok.encode(&t, false).unwrap()
+        };
+        let a1 = text("Alpha", 1200);
+        let b1 = text("Bravo", 300);
+        let c1 = text("Charlie", 300);
+        let gen_n = 48;
+
+        // Runs one request; returns (pick, generated tokens, live state right after prepare).
+        let request = |cache: &mut PrefixCache, eng: &mut InklingEngine, drafter: &mut SpecDrafter, prompt: &[u32]| {
+            let pick = cache.prepare(eng, Some(drafter), prompt, false).unwrap();
+            let state = live_state(eng);
+            let out = generate_speculative_with_lookup_history(eng, drafter, &prompt[pick.reuse..], prompt, &[], gen_n, 7, &mut |_| true).unwrap();
+            (pick, out.token_ids, state, out.accept_rate_pct)
+        };
+
+        // L1 reference: 2 stored slots, A stays on the GPU.
+        let mut l1 = PrefixCache::new(3, &eng, Some(&drafter), &guard).unwrap();
+        eng.reset_caches().unwrap();
+        let (_, out_a1, _, _) = request(&mut l1, &mut eng, &mut drafter, &a1);
+        let mut a2 = a1.clone();
+        a2.extend_from_slice(&out_a1);
+        a2.extend(text("Delta follow-up", 40));
+        request(&mut l1, &mut eng, &mut drafter, &b1);
+        let (p_l1, out_l1, state_l1, acc_l1) = request(&mut l1, &mut eng, &mut drafter, &a2);
+        assert!(p_l1.restored_slot.is_some() && p_l1.reuse > 1000, "{p_l1:?}");
+        drop(l1);
+
+        // SSD: 1 stored slot; A is pushed out to disk by C, then restored for turn 2.
+        let ssd_dir = std::env::temp_dir().join(format!("bare-ssd-gpu-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ssd_dir);
+        let mut l2 = PrefixCache::new(2, &eng, Some(&drafter), &guard)
+            .unwrap()
+            .with_ssd_tier(SsdCacheConfig::new(&ssd_dir, 8 << 30), &eng)
+            .unwrap();
+        eng.reset_caches().unwrap();
+        let (_, out_a1b, _, _) = request(&mut l2, &mut eng, &mut drafter, &a1);
+        assert_eq!(out_a1b, out_a1);
+        request(&mut l2, &mut eng, &mut drafter, &b1);
+        let (p_c, _, _, _) = request(&mut l2, &mut eng, &mut drafter, &c1);
+        assert!(p_c.ssd_spilled, "{p_c:?}");
+        let (p_ssd, out_ssd, state_ssd, acc_ssd) = request(&mut l2, &mut eng, &mut drafter, &a2);
+        assert!(p_ssd.ssd_restored, "{p_ssd:?}");
+        assert_eq!(p_ssd.reuse, p_l1.reuse);
+        let diff = state_ssd.iter().zip(&state_l1).filter(|(x, y)| x != y).count();
+        assert_eq!(state_ssd.len(), state_l1.len());
+        assert_eq!(diff, 0, "live state after SSD restore differs from the L1 restore in {diff} bytes");
+        assert_eq!(out_ssd, out_l1, "continuation tokens differ");
+        let stats = l2.ssd_tier().unwrap().stats();
+
+        // Re-prefill of the same prefix for comparison.
+        eng.reset_caches().unwrap();
+        let t0 = Instant::now();
+        eng.prefill_chunked(&a2[..p_ssd.reuse], &[], |e, base, taps, count| drafter.commit_context(e, taps, base, count)).unwrap();
+        let reprefill_ms = t0.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "SSD restore: reuse={} tokens, state={:.1} MiB, spill {:.1} ms, restore {:.1} ms (O_DIRECT={}), re-prefill {:.1} ms ({:.1}x); \
+             live-state diff 0 bytes, {} continuation tokens identical; draft acceptance L1 {:.1}% vs SSD {:.1}%",
+            p_ssd.reuse,
+            state_ssd.len() as f64 / (1 << 20) as f64,
+            stats.last_spill_ms,
+            stats.last_restore_ms,
+            stats.direct_io,
+            reprefill_ms,
+            reprefill_ms / stats.last_restore_ms,
+            out_ssd.len(),
+            acc_l1,
+            acc_ssd
+        );
+        let _ = std::fs::remove_dir_all(&ssd_dir);
     }
 }

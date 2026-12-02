@@ -1673,3 +1673,513 @@ fn kbench_tree_verify_bitexact() {
     println!("kbench_tree_verify_bitexact: {total_bad} differing bytes");
     assert_eq!(total_bad, 0);
 }
+
+// ---- Native block-scaled MoE prefill -----------------------------------------------------
+
+const E2M1_VALS: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+
+fn e4m3_val(b: u8) -> f32 {
+    let (s, e, m) = ((b >> 7) & 1, ((b >> 3) & 0xF) as i32, (b & 7) as f32);
+    let v = if e == 0 { m / 8.0 * 2f32.powi(-6) } else { (1.0 + m / 8.0) * 2f32.powi(e - 7) };
+    if s == 1 { -v } else { v }
+}
+
+fn e2m1_val(n: u8) -> f32 {
+    let v = E2M1_VALS[(n & 7) as usize];
+    if n & 8 != 0 { -v } else { v }
+}
+
+/// Round-to-nearest-even onto a sorted non-negative code table (saturating at the top).
+fn rne_code(table: &[f32], a: f32) -> usize {
+    if a >= table[table.len() - 1] {
+        return table.len() - 1;
+    }
+    let mut i = 0;
+    while table[i + 1] < a {
+        i += 1;
+    }
+    let (lo, hi) = (table[i], table[i + 1]);
+    if a - lo < hi - a {
+        i
+    } else if a - lo > hi - a {
+        i + 1
+    } else if i % 2 == 0 {
+        i
+    } else {
+        i + 1
+    }
+}
+
+fn e4m3_rne(x: f32) -> u8 {
+    let table: Vec<f32> = (0u8..0x7F).map(e4m3_val).collect();
+    let c = rne_code(&table, x.abs()) as u8;
+    if x < 0.0 { c | 0x80 } else { c }
+}
+
+fn e2m1_rne(x: f32) -> u8 {
+    let c = rne_code(&E2M1_VALS, x.abs()) as u8;
+    if x.is_sign_negative() { c | 8 } else { c }
+}
+
+/// CPU fouroversix_mae reference: (16 nibble codes, scale byte) for one block.
+fn fos_block_ref(x: &[f32], unit: f32) -> ([u8; 16], u8) {
+    let bmax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let mut best = ([0u8; 16], 0u8, f32::INFINITY);
+    for div in [6.0f32, 4.0] {
+        let s8 = if unit > 0.0 && bmax > 0.0 { e4m3_rne(bmax / (div * unit)) } else { 0 };
+        let denom = e4m3_val(s8) * unit;
+        let mut q = [0u8; 16];
+        let mut err = 0f32;
+        if denom > 0.0 {
+            for i in 0..16 {
+                q[i] = e2m1_rne(x[i] / denom);
+            }
+            // Same summation order as the kernel: pairs (2i, 2i+1).
+            for i in 0..8 {
+                err += (e2m1_val(q[2 * i]) * denom - x[2 * i]).abs() + (e2m1_val(q[2 * i + 1]) * denom - x[2 * i + 1]).abs();
+            }
+        } else {
+            err = x.iter().map(|v| v.abs()).sum();
+        }
+        if err < best.2 {
+            best = (q, s8, err);
+        }
+    }
+    (best.0, best.1)
+}
+
+fn xorshift(state: &mut u32) -> u32 {
+    *state ^= *state << 13;
+    *state ^= *state >> 17;
+    *state ^= *state << 5;
+    *state
+}
+
+/// Activation quantizers vs CPU references (exact codes), then the native block-scaled
+/// MoE GEMMs vs CPU dot products of the same quantized operands, then speed at Inkling
+/// shapes against the BF16-MMA prefill MoE.
+#[test]
+#[ignore]
+fn kbench_moe_native_accuracy() {
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let k = InklingKernels::load().unwrap();
+    let s = CudaStream::new().unwrap();
+    let d = |b: &DeviceBuffer| b.as_device_ptr();
+    let alloc = |n: usize| DeviceBuffer::alloc_managed(n.max(16)).unwrap();
+    let bf = |v: u16| f32::from_bits((v as u32) << 16);
+
+    // 1. Quantizers: random magnitudes over many binades, plus an all-zero row.
+    let (rows, kq) = (37usize, 2304usize);
+    let mut src = alloc(rows * kq * 2);
+    let mut st = 99u32;
+    unsafe {
+        let v = src.as_host_slice_mut::<u16>();
+        for r in 0..rows {
+            let scale = 2f32.powi((r as i32 % 13) - 6);
+            for c in 0..kq {
+                let x = xorshift(&mut st);
+                let mag = ((x & 0xFFFF) as f32 / 65536.0 - 0.5) * scale * if x >> 28 == 0 { 40.0 } else { 1.0 };
+                v[r * kq + c] = if r == 5 { 0 } else { (mag.to_bits() >> 16) as u16 };
+            }
+        }
+    }
+    let (q4, s4, u4) = (alloc(rows * kq / 2), alloc(rows * kq / 16), alloc(rows * 4));
+    let (q8, s8) = (alloc(rows * kq), alloc(rows * kq / 32));
+    k.quantize_nvfp4_fouroversix(&s, rows as u32, d(&src), kq as i32, d(&q4), d(&s4), d(&u4)).unwrap();
+    k.quantize_mxfp8(&s, rows as u32, d(&src), kq as i32, d(&q8), d(&s8)).unwrap();
+    s.synchronize().unwrap();
+    let (mut bad4, mut bad8, mut picks4) = (0usize, 0usize, 0usize);
+    unsafe {
+        let sv = src.as_host_slice::<u16>();
+        let (gq4, gs4, gu4) = (q4.as_host_slice::<u8>(), s4.as_host_slice::<u8>(), u4.as_host_slice::<f32>());
+        let (gq8, gs8) = (q8.as_host_slice::<u8>(), s8.as_host_slice::<u8>());
+        for r in 0..rows {
+            let x: Vec<f32> = sv[r * kq..(r + 1) * kq].iter().map(|&b| bf(b)).collect();
+            let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let unit = amax / 1536.0;
+            assert_eq!(gu4[r].to_bits(), unit.to_bits(), "row {r} unit");
+            for b in 0..kq / 16 {
+                let (qr, sr) = fos_block_ref(&x[b * 16..b * 16 + 16], unit);
+                let gs = gs4[r * kq / 16 + b];
+                if gs != e4m3_rne(x[b * 16..b * 16 + 16].iter().fold(0f32, |m, v| m.max(v.abs())) / (6.0 * unit)) {
+                    picks4 += 1;
+                }
+                let mut ok = gs == sr;
+                for i in 0..16 {
+                    let byte = gq4[r * kq / 2 + b * 8 + i / 2];
+                    let g = if i % 2 == 0 { byte & 0xF } else { byte >> 4 };
+                    ok &= e2m1_val(g) == e2m1_val(qr[i]);
+                }
+                if !ok {
+                    if bad4 < 4 {
+                        let gq: Vec<u8> = (0..16).map(|i| { let byte = gq4[r * kq / 2 + b * 8 + i / 2]; if i % 2 == 0 { byte & 0xF } else { byte >> 4 } }).collect();
+                        println!("mismatch r={r} b={b} unit={unit:e} gpu s={gs:#x} q={gq:?} ref s={sr:#x} q={qr:?} x={:?}", &x[b * 16..b * 16 + 16]);
+                    }
+                    bad4 += 1;
+                }
+            }
+            for b in 0..kq / 32 {
+                let blk = &x[b * 32..b * 32 + 32];
+                let bmax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let mut e = -127i32;
+                if bmax > 0.0 {
+                    while 448.0 * 2f32.powi(e) < bmax {
+                        e += 1;
+                    }
+                }
+                let mut ok = gs8[r * kq / 32 + b] == (e + 127) as u8;
+                for i in 0..32 {
+                    let want = e4m3_rne(blk[i] * 2f32.powi(-e));
+                    let got = gq8[r * kq + b * 32 + i];
+                    ok &= e4m3_val(want) == e4m3_val(got);
+                }
+                if !ok {
+                    bad8 += 1;
+                }
+            }
+        }
+    }
+    println!("quantizers: nvfp4 fouroversix blocks bad={bad4}/{} (chose /4 scale in {picks4}), mxfp8 blocks bad={bad8}/{}", rows * kq / 16, rows * kq / 32);
+    assert_eq!(bad4 + bad8, 0);
+
+    // 2. Native GEMMs vs CPU on the same quantized operands.
+    for mxfp8 in [false, true] {
+        let (e_n, hidden, inter, m) = (16usize, 256usize, 128usize, 100usize);
+        let rows13 = 2 * inter;
+        let mut rng = 4242u32;
+        let wbyte = |r: &mut u32| -> u8 {
+            let b = (xorshift(r) & 0xFF) as u8;
+            if mxfp8 && (b & 0x7F) == 0x7F { b ^ 1 } else { b }
+        };
+        let wdiv = if mxfp8 { 1 } else { 2 };
+        let sdiv = if mxfp8 { 32 } else { 16 };
+        let mut w13 = alloc(e_n * rows13 * hidden / wdiv);
+        let mut s13 = alloc(e_n * rows13 * hidden / sdiv);
+        let mut w2 = alloc(e_n * hidden * inter / wdiv);
+        let mut s2 = alloc(e_n * hidden * inter / sdiv);
+        unsafe {
+            for b in w13.as_host_slice_mut::<u8>()[..e_n * rows13 * hidden / wdiv].iter_mut() {
+                *b = wbyte(&mut rng);
+            }
+            for b in w2.as_host_slice_mut::<u8>()[..e_n * hidden * inter / wdiv].iter_mut() {
+                *b = wbyte(&mut rng);
+            }
+            for b in s13.as_host_slice_mut::<u8>()[..e_n * rows13 * hidden / sdiv].iter_mut() {
+                *b = if mxfp8 { 120 + (xorshift(&mut rng) % 6) as u8 } else { 0x30 + (xorshift(&mut rng) % 16) as u8 };
+            }
+            for b in s2.as_host_slice_mut::<u8>()[..e_n * hidden * inter / sdiv].iter_mut() {
+                *b = if mxfp8 { 120 + (xorshift(&mut rng) % 6) as u8 } else { 0x30 + (xorshift(&mut rng) % 16) as u8 };
+            }
+        }
+        let (mut amax13, mut amax2, mut denom) = (alloc(e_n * 4), alloc(e_n * 4), alloc(16));
+        let mut x = alloc(m * hidden * 2);
+        fill_bf16(&mut x, m * hidden, 77);
+        let (mut ids, mut wts) = (alloc(m * 8 * 4), alloc(m * 8 * 4));
+        unsafe {
+            for (i, v) in amax13.as_host_slice_mut::<f32>()[..e_n].iter_mut().enumerate() {
+                *v = 1.0 + 0.1 * i as f32;
+            }
+            for (i, v) in amax2.as_host_slice_mut::<f32>()[..e_n].iter_mut().enumerate() {
+                *v = 2.0 - 0.05 * i as f32;
+            }
+            denom.as_host_slice_mut::<f32>()[0] = 448.0 * 6.0;
+            let (idv, wv) = (ids.as_host_slice_mut::<i32>(), wts.as_host_slice_mut::<f32>());
+            for t in 0..m {
+                let mut picked = Vec::new();
+                while picked.len() < 8 {
+                    // Skewed routing: several experts exceed one 64-slot work item.
+                    let e = ((xorshift(&mut rng) % 64) as usize % e_n.min(1 + (xorshift(&mut rng) % e_n as u32) as usize)) as i32;
+                    if !picked.contains(&e) {
+                        picked.push(e);
+                    }
+                }
+                for j in 0..8 {
+                    idv[t * 8 + j] = picked[j];
+                    wv[t * 8 + j] = 0.05 + (xorshift(&mut rng) % 100) as f32 / 400.0;
+                }
+            }
+        }
+        let max_work = InklingKernels::moe_native_max_work(e_n, m);
+        let (sorted, work, nw) = (alloc(m * 8 * 4), alloc(max_work * 16), alloc(4));
+        let (xq, xs, xu) = (alloc(m * hidden), alloc(m * hidden / 16), alloc(m * 4));
+        let act = alloc(m * 8 * inter * 2);
+        let (aq, as_, au) = (alloc(m * 8 * inter), alloc(m * 8 * inter / 16), alloc(m * 8 * 4));
+        let part = alloc(m * 8 * hidden * 2);
+        k.moe_group_experts_native(&s, d(&ids), m as i32, e_n as i32, d(&sorted), d(&work), d(&nw)).unwrap();
+        if mxfp8 {
+            k.quantize_mxfp8(&s, m as u32, d(&x), hidden as i32, d(&xq), d(&xs)).unwrap();
+            k.moe_w13_native(&s, true, max_work as u32, d(&xq), d(&xs), 0, d(&w13), d(&s13), 0, 0, d(&sorted), d(&work), d(&nw), d(&wts), hidden as i32, inter as i32, 0.0, 0.0, d(&act)).unwrap();
+            k.quantize_mxfp8(&s, (m * 8) as u32, d(&act), inter as i32, d(&aq), d(&as_)).unwrap();
+            k.moe_w2_native(&s, true, max_work as u32, d(&aq), d(&as_), 0, d(&w2), d(&s2), 0, 0, d(&sorted), d(&work), d(&nw), hidden as i32, inter as i32, d(&part)).unwrap();
+        } else {
+            k.quantize_nvfp4_fouroversix(&s, m as u32, d(&x), hidden as i32, d(&xq), d(&xs), d(&xu)).unwrap();
+            k.moe_w13_native(&s, false, max_work as u32, d(&xq), d(&xs), d(&xu), d(&w13), d(&s13), d(&amax13), d(&denom), d(&sorted), d(&work), d(&nw), d(&wts), hidden as i32, inter as i32, 0.0, 0.0, d(&act)).unwrap();
+            k.quantize_nvfp4_fouroversix(&s, (m * 8) as u32, d(&act), inter as i32, d(&aq), d(&as_), d(&au)).unwrap();
+            k.moe_w2_native(&s, false, max_work as u32, d(&aq), d(&as_), d(&au), d(&w2), d(&s2), d(&amax2), d(&denom), d(&sorted), d(&work), d(&nw), hidden as i32, inter as i32, d(&part)).unwrap();
+        }
+        s.synchronize().unwrap();
+        // Dequantize a [rows][kk] quantized matrix (row-scaled for NVFP4).
+        let deq = |q: &[u8], sc: &[u8], unit: Option<&[f32]>, r: usize, kk: usize| -> Vec<f64> {
+            (0..kk)
+                .map(|c| {
+                    if mxfp8 {
+                        e4m3_val(q[r * kk + c]) as f64 * 2f64.powi(sc[r * kk / 32 + c / 32] as i32 - 127)
+                    } else {
+                        let byte = q[r * kk / 2 + c / 2];
+                        let n = if c % 2 == 0 { byte & 0xF } else { byte >> 4 };
+                        e2m1_val(n) as f64 * e4m3_val(sc[r * kk / 16 + c / 16]) as f64 * unit.map_or(1.0, |u| u[r] as f64)
+                    }
+                })
+                .collect()
+        };
+        let (mut a_ref, mut a_got, mut p_ref, mut p_got) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        unsafe {
+            let (idv, wv) = (ids.as_host_slice::<i32>(), wts.as_host_slice::<f32>());
+            let (xqv, xsv, xuv) = (xq.as_host_slice::<u8>(), xs.as_host_slice::<u8>(), xu.as_host_slice::<f32>());
+            let (aqv, asv, auv) = (aq.as_host_slice::<u8>(), as_.as_host_slice::<u8>(), au.as_host_slice::<f32>());
+            let (w13v, s13v, w2v, s2v) = (w13.as_host_slice::<u8>(), s13.as_host_slice::<u8>(), w2.as_host_slice::<u8>(), s2.as_host_slice::<u8>());
+            let (am13, am2, den) = (amax13.as_host_slice::<f32>(), amax2.as_host_slice::<f32>(), denom.as_host_slice::<f32>()[0]);
+            let actv = act.as_host_slice::<u16>();
+            let partv: Vec<f32> = part.as_host_slice::<u16>()[..m * 8 * hidden].iter().map(|&b| bf(b)).collect();
+            for sl in 0..m * 8 {
+                let e = idv[sl] as usize;
+                let t = sl / 8;
+                let xr = deq(xqv, xsv, if mxfp8 { None } else { Some(xuv) }, t, hidden);
+                let gs13 = if mxfp8 { 1.0 } else { am13[e] as f64 / den as f64 };
+                for j in 0..inter {
+                    let mut gu = [0f64; 2];
+                    for h in 0..2 {
+                        let wr = deq(w13v, s13v, None, e * rows13 + 2 * j + h, hidden);
+                        gu[h] = xr.iter().zip(&wr).map(|(a, b)| a * b).sum::<f64>() * gs13;
+                    }
+                    let sig = 1.0 / (1.0 + (-gu[0]).exp());
+                    a_ref.push((gu[0] * sig * gu[1] * wv[sl] as f64) as f32);
+                    a_got.push(bf(actv[sl * inter + j]));
+                }
+                let ar = deq(aqv, asv, if mxfp8 { None } else { Some(auv) }, sl, inter);
+                let gs2 = if mxfp8 { 1.0 } else { am2[e] as f64 / den as f64 };
+                for r in 0..hidden {
+                    let wr = deq(w2v, s2v, None, e * hidden + r, inter);
+                    p_ref.push((ar.iter().zip(&wr).map(|(a, b)| a * b).sum::<f64>() * gs2) as f32);
+                    p_got.push(partv[sl * hidden + r]);
+                }
+            }
+        }
+        let (ra, _) = rel_err(&a_got, &a_ref);
+        let (rp, wp) = rel_err(&p_got, &p_ref);
+        println!("native {} gemm: num_work={} w13 act rel rms={ra:.2e}, w2 part rel rms={rp:.2e} worst={wp:.2e} (bf16 outputs)",
+            if mxfp8 { "mxfp8" } else { "nvfp4" }, unsafe { nw.as_host_slice::<i32>()[0] });
+        assert!(ra < 4e-3 && rp < 4e-3, "native gemm mismatch");
+    }
+}
+
+/// Speed of one MoE layer at Inkling shapes (128 experts, top-8, hidden 2304, inter 1152):
+/// BF16-MMA prefill MoE vs native block-scaled (quantizers included), NVFP4 and MXFP8.
+/// Also reports the end-to-end output deviation between the two (activation quantization).
+#[test]
+#[ignore]
+fn kbench_moe_native_speed() {
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let k = InklingKernels::load().unwrap();
+    let s = CudaStream::new().unwrap();
+    let d = |b: &DeviceBuffer| b.as_device_ptr();
+    let alloc = |n: usize| DeviceBuffer::alloc_managed(n.max(16)).unwrap();
+    let (e_n, hidden, inter) = (128usize, 2304usize, 1152usize);
+    let rows13 = 2 * inter;
+    for m in [512usize, 2048, 4096] {
+        for mxfp8 in [false, true] {
+            let mut rng = 777u32;
+            let wdiv = if mxfp8 { 1 } else { 2 };
+            let sdiv = if mxfp8 { 32 } else { 16 };
+            // Weights in plain device memory (like the engine's), filled from the host.
+            let mk = |n: usize, rng: &mut u32, f: &dyn Fn(u32) -> u8| {
+                let host: Vec<u8> = (0..n).map(|_| f(xorshift(rng))).collect();
+                let mut b = if std::env::var("KB_MANAGED").is_ok() { alloc(n) } else { DeviceBuffer::alloc(n).unwrap() };
+                b.copy_from_host(&host, &s).unwrap();
+                s.synchronize().unwrap();
+                b
+            };
+            let wf = |x: u32| -> u8 {
+                let b = (x & 0xFF) as u8;
+                if mxfp8 { (b & 0xB7) as u8 } else { b } // small-magnitude e4m3 / any e2m1
+            };
+            let sf = |x: u32| -> u8 { if mxfp8 { 118 + (x % 4) as u8 } else { 0x28 + (x % 16) as u8 } };
+            let w13 = mk(e_n * rows13 * hidden / wdiv, &mut rng, &wf);
+            let s13 = mk(e_n * rows13 * hidden / sdiv, &mut rng, &sf);
+            let w2 = mk(e_n * hidden * inter / wdiv, &mut rng, &wf);
+            let s2 = mk(e_n * hidden * inter / sdiv, &mut rng, &sf);
+            let (mut amax, mut denom) = (alloc(e_n * 4), alloc(16));
+            let mut x = alloc(m * hidden * 2);
+            fill_bf16(&mut x, m * hidden, 5);
+            unsafe {
+                for v in x.as_host_slice_mut::<u16>()[..m * hidden].iter_mut() {
+                    *v = (f32::from_bits((*v as u32) << 16) - 1.0).to_bits().wrapping_shr(16) as u16;
+                }
+            }
+            let (mut ids, mut wts) = (alloc(m * 32), alloc(m * 32));
+            unsafe {
+                for v in amax.as_host_slice_mut::<f32>()[..e_n].iter_mut() {
+                    *v = 3.0;
+                }
+                denom.as_host_slice_mut::<f32>()[0] = 448.0 * 6.0;
+                let (idv, wv) = (ids.as_host_slice_mut::<i32>(), wts.as_host_slice_mut::<f32>());
+                for t in 0..m {
+                    let mut picked: Vec<i32> = Vec::new();
+                    while picked.len() < 8 {
+                        let e = (xorshift(&mut rng) % e_n as u32) as i32;
+                        if !picked.contains(&e) {
+                            picked.push(e);
+                        }
+                    }
+                    for j in 0..8 {
+                        idv[t * 8 + j] = picked[j];
+                        wv[t * 8 + j] = 0.125;
+                    }
+                }
+            }
+            let max_work = InklingKernels::moe_mma_max_work(e_n, m) as u32;
+            let (sorted, work, nw) = (alloc(m * 32), alloc(max_work as usize * 16), alloc(4));
+            let nmax_work = InklingKernels::moe_native_max_work(e_n, m) as u32;
+            let (nsorted, nwork, nnw) = (alloc(m * 32), alloc(nmax_work as usize * 16), alloc(4));
+            k.moe_group_experts_native(&s, d(&ids), m as i32, e_n as i32, d(&nsorted), d(&nwork), d(&nnw)).unwrap();
+            let (act, part_a, part_b) = (alloc(m * 8 * inter * 2), alloc(m * 8 * hidden * 4), alloc(m * 8 * hidden * 2));
+            let (out_a, out_b) = (alloc(m * hidden * 2), alloc(m * hidden * 2));
+            let (xq, xs, xu) = (alloc(m * hidden), alloc(m * hidden / 16), alloc(m * 4));
+            let (aq, as_, au) = (alloc(m * 8 * inter), alloc(m * 8 * inter / 16), alloc(m * 32));
+            let (amx, dnm) = if mxfp8 { (0, 0) } else { (d(&amax), d(&denom)) };
+            k.moe_group_experts_mma(&s, d(&ids), m as i32, e_n as i32, d(&sorted), d(&work), d(&nw)).unwrap();
+            let bf16_path = || {
+                k.moe_w13_mma(&s, mxfp8, max_work, d(&x), d(&w13), d(&s13), amx, dnm, d(&sorted), d(&work), d(&nw), d(&wts), hidden as i32, inter as i32, 0.0, 0.0, d(&act)).unwrap();
+                k.moe_w2_mma(&s, mxfp8, max_work, d(&act), d(&w2), d(&s2), amx, dnm, d(&sorted), d(&work), d(&nw), hidden as i32, inter as i32, d(&part_a)).unwrap();
+                k.moe_w2_reduce(&s, d(&part_a), 0, m as i32, hidden as i32, d(&out_a)).unwrap();
+            };
+            let native_path = || {
+                if mxfp8 {
+                    k.quantize_mxfp8(&s, m as u32, d(&x), hidden as i32, d(&xq), d(&xs)).unwrap();
+                } else {
+                    k.quantize_nvfp4_fouroversix(&s, m as u32, d(&x), hidden as i32, d(&xq), d(&xs), d(&xu)).unwrap();
+                }
+                k.moe_w13_native(&s, mxfp8, nmax_work, d(&xq), d(&xs), d(&xu), d(&w13), d(&s13), amx, dnm, d(&nsorted), d(&nwork), d(&nnw), d(&wts), hidden as i32, inter as i32, 0.0, 0.0, d(&act)).unwrap();
+                if mxfp8 {
+                    k.quantize_mxfp8(&s, (m * 8) as u32, d(&act), inter as i32, d(&aq), d(&as_)).unwrap();
+                } else {
+                    k.quantize_nvfp4_fouroversix(&s, (m * 8) as u32, d(&act), inter as i32, d(&aq), d(&as_), d(&au)).unwrap();
+                }
+                k.moe_w2_native(&s, mxfp8, nmax_work, d(&aq), d(&as_), d(&au), d(&w2), d(&s2), amx, dnm, d(&nsorted), d(&nwork), d(&nnw), hidden as i32, inter as i32, d(&part_b)).unwrap();
+                k.moe_w2_reduce_bf16parts(&s, d(&part_b), m as u32, hidden as i32, d(&out_b)).unwrap();
+            };
+            bf16_path();
+            native_path();
+            s.synchronize().unwrap();
+            let bfv = |b: &DeviceBuffer| -> Vec<f32> { unsafe { b.as_host_slice::<u16>()[..m * hidden].iter().map(|&v| f32::from_bits((v as u32) << 16)).collect() } };
+            let (pa, pb) = (bfv(&out_a), bfv(&out_b));
+            let dot: f64 = pa.iter().zip(&pb).map(|(a, b)| *a as f64 * *b as f64).sum();
+            let na: f64 = pa.iter().map(|a| (*a as f64).powi(2)).sum();
+            let nb: f64 = pb.iter().map(|a| (*a as f64).powi(2)).sum();
+            let t_bf = time(&s, 5, bf16_path);
+            let t_nq = time(&s, 5, native_path);
+            let tq = time(&s, 5, || {
+                if mxfp8 {
+                    k.quantize_mxfp8(&s, (m * 8) as u32, d(&act), inter as i32, d(&aq), d(&as_)).unwrap();
+                } else {
+                    k.quantize_nvfp4_fouroversix(&s, (m * 8) as u32, d(&act), inter as i32, d(&aq), d(&as_), d(&au)).unwrap();
+                }
+            });
+            let t_bf13 = time(&s, 5, || {
+                k.moe_w13_mma(&s, mxfp8, max_work, d(&x), d(&w13), d(&s13), amx, dnm, d(&sorted), d(&work), d(&nw), d(&wts), hidden as i32, inter as i32, 0.0, 0.0, d(&act)).unwrap();
+            });
+            let t_nq13 = time(&s, 5, || {
+                k.moe_w13_native(&s, mxfp8, nmax_work, d(&xq), d(&xs), d(&xu), d(&w13), d(&s13), amx, dnm, d(&nsorted), d(&nwork), d(&nnw), d(&wts), hidden as i32, inter as i32, 0.0, 0.0, d(&act)).unwrap();
+            });
+            let t_nq2 = time(&s, 5, || {
+                k.moe_w2_native(&s, mxfp8, nmax_work, d(&aq), d(&as_), d(&au), d(&w2), d(&s2), amx, dnm, d(&nsorted), d(&nwork), d(&nnw), hidden as i32, inter as i32, d(&part_b)).unwrap();
+            });
+            println!("   w13: bf16 {t_bf13:.3} native {t_nq13:.3} | w2+reduce: bf16 {:.3} | native w2 {t_nq2:.3}", t_bf - t_bf13);
+            println!(
+                "moe {} m={m}: bf16-mma {t_bf:.3} ms, native {t_nq:.3} ms (act quantizer {tq:.3} ms) -> {:.2}x; moe-out cosine={:.5}",
+                if mxfp8 { "mxfp8" } else { "nvfp4" }, t_bf / t_nq, dot / (na.sqrt() * nb.sqrt())
+            );
+        }
+    }
+}
+
+/// Shared-KV verify attention v2 vs v1 (`attention_gqa_flash_splitk_tree_f32`): partials
+/// byte-identical for M = 1..8, chain and tree visibility, global contexts of 2K / 8K / 16K,
+/// a wrapped sliding-window ring and a short context; then v1 / v2 time per call at M = 8.
+#[test]
+#[ignore]
+fn kbench_verify_attn_v2_bitexact() {
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let k = InklingKernels::load().unwrap();
+    let s = CudaStream::new().unwrap();
+    let d = |b: &DeviceBuffer| b.as_device_ptr();
+    let alloc = |n: usize| DeviceBuffer::alloc_managed(n.max(16)).unwrap();
+    let (hq, hkv, hd, rel_extent, splits) = (24usize, 8usize, 128usize, 1024usize, 12i32);
+    let kv_dim = hkv * hd;
+    let scale = (hd as f32).powf(-0.5);
+    let mut qa = alloc(8 * hq * hd * 2);
+    let mut rel = alloc(8 * hq * rel_extent * 2);
+    fill_bf16(&mut qa, 8 * hq * hd, 131);
+    fill_bf16(&mut rel, 8 * hq * rel_extent, 132);
+    let mut bp = alloc(4);
+    let part = 8 * hq * splits as usize;
+    let (po_a, pm_a, pl_a) = (alloc(part * 128 * 4), alloc(part * 4), alloc(part * 4));
+    let (po_b, pm_b, pl_b) = (alloc(part * 128 * 4), alloc(part * 4), alloc(part * 4));
+    let mut meta = alloc(TREE_META_INTS * 4);
+    let trees: Vec<Vec<i32>> = vec![vec![-1, 0, 1, 2, 3, 4, 5, 6], vec![-1, 0, 1, 2, 3, 2, 5, 6], vec![-1, 0, 0, 2, 3, 4, 5, 6], vec![-1, 0, 1, 1]];
+    let mut checked = 0usize;
+    for (window, cap, base) in [(-1i32, 2100usize, 2048i32), (-1, 8300, 8192), (-1, 16400, 16000), (1024, 1031, 5000), (-1, 64, 3)] {
+        let mut kc = DeviceBuffer::alloc(cap * kv_dim * 2).unwrap();
+        let mut vc = DeviceBuffer::alloc(cap * kv_dim * 2).unwrap();
+        {
+            let mut hk = alloc(cap * kv_dim * 2);
+            fill_bf16(&mut hk, cap * kv_dim, 141 + cap as u32);
+            kc.copy_from_host(unsafe { &hk.as_host_slice::<u8>()[..cap * kv_dim * 2] }, &s).unwrap();
+            fill_bf16(&mut hk, cap * kv_dim, 142 + cap as u32);
+            vc.copy_from_host(unsafe { &hk.as_host_slice::<u8>()[..cap * kv_dim * 2] }, &s).unwrap();
+            s.synchronize().unwrap();
+        }
+        unsafe { bp.as_host_slice_mut::<i32>()[0] = base };
+        let run = |v2: bool, m: i32, tree: u64, po: u64, pm: u64, pl: u64| {
+            k.set_attn_v2(v2);
+            k.attention_gqa_flash_splitk_tree(&s, m, d(&qa), d(&kc), d(&vc), d(&rel), d(&bp), hq as i32, hkv as i32, rel_extent as i32, window, cap as i32, splits, scale, po, pm, pl, tree).unwrap();
+        };
+        let mut cases: Vec<(i32, u64)> = (1..=8).map(|m| (m, 0u64)).collect();
+        for t in &trees {
+            cases.push((t.len() as i32, u64::MAX));
+        }
+        let mut tree_i = 0;
+        for (m, tree_flag) in cases {
+            let tree = if tree_flag == u64::MAX {
+                let tm = tree_meta(&trees[tree_i]).unwrap();
+                tree_i += 1;
+                unsafe { meta.as_host_slice_mut::<i32>()[..TREE_META_INTS].copy_from_slice(&tm) };
+                d(&meta)
+            } else {
+                0
+            };
+            run(false, m, tree, d(&po_a), d(&pm_a), d(&pl_a));
+            run(true, m, tree, d(&po_b), d(&pm_b), d(&pl_b));
+            s.synchronize().unwrap();
+            let n = m as usize * hq * splits as usize;
+            unsafe {
+                let diff_o = po_a.as_host_slice::<u32>()[..n * 128].iter().zip(&po_b.as_host_slice::<u32>()[..n * 128]).filter(|(a, b)| a != b).count();
+                let diff_m = pm_a.as_host_slice::<u32>()[..n].iter().zip(&pm_b.as_host_slice::<u32>()[..n]).filter(|(a, b)| a != b).count();
+                let diff_l = pl_a.as_host_slice::<u32>()[..n].iter().zip(&pl_b.as_host_slice::<u32>()[..n]).filter(|(a, b)| a != b).count();
+                assert_eq!(diff_o + diff_m + diff_l, 0, "window={window} base={base} m={m} tree={}: {diff_o}/{diff_m}/{diff_l} differing words", tree != 0);
+            }
+            checked += 1;
+        }
+        let t1 = time(&s, 20, || run(false, 8, 0, d(&po_a), d(&pm_a), d(&pl_a)));
+        let t2 = time(&s, 20, || run(true, 8, 0, d(&po_b), d(&pm_b), d(&pl_b)));
+        let t1b = time(&s, 20, || run(false, 2, 0, d(&po_a), d(&pm_a), d(&pl_a)));
+        let t2b = time(&s, 20, || run(true, 2, 0, d(&po_b), d(&pm_b), d(&pl_b)));
+        println!("attn window={window} ctx={base}: M=8 v1 {:.1} us v2 {:.1} us ({:.2}x) | M=2 v1 {:.1} us v2 {:.1} us ({:.2}x)",
+            t1 * 1e3, t2 * 1e3, t1 / t2, t1b * 1e3, t2b * 1e3, t1b / t2b);
+    }
+    k.set_attn_v2(true);
+    println!("verify attention v2: {checked} cases, 0 differing bytes");
+}

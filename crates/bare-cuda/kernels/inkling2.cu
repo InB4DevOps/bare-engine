@@ -5588,3 +5588,277 @@ extern "C" __global__ void tree_kv_compact_bf16(
         vc[(size_t)dst * kv_dim + i] = vc[(size_t)src * kv_dim + i];
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Shared-KV multi-row verify attention, v2 (M = 1..8, chain or tree): bit-identical to
+// attention_gqa_flash_splitk_tree_f32 (v1) with about half its instructions per key.
+// One CTA per (kv head, split) stages each 32-key K / V tile once (cp.async, double
+// buffered) for all M x G (row, q head) warps, as v1 does. Within a warp:
+//   * scores are computed lane-per-key: lane j forms v1's 32 per-lane partial dot
+//     products for key j (same FMA expression, same q * scale values) and combines them
+//     in exactly v1's shfl_down butterfly order in registers, so no shuffles are needed;
+//     the relative-position bias is added the same way;
+//   * the running max is an exact warp max-scan over the visible keys (fmaxf is exact and
+//     order-free), and both exponentials of every step are lane-parallel;
+//   * only v1's recurrence (l > 0 gate, l = l a + p, acc = acc a + p v) runs per key, in
+//     the same ascending logical order with the same operands.
+// ---------------------------------------------------------------------------------------
+#define AV2_TILE 32
+#define AV2_KROW 272     // padded K row (bytes): conflict-free lane-per-row 16 B reads
+
+__device__ __forceinline__ void av2_cp_async16(void* smem, const void* gmem) {
+    uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
+}
+
+// v1's per-lane partial of lane i: q_reg (q * scale, dims 4i..4i+3) . k (same dims).
+__device__ __forceinline__ float av2_partial(const float4 qr, uint2 kv) {
+    const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);
+    float2 k0 = __bfloat1622float2(kp[0]);
+    float2 k1 = __bfloat1622float2(kp[1]);
+    return qr.x * k0.x + qr.y * k0.y + qr.z * k1.x + qr.w * k1.y;
+}
+
+// Shared memory of one v2 CTA (declared once in the kernel; both template bodies use it).
+struct __align__(16) Av2Smem {
+    float4 q[24][32];                         // q * scale per (row, head) warp
+    uint8_t k[2][AV2_TILE * AV2_KROW];        // double-buffered padded K tile
+    uint2 v[2][AV2_TILE][32];                 // double-buffered V tile
+    int depth[8];
+    int max_depth;
+};
+
+template <bool TREE>
+__device__ __forceinline__ void attn_splitk_v2_body(
+    const uint16_t* __restrict__ q,
+    const uint16_t* __restrict__ k_cache,
+    const uint16_t* __restrict__ v_cache,
+    const uint16_t* __restrict__ rel_bias,
+    const int* __restrict__ base_pos_ptr,
+    int m_tokens,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    int window_size,
+    int kv_cap,
+    int num_splits,
+    float attn_scale,
+    float* __restrict__ part_out,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    const int* __restrict__ tree,
+    Av2Smem& sm
+) {
+    int kv_h = blockIdx.x;
+    int split = blockIdx.y;
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int G = num_q_heads / num_kv_heads;
+    int g = warp_id % G;
+    int t_tok = warp_id / G;
+    bool active = t_tok < m_tokens;          // every thread takes part in the tile loads
+    if (!active) t_tok = 0;
+    int h = kv_h * G + g;
+    int kv_dim = num_kv_heads * 128;
+
+    int* s_depth = sm.depth;
+    int& s_max_depth = sm.max_depth;
+    float4 (*s_q)[32] = sm.q;
+    uint8_t (*s_k)[AV2_TILE * AV2_KROW] = sm.k;
+    uint2 (*s_v)[AV2_TILE][32] = sm.v;
+    unsigned my_anc = 0;
+    if (TREE) {
+        if (threadIdx.x < 8) {
+            s_depth[threadIdx.x] = (threadIdx.x < m_tokens) ? tree[TREE_DEPTH + threadIdx.x] : 0;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int md = 0;
+            for (int i = 0; i < m_tokens; ++i) md = max(md, s_depth[i]);
+            s_max_depth = md;
+        }
+        __syncthreads();
+        my_anc = (unsigned)tree[TREE_ANC + t_tok];
+    }
+
+    {
+        const uint2* qh2 = reinterpret_cast<const uint2*>(q + ((size_t)t_tok * num_q_heads + h) * 128);
+        uint2 qv = __ldg(&qh2[lane]);
+        const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qv);
+        float2 q0 = __bfloat1622float2(qp[0]);
+        float2 q1 = __bfloat1622float2(qp[1]);
+        s_q[warp_id][lane] = make_float4(q0.x * attn_scale, q0.y * attn_scale, q1.x * attn_scale, q1.y * attn_scale);
+    }
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    const uint16_t* rbh = rel_bias + ((size_t)t_tok * num_q_heads + h) * rel_extent;
+    int base_pos = *base_pos_ptr;
+
+    int my_pos = base_pos + (TREE ? s_depth[t_tok] : t_tok);
+    int my_kv_start = (window_size > 0 && my_pos >= window_size) ? (my_pos - window_size + 1) : 0;
+    int my_chunk = (my_pos + 1 - my_kv_start + num_splits - 1) / num_splits;
+    int my_begin = my_kv_start + split * my_chunk;
+    int my_end = min(my_pos + 1, my_begin + my_chunk);
+
+    int first_pos = base_pos;
+    int first_start = (window_size > 0 && first_pos >= window_size) ? (first_pos - window_size + 1) : 0;
+    int first_chunk = (first_pos + 1 - first_start + num_splits - 1) / num_splits;
+    int last_pos = base_pos + (TREE ? s_max_depth : m_tokens - 1);
+    int last_start = (window_size > 0 && last_pos >= window_size) ? (last_pos - window_size + 1) : 0;
+    int last_chunk = (last_pos + 1 - last_start + num_splits - 1) / num_splits;
+    int t_begin = first_start + split * first_chunk;
+    int t_end = min(last_pos + 1, last_start + split * last_chunk + last_chunk);
+    if (TREE && t_end > base_pos) t_end = base_pos + m_tokens;
+
+    float m = -1e30f;
+    float l = 0.0f;
+
+    auto issue = [&](int buf, int t_tile) {
+        int tile_len = min(AV2_TILE, t_end - t_tile);
+        int total_vec = tile_len * 16;
+        for (int idx = threadIdx.x; idx < 2 * total_vec; idx += blockDim.x) {
+            bool is_k = idx < total_vec;
+            int i2 = is_k ? idx : idx - total_vec;
+            int ti = i2 >> 4;
+            int vi = i2 & 15;
+            int slot = (t_tile + ti) % kv_cap;
+            const uint4* src = reinterpret_cast<const uint4*>((is_k ? k_cache : v_cache) + (size_t)slot * kv_dim + kv_h * 128) + vi;
+            void* dst = is_k ? (void*)(s_k[buf] + ti * AV2_KROW + vi * 16) : (void*)(&s_v[buf][ti][vi * 2]);
+            av2_cp_async16(dst, src);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+    int buf = 0;
+    if (t_begin < t_end) issue(0, t_begin);
+    __syncthreads();                                   // s_q visible
+    const float4* qw = s_q[warp_id];
+    for (int t_tile = t_begin; t_tile < t_end; t_tile += AV2_TILE) {
+        int tile_len = min(AV2_TILE, t_end - t_tile);
+        bool more = t_tile + AV2_TILE < t_end;
+        if (more) issue(buf ^ 1, t_tile + AV2_TILE);
+        if (more) asm volatile("cp.async.wait_group 1;\n" ::);
+        else asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+
+        if (active) {
+            // Lane j: key t_tile + j.
+            int t = t_tile + lane;
+            int lt = t;
+            bool vis = lane < tile_len;
+            if (TREE && t >= base_pos) {
+                int i = t - base_pos;
+                vis = vis && ((my_anc >> (i & 31)) & 1u);
+                lt = base_pos + s_depth[i & 7];
+            }
+            vis = vis && lt >= my_begin && lt < my_end;
+            unsigned vmask = __ballot_sync(0xFFFFFFFFu, vis);
+            if (vmask != 0) {
+                float score = 0.0f;
+                if (vis) {
+                    // v1 lane partials p_0..p_31 combined in shfl_down order:
+                    // b_i = (p_i + p_{i+16}) + (p_{i+8} + p_{i+24}), then c_i = b_i + b_{i+4},
+                    // d_i = c_i + c_{i+2}, dot = d_0 + d_1.
+                    const uint8_t* krow = s_k[buf] + lane * AV2_KROW;
+                    float b[8];
+                    #pragma unroll
+                    for (int i = 0; i < 8; i += 2) {
+                        uint4 k_a = *reinterpret_cast<const uint4*>(krow + 8 * i);          // partials i, i+1
+                        uint4 k_b = *reinterpret_cast<const uint4*>(krow + 8 * (i + 8));    // i+8, i+9
+                        uint4 k_c = *reinterpret_cast<const uint4*>(krow + 8 * (i + 16));   // i+16, i+17
+                        uint4 k_d = *reinterpret_cast<const uint4*>(krow + 8 * (i + 24));   // i+24, i+25
+                        float p0 = av2_partial(qw[i], make_uint2(k_a.x, k_a.y));
+                        float p1 = av2_partial(qw[i + 1], make_uint2(k_a.z, k_a.w));
+                        float p8 = av2_partial(qw[i + 8], make_uint2(k_b.x, k_b.y));
+                        float p9 = av2_partial(qw[i + 9], make_uint2(k_b.z, k_b.w));
+                        float p16 = av2_partial(qw[i + 16], make_uint2(k_c.x, k_c.y));
+                        float p17 = av2_partial(qw[i + 17], make_uint2(k_c.z, k_c.w));
+                        float p24 = av2_partial(qw[i + 24], make_uint2(k_d.x, k_d.y));
+                        float p25 = av2_partial(qw[i + 25], make_uint2(k_d.z, k_d.w));
+                        b[i] = (p0 + p16) + (p8 + p24);
+                        b[i + 1] = (p1 + p17) + (p9 + p25);
+                    }
+                    float c0 = b[0] + b[4], c1 = b[1] + b[5], c2 = b[2] + b[6], c3 = b[3] + b[7];
+                    float d0 = c0 + c2, d1 = c1 + c3;
+                    score = d0 + d1;
+                    int dist = my_pos - lt;
+                    if (dist >= 0 && dist < rel_extent) score += bf16_to_f32(rbh[dist]);
+                }
+                // Running max over visible keys (exact scan), then both exponentials.
+                float x = vis ? score : -INFINITY;
+                float incl = x;
+                #pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    float y = __shfl_up_sync(0xFFFFFFFFu, incl, o);
+                    if (lane >= o) incl = fmaxf(incl, y);
+                }
+                float excl = __shfl_up_sync(0xFFFFFFFFu, incl, 1);
+                float m_prev = fmaxf(m, lane == 0 ? -INFINITY : excl);
+                float m_new = fmaxf(m, incl);
+                float ea = __expf(m_prev - m_new);
+                float ep = __expf(score - m_new);
+                // v1's recurrence over the visible keys in order.
+                unsigned rem = vmask;
+                while (rem) {
+                    int j = __ffs(rem) - 1;
+                    rem &= rem - 1;
+                    float a_j = __shfl_sync(0xFFFFFFFFu, ea, j);
+                    float p = __shfl_sync(0xFFFFFFFFu, ep, j);
+                    float alpha = (l > 0.0f) ? a_j : 0.0f;
+                    l = l * alpha + p;
+                    uint2 vv = s_v[buf][j][lane];
+                    const __nv_bfloat162* vp = reinterpret_cast<const __nv_bfloat162*>(&vv);
+                    float2 v0 = __bfloat1622float2(vp[0]);
+                    float2 v1 = __bfloat1622float2(vp[1]);
+                    acc[0] = acc[0] * alpha + p * v0.x;
+                    acc[1] = acc[1] * alpha + p * v0.y;
+                    acc[2] = acc[2] * alpha + p * v1.x;
+                    acc[3] = acc[3] * alpha + p * v1.y;
+                }
+                m = __shfl_sync(0xFFFFFFFFu, m_new, 31);
+            }
+        }
+        __syncthreads();
+        buf ^= 1;
+    }
+
+    if (!active) return;
+    size_t part_idx = ((size_t)t_tok * num_q_heads + h) * num_splits + split;
+    float4* po = reinterpret_cast<float4*>(part_out + part_idx * 128);
+    po[lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    if (lane == 0) {
+        part_m[part_idx] = m;
+        part_l[part_idx] = l;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(768, 1) attention_gqa_flash_splitk_v2_f32(
+    const uint16_t* __restrict__ q,
+    const uint16_t* __restrict__ k_cache,
+    const uint16_t* __restrict__ v_cache,
+    const uint16_t* __restrict__ rel_bias,
+    const int* __restrict__ base_pos_ptr,
+    int m_tokens,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    int window_size,
+    int kv_cap,
+    int num_splits,
+    float attn_scale,
+    float* __restrict__ part_out,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    const int* __restrict__ tree
+) {
+    __shared__ Av2Smem sm;
+    if (tree) {
+        attn_splitk_v2_body<true>(q, k_cache, v_cache, rel_bias, base_pos_ptr, m_tokens, num_q_heads,
+            num_kv_heads, rel_extent, window_size, kv_cap, num_splits, attn_scale, part_out, part_m,
+            part_l, tree, sm);
+    } else {
+        attn_splitk_v2_body<false>(q, k_cache, v_cache, rel_bias, base_pos_ptr, m_tokens, num_q_heads,
+            num_kv_heads, rel_extent, window_size, kv_cap, num_splits, attn_scale, part_out, part_m,
+            part_l, tree, sm);
+    }
+}
