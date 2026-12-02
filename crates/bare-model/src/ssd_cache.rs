@@ -339,15 +339,15 @@ pub fn checksum(data: &[u8]) -> u64 {
     const P1: u64 = 0x9E37_79B1_85EB_CA87;
     const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
     let mut acc = [P1 ^ data.len() as u64, P2, P1.rotate_left(17), P2.rotate_left(31)];
-    let mut chunks = data.chunks_exact(32);
-    for c in &mut chunks {
+    let (chunks, remainder) = data.as_chunks::<32>();
+    for c in chunks {
         for (l, a) in acc.iter_mut().enumerate() {
             let w = u64::from_le_bytes(c[8 * l..8 * l + 8].try_into().unwrap());
             *a = (*a ^ w.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
         }
     }
     let mut h = acc[0].rotate_left(1) ^ acc[1].rotate_left(7) ^ acc[2].rotate_left(12) ^ acc[3].rotate_left(18);
-    for &b in chunks.remainder() {
+    for &b in remainder {
         h = (h ^ b as u64).wrapping_mul(P1).rotate_left(11);
     }
     h ^= h >> 33;

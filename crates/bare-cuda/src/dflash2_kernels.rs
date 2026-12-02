@@ -807,7 +807,8 @@ mod tests {
                 .fold(0.0, f32::max);
             let expected = if peak == 0.0 { 1.0 } else { peak / 2688.0 };
             assert_eq!(row_scales[r], expected);
-            for (g, group) in weights.chunks_exact(16).enumerate() {
+            let (groups, _) = weights.as_chunks::<16>();
+            for (g, group) in groups.iter().enumerate() {
                 let want = group
                     .iter()
                     .map(|&w| bf16_to_f32(w).abs() * row_scales[r].recip())
