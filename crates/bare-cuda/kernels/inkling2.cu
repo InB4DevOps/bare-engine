@@ -5620,6 +5620,9 @@ __device__ __forceinline__ float av2_partial(const float4 qr, uint2 kv) {
 }
 
 // Shared memory of one v2 CTA (declared once in the kernel; both template bodies use it).
+#define KV_PAGE_TOKENS 64
+#define KV_PAGE_SHIFT 6
+
 struct __align__(16) Av2Smem {
     float4 q[24][32];                         // q * scale per (row, head) warp
     uint8_t k[2][AV2_TILE * AV2_KROW];        // double-buffered padded K tile
@@ -5647,7 +5650,8 @@ __device__ __forceinline__ void attn_splitk_v2_body(
     float* __restrict__ part_m,
     float* __restrict__ part_l,
     const int* __restrict__ tree,
-    Av2Smem& sm
+    Av2Smem& sm,
+    const int* __restrict__ page_table
 ) {
     int kv_h = blockIdx.x;
     int split = blockIdx.y;
@@ -5721,7 +5725,10 @@ __device__ __forceinline__ void attn_splitk_v2_body(
             int i2 = is_k ? idx : idx - total_vec;
             int ti = i2 >> 4;
             int vi = i2 & 15;
-            int slot = (t_tile + ti) % kv_cap;
+            int tk = t_tile + ti;
+            // Paged: logical row tk lives in page page_table[tk / 64], row tk % 64.
+            int slot = page_table ? (page_table[tk >> KV_PAGE_SHIFT] << KV_PAGE_SHIFT) + (tk & (KV_PAGE_TOKENS - 1))
+                                  : tk % kv_cap;
             const uint4* src = reinterpret_cast<const uint4*>((is_k ? k_cache : v_cache) + (size_t)slot * kv_dim + kv_h * 128) + vi;
             void* dst = is_k ? (void*)(s_k[buf] + ti * AV2_KROW + vi * 16) : (void*)(&s_v[buf][ti][vi * 2]);
             av2_cp_async16(dst, src);
@@ -5855,10 +5862,341 @@ extern "C" __global__ void __launch_bounds__(768, 1) attention_gqa_flash_splitk_
     if (tree) {
         attn_splitk_v2_body<true>(q, k_cache, v_cache, rel_bias, base_pos_ptr, m_tokens, num_q_heads,
             num_kv_heads, rel_extent, window_size, kv_cap, num_splits, attn_scale, part_out, part_m,
-            part_l, tree, sm);
+            part_l, tree, sm, nullptr);
     } else {
         attn_splitk_v2_body<false>(q, k_cache, v_cache, rel_bias, base_pos_ptr, m_tokens, num_q_heads,
             num_kv_heads, rel_extent, window_size, kv_cap, num_splits, attn_scale, part_out, part_m,
-            part_l, tree, sm);
+            part_l, tree, sm, nullptr);
     }
+}
+
+// =======================================================================================
+// Device-resident greedy acceptance for speculative verify (chain or token tree), fused
+// with the commit, so one graph launch verifies, accepts and commits a step.
+//
+// params (int): [0] eos, [1] budget (tokens the step may still emit), [2] m (nodes).
+// state (int, ACC_*): n_commit, n_emit, hit_stop, anchor, path[8], emitted[8].
+// The walk matches the host loop: from node 0 emit argmax[cur]; stop on eos / budget;
+// otherwise descend to the first child (lowest index) whose token equals it, else stop.
+// =======================================================================================
+#define TREE_PARENT 40
+#define ACC_N_COMMIT 0
+#define ACC_N_EMIT 1
+#define ACC_HIT_STOP 2
+#define ACC_ANCHOR 3
+#define ACC_PATH 4
+#define ACC_EMITTED 12
+#define ACC_INTS 20
+
+__device__ __forceinline__ void accept_greedy_walk(
+    const int* __restrict__ tok_ids, const int* __restrict__ tree, const int* __restrict__ argmax,
+    const int* __restrict__ params, int* __restrict__ state
+) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int eos = params[0], budget = params[1], m = params[2];
+    int n = 1, n_emit = 0, hit = 0, cur = 0;
+    int path[8], emitted[8];
+    path[0] = 0;
+    while (true) {
+        int t = argmax[cur];
+        emitted[n_emit++] = t;
+        if (t == eos || n_emit >= budget) {
+            hit = 1;
+            break;
+        }
+        int next = -1;
+        bool any = false;
+        for (int c = 0; c < m; ++c) {
+            int p = tree ? tree[TREE_PARENT + c] : c - 1;
+            if (p == cur) {
+                any = true;
+                if (next < 0 && tok_ids[c] == t) next = c;
+            }
+        }
+        if (!any || next < 0 || n >= 8) break;
+        path[n++] = next;
+        cur = next;
+    }
+    state[ACC_N_COMMIT] = n;
+    state[ACC_N_EMIT] = n_emit;
+    state[ACC_HIT_STOP] = hit;
+    state[ACC_ANCHOR] = emitted[n_emit - 1];
+    for (int i = 0; i < 8; ++i) {
+        state[ACC_PATH + i] = i < n ? path[i] : -1;
+        state[ACC_EMITTED + i] = i < n_emit ? emitted[i] : -1;
+    }
+}
+
+// Grid 1, block 32.
+extern "C" __global__ void accept_greedy_tree_i32(
+    const int* __restrict__ tok_ids, const int* __restrict__ tree, const int* __restrict__ argmax,
+    const int* __restrict__ params, int* __restrict__ state
+) {
+    accept_greedy_walk(tok_ids, tree, argmax, params, state);
+}
+
+extern "C" __global__ void accept_greedy_chain_i32(
+    const int* __restrict__ tok_ids, const int* __restrict__ argmax, const int* __restrict__ params,
+    int* __restrict__ state
+) {
+    accept_greedy_walk(tok_ids, nullptr, argmax, params, state);
+}
+
+// Every conv state of every layer restored from the save slot of the last accepted node
+// in one launch (replaces 4 x layers copy launches). Grid: entries, block 256.
+struct ConvCommitEntry {
+    const uint4* saved;   // save slot 0; slot s at + s * vecs
+    uint4* cache;
+    int vecs;             // 16-byte vectors per state
+    int pad;
+};
+
+extern "C" __global__ void conv_commit_dev(const ConvCommitEntry* __restrict__ table, const int* __restrict__ state) {
+    ConvCommitEntry e = table[blockIdx.x];
+    int slot = state[ACC_PATH + state[ACC_N_COMMIT] - 1];
+    const uint4* src = e.saved + (size_t)slot * e.vecs;
+    for (int i = threadIdx.x; i < e.vecs; i += blockDim.x) e.cache[i] = src[i];
+}
+
+// Tree commit compaction driven by the accepted path in `state` (no-op for a straight
+// path): KV rows of every layer and taps rows move path[d] -> d in ascending d, exactly
+// as tree_kv_compact_bf16 + the taps copies. Grid: (ceil(max(kv_dim, tap_row) / 256),
+// n_layers + 1), block 256; the last y slice compacts the taps.
+extern "C" __global__ void tree_commit_compact_dev(
+    const KvPtrs* __restrict__ ptrs, int n_layers, const int* __restrict__ base_pos_ptr, int kv_dim,
+    const int* __restrict__ state, uint16_t* __restrict__ taps, int tap_row
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int layer = blockIdx.y;
+    int n = state[ACC_N_COMMIT];
+    if (layer == n_layers) {
+        if (i >= tap_row) return;
+        for (int d = 1; d < n; ++d) {
+            int src = state[ACC_PATH + d];
+            if (src != d) taps[(size_t)d * tap_row + i] = taps[(size_t)src * tap_row + i];
+        }
+        return;
+    }
+    if (i >= kv_dim) return;
+    int base_pos = *base_pos_ptr;
+    uint16_t* kc = ptrs->k[layer];
+    uint16_t* vc = ptrs->v[layer];
+    int cap = ptrs->cap[layer];
+    for (int d = 1; d < n; ++d) {
+        int s = state[ACC_PATH + d];
+        if (s == d) continue;
+        int src = (base_pos + s) % cap;
+        int dst = (base_pos + d) % cap;
+        kc[(size_t)dst * kv_dim + i] = kc[(size_t)src * kv_dim + i];
+        vc[(size_t)dst * kv_dim + i] = vc[(size_t)src * kv_dim + i];
+    }
+}
+
+// =======================================================================================
+// Paged global KV (64-token pages from a shared pool; a lane's page table maps logical
+// page -> pool page). Pool layout per global layer: [pool_pages * 64][kv_dim] for K and V.
+// =======================================================================================
+
+// kv_cache_write_batch_bf16 into a paged cache. Grid (ceil(kv_dim / 256), m), block 256.
+extern "C" __global__ void kv_cache_write_paged_bf16(
+    const uint16_t* __restrict__ k,
+    const uint16_t* __restrict__ v,
+    uint16_t* __restrict__ k_pool,
+    uint16_t* __restrict__ v_pool,
+    const int* __restrict__ base_pos_ptr,
+    int m_tokens,
+    int kv_dim,
+    const int* __restrict__ page_table
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kv_dim) return;
+    int t = blockIdx.y;
+    if (t >= m_tokens) return;
+    int p = *base_pos_ptr + t;
+    int slot = (page_table[p >> KV_PAGE_SHIFT] << KV_PAGE_SHIFT) + (p & (KV_PAGE_TOKENS - 1));
+    size_t dst = (size_t)slot * kv_dim + i;
+    size_t src = (size_t)t * kv_dim + i;
+    k_pool[dst] = k[src];
+    v_pool[dst] = v[src];
+}
+
+// attention_gqa_flash_splitk_v2_f32 over a paged cache (identical arithmetic; only the
+// row addressing differs, so results are bit-identical to a contiguous cache).
+extern "C" __global__ void __launch_bounds__(768, 1) attention_gqa_flash_splitk_paged_f32(
+    const uint16_t* __restrict__ q,
+    const uint16_t* __restrict__ k_pool,
+    const uint16_t* __restrict__ v_pool,
+    const uint16_t* __restrict__ rel_bias,
+    const int* __restrict__ base_pos_ptr,
+    int m_tokens,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    int window_size,
+    int kv_cap,
+    int num_splits,
+    float attn_scale,
+    float* __restrict__ part_out,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    const int* __restrict__ tree,
+    const int* __restrict__ page_table
+) {
+    __shared__ Av2Smem sm;
+    if (tree) {
+        attn_splitk_v2_body<true>(q, k_pool, v_pool, rel_bias, base_pos_ptr, m_tokens, num_q_heads,
+            num_kv_heads, rel_extent, window_size, kv_cap, num_splits, attn_scale, part_out, part_m,
+            part_l, tree, sm, page_table);
+    } else {
+        attn_splitk_v2_body<false>(q, k_pool, v_pool, rel_bias, base_pos_ptr, m_tokens, num_q_heads,
+            num_kv_heads, rel_extent, window_size, kv_cap, num_splits, attn_scale, part_out, part_m,
+            part_l, tree, sm, page_table);
+    }
+}
+
+// Copies logical KV rows p0 .. p0 + n_rows (K and V, kv_dim each) between caches that are
+// either rings (row p at p % cap) or paged (page table). Grid n_rows, block 128.
+extern "C" __global__ void kv_rows_copy_bf16(
+    const uint16_t* __restrict__ src_k, const uint16_t* __restrict__ src_v, int src_cap, const int* __restrict__ src_pt,
+    uint16_t* __restrict__ dst_k, uint16_t* __restrict__ dst_v, int dst_cap, const int* __restrict__ dst_pt,
+    int p0, int kv_dim
+) {
+    int p = p0 + blockIdx.x;
+    int s = src_pt ? (src_pt[p >> KV_PAGE_SHIFT] << KV_PAGE_SHIFT) + (p & (KV_PAGE_TOKENS - 1)) : p % src_cap;
+    int d = dst_pt ? (dst_pt[p >> KV_PAGE_SHIFT] << KV_PAGE_SHIFT) + (p & (KV_PAGE_TOKENS - 1)) : p % dst_cap;
+    const uint4* sk = reinterpret_cast<const uint4*>(src_k + (size_t)s * kv_dim);
+    const uint4* sv = reinterpret_cast<const uint4*>(src_v + (size_t)s * kv_dim);
+    uint4* dk = reinterpret_cast<uint4*>(dst_k + (size_t)d * kv_dim);
+    uint4* dv = reinterpret_cast<uint4*>(dst_v + (size_t)d * kv_dim);
+    for (int i = threadIdx.x; i < kv_dim / 8; i += blockDim.x) {
+        dk[i] = sk[i];
+        dv[i] = sv[i];
+    }
+}
+
+// conv_commit_dev for several lanes at once: lane l restores its entries
+// table[l * per_lane ..] from save slot slots[l]. Grid (per_lane, lanes), block 256.
+extern "C" __global__ void conv_commit_lanes(
+    const ConvCommitEntry* __restrict__ table, int per_lane, const int* __restrict__ slots
+) {
+    ConvCommitEntry e = table[blockIdx.y * per_lane + blockIdx.x];
+    const uint4* src = e.saved + (size_t)slots[blockIdx.y] * e.vecs;
+    for (int i = threadIdx.x; i < e.vecs; i += blockDim.x) e.cache[i] = src[i];
+}
+
+// =======================================================================================
+// Multi-lane (batched multi-sequence) variants of the verify-block per-sequence ops: one
+// launch covers every lane, each with its own state from a descriptor table. Each reuses
+// the single-sequence body, so per-element arithmetic (and results) are unchanged.
+// Chain blocks only; all lanes have `m_tokens` rows.
+// =======================================================================================
+
+// Short convs from a descriptor table. Grid (ceil(dim / 256), n_descs), block 256.
+extern "C" __global__ void sconv_lanes_bf16(
+    const SconvDesc* __restrict__ descs, int m_tokens, int dim, int head_dim
+) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= dim) return;
+    const SconvDesc s = descs[blockIdx.y];
+    if (s.dyn_w) sconv_rows<false, true>(s, m_tokens, dim, head_dim, nullptr, d);
+    else sconv_rows<false, false>(s, m_tokens, dim, head_dim, nullptr, d);
+}
+
+struct ClipLaneDesc {
+    ClipDesc c;
+    const int* base_pos;
+};
+
+// qk_l2_clip_tree_bf16 (chain) from a descriptor table. Grid (max heads, m, n_descs), block 32.
+extern "C" __global__ void qk_l2_clip_lanes_bf16(
+    const ClipLaneDesc* __restrict__ descs, float eps, int n_floor, float alpha
+) {
+    const ClipLaneDesc dsc = descs[blockIdx.z];
+    const ClipDesc c = dsc.c;
+    int h = blockIdx.x;
+    if (h >= c.n_heads) return;
+    int t = blockIdx.y;
+    int lane = threadIdx.x & 31;
+    int base_pos = *dsc.base_pos;
+    int head_dim = c.head_dim;
+    uint16_t* xh = c.x + ((size_t)t * c.n_heads + h) * head_dim;
+    const uint16_t* sh = c.scale ? (c.scale + h * head_dim) : nullptr;
+    float sum_sq = 0.0f;
+    for (int i = lane; i < head_dim; i += 32) {
+        float v = bf16_to_f32(xh[i]);
+        sum_sq += v * v;
+    }
+    sum_sq = warp_reduce_sum(sum_sq);
+    float out_scale = 1.0f;
+    if (c.is_global) {
+        float ratio = fmaxf((float)(base_pos + tree_depth(nullptr, t) + 1) / (float)n_floor, 1.0f);
+        out_scale = 1.0f + alpha * logf(ratio);
+    }
+    float norm = (sum_sq > 0.0f) ? (sum_sq * rsqrtf(sum_sq)) : 0.0f;
+    float clip = fminf(1.0f, c.threshold / (norm + eps)) * out_scale;
+    clip = __shfl_sync(0xFFFFFFFFu, clip, 0);
+    for (int i = lane; i < head_dim; i += 32) {
+        float v = bf16_to_f32(xh[i]) * clip;
+        if (sh) v *= bf16_to_f32(sh[i]);
+        xh[i] = f32_to_bf16(v);
+    }
+}
+
+struct KvWriteLaneDesc {
+    const uint16_t* k;
+    const uint16_t* v;
+    uint16_t* k_cache;
+    uint16_t* v_cache;
+    const int* base_pos;
+    const int* page_table;   // nullptr: ring of kv_cap rows
+    int kv_cap;
+    int pad;
+};
+
+// kv_cache_write_batch / _paged from a descriptor table. Grid (ceil(kv_dim/256), m, lanes).
+extern "C" __global__ void kv_cache_write_lanes_bf16(const KvWriteLaneDesc* __restrict__ descs, int kv_dim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kv_dim) return;
+    const KvWriteLaneDesc w = descs[blockIdx.z];
+    int t = blockIdx.y;
+    int p = *w.base_pos + t;
+    int slot = w.page_table ? (w.page_table[p >> KV_PAGE_SHIFT] << KV_PAGE_SHIFT) + (p & (KV_PAGE_TOKENS - 1))
+                            : p % w.kv_cap;
+    size_t dst = (size_t)slot * kv_dim + i;
+    size_t src = (size_t)t * kv_dim + i;
+    w.k_cache[dst] = w.k[src];
+    w.v_cache[dst] = w.v[src];
+}
+
+struct AttnLaneDesc {
+    const uint16_t* q;
+    const uint16_t* k_cache;
+    const uint16_t* v_cache;
+    const uint16_t* rel_bias;
+    const int* base_pos;
+    const int* page_table;   // nullptr: ring of kv_cap rows
+    float* part_out;
+    float* part_m;
+    float* part_l;
+    int kv_cap;
+    int pad;
+};
+
+// attention_gqa_flash_splitk_v2 / _paged (chain) for every lane in one launch.
+// Grid (num_kv_heads, num_splits, lanes), block 32 * G * m_tokens.
+extern "C" __global__ void __launch_bounds__(768, 1) attention_splitk_lanes_f32(
+    const AttnLaneDesc* __restrict__ descs,
+    int m_tokens,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    int window_size,
+    int num_splits,
+    float attn_scale
+) {
+    __shared__ Av2Smem sm;
+    const AttnLaneDesc a = descs[blockIdx.z];
+    attn_splitk_v2_body<false>(a.q, a.k_cache, a.v_cache, a.rel_bias, a.base_pos, m_tokens, num_q_heads,
+        num_kv_heads, rel_extent, window_size, a.kv_cap, num_splits, attn_scale, a.part_out, a.part_m,
+        a.part_l, nullptr, sm, a.page_table);
 }

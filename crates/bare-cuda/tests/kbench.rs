@@ -3,7 +3,7 @@
 
 use bare_cuda::kernels::{
     tree_meta, AttnResNormTargets, AttnResSources, ClipDesc, GemmSegsDesc, InklingKernels, SconvDesc, SegVariant,
-    GEMM_MAX_SEGS, TREE_META_INTS,
+    GEMM_MAX_SEGS, KV_PAGE_TOKENS, TREE_META_INTS,
 };
 use bare_cuda::{CudaContext, CudaDevice, CudaEvent, CudaStream, DeviceBuffer};
 
@@ -2182,4 +2182,104 @@ fn kbench_verify_attn_v2_bitexact() {
     }
     k.set_attn_v2(true);
     println!("verify attention v2: {checked} cases, 0 differing bytes");
+}
+
+/// Paged global KV vs a contiguous cache: rows scattered over shuffled 64-token pages
+/// (kv_rows_copy), new rows written with kv_cache_write_paged vs kv_cache_write_batch, then
+/// attention partials compared byte for byte (M = 1..8 chain and a token tree, 2K / 8K /
+/// 32K contexts); plus time per call.
+#[test]
+#[ignore]
+fn kbench_paged_attention_bitexact() {
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let k = InklingKernels::load().unwrap();
+    let s = CudaStream::new().unwrap();
+    let d = |b: &DeviceBuffer| b.as_device_ptr();
+    let alloc = |n: usize| DeviceBuffer::alloc_managed(n.max(16)).unwrap();
+    let (hq, hkv, hd, rel_extent, splits) = (24usize, 8usize, 128usize, 1024usize, 12i32);
+    let kv_dim = hkv * hd;
+    let scale = (hd as f32).powf(-0.5);
+    let mut qa = alloc(8 * hq * hd * 2);
+    let mut rel = alloc(8 * hq * rel_extent * 2);
+    let mut newk = alloc(8 * kv_dim * 2);
+    let mut newv = alloc(8 * kv_dim * 2);
+    fill_bf16(&mut qa, 8 * hq * hd, 231);
+    fill_bf16(&mut rel, 8 * hq * rel_extent, 232);
+    fill_bf16(&mut newk, 8 * kv_dim, 233);
+    fill_bf16(&mut newv, 8 * kv_dim, 234);
+    let mut bp = alloc(4);
+    let part = 8 * hq * splits as usize;
+    let (po_a, pm_a, pl_a) = (alloc(part * 128 * 4), alloc(part * 4), alloc(part * 4));
+    let (po_b, pm_b, pl_b) = (alloc(part * 128 * 4), alloc(part * 4), alloc(part * 4));
+    let mut meta = alloc(TREE_META_INTS * 4);
+    let tm = tree_meta(&[-1, 0, 1, 1, 3, 4, 3, 6]).unwrap();
+    unsafe { meta.as_host_slice_mut::<i32>()[..TREE_META_INTS].copy_from_slice(&tm) };
+    let mut rng = 4321u32;
+    let mut checked = 0;
+    for ctx_len in [2048usize, 8192, 32768] {
+        let cap = ctx_len + 64;
+        let pages = cap.div_ceil(KV_PAGE_TOKENS);
+        let pool_pages = pages + 37;
+        // Contiguous reference cache.
+        let mut kc = DeviceBuffer::alloc(cap * kv_dim * 2).unwrap();
+        let mut vc = DeviceBuffer::alloc(cap * kv_dim * 2).unwrap();
+        {
+            let mut hk = alloc(cap * kv_dim * 2);
+            fill_bf16(&mut hk, cap * kv_dim, 241 + ctx_len as u32);
+            kc.copy_from_host(unsafe { &hk.as_host_slice::<u8>()[..cap * kv_dim * 2] }, &s).unwrap();
+            fill_bf16(&mut hk, cap * kv_dim, 242 + ctx_len as u32);
+            vc.copy_from_host(unsafe { &hk.as_host_slice::<u8>()[..cap * kv_dim * 2] }, &s).unwrap();
+        }
+        let kp = DeviceBuffer::alloc(pool_pages * KV_PAGE_TOKENS * kv_dim * 2).unwrap();
+        let vp = DeviceBuffer::alloc(pool_pages * KV_PAGE_TOKENS * kv_dim * 2).unwrap();
+        // Shuffled page table.
+        let mut perm: Vec<i32> = (0..pool_pages as i32).collect();
+        for i in (1..perm.len()).rev() {
+            let j = (xorshift(&mut rng) as usize) % (i + 1);
+            perm.swap(i, j);
+        }
+        let mut pt = alloc(pages * 4);
+        unsafe { pt.as_host_slice_mut::<i32>()[..pages].copy_from_slice(&perm[..pages]) };
+        k.kv_rows_copy(&s, d(&kc), d(&vc), cap as i32, 0, d(&kp), d(&vp), 1, d(&pt), 0, ctx_len as u32, kv_dim as i32).unwrap();
+        unsafe { bp.as_host_slice_mut::<i32>()[0] = ctx_len as i32 };
+        // New rows at ctx_len .. ctx_len + 8 through both write paths.
+        k.kv_cache_write_batch(&s, d(&newk), d(&newv), d(&kc), d(&vc), d(&bp), 8, kv_dim as i32, cap as i32).unwrap();
+        k.kv_cache_write_paged(&s, d(&newk), d(&newv), d(&kp), d(&vp), d(&bp), 8, kv_dim as i32, d(&pt)).unwrap();
+        // Round trip: paged rows back to a contiguous copy must equal the reference.
+        let kb = DeviceBuffer::alloc(cap * kv_dim * 2).unwrap();
+        let vb = DeviceBuffer::alloc(cap * kv_dim * 2).unwrap();
+        k.kv_rows_copy(&s, d(&kp), d(&vp), 1, d(&pt), d(&kb), d(&vb), cap as i32, 0, 0, (ctx_len + 8) as u32, kv_dim as i32).unwrap();
+        s.synchronize().unwrap();
+        let n = (ctx_len + 8) * kv_dim * 2;
+        let (mut a, mut b) = (vec![0u8; n], vec![0u8; n]);
+        kc.copy_to_host(&mut a, &s).unwrap();
+        kb.copy_to_host(&mut b, &s).unwrap();
+        assert!(a == b, "paged K rows differ at ctx {ctx_len}");
+        vc.copy_to_host(&mut a, &s).unwrap();
+        vb.copy_to_host(&mut b, &s).unwrap();
+        assert!(a == b, "paged V rows differ at ctx {ctx_len}");
+        for (m, tree) in (1..=8).map(|m| (m, 0u64)).chain(std::iter::once((8, d(&meta)))) {
+            k.set_attn_v2(true);
+            k.attention_gqa_flash_splitk_tree(&s, m, d(&qa), d(&kc), d(&vc), d(&rel), d(&bp), hq as i32, hkv as i32, rel_extent as i32, -1, cap as i32, splits, scale, d(&po_a), d(&pm_a), d(&pl_a), tree).unwrap();
+            k.attention_gqa_flash_splitk_paged(&s, m, d(&qa), d(&kp), d(&vp), d(&rel), d(&bp), hq as i32, hkv as i32, rel_extent as i32, -1, 1, splits, scale, d(&po_b), d(&pm_b), d(&pl_b), tree, d(&pt)).unwrap();
+            s.synchronize().unwrap();
+            let n = m as usize * hq * splits as usize;
+            unsafe {
+                let diff = po_a.as_host_slice::<u32>()[..n * 128].iter().zip(&po_b.as_host_slice::<u32>()[..n * 128]).filter(|(x, y)| x != y).count()
+                    + pm_a.as_host_slice::<u32>()[..n].iter().zip(&pm_b.as_host_slice::<u32>()[..n]).filter(|(x, y)| x != y).count()
+                    + pl_a.as_host_slice::<u32>()[..n].iter().zip(&pl_b.as_host_slice::<u32>()[..n]).filter(|(x, y)| x != y).count();
+                assert_eq!(diff, 0, "ctx={ctx_len} m={m} tree={}: {diff} differing words", tree != 0);
+            }
+            checked += 1;
+        }
+        let tc_ = time(&s, 20, || {
+            k.attention_gqa_flash_splitk_tree(&s, 8, d(&qa), d(&kc), d(&vc), d(&rel), d(&bp), hq as i32, hkv as i32, rel_extent as i32, -1, cap as i32, splits, scale, d(&po_a), d(&pm_a), d(&pl_a), 0).unwrap();
+        });
+        let tp = time(&s, 20, || {
+            k.attention_gqa_flash_splitk_paged(&s, 8, d(&qa), d(&kp), d(&vp), d(&rel), d(&bp), hq as i32, hkv as i32, rel_extent as i32, -1, 1, splits, scale, d(&po_b), d(&pm_b), d(&pl_b), 0, d(&pt)).unwrap();
+        });
+        println!("paged attention ctx={ctx_len}: contiguous {:.1} us, paged {:.1} us (M=8)", tc_ * 1e3, tp * 1e3);
+    }
+    println!("paged attention: {checked} cases, 0 differing bytes; paged KV write + row copy round trip identical");
 }

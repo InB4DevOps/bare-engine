@@ -1,9 +1,17 @@
 use std::sync::Arc;
+
+/// Shared paged global-KV pool + multi-lane batched decode (lives here because the
+/// crate root is owned elsewhere). Reachable as `bare_model::engine::paged_batch` when
+/// `engine` is public, else via crate paths.
+#[path = "paged_batch.rs"]
+pub mod paged_batch;
 use std::time::Instant;
 
 use bare_cuda::fp8_kernels::{Fp8DenseKernels, GemmSegsFp8Desc};
 use bare_cuda::kernels::{
-    AttnResNormTargets, AttnResSources, ClipDesc, GemmSegsDesc, InklingKernels, KvPtrs, SconvDesc, TREE_META_INTS,
+    AttnResNormTargets, AttnResSources, ClipDesc, ConvCommitEntry, GemmSegsDesc, InklingKernels, KvPtrs, SconvDesc,
+    AttnLaneDesc, ClipLaneDesc, KvWriteLaneDesc, ACC_EMITTED, ACC_HIT_STOP, ACC_INTS, ACC_N_COMMIT, ACC_N_EMIT,
+    ACC_PATH, TREE_META_INTS,
 };
 use bare_cuda::{CudaContext, CudaGraphExec, CudaStream, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
@@ -74,6 +82,59 @@ impl EngineSnapshot {
     }
 }
 
+/// One sequence of a batched multi-sequence forward (see `paged_batch`): its rows in the
+/// block and its own position, KV (sliding-window rings; global layers paged when
+/// `paged[i]`, with `k_caches[i]` / `v_caches[i]` the pool bases) and conv state.
+#[derive(Clone, Debug)]
+pub(crate) struct LaneView {
+    pub(crate) row0: usize,
+    pub(crate) rows: usize,
+    pub(crate) base_pos_ptr: u64,
+    pub(crate) k_caches: Vec<u64>,
+    pub(crate) v_caches: Vec<u64>,
+    pub(crate) kv_caps: Vec<usize>,
+    pub(crate) paged: Vec<bool>,
+    pub(crate) page_table: u64,
+    /// k, v, attention-output and MLP-output conv states per effective layer.
+    pub(crate) conv: [Vec<u64>; 4],
+    /// Their per-row save slots (MAX_VERIFY_B each).
+    pub(crate) saved: [Vec<u64>; 4],
+}
+
+/// A lane's pointers for one effective layer.
+#[derive(Clone, Copy)]
+struct LaneLayer {
+    row0: usize,
+    rows: usize,
+    base_pos: u64,
+    k_cache: u64,
+    v_cache: u64,
+    cap: usize,
+    page_table: u64,
+    kc: u64,
+    vc: u64,
+    ac: u64,
+    mc: u64,
+    skc: u64,
+    svc: u64,
+    sac: u64,
+    smc: u64,
+    tree: u64,
+}
+
+/// Result of `InklingEngine::verify_accept_commit`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcceptOutcome {
+    /// Accepted node indices (root path, starting at 0); its length is the commit.
+    pub path: Vec<usize>,
+    /// Tokens the step emits (the target's argmax along the path).
+    pub emitted: Vec<u32>,
+    /// Stopped at eos or the budget.
+    pub hit_stop: bool,
+    /// taps_bf16 [row][4][hidden]; rows 0..path.len() are the committed tokens'.
+    pub taps: u64,
+}
+
 pub struct GenOutput {
     pub token_ids: Vec<u32>,
     pub prefill_ms: f64,
@@ -103,6 +164,18 @@ pub struct InklingEngine {
     tree_meta: DeviceBuffer,  // [TREE_META_INTS] i32
     tree_moves: DeviceBuffer, // [8][2] i32 (src row, dst row)
     kv_ptrs: DeviceBuffer,    // KvPtrs
+    /// Device-resident acceptance: params [eos, budget, m] and the ACC_* state.
+    accept_params: DeviceBuffer,
+    accept_state: DeviceBuffer,
+    /// ConvCommitEntry per (layer, conv state) for `conv_commit_dev`.
+    conv_commit_table: DeviceBuffer,
+    /// Verify + accept + commit graphs: [0] chain, [1] tree, by node count.
+    fused_graphs: [Vec<Option<CudaGraphExec>>; 2],
+    /// Lanes of the batched multi-sequence forward being enqueued (None: own state).
+    lanes: Option<Vec<LaneView>>,
+    /// Descriptor tables of a multi-lane forward being captured: (host base, device base,
+    /// capacity, used) of a host-visible buffer owned by the captured graph.
+    lane_desc: std::cell::Cell<(u64, u64, usize, usize)>,
     /// Parents of the last verified tree (empty after a chain commit).
     last_tree_parents: Vec<i32>,
     pub graph_capture_ms: f64,
@@ -424,6 +497,24 @@ impl InklingEngine {
         let tree_moves = DeviceBuffer::alloc_managed(MAX_VERIFY_B * 2 * 4).map_err(|e| e.to_string())?;
         let kv_ptrs =
             DeviceBuffer::alloc_managed(std::mem::size_of::<KvPtrs>()).map_err(|e| e.to_string())?;
+        let accept_params = DeviceBuffer::alloc_managed(16).map_err(|e| e.to_string())?;
+        let accept_state = DeviceBuffer::alloc_managed(ACC_INTS * 4).map_err(|e| e.to_string())?;
+        let n_eff = k_caches.len();
+        let mut conv_commit_table =
+            DeviceBuffer::alloc_managed(4 * n_eff * std::mem::size_of::<ConvCommitEntry>()).map_err(|e| e.to_string())?;
+        unsafe {
+            let t = std::slice::from_raw_parts_mut(
+                conv_commit_table.as_host_slice_mut::<u8>().as_mut_ptr() as *mut ConvCommitEntry,
+                4 * n_eff,
+            );
+            let (kv_vecs, h_vecs) = ((3 * kv_dim * 2 / 16) as i32, (3 * h * 2 / 16) as i32);
+            for i in 0..n_eff {
+                t[4 * i] = ConvCommitEntry { saved: saved_k_conv[i], cache: k_conv_caches[i], vecs: kv_vecs, pad: 0 };
+                t[4 * i + 1] = ConvCommitEntry { saved: saved_v_conv[i], cache: v_conv_caches[i], vecs: kv_vecs, pad: 0 };
+                t[4 * i + 2] = ConvCommitEntry { saved: saved_attn_conv[i], cache: attn_conv_caches[i], vecs: h_vecs, pad: 0 };
+                t[4 * i + 3] = ConvCommitEntry { saved: saved_mlp_conv[i], cache: mlp_conv_caches[i], vecs: h_vecs, pad: 0 };
+            }
+        }
 
         let mut engine = Self {
             ctx,
@@ -446,6 +537,12 @@ impl InklingEngine {
             tree_meta,
             tree_moves,
             kv_ptrs,
+            accept_params,
+            accept_state,
+            conv_commit_table,
+            fused_graphs: [(0..9).map(|_| None).collect(), (0..9).map(|_| None).collect()],
+            lanes: None,
+            lane_desc: std::cell::Cell::new((0, 0, 0, 0)),
             last_tree_parents: Vec::new(),
             graph_capture_ms: 0.0,
             k_caches,
@@ -526,6 +623,7 @@ impl InklingEngine {
             trait_logits_row: None,
         };
         engine.reset_caches()?;
+        engine.fill_kv_ptrs()?;
         for i in 0..engine.k_caches.len() {
             let kv_bytes = engine.kv_caps[i] * kv_dim * 2;
             unsafe {
@@ -1727,6 +1825,66 @@ impl InklingEngine {
         .map_err(|e| e.to_string())
     }
 
+    /// Copies `items` into the multi-lane descriptor buffer; returns their device address.
+    fn lane_desc_push<T: Copy>(&self, items: &[T]) -> Result<u64, String> {
+        let (host, dev, cap, used) = self.lane_desc.get();
+        let off = used.next_multiple_of(16);
+        let bytes = std::mem::size_of_val(items);
+        if host == 0 || off + bytes > cap {
+            return Err(format!("multi-lane descriptor buffer too small ({cap} bytes)"));
+        }
+        // SAFETY: [host + off, + bytes) lies inside the caller-provided host-visible buffer.
+        unsafe { std::ptr::copy_nonoverlapping(items.as_ptr() as *const u8, (host as usize + off) as *mut u8, bytes) };
+        self.lane_desc.set((host, dev, cap, off + bytes));
+        Ok(dev + off as u64)
+    }
+
+    /// Per-sequence pointers of effective layer `eff` for a batch: the engine's own
+    /// conversation (one lane of `m` rows), or the lanes of a multi-sequence forward.
+    fn lane_layers(&self, eff: usize, m: usize, base_pos_ptr: u64, tree: u64) -> Vec<LaneLayer> {
+        match &self.lanes {
+            None => vec![LaneLayer {
+                row0: 0,
+                rows: m,
+                base_pos: base_pos_ptr,
+                k_cache: self.k_caches[eff],
+                v_cache: self.v_caches[eff],
+                cap: self.kv_caps[eff],
+                page_table: 0,
+                kc: self.k_conv_caches[eff],
+                vc: self.v_conv_caches[eff],
+                ac: self.attn_conv_caches[eff],
+                mc: self.mlp_conv_caches[eff],
+                skc: self.saved_k_conv[eff],
+                svc: self.saved_v_conv[eff],
+                sac: self.saved_attn_conv[eff],
+                smc: self.saved_mlp_conv[eff],
+                tree,
+            }],
+            Some(lanes) => lanes
+                .iter()
+                .map(|l| LaneLayer {
+                    row0: l.row0,
+                    rows: l.rows,
+                    base_pos: l.base_pos_ptr,
+                    k_cache: l.k_caches[eff],
+                    v_cache: l.v_caches[eff],
+                    cap: l.kv_caps[eff],
+                    page_table: if l.paged[eff] { l.page_table } else { 0 },
+                    kc: l.conv[0][eff],
+                    vc: l.conv[1][eff],
+                    ac: l.conv[2][eff],
+                    mc: l.conv[3][eff],
+                    skc: l.saved[0][eff],
+                    svc: l.saved[1][eff],
+                    sac: l.saved[2][eff],
+                    smc: l.saved[3][eff],
+                    tree: 0,
+                })
+                .collect(),
+        }
+    }
+
     fn enqueue_layer_batch(
         &self,
         layer_idx: usize,
@@ -1751,6 +1909,14 @@ impl InklingEngine {
         let is_local = tc.is_local_layer(layer_idx);
         let eff_id = self.effective_layer_id(layer_idx, pass_idx);
         let lw = &self.weights.layers[layer_idx];
+        // Per-sequence state of this layer: the engine's own conversation, or the lanes of
+        // a batched multi-sequence forward (verify-sized blocks only).
+        let lanes = self.lane_layers(eff_id, m_tokens, base_pos_ptr, tree);
+        debug_assert!(small || self.lanes.is_none());
+        // Multi-lane forward: one launch per per-sequence op over all lanes (equal rows).
+        let multi = self.lanes.is_some();
+        let lane_rows = lanes[0].rows;
+        debug_assert!(lanes.iter().all(|l| l.rows == lane_rows) || !multi);
         let normalize_vals = if tc.attn_res_normalize_values { 1 } else { 0 };
 
         let n_q_attn = if is_local { 1 } else { 3 };
@@ -2182,26 +2348,42 @@ impl InklingEngine {
                 pad: 0,
             },
         };
+        let dyn_row = (tc.num_key_value_heads * tc.sconv_kernel_size * 2) as u64;
         if small {
-            let kd = sconv_desc(
-                &lw.k_sconv,
-                self.k_bf16,
-                self.k_dyn_bf16,
-                self.k_conv_caches[eff_id],
-                self.k_conv_bf16,
-                self.saved_k_conv[eff_id],
-            );
-            let vd = sconv_desc(
-                &lw.v_sconv,
-                self.v_bf16,
-                self.v_dyn_bf16,
-                self.v_conv_caches[eff_id],
-                self.v_conv_bf16,
-                self.saved_v_conv[eff_id],
-            );
-            self.kernels
-                .sconv_tree(&self.stream, &[kd, vd], m, kv_dim, tc.head_dim as i32, tree)
-                .map_err(|e| e.to_string())?;
+            let mut descs = Vec::with_capacity(2 * lanes.len());
+            for ln in &lanes {
+                let (kv_off, dyn_off) = (ln.row0 as u64 * kv_dim as u64 * 2, ln.row0 as u64 * dyn_row);
+                let kd = sconv_desc(
+                    &lw.k_sconv,
+                    self.k_bf16 + kv_off,
+                    self.k_dyn_bf16 + dyn_off,
+                    ln.kc,
+                    self.k_conv_bf16 + kv_off,
+                    ln.skc,
+                );
+                let vd = sconv_desc(
+                    &lw.v_sconv,
+                    self.v_bf16 + kv_off,
+                    self.v_dyn_bf16 + dyn_off,
+                    ln.vc,
+                    self.v_conv_bf16 + kv_off,
+                    ln.svc,
+                );
+                if multi {
+                    descs.push(kd);
+                    descs.push(vd);
+                } else {
+                    self.kernels
+                        .sconv_tree(&self.stream, &[kd, vd], ln.rows as i32, kv_dim, tc.head_dim as i32, ln.tree)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            if multi {
+                let ptr = self.lane_desc_push(&descs)?;
+                self.kernels
+                    .sconv_lanes(&self.stream, ptr, descs.len() as u32, lane_rows as i32, kv_dim, tc.head_dim as i32)
+                    .map_err(|e| e.to_string())?;
+            }
         } else {
             match lw.k_sconv {
                 GpuSconv::Static { weight } => {
@@ -2279,9 +2461,12 @@ impl InklingEngine {
 
         let is_global = if is_local { 0 } else { 1 };
         if small {
+          let mut clip_descs = Vec::with_capacity(3 * lanes.len());
+          for ln in &lanes {
+            let r0 = ln.row0 as u64;
             let clips = [
                 ClipDesc {
-                    x: self.q_bf16,
+                    x: self.q_bf16 + r0 * q_dim as u64 * 2,
                     scale: lw.q_l2_clip,
                     n_heads: tc.num_attention_heads as i32,
                     head_dim: tc.head_dim as i32,
@@ -2289,7 +2474,7 @@ impl InklingEngine {
                     is_global,
                 },
                 ClipDesc {
-                    x: self.k_conv_bf16,
+                    x: self.k_conv_bf16 + r0 * kv_dim as u64 * 2,
                     scale: 0,
                     n_heads: tc.num_key_value_heads as i32,
                     head_dim: tc.head_dim as i32,
@@ -2297,7 +2482,7 @@ impl InklingEngine {
                     is_global: 0,
                 },
                 ClipDesc {
-                    x: self.r_bf16,
+                    x: self.r_bf16 + r0 * r_dim as u64 * 2,
                     scale: lw.rel_l2_clip,
                     n_heads: tc.num_attention_heads as i32,
                     head_dim: tc.d_rel as i32,
@@ -2305,18 +2490,38 @@ impl InklingEngine {
                     is_global,
                 },
             ];
+            if multi {
+                clip_descs.extend(clips.iter().map(|&c| ClipLaneDesc { c, base_pos: ln.base_pos }));
+                continue;
+            }
             self.kernels
                 .qk_l2_clip_tree(
                     &self.stream,
-                    m_u32,
+                    ln.rows as u32,
                     &clips,
                     1e-6,
-                    base_pos_ptr,
+                    ln.base_pos,
                     tc.log_scaling_n_floor as i32,
                     tc.log_scaling_alpha,
-                    tree,
+                    ln.tree,
                 )
                 .map_err(|e| e.to_string())?;
+          }
+          if multi {
+            let ptr = self.lane_desc_push(&clip_descs)?;
+            self.kernels
+                .qk_l2_clip_lanes(
+                    &self.stream,
+                    ptr,
+                    clip_descs.len() as u32,
+                    tc.num_attention_heads.max(tc.num_key_value_heads) as u32,
+                    lane_rows as u32,
+                    1e-6,
+                    tc.log_scaling_n_floor as i32,
+                    tc.log_scaling_alpha,
+                )
+                .map_err(|e| e.to_string())?;
+          }
             if tc.use_value_norm_no_gamma {
                 self.kernels
                     .rms_norm_bf16(
@@ -2416,19 +2621,57 @@ impl InklingEngine {
                 .map_err(|e| e.to_string())?;
         }
 
-        self.kernels
-            .kv_cache_write_batch(
-                &self.stream,
-                self.k_conv_bf16,
-                self.v_conv_bf16,
-                self.k_caches[eff_id],
-                self.v_caches[eff_id],
-                base_pos_ptr,
-                m,
-                kv_dim,
-                self.kv_caps[eff_id] as i32,
-            )
+        if multi {
+            let descs: Vec<KvWriteLaneDesc> = lanes
+                .iter()
+                .map(|ln| {
+                    let off = ln.row0 as u64 * kv_dim as u64 * 2;
+                    KvWriteLaneDesc {
+                        k: self.k_conv_bf16 + off,
+                        v: self.v_conv_bf16 + off,
+                        k_cache: ln.k_cache,
+                        v_cache: ln.v_cache,
+                        base_pos: ln.base_pos,
+                        page_table: ln.page_table,
+                        kv_cap: ln.cap as i32,
+                        pad: 0,
+                    }
+                })
+                .collect();
+            let ptr = self.lane_desc_push(&descs)?;
+            self.kernels
+                .kv_cache_write_lanes(&self.stream, ptr, descs.len() as u32, lane_rows as u32, kv_dim)
+                .map_err(|e| e.to_string())?;
+        }
+        for ln in lanes.iter().filter(|_| !multi) {
+            let off = ln.row0 as u64 * kv_dim as u64 * 2;
+            if ln.page_table != 0 {
+                self.kernels.kv_cache_write_paged(
+                    &self.stream,
+                    self.k_conv_bf16 + off,
+                    self.v_conv_bf16 + off,
+                    ln.k_cache,
+                    ln.v_cache,
+                    ln.base_pos,
+                    ln.rows as i32,
+                    kv_dim,
+                    ln.page_table,
+                )
+            } else {
+                self.kernels.kv_cache_write_batch(
+                    &self.stream,
+                    self.k_conv_bf16 + off,
+                    self.v_conv_bf16 + off,
+                    ln.k_cache,
+                    ln.v_cache,
+                    ln.base_pos,
+                    ln.rows as i32,
+                    kv_dim,
+                    ln.cap as i32,
+                )
+            }
             .map_err(|e| e.to_string())?;
+        }
 
         let window = if is_local {
             tc.sliding_window_size as i32
@@ -2485,28 +2728,96 @@ impl InklingEngine {
                 .map_err(|e| e.to_string())?;
         } else if small && tc.head_dim == 128 && tc.num_attention_heads % tc.num_key_value_heads == 0 {
             const NUM_SPLITS: i32 = 12;
-            self.kernels
-                .attention_gqa_flash_splitk_tree(
-                    &self.stream,
-                    m,
-                    self.q_bf16,
-                    self.k_caches[eff_id],
-                    self.v_caches[eff_id],
-                    self.rel_bias_bf16,
-                    base_pos_ptr,
-                    tc.num_attention_heads as i32,
-                    tc.num_key_value_heads as i32,
-                    tc.rel_extent as i32,
-                    window,
-                    self.kv_caps[eff_id] as i32,
-                    NUM_SPLITS,
-                    attn_scale,
-                    self.attn_part_out_f32,
-                    self.attn_part_m_f32,
-                    self.attn_part_l_f32,
-                    tree,
-                )
+            let heads = tc.num_attention_heads as u64;
+            if multi {
+                let descs: Vec<AttnLaneDesc> = lanes
+                    .iter()
+                    .map(|ln| {
+                        let r0 = ln.row0 as u64;
+                        let part = r0 * heads * NUM_SPLITS as u64;
+                        AttnLaneDesc {
+                            q: self.q_bf16 + r0 * q_dim as u64 * 2,
+                            k_cache: ln.k_cache,
+                            v_cache: ln.v_cache,
+                            rel_bias: self.rel_bias_bf16 + r0 * heads * tc.rel_extent as u64 * 2,
+                            base_pos: ln.base_pos,
+                            page_table: ln.page_table,
+                            part_out: self.attn_part_out_f32 + part * 128 * 4,
+                            part_m: self.attn_part_m_f32 + part * 4,
+                            part_l: self.attn_part_l_f32 + part * 4,
+                            kv_cap: ln.cap as i32,
+                            pad: 0,
+                        }
+                    })
+                    .collect();
+                let ptr = self.lane_desc_push(&descs)?;
+                self.kernels
+                    .attention_splitk_lanes(
+                        &self.stream,
+                        ptr,
+                        descs.len() as u32,
+                        lane_rows as i32,
+                        tc.num_attention_heads as i32,
+                        tc.num_key_value_heads as i32,
+                        tc.rel_extent as i32,
+                        window,
+                        NUM_SPLITS,
+                        attn_scale,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            for ln in lanes.iter().filter(|_| !multi) {
+                let r0 = ln.row0 as u64;
+                let q = self.q_bf16 + r0 * q_dim as u64 * 2;
+                let rel = self.rel_bias_bf16 + r0 * heads * tc.rel_extent as u64 * 2;
+                let part = r0 * heads * NUM_SPLITS as u64;
+                let (po, pm, pl) = (self.attn_part_out_f32 + part * 128 * 4, self.attn_part_m_f32 + part * 4, self.attn_part_l_f32 + part * 4);
+                if ln.page_table != 0 {
+                    self.kernels.attention_gqa_flash_splitk_paged(
+                        &self.stream,
+                        ln.rows as i32,
+                        q,
+                        ln.k_cache,
+                        ln.v_cache,
+                        rel,
+                        ln.base_pos,
+                        tc.num_attention_heads as i32,
+                        tc.num_key_value_heads as i32,
+                        tc.rel_extent as i32,
+                        window,
+                        1,
+                        NUM_SPLITS,
+                        attn_scale,
+                        po,
+                        pm,
+                        pl,
+                        ln.tree,
+                        ln.page_table,
+                    )
+                } else {
+                    self.kernels.attention_gqa_flash_splitk_tree(
+                        &self.stream,
+                        ln.rows as i32,
+                        q,
+                        ln.k_cache,
+                        ln.v_cache,
+                        rel,
+                        ln.base_pos,
+                        tc.num_attention_heads as i32,
+                        tc.num_key_value_heads as i32,
+                        tc.rel_extent as i32,
+                        window,
+                        ln.cap as i32,
+                        NUM_SPLITS,
+                        attn_scale,
+                        po,
+                        pm,
+                        pl,
+                        ln.tree,
+                    )
+                }
                 .map_err(|e| e.to_string())?;
+            }
             self.kernels
                 .attention_splitk_reduce_gate(
                     &self.stream,
@@ -2626,16 +2937,39 @@ impl InklingEngine {
         self.comm
             .all_reduce_bf16(self.attn_proj_bf16, m_tokens * tc.hidden_size, &self.stream)?;
         let h_sconv_scale = (tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
-        self.enqueue_hidden_sconv(
-            m,
-            self.attn_proj_bf16,
-            lw.attn_sconv,
-            self.attn_conv_caches[eff_id],
-            h_sconv_scale,
-            self.attn_sconv_bf16,
-            self.saved_attn_conv[eff_id],
-            tree,
-        )?;
+        if multi {
+            let descs: Vec<SconvDesc> = lanes
+                .iter()
+                .map(|ln| {
+                    let off = ln.row0 as u64 * h as u64 * 2;
+                    SconvDesc {
+                        x: self.attn_proj_bf16 + off,
+                        w: lw.attn_sconv,
+                        dyn_w: 0,
+                        cache: ln.ac,
+                        out: self.attn_sconv_bf16 + off,
+                        saved: ln.sac,
+                        scale: h_sconv_scale,
+                        pad: 0,
+                    }
+                })
+                .collect();
+            let ptr = self.lane_desc_push(&descs)?;
+            self.kernels.sconv_lanes(&self.stream, ptr, descs.len() as u32, lane_rows as i32, h, h).map_err(|e| e.to_string())?;
+        }
+        for ln in lanes.iter().filter(|_| !multi) {
+            let off = ln.row0 as u64 * h as u64 * 2;
+            self.enqueue_hidden_sconv(
+                ln.rows as i32,
+                self.attn_proj_bf16 + off,
+                lw.attn_sconv,
+                ln.ac,
+                h_sconv_scale,
+                self.attn_sconv_bf16 + off,
+                ln.sac,
+                ln.tree,
+            )?;
+        }
 
         let is_boundary = layer_idx % tc.n_layers_per_attn_res_block == 0;
         let mut mlp_srcs = AttnResSources { ptrs: [0; 16] };
@@ -3034,16 +3368,39 @@ impl InklingEngine {
 
         self.comm
             .all_reduce_bf16(self.mlp_proj_bf16, m_tokens * tc.hidden_size, &self.stream)?;
-        self.enqueue_hidden_sconv(
-            m,
-            self.mlp_proj_bf16,
-            lw.mlp_sconv,
-            self.mlp_conv_caches[eff_id],
-            h_sconv_scale,
-            self.mlp_sconv_bf16,
-            self.saved_mlp_conv[eff_id],
-            tree,
-        )?;
+        if multi {
+            let descs: Vec<SconvDesc> = lanes
+                .iter()
+                .map(|ln| {
+                    let off = ln.row0 as u64 * h as u64 * 2;
+                    SconvDesc {
+                        x: self.mlp_proj_bf16 + off,
+                        w: lw.mlp_sconv,
+                        dyn_w: 0,
+                        cache: ln.mc,
+                        out: self.mlp_sconv_bf16 + off,
+                        saved: ln.smc,
+                        scale: h_sconv_scale,
+                        pad: 0,
+                    }
+                })
+                .collect();
+            let ptr = self.lane_desc_push(&descs)?;
+            self.kernels.sconv_lanes(&self.stream, ptr, descs.len() as u32, lane_rows as i32, h, h).map_err(|e| e.to_string())?;
+        }
+        for ln in lanes.iter().filter(|_| !multi) {
+            let off = ln.row0 as u64 * h as u64 * 2;
+            self.enqueue_hidden_sconv(
+                ln.rows as i32,
+                self.mlp_proj_bf16 + off,
+                lw.mlp_sconv,
+                ln.mc,
+                h_sconv_scale,
+                self.mlp_sconv_bf16 + off,
+                ln.smc,
+                ln.tree,
+            )?;
+        }
 
         let mh = m * h;
         if is_boundary {
@@ -3601,6 +3958,157 @@ impl InklingEngine {
             offset += chunk.len();
         }
         Ok(last_tok)
+    }
+
+    /// The live KV caches in the `KvPtrs` table the tree compaction kernels read.
+    fn fill_kv_ptrs(&mut self) -> Result<(), String> {
+        let n_layers = self.k_caches.len();
+        if n_layers > 64 {
+            return Err(format!("tree commit supports <= 64 KV layers, got {n_layers}"));
+        }
+        unsafe {
+            let kp = &mut *(self.kv_ptrs.as_host_slice_mut::<u8>().as_mut_ptr() as *mut KvPtrs);
+            for i in 0..n_layers {
+                kp.k[i] = self.k_caches[i];
+                kp.v[i] = self.v_caches[i];
+                kp.cap[i] = self.kv_caps[i] as i32;
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify block + device greedy acceptance + commit (conv states, and for a tree the
+    /// KV / taps compaction), all on the stream with no host step in between.
+    fn enqueue_verify_accept(&self, m_tokens: usize, tree: u64) -> Result<(), String> {
+        self.enqueue_verify_block(m_tokens, tree)?;
+        let tc = &self.cfg.text_config;
+        let state = self.accept_state.as_device_ptr();
+        self.kernels
+            .accept_greedy(
+                &self.stream,
+                self.batch_tok_ids.as_device_ptr(),
+                tree,
+                self.batch_argmax_ids.as_device_ptr(),
+                self.accept_params.as_device_ptr(),
+                state,
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .conv_commit_dev(&self.stream, self.conv_commit_table.as_device_ptr(), 4 * self.k_caches.len() as u32, state)
+            .map_err(|e| e.to_string())?;
+        if tree != 0 {
+            self.kernels
+                .tree_commit_compact_dev(
+                    &self.stream,
+                    self.kv_ptrs.as_device_ptr(),
+                    self.k_caches.len() as i32,
+                    self.batch_base_pos.as_device_ptr(),
+                    (tc.num_key_value_heads * tc.head_dim) as i32,
+                    state,
+                    self.taps_bf16,
+                    (4 * tc.hidden_size) as i32,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn ensure_fused_graph(&mut self, m_tokens: usize, is_tree: bool) -> Result<(), String> {
+        let k = is_tree as usize;
+        if self.fused_graphs[k][m_tokens].is_some() {
+            return Ok(());
+        }
+        let tree = if is_tree { self.tree_meta.as_device_ptr() } else { 0 };
+        let mut capture_err: Option<String> = None;
+        let graph = CudaGraphExec::capture(&self.stream, || {
+            if let Err(e) = self.enqueue_verify_accept(m_tokens, tree) {
+                capture_err = Some(e);
+                return Err(bare_cuda::CudaError {
+                    code: -1,
+                    name: String::from("CAPTURE_ABORT"),
+                    message: String::from("enqueue_verify_accept failed"),
+                    op: "enqueue_verify_accept",
+                });
+            }
+            Ok(())
+        })
+        .map_err(|e| capture_err.unwrap_or_else(|| e.to_string()))?;
+        self.fused_graphs[k][m_tokens] = Some(graph);
+        Ok(())
+    }
+
+    /// Captures the fused verify + accept + commit graphs for the given (node count,
+    /// is_tree) pairs ahead of decoding.
+    pub fn prewarm_accept_graphs(&mut self, ms: impl IntoIterator<Item = (usize, bool)>) -> Result<(), String> {
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        for (m, t) in ms {
+            if !(1..=MAX_VERIFY_B).contains(&m) {
+                return Err(format!("prewarm_accept_graphs expects 1..=8 nodes, got {m}"));
+            }
+            self.ensure_fused_graph(m, t)?;
+        }
+        Ok(())
+    }
+
+    /// Verifies `tokens` (a chain, or a token tree when `parents` is given) at `self.pos`,
+    /// accepts greedily on the device (stop at a mismatch, a leaf, `eos`, or after
+    /// `budget` emitted tokens) and commits the accepted path, in one graph launch with a
+    /// single host synchronization. Bit-identical to `verify_*_argmax` + the host walk +
+    /// `commit_verified*`. Advances `self.pos` and the resident history.
+    pub fn verify_accept_commit(
+        &mut self,
+        tokens: &[u32],
+        parents: Option<&[i32]>,
+        eos: u32,
+        budget: usize,
+    ) -> Result<AcceptOutcome, String> {
+        let m_tokens = tokens.len();
+        if m_tokens == 0 || m_tokens > MAX_VERIFY_B || budget == 0 {
+            return Err(format!("verify_accept_commit expects 1..=8 tokens and a budget, got {m_tokens} / {budget}"));
+        }
+        if self.pos + m_tokens > self.max_seq_len {
+            return Err(format!("sequence length {} exceeded max_seq_len {}", self.pos + m_tokens, self.max_seq_len));
+        }
+        let is_tree = match parents {
+            Some(p) => {
+                if p.len() != m_tokens {
+                    return Err(String::from("verify_accept_commit: one parent per node"));
+                }
+                p.iter().enumerate().any(|(j, &q)| q != j as i32 - 1)
+            }
+            None => false,
+        };
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        if is_tree {
+            self.write_tree_meta(parents.unwrap())?;
+        }
+        unsafe {
+            let ids = self.batch_tok_ids.as_host_slice_mut::<i32>();
+            for (i, &tok) in tokens.iter().enumerate() {
+                ids[i] = tok as i32;
+            }
+            self.batch_base_pos.as_host_slice_mut::<i32>()[0] = self.pos as i32;
+            let p = self.accept_params.as_host_slice_mut::<i32>();
+            p[0] = eos as i32;
+            p[1] = budget.min(i32::MAX as usize) as i32;
+            p[2] = m_tokens as i32;
+        }
+        self.ensure_fused_graph(m_tokens, is_tree)?;
+        self.fused_graphs[is_tree as usize][m_tokens]
+            .as_ref()
+            .unwrap()
+            .launch(&self.stream)
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        let st = unsafe { self.accept_state.as_host_slice::<i32>()[..ACC_INTS].to_vec() };
+        let n = st[ACC_N_COMMIT] as usize;
+        let path: Vec<usize> = st[ACC_PATH..ACC_PATH + n].iter().map(|&v| v as usize).collect();
+        let emitted: Vec<u32> = st[ACC_EMITTED..ACC_EMITTED + st[ACC_N_EMIT] as usize].iter().map(|&v| v as u32).collect();
+        let committed: Vec<u32> = path.iter().map(|&j| tokens[j]).collect();
+        self.last_tree_parents.clear();
+        self.pos += n;
+        self.resident_tokens.extend_from_slice(&committed);
+        Ok(AcceptOutcome { path, emitted, hit_stop: st[ACC_HIT_STOP] != 0, taps: self.taps_bf16 })
     }
 
     pub fn commit_verified(&mut self, accepted_len: usize) -> Result<(), String> {

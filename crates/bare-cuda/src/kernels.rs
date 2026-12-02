@@ -42,6 +42,69 @@ pub const GEMM_MAX_SEGS: usize = 8;
 /// `sconv_tree_bf16`): depth [8], ancestor mask [8], short-conv taps [8][3], parent [8].
 pub const TREE_META_INTS: usize = 48;
 
+/// Device acceptance state written by `accept_greedy_*` (i32): n_commit, n_emit,
+/// hit_stop, anchor, path [8], emitted [8].
+pub const ACC_INTS: usize = 20;
+
+/// `qk_l2_clip_lanes_bf16` descriptor: a clip and its lane's position.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ClipLaneDesc {
+    pub c: ClipDesc,
+    pub base_pos: u64,
+}
+
+/// `kv_cache_write_lanes_bf16` descriptor (`page_table == 0`: ring of `kv_cap` rows).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvWriteLaneDesc {
+    pub k: u64,
+    pub v: u64,
+    pub k_cache: u64,
+    pub v_cache: u64,
+    pub base_pos: u64,
+    pub page_table: u64,
+    pub kv_cap: i32,
+    pub pad: i32,
+}
+
+/// `attention_splitk_lanes_f32` descriptor (`page_table == 0`: ring of `kv_cap` rows).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AttnLaneDesc {
+    pub q: u64,
+    pub k_cache: u64,
+    pub v_cache: u64,
+    pub rel_bias: u64,
+    pub base_pos: u64,
+    pub page_table: u64,
+    pub part_out: u64,
+    pub part_m: u64,
+    pub part_l: u64,
+    pub kv_cap: i32,
+    pub pad: i32,
+}
+
+/// Tokens per page of the paged global KV pool (`*_paged_*` kernels).
+pub const KV_PAGE_TOKENS: usize = 64;
+pub const ACC_N_COMMIT: usize = 0;
+pub const ACC_N_EMIT: usize = 1;
+pub const ACC_HIT_STOP: usize = 2;
+pub const ACC_ANCHOR: usize = 3;
+pub const ACC_PATH: usize = 4;
+pub const ACC_EMITTED: usize = 12;
+
+/// One conv state for `conv_commit_dev`: save slot 0 at `saved` (slot s at
+/// `saved + s * vecs * 16`), live state at `cache`, `vecs` 16-byte vectors.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConvCommitEntry {
+    pub saved: u64,
+    pub cache: u64,
+    pub vecs: i32,
+    pub pad: i32,
+}
+
 /// Host-side token-tree metadata for `parents` (`parents[0] == -1`, `0 <= parents[j] < j`,
 /// at most 8 nodes) in the TREE_META_INTS layout the tree-aware kernels read.
 pub fn tree_meta(parents: &[i32]) -> Result<[i32; TREE_META_INTS], String> {
@@ -245,6 +308,18 @@ pub struct InklingKernels {
     attn_v2: AtomicBool,
     attention_splitk_reduce_gate: *mut c_void,
     tree_kv_compact: *mut c_void,
+    accept_greedy_tree: *mut c_void,
+    kv_cache_write_paged: *mut c_void,
+    sconv_lanes: *mut c_void,
+    qk_l2_clip_lanes: *mut c_void,
+    kv_cache_write_lanes: *mut c_void,
+    attention_splitk_lanes: *mut c_void,
+    attention_gqa_flash_splitk_paged: *mut c_void,
+    kv_rows_copy: *mut c_void,
+    conv_commit_lanes: *mut c_void,
+    accept_greedy_chain: *mut c_void,
+    conv_commit_dev: *mut c_void,
+    tree_commit_compact_dev: *mut c_void,
     moe_route_topk8_batch: *mut c_void,
     moe_nvfp4_w13_swiglu_batch: *mut c_void,
     moe_nvfp4_w2_batch: *mut c_void,
@@ -559,6 +634,18 @@ impl InklingKernels {
             attn_v2: AtomicBool::new(std::env::var("BARE_ATTN_V1").map_or(true, |v| v != "1")),
             attention_splitk_reduce_gate: get("attention_splitk_reduce_gate_bf16")?,
             tree_kv_compact: get("tree_kv_compact_bf16")?,
+            accept_greedy_tree: get("accept_greedy_tree_i32")?,
+            kv_cache_write_paged: get("kv_cache_write_paged_bf16")?,
+            sconv_lanes: get("sconv_lanes_bf16")?,
+            qk_l2_clip_lanes: get("qk_l2_clip_lanes_bf16")?,
+            kv_cache_write_lanes: get("kv_cache_write_lanes_bf16")?,
+            attention_splitk_lanes: get("attention_splitk_lanes_f32")?,
+            attention_gqa_flash_splitk_paged: get("attention_gqa_flash_splitk_paged_f32")?,
+            kv_rows_copy: get("kv_rows_copy_bf16")?,
+            conv_commit_lanes: get("conv_commit_lanes")?,
+            accept_greedy_chain: get("accept_greedy_chain_i32")?,
+            conv_commit_dev: get("conv_commit_dev")?,
+            tree_commit_compact_dev: get("tree_commit_compact_dev")?,
             moe_route_topk8_batch: get("moe_route_topk8_batch_f32")?,
             moe_nvfp4_w13_swiglu_batch: get("moe_nvfp4_w13_swiglu_batch_bf16")?,
             moe_nvfp4_w2_batch: get("moe_nvfp4_w2_batch_bf16")?,
@@ -2210,6 +2297,283 @@ impl InklingKernels {
     /// Moves KV rows `base_pos + src -> base_pos + dst` (pairs in `moves`, a device
     /// `[n][2]` i32 buffer, dst ascending) in each of `n_layers` rings of `ptrs` (a device
     /// [`KvPtrs`]).
+    /// Greedy acceptance on device for a verified chain (`tree == 0`) or token tree:
+    /// reads token ids, tree metadata, per-node argmax and `params` (eos, budget, m) and
+    /// writes the `ACC_*` state.
+    pub fn accept_greedy(
+        &self,
+        stream: &CudaStream,
+        mut tok_ids: u64,
+        mut tree: u64,
+        mut argmax: u64,
+        mut params: u64,
+        mut state: u64,
+    ) -> Result<(), CudaError> {
+        if tree == 0 {
+            let mut p = [
+                &mut tok_ids as *mut _ as *mut c_void,
+                &mut argmax as *mut _ as *mut c_void,
+                &mut params as *mut _ as *mut c_void,
+                &mut state as *mut _ as *mut c_void,
+            ];
+            return launch_raw(self.accept_greedy_chain, (1, 1, 1), (32, 1, 1), stream, &mut p);
+        }
+        let mut p = [
+            &mut tok_ids as *mut _ as *mut c_void,
+            &mut tree as *mut _ as *mut c_void,
+            &mut argmax as *mut _ as *mut c_void,
+            &mut params as *mut _ as *mut c_void,
+            &mut state as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.accept_greedy_tree, (1, 1, 1), (32, 1, 1), stream, &mut p)
+    }
+
+    /// Restores `n_entries` conv states (`ConvCommitEntry` table on device) from the save
+    /// slot of the last accepted node in the `ACC_*` state, in one launch.
+    pub fn conv_commit_dev(&self, stream: &CudaStream, mut table: u64, n_entries: u32, mut state: u64) -> Result<(), CudaError> {
+        if n_entries == 0 {
+            return Ok(());
+        }
+        let mut p = [&mut table as *mut _ as *mut c_void, &mut state as *mut _ as *mut c_void];
+        launch_raw(self.conv_commit_dev, (n_entries, 1, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    /// Tree-commit compaction (KV rows of `n_layers` layers in a `KvPtrs` table and taps
+    /// rows) driven by the accepted path in the `ACC_*` state.
+    pub fn tree_commit_compact_dev(
+        &self,
+        stream: &CudaStream,
+        mut ptrs: u64,
+        mut n_layers: i32,
+        mut base_pos_ptr: u64,
+        mut kv_dim: i32,
+        mut state: u64,
+        mut taps: u64,
+        mut tap_row: i32,
+    ) -> Result<(), CudaError> {
+        let gx = (kv_dim.max(tap_row) as u32).div_ceil(256);
+        let gy = n_layers as u32 + 1;
+        let mut p = [
+            &mut ptrs as *mut _ as *mut c_void,
+            &mut n_layers as *mut _ as *mut c_void,
+            &mut base_pos_ptr as *mut _ as *mut c_void,
+            &mut kv_dim as *mut _ as *mut c_void,
+            &mut state as *mut _ as *mut c_void,
+            &mut taps as *mut _ as *mut c_void,
+            &mut tap_row as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.tree_commit_compact_dev, (gx, gy, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    /// `kv_cache_write_batch` into a paged cache: row `t` goes to logical position
+    /// `*base_pos + t`, i.e. pool row `page_table[p / 64] * 64 + p % 64`.
+    pub fn kv_cache_write_paged(
+        &self,
+        stream: &CudaStream,
+        mut k: u64,
+        mut v: u64,
+        mut k_pool: u64,
+        mut v_pool: u64,
+        mut base_pos_ptr: u64,
+        mut m_tokens: i32,
+        mut kv_dim: i32,
+        mut page_table: u64,
+    ) -> Result<(), CudaError> {
+        let mut p = [
+            &mut k as *mut _ as *mut c_void,
+            &mut v as *mut _ as *mut c_void,
+            &mut k_pool as *mut _ as *mut c_void,
+            &mut v_pool as *mut _ as *mut c_void,
+            &mut base_pos_ptr as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut kv_dim as *mut _ as *mut c_void,
+            &mut page_table as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.kv_cache_write_paged, ((kv_dim as u32).div_ceil(256), m_tokens as u32, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    /// `attention_gqa_flash_splitk_tree` (v2 kernel) over a paged cache; bit-identical to
+    /// the same rows in a contiguous cache. `kv_cap` is unused (pass any positive value).
+    pub fn attention_gqa_flash_splitk_paged(
+        &self,
+        stream: &CudaStream,
+        mut m_tokens: i32,
+        mut q: u64,
+        mut k_pool: u64,
+        mut v_pool: u64,
+        mut rel_bias: u64,
+        mut base_pos_ptr: u64,
+        mut num_q_heads: i32,
+        mut num_kv_heads: i32,
+        mut rel_extent: i32,
+        mut window_size: i32,
+        mut kv_cap: i32,
+        mut num_splits: i32,
+        mut attn_scale: f32,
+        mut part_out: u64,
+        mut part_m: u64,
+        mut part_l: u64,
+        mut tree: u64,
+        mut page_table: u64,
+    ) -> Result<(), CudaError> {
+        assert!((1..=8).contains(&m_tokens));
+        let g = num_q_heads / num_kv_heads;
+        let threads = (32 * g * m_tokens) as u32;
+        let mut p = [
+            &mut q as *mut _ as *mut c_void,
+            &mut k_pool as *mut _ as *mut c_void,
+            &mut v_pool as *mut _ as *mut c_void,
+            &mut rel_bias as *mut _ as *mut c_void,
+            &mut base_pos_ptr as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut num_q_heads as *mut _ as *mut c_void,
+            &mut num_kv_heads as *mut _ as *mut c_void,
+            &mut rel_extent as *mut _ as *mut c_void,
+            &mut window_size as *mut _ as *mut c_void,
+            &mut kv_cap as *mut _ as *mut c_void,
+            &mut num_splits as *mut _ as *mut c_void,
+            &mut attn_scale as *mut _ as *mut c_void,
+            &mut part_out as *mut _ as *mut c_void,
+            &mut part_m as *mut _ as *mut c_void,
+            &mut part_l as *mut _ as *mut c_void,
+            &mut tree as *mut _ as *mut c_void,
+            &mut page_table as *mut _ as *mut c_void,
+        ];
+        launch_raw(
+            self.attention_gqa_flash_splitk_paged,
+            (num_kv_heads as u32, num_splits as u32, 1),
+            (threads, 1, 1),
+            stream,
+            &mut p,
+        )
+    }
+
+    /// Copies logical KV rows `p0 .. p0 + n_rows` (K and V) between two caches, each a ring
+    /// (`*_pt == 0`: row p at `p % cap`) or paged (`*_pt` = page table). `kv_dim % 8 == 0`.
+    pub fn kv_rows_copy(
+        &self,
+        stream: &CudaStream,
+        mut src_k: u64,
+        mut src_v: u64,
+        mut src_cap: i32,
+        mut src_pt: u64,
+        mut dst_k: u64,
+        mut dst_v: u64,
+        mut dst_cap: i32,
+        mut dst_pt: u64,
+        mut p0: i32,
+        n_rows: u32,
+        mut kv_dim: i32,
+    ) -> Result<(), CudaError> {
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let mut p = [
+            &mut src_k as *mut _ as *mut c_void,
+            &mut src_v as *mut _ as *mut c_void,
+            &mut src_cap as *mut _ as *mut c_void,
+            &mut src_pt as *mut _ as *mut c_void,
+            &mut dst_k as *mut _ as *mut c_void,
+            &mut dst_v as *mut _ as *mut c_void,
+            &mut dst_cap as *mut _ as *mut c_void,
+            &mut dst_pt as *mut _ as *mut c_void,
+            &mut p0 as *mut _ as *mut c_void,
+            &mut kv_dim as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.kv_rows_copy, (n_rows, 1, 1), (128, 1, 1), stream, &mut p)
+    }
+
+    /// `conv_commit_dev` for `lanes` lanes: lane l restores `per_lane` table entries from
+    /// save slot `slots[l]` (device i32 array).
+    pub fn conv_commit_lanes(
+        &self,
+        stream: &CudaStream,
+        mut table: u64,
+        mut per_lane: i32,
+        lanes: u32,
+        mut slots: u64,
+    ) -> Result<(), CudaError> {
+        if lanes == 0 || per_lane == 0 {
+            return Ok(());
+        }
+        let mut p = [
+            &mut table as *mut _ as *mut c_void,
+            &mut per_lane as *mut _ as *mut c_void,
+            &mut slots as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.conv_commit_lanes, (per_lane as u32, lanes, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    /// Short convs of several lanes / tensors from a device `SconvDesc` table (chain,
+    /// `m_tokens` rows each; same arithmetic as `sconv_tree`).
+    pub fn sconv_lanes(&self, stream: &CudaStream, mut descs: u64, n_descs: u32, mut m_tokens: i32, mut dim: i32, mut head_dim: i32) -> Result<(), CudaError> {
+        let mut p = [
+            &mut descs as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut dim as *mut _ as *mut c_void,
+            &mut head_dim as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.sconv_lanes, ((dim as u32).div_ceil(256), n_descs, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    /// `qk_l2_clip_tree` (chain) for a device `ClipLaneDesc` table; `max_heads` covers the
+    /// widest descriptor.
+    pub fn qk_l2_clip_lanes(
+        &self,
+        stream: &CudaStream,
+        mut descs: u64,
+        n_descs: u32,
+        max_heads: u32,
+        m_tokens: u32,
+        mut eps: f32,
+        mut n_floor: i32,
+        mut alpha: f32,
+    ) -> Result<(), CudaError> {
+        let mut p = [
+            &mut descs as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+            &mut n_floor as *mut _ as *mut c_void,
+            &mut alpha as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.qk_l2_clip_lanes, (max_heads, m_tokens, n_descs), (32, 1, 1), stream, &mut p)
+    }
+
+    /// KV writes of several lanes from a device `KvWriteLaneDesc` table.
+    pub fn kv_cache_write_lanes(&self, stream: &CudaStream, mut descs: u64, lanes: u32, m_tokens: u32, mut kv_dim: i32) -> Result<(), CudaError> {
+        let mut p = [&mut descs as *mut _ as *mut c_void, &mut kv_dim as *mut _ as *mut c_void];
+        launch_raw(self.kv_cache_write_lanes, ((kv_dim as u32).div_ceil(256), m_tokens, lanes), (256, 1, 1), stream, &mut p)
+    }
+
+    /// Split-K attention (v2 arithmetic, chain) of several lanes from a device
+    /// `AttnLaneDesc` table in one launch.
+    pub fn attention_splitk_lanes(
+        &self,
+        stream: &CudaStream,
+        mut descs: u64,
+        lanes: u32,
+        mut m_tokens: i32,
+        mut num_q_heads: i32,
+        mut num_kv_heads: i32,
+        mut rel_extent: i32,
+        mut window_size: i32,
+        mut num_splits: i32,
+        mut attn_scale: f32,
+    ) -> Result<(), CudaError> {
+        assert!((1..=8).contains(&m_tokens));
+        let threads = (32 * (num_q_heads / num_kv_heads) * m_tokens) as u32;
+        let mut p = [
+            &mut descs as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut num_q_heads as *mut _ as *mut c_void,
+            &mut num_kv_heads as *mut _ as *mut c_void,
+            &mut rel_extent as *mut _ as *mut c_void,
+            &mut window_size as *mut _ as *mut c_void,
+            &mut num_splits as *mut _ as *mut c_void,
+            &mut attn_scale as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.attention_splitk_lanes, (num_kv_heads as u32, num_splits as u32, lanes), (threads, 1, 1), stream, &mut p)
+    }
+
     pub fn tree_kv_compact(
         &self,
         stream: &CudaStream,
