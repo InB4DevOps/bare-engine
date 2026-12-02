@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 mod anthropic;
 pub mod metrics;
 mod refusal_guard;
+pub mod scheduler;
+
+use scheduler::{BatchInferenceBackend, BatchRequest, ResponseEvents, ServerChunk};
 
 pub use metrics::{MetricsBackend, ServerMetrics};
 
@@ -123,6 +126,9 @@ pub struct GenerateParams {
     pub image_urls: Vec<String>,
     pub response_format: ResponseFormat,
     pub refusal_guard: bool,
+    pub choice_index: usize,
+    pub choice_count: usize,
+    pub retain_prompt: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +149,8 @@ pub enum StreamEvent {
 pub struct GenerateStats {
     pub prompt_tokens: usize,
     pub cached_tokens: usize,
+    pub ssd_spilled: bool,
+    pub ssd_restored: bool,
     pub completion_tokens: usize,
     pub finish_reason: String,
     /// Request start to first streamed token (ms), when the backend measures it.
@@ -185,6 +193,8 @@ struct CompletionReq {
     prompt: String,
     #[serde(default = "default_max_tokens")]
     max_tokens: usize,
+    #[serde(default = "one_choice")]
+    n: usize,
     #[serde(default)]
     stream: bool,
     #[serde(default)]
@@ -202,6 +212,8 @@ struct ChatCompletionReq {
     messages: Vec<Value>,
     #[serde(default = "default_max_tokens")]
     max_tokens: usize,
+    #[serde(default = "one_choice")]
+    n: usize,
     #[serde(default)]
     stream: bool,
     #[serde(default)]
@@ -228,8 +240,21 @@ fn enabled_by_default() -> bool {
     true
 }
 
-fn parse_chat_request<B: InferenceBackend>(body: &[u8]) -> Result<(GenerateParams, bool), String> {
+fn one_choice() -> usize { 1 }
+
+fn validate_choices(n: usize, stream: bool, temperature: f32) -> Result<(), String> {
+    if !(1..=8).contains(&n) {
+        return Err("n must be between 1 and 8".into());
+    }
+    if n > 1 && (stream || !temperature.is_finite() || temperature <= 0.0) {
+        return Err("n greater than 1 requires non-streaming requests with positive temperature".into());
+    }
+    Ok(())
+}
+
+fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(GenerateParams, bool), String> {
     let parsed: ChatCompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    validate_choices(parsed.n, parsed.stream, parsed.temperature.unwrap_or(0.0))?;
     let reasoning_effort = parse_effort(parsed.reasoning_effort.as_ref())?;
     let stop = parse_stop_sequences(parsed.stop.as_ref());
     if parsed.response_format.is_structured() {
@@ -266,6 +291,9 @@ fn parse_chat_request<B: InferenceBackend>(body: &[u8]) -> Result<(GenerateParam
             image_urls,
             response_format: parsed.response_format,
             refusal_guard: parsed.refusal_guard,
+            choice_index: 0,
+            choice_count: parsed.n,
+            retain_prompt: parsed.stream,
         },
         parsed.stream,
     ))
@@ -502,21 +530,14 @@ enum Protocol {
     CountTokens,
 }
 
-struct QueuedJob {
-    stream: TcpStream,
-    params: GenerateParams,
-    protocol: Protocol,
-    streaming: bool,
-}
-
 pub fn serve_http(
     bind_addr: &str,
-    backend: impl InferenceBackend + Send + 'static,
+    backend: impl BatchInferenceBackend + Send + 'static,
 ) -> Result<(), String> {
     serve_http_with_config(bind_addr, backend, ServeConfig::default())
 }
 
-pub fn serve_http_with_config<B: InferenceBackend + Send + 'static>(
+pub fn serve_http_with_config<B: BatchInferenceBackend + Send + 'static>(
     bind_addr: &str,
     backend: B,
     config: ServeConfig,
@@ -526,251 +547,234 @@ pub fn serve_http_with_config<B: InferenceBackend + Send + 'static>(
     serve_connections(listener.incoming(), backend, config)
 }
 
-fn serve_connections<B: InferenceBackend + Send + 'static>(
+fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     connections: impl IntoIterator<Item = std::io::Result<TcpStream>>,
-    mut backend: B,
+    backend: B,
     config: ServeConfig,
 ) -> Result<(), String> {
-    let model_id = backend.model_id().to_string();
-    let (tx, rx) = mpsc::sync_channel::<QueuedJob>(config.max_queue.max(1));
+    let model_id: Arc<str> = Arc::from(backend.model_id());
+    let (tx, rx) = mpsc::sync_channel(config.max_queue.max(1));
     let metrics = Arc::new(ServerMetrics::new());
+    let worker_metrics = metrics.clone();
+    std::thread::spawn(move || scheduler::run(backend, rx, &worker_metrics));
 
-    let worker_metrics = Arc::clone(&metrics);
-    std::thread::spawn(move || {
-        while let Ok(mut job) = rx.recv() {
-            process_job(&mut job, &mut backend, &worker_metrics);
-        }
-    });
-
-    for conn in connections {
-        let mut stream = match conn {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let req = match read_http_request(&mut stream) {
-            Ok(r) => r,
-            Err(e) => {
-                write_json_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    &json!({"error": e}).to_string(),
-                );
-                continue;
-            }
-        };
-
-        if req.method == "OPTIONS" {
-            write_cors_preflight(&mut stream);
-            continue;
-        }
-
-        if req.path.starts_with("/v1/") && !is_authorized(&req.headers, config.api_key.as_deref()) {
-            let message = "invalid or missing API key";
-            let body = if matches!(req.path.as_str(), "/v1/messages" | "/v1/messages/count_tokens") {
-                anthropic::error("authentication_error", message)
-            } else {
-                json!({"error":{"message":message,"type":"authentication_error"}})
-            };
-            write_json_response(&mut stream, "401 Unauthorized", &body.to_string());
-            continue;
-        }
-
-        match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/health") => {
-                write_json_response(&mut stream, "200 OK", r#"{"status":"ok"}"#);
-            }
-            ("GET", "/metrics") => {
-                write_text_response(&mut stream, "200 OK", metrics::METRICS_CONTENT_TYPE, &metrics.render());
-            }
-            ("GET", "/v1/models") => {
-                let body = json!({
-                    "object": "list",
-                    "data": [{
-                        "id": model_id,
-                        "object": "model",
-                        "owned_by": "bare"
-                    }]
-                })
-                .to_string();
-                write_json_response(&mut stream, "200 OK", &body);
-            }
-            ("POST", "/v1/completions") => {
-                let parsed: CompletionReq = match serde_json::from_slice(&req.body) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        write_json_response(
-                            &mut stream,
-                            "400 Bad Request",
-                            &json!({"error": e.to_string()}).to_string(),
-                        );
-                        continue;
-                    }
-                };
-                let params = GenerateParams {
-                    prompt: parsed.prompt,
-                    messages: Vec::new(),
-                    tools: None,
-                    tool_choice: None,
-                    is_chat: false,
-                    max_tokens: parsed.max_tokens,
-                    temperature: parsed.temperature.unwrap_or(0.0),
-                    top_p: parsed.top_p.unwrap_or(1.0),
-                    seed: parsed.seed,
-                    stop: parse_stop_sequences(parsed.stop.as_ref()),
-                    reasoning_effort: 0.0,
-                    image_urls: Vec::new(),
-                    response_format: ResponseFormat::Text,
-                    refusal_guard: true,
-                };
-                if let Err(e) = tx.try_send(QueuedJob {
-                    stream,
-                    params,
-                    protocol: Protocol::OpenAi,
-                    streaming: parsed.stream,
-                }) {
-                    reject_queued_job(e);
-                }
-            }
-            ("POST", "/v1/chat/completions") => {
-                let (params, streaming) = match parse_chat_request::<B>(&req.body) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        write_json_response(
-                            &mut stream,
-                            "400 Bad Request",
-                            &json!({"error": {"message": e, "type": "invalid_request_error"}}).to_string(),
-                        );
-                        continue;
-                    }
-                };
-                if let Err(e) = tx.try_send(QueuedJob {
-                    stream,
-                    params,
-                    protocol: Protocol::OpenAi,
-                    streaming,
-                }) {
-                    reject_queued_job(e);
-                }
-            }
-            ("POST", "/v1/messages" | "/v1/messages/count_tokens") => {
-                let count_only = req.path.ends_with("/count_tokens");
-                let parsed = match anthropic::parse(&req.body, count_only) {
-                    Ok(parsed) => parsed,
-                    Err(error) => {
-                        write_json_response(
-                            &mut stream, "400 Bad Request",
-                            &anthropic::error("invalid_request_error", &error).to_string(),
-                        );
-                        continue;
-                    }
-                };
-                let job = QueuedJob {
-                    stream,
-                    params: parsed.params,
-                    protocol: if count_only { Protocol::CountTokens } else { Protocol::Anthropic },
-                    streaming: parsed.stream,
-                };
-                if let Err(e) = tx.try_send(job) {
-                    reject_queued_job(e);
-                }
-            }
-            _ => {
-                write_json_response(
-                    &mut stream,
-                    "404 Not Found",
-                    r#"{"error":"not found"}"#,
-                );
-            }
-        }
+    let config = Arc::new(config);
+    for stream in connections.into_iter().flatten() {
+        let (model_id, config, tx, metrics) =
+            (model_id.clone(), config.clone(), tx.clone(), metrics.clone());
+        std::thread::spawn(move || handle_connection::<B>(stream, &tx, &metrics, &config, &model_id));
     }
     Ok(())
 }
 
-fn process_job(job: &mut QueuedJob, backend: &mut dyn InferenceBackend, metrics: &ServerMetrics) {
-    if job.protocol == Protocol::CountTokens {
-        let (status, body) = match backend.count_tokens(&job.params) {
-            Ok(input_tokens) => ("200 OK", json!({"input_tokens":input_tokens})),
-            Err(e) => ("400 Bad Request", anthropic::error("invalid_request_error", &e)),
-        };
-        write_json_response(&mut job.stream, status, &body.to_string());
+fn handle_connection<B: BatchInferenceBackend>(
+    mut stream: TcpStream,
+    tx: &mpsc::SyncSender<BatchRequest>,
+    metrics: &Arc<ServerMetrics>,
+    config: &ServeConfig,
+    model_id: &str,
+) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+    let req = match read_http_request(&mut stream) {
+        Ok(r) => r,
+        Err(e) => {
+            write_json_response(
+                &mut stream,
+                "400 Bad Request",
+                &json!({"error": e}).to_string(),
+            );
+            return;
+        }
+    };
+
+    if req.method == "OPTIONS" {
+        write_cors_preflight(&mut stream);
         return;
     }
 
-    let action = if job.params.refusal_guard {
-        refusal_guard::evaluate(&job.params.messages)
-    } else {
-        refusal_guard::Action::Continue
-    };
-    match action {
-        refusal_guard::Action::Continue => {}
-        refusal_guard::Action::Nudge(reminder) => {
-            metrics.record_refusal_guard(false);
-            job.params.messages.push(json!({"role":"system","content":reminder}));
+    if req.path.starts_with("/v1/") && !is_authorized(&req.headers, config.api_key.as_deref()) {
+        let message = "invalid or missing API key";
+        let body = if matches!(req.path.as_str(), "/v1/messages" | "/v1/messages/count_tokens") {
+            anthropic::error("authentication_error", message)
+        } else {
+            json!({"error":{"message":message,"type":"authentication_error"}})
+        };
+        write_json_response(&mut stream, "401 Unauthorized", &body.to_string());
+        return;
+    }
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/health") => {
+            write_json_response(&mut stream, "200 OK", r#"{"status":"ok"}"#);
         }
-        refusal_guard::Action::Stop(text) => {
-            metrics.record_refusal_guard(true);
-            let mut reply = GuardedReply { model: backend.model_id(), text };
-            deliver(job, &mut reply, metrics);
-            return;
+        ("GET", "/metrics") => {
+            write_text_response(&mut stream, "200 OK", metrics::METRICS_CONTENT_TYPE, &metrics.render());
+        }
+        ("GET", "/v1/models") => {
+            let body = json!({
+                "object": "list",
+                "data": [{
+                    "id": model_id,
+                    "object": "model",
+                    "owned_by": "bare"
+                }]
+            })
+            .to_string();
+            write_json_response(&mut stream, "200 OK", &body);
+        }
+        ("POST", "/v1/completions") => {
+            let parsed: CompletionReq = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({"error": e.to_string()}).to_string(),
+                    );
+                    return;
+                }
+            };
+            if let Err(e) = validate_choices(parsed.n, parsed.stream, parsed.temperature.unwrap_or(0.0)) {
+                write_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &e);
+                return;
+            }
+            let params = GenerateParams {
+                prompt: parsed.prompt,
+                messages: Vec::new(),
+                tools: None,
+                tool_choice: None,
+                is_chat: false,
+                max_tokens: parsed.max_tokens,
+                temperature: parsed.temperature.unwrap_or(0.0),
+                top_p: parsed.top_p.unwrap_or(1.0),
+                seed: parsed.seed,
+                stop: parse_stop_sequences(parsed.stop.as_ref()),
+                reasoning_effort: 0.0,
+                image_urls: Vec::new(),
+                response_format: ResponseFormat::Text,
+                refusal_guard: true,
+                choice_index: 0,
+                choice_count: parsed.n,
+                retain_prompt: parsed.stream,
+            };
+            deliver(&mut stream, tx, metrics, model_id, params, Protocol::OpenAi, parsed.stream);
+        }
+        ("POST", "/v1/chat/completions") => {
+            let (params, streaming) = match parse_chat_request::<B>(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({"error": {"message": e, "type": "invalid_request_error"}}).to_string(),
+                    );
+                    return;
+                }
+            };
+            deliver(&mut stream, tx, metrics, model_id, params, Protocol::OpenAi, streaming);
+        }
+        ("POST", "/v1/messages" | "/v1/messages/count_tokens") => {
+            let count_only = req.path.ends_with("/count_tokens");
+            let parsed = match anthropic::parse(&req.body, count_only) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    write_json_response(
+                        &mut stream, "400 Bad Request",
+                        &anthropic::error("invalid_request_error", &error).to_string(),
+                    );
+                    return;
+                }
+            };
+            let protocol = if count_only { Protocol::CountTokens } else { Protocol::Anthropic };
+            deliver(&mut stream, tx, metrics, model_id, parsed.params, protocol, parsed.stream);
+        }
+        _ => {
+            write_json_response(
+                &mut stream,
+                "404 Not Found",
+                r#"{"error":"not found"}"#,
+            );
         }
     }
-    deliver(job, backend, metrics);
 }
 
-struct GuardedReply<'a> {
-    model: &'a str,
-    text: String,
+fn write_openai_error(stream: &mut TcpStream, status: &str, kind: &str, message: &str) {
+    write_json_response(stream, status, &json!({"error":{"type":kind,"message":message}}).to_string());
 }
 
-impl InferenceBackend for GuardedReply<'_> {
-    fn model_id(&self) -> &str {
-        self.model
-    }
-
-    fn generate_stream(
-        &mut self,
-        _params: &GenerateParams,
-        on_event: &mut dyn FnMut(StreamEvent) -> bool,
-    ) -> Result<GenerateStats, String> {
-        if on_event(StreamEvent::Start { prompt_tokens: 0, cached_tokens: 0 }) {
-            on_event(StreamEvent::Content(std::mem::take(&mut self.text)));
+fn deliver(
+    stream: &mut TcpStream,
+    tx: &mpsc::SyncSender<BatchRequest>,
+    metrics: &Arc<ServerMetrics>,
+    model_id: &str,
+    mut params: GenerateParams,
+    protocol: Protocol,
+    streaming: bool,
+) {
+    let count_only = protocol == Protocol::CountTokens;
+    let mut guard_reply = None;
+    if !count_only && params.refusal_guard {
+        match refusal_guard::evaluate(&params.messages) {
+            refusal_guard::Action::Continue => {}
+            refusal_guard::Action::Nudge(reminder) => {
+                metrics.record_refusal_guard(false);
+                params.messages.push(json!({"role":"system","content":reminder}));
+            }
+            refusal_guard::Action::Stop(text) => {
+                metrics.record_refusal_guard(true);
+                guard_reply = Some(text);
+            }
         }
-        Ok(GenerateStats { finish_reason: "stop".into(), ..Default::default() })
     }
-}
-
-fn deliver(job: &mut QueuedJob, backend: &mut dyn InferenceBackend, metrics: &ServerMetrics) {
-    let mut recording = MetricsBackend { inner: backend, metrics };
-    match job.protocol {
-        Protocol::Anthropic => anthropic::generate(&mut job.stream, &mut recording, &job.params, job.streaming),
-        Protocol::OpenAi => handle_generation(
-            &mut job.stream, &mut recording, &job.params, job.params.is_chat, job.streaming,
-        ),
-        Protocol::CountTokens => unreachable!(),
+    let choices = params.choice_count;
+    let (job, connection) = BatchRequest::channel(params, choices, count_only, metrics.clone());
+    let is_chat = job.params.is_chat;
+    let thinking = job.params.reasoning_effort > 0.0;
+    if let Some(text) = guard_reply {
+        for index in 0..choices {
+            job.event(index, StreamEvent::Start { prompt_tokens: 0, cached_tokens: 0 });
+            job.event(index, StreamEvent::Content(text.clone()));
+            job.finish(index, Ok(GenerateStats { finish_reason: "stop".into(), ..Default::default() }));
+        }
+    } else if let Err(e) = tx.try_send(job) {
+        let (status, openai_kind, anthropic_kind, message) = match e {
+            mpsc::TrySendError::Full(_) => ("429 Too Many Requests", "rate_limit_error", "rate_limit_error", "request queue full"),
+            mpsc::TrySendError::Disconnected(_) => ("503 Service Unavailable", "server_error", "api_error", "inference worker unavailable"),
+        };
+        if protocol == Protocol::OpenAi {
+            write_openai_error(stream, status, openai_kind, message);
+        } else {
+            write_json_response(stream, status, &anthropic::error(anthropic_kind, message).to_string());
+        }
+        return;
     }
-}
-
-/// Answers a request the generation queue could not take with 503 instead of dropping it.
-fn reject_queued_job(e: mpsc::TrySendError<QueuedJob>) {
-    let mut job = match e {
-        mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => job,
-    };
-    let body = if job.protocol == Protocol::OpenAi {
-        json!({"error":"request queue full"})
-    } else {
-        anthropic::error("overloaded_error", "request queue full")
-    };
-    write_json_response(&mut job.stream, "503 Service Unavailable", &body.to_string());
+    let rx = &connection.receiver;
+    match protocol {
+        Protocol::Anthropic => anthropic::generate(stream, model_id, thinking, streaming, ResponseEvents { rx }),
+        Protocol::OpenAi => handle_generation(stream, model_id, is_chat, streaming, choices, rx),
+        Protocol::CountTokens => {
+            let Some(ServerChunk::Count(res)) = scheduler::receive(stream, rx) else { return };
+            let (status, body) = match res {
+                Ok(input_tokens) => ("200 OK", json!({"input_tokens":input_tokens})),
+                Err(e) => ("400 Bad Request", anthropic::error("invalid_request_error", &e)),
+            };
+            write_json_response(stream, status, &body.to_string());
+        }
+    }
 }
 
 fn handle_generation(
     stream: &mut TcpStream,
-    backend: &mut dyn InferenceBackend,
-    params: &GenerateParams,
+    model_id: &str,
     is_chat: bool,
     streaming: bool,
+    choices: usize,
+    rx: &mpsc::Receiver<ServerChunk>,
 ) {
-    let model_id = backend.model_id().to_string();
+    static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let ordinal = NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!("{}-{ordinal}", if is_chat { "bare-chat" } else { "bare-cmpl" });
     if streaming {
         let hdr = format!(
             "HTTP/1.1 200 OK\r\n{CORS_HEADERS}Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
@@ -779,11 +783,7 @@ fn handle_generation(
             return;
         }
         let mut aborted = false;
-        let res = backend.generate_stream(params, &mut |ev| {
-            if client_disconnected(stream) {
-                aborted = true;
-                return false;
-            }
+        let res = (ResponseEvents { rx }).choice(stream, |stream, ev| {
             let payload = if is_chat {
                 let delta = match ev {
                     StreamEvent::Start { .. } => return true,
@@ -804,7 +804,7 @@ fn handle_generation(
                     }),
                 };
                 json!({
-                    "id": "bare-chat-1",
+                    "id": id,
                     "object": "chat.completion.chunk",
                     "model": model_id,
                     "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
@@ -819,7 +819,7 @@ fn handle_generation(
                     return true;
                 }
                 json!({
-                    "id": "bare-cmpl-1",
+                    "id": id,
                     "object": "text_completion",
                     "model": model_id,
                     "choices": [{"index": 0, "text": txt, "finish_reason": null}]
@@ -846,18 +846,17 @@ fn handle_generation(
                     s.completion_tokens,
                     s.cached_tokens,
                 ),
-                Err(e) if params.response_format.is_structured() => {
+                Err(e) => {
                     let payload = json!({"error": {"message": e, "type": "server_error"}}).to_string();
                     let _ = stream.write_all(format_sse_data(&payload).as_bytes());
                     let _ = stream.write_all(format_sse_data("[DONE]").as_bytes());
                     let _ = stream.flush();
                     return;
                 }
-                Err(_) => (String::from("stop"), 0, 0, 0),
             };
             if is_chat {
                 let end_payload = json!({
-                    "id": "bare-chat-1",
+                    "id": id,
                     "object": "chat.completion.chunk",
                     "model": model_id,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
@@ -876,94 +875,74 @@ fn handle_generation(
             let _ = stream.flush();
         }
     } else {
-        let mut full_text = String::new();
-        let mut full_reasoning = String::new();
-        let mut tool_calls: Vec<Value> = Vec::new();
-        match backend.generate_stream(params, &mut |ev| {
-            if client_disconnected(stream) {
-                return false;
-            }
-            match ev {
-                StreamEvent::Start { .. } => {}
-                StreamEvent::Reasoning(r) => full_reasoning.push_str(&r),
-                StreamEvent::Content(c) => full_text.push_str(&c),
-                StreamEvent::ToolCall {
-                    id,
-                    name,
-                    arguments,
-                    ..
-                } => tool_calls.push(json!({
-                    "id": id,
-                    "type": "function",
-                    "function": {"name": name, "arguments": arguments}
-                })),
-            }
-            true
-        }) {
-            Ok(stats) => {
-                let finish = if !stats.finish_reason.is_empty() {
-                    stats.finish_reason
-                } else if !tool_calls.is_empty() {
-                    String::from("tool_calls")
-                } else {
-                    String::from("stop")
-                };
-                let body = if is_chat {
-                    let mut msg = json!({
-                        "role": "assistant",
-                        "content": if full_text.is_empty() && !tool_calls.is_empty() { Value::Null } else { Value::String(full_text) }
-                    });
-                    if !full_reasoning.is_empty() {
-                        msg["reasoning_content"] = Value::String(full_reasoning);
-                    }
-                    if !tool_calls.is_empty() {
-                        msg["tool_calls"] = Value::Array(tool_calls);
-                    }
-                    json!({
-                        "id": "bare-chat-1",
-                        "object": "chat.completion",
-                        "model": model_id,
-                        "choices": [{
-                            "index": 0,
-                            "message": msg,
-                            "finish_reason": finish
-                        }],
-                        "usage": {
-                            "prompt_tokens": stats.prompt_tokens,
-                            "prompt_tokens_details": {"cached_tokens": stats.cached_tokens},
-                            "completion_tokens": stats.completion_tokens,
-                            "total_tokens": stats.prompt_tokens + stats.completion_tokens
+        #[derive(Default)]
+        struct Choice {
+            text: String,
+            reasoning: String,
+            calls: Vec<Value>,
+            finish: String,
+        }
+        let mut output: Vec<Choice> = (0..choices).map(|_| Choice::default()).collect();
+        let (mut prompt, mut completion, mut cached, mut finished) = (0, 0, 0, 0);
+        while finished < choices {
+            match scheduler::receive(stream, rx) {
+                Some(ServerChunk::Event(index, event)) if index < choices => {
+                    let choice = &mut output[index];
+                    match event {
+                        StreamEvent::Start { .. } => {}
+                        StreamEvent::Reasoning(r) => choice.reasoning.push_str(&r),
+                        StreamEvent::Content(c) => choice.text.push_str(&c),
+                        StreamEvent::ToolCall { id, name, arguments, .. } => {
+                            choice.calls.push(json!({"id":id,"type":"function",
+                                "function":{"name":name,"arguments":arguments}}));
                         }
-                    })
-                    .to_string()
-                } else {
-                    json!({
-                        "id": "bare-cmpl-1",
-                        "object": "text_completion",
-                        "model": model_id,
-                        "choices": [{
-                            "index": 0,
-                            "text": full_text,
-                            "finish_reason": finish
-                        }],
-                        "usage": {
-                            "prompt_tokens": stats.prompt_tokens,
-                            "completion_tokens": stats.completion_tokens,
-                            "total_tokens": stats.prompt_tokens + stats.completion_tokens
-                        }
-                    })
-                    .to_string()
-                };
-                write_json_response(stream, "200 OK", &body);
-            }
-            Err(e) => {
-                write_json_response(
-                    stream,
-                    "500 Internal Server Error",
-                    &json!({"error": e}).to_string(),
-                );
+                    }
+                }
+                Some(ServerChunk::Finished(index, Ok(stats))) if index < choices && output[index].finish.is_empty() => {
+                    let choice = &mut output[index];
+                    choice.finish = if !stats.finish_reason.is_empty() {
+                        stats.finish_reason
+                    } else if !choice.calls.is_empty() {
+                        "tool_calls".into()
+                    } else {
+                        "stop".into()
+                    };
+                    prompt += stats.prompt_tokens;
+                    cached += stats.cached_tokens;
+                    completion += stats.completion_tokens;
+                    finished += 1;
+                }
+                Some(ServerChunk::Finished(_, Err(e))) => {
+                    write_openai_error(stream, "500 Internal Server Error", "server_error", &e);
+                    return;
+                }
+                _ => {
+                    if !client_disconnected(stream) {
+                        write_openai_error(stream, "500 Internal Server Error", "server_error", "incomplete inference response");
+                    }
+                    return;
+                }
             }
         }
+        let output: Vec<_> = output.into_iter().enumerate().map(|(index, c)| {
+            if !is_chat {
+                return json!({"index":index,"text":c.text,"finish_reason":c.finish});
+            }
+            let content = if c.text.is_empty() && !c.calls.is_empty() { Value::Null } else { Value::String(c.text) };
+            let mut msg = json!({"role":"assistant","content":content});
+            if !c.reasoning.is_empty() {
+                msg["reasoning_content"] = json!(c.reasoning);
+            }
+            if !c.calls.is_empty() {
+                msg["tool_calls"] = json!(c.calls);
+            }
+            json!({"index":index,"message":msg,"finish_reason":c.finish})
+        }).collect();
+        let body = json!({"id":id,"object":if is_chat { "chat.completion" } else { "text_completion" },
+            "model":model_id,"choices":output,"usage":{"prompt_tokens":prompt,
+            "prompt_tokens_details":{"cached_tokens":cached},
+            "completion_tokens":completion,"total_tokens":prompt+completion}});
+        write_json_response(stream, "200 OK", &body.to_string());
     }
 }
 
@@ -1122,17 +1101,10 @@ mod tests {
         client
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
-        let (mut socket, _) = listener.accept().unwrap();
-        let (params, stream) =
-            parse_chat_request::<StructuredFixture>(body.to_string().as_bytes()).unwrap();
-        handle_generation(
-            &mut socket,
-            &mut StructuredFixture { fail },
-            &params,
-            true,
-            stream,
-        );
-        drop(socket);
+        let (socket, _) = listener.accept().unwrap();
+        let body = body.to_string();
+        write!(client, "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        serve_connections([Ok(socket)], StructuredFixture { fail }, ServeConfig::default()).unwrap();
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         response

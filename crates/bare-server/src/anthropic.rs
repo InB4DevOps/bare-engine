@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{GenerateParams, GenerateStats, InferenceBackend, ResponseFormat, StreamEvent};
+use crate::{GenerateParams, GenerateStats, ResponseFormat, StreamEvent};
 
 #[derive(Deserialize)]
 struct Request {
@@ -285,6 +285,9 @@ pub(crate) fn parse(body: &[u8], count_only: bool) -> Result<Parsed, String> {
             image_urls,
             response_format: ResponseFormat::Text,
             refusal_guard: req.refusal_guard,
+            choice_index: 0,
+            choice_count: 1,
+            retain_prompt: req.stream,
         },
         stream: req.stream,
     })
@@ -411,21 +414,18 @@ fn block_stop(stream: &mut TcpStream, index: usize) -> bool {
 
 pub(crate) fn generate(
     stream: &mut TcpStream,
-    backend: &mut dyn InferenceBackend,
-    params: &GenerateParams,
+    model: &str,
+    thinking: bool,
     streaming: bool,
+    events: crate::scheduler::ResponseEvents<'_>,
 ) {
     static NEXT_MESSAGE: AtomicU64 = AtomicU64::new(1);
     let id = format!("msg_{:016x}", NEXT_MESSAGE.fetch_add(1, Ordering::Relaxed));
-    let model = backend.model_id().to_owned();
     if !streaming {
         let mut blocks: Vec<Block> = Vec::new();
         let mut tools = false;
-        match backend.generate_stream(params, &mut |ev| {
-            if crate::client_disconnected(stream) {
-                return false;
-            }
-            if let Some(block) = Block::from_event(ev, &id, params.reasoning_effort > 0.0) {
+        match events.choice(stream, |_, ev| {
+            if let Some(block) = Block::from_event(ev, &id, thinking) {
                 tools |= block.kind == Kind::Tool;
                 if let Some(last) = blocks
                     .last_mut()
@@ -441,7 +441,7 @@ pub(crate) fn generate(
             Ok(stats) => {
                 let body = message(
                     &id,
-                    &model,
+                    model,
                     blocks.iter().map(|b| b.content(true)).collect(),
                     Some(stop_reason(&stats, tools)),
                     usage(
@@ -474,7 +474,7 @@ pub(crate) fn generate(
         send_event(
             s,
             "message_start",
-            json!({"type":"message_start","message":message(&id,&model,vec![],None,usage(input,0,cached))}),
+            json!({"type":"message_start","message":message(&id,model,vec![],None,usage(input,0,cached))}),
         )
     };
     let mut started = false;
@@ -482,15 +482,14 @@ pub(crate) fn generate(
     let mut open: Option<Kind> = None;
     let mut index = 0;
     let mut tools = false;
-    let res = backend.generate_stream(params, &mut |ev| {
+    let res = events.choice(stream, |stream, ev| {
         let write = || {
-            if crate::client_disconnected(stream) { return false; }
             if let StreamEvent::Start { prompt_tokens, cached_tokens } = ev {
                 if started { return true; }
                 started = true;
                 return start(stream, prompt_tokens, cached_tokens);
             }
-            let Some(block) = Block::from_event(ev, &id, params.reasoning_effort > 0.0) else { return true };
+            let Some(block) = Block::from_event(ev, &id, thinking) else { return true };
             if !started {
                 started = true;
                 if !start(stream, 0, 0) { return false; }
@@ -541,7 +540,7 @@ pub(crate) fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{serve_connections, ServeConfig};
+    use crate::{serve_connections, InferenceBackend, ServeConfig};
     use std::io::Read;
     use std::net::TcpListener;
 

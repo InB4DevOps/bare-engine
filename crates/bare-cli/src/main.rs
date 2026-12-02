@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bare_cuda::{CudaContext, CudaDevice, DeviceBuffer};
+use bare_model::prefix_cache::{ssd_cache::SsdCacheConfig, SSD_LIMIT_FILE};
 use bare_model::structured::{Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::tokenizer::{
-    TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_END_SAMPLING, TOK_MSG_MODEL,
+    history_before_last_input, render_chat_history, strict_token_prefix, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_END_SAMPLING, TOK_MSG_MODEL,
 };
 use bare_model::{
     find_stop_suffix, format_chat_prompt, generate_speculative_sampled_stream,
@@ -35,7 +36,7 @@ fn print_help() {
     println!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate Inkling-2-Mini + DSpark + tokenizer\n    run      Run greedy inference on Inkling-2-Mini\n    bench    Run inference benchmark (Phase 1B/1C)\n    serve    Start OpenAI-compatible HTTP server (Phase 1C)\n\n\
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate Inkling-2-Mini + DSpark + tokenizer\n    run      Run greedy inference on Inkling-2-Mini\n    bench    Run inference benchmark (Phase 1B/1C)\n    serve    Start OpenAI- and Anthropic-compatible HTTP server\n    cache    Inspect or clear SSD prefix cache files\n\nSERVE SSD OPTIONS:\n    --ssd-cache-dir <path>\n    --ssd-cache-gb <float> (default 32.0 GiB)\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version"
     );
 }
@@ -962,6 +963,7 @@ fn decode_structured<E: BareModelEngine>(
 }
 
 struct BareBackend {
+    prefix: PrefixCache,
     vision: Option<VisionEngine>,
     dspark: Option<SpecDrafter>,
     engine: InklingEngine,
@@ -970,7 +972,6 @@ struct BareBackend {
     model_dir: PathBuf,
     guard: MemoryGuard,
     draft_steps: usize,
-    prefix: PrefixCache,
     structured_vocab: std::sync::OnceLock<Result<TokenVocabulary, String>>,
 }
 
@@ -991,6 +992,29 @@ fn inkling_request_tokens(tokenizer: &BareTokenizer, params: &GenerateParams) ->
         ids.push(TOK_CONTENT_TEXT);
     }
     Ok(ids)
+}
+
+fn inkling_message_boundary(
+    tokenizer: &BareTokenizer, params: &GenerateParams, prompt: &[u32],
+) -> Result<Option<usize>, String> {
+    let Some(history) = history_before_last_input(&params.messages) else { return Ok(None) };
+    let rendered = render_chat_history(
+        history, params.tools.as_deref(), params.tool_choice.as_ref(), params.reasoning_effort,
+    )?;
+    Ok(strict_token_prefix(prompt, &tokenizer.encode(&rendered, false)?))
+}
+
+fn prefill_inkling_prefix(
+    engine: &mut InklingEngine, drafter: &mut Option<SpecDrafter>, tokens: &[u32],
+    visual_spans: &[(usize, u64, usize)],
+) -> Result<(), String> {
+    engine.prefill_chunked(tokens, visual_spans, |engine, pos, taps, count| {
+        if let Some(drafter) = drafter.as_mut() {
+            drafter.commit_context(engine, taps, pos, count)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
 }
 
 fn expand_request_images<T>(
@@ -1061,9 +1085,19 @@ impl InferenceBackend for BareBackend {
         let vis_spans: Vec<_> = images.iter().map(|(pos, data, count)| (*pos, data.as_device_ptr(), *count)).collect();
         let prompt_tokens = prompt_ids.len();
 
-        let pick = self
-            .prefix
-            .prepare(&mut self.engine, self.dspark.as_mut(), &prompt_ids, !vis_spans.is_empty())?;
+        let visual = !vis_spans.is_empty();
+        let mut pick = if params.choice_index > 0 {
+            let reuse = self.prefix.restore_prompt(&mut self.engine, self.dspark.as_ref(), &prompt_ids, visual)?
+                .unwrap_or(0);
+            if reuse == 0 {
+                self.engine.reset_caches()?;
+            }
+            bare_model::PrefixPick {
+                reuse, restored_slot: None, evicted_slot: None, ssd_restored: false, ssd_spilled: false,
+            }
+        } else {
+            self.prefix.prepare(&mut self.engine, self.dspark.as_mut(), &prompt_ids, visual)?
+        };
         let reuse = pick.reuse;
         if reuse > 0 {
             match pick.restored_slot {
@@ -1073,8 +1107,6 @@ impl InferenceBackend for BareBackend {
         } else if let Some(i) = pick.evicted_slot {
             eprintln!("[prefix-cache] miss: stored previous conversation in slot {i}");
         }
-        let active_prompt = &prompt_ids[reuse..];
-
         let sampling = SamplingParams {
             temperature: params.temperature,
             top_p: params.top_p,
@@ -1083,8 +1115,39 @@ impl InferenceBackend for BareBackend {
         };
 
         if !on_event(StreamEvent::Start { prompt_tokens, cached_tokens: reuse }) {
-            return Ok(GenerateStats { prompt_tokens, cached_tokens: reuse, ..Default::default() });
+            return Ok(GenerateStats { prompt_tokens, cached_tokens: reuse, ssd_spilled: pick.ssd_spilled, ssd_restored: pick.ssd_restored, ..Default::default() });
         }
+
+        let mut prefilled = reuse;
+        if !visual && params.choice_index == 0 && self.prefix.ssd_tier().is_some() {
+            if let Some(boundary) = inkling_message_boundary(&self.tokenizer, params, &prompt_ids)? {
+                if boundary >= prefilled && self.prefix.needs_checkpoint(&prompt_ids[..boundary]) {
+                    if prefilled < boundary {
+                        prefill_inkling_prefix(&mut self.engine, &mut self.dspark, &prompt_ids[prefilled..boundary], &[])?;
+                        prefilled = boundary;
+                    }
+                    pick.ssd_spilled |= self.prefix.checkpoint_prefix(&self.engine, self.dspark.as_ref());
+                }
+            }
+        }
+        let checkpoint = prompt_tokens.saturating_sub(1);
+        let save_prompt = params.choice_count > 1
+            || (!visual && params.retain_prompt && self.prefix.retains_prefixes());
+        if params.choice_index == 0 && save_prompt && checkpoint > 0 {
+            if checkpoint > prefilled {
+                prefill_inkling_prefix(
+                    &mut self.engine, &mut self.dspark, &prompt_ids[prefilled..checkpoint], &vis_spans,
+                )?;
+                prefilled = checkpoint;
+            }
+            let visual_tokens = visual.then_some(&prompt_ids[..checkpoint]);
+            if let Err(e) = self.prefix.save_prompt(&self.engine, self.dspark.as_ref(), visual_tokens) {
+                if params.choice_count > 1 { return Err(e); }
+                eprintln!("[prefix-cache] could not save prompt for retry: {e}");
+            }
+        }
+        let active_prompt = &prompt_ids[prefilled..];
+        let active_visual = if prefilled > 0 { &[][..] } else { &vis_spans[..] };
 
         if let Some(schema) = response_schema(&params.response_format)? {
             let vocabulary = self
@@ -1109,7 +1172,7 @@ impl InferenceBackend for BareBackend {
             let result = if let Some(drafter) = self.dspark.as_mut() {
                 let mut ttft_ms = None;
                 generate_speculative_structured_stream(
-                    &mut self.engine, drafter, active_prompt, &prompt_ids, &vis_spans,
+                    &mut self.engine, drafter, active_prompt, &prompt_ids, active_visual,
                     params.max_tokens, self.draft_steps, &sampling, &mut sampler,
                     &mut |event| {
                         let event = match event {
@@ -1123,6 +1186,8 @@ impl InferenceBackend for BareBackend {
                 ).map(|generated| GenerateStats {
                     prompt_tokens,
                     cached_tokens: reuse,
+                    ssd_spilled: pick.ssd_spilled,
+                    ssd_restored: pick.ssd_restored,
                     completion_tokens: generated.completion_tokens,
                     finish_reason: if generated.stopped { "stop" } else { "length" }.into(),
                     ttft_ms,
@@ -1133,7 +1198,7 @@ impl InferenceBackend for BareBackend {
                 })
             } else {
                 (|| {
-                    self.engine.prefill_chunked(active_prompt, &vis_spans, |_, _, _, _| Ok(()))?;
+                    self.engine.prefill_chunked(active_prompt, active_visual, |_, _, _, _| Ok(()))?;
                     let logits = self.engine.prefill_logits().to_vec();
                     decode_structured(
                         &mut self.engine,
@@ -1142,7 +1207,7 @@ impl InferenceBackend for BareBackend {
                             // Use the same target arithmetic as speculative verification.
                             engine.verify_block_argmax(&[token])?;
                             engine.commit_verified(1)?;
-                            engine.record_committed_tokens(&[token], !vis_spans.is_empty());
+                            engine.record_committed_tokens(&[token], visual);
                             Ok(engine.logits_row_slice(0))
                         },
                         &mut sampler,
@@ -1152,6 +1217,8 @@ impl InferenceBackend for BareBackend {
                         on_event,
                     ).map(|mut stats| {
                             stats.cached_tokens = reuse;
+                            stats.ssd_spilled = pick.ssd_spilled;
+                            stats.ssd_restored = pick.ssd_restored;
                             stats.prefix_cache_hit = Some(reuse > 0);
                             stats
                         })
@@ -1229,7 +1296,7 @@ impl InferenceBackend for BareBackend {
         let (completion_tokens, decode_tok_s, accept_rate_pct, mean_k) = if let Some(dspark) = self.dspark.as_mut() {
             let gen = if sampling.is_greedy() {
                 generate_speculative_with_lookup_history(
-                    &mut self.engine, dspark, active_prompt, &prompt_ids, &vis_spans,
+                    &mut self.engine, dspark, active_prompt, &prompt_ids, active_visual,
                     params.max_tokens, self.draft_steps, &mut handle_toks,
                 )?
             } else {
@@ -1237,7 +1304,7 @@ impl InferenceBackend for BareBackend {
                     &mut self.engine,
                     dspark,
                     active_prompt,
-                    &vis_spans,
+                    active_visual,
                     params.max_tokens,
                     self.draft_steps,
                     &sampling,
@@ -1254,7 +1321,7 @@ impl InferenceBackend for BareBackend {
         } else {
             let gen = self.engine.generate_sampled_multimodal_stream(
                 active_prompt,
-                &vis_spans,
+                active_visual,
                 params.max_tokens,
                 &sampling,
                 &mut handle_toks,
@@ -1273,6 +1340,8 @@ impl InferenceBackend for BareBackend {
         Ok(GenerateStats {
             prompt_tokens,
             cached_tokens: reuse,
+            ssd_spilled: pick.ssd_spilled,
+            ssd_restored: pick.ssd_restored,
             completion_tokens,
             finish_reason,
             ttft_ms,
@@ -1314,9 +1383,10 @@ impl InferenceBackend for QwenServingBackend {
     ) -> Result<GenerateStats, String> {
         let t_request = Instant::now();
         let prompt = qwen_cli::request_tokens(&self.q, params)?;
-        let reuse = qwen_cli::prepare_prefix(&mut self.prefix, &mut self.q.engine, &prompt)?;
+        let (pick, prefilled) = qwen_cli::prepare_prefix(&mut self.prefix, &mut self.q, &prompt, params)?;
+        let reuse = pick.reuse;
         if !on_event(StreamEvent::Start { prompt_tokens: prompt.len(), cached_tokens: reuse }) {
-            return Ok(GenerateStats { prompt_tokens: prompt.len(), cached_tokens: reuse, ..Default::default() });
+            return Ok(GenerateStats { prompt_tokens: prompt.len(), cached_tokens: reuse, ssd_spilled: pick.ssd_spilled, ssd_restored: pick.ssd_restored, ..Default::default() });
         }
 
         let mut in_think = params.is_chat && params.reasoning_effort > 0.0;
@@ -1338,7 +1408,7 @@ impl InferenceBackend for QwenServingBackend {
                 &self.stop_ids,
                 params.seed,
             );
-            self.q.engine.prefill(&prompt[reuse..])?;
+            self.q.engine.prefill(&prompt[prefilled..])?;
             let mut stats = decode_structured(
                 &mut self.q.engine,
                 None,
@@ -1353,6 +1423,8 @@ impl InferenceBackend for QwenServingBackend {
                 on_event,
             )?;
             stats.cached_tokens = reuse;
+            stats.ssd_spilled = pick.ssd_spilled;
+            stats.ssd_restored = pick.ssd_restored;
             stats.prefix_cache_hit = Some(reuse > 0);
             return Ok(stats);
         }
@@ -1373,7 +1445,7 @@ impl InferenceBackend for QwenServingBackend {
         let tokenizer = &self.q.tokenizer;
         let generated = bare_model::generate_stream(
             &mut self.q.engine,
-            &prompt[reuse..],
+            &prompt[prefilled..],
             params.max_tokens,
             &sampling,
             &mut |tokens| {
@@ -1450,6 +1522,8 @@ impl InferenceBackend for QwenServingBackend {
         Ok(GenerateStats {
             prompt_tokens: prompt.len(),
             cached_tokens: reuse,
+            ssd_spilled: pick.ssd_spilled,
+            ssd_restored: pick.ssd_restored,
             completion_tokens,
             finish_reason: finish.into(),
             ttft_ms,
@@ -1467,15 +1541,16 @@ fn run_qwen_serve(
     model_id: String,
     config: ServeConfig,
     prefix_slots: Option<usize>,
+    ssd: Option<SsdCacheConfig>,
 ) -> Result<(), String> {
     let vocabulary = match TokenVocabulary::from_dir(dir) {
         Ok(vocabulary) => vocabulary,
         Err(e) => {
             eprintln!("structured output unavailable for this tokenizer: {e}");
-            return qwen_cli::run_serve(dir, opts, bind, model_id, config, prefix_slots);
+            return qwen_cli::run_serve(dir, opts, bind, model_id, config, prefix_slots, ssd);
         }
     };
-    let (q, prefix, total) = qwen_cli::load_for_serve(dir, opts, prefix_slots)?;
+    let (q, prefix, total) = qwen_cli::load_for_serve(dir, opts, prefix_slots, ssd)?;
     let single = |text: &str| {
         let ids = q.tokenizer.encode(text, false).ok()?;
         (ids.len() == 1).then(|| ids[0])
@@ -1509,6 +1584,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut port: u64 = 8080;
     let mut max_seq_len: Option<usize> = None;
     let mut prefix_slots: Option<usize> = None;
+    let mut ssd_dir = None;
+    let mut ssd_bytes = None;
     let mut exact_prefill = false;
     let mut fp8_dense = false;
     let mut draft_steps: usize = DRAFT_STEPS_AUTO;
@@ -1543,6 +1620,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     Some(parse_u64_flag(args, &mut i, "--prefix-slots")? as usize)
                 };
             }
+            "--ssd-cache-dir" => {
+                ssd_dir = Some(PathBuf::from(parse_str_flag(args, &mut i, "--ssd-cache-dir")?));
+            }
+            "--ssd-cache-gb" => {
+                ssd_bytes = Some(parse_ssd_gib(&parse_str_flag(args, &mut i, "--ssd-cache-gb")?)?);
+            }
             "--api-key" => api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
             "--max-queue" => max_queue = parse_u64_flag(args, &mut i, "--max-queue")? as usize,
             "--max-mem-gb" => {
@@ -1552,8 +1635,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 0.0.0.0] [--port 8080] [--spec] [--draft-steps auto|1..=7] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--api-key <key>] [--max-queue 32]"
+                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 0.0.0.0] [--port 8080] [--spec] [--draft-steps auto|1..=7] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--max-queue 32]"
                 );
+                println!("SSD capacity defaults to 32.0 GiB. Flags override BARE_SSD_CACHE_DIR and BARE_SSD_CACHE_GB.");
                 return Ok(());
             }
             other if !other.starts_with('-') && model_dir.is_none() => {
@@ -1564,6 +1648,13 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    let ssd = if ssd_dir.is_some() || ssd_bytes.is_some() {
+        let dir = ssd_dir.or_else(ssd_dir_from_env).filter(|p| !p.as_os_str().is_empty())
+            .ok_or("--ssd-cache-gb requires --ssd-cache-dir or BARE_SSD_CACHE_DIR")?;
+        Some(SsdCacheConfig::new(dir, ssd_bytes.unwrap_or_else(ssd_budget_from_env)))
+    } else {
+        None
+    };
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
@@ -1572,7 +1663,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         let model_id = model_spec.to_string_lossy().trim_end_matches('/').to_string();
         return run_qwen_serve(
             &dir, opts, &format!("{host}:{port}"), model_id, ServeConfig { api_key, max_queue },
-            prefix_slots,
+            prefix_slots, ssd,
         );
     }
     let t_load = Instant::now();
@@ -1633,7 +1724,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         None
     };
 
-    let prefix = PrefixCache::new(prefix_slots, &engine, dspark.as_ref(), &guard)?;
+    let prefix = PrefixCache::new_with_ssd_config(prefix_slots, &engine, dspark.as_ref(), &guard, ssd)?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let bind_addr = format!("{host}:{port}");
     println!(
@@ -1655,6 +1746,128 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         structured_vocab: std::sync::OnceLock::new(),
     };
     serve_http_with_config(&bind_addr, backend, ServeConfig { api_key, max_queue })
+}
+
+fn parse_ssd_gib(value: &str) -> Result<u64, String> {
+    let bytes = value.parse::<f64>().unwrap_or(f64::NAN) * GIB as f64;
+    if !(1.0..u64::MAX as f64).contains(&bytes) {
+        return Err(format!("--ssd-cache-gb requires a positive finite GiB value, got {value}"));
+    }
+    Ok(bytes as u64)
+}
+
+fn ssd_dir_from_env() -> Option<PathBuf> {
+    env::var_os("BARE_SSD_CACHE_DIR").filter(|p| !p.is_empty()).map(PathBuf::from)
+}
+
+fn ssd_budget_from_env() -> u64 {
+    env::var("BARE_SSD_CACHE_GB").ok()
+        .and_then(|value| parse_ssd_gib(value.trim()).ok())
+        .unwrap_or(32 * GIB)
+}
+
+const SSD_MAGIC: &[u8; 8] = b"BARESSD1";
+
+// ssd_cache's v1 header starts with a fixed 96-byte record followed by u32
+// token ids. The payload itself is checked when the engine restores an entry.
+fn ssd_header_tokens(reader: &mut impl std::io::Read, file_bytes: u64) -> Result<u64, String> {
+    use bare_model::prefix_cache::ssd_cache::checksum;
+
+    let mut header = [0u8; 96];
+    reader.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let u32_at = |i| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
+    let u64_at = |i| u64::from_le_bytes(header[i..i + 8].try_into().unwrap());
+    if &header[..8] != SSD_MAGIC || u32_at(8) != 1 || checksum(&header[..80]) != u64_at(80) {
+        return Err("invalid v1 header".into());
+    }
+    let tokens = u64_at(48);
+    let header_len = u64::from(u32_at(12));
+    let aligned = |n: u64| n.checked_add(4095).map(|n| n & !4095);
+    let total = aligned(header_len).and_then(|h| aligned(u64_at(56)).and_then(|p| h.checked_add(p)));
+    if tokens == 0 || tokens != u64_at(40)
+        || tokens.checked_mul(4).and_then(|n| n.checked_add(96)) != Some(header_len)
+        || total != Some(file_bytes) || header_len > 8 * MIB
+    {
+        return Err("invalid header lengths".into());
+    }
+    let mut token_bytes = vec![0u8; header_len as usize - 96];
+    reader.read_exact(&mut token_bytes).map_err(|e| e.to_string())?;
+    if checksum(&token_bytes) != u64_at(72) {
+        return Err("invalid token checksum".into());
+    }
+    Ok(tokens)
+}
+
+fn cache_command(args: &[String], out: &mut impl std::io::Write) -> Result<(), String> {
+    use std::io::Read;
+    let usage = "USAGE: bare cache <status|clear> [--dir <path>]";
+    let action = match args.first().map(String::as_str) {
+        Some("status") => "status",
+        Some("clear") => "clear",
+        Some("--help" | "-h") => {
+            writeln!(out, "{usage}").map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        _ => return Err(usage.into()),
+    };
+    let dir = match &args[1..] {
+        [] => ssd_dir_from_env().ok_or("set BARE_SSD_CACHE_DIR or supply --dir")?,
+        [flag, dir] if flag == "--dir" && !dir.is_empty() => PathBuf::from(dir),
+        _ => return Err(usage.into()),
+    };
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && action == "status" => Vec::new(),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    let mut entries = entries;
+    entries.sort_by_key(|entry| entry.file_name());
+    let (mut count, mut invalid, mut bytes, mut tokens) = (0u64, 0u64, 0u64, 0u64);
+    for entry in entries {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("bssd")
+            || !entry.file_type().map_err(|e| e.to_string())?.is_file()
+        {
+            continue;
+        }
+        let mut file = fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if action == "clear" {
+            let mut magic = [0u8; 8];
+            if file.read_exact(&mut magic).is_ok() && &magic == SSD_MAGIC {
+                fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                count += 1;
+                bytes += meta.len();
+            }
+            continue;
+        }
+        bytes += meta.len();
+        let result = ssd_header_tokens(&mut file, meta.len());
+        if let Ok(n) = result {
+            tokens += n;
+            count += 1;
+        } else {
+            invalid += 1;
+        }
+        let age = meta.modified().ok().and_then(|time| time.elapsed().ok())
+            .map_or_else(|| "unknown".into(), |age| format!("{}s", age.as_secs()));
+        let detail = match result {
+            Ok(n) => format!("{n} tokens"),
+            Err(e) => format!("invalid ({e})"),
+        };
+        writeln!(out, "{}  {detail}  {} bytes  age {age}", entry.file_name().to_string_lossy(), meta.len())
+            .map_err(|e| e.to_string())?;
+    }
+    if action == "clear" {
+        writeln!(out, "Cleared {count} entries, freed {bytes} bytes").map_err(|e| e.to_string())?;
+    } else {
+        let cap = fs::read_to_string(dir.join(SSD_LIMIT_FILE)).ok()
+            .and_then(|text| text.trim().parse::<u64>().ok()).filter(|&n| n > 0)
+            .unwrap_or_else(ssd_budget_from_env);
+        writeln!(out, "{count} entries, {invalid} invalid, {tokens} tokens, {bytes} bytes ({:.3} / {:.3} GiB)",
+            bytes as f64 / GIB as f64, cap as f64 / GIB as f64).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -1701,6 +1914,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        "cache" => match cache_command(&args[1..], &mut std::io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         "serve" => match run_serve(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -1713,5 +1933,60 @@ fn main() -> ExitCode {
             print_help();
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use bare_model::prefix_cache::ssd_cache::checksum;
+
+    #[test]
+    fn status_and_clear_validate_and_scope_ssd_files() {
+        let dir = env::temp_dir().join(format!("bare-cache-cli-{}-{:?}", std::process::id(), std::thread::current().id()));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let mut file = vec![0u8; 8192];
+        file[..8].copy_from_slice(SSD_MAGIC);
+        file[8..12].copy_from_slice(&1u32.to_le_bytes());
+        file[12..16].copy_from_slice(&104u32.to_le_bytes());
+        file[40..48].copy_from_slice(&2u64.to_le_bytes());
+        file[48..56].copy_from_slice(&2u64.to_le_bytes());
+        file[56..64].copy_from_slice(&64u64.to_le_bytes());
+        file[96..104].copy_from_slice(&0x1020304u64.to_le_bytes());
+        let token_sum = checksum(&file[96..104]);
+        file[72..80].copy_from_slice(&token_sum.to_le_bytes());
+        let header_sum = checksum(&file[..80]);
+        file[80..88].copy_from_slice(&header_sum.to_le_bytes());
+        fs::write(dir.join("valid.bssd"), &file).unwrap();
+        file[96] ^= 1;
+        fs::write(dir.join("corrupt.bssd"), &file).unwrap();
+        fs::write(dir.join("unrelated.bssd"), b"not a cache").unwrap();
+        fs::write(dir.join("live.bssd.tmp"), &file).unwrap();
+        fs::write(dir.join(SSD_LIMIT_FILE), (3 * GIB).to_string()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("valid.bssd"), dir.join("symlink.bssd")).unwrap();
+
+        let run = |action: &str| {
+            let mut output = Vec::new();
+            cache_command(&[action.into(), "--dir".into(), dir.to_string_lossy().into()], &mut output).unwrap();
+            String::from_utf8(output).unwrap()
+        };
+        let status = run("status");
+        assert!(status.contains("valid.bssd  2 tokens  8192 bytes  age"));
+        assert!(status.contains("corrupt.bssd  invalid") && !status.contains("symlink"));
+        assert!(status.contains("1 entries, 2 invalid, 2 tokens"));
+        assert!(status.contains("/ 3.000 GiB"));
+        assert_eq!(run("clear"), "Cleared 2 entries, freed 16384 bytes\n");
+        assert!(dir.join("live.bssd.tmp").exists() && dir.join("unrelated.bssd").exists());
+        #[cfg(unix)]
+        assert!(fs::symlink_metadata(dir.join("symlink.bssd")).unwrap().file_type().is_symlink());
+        assert!(run("status").contains("0 entries, 1 invalid, 0 tokens"));
+        assert_eq!(parse_ssd_gib("1.25").unwrap(), GIB + GIB / 4);
+        assert!(parse_ssd_gib("NaN").is_err() && parse_ssd_gib("-1").is_err());
     }
 }

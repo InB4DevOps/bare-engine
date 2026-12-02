@@ -151,6 +151,26 @@ pub fn render_chat_prompt(
     tool_choice: Option<&Value>,
     reasoning_effort: f32,
 ) -> Result<String, String> {
+    render_inkling(messages, tools, tool_choice, reasoning_effort, true)
+}
+
+/// Renders the committed history without the next assistant's generation marker.
+pub fn render_chat_history(
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    tool_choice: Option<&Value>,
+    reasoning_effort: f32,
+) -> Result<String, String> {
+    render_inkling(messages, tools, tool_choice, reasoning_effort, false)
+}
+
+fn render_inkling(
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    tool_choice: Option<&Value>,
+    reasoning_effort: f32,
+    generation_marker: bool,
+) -> Result<String, String> {
     let mut out = String::new();
     let disable_tools = tool_choice.and_then(|c| c.as_str()) == Some("none");
     let forced_fn_name = tool_choice
@@ -358,11 +378,28 @@ pub fn render_chat_prompt(
         emit_thinking_effort(&mut out, reasoning_effort);
     }
 
-    out.push_str("<|message_model|>");
-    if reasoning_effort.clamp(0.0, 0.99) == 0.0 && tools.is_none_or(|list| list.is_empty()) {
-        out.push_str("<|content_text|>");
+    if generation_marker {
+        out.push_str("<|message_model|>");
+        if reasoning_effort.clamp(0.0, 0.99) == 0.0 && tools.is_none_or(|list| list.is_empty()) {
+            out.push_str("<|content_text|>");
+        }
     }
     Ok(out)
+}
+
+/// History before the last genuine input turn. A later system reminder still
+/// belongs to that turn, and consecutive tool results can share one boundary.
+pub fn history_before_last_input(messages: &[Value]) -> Option<&[Value]> {
+    let mut last = messages.iter().rposition(|m| matches!(m["role"].as_str(), Some("user" | "tool")))?;
+    while last > 0 && messages[last]["role"] == "tool" && messages[last - 1]["role"] == "tool" {
+        last -= 1;
+    }
+    (last > 0).then_some(&messages[..last])
+}
+
+pub fn strict_token_prefix(prompt: &[u32], history: &[u32]) -> Option<usize> {
+    (!history.is_empty() && history.len() < prompt.len() && prompt.starts_with(history))
+        .then_some(history.len())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -534,6 +571,25 @@ mod tests {
         assert!(p.contains("Thinking effort level: 0<|end_message|>"));
         assert!(p.ends_with("<|message_user|><|content_text|>Hello<|end_message|><|message_model|><|content_text|>"));
         assert!(format_chat_prompt(None, "Hello", 0.2).ends_with("<|message_model|>"));
+    }
+
+    #[test]
+    fn history_renderer_ends_before_user_or_grouped_tool_results() {
+        let messages = vec![
+            serde_json::json!({"role":"user","content":"Start."}),
+            serde_json::json!({"role":"assistant","content":"Working."}),
+            serde_json::json!({"role":"tool","content":"First result"}),
+            serde_json::json!({"role":"tool","content":"Second result"}),
+            serde_json::json!({"role":"system","content":"Reminder."}),
+        ];
+        let history = history_before_last_input(&messages).unwrap();
+        assert_eq!(history, &messages[..2]);
+        let prefix = render_chat_history(history, None, None, 0.0).unwrap();
+        let full = render_chat_prompt(&messages, None, None, 0.0).unwrap();
+        assert!(full.strip_prefix(&prefix).unwrap().starts_with("<|message_tool|>"));
+        assert_eq!(strict_token_prefix(&[1,2,3], &[1,2]), Some(2));
+        assert_eq!(strict_token_prefix(&[1,2], &[1,2]), None);
+        assert_eq!(strict_token_prefix(&[1,2,3], &[1,3]), None);
     }
 
     #[test]

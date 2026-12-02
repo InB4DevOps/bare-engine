@@ -26,6 +26,10 @@ pub struct ServerMetrics {
     request_errors_total: AtomicU64,
     tokens_generated_total: AtomicU64,
     prompt_tokens_total: AtomicU64,
+    prefix_cached_tokens_total: AtomicU64,
+    ssd_spills_total: AtomicU64,
+    ssd_restores_total: AtomicU64,
+    active_requests: AtomicU64,
     prefix_cache_hits_total: AtomicU64,
     prefix_cache_misses_total: AtomicU64,
     refusal_guard_nudges_total: AtomicU64,
@@ -36,7 +40,24 @@ pub struct ServerMetrics {
     last_mean_k: GaugeF64,
 }
 
+pub(crate) struct ActiveRequests<'a> {
+    gauge: &'a AtomicU64,
+    count: u64,
+}
+
+impl Drop for ActiveRequests<'_> {
+    fn drop(&mut self) {
+        self.gauge.fetch_sub(self.count, Ordering::Relaxed);
+    }
+}
+
 impl ServerMetrics {
+    pub(crate) fn active(&self, count: usize) -> ActiveRequests<'_> {
+        let count = count as u64;
+        self.active_requests.fetch_add(count, Ordering::Relaxed);
+        ActiveRequests { gauge: &self.active_requests, count }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -53,6 +74,9 @@ impl ServerMetrics {
         };
         self.tokens_generated_total.fetch_add(s.completion_tokens as u64, Ordering::Relaxed);
         self.prompt_tokens_total.fetch_add(s.prompt_tokens as u64, Ordering::Relaxed);
+        self.prefix_cached_tokens_total.fetch_add(s.cached_tokens as u64, Ordering::Relaxed);
+        self.ssd_spills_total.fetch_add(u64::from(s.ssd_spilled), Ordering::Relaxed);
+        self.ssd_restores_total.fetch_add(u64::from(s.ssd_restored), Ordering::Relaxed);
         match s.prefix_cache_hit {
             Some(true) => self.prefix_cache_hits_total.fetch_add(1, Ordering::Relaxed),
             Some(false) => self.prefix_cache_misses_total.fetch_add(1, Ordering::Relaxed),
@@ -92,6 +116,9 @@ impl ServerMetrics {
         counter("bare_request_errors_total", "Generation requests that failed.", load(&self.request_errors_total));
         counter("bare_tokens_generated_total", "Completion tokens generated.", load(&self.tokens_generated_total));
         counter("bare_prompt_tokens_total", "Prompt tokens received.", load(&self.prompt_tokens_total));
+        counter("bare_prefix_cached_tokens_total", "Prompt tokens served from a cached prefix.", load(&self.prefix_cached_tokens_total));
+        counter("bare_ssd_spills_total", "Generations that wrote a prefix to SSD.", load(&self.ssd_spills_total));
+        counter("bare_ssd_restores_total", "Generations that restored a prefix from SSD.", load(&self.ssd_restores_total));
         counter("bare_prefix_cache_hits_total", "Requests that reused a cached KV prefix.", load(&self.prefix_cache_hits_total));
         counter("bare_prefix_cache_misses_total", "Requests that found no reusable KV prefix.", load(&self.prefix_cache_misses_total));
         counter("bare_refusal_guard_nudges_total", "Requests nudged after repeated tool refusals.", load(&self.refusal_guard_nudges_total));
@@ -99,6 +126,7 @@ impl ServerMetrics {
         let mut gauge = |name: &str, help: &str, v: f64| {
             let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {}\n", fmt_f64(v));
         };
+        gauge("bare_active_requests", "Requests running on the inference worker.", load(&self.active_requests) as f64);
         gauge("bare_last_decode_tok_s", "Decode throughput of the last request (tokens/s).", self.last_decode_tok_s.get());
         gauge("bare_last_ttft_ms", "Time to first token of the last request (ms).", self.last_ttft_ms.get());
         gauge("bare_dspark_accept_rate_pct", "DSpark draft acceptance of the last speculative request (%).", self.dspark_accept_rate_pct.get());
@@ -210,7 +238,9 @@ mod tests {
         let m = ServerMetrics::new();
         m.record(&Ok(GenerateStats {
             prompt_tokens: 2103,
-            cached_tokens: 0,
+            cached_tokens: 18,
+            ssd_spilled: true,
+            ssd_restored: true,
             completion_tokens: 512,
             finish_reason: String::from("length"),
             ttft_ms: Some(5848.75),
@@ -230,10 +260,17 @@ mod tests {
         m.record_refusal_guard(false);
         m.record_refusal_guard(true);
 
+        let active = m.active(2);
         let text = m.render_with_mem(Some(46 * 1024 * 1024 * 1024));
         let samples = validate_prometheus(&text);
         let get = |n: &str| samples.iter().find(|(k, _)| k == n).map(|(_, v)| *v).unwrap();
         assert_eq!(get("bare_requests_total"), 3.0);
+        assert_eq!(get("bare_prefix_cached_tokens_total"), 18.0);
+        assert_eq!(get("bare_ssd_spills_total"), 1.0);
+        assert_eq!(get("bare_ssd_restores_total"), 1.0);
+        assert_eq!(get("bare_active_requests"), 2.0);
+        drop(active);
+        assert!(m.render().contains("bare_active_requests 0\n"));
         assert_eq!(get("bare_request_errors_total"), 1.0);
         assert_eq!(get("bare_refusal_guard_nudges_total"), 2.0);
         assert_eq!(get("bare_refusal_guard_stops_total"), 1.0);

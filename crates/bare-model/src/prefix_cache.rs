@@ -6,6 +6,7 @@
 //! snapshot, so captured CUDA graphs keep pointing at valid live buffers and no temporary
 //! copy is needed: the previous live conversation simply becomes the stored one.
 
+use bare_cuda::ffi::memory::RegisteredStagingBuffer;
 use bare_runtime::mem_guard::MemoryGuard;
 
 #[path = "ssd_cache.rs"]
@@ -29,6 +30,12 @@ pub trait PrefixStore {
     fn swap(&mut self, i: usize) -> Result<(), String>;
     /// Clears the live conversation.
     fn reset_live(&mut self) -> Result<(), String>;
+    fn checkpoint_reuse(&self, _prompt: &[u32], _has_visual: bool) -> usize {
+        0
+    }
+    fn restore_checkpoint(&mut self) -> Result<(), String> {
+        Err("no in-memory prefix checkpoint".into())
+    }
     /// Writes the live conversation to the SSD tier (if any) before it is discarded.
     /// Best effort: returns whether it was stored.
     fn spill_live(&mut self) -> bool {
@@ -118,7 +125,15 @@ impl PrefixLru {
             }
         }
         let gpu_best = live.max(best.map_or(0, |(_, r)| r));
-        if store.ssd_reuse(prompt, has_visual) > gpu_best {
+        let checkpoint = store.checkpoint_reuse(prompt, has_visual);
+        let disk = store.ssd_reuse(prompt, has_visual);
+        if checkpoint > gpu_best && checkpoint >= disk {
+            let (evicted, spilled) = self.make_room(store)?;
+            store.restore_checkpoint()?;
+            self.live_used = self.clock;
+            return Ok(pick(checkpoint, None, evicted, false, spilled));
+        }
+        if disk > gpu_best {
             // Keep the live conversation in the GPU slots (the LRU slot's old content goes
             // to SSD), or on SSD itself when there are no stored slots, then restore.
             let (evicted, spilled) = self.make_room(store)?;
@@ -168,6 +183,83 @@ impl PrefixLru {
     }
 }
 
+/// One request's reusable prompt state, stored in registered host memory. A
+/// single retained buffer bounds the memory cost independently of LRU slots.
+struct PromptCheckpoint {
+    buffer: RegisteredStagingBuffer,
+    tokens: Vec<u32>,
+    visual: bool,
+}
+
+impl PromptCheckpoint {
+    fn save(slot: &mut Option<Self>, src: &dyn SsdStateSource) -> Result<(), String> {
+        let Some((_, tokens)) = src.ssd_live() else { return Ok(()) };
+        Self::save_state(slot, src, tokens, false)
+    }
+
+    fn save_state(
+        slot: &mut Option<Self>,
+        src: &dyn SsdStateSource,
+        tokens: Vec<u32>,
+        visual: bool,
+    ) -> Result<(), String> {
+        let bytes = src.ssd_payload_bytes(tokens.len());
+        let existing = slot.take();
+        let buffer = match existing {
+            Some(previous) if previous.buffer.len() >= bytes => previous.buffer,
+            _ => RegisteredStagingBuffer::new(bytes).map_err(|e| e.to_string())?,
+        };
+        src.ssd_gather(buffer.device_ptr())?;
+        *slot = Some(Self { buffer, tokens, visual });
+        Ok(())
+    }
+
+    fn reuse(&self, prompt: &[u32]) -> usize {
+        crate::tokenizer::strict_token_prefix(prompt, &self.tokens).unwrap_or(0)
+    }
+
+    fn restore(&self, dst: &mut dyn SsdStateSource) -> Result<(), String> {
+        dst.ssd_scatter(self.buffer.device_ptr(), self.tokens.len(), &self.tokens)
+    }
+}
+
+pub const SSD_LIMIT_FILE: &str = ".bare-ssd-cache-limit";
+
+fn record_ssd_limit(config: &SsdCacheConfig) {
+    let tmp = config.dir.join(format!("{SSD_LIMIT_FILE}.{}.tmp", std::process::id()));
+    let result = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)
+        .and_then(|mut file| {
+            use std::io::Write;
+            writeln!(file, "{}", config.max_bytes)
+                .and_then(|()| std::fs::rename(&tmp, config.dir.join(SSD_LIMIT_FILE)))
+                .inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })
+        });
+    if let Err(e) = result {
+        eprintln!("[prefix-cache] could not record SSD capacity: {e}");
+    }
+}
+
+fn on_disk(tier: &SsdPrefixTier, tokens: &[u32]) -> bool {
+    // Disk lookup requires a strict extension. No stored history can extend
+    // this probe, so a match of exactly this length proves the entry exists.
+    let mut probe = tokens.to_vec();
+    probe.push(u32::MAX);
+    tier.best_reuse(&probe, false) == tokens.len()
+}
+
+fn checkpoint_to_disk(tier: Option<&mut SsdPrefixTier>, src: &dyn SsdStateSource) -> bool {
+    let Some(tier) = tier else { return false };
+    let Some((_, tokens)) = src.ssd_live() else { return false };
+    if on_disk(tier, &tokens) { return false; }
+    match tier.spill(src) {
+        Ok(stored) => stored,
+        Err(e) => {
+            eprintln!("[prefix-cache] SSD checkpoint failed: {e}");
+            false
+        }
+    }
+}
+
 struct Slot {
     eng: EngineSnapshot,
     ds: Option<SpecSnapshot>,
@@ -180,6 +272,7 @@ pub struct PrefixCache {
     slots: Vec<Slot>,
     drafter_ssd_geom: Option<String>,
     ssd: Option<SsdPrefixTier>,
+    checkpoint: Option<PromptCheckpoint>,
 }
 
 fn combined_inkling_fingerprint(engine: &InklingEngine, drafter_geom: Option<&str>) -> ssd_cache::SsdFingerprint {
@@ -298,6 +391,16 @@ impl PrefixCache {
         dspark: Option<&SpecDrafter>,
         guard: &MemoryGuard,
     ) -> Result<Self, String> {
+        Self::new_with_ssd_config(total, engine, dspark, guard, None)
+    }
+
+    pub fn new_with_ssd_config(
+        total: usize,
+        engine: &InklingEngine,
+        dspark: Option<&SpecDrafter>,
+        guard: &MemoryGuard,
+        explicit: Option<SsdCacheConfig>,
+    ) -> Result<Self, String> {
         let lru = PrefixLru::new(total);
         let mut slots = Vec::with_capacity(lru.stored_slots());
         for _ in 0..lru.stored_slots() {
@@ -309,7 +412,10 @@ impl PrefixCache {
             slots.push(Slot { eng, ds });
         }
         let drafter_ssd_geom = dspark.map(|d| d.ssd_ctx_geom());
-        let mut cache = Self { lru, slots, drafter_ssd_geom, ssd: None };
+        let mut cache = Self { lru, slots, drafter_ssd_geom, ssd: None, checkpoint: None };
+        if let Some(cfg) = explicit {
+            return if total > 0 { cache.with_ssd_tier(cfg, engine) } else { Ok(cache) };
+        }
         if let Some(cfg) = SsdCacheConfig::from_env().filter(|_| total > 0) {
             if let Err(e) = cache.attach_ssd(cfg.clone(), engine) {
                 eprintln!("[prefix-cache] SSD tier at {} disabled: {e}", cfg.dir.display());
@@ -336,6 +442,7 @@ impl PrefixCache {
             tier.used_bytes() as f64 / (1u64 << 30) as f64,
             tier.config().max_bytes as f64 / (1u64 << 30) as f64
         );
+        record_ssd_limit(tier.config());
         self.ssd = Some(tier);
         Ok(())
     }
@@ -348,6 +455,44 @@ impl PrefixCache {
         self.slots.len()
     }
 
+    pub fn needs_checkpoint(&self, tokens: &[u32]) -> bool {
+        self.ssd.as_ref().is_some_and(|tier| !on_disk(tier, tokens))
+    }
+
+    pub fn checkpoint_prefix(&mut self, engine: &InklingEngine, drafter: Option<&SpecDrafter>) -> bool {
+        checkpoint_to_disk(self.ssd.as_mut(), &InklingDrafterSsdRef { engine, dspark: drafter })
+    }
+
+    pub fn retains_prefixes(&self) -> bool {
+        self.lru.enabled
+    }
+
+    pub fn save_prompt(
+        &mut self, engine: &InklingEngine, drafter: Option<&SpecDrafter>, visual_tokens: Option<&[u32]>,
+    ) -> Result<(), String> {
+        let src = InklingDrafterSsdRef { engine, dspark: drafter };
+        if let Some(tokens) = visual_tokens {
+            if tokens.len() != engine.pos {
+                return Err("visual checkpoint does not match the committed position".into());
+            }
+            return PromptCheckpoint::save_state(&mut self.checkpoint, &src, tokens.to_vec(), true);
+        }
+        PromptCheckpoint::save(&mut self.checkpoint, &src)
+    }
+
+    /// A visual checkpoint may only be restored by a later choice of the same
+    /// HTTP request, whose image bytes are identical.
+    pub fn restore_prompt(
+        &self, engine: &mut InklingEngine, drafter: Option<&SpecDrafter>, prompt: &[u32], visual: bool,
+    ) -> Result<Option<usize>, String> {
+        let Some(saved) = self.checkpoint.as_ref().filter(|s| s.visual == visual && s.reuse(prompt) > 0) else {
+            return Ok(None);
+        };
+        saved.restore(&mut InklingDrafterSsdMut { engine, dspark: drafter })?;
+        engine.record_committed_tokens(&[], visual);
+        Ok(Some(saved.tokens.len()))
+    }
+
     pub fn prepare(
         &mut self,
         engine: &mut InklingEngine,
@@ -355,7 +500,7 @@ impl PrefixCache {
         prompt: &[u32],
         has_visual: bool,
     ) -> Result<PrefixPick, String> {
-        let mut store = GpuStore { engine, dspark, slots: &mut self.slots, ssd: self.ssd.as_mut() };
+        let mut store = GpuStore { engine, dspark, slots: &mut self.slots, ssd: self.ssd.as_mut(), checkpoint: self.checkpoint.as_ref() };
         self.lru.prepare(&mut store, prompt, has_visual)
     }
 }
@@ -365,6 +510,7 @@ struct GpuStore<'a> {
     dspark: Option<&'a mut SpecDrafter>,
     slots: &'a mut Vec<Slot>,
     ssd: Option<&'a mut SsdPrefixTier>,
+    checkpoint: Option<&'a PromptCheckpoint>,
 }
 
 impl PrefixStore for GpuStore<'_> {
@@ -391,6 +537,16 @@ impl PrefixStore for GpuStore<'_> {
 
     fn reset_live(&mut self) -> Result<(), String> {
         self.engine.reset_caches()
+    }
+
+    fn checkpoint_reuse(&self, prompt: &[u32], visual: bool) -> usize {
+        self.checkpoint
+            .filter(|c| !visual && !c.visual)
+            .map_or(0, |c| c.reuse(prompt))
+    }
+
+    fn restore_checkpoint(&mut self) -> Result<(), String> {
+        self.checkpoint.ok_or("missing prompt checkpoint")?.restore(&mut InklingDrafterSsdMut { engine: self.engine, dspark: self.dspark.as_deref() })
     }
 
     fn spill_live(&mut self) -> bool {
@@ -429,6 +585,7 @@ pub struct QwenPrefixCache {
     lru: PrefixLru,
     slots: Vec<QwenSnapshot>,
     ssd: Option<SsdPrefixTier>,
+    checkpoint: Option<PromptCheckpoint>,
 }
 
 impl QwenPrefixCache {
@@ -442,6 +599,15 @@ impl QwenPrefixCache {
         engine: &Qwen3MoeEngine,
         guard: &MemoryGuard,
     ) -> Result<Self, String> {
+        Self::new_with_ssd_config(total, engine, guard, None)
+    }
+
+    pub fn new_with_ssd_config(
+        total: usize,
+        engine: &Qwen3MoeEngine,
+        guard: &MemoryGuard,
+        explicit: Option<SsdCacheConfig>,
+    ) -> Result<Self, String> {
         let stored = total.saturating_sub(1);
         if stored > 0 {
             let slot_bytes = Self::slot_bytes(engine);
@@ -453,7 +619,10 @@ impl QwenPrefixCache {
         }
         let slots = (0..stored).map(|_| engine.alloc_snapshot(guard))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut cache = Self { lru: PrefixLru::new(total), slots, ssd: None };
+        let mut cache = Self { lru: PrefixLru::new(total), slots, ssd: None, checkpoint: None };
+        if let Some(cfg) = explicit {
+            return if total > 0 { cache.with_ssd_tier(cfg, engine) } else { Ok(cache) };
+        }
         if let Some(cfg) = SsdCacheConfig::from_env().filter(|_| total > 0) {
             if let Err(e) = cache.attach_ssd(cfg.clone(), engine) {
                 eprintln!("[prefix-cache] Qwen SSD tier at {} disabled: {e}", cfg.dir.display());
@@ -478,6 +647,7 @@ impl QwenPrefixCache {
             tier.used_bytes() as f64 / (1u64 << 30) as f64,
             tier.config().max_bytes as f64 / (1u64 << 30) as f64
         );
+        record_ssd_limit(tier.config());
         self.ssd = Some(tier);
         Ok(())
     }
@@ -490,12 +660,34 @@ impl QwenPrefixCache {
         self.slots.len()
     }
 
+    pub fn needs_checkpoint(&self, tokens: &[u32]) -> bool {
+        self.ssd.as_ref().is_some_and(|tier| !on_disk(tier, tokens))
+    }
+
+    pub fn checkpoint_prefix(&mut self, engine: &Qwen3MoeEngine) -> bool {
+        checkpoint_to_disk(self.ssd.as_mut(), engine)
+    }
+
+    pub fn retains_prefixes(&self) -> bool {
+        self.lru.enabled
+    }
+
+    pub fn save_prompt(&mut self, engine: &Qwen3MoeEngine) -> Result<(), String> {
+        PromptCheckpoint::save(&mut self.checkpoint, engine)
+    }
+
+    pub fn restore_prompt(&self, engine: &mut Qwen3MoeEngine, prompt: &[u32]) -> Result<Option<usize>, String> {
+        let Some(saved) = self.checkpoint.as_ref().filter(|s| s.reuse(prompt) > 0) else { return Ok(None) };
+        saved.restore(engine)?;
+        Ok(Some(saved.tokens.len()))
+    }
+
     pub fn prepare(
         &mut self,
         engine: &mut Qwen3MoeEngine,
         prompt: &[u32],
     ) -> Result<PrefixPick, String> {
-        let mut store = QwenStore { engine, slots: &mut self.slots, ssd: self.ssd.as_mut() };
+        let mut store = QwenStore { engine, slots: &mut self.slots, ssd: self.ssd.as_mut(), checkpoint: self.checkpoint.as_ref() };
         self.lru.prepare(&mut store, prompt, false)
     }
 }
@@ -504,6 +696,7 @@ struct QwenStore<'a> {
     engine: &'a mut Qwen3MoeEngine,
     slots: &'a mut [QwenSnapshot],
     ssd: Option<&'a mut SsdPrefixTier>,
+    checkpoint: Option<&'a PromptCheckpoint>,
 }
 
 impl PrefixStore for QwenStore<'_> {
@@ -525,6 +718,16 @@ impl PrefixStore for QwenStore<'_> {
 
     fn reset_live(&mut self) -> Result<(), String> {
         self.engine.reset_caches()
+    }
+
+    fn checkpoint_reuse(&self, prompt: &[u32], visual: bool) -> usize {
+        self.checkpoint
+            .filter(|c| !visual && !c.visual)
+            .map_or(0, |c| c.reuse(prompt))
+    }
+
+    fn restore_checkpoint(&mut self) -> Result<(), String> {
+        self.checkpoint.ok_or("missing prompt checkpoint")?.restore(self.engine)
     }
 
     fn spill_live(&mut self) -> bool {
@@ -560,6 +763,7 @@ mod tests {
         live: Vec<u32>,
         slots: Vec<Vec<u32>>,
         swaps: usize,
+        checkpoint: Vec<u32>,
         /// `Some` = an SSD tier holding token histories.
         disk: Option<Vec<Vec<u32>>>,
     }
@@ -585,6 +789,13 @@ mod tests {
         }
         fn reset_live(&mut self) -> Result<(), String> {
             self.live.clear();
+            Ok(())
+        }
+        fn checkpoint_reuse(&self, prompt: &[u32], visual: bool) -> usize {
+            if visual { 0 } else { reuse(&self.checkpoint, prompt) }
+        }
+        fn restore_checkpoint(&mut self) -> Result<(), String> {
+            self.live.clone_from(&self.checkpoint);
             Ok(())
         }
         fn spill_live(&mut self) -> bool {
@@ -640,6 +851,25 @@ mod tests {
         // B turn 2 hits too.
         let b2: Vec<u32> = vec![9, 8, 7, 6];
         assert_eq!(request(&mut lru, &mut st, &b2, &[1]).reuse, 3);
+    }
+
+    #[test]
+    fn retry_after_partial_decode_and_branch_use_committed_prompt_checkpoint() {
+        let mut lru = PrefixLru::new(2);
+        let mut store = FakeStore {
+            live: vec![1, 2, 3, 4, 50, 51],
+            checkpoint: vec![1, 2, 3],
+            slots: vec![vec![10, 11]],
+            ..Default::default()
+        };
+        let retry = lru.prepare(&mut store, &[1, 2, 3, 4], false).unwrap();
+        assert_eq!(retry.reuse, 3);
+        assert_eq!(store.live, [1, 2, 3]);
+        assert_eq!(store.slots[0], [1, 2, 3, 4, 50, 51]);
+        assert!(!retry.ssd_restored);
+        let branch = request(&mut lru, &mut store, &[1, 2, 3, 9, 8], &[6]);
+        assert_eq!(branch.reuse, 3);
+        assert_eq!(store.live, [1, 2, 3, 9, 8, 6]);
     }
 
     #[test]

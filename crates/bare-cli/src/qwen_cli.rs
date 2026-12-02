@@ -4,9 +4,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use bare_cuda::{CudaContext, CudaDevice};
+use bare_model::prefix_cache::ssd_cache::SsdCacheConfig;
+use bare_model::tokenizer::{history_before_last_input, strict_token_prefix};
 use bare_model::{
     find_stop_suffix, generate_stream, render_qwen_chat, BareTokenizer, Qwen3MoeConfig,
-    Qwen3MoeEngine, QwenPrefixCache, SamplingParams, ShardedSafetensors,
+    PrefixPick, Qwen3MoeEngine, QwenPrefixCache, SamplingParams, ShardedSafetensors,
 };
 use bare_runtime::mem_guard::{MemoryBudget, MemoryGuard, MemoryGuardConfig, GIB, MIB};
 use bare_server::{serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, ServeConfig, StreamEvent};
@@ -93,9 +95,10 @@ pub fn load_for_serve(
     dir: &Path,
     opts: QwenOpts,
     slots: Option<usize>,
+    ssd: Option<SsdCacheConfig>,
 ) -> Result<(LoadedQwen, QwenPrefixCache, usize), String> {
     let (q, guard, total) = load_inner(dir, opts, LoadMode::Serve { slots })?;
-    let prefix = QwenPrefixCache::new(total, &q.engine, &guard)?;
+    let prefix = QwenPrefixCache::new_with_ssd_config(total, &q.engine, &guard, ssd)?;
     Ok((q, prefix, total))
 }
 
@@ -280,9 +283,10 @@ impl InferenceBackend for QwenBackend {
         let t_request = Instant::now();
         let ids = request_tokens(&self.q, params)?;
         let prompt_tokens = ids.len();
-        let reuse = prepare_prefix(&mut self.prefix, &mut self.q.engine, &ids)?;
+        let (pick, prefilled) = prepare_prefix(&mut self.prefix, &mut self.q, &ids, params)?;
+        let reuse = pick.reuse;
         if !on_event(StreamEvent::Start { prompt_tokens, cached_tokens: reuse }) {
-            return Ok(GenerateStats { prompt_tokens, cached_tokens: reuse, ..Default::default() });
+            return Ok(GenerateStats { prompt_tokens, cached_tokens: reuse, ssd_spilled: pick.ssd_spilled, ssd_restored: pick.ssd_restored, ..Default::default() });
         }
         let sampling = SamplingParams {
             temperature: params.temperature,
@@ -354,12 +358,14 @@ impl InferenceBackend for QwenBackend {
             }
             true
         };
-        let gen = generate_stream(&mut self.q.engine, &ids[reuse..], params.max_tokens, &sampling, &mut on_tokens)?;
+        let gen = generate_stream(&mut self.q.engine, &ids[prefilled..], params.max_tokens, &sampling, &mut on_tokens)?;
         let completion_tokens = gen.token_ids.len();
         let finish_reason = if completion_tokens >= params.max_tokens && !stopped { "length" } else { "stop" };
         Ok(GenerateStats {
             prompt_tokens,
             cached_tokens: reuse,
+            ssd_spilled: pick.ssd_spilled,
+            ssd_restored: pick.ssd_restored,
             completion_tokens,
             finish_reason: finish_reason.to_string(),
             ttft_ms,
@@ -373,17 +379,55 @@ impl InferenceBackend for QwenBackend {
 
 pub fn prepare_prefix(
     cache: &mut QwenPrefixCache,
-    engine: &mut Qwen3MoeEngine,
+    q: &mut LoadedQwen,
     prompt: &[u32],
-) -> Result<usize, String> {
-    let pick = cache.prepare(engine, prompt)?;
+    params: &GenerateParams,
+) -> Result<(PrefixPick, usize), String> {
+    let engine = &mut q.engine;
+    if params.choice_index > 0 {
+        let reuse = cache.restore_prompt(engine, prompt)?.unwrap_or(0);
+        if reuse == 0 { engine.reset_caches()?; }
+        return Ok((PrefixPick {
+            reuse, restored_slot: None, evicted_slot: None, ssd_spilled: false, ssd_restored: false,
+        }, reuse));
+    }
+    let mut pick = cache.prepare(engine, prompt)?;
     let reuse = pick.reuse;
     if let Some(i) = pick.restored_slot {
         eprintln!("[prefix-cache] restored slot {i}: reused {reuse} / {} tokens", prompt.len());
     } else if reuse > 0 {
         eprintln!("[prefix-cache] reused {reuse} / {} tokens", prompt.len());
     }
-    Ok(reuse)
+    let mut prefilled = reuse;
+    if cache.ssd_tier().is_some() {
+        if let Some(history) = history_before_last_input(&params.messages) {
+            let rendered = render_qwen_chat(history, 1.0);
+            if let Some(text) = rendered.strip_suffix("<|im_start|>assistant\n") {
+                let ids = q.tokenizer.encode(text, false)?;
+                if let Some(boundary) = strict_token_prefix(prompt, &ids) {
+                    if boundary >= prefilled && cache.needs_checkpoint(&ids) {
+                        if prefilled < boundary {
+                            engine.prefill(&prompt[prefilled..boundary])?;
+                            prefilled = boundary;
+                        }
+                        pick.ssd_spilled |= cache.checkpoint_prefix(engine);
+                    }
+                }
+            }
+        }
+    }
+    if (params.choice_count > 1 || (params.retain_prompt && cache.retains_prefixes())) && prompt.len() > 1 {
+        let checkpoint = prompt.len() - 1;
+        if checkpoint > prefilled {
+            engine.prefill(&prompt[prefilled..checkpoint])?;
+            prefilled = checkpoint;
+        }
+        if let Err(e) = cache.save_prompt(engine) {
+            if params.choice_count > 1 { return Err(e); }
+            eprintln!("[prefix-cache] could not save Qwen prompt for retry: {e}");
+        }
+    }
+    Ok((pick, prefilled))
 }
 
 pub fn run_serve(
@@ -393,8 +437,9 @@ pub fn run_serve(
     model_id: String,
     config: ServeConfig,
     prefix_slots: Option<usize>,
+    ssd: Option<SsdCacheConfig>,
 ) -> Result<(), String> {
-    let (q, prefix, total) = load_for_serve(dir, opts, prefix_slots)?;
+    let (q, prefix, total) = load_for_serve(dir, opts, prefix_slots, ssd)?;
     println!(
         "bare serve listening on http://{bind_addr} (qwen3_moe, loaded in {:.1} ms, max_seq_len={}, prefix_slots={total}, auth={})",
         q.load_ms,
