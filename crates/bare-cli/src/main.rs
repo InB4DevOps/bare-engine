@@ -12,7 +12,7 @@ use bare_model::tokenizer::{
 };
 use bare_model::{
     find_stop_suffix, format_chat_prompt, generate_speculative_sampled_stream,
-    generate_speculative_with_lookup_history,
+    generate_speculative_structured_stream, generate_speculative_with_lookup_history,
     image_placeholder_token_id, load_image_source, parse_reasoning_effort_str, render_chat_prompt,
     BareModelEngine, BareTokenizer, DFlash2Engine, DsparkEngine, DsparkWeights, InklingEngine, InklingModelConfig,
     InklingStreamParser, InklingTextWeights, ModelKind, ParsedDelta, PrefixCache, QuantConfig,
@@ -897,9 +897,10 @@ fn response_schema(format: &ResponseFormat) -> Result<Option<Schema>, String> {
 }
 
 /// Shared, non-speculative target decoding from the already-prefilled logits.
-fn decode_structured(
-    engine: &mut dyn BareModelEngine,
+fn decode_structured<E: BareModelEngine>(
+    engine: &mut E,
     initial_logits: Option<Vec<f32>>,
+    mut advance: impl FnMut(&mut E, u32) -> Result<&[f32], String>,
     sampler: &mut StructuredSampler<'_>,
     params: &GenerateParams,
     prompt_tokens: usize,
@@ -918,17 +919,10 @@ fn decode_structured(
         finish_reason: "length".into(),
         ..Default::default()
     };
+    let vocab = engine.vocab_size();
+    let mut logits = initial_logits.as_deref().unwrap_or_else(|| engine.logits());
     for step in 0..params.max_tokens {
-        let logits = if step == 0 {
-            initial_logits.as_deref()
-        } else {
-            None
-        };
-        let token = sampler.next(
-            logits.unwrap_or_else(|| engine.logits()),
-            engine.vocab_size(),
-            &sampling,
-        )?;
+        let token = sampler.next(logits, vocab, &sampling)?;
         stats.completion_tokens += 1;
         let event = match sampler.accept(token)? {
             StructuredEvent::Boundary => None,
@@ -960,7 +954,7 @@ fn decode_structured(
             }
             break;
         }
-        engine.decode_step(token)?;
+        logits = advance(engine, token)?;
     }
     stats.decode_tok_s =
         Some(stats.completion_tokens.saturating_sub(1) as f64 / started.elapsed().as_secs_f64());
@@ -980,6 +974,57 @@ struct BareBackend {
     structured_vocab: std::sync::OnceLock<Result<TokenVocabulary, String>>,
 }
 
+fn inkling_request_tokens(tokenizer: &BareTokenizer, params: &GenerateParams) -> Result<Vec<u32>, String> {
+    let formatted = if params.is_chat && !params.messages.is_empty() {
+        render_chat_prompt(
+            &params.messages, params.tools.as_deref(), params.tool_choice.as_ref(), params.reasoning_effort,
+        )?
+    } else if params.is_chat {
+        format_chat_prompt(None, &params.prompt, params.reasoning_effort)
+    } else {
+        params.prompt.clone()
+    };
+    let mut ids = tokenizer.encode(&formatted, false)?;
+    if params.response_format.is_structured() && params.reasoning_effort == 0.0
+        && ids.last() != Some(&TOK_CONTENT_TEXT)
+    {
+        ids.push(TOK_CONTENT_TEXT);
+    }
+    Ok(ids)
+}
+
+fn expand_request_images<T>(
+    ids: Vec<u32>,
+    sources: &[String],
+    mut encode: impl FnMut(&[u8]) -> Result<(T, usize), String>,
+) -> Result<(Vec<u32>, Vec<(usize, T, usize)>), String> {
+    if sources.is_empty() {
+        return Ok((ids, Vec::new()));
+    }
+    let placeholder = image_placeholder_token_id();
+    let marker = bare_model::image_content_token_id();
+    let mut expanded = Vec::with_capacity(ids.len());
+    let mut images = Vec::new();
+    let mut sources = sources.iter();
+    for token in ids {
+        if token == placeholder && expanded.last() == Some(&marker) {
+            let src = sources.next().ok_or("image placeholder without an image")?;
+            if src.starts_with("http://") || src.starts_with("https://") {
+                return Err("remote image downloads are unavailable; supply a base64 image".into());
+            }
+            let (data, count) = encode(&load_image_source(src)?)?;
+            images.push((expanded.len(), data, count));
+            expanded.resize(expanded.len() + count, placeholder);
+        } else {
+            expanded.push(token);
+        }
+    }
+    if sources.next().is_some() {
+        return Err("request image was missing its prompt placeholder".into());
+    }
+    Ok((expanded, images))
+}
+
 impl InferenceBackend for BareBackend {
     fn validate_response_format(format: &ResponseFormat) -> Result<(), String> {
         response_schema(format).map(|_| ())
@@ -989,95 +1034,31 @@ impl InferenceBackend for BareBackend {
         &self.model_id
     }
 
+    fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {
+        let ids = inkling_request_tokens(&self.tokenizer, params)?;
+        let (expanded, _) = expand_request_images(ids, &params.image_urls, |bytes| {
+            let (_, rows, cols) = bare_model::preprocess_image_bytes(bytes)?;
+            Ok(((), rows * cols))
+        })?;
+        Ok(expanded.len())
+    }
+
     fn generate_stream(
         &mut self,
         params: &GenerateParams,
         on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
         let t_request = Instant::now();
-        let (mut prompt_ids, _vis_bufs, vis_spans) = if !params.image_urls.is_empty() {
-            if self.vision.is_none() {
-                let vcfg = self
-                    .engine
-                    .config()
-                    .vision_config
-                    .clone()
-                    .ok_or_else(|| String::from("model config.json has no vision_config"))?;
-                self.vision = Some(VisionEngine::load(&self.model_dir, vcfg, &self.guard)?);
-            }
-            let vision = self.vision.as_ref().unwrap();
-            build_multimodal_prompt(
-                &self.tokenizer,
-                &params.prompt,
-                &params.image_urls,
-                params.reasoning_effort,
-                vision,
-                &self.engine,
-            )?
-        } else if params.is_chat && !params.messages.is_empty() {
-            let formatted = render_chat_prompt(
-                &params.messages,
-                params.tools.as_deref(),
-                params.tool_choice.as_ref(),
-                params.reasoning_effort,
-            )?;
-            (self.tokenizer.encode(&formatted, false)?, Vec::new(), Vec::new())
-        } else {
-            let formatted = if params.is_chat {
-                format_chat_prompt(None, &params.prompt, params.reasoning_effort)
-            } else {
-                params.prompt.clone()
-            };
-            (self.tokenizer.encode(&formatted, false)?, Vec::new(), Vec::new())
-        };
-        if let Some(schema) = response_schema(&params.response_format)? {
-            let vocabulary = self
-                .structured_vocab
-                .get_or_init(|| TokenVocabulary::from_dir(&self.model_dir))
-                .as_ref()
-                .map_err(Clone::clone)?;
-            let boundary = if prompt_ids.last() == Some(&TOK_CONTENT_TEXT) {
-                None
-            } else if params.reasoning_effort > 0.0 {
-                Some(TOK_CONTENT_TEXT)
-            } else {
-                // Tool declarations can leave the chat template at the model marker.
-                prompt_ids.push(TOK_CONTENT_TEXT);
-                None
-            };
-            let stop_ids = [
-                self.engine.config().eos_token_id,
-                TOK_END_SAMPLING,
-                TOK_END_MESSAGE,
-            ];
-            let mut sampler = StructuredSampler::new(
-                &schema,
-                vocabulary,
-                boundary,
-                &[TOK_CONTENT_THINKING, TOK_MSG_MODEL, TOK_END_MESSAGE],
-                &stop_ids,
-                params.seed,
-            );
-            // Structured turns do not have drafter context. Isolate their target
-            // KV state from the saved speculative conversations.
-            self.engine.reset_caches()?;
-            let result = (|| {
-                self.engine
-                    .prefill_chunked(&prompt_ids, &vis_spans, |_, _, _, _| Ok(()))?;
-                let logits = self.engine.prefill_logits().to_vec();
-                decode_structured(
-                    &mut self.engine,
-                    Some(logits),
-                    &mut sampler,
-                    params,
-                    prompt_ids.len(),
-                    t_request,
-                    on_event,
-                )
-            })();
-            let reset = self.engine.reset_caches();
-            return result.and_then(|stats| reset.map(|_| stats));
+        let ids = inkling_request_tokens(&self.tokenizer, params)?;
+        if !params.image_urls.is_empty() && self.vision.is_none() {
+            let config = self.engine.config().vision_config.clone()
+                .ok_or("model config.json has no vision_config")?;
+            self.vision = Some(VisionEngine::load(&self.model_dir, config, &self.guard)?);
         }
+        let (prompt_ids, images) = expand_request_images(ids, &params.image_urls, |bytes| {
+            self.vision.as_ref().ok_or("vision encoder unavailable")?.encode_image(self.engine.stream(), bytes)
+        })?;
+        let vis_spans: Vec<_> = images.iter().map(|(pos, data, count)| (*pos, data.as_device_ptr(), *count)).collect();
         let prompt_tokens = prompt_ids.len();
 
         let pick = self
@@ -1100,6 +1081,87 @@ impl InferenceBackend for BareBackend {
             seed: params.seed,
             stop: params.stop.clone(),
         };
+
+        if !on_event(StreamEvent::Start { prompt_tokens, cached_tokens: reuse }) {
+            return Ok(GenerateStats { prompt_tokens, cached_tokens: reuse, ..Default::default() });
+        }
+
+        if let Some(schema) = response_schema(&params.response_format)? {
+            let vocabulary = self
+                .structured_vocab
+                .get_or_init(|| TokenVocabulary::from_dir(&self.model_dir))
+                .as_ref()
+                .map_err(Clone::clone)?;
+            let boundary = (prompt_ids.last() != Some(&TOK_CONTENT_TEXT)).then_some(TOK_CONTENT_TEXT);
+            let stop_ids = [
+                self.engine.config().eos_token_id,
+                TOK_END_SAMPLING,
+                TOK_END_MESSAGE,
+            ];
+            let mut sampler = StructuredSampler::new(
+                &schema,
+                vocabulary,
+                boundary,
+                &[TOK_CONTENT_THINKING, TOK_MSG_MODEL, TOK_END_MESSAGE],
+                &stop_ids,
+                params.seed,
+            );
+            let result = if let Some(drafter) = self.dspark.as_mut() {
+                let mut ttft_ms = None;
+                generate_speculative_structured_stream(
+                    &mut self.engine, drafter, active_prompt, &prompt_ids, &vis_spans,
+                    params.max_tokens, self.draft_steps, &sampling, &mut sampler,
+                    &mut |event| {
+                        let event = match event {
+                            StructuredEvent::Reasoning(text) if !text.is_empty() => StreamEvent::Reasoning(text),
+                            StructuredEvent::Content(text) if !text.is_empty() => StreamEvent::Content(text),
+                            _ => return true,
+                        };
+                        ttft_ms.get_or_insert_with(|| t_request.elapsed().as_secs_f64() * 1000.0);
+                        on_event(event)
+                    },
+                ).map(|generated| GenerateStats {
+                    prompt_tokens,
+                    cached_tokens: reuse,
+                    completion_tokens: generated.completion_tokens,
+                    finish_reason: if generated.stopped { "stop" } else { "length" }.into(),
+                    ttft_ms,
+                    decode_tok_s: Some(generated.decode_tok_s),
+                    accept_rate_pct: (generated.examined > 0).then(|| 100.0 * generated.accepted as f64 / generated.examined as f64),
+                    mean_k: (generated.steps > 0).then(|| generated.drafted as f64 / generated.steps as f64),
+                    prefix_cache_hit: Some(reuse > 0),
+                })
+            } else {
+                (|| {
+                    self.engine.prefill_chunked(active_prompt, &vis_spans, |_, _, _, _| Ok(()))?;
+                    let logits = self.engine.prefill_logits().to_vec();
+                    decode_structured(
+                        &mut self.engine,
+                        Some(logits),
+                        |engine, token| {
+                            // Use the same target arithmetic as speculative verification.
+                            engine.verify_block_argmax(&[token])?;
+                            engine.commit_verified(1)?;
+                            engine.record_committed_tokens(&[token], !vis_spans.is_empty());
+                            Ok(engine.logits_row_slice(0))
+                        },
+                        &mut sampler,
+                        params,
+                        prompt_tokens,
+                        t_request,
+                        on_event,
+                    ).map(|mut stats| {
+                            stats.cached_tokens = reuse;
+                            stats.prefix_cache_hit = Some(reuse > 0);
+                            stats
+                        })
+                })()
+            };
+            if result.is_err() {
+                self.engine.reset_caches()?;
+            }
+            return result;
+        }
 
         let mut parser = InklingStreamParser::for_prompt(params.is_chat, &prompt_ids);
         let tokenizer = &self.tokenizer;
@@ -1210,6 +1272,7 @@ impl InferenceBackend for BareBackend {
 
         Ok(GenerateStats {
             prompt_tokens,
+            cached_tokens: reuse,
             completion_tokens,
             finish_reason,
             ttft_ms,
@@ -1240,27 +1303,21 @@ impl InferenceBackend for QwenServingBackend {
         response_schema(format).map(|_| ())
     }
 
+    fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {
+        qwen_cli::request_tokens(&self.q, params).map(|tokens| tokens.len())
+    }
+
     fn generate_stream(
         &mut self,
         params: &GenerateParams,
         on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
         let t_request = Instant::now();
-        if !params.image_urls.is_empty() {
-            return Err("qwen3_moe is text-only".into());
-        }
-        let text = if params.is_chat {
-            if params.messages.is_empty() {
-                let messages = [serde_json::json!({"role":"user","content":params.prompt})];
-                bare_model::render_qwen_chat(&messages, params.reasoning_effort)
-            } else {
-                bare_model::render_qwen_chat(&params.messages, params.reasoning_effort)
-            }
-        } else {
-            params.prompt.clone()
-        };
-        let prompt = self.q.tokenizer.encode(&text, false)?;
+        let prompt = qwen_cli::request_tokens(&self.q, params)?;
         let reuse = qwen_cli::prepare_prefix(&mut self.prefix, &mut self.q.engine, &prompt)?;
+        if !on_event(StreamEvent::Start { prompt_tokens: prompt.len(), cached_tokens: reuse }) {
+            return Ok(GenerateStats { prompt_tokens: prompt.len(), cached_tokens: reuse, ..Default::default() });
+        }
 
         let mut in_think = params.is_chat && params.reasoning_effort > 0.0;
         if let Some(schema) = response_schema(&params.response_format)? {
@@ -1285,12 +1342,17 @@ impl InferenceBackend for QwenServingBackend {
             let mut stats = decode_structured(
                 &mut self.q.engine,
                 None,
+                |engine, token| {
+                    engine.decode_step(token)?;
+                    Ok(engine.logits())
+                },
                 &mut sampler,
                 params,
                 prompt.len(),
                 t_request,
                 on_event,
             )?;
+            stats.cached_tokens = reuse;
             stats.prefix_cache_hit = Some(reuse > 0);
             return Ok(stats);
         }
@@ -1387,6 +1449,7 @@ impl InferenceBackend for QwenServingBackend {
         };
         Ok(GenerateStats {
             prompt_tokens: prompt.len(),
+            cached_tokens: reuse,
             completion_tokens,
             finish_reason: finish.into(),
             ttft_ms,

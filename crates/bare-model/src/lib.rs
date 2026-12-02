@@ -21,6 +21,7 @@ pub use config::{
 };
 pub use dflash2::{DFlash2Config, DFlash2Engine, SpecDrafter, SpecSnapshot};
 pub use dspark::{
+    generate_speculative_structured_stream, StructuredGenOutput,
     generate_speculative_greedy, generate_speculative_multimodal_stream,
     generate_speculative_sampled_stream, generate_speculative_stream, generate_speculative_with_lookup_history,
     DraftLenController, DsparkEngine,

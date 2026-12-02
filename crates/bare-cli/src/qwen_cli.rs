@@ -246,9 +246,30 @@ impl QwenBackend {
     }
 }
 
+pub fn request_tokens(q: &LoadedQwen, params: &GenerateParams) -> Result<Vec<u32>, String> {
+    if !params.image_urls.is_empty() {
+        return Err(String::from("qwen3_moe is text-only"));
+    }
+    let text = if params.is_chat {
+        let msgs = if params.messages.is_empty() {
+            vec![serde_json::json!({"role": "user", "content": params.prompt})]
+        } else {
+            params.messages.clone()
+        };
+        render_qwen_chat(&msgs, params.reasoning_effort)
+    } else {
+        params.prompt.clone()
+    };
+    q.tokenizer.encode(&text, false)
+}
+
 impl InferenceBackend for QwenBackend {
     fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {
+        request_tokens(&self.q, params).map(|tokens| tokens.len())
     }
 
     fn generate_stream(
@@ -257,22 +278,12 @@ impl InferenceBackend for QwenBackend {
         on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
         let t_request = Instant::now();
-        if !params.image_urls.is_empty() {
-            return Err(String::from("qwen3_moe is text-only"));
-        }
-        let text = if params.is_chat {
-            let msgs = if params.messages.is_empty() {
-                vec![serde_json::json!({"role": "user", "content": params.prompt})]
-            } else {
-                params.messages.clone()
-            };
-            render_qwen_chat(&msgs, params.reasoning_effort)
-        } else {
-            params.prompt.clone()
-        };
-        let ids = self.q.tokenizer.encode(&text, false)?;
+        let ids = request_tokens(&self.q, params)?;
         let prompt_tokens = ids.len();
         let reuse = prepare_prefix(&mut self.prefix, &mut self.q.engine, &ids)?;
+        if !on_event(StreamEvent::Start { prompt_tokens, cached_tokens: reuse }) {
+            return Ok(GenerateStats { prompt_tokens, cached_tokens: reuse, ..Default::default() });
+        }
         let sampling = SamplingParams {
             temperature: params.temperature,
             top_p: params.top_p,
@@ -348,6 +359,7 @@ impl InferenceBackend for QwenBackend {
         let finish_reason = if completion_tokens >= params.max_tokens && !stopped { "length" } else { "stop" };
         Ok(GenerateStats {
             prompt_tokens,
+            cached_tokens: reuse,
             completion_tokens,
             finish_reason: finish_reason.to_string(),
             ttft_ms,

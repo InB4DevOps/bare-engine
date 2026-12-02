@@ -1214,6 +1214,57 @@ impl<'a> StructuredSampler<'a> {
         self.state.complete()
     }
 
+    fn accepts(&self, token: u32, can_finish: bool, free_string: bool) -> bool {
+        if let Some(boundary) = self.boundary {
+            token == boundary
+                || self.reasoning_controls.contains(&token)
+                || (!self.stop_ids.contains(&token) && self.vocabulary.piece(token).is_some())
+        } else if self.stop_ids.contains(&token) {
+            can_finish
+        } else {
+            self.vocabulary.piece(token).is_some_and(|bytes| {
+                (free_string && self.vocabulary.is_plain(token))
+                    || self.state.advance(bytes).is_some()
+            })
+        }
+    }
+
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            vocabulary: self.vocabulary,
+            boundary: self.boundary,
+            reasoning_controls: self.reasoning_controls,
+            stop_ids: self.stop_ids,
+            pending: self.pending.clone(),
+            masked: Vec::new(),
+            rng: Rng::from_seed(Some(1)),
+        }
+    }
+
+    /// Restricts a proposal distribution to the current grammar and renormalizes it.
+    pub(crate) fn mask_proposal(&self, probs: &mut [f32]) -> bool {
+        let can_finish = self.boundary.is_none() && self.state.can_finish();
+        let free_string = self.boundary.is_none() && self.state.unrestricted_string();
+        let mut total = 0.0f64;
+        for (id, probability) in probs.iter_mut().enumerate() {
+            if probability.is_finite() && *probability > 0.0
+                && self.accepts(id as u32, can_finish, free_string)
+            {
+                total += f64::from(*probability);
+            } else {
+                *probability = 0.0;
+            }
+        }
+        if total == 0.0 {
+            return false;
+        }
+        for probability in probs {
+            *probability = (f64::from(*probability) / total) as f32;
+        }
+        true
+    }
+
     pub fn next(
         &mut self,
         logits: &[f32],
@@ -1223,20 +1274,6 @@ impl<'a> StructuredSampler<'a> {
         let logits = &logits[..logits.len().min(vocab_size)];
         let free_string = self.boundary.is_none() && self.state.unrestricted_string();
         let can_finish = self.boundary.is_none() && self.state.can_finish();
-        let accepts = |token: u32| {
-            if let Some(boundary) = self.boundary {
-                token == boundary
-                    || self.reasoning_controls.contains(&token)
-                    || (!self.stop_ids.contains(&token) && self.vocabulary.piece(token).is_some())
-            } else if self.stop_ids.contains(&token) {
-                can_finish
-            } else {
-                self.vocabulary.piece(token).is_some_and(|bytes| {
-                    (free_string && self.vocabulary.is_plain(token))
-                        || self.state.advance(bytes).is_some()
-                })
-            }
-        };
         let no_candidate = || "no finite logits satisfy the structured output grammar".to_string();
         if params.is_greedy() {
             // Equivalent to argmax after masking. Lower-scoring tokens cannot win,
@@ -1245,7 +1282,7 @@ impl<'a> StructuredSampler<'a> {
             for (token, &score) in logits.iter().enumerate() {
                 if score.is_finite()
                     && best.is_none_or(|(_, high)| score > high)
-                    && accepts(token as u32)
+                    && self.accepts(token as u32, can_finish, free_string)
                 {
                     best = Some((token as u32, score));
                 }
@@ -1253,11 +1290,21 @@ impl<'a> StructuredSampler<'a> {
             return best.map(|(token, _)| token).ok_or_else(no_candidate);
         }
 
+        let probs = self.probabilities(logits, vocab_size, params)?;
+        Ok(sample_from_probs(&probs, &mut self.rng))
+    }
+
+    pub(crate) fn probabilities(
+        &mut self, logits: &[f32], vocab_size: usize, params: &SamplingParams,
+    ) -> Result<Vec<f32>, String> {
+        let logits = &logits[..logits.len().min(vocab_size)];
+        let free_string = self.boundary.is_none() && self.state.unrestricted_string();
+        let can_finish = self.boundary.is_none() && self.state.can_finish();
         self.masked.resize(logits.len(), f32::NEG_INFINITY);
         self.masked.fill(f32::NEG_INFINITY);
         if self.boundary.is_some() {
             for (token, &score) in logits.iter().enumerate() {
-                if accepts(token as u32) {
+                if self.accepts(token as u32, can_finish, free_string) {
                     self.masked[token] = score;
                 }
             }
@@ -1274,15 +1321,14 @@ impl<'a> StructuredSampler<'a> {
             }
         }
         if !self.masked.iter().any(|score| score.is_finite()) {
-            return Err(no_candidate());
+            return Err("no finite logits satisfy the structured output grammar".into());
         }
-        let probs = logits_to_probs(
+        Ok(logits_to_probs(
             &self.masked,
             self.masked.len(),
             params.temperature,
             params.top_p,
-        );
-        Ok(sample_from_probs(&probs, &mut self.rng))
+        ))
     }
 
     pub fn accept(&mut self, token: u32) -> Result<StructuredEvent, String> {
@@ -1544,6 +1590,68 @@ mod tests {
         assert!(matches!(sampler.accept(2).unwrap(), StructuredEvent::Content(s) if s == "true}"));
         assert!(sampler.closed());
         assert!(matches!(sampler.accept(4).unwrap(), StructuredEvent::End));
+    }
+
+    #[test]
+    fn speculative_rows_equal_incremental_greedy_at_mismatch_bonus_and_close() {
+        use crate::{dspark::select_structured_rows, sampling::Rng};
+
+        let schema = Schema::object();
+        let vocab = vocabulary(&[b"{", br#""x":"#, b"true", b"}", b"false", b" "]);
+        let scores = [
+            [0., 6., 2., 0., 0., 1.],
+            [0., 0., 6., 1., 4., 0.],
+            [0., 0., 2., 6., 0., 1.],
+        ];
+        let sampling = SamplingParams::default();
+        for (draft, expected, accepted, examined, closed) in [
+            (&[0, 1, 4][..], &[1, 2][..], 1, 2, false),
+            (&[0, 1, 2][..], &[1, 2, 3][..], 2, 2, true),
+            (&[0, 1, 2, 3][..], &[1, 2, 3][..], 3, 3, true),
+        ] {
+            let mut sampler = StructuredSampler::new(&schema, &vocab, None, &[], &[], None);
+            sampler.accept(0).unwrap();
+            let mut incremental = sampler.fork();
+            let mut output = Vec::new();
+            let (tokens, n, checked, stopped) = select_structured_rows(
+                &mut sampler, &sampling, 6, draft, &[], 4, |i| &scores[i],
+                &mut Rng::from_seed(Some(1)), &mut |_| true,
+            ).unwrap();
+            for (i, &token) in tokens.iter().enumerate() {
+                let next = incremental.next(&scores[i], 6, &sampling).unwrap();
+                assert_eq!(next, token);
+                if let StructuredEvent::Content(piece) = incremental.accept(next).unwrap() {
+                    output.push(piece);
+                }
+            }
+            assert_eq!(tokens, expected);
+            assert_eq!((n, checked, stopped), (accepted, examined, closed));
+            assert_eq!(sampler.closed(), incremental.closed());
+            if closed {
+                assert_eq!(output.concat(), r#""x":true}"#);
+            }
+        }
+    }
+
+    #[test]
+    fn speculative_sample_masks_proposals_and_samples_the_residual() {
+        use crate::{dspark::select_structured_rows, sampling::Rng};
+
+        let schema = Schema::object();
+        let vocab = vocabulary(&[br#"{"x":"#, b"true}", b"false}", b"invalid"]);
+        let mut sampler = StructuredSampler::new(&schema, &vocab, None, &[], &[], None);
+        sampler.accept(0).unwrap();
+        let mut proposal = vec![0.0, 0.0, 0.25, 0.75];
+        assert!(sampler.fork().mask_proposal(&mut proposal));
+        assert_eq!(proposal, [0.0, 0.0, 1.0, 0.0]);
+        let sampling = SamplingParams { temperature: 0.7, top_p: 0.1, ..Default::default() };
+        let logits = [-10.0, 5.0, 1.0, 500.0];
+        let (tokens, accepted, examined, stopped) = select_structured_rows(
+            &mut sampler, &sampling, 4, &[0, 2], &[proposal], 2, |_| &logits,
+            &mut Rng::from_seed(Some(1)), &mut |_| true,
+        ).unwrap();
+        assert_eq!(tokens, [1]);
+        assert_eq!((accepted, examined, stopped), (0, 1, true));
     }
 
     #[test]

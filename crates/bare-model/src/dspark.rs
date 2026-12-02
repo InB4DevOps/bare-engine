@@ -1613,6 +1613,186 @@ pub fn generate_speculative_sampled_stream(
     })
 }
 
+
+/// Result of generation constrained by a request-local JSON grammar.
+#[derive(Default)]
+pub struct StructuredGenOutput {
+    pub completion_tokens: usize,
+    pub decode_tok_s: f64,
+    pub steps: usize,
+    pub accepted: usize,
+    pub examined: usize,
+    pub drafted: usize,
+    pub stopped: bool,
+}
+
+/// A verified block commits the input anchor and matching candidate prefix.
+/// Its last emitted token is the anchor for the next block.
+pub(crate) fn select_structured_rows<'a>(
+    sampler: &mut crate::structured::StructuredSampler<'_>,
+    sampling: &crate::sampling::SamplingParams,
+    vocab: usize,
+    draft: &[u32],
+    proposal_probs: &[Vec<f32>],
+    remaining: usize,
+    logits: impl Fn(usize) -> &'a [f32],
+    rng: &mut crate::sampling::Rng,
+    on_event: &mut dyn FnMut(crate::structured::StructuredEvent) -> bool,
+) -> Result<(Vec<u32>, usize, usize, bool), String> {
+    use crate::sampling::{sample_from_probs, sample_residual};
+    use crate::structured::StructuredEvent;
+
+    let mut emitted = Vec::with_capacity(draft.len().min(remaining));
+    let mut accepted = 0;
+    let mut examined = 0;
+    let mut stopped = false;
+    for row in 0..draft.len().min(remaining) {
+        let candidate = draft.get(row + 1).copied();
+        let (token, matched) = if let (Some(token), Some(q)) = (candidate, proposal_probs.get(row)) {
+            let p = sampler.probabilities(logits(row), vocab, sampling)?;
+            let id = token as usize;
+            let q_x = q[id];
+            let p_x = p.get(id).copied().unwrap_or(0.0);
+            if p_x > 0.0 && rng.next_f32() * q_x < p_x {
+                (token, true)
+            } else {
+                (sample_residual(&p, q, rng), false)
+            }
+        } else if sampling.is_greedy() {
+            let token = sampler.next(logits(row), vocab, sampling)?;
+            (token, candidate == Some(token))
+        } else {
+            let p = sampler.probabilities(logits(row), vocab, sampling)?;
+            (sample_from_probs(&p, rng), false)
+        };
+        if candidate.is_some() {
+            examined += 1;
+            accepted += usize::from(matched);
+        }
+        emitted.push(token);
+        let event = sampler.accept(token)?;
+        let at_end = matches!(event, StructuredEvent::End);
+        stopped = !on_event(event) || at_end || sampler.closed();
+        if stopped || !matched {
+            break;
+        }
+    }
+    Ok((emitted, accepted, examined, stopped))
+}
+
+/// Greedy grammar verification, or exact sampled rejection with a proposal
+/// distribution conditioned on the same grammar and candidate prefix.
+pub fn generate_speculative_structured_stream(
+    engine: &mut InklingEngine,
+    drafter: &mut crate::dflash2::SpecDrafter,
+    prompt: &[u32],
+    history: &[u32],
+    visual_spans: &[(usize, u64, usize)],
+    max_tokens: usize,
+    draft_steps: usize,
+    sampling: &crate::sampling::SamplingParams,
+    sampler: &mut crate::structured::StructuredSampler<'_>,
+    on_event: &mut dyn FnMut(crate::structured::StructuredEvent) -> bool,
+) -> Result<StructuredGenOutput, String> {
+    use crate::sampling::{sample_from_probs, Rng};
+    use crate::structured::StructuredEvent;
+
+    let mut result = StructuredGenOutput::default();
+    if max_tokens == 0 {
+        return Ok(result);
+    }
+    engine.prefill_chunked(prompt, visual_spans, |engine, pos, taps, count| {
+        drafter.commit_context(engine, taps, pos, count)
+    })?;
+    let vocab = engine.config().text_config.unpadded_vocab_size;
+    let mut anchor = sampler.next(engine.prefill_logits(), vocab, sampling)?;
+    let first = sampler.accept(anchor)?;
+    let at_end = matches!(first, StructuredEvent::End);
+    result.completion_tokens = 1;
+    result.stopped = !on_event(first) || at_end || sampler.closed();
+    if result.stopped || max_tokens == 1 {
+        result.stopped |= sampler.complete();
+        return Ok(result);
+    }
+
+    let greedy = sampling.is_greedy();
+    let mut rng = Rng::from_seed(sampling.seed.map(|s| s ^ 0x4c8d_a60b_75d3_783d));
+    let mut proposal_rng = Rng::from_seed(Some(rng.next_u64()));
+    let mut lookup = (greedy && std::env::var("BARE_NO_LOOKUP").as_deref() != Ok("1")).then(|| {
+        let mut index = crate::lookup::SuffixLookup::new(history);
+        index.push_tokens(&[anchor]);
+        index
+    });
+    let mut kctl = DraftLenController::new(draft_steps);
+    let ks = kctl.possible_ks();
+    engine.prewarm_verify_graphs(1..=ks.iter().copied().max().unwrap_or(1) + 1)?;
+    drafter.prewarm_draft_graphs(engine, ks)?;
+    let started = Instant::now();
+
+    while result.completion_tokens < max_tokens && engine.pos < engine.max_seq_len {
+        let pos = engine.pos;
+        let remaining = max_tokens - result.completion_tokens;
+        let k = kctl.current().min(engine.max_seq_len - pos - 1).min(remaining);
+        let mut proposal_probs = Vec::new();
+        let mut from_lookup = false;
+        let mut draft = vec![anchor];
+        if k > 0 && greedy {
+            if let Some(continuation) = lookup.as_ref().and_then(|index| index.propose_skip_drafter(k)) {
+                draft.extend_from_slice(continuation);
+                from_lookup = true;
+            } else {
+                draft = drafter.draft_block(engine, anchor, pos, k)?;
+            }
+        } else if k > 0 {
+            let (_, probabilities) = drafter.draft_block_sampled(engine, anchor, pos, k, sampling, &mut proposal_rng)?;
+            let mut proposed = sampler.fork();
+            for mut q in probabilities.into_iter().take(k) {
+                q.resize(vocab, 0.0);
+                if !proposed.mask_proposal(&mut q) { break; }
+                let candidate = sample_from_probs(&q, &mut proposal_rng);
+                let event = proposed.accept(candidate)?;
+                draft.push(candidate);
+                proposal_probs.push(q);
+                if matches!(event, StructuredEvent::End) || proposed.closed() { break; }
+            }
+        }
+
+        let (_, taps) = engine.verify_block_argmax(&draft)?;
+        let (emitted, accepted, examined, stopped) = select_structured_rows(
+            sampler, sampling, vocab, &draft, &proposal_probs, remaining,
+            |row| engine.logits_row_slice(row), &mut rng, on_event,
+        )?;
+        let commit = emitted.len();
+        anchor = *emitted.last().ok_or("structured verification produced no tokens")?;
+        result.completion_tokens += commit;
+        result.steps += 1;
+        result.accepted += accepted;
+        result.examined += examined;
+        result.drafted += draft.len() - 1;
+        result.stopped = stopped;
+        let final_step = stopped || result.completion_tokens >= max_tokens || pos + commit >= engine.max_seq_len;
+
+        engine.commit_verified(commit)?;
+        engine.record_committed_tokens(&draft[..commit], !visual_spans.is_empty());
+        drafter.commit_decode_context(engine, taps, pos, commit, final_step)?;
+        if let Some(index) = &mut lookup {
+            index.push_tokens(&emitted);
+            if from_lookup {
+                index.observe(accepted, draft.len() - 1);
+            }
+        }
+        kctl.observe(accepted, examined);
+        if final_step { break; }
+    }
+
+    result.stopped |= sampler.complete();
+    let elapsed = started.elapsed().as_secs_f64();
+    if elapsed > 0.0 {
+        result.decode_tok_s = result.completion_tokens.saturating_sub(1) as f64 / elapsed;
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod adaptive_k_tests {
     use super::*;
