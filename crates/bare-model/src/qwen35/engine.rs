@@ -1,0 +1,460 @@
+use super::{config::*, *};
+use crate::{engine::argmax_f32, BareModelEngine};
+use bare_cuda::qwen35_kernels::*;
+use bare_cuda::{
+    copy_device_async, copy_from_device_sync, copy_to_device_sync, CudaContext, CudaError,
+    CudaStream, DeviceBuffer,
+};
+use bare_runtime::mem_guard::MemoryGuard;
+use std::path::Path;
+
+pub const PREFILL_CHUNK: usize = 64;
+
+fn cuda(e: CudaError) -> String {
+    e.to_string()
+}
+
+/// One sequence, one ordered CUDA stream. The context outlives every allocation.
+pub struct Qwen35Engine {
+    kernels: Qwen35Kernels,
+    stream: CudaStream,
+    arena: DeviceBuffer,
+    weights: Qwen35Weights,
+    config: Qwen35Config,
+    kv: DeviceBuffer,
+    matrices: DeviceBuffer,
+    histories: DeviceBuffer,
+    workspace: DeviceBuffer,
+    scores: DeviceBuffer,
+    logits: Vec<f32>,
+    position: usize,
+    capacity: usize,
+    valid: bool,
+    ctx: CudaContext,
+}
+
+impl Drop for Qwen35Engine {
+    fn drop(&mut self) {
+        // Interrupted appends can still have work in flight, and the engine
+        // may have moved to another request thread since its last append.
+        if self.ctx.set_current().is_ok() {
+            let _ = self.stream.synchronize();
+        }
+    }
+}
+
+impl Qwen35Engine {
+    pub fn load(
+        dir: &Path,
+        ctx: CudaContext,
+        guard: &MemoryGuard,
+        max_seq_len: usize,
+    ) -> Result<Self, String> {
+        let config = Qwen35Config::from_file(dir.join("config.json"))?;
+        let archive = Qwen35Archive::open_dir(dir)?;
+        let binding = Qwen35Binding::bind(&config, &archive)?;
+        u32::try_from(max_seq_len).map_err(|_| "context exceeds CUDA position range")?;
+        let plan = binding.estimate(max_seq_len, PREFILL_CHUNK.min(max_seq_len))?;
+        plan.guarded_budget(guard)?;
+        ctx.set_current().map_err(cuda)?;
+        let alloc = |n: u64| DeviceBuffer::alloc(n as usize).map_err(cuda);
+        let arena = alloc(plan.weight_arena_bytes)?;
+        for entry in binding.tensors() {
+            copy_to_device_sync(arena.as_device_ptr() + entry.offset, entry.view.data)
+                .map_err(cuda)?;
+        }
+        let weights = binding.into_weights();
+        drop(archive);
+        let mut engine = Self {
+            kernels: Qwen35Kernels::load().map_err(cuda)?,
+            stream: CudaStream::new().map_err(cuda)?,
+            arena,
+            weights,
+            config,
+            kv: alloc(plan.kv_bytes)?,
+            matrices: alloc(plan.recurrent_bytes)?,
+            histories: alloc(plan.conv_history_bytes)?,
+            workspace: alloc(plan.scratch_bytes)?,
+            scores: alloc(plan.logits_bytes)?,
+            logits: vec![0.; VOCAB],
+            position: 0,
+            capacity: max_seq_len,
+            valid: false,
+            ctx,
+        };
+        engine.reset_caches()?;
+        Ok(engine)
+    }
+    fn ptr(&self, id: TensorId) -> u64 {
+        self.arena.as_device_ptr() + id.offset()
+    }
+
+    /// Diagnostic entry point. Observe the last appended token's BF16 residual
+    /// after each selected decoder layer. An observer error interrupts the append.
+    pub fn prefill_observed(
+        &mut self,
+        tokens: &[u32],
+        layers: &[usize],
+        mut observe: impl FnMut(usize, &[f32]) -> Result<(), String>,
+    ) -> Result<u32, String> {
+        if !self.valid {
+            return Err("Qwen35 sequence invalid; reset required".into());
+        }
+        if tokens.is_empty() || tokens.len() > self.capacity - self.position {
+            return Err(format!(
+                "cannot append {} tokens at {} with capacity {}",
+                tokens.len(),
+                self.position,
+                self.capacity
+            ));
+        }
+        if let Some(id) = tokens.iter().find(|&&id| id as usize >= VOCAB) {
+            return Err(format!("invalid Qwen35 token ID {id}"));
+        }
+        if layers.iter().any(|&i| i >= LAYERS) {
+            return Err("invalid observation layer".into());
+        }
+        self.ctx.set_current().map_err(cuda)?;
+        // Partial enqueues, asynchronous faults and observer failures all require
+        // resetting the entire hybrid state. Commit only after the logits transfer.
+        self.valid = false;
+        let mut pos = self.position;
+        let end = pos + tokens.len();
+        for ids in tokens.chunks(PREFILL_CHUNK) {
+            let chunk = Chunk::new(self, ids.len());
+            let mut linear = 0;
+            let mut full = 0;
+            for (row, &id) in ids.iter().enumerate() {
+                copy_device_async(
+                    chunk.residual + row as u64 * (HIDDEN * 2) as u64,
+                    self.ptr(self.weights.embed) + u64::from(id) * (HIDDEN * 2) as u64,
+                    HIDDEN * 2,
+                    &self.stream,
+                )
+                .map_err(cuda)?;
+            }
+            for (i, layer) in self.weights.layers.iter().enumerate() {
+                chunk
+                    .norm(layer.input_norm, (i != 0).then_some(chunk.branch))
+                    .map_err(cuda)?;
+                match &layer.attention {
+                    Attention::Full(w) => {
+                        chunk.full(w, full, pos).map_err(cuda)?;
+                        full += 1;
+                    }
+                    Attention::Linear(w) => {
+                        chunk.linear(w, linear).map_err(cuda)?;
+                        linear += 1;
+                    }
+                }
+                chunk
+                    .norm(layer.post_attention_norm, Some(chunk.branch))
+                    .map_err(cuda)?;
+                match &layer.mlp {
+                    Mlp::Fp8(w) => chunk.mlp(w),
+                    Mlp::Nvfp4(w) => chunk.mlp(w),
+                }
+                .map_err(cuda)?;
+                if pos + ids.len() == end && layers.contains(&i) {
+                    observe(i, &chunk.last_residual().map_err(cuda)?)?;
+                }
+            }
+            pos += ids.len();
+            if pos == end {
+                chunk.head().map_err(cuda)?;
+            }
+        }
+        self.stream.synchronize().map_err(cuda)?;
+        // SAFETY: all bit patterns are valid f32, the slice covers just this
+        // vector's initialized storage, and the device copy is synchronous.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.logits.as_mut_ptr().cast::<u8>(),
+                self.logits.len() * 4,
+            )
+        };
+        copy_from_device_sync(bytes, self.scores.as_device_ptr()).map_err(cuda)?;
+        self.position = end;
+        self.valid = true;
+        Ok(argmax_f32(&self.logits) as u32)
+    }
+}
+
+impl BareModelEngine for Qwen35Engine {
+    fn model_type(&self) -> &'static str {
+        "qwen3_5"
+    }
+    fn eos_token_id(&self) -> u32 {
+        248044
+    }
+    fn vocab_size(&self) -> usize {
+        VOCAB
+    }
+    fn max_seq_len(&self) -> usize {
+        self.capacity
+    }
+    fn pos(&self) -> usize {
+        self.position
+    }
+    fn reset_caches(&mut self) -> Result<(), String> {
+        self.valid = false;
+        self.ctx.set_current().map_err(cuda)?;
+        self.histories.memset_zero(&self.stream).map_err(cuda)?;
+        self.matrices.memset_zero(&self.stream).map_err(cuda)?;
+        // KV beyond the cursor is never read. Newly appended rows overwrite it.
+        self.stream.synchronize().map_err(cuda)?;
+        self.position = 0;
+        self.valid = true;
+        Ok(())
+    }
+    fn prefix_reuse_len(&self, _prompt: &[u32]) -> usize {
+        0
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
+        self.prefill_observed(tokens, &[], |_, _| Ok(()))
+    }
+    fn decode_step(&mut self, token: u32) -> Result<u32, String> {
+        self.prefill(&[token])
+    }
+    fn logits(&self) -> &[f32] {
+        if self.valid && self.position > 0 {
+            &self.logits
+        } else {
+            &[]
+        }
+    }
+}
+
+trait DeviceWeights {
+    fn device(&self, engine: &Qwen35Engine) -> ProjectionWeights;
+}
+impl DeviceWeights for Fp8 {
+    fn device(&self, e: &Qwen35Engine) -> ProjectionWeights {
+        ProjectionWeights::Fp8 {
+            weight: e.ptr(self.weight),
+            channel_scale: e.ptr(self.channel_scale),
+        }
+    }
+}
+impl DeviceWeights for Nvfp4 {
+    fn device(&self, e: &Qwen35Engine) -> ProjectionWeights {
+        ProjectionWeights::Nvfp4 {
+            packed: e.ptr(self.packed),
+            block_scale: e.ptr(self.block_scale),
+            input_global_scale: e.ptr(self.input_global_scale),
+            weight_global_scale: e.ptr(self.weight_global_scale),
+        }
+    }
+}
+
+// Four BF16 hidden slabs and three FP32 intermediate slabs, exactly the
+// binding estimate. Projected operands share the first intermediate slab;
+// attention partials/quantized inputs share the remaining two in stream order.
+struct Chunk<'a> {
+    e: &'a Qwen35Engine,
+    rows: u32,
+    residual: u64,
+    branch: u64,
+    normed: u64,
+    operands: u64,
+    scratch: u64,
+}
+impl<'a> Chunk<'a> {
+    fn new(e: &'a Qwen35Engine, rows: usize) -> Self {
+        let residual = e.workspace.as_device_ptr();
+        let stride = (rows * HIDDEN * 2) as u64;
+        let operands = residual + 4 * stride;
+        Self {
+            e,
+            rows: rows as u32,
+            residual,
+            branch: residual + stride,
+            normed: residual + 2 * stride,
+            operands,
+            scratch: operands + (rows * INTERMEDIATE * 4) as u64,
+        }
+    }
+    fn bf16_bytes(&self, width: usize) -> u64 {
+        u64::from(self.rows) * (width * 2) as u64
+    }
+    fn norm(&self, weight: TensorId, branch: Option<u64>) -> Result<(), CudaError> {
+        unsafe {
+            self.e.kernels.hidden_norm(
+                &self.e.stream,
+                self.rows,
+                self.residual,
+                branch,
+                self.e.ptr(weight),
+                self.e.config.rms_norm_eps,
+                self.normed,
+            )
+        }
+    }
+    fn project(
+        &self,
+        x: u64,
+        w: &impl DeviceWeights,
+        k: usize,
+        n: usize,
+        out: u64,
+    ) -> Result<(), CudaError> {
+        unsafe {
+            self.e.kernels.project(
+                &self.e.stream,
+                x,
+                w.device(self.e),
+                self.rows,
+                k as u32,
+                n as u32,
+                self.scratch,
+                ProjectionOutput::Bf16(out),
+            )
+        }
+    }
+    fn linear(&self, w: &LinearAttention, ordinal: usize) -> Result<(), CudaError> {
+        let e = self.e;
+        let qkv = self.operands;
+        let z = qkv + self.bf16_bytes(CONV_CHANNELS);
+        let a = z + self.bf16_bytes(LINEAR_VALUES);
+        let b = a + self.bf16_bytes(LINEAR_VALUE_HEADS);
+        let gated = b + self.bf16_bytes(LINEAR_VALUE_HEADS);
+        self.project(self.normed, &w.qkv, HIDDEN, CONV_CHANNELS, qkv)?;
+        self.project(self.normed, &w.z, HIDDEN, LINEAR_VALUES, z)?;
+        unsafe {
+            e.kernels.delta_ab(
+                &e.stream,
+                self.rows,
+                self.normed,
+                e.ptr(w.a),
+                e.ptr(w.b),
+                a,
+                b,
+            )?;
+        }
+        let state = DeltaState {
+            matrix: e.matrices.as_device_ptr()
+                + (ordinal * LINEAR_VALUES * LINEAR_KEY_DIM * 4) as u64,
+            history: e.histories.as_device_ptr()
+                + (ordinal * (CONV_TAPS - 1) * CONV_CHANNELS * 2) as u64,
+        };
+        let weights = DeltaWeights {
+            conv: e.ptr(w.conv),
+            a_log: e.ptr(w.a_log),
+            dt_bias: e.ptr(w.dt_bias),
+            norm: e.ptr(w.norm),
+            eps: e.config.rms_norm_eps,
+        };
+        unsafe {
+            e.kernels.delta(
+                &e.stream,
+                DeltaInputs { qkv, z, a, b },
+                weights,
+                state,
+                self.rows,
+                self.scratch,
+                gated,
+            )?;
+        }
+        self.project(gated, &w.out, LINEAR_VALUES, HIDDEN, self.branch)
+    }
+    fn full(&self, w: &FullAttention, ordinal: usize, position: usize) -> Result<(), CudaError> {
+        const Q: usize = QUERY_HEADS * HEAD_DIM;
+        const KV: usize = KV_HEADS * HEAD_DIM;
+        let e = self.e;
+        let q = self.operands;
+        let key = q + self.bf16_bytes(2 * Q);
+        let value = key + self.bf16_bytes(KV);
+        let gated = value + self.bf16_bytes(KV);
+        self.project(self.normed, &w.q, HIDDEN, 2 * Q, q)?;
+        self.project(self.normed, &w.k, HIDDEN, KV, key)?;
+        self.project(self.normed, &w.v, HIDDEN, KV, value)?;
+        let plane = (e.capacity * KV) as u64;
+        let kc = e.kv.as_device_ptr() + 2 * ordinal as u64 * plane;
+        let cache = AttentionCache {
+            key: kc,
+            value: kc + plane,
+            k_scale: e.ptr(w.k_scale),
+            v_scale: e.ptr(w.v_scale),
+            capacity: e.capacity as u32,
+        };
+        let norm = AttentionNorm {
+            q_weight: e.ptr(w.q_norm),
+            k_weight: e.ptr(w.k_norm),
+            eps: e.config.rms_norm_eps,
+            rope_theta: e.config.rope_theta,
+        };
+        unsafe {
+            e.kernels.full_attention(
+                &e.stream,
+                q,
+                key,
+                value,
+                norm,
+                cache,
+                position as u32,
+                self.rows,
+                self.scratch,
+                gated,
+            )?;
+        }
+        self.project(gated, &w.o, Q, HIDDEN, self.branch)
+    }
+    fn mlp(&self, w: &Projections<impl DeviceWeights>) -> Result<(), CudaError> {
+        let gate = self.operands;
+        let up = gate + self.bf16_bytes(INTERMEDIATE);
+        self.project(self.normed, &w.gate, HIDDEN, INTERMEDIATE, gate)?;
+        self.project(self.normed, &w.up, HIDDEN, INTERMEDIATE, up)?;
+        unsafe {
+            self.e
+                .kernels
+                .swiglu(&self.e.stream, gate, up, self.rows * INTERMEDIATE as u32)?;
+        }
+        self.project(gate, &w.down, INTERMEDIATE, HIDDEN, self.branch)
+    }
+    fn head(&self) -> Result<(), CudaError> {
+        let e = self.e;
+        let offset = (self.rows as u64 - 1) * (2 * HIDDEN) as u64;
+        unsafe {
+            e.kernels.hidden_norm(
+                &e.stream,
+                1,
+                self.residual + offset,
+                Some(self.branch + offset),
+                e.ptr(e.weights.final_norm),
+                e.config.rms_norm_eps,
+                self.normed,
+            )?;
+            e.kernels.project(
+                &e.stream,
+                self.normed,
+                e.weights.lm_head.device(e),
+                1,
+                HIDDEN as u32,
+                VOCAB as u32,
+                self.scratch,
+                ProjectionOutput::LogitsF32(e.scores.as_device_ptr()),
+            )
+        }
+    }
+    fn last_residual(&self) -> Result<Vec<f32>, CudaError> {
+        self.e.stream.synchronize()?;
+        let row = |base| {
+            let mut b = vec![0u8; 2 * HIDDEN];
+            copy_from_device_sync(&mut b, base + self.bf16_bytes(HIDDEN) - (2 * HIDDEN) as u64)?;
+            Ok::<_, CudaError>(b)
+        };
+        let branch = row(self.branch)?;
+        let residual = row(self.residual)?;
+        let widen = |b: [u8; 2]| f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16);
+        Ok(branch
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(residual.as_chunks::<2>().0)
+            .map(|(&b, &r)| {
+                let bits = (widen(b) + widen(r)).to_bits();
+                f32::from_bits(bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff0000)
+            })
+            .collect())
+    }
+}

@@ -23,6 +23,7 @@ struct Case {
     input_ids: Vec<usize>,
     teacher_ids: Vec<usize>,
     positions: Vec<usize>,
+    teacher_top1_candidates: Vec<Vec<usize>>,
     greedy_ids: Vec<usize>,
     logits_file: String,
     sha256: String,
@@ -42,6 +43,8 @@ struct Run {
 
 #[derive(Deserialize)]
 struct HiddenFile {
+    max_abs: f64,
+    mean_abs: f64,
     file: String,
     sha256: String,
 }
@@ -227,4 +230,259 @@ fn qwen35_reference_manifest() {
         manifest.cases["thinking_off"].input_ids
     );
     check_sha256(Path::new(&path), FROZEN_MANIFEST);
+}
+
+use bare_cuda::{CudaContext, CudaDevice};
+use bare_model::{qwen35::Qwen35Engine, BareModelEngine};
+use bare_runtime::mem_guard::MemoryGuard;
+
+fn load_engine(limit: usize) -> Qwen35Engine {
+    bare_cuda::init().unwrap();
+    let ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    Qwen35Engine::load(
+        Path::new(&std::env::var("BARE_QWEN35_MODEL").unwrap()),
+        ctx,
+        &MemoryGuard::new(Default::default()),
+        limit,
+    )
+    .unwrap()
+}
+
+#[test]
+#[ignore = "requires GB10 and pinned checkpoint"]
+fn qwen35_sequence_lifecycle() {
+    let mut e = load_engine(65);
+    // Fresh B vs A -> interrupted append -> reset -> B. Rejected preflight
+    // must preserve even the last usable logits and the ability to continue.
+    let b: Vec<_> = (0..65).collect();
+    e.prefill(&b).unwrap();
+    assert_eq!(e.pos(), 65);
+    let fresh = e.logits().to_vec();
+    assert!(e.decode_step(0).is_err());
+    assert_eq!(e.logits(), fresh);
+    e.reset_caches().unwrap();
+    assert!(e.logits().is_empty());
+    e.prefill(&[42]).unwrap();
+    let saved = e.logits().to_vec();
+    assert!(e.prefill(&[0, VOCAB as u32]).is_err());
+    assert_eq!(e.logits(), saved);
+    assert_eq!(e.pos(), 1);
+    e.decode_step(17).unwrap();
+    assert!(e
+        .prefill_observed(&[1], &[3], |_, _| Err("interrupted".into()))
+        .is_err());
+    assert_eq!(e.pos(), 2);
+    assert!(e.logits().is_empty());
+    assert!(e.decode_step(2).is_err());
+    e.reset_caches().unwrap();
+    assert_eq!(e.prefix_reuse_len(&b), 0);
+    e.prefill(&b).unwrap();
+    assert_eq!(e.logits(), fresh);
+    e.reset_caches().unwrap();
+    for &token in &b {
+        e.decode_step(token).unwrap();
+    }
+    assert_eq!(e.pos(), 65);
+    assert_eq!(e.logits(), fresh);
+}
+
+#[derive(Default)]
+struct Difference {
+    max: f64,
+    sum: f64,
+    count: usize,
+}
+impl Difference {
+    fn add(&mut self, actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        for (&a, &b) in actual.iter().zip(expected) {
+            assert!(a.is_finite() && b.is_finite());
+            let d = (a - b).abs() as f64;
+            self.sum += d;
+            self.max = self.max.max(d);
+        }
+        self.count += actual.len();
+    }
+    fn mean(&self) -> f64 {
+        self.sum / self.count as f64
+    }
+}
+// Match the frozen NumPy oracle's contiguous float64 sum. Serial addition
+// differs in the last bits, which matters at an inclusive measured bound.
+fn pairwise_sum(values: &[f64]) -> f64 {
+    if values.len() > 128 {
+        let mid = values.len() / 2 / 8 * 8;
+        return pairwise_sum(&values[..mid]) + pairwise_sum(&values[mid..]);
+    }
+    let (blocks, tail) = values.as_chunks::<8>();
+    let mut sums = [0.; 8];
+    for block in blocks {
+        for (sum, &value) in sums.iter_mut().zip(block) {
+            *sum += value;
+        }
+    }
+    let [a, b, c, d, e, f, g, h] = sums;
+    tail.iter()
+        .fold(((a + b) + (c + d)) + ((e + f) + (g + h)), |x, y| x + y)
+}
+
+fn nll(row: &[f32], target: usize) -> f64 {
+    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let terms: Vec<_> = row.iter().map(|&x| (f64::from(x) - max).exp()).collect();
+    max + terms.chunks(8192).map(pairwise_sum).sum::<f64>().ln() - f64::from(row[target])
+}
+fn tensor(dir: &Path, file: &str, hash: &str) -> Vec<f32> {
+    let path = dir.join(file);
+    check_sha256(&path, hash);
+    fs::read(path)
+        .unwrap()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&x| f32::from_le_bytes(x))
+        .collect()
+}
+
+fn logits_hash(rows: &[f32]) -> String {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("sha256sum")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for row in rows.chunks(VOCAB) {
+        let bytes: Vec<_> = row.iter().flat_map(|x| x.to_le_bytes()).collect();
+        input.write_all(&bytes).unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()[..64].to_owned()
+}
+
+fn prompt_chunks(
+    e: &mut Qwen35Engine,
+    ids: &[u32],
+    chunk: usize,
+    layers: &[usize],
+    observe: impl FnMut(usize, &[f32]) -> Result<(), String>,
+) -> u32 {
+    e.reset_caches().unwrap();
+    let mut parts = ids.chunks(chunk);
+    let last = parts.next_back().unwrap();
+    for part in parts {
+        e.prefill(part).unwrap();
+    }
+    e.prefill_observed(last, layers, observe).unwrap()
+}
+#[test]
+#[ignore = "requires GB10, pinned checkpoint and frozen oracle"]
+fn qwen35_sequence_parity() {
+    let path = std::env::var("BARE_QWEN35_REFERENCE").unwrap();
+    let path = Path::new(&path);
+    check_sha256(path, FROZEN_MANIFEST);
+    let dir = path.parent().unwrap();
+    let manifest: Manifest = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let mut e = load_engine(128);
+    let mut failed = Vec::new();
+    let layers = [0, 3, 55, 56];
+    for (name, c) in &manifest.cases {
+        let prompt: Vec<_> = c.input_ids.iter().map(|&i| i as u32).collect();
+        let hidden: Vec<_> = layers
+            .iter()
+            .map(|l| {
+                let h = &c.hidden[&l.to_string()];
+                tensor(dir, &h.file, &h.sha256)
+            })
+            .collect();
+        let reference = tensor(dir, &c.logits_file, &c.sha256);
+        let single = &c.runs["single"];
+        let greedy_rows = tensor(dir, &single.greedy_file, &single.greedy_sha256);
+        let observed: Vec<_> = c.runs.values().map(|r| r.greedy_ids.as_slice()).collect();
+        for chunk in [1, 7, 64] {
+            // Identical execution for all chunk sizes on a one-token prompt.
+            if prompt.len() == 1 && chunk != 1 {
+                continue;
+            }
+            let mut hidden_diff: [Difference; 4] = Default::default();
+            let mut diff = Difference::default();
+            let mut nll_errors = Vec::new();
+            let mut rows = Vec::with_capacity(c.teacher_ids.len() * VOCAB);
+            let mut winners = vec![];
+            let mut valid_teacher = true;
+            let mut matches = 0;
+            for (step, &target) in c.teacher_ids.iter().enumerate() {
+                let observe = |layer, row: &[f32]| {
+                    let i = layers.iter().position(|&x| x == layer).unwrap();
+                    hidden_diff[i].add(row, &hidden[i][step * 5120..(step + 1) * 5120]);
+                    Ok(())
+                };
+                let g = if step == 0 {
+                    prompt_chunks(&mut e, &prompt, chunk, &layers, observe)
+                } else {
+                    e.prefill_observed(&[c.teacher_ids[step - 1] as u32], &layers, observe)
+                        .unwrap()
+                } as usize;
+                assert_eq!(e.pos() - 1, c.positions[step]);
+                let row = &reference[step * VOCAB..(step + 1) * VOCAB];
+                diff.add(e.logits(), row);
+                rows.extend_from_slice(e.logits());
+                nll_errors.push((nll(e.logits(), target) - nll(row, target)).abs());
+                let winner = bare_model::engine::argmax_f32(row);
+                matches += usize::from(winner == g);
+                winners.push(g);
+                valid_teacher &= c.teacher_top1_candidates[step].contains(&g)
+                    && f64::from(row[winner] - row[g]) <= c.tolerances["near_tie"];
+            }
+            e.decode_step(*c.teacher_ids.last().unwrap() as u32)
+                .unwrap();
+            let nll_error = pairwise_sum(&nll_errors) / nll_errors.len() as f64;
+            let forced_hash = logits_hash(&rows);
+            rows.clear();
+            let mut token = prompt_chunks(&mut e, &prompt, chunk, &[], |_, _| Ok(()));
+            let mut greedy = vec![token as usize];
+            rows.extend_from_slice(e.logits());
+            for _ in 1..c.greedy_ids.len() {
+                token = e.decode_step(token).unwrap();
+                greedy.push(token as usize);
+                rows.extend_from_slice(e.logits());
+            }
+            let valid_path = valid_greedy(
+                &greedy,
+                &c.greedy_ids,
+                &observed,
+                c.tolerances["near_tie"],
+                |s, t| greedy_rows[s * VOCAB + t],
+            );
+            let first = greedy.iter().zip(&c.greedy_ids).position(|(a, b)| a != b);
+            let mut ok = valid_path
+                && valid_teacher
+                && diff.max <= c.tolerances["max_abs"]
+                && diff.mean() <= c.tolerances["mean_abs"]
+                && nll_error <= c.tolerances["mean_nll_abs"];
+            eprintln!("{name} chunk={chunk} logits max={} mean={} nll={nll_error} teacher={matches}/8 {winners:?} valid={valid_teacher} greedy={greedy:?} first={first:?} valid={valid_path}",diff.max,diff.mean());
+            eprintln!(
+                "  logits SHA-256: forced={forced_hash} greedy={}",
+                logits_hash(&rows)
+            );
+            for (l, d) in layers.iter().zip(hidden_diff) {
+                let bound = &c.hidden[&l.to_string()];
+                let pass = d.max <= bound.max_abs && d.mean() <= bound.mean_abs;
+                eprintln!(
+                    "  layer {l}: {} / {} <= {} / {}: {pass}",
+                    d.max,
+                    d.mean(),
+                    bound.max_abs,
+                    bound.mean_abs
+                );
+                ok &= pass;
+            }
+            if !ok {
+                failed.push((name, chunk));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "outside frozen bounds: {failed:?}");
 }

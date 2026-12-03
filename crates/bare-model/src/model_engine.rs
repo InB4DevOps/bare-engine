@@ -1,7 +1,6 @@
 //! Model-agnostic engine interface and generation loop.
 //!
-//! `InklingEngine` (with or without DSpark speculation, which stays model-specific) and
-//! `Qwen3MoeEngine` both implement `BareModelEngine`; the CLI picks one from `config.json`.
+//! Inkling, Qwen3 MoE and Qwen3.5 text implement `BareModelEngine`.
 
 use std::path::Path;
 use std::time::Instant;
@@ -17,7 +16,7 @@ pub trait BareModelEngine {
     /// Vocabulary entries that may be sampled (excludes padding rows).
     fn vocab_size(&self) -> usize;
     fn max_seq_len(&self) -> usize;
-    /// Tokens currently in the KV cache.
+    /// Number of successfully committed input tokens.
     fn pos(&self) -> usize;
     fn reset_caches(&mut self) -> Result<(), String>;
     /// Prompt tokens already resident that a request may skip (0 = reset required).

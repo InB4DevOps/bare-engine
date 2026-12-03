@@ -153,11 +153,12 @@ extern "C" __global__ void qwen35_prepare_qkv(
     const __nv_bfloat16* x = is_k ? key + kv_row : q_gate + (row * 24 + head) * 512;
     const __nv_bfloat16* weight = is_k ? kw : qw;
     float a = float(x[t]), b = float(x[t + 128]);
-    float sum = warp_sum(a * a + b * b);
+    float even = float(x[2 * t]), odd = float(x[2 * t + 1]);
+    float sum = warp_sum(fmaf(even, even, odd * odd));
     __shared__ float sums[4], norm[64];
     if (t % 32 == 0) sums[t / 32] = sum;
     __syncthreads();
-    float inv = rsqrtf(((sums[0] + sums[1]) + (sums[2] + sums[3])) / 256.f + eps);
+    float inv = rsqrtf(((sums[0] + sums[2]) + (sums[1] + sums[3])) / 256.f + eps);
     a = float(__float2bfloat16_rn((a * inv) * (1.f + float(weight[t]))));
     b = float(__float2bfloat16_rn((b * inv) * (1.f + float(weight[t + 128]))));
     // Both the normalized vectors and the vLLM sin/cos cache are BF16.
@@ -185,18 +186,143 @@ extern "C" __global__ void qwen35_prepare_qkv(
     }
 }
 
+// Each warp evaluates eight columns; all sixteen MMA rows carry the same
+// query. Probabilities and V use the same instruction for the weighted sum.
+__device__ __forceinline__ void q35_mma(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t b0,
+                                        uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3},{%4,%4,%5,%5},{%6,%7},{%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ uint32_t kv_pair(const __nv_fp8_e4m3* p, int stride) {
+    return __bfloat16_as_ushort(__float2bfloat16(float(p[0]))) |
+           (uint32_t(__bfloat16_as_ushort(__float2bfloat16(float(p[stride])))) << 16);
+}
+
+__device__ void attention_short(const __nv_bfloat16* query, const __nv_fp8_e4m3* keys,
+                                const __nv_fp8_e4m3* values, size_t visible, float scale,
+                                float* out) {
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    int pair = (lane % 4) * 2, key = warp * 8 + lane / 4;
+    constexpr int stride = 4 * 256;
+    __shared__ float logits[64];
+    __shared__ __align__(4) __nv_bfloat16 prob[64];
+    float accum[4][4] = {};
+    float running_max = -INFINITY, denom = 0.f;
+    for (size_t start = 0; start < visible; start += 64) {
+        int count = min(size_t(64), visible - start);
+        float scores[4] = {};
+        for (int k = 0; k < 256; k += 16) {
+            const uint32_t* qa = reinterpret_cast<const uint32_t*>(query + k + pair);
+            uint32_t b0 = 0, b1 = 0;
+            if (key < count) {
+                const auto* kb = keys + start * stride + key * stride + k + pair;
+                b0 = kv_pair(kb, 1);
+                b1 = kv_pair(kb + 8, 1);
+            }
+            q35_mma(scores, qa[0], qa[4], b0, b1);
+        }
+        if (lane < 4) {
+            int col = warp * 8 + pair;
+            logits[col] = col < count ? scores[0] * scale : -INFINITY;
+            logits[col + 1] = col + 1 < count ? scores[1] * scale : -INFINITY;
+        }
+        __syncthreads();
+        float mx = fmaxf(logits[lane], logits[lane + 32]);
+        for (int d = 16; d; d /= 2)
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, d));
+        if (threadIdx.x < 64) {
+            constexpr float log2e = 1.4426950408889634f;
+            prob[threadIdx.x] =
+                threadIdx.x < count
+                    ? __float2bfloat16_rn(exp2f(fmaf(logits[threadIdx.x], log2e, -(mx * log2e))))
+                    : __float2bfloat16(0.f);
+        }
+        __syncthreads();
+        float updated_max = fmaxf(running_max, mx);
+        float old_scale = expf(running_max - updated_max);
+        float tile_scale = expf(mx - updated_max);
+        float sum[4] = {};
+        for (int k = 0; k < count; k += 16) {
+            const uint32_t* pa = reinterpret_cast<const uint32_t*>(prob + k + pair);
+            q35_mma(sum, pa[0], pa[4], 0x3f803f80, 0x3f803f80);
+        }
+        denom = __fmul_rn(denom, old_scale) + __fmul_rn(sum[0], tile_scale);
+        running_max = updated_max;
+        __syncthreads();
+        // The denominator incorporates the FP32 tile scale. P*V consumes
+        // probabilities rescaled in BF16 before they enter the next MMA.
+        if (threadIdx.x < 64 && tile_scale != 1.f)
+            prob[threadIdx.x] = __hmul(prob[threadIdx.x], __float2bfloat16_rn(tile_scale));
+        __syncthreads();
+        for (int tile = 0; tile < 4; ++tile) {
+            int channel = tile * 64 + warp * 8 + lane / 4;
+            for (float& x : accum[tile])
+                x *= old_scale;
+            for (int k = 0; k < count; k += 16) {
+                const uint32_t* pa = reinterpret_cast<const uint32_t*>(prob + k + pair);
+                uint32_t b[2] = {};
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    int row = k + pair + j * 8;
+                    if (row + 1 < count)
+                        b[j] = kv_pair(values + (start + row) * stride + channel, stride);
+                    else if (row < count)
+                        b[j] = __bfloat16_as_ushort(
+                            __float2bfloat16(float(values[(start + row) * stride + channel])));
+                }
+                q35_mma(accum[tile], pa[0], pa[4], b[0], b[1]);
+            }
+        }
+        __syncthreads();
+    }
+    for (int tile = 0; tile < 4; ++tile) {
+        if (lane < 4) {
+            int col = tile * 64 + warp * 8 + pair;
+            out[col] = accum[tile][0];
+            out[col + 1] = accum[tile][1];
+        }
+    }
+    if (threadIdx.x == 0) {
+        out[256] = running_max;
+        out[257] = denom;
+    }
+}
+
 // Up to four contiguous KV partitions, each with its own normalization max.
 // Determine their boundaries from this query's visible prefix, not chunk end.
 // Eight warps cooperate on a tile. As in XQA/FlashInfer, QK accumulates
 // in FP32, then the exponentials round to BF16 for both rowsum and P*V.
-extern "C" __global__ void qwen35_attend(
-    const __nv_bfloat16* query, const __nv_fp8x4_e4m3* keys, const __nv_fp8x4_e4m3* values,
-    const __nv_bfloat16* k_scale, uint32_t position, uint32_t splits, float* partials
-) {
+extern "C" __global__ void qwen35_attend(const __nv_bfloat16* query, const __nv_fp8x4_e4m3* keys,
+                                         const __nv_fp8x4_e4m3* values,
+                                         const __nv_bfloat16* k_scale, const __nv_bfloat16* v_scale,
+                                         uint32_t position, uint32_t splits, float* partials) {
     int t = threadIdx.x, warp = t / 32, lane = t % 32;
     int head = blockIdx.y / splits, split = blockIdx.y % splits;
     size_t query_head = size_t(blockIdx.x) * 24 + head;
     size_t visible = size_t(position) + blockIdx.x + 1;
+    if (visible <= 256) {
+        float* out = partials + (query_head * splits + split) * 258;
+        if (split != 0) {
+            out[t] = 0.f;
+            if (t == 0) {
+                out[256] = -INFINITY;
+                out[257] = 0.f;
+            }
+            return;
+        }
+        size_t index = (head / 6) * 256;
+        // XQA carries a shared KV scale and the Q:V ratio. The two FP32
+        // operations are observable at BF16 softmax rounding boundaries.
+        float vs = float(*v_scale);
+        float qk_scale = (__fdiv_rn(float(*k_scale), vs) * vs) / 16.f;
+        attention_short(
+            query + query_head * 256, reinterpret_cast<const __nv_fp8_e4m3*>(keys) + index,
+            reinterpret_cast<const __nv_fp8_e4m3*>(values) + index, visible, qk_scale, out);
+        return;
+    }
     const __nv_bfloat16* q = query + query_head * 256 + lane * 4;
     float qreg[8], acc[8] = {};
     #pragma unroll
@@ -253,7 +379,7 @@ extern "C" __global__ void qwen35_attend(
         #pragma unroll
         for (int i = 0; i < 8; ++i) acc[i] = acc[i] * old + tile[i];
     }
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 8; ++i)
         numerators[warp][(i / 4) * 128 + lane * 4 + i % 4] = acc[i];
     __syncthreads();
@@ -281,7 +407,7 @@ extern "C" __global__ void qwen35_merge_gate(
         num += part[threadIdx.x] * f;
         denom += part[257] * f;
     }
-    __nv_bfloat16 attention = __float2bfloat16_rn((num / denom) * float(*v_scale));
+    __nv_bfloat16 attention = __float2bfloat16_rn(num * (__frcp_rn(denom) * float(*v_scale)));
     float gate = float(q_gate[head * 512 + 256 + threadIdx.x]);
     __nv_bfloat16 sigmoid = __float2bfloat16_rn(1.f / (1.f + expf(-gate)));
     out[head * 256 + threadIdx.x] = __hmul(attention, sigmoid);
@@ -396,4 +522,65 @@ extern "C" __global__ void qwen35_delta_norm(
         float swish = g * delta_div(1.f, 1.f + __expf(-g));
         out[start+i] = __float2bfloat16_rn(float(out[start+i]) * inv * float(weight[d+i]) * swish);
     }
+}
+
+// Gemma-style add/RMS: the sum used for normalization stays in FP32;
+// only the saved residual and the affine output are rounded to BF16.
+extern "C" __global__ void qwen35_hidden_norm(__nv_bfloat16 *residual, const __nv_bfloat16 *branch,
+                                              const __nv_bfloat16 *weight, float eps,
+                                              __nv_bfloat16 *out) {
+    constexpr int width = 5120;
+    int base = blockIdx.x * width;
+    // The pinned FP32 mean sums four independent strided vectors, then
+    // halves the partials from the full block width down to one lane.
+    float sums[4] = {};
+    for (int j = threadIdx.x * 4; j < width; j += blockDim.x * 4) {
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            float x = float(residual[base + j + v]);
+            if (branch) x += float(branch[base + j + v]);
+            sums[v] += __fmul_rn(x, x);
+        }
+    }
+    __shared__ float partial[512];
+    partial[threadIdx.x] = ((sums[0] + sums[1]) + sums[2]) + sums[3];
+    for (int stride = blockDim.x / 2; stride; stride /= 2) {
+        __syncthreads();
+        if (threadIdx.x < stride) partial[threadIdx.x] += partial[threadIdx.x + stride];
+    }
+    __syncthreads();
+    float inv = rsqrtf(__fmul_rn(partial[0], 1.f / width) + eps);
+    for (int j = threadIdx.x; j < width; j += blockDim.x) {
+        float x = float(residual[base + j]);
+        if (branch) {
+            x += float(branch[base + j]);
+            residual[base + j] = __float2bfloat16_rn(x);
+        }
+        out[base + j] = __float2bfloat16_rn(x * inv * (1.f + float(weight[j])));
+    }
+}
+
+extern "C" __global__ void qwen35_swiglu(__nv_bfloat16 *gate, const __nv_bfloat16 *up, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float x = float(gate[i]);
+        gate[i] = __float2bfloat16_rn(x / (1.f + expf(-x))) * up[i];
+    }
+}
+
+// Two unquantized 48x5120 projections feed each recurrence. Use the same
+// ordered FP32 dot for every token irrespective of its surrounding chunk.
+extern "C" __global__ void qwen35_delta_ab(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
+                                           const __nv_bfloat16 *wb, __nv_bfloat16 *a,
+                                           __nv_bfloat16 *b) {
+    int channel = blockIdx.y * 8 + threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    const auto *w = (channel < 48 ? wa : wb) + (channel % 48) * 5120;
+    x += blockIdx.x * 5120;
+    float acc = 0.f;
+    for (int j = lane; j < 5120; j += 32)
+        acc = fmaf(float(x[j]), float(w[j]), acc);
+    for (int d = 16; d; d >>= 1)
+        acc += __shfl_down_sync(0xffffffff, acc, d);
+    if (!lane) (channel < 48 ? a : b)[blockIdx.x * 48 + channel % 48] = __float2bfloat16_rn(acc);
 }

@@ -1,9 +1,11 @@
-//! CPU checkpoint validation and allocation plan for the dense hybrid text target.
+//! Direct checkpoint binding, memory planning and dense hybrid CUDA inference.
 mod archive;
 pub mod config;
+mod engine;
 mod weights;
 pub use archive::Qwen35Archive;
 pub use config::{LayerType, Qwen35Config};
+pub use engine::{Qwen35Engine, PREFILL_CHUNK};
 pub use weights::*;
 
 use bare_runtime::mem_guard::{MemoryBudget, MemoryGuard, MemoryGuardError};
@@ -23,10 +25,9 @@ pub struct MemoryEstimate {
     pub total_bytes: u64,
 }
 
-/// Reusable chunk workspace: two hidden-width FP32 rows (residual + normalized
-/// input) and three intermediate-width FP32 rows (gate, up, product). Attention
-/// may alias those three slabs for Q/gate/K/V or QKV/Z/gates; projections can
-/// reuse dead rows for activation packing. LM head consumes only the last row.
+/// Four BF16 hidden slabs and three FP32-sized intermediate slabs. The engine
+/// overlays gate/up or attention operands on the first intermediate slab and
+/// uses the last two for projection packing or attention partials, in order.
 pub const SCRATCH_BYTES_PER_ROW: u64 = ((2 * HIDDEN + 3 * INTERMEDIATE) * 4) as u64;
 
 impl Qwen35Binding<'_> {

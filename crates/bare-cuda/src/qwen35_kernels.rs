@@ -112,6 +112,9 @@ pub struct Qwen35Kernels {
     delta_prepare: CUfunction,
     delta_recur: CUfunction,
     delta_norm: CUfunction,
+    hidden_norm: CUfunction,
+    delta_ab: CUfunction,
+    swiglu: CUfunction,
 }
 
 // SAFETY: handles are immutable, owned by the retained module, and the driver
@@ -167,8 +170,78 @@ impl Qwen35Kernels {
             delta_prepare: get("qwen35_delta_prepare")?,
             delta_recur: get("qwen35_delta_recur")?,
             delta_norm: get("qwen35_delta_norm")?,
+            delta_ab: get("qwen35_delta_ab")?,
+            hidden_norm: get("qwen35_hidden_norm")?,
+            swiglu: get("qwen35_swiglu")?,
             _module: module,
         })
+    }
+
+    /// Normalize `[rows,5120]` and optionally add a branch to the residual.
+    /// # Safety
+    /// All pointers name distinct BF16 regions live until stream completion;
+    /// weight has 5120 entries. Order all prior uses on the supplied stream.
+    pub unsafe fn hidden_norm(
+        &self,
+        stream: &CudaStream,
+        rows: u32,
+        residual: u64,
+        branch: Option<u64>,
+        weight: u64,
+        eps: f32,
+        out: u64,
+    ) -> Result<(), CudaError> {
+        let branch = branch.unwrap_or(0);
+        launch(
+            self.hidden_norm,
+            (rows, 1),
+            512,
+            stream,
+            args![residual, branch, weight, eps, out],
+        )
+    }
+
+    /// Compute the two BF16 recurrent gates with identical reduction order at every batch size.
+    /// # Safety
+    /// x is BF16 `[rows,5120]`, wa and wb are BF16 `[48,5120]`, a and b are
+    /// BF16 `[rows,48]`. All regions must be disjoint, live and stream-ordered.
+    pub unsafe fn delta_ab(
+        &self,
+        stream: &CudaStream,
+        rows: u32,
+        x: u64,
+        wa: u64,
+        wb: u64,
+        a: u64,
+        b: u64,
+    ) -> Result<(), CudaError> {
+        launch(
+            self.delta_ab,
+            (rows, 12),
+            256,
+            stream,
+            args![x, wa, wb, a, b],
+        )
+    }
+
+    /// Multiply in place by the up branch after applying SiLU to the gate.
+    /// # Safety
+    /// Both addresses name disjoint BF16 arrays of n elements, live and
+    /// ordered on the supplied stream until completion.
+    pub unsafe fn swiglu(
+        &self,
+        stream: &CudaStream,
+        gate: u64,
+        up: u64,
+        n: u32,
+    ) -> Result<(), CudaError> {
+        launch(
+            self.swiglu,
+            (n.div_ceil(256), 1),
+            256,
+            stream,
+            args![gate, up, n],
+        )
     }
 
     /// Quantize BF16 `[rows,k]` then project to `[rows,n]`. Asynchronous,
@@ -369,7 +442,8 @@ impl Qwen35Kernels {
     /// data, 4-byte alignment for `scratch` (at least `attention_scratch_bytes(rows)`
     /// bytes), and BF16-aligned norm weights/scales. Scales and normalization
     /// parameters must be validated by the binding. Order all prior cache writes
-    /// on the stream. If a launch fails after the append, invalidate the sequence.
+    /// on the stream; order cross-stream reuse with events and keep every region
+    /// live until completion. If a launch fails after the append, invalidate the sequence.
     pub unsafe fn full_attention(
         &self,
         stream: &CudaStream,
@@ -407,7 +481,7 @@ impl Qwen35Kernels {
             v_scale,
             ..
         } = cache;
-        let splits = (position + rows).div_ceil(64).min(4);
+        let splits = if position + rows <= 256 { 1 } else { 4 };
         launch(
             self.prepare_qkv,
             (rows, 28),
@@ -423,7 +497,7 @@ impl Qwen35Kernels {
             (rows, 24 * splits),
             256,
             stream,
-            args![out, kc, vc, k_scale, position, splits, scratch],
+            args![out, kc, vc, k_scale, v_scale, position, splits, scratch],
         )?;
         launch(
             self.merge_gate,
