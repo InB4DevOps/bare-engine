@@ -336,6 +336,7 @@ def run_chat_stream(
     top_p: float = 0.9,
     seed: int = 42,
     require_full_length: bool = False,
+    response_format: dict | None = None,
 ) -> dict:
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -352,6 +353,8 @@ def run_chat_stream(
     }
     if temperature > 0.0:
         body["seed"] = seed
+    if response_format is not None:
+        body["response_format"] = response_format
 
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/v1/chat/completions",

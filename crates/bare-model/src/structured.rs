@@ -990,7 +990,8 @@ impl TokenTrie {
 /// tokenizer would replace partial UTF-8 sequences and lose their original bytes.
 pub struct TokenVocabulary {
     pieces: Vec<Option<Box<[u8]>>>,
-    plain_ids: Vec<u32>,
+    // Unicode scalar count by token ID; zero for pieces needing the grammar.
+    plain_chars: Vec<usize>,
     plain: TokenTrie,
     syntax: TokenTrie,
 }
@@ -1077,16 +1078,16 @@ impl TokenVocabulary {
     }
 
     fn new(pieces: Vec<Option<Box<[u8]>>>) -> Self {
-        let mut plain_ids = Vec::new();
+        let mut plain_chars = vec![0; pieces.len()];
         let mut plain = TokenTrie::new();
         let mut syntax = TokenTrie::new();
         for (id, token) in pieces.iter().enumerate() {
             if let Some(piece) = token {
                 let id = id as u32;
-                if std::str::from_utf8(piece).is_ok()
-                    && piece.iter().all(|b| !matches!(b, 0..=31 | b'"' | b'\\'))
-                {
-                    plain_ids.push(id);
+                if let Some(text) = std::str::from_utf8(piece).ok().filter(|s|
+                    !s.is_empty() && s.bytes().all(|b| !matches!(b, 0..=31 | b'"' | b'\\'))
+                ) {
+                    plain_chars[id as usize] = text.chars().count();
                     plain.insert(piece, id);
                 } else {
                     syntax.insert(piece, id);
@@ -1095,7 +1096,7 @@ impl TokenVocabulary {
         }
         Self {
             pieces,
-            plain_ids,
+            plain_chars,
             plain,
             syntax,
         }
@@ -1106,11 +1107,10 @@ impl TokenVocabulary {
     }
 
     fn mask(&self, state: &JsonState<'_>, logits: &[f32], masked: &mut [f32]) {
-        if state.unrestricted_string() {
-            for &token in &self.plain_ids {
-                let token = token as usize;
-                if token < masked.len() {
-                    masked[token] = logits[token];
+        if let Some(remaining) = state.plain_string_budget() {
+            for ((dst, &src), &chars) in masked.iter_mut().zip(logits).zip(&self.plain_chars) {
+                if chars != 0 && chars <= remaining {
+                    *dst = src;
                 }
             }
         } else {
@@ -1121,17 +1121,22 @@ impl TokenVocabulary {
 }
 
 impl JsonState<'_> {
-    fn unrestricted_string(&self) -> bool {
-        matches!(&self.lex, Lex::String(s, false) if s.tail == StringTail::Normal)
-            && self.schema.permits_string_extension(self, 0)
+    /// Only valid at a scalar boundary in a value string. Keys, escapes and
+    /// value-dependent schemas still need the exact incremental parser.
+    fn plain_string_budget(&self) -> Option<usize> {
+        match &self.lex {
+            Lex::String(s, false) if s.tail == StringTail::Normal =>
+                self.schema.string_limit(self, 0)?.checked_sub(s.len),
+            _ => None,
+        }
     }
 }
 
 impl Schema {
-    fn permits_string_extension(&self, state: &JsonState<'_>, at: usize) -> bool {
+    fn string_limit(&self, state: &JsonState<'_>, at: usize) -> Option<usize> {
         let r = match self {
-            Schema::Any => return true,
-            Schema::Never => return false,
+            Schema::Any => return Some(usize::MAX),
+            Schema::Never => return None,
             Schema::Constraints(r) => r,
         };
         if r.constant.is_some()
@@ -1139,15 +1144,15 @@ impl Schema {
             || !r.any_of.is_empty()
             || !r.one_of.is_empty()
         {
-            return false;
+            return None;
         }
         match state.frames.get(at) {
             Some(Frame::Object {
                 key: Some(name), ..
-            }) => r.property(name).permits_string_extension(state, at + 1),
-            Some(Frame::Array { .. }) => r.items.permits_string_extension(state, at + 1),
-            Some(_) => false,
-            None => r.max_length.is_none(),
+            }) => r.property(name).string_limit(state, at + 1),
+            Some(Frame::Array { .. }) => r.items.string_limit(state, at + 1),
+            Some(_) => None,
+            None => Some(r.max_length.unwrap_or(usize::MAX)),
         }
     }
 }
@@ -1202,7 +1207,7 @@ impl<'a> StructuredSampler<'a> {
         self.state.complete()
     }
 
-    fn accepts(&self, token: u32, can_finish: bool, free_string: bool) -> bool {
+    fn accepts(&self, token: u32, can_finish: bool, string_budget: Option<usize>) -> bool {
         if let Some(boundary) = self.boundary {
             token == boundary
                 || self.reasoning_controls.contains(&token)
@@ -1211,8 +1216,11 @@ impl<'a> StructuredSampler<'a> {
             can_finish
         } else {
             self.vocabulary.piece(token).is_some_and(|bytes| {
-                (free_string && self.vocabulary.is_plain(token))
-                    || self.state.advance(bytes).is_some()
+                let chars = self.vocabulary.plain_chars[token as usize];
+                match string_budget {
+                    Some(remaining) if chars != 0 => chars <= remaining,
+                    _ => self.state.advance(bytes).is_some(),
+                }
             })
         }
     }
@@ -1221,8 +1229,7 @@ impl<'a> StructuredSampler<'a> {
     /// active JSON grammar, avoiding a full-vocabulary CPU logit scan when true.
     pub fn allows(&self, token: u32) -> bool {
         let can_finish = self.boundary.is_none() && self.state.can_finish();
-        let free_string = self.boundary.is_none() && self.state.unrestricted_string();
-        self.accepts(token, can_finish, free_string)
+        self.accepts(token, can_finish, self.state.plain_string_budget())
     }
 
     pub(crate) fn fork(&self) -> Self {
@@ -1241,11 +1248,11 @@ impl<'a> StructuredSampler<'a> {
     /// Restricts a proposal distribution to the current grammar and renormalizes it.
     pub(crate) fn mask_proposal(&self, probs: &mut [f32]) -> bool {
         let can_finish = self.boundary.is_none() && self.state.can_finish();
-        let free_string = self.boundary.is_none() && self.state.unrestricted_string();
+        let string_budget = self.state.plain_string_budget();
         let mut total = 0.0f64;
         for (id, probability) in probs.iter_mut().enumerate() {
             if probability.is_finite() && *probability > 0.0
-                && self.accepts(id as u32, can_finish, free_string)
+                && self.accepts(id as u32, can_finish, string_budget)
             {
                 total += f64::from(*probability);
             } else {
@@ -1268,7 +1275,7 @@ impl<'a> StructuredSampler<'a> {
         params: &SamplingParams,
     ) -> Result<u32, String> {
         let logits = &logits[..logits.len().min(vocab_size)];
-        let free_string = self.boundary.is_none() && self.state.unrestricted_string();
+        let string_budget = self.state.plain_string_budget();
         let can_finish = self.boundary.is_none() && self.state.can_finish();
         let no_candidate = || "no finite logits satisfy the structured output grammar".to_string();
         if params.is_greedy() {
@@ -1278,7 +1285,7 @@ impl<'a> StructuredSampler<'a> {
             for (token, &score) in logits.iter().enumerate() {
                 if score.is_finite()
                     && best.is_none_or(|(_, high)| score > high)
-                    && self.accepts(token as u32, can_finish, free_string)
+                    && self.accepts(token as u32, can_finish, string_budget)
                 {
                     best = Some((token as u32, score));
                 }
@@ -1294,13 +1301,12 @@ impl<'a> StructuredSampler<'a> {
         &mut self, logits: &[f32], vocab_size: usize, params: &SamplingParams,
     ) -> Result<Vec<f32>, String> {
         let logits = &logits[..logits.len().min(vocab_size)];
-        let free_string = self.boundary.is_none() && self.state.unrestricted_string();
         let can_finish = self.boundary.is_none() && self.state.can_finish();
         self.masked.resize(logits.len(), f32::NEG_INFINITY);
         self.masked.fill(f32::NEG_INFINITY);
         if self.boundary.is_some() {
             for (token, &score) in logits.iter().enumerate() {
-                if self.accepts(token as u32, can_finish, free_string) {
+                if self.accepts(token as u32, can_finish, None) {
                     self.masked[token] = score;
                 }
             }
@@ -1378,12 +1384,6 @@ impl<'a> StructuredSampler<'a> {
             .to_owned();
         self.pending.drain(..prefix);
         Ok(text)
-    }
-}
-
-impl TokenVocabulary {
-    fn is_plain(&self, id: u32) -> bool {
-        self.plain_ids.binary_search(&id).is_ok()
     }
 }
 
@@ -1549,6 +1549,41 @@ mod tests {
                 .map(|piece| (!piece.is_empty()).then(|| Box::<[u8]>::from(*piece)))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn bounded_plain_string_mask_matches_token_transitions() {
+        let schema = Schema::compile(&json!({"properties":{"words":{"type":"array","items":{
+            "type":"string", "minLength":1, "maxLength":3
+        }}}})).unwrap();
+        let vocab = vocabulary(&[b"x", "🍌".as_bytes(), "aé".as_bytes(), b"three", b"\"",
+                                 b"\\n", &[0xf0], &[0x8d], br#"","next"#, &[0x9f, 0x8d, 0x8c]]);
+        let logits: Vec<_> = (0..vocab.pieces.len()).map(|i| i as f32).collect();
+        let check = |schema: &Schema, prefix: &[u8]| {
+            let mut sampler = StructuredSampler::new(schema, &vocab, None, &[], &[], None);
+            sampler.state = feed(schema, &[prefix]).unwrap();
+            let mut masked = vec![f32::NEG_INFINITY; logits.len()];
+            vocab.mask(&sampler.state, &logits, &mut masked);
+            for (id, &score) in masked.iter().enumerate() {
+                let id = id as u32;
+                let allowed = sampler.state.advance(vocab.piece(id).unwrap()).is_some();
+                assert_eq!(score.is_finite(), allowed, "prefix={prefix:?}, id={id}");
+                assert_eq!(sampler.allows(id), allowed, "prefix={prefix:?}, id={id}");
+            }
+        };
+        for prefix in [r#"{"words":[""#, r#"{"words":["é"#, r#"{"words":["a🍌"#,
+                       r#"{"words":["abc"#, r#"{"words":["abc","z"#, r#"{"words":["\"#] {
+            check(&schema, prefix.as_bytes());
+        }
+        check(&schema, b"{\"words\":[\"\xf0");
+        for rule in [json!({"const":{"x":"x"}}), json!({"enum":[{"x":"x"}]}),
+                     json!({"anyOf":[{"properties":{"x":{"const":"x"}}}]}),
+                     json!({"oneOf":[{"properties":{"x":{"const":"x"}}}]}),
+                     json!({"properties":{"x":{"maxLength":2}},"additionalProperties":false})] {
+            let schema = Schema::compile(&rule).unwrap();
+            check(&schema, br#"{"x":""#);
+            check(&schema, br#"{"x"#);
+        }
     }
 
     #[test]
