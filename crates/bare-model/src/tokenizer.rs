@@ -18,6 +18,23 @@ pub struct BareTokenizer {
     inner: Tokenizer,
 }
 
+/// Inverse of the GPT-2 ByteLevel byte-to-character alphabet.
+pub(crate) fn byte_level_alphabet() -> &'static BTreeMap<char, u8> {
+    static ALPHABET: std::sync::LazyLock<BTreeMap<char, u8>> = std::sync::LazyLock::new(|| {
+        let mut next = 256;
+        (0..=255u8).map(|byte| {
+            let code = if matches!(byte, 33..=126 | 161..=172 | 174..=255) {
+                u32::from(byte)
+            } else {
+                next += 1;
+                next - 1
+            };
+            (char::from_u32(code).unwrap(), byte)
+        }).collect()
+    });
+    &ALPHABET
+}
+
 impl BareTokenizer {
     pub fn from_dir(model_dir: impl AsRef<Path>) -> Result<Self, String> {
         let path = model_dir.as_ref().join("tokenizer.json");
@@ -425,10 +442,59 @@ enum StreamSpan {
     ToolJson,
 }
 
+#[derive(Default)]
+struct ByteLevelStream {
+    bytes: Vec<u8>,
+    text: String,
+}
+
+impl ByteLevelStream {
+    fn push(&mut self, piece: &str) -> Option<String> {
+        // ByteLevel falls back to the literal UTF-8 bytes of the *whole*
+        // piece if it contains a character outside its byte alphabet.
+        let start = self.bytes.len();
+        for ch in piece.chars() {
+            if let Some(&byte) = byte_level_alphabet().get(&ch) {
+                self.bytes.push(byte);
+            } else {
+                self.bytes.truncate(start);
+                self.bytes.extend_from_slice(piece.as_bytes());
+                break;
+            }
+        }
+        let mut rest = self.bytes.as_slice();
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(text) => {
+                    self.text.push_str(text);
+                    rest = &[];
+                }
+                Err(err) => {
+                    let (valid, invalid) = rest.split_at(err.valid_up_to());
+                    self.text.push_str(std::str::from_utf8(valid).unwrap());
+                    let Some(len) = err.error_len() else {
+                        rest = invalid; // incomplete code point, at most three bytes
+                        break;
+                    };
+                    self.text.push('\u{FFFD}');
+                    rest = &invalid[len..];
+                }
+            }
+        }
+        let consumed = self.bytes.len() - rest.len();
+        self.bytes.drain(..consumed);
+        // Preserve the full-span parser's delta boundaries, including its
+        // policy of holding a literal or malformed trailing replacement char.
+        (self.bytes.is_empty() && !self.text.is_empty() && !self.text.ends_with('\u{FFFD}'))
+            .then(|| std::mem::take(&mut self.text))
+    }
+}
+
 /// Stateful incremental parser for Inkling-2-Mini special token spans:
 /// `<|content_thinking|>`, `<|content_text|>`, `<|content_invoke_tool_json|>`, `<|end_message|>`.
 pub struct InklingStreamParser {
     span: StreamSpan,
+    byte_stream: ByteLevelStream,
     span_tokens: Vec<u32>,
     emitted_bytes: usize,
     tool_count: usize,
@@ -448,6 +514,7 @@ impl InklingStreamParser {
                 StreamSpan::Content
             },
             span_tokens: Vec::new(),
+            byte_stream: ByteLevelStream::default(),
             emitted_bytes: 0,
             tool_count: 0,
             saw_tool_call: false,
@@ -547,17 +614,32 @@ impl InklingStreamParser {
                 self.span_tokens.clear();
                 self.emitted_bytes = 0;
             }
-            _ => match self.span {
-                StreamSpan::Thinking | StreamSpan::Content => {
-                    self.span_tokens.push(tok);
-                    self.flush_text_span(tokenizer, &mut out);
+            _ => {
+                match self.span {
+                    StreamSpan::Thinking | StreamSpan::Content => {
+                        if matches!(tokenizer.inner.get_decoder(),
+                            Some(tokenizers::decoders::DecoderWrapper::ByteLevel(_))) {
+                            let piece = tokenizer.inner.id_to_token(tok);
+                            if let Some(delta) = piece.and_then(|s| self.byte_stream.push(&s)) {
+                                out.push(if self.span == StreamSpan::Thinking {
+                                    ParsedDelta::Reasoning(delta)
+                                } else {
+                                    ParsedDelta::Content(delta)
+                                });
+                            }
+                        } else {
+                            self.span_tokens.push(tok);
+                            self.flush_text_span(tokenizer, &mut out);
+                        }
+                    }
+                    StreamSpan::ToolJson => self.span_tokens.push(tok),
+                    StreamSpan::Idle | StreamSpan::ToolHeader => {}
                 }
-                StreamSpan::ToolJson => {
-                    self.span_tokens.push(tok);
-                }
-                StreamSpan::Idle | StreamSpan::ToolHeader => {}
-            },
+                return out;
+            }
         }
+        self.byte_stream.bytes.clear();
+        self.byte_stream.text.clear();
         out
     }
 }
@@ -641,6 +723,96 @@ mod tests {
             .unwrap().ends_with("<|message_model|>"));
         assert!(render_chat_prompt(&msgs, None, None, 0.2)
             .unwrap().ends_with("<|message_model|>"));
+    }
+
+    #[test]
+    fn byte_level_stream_does_not_retain_emitted_tokens() {
+        let vocab = [("a".into(), 0), ("â".into(), 1), ("Ĥ".into(), 2), ("¬".into(), 3),
+                     ("ÿ".into(), 4)].into_iter().collect();
+        let model = tokenizers::models::wordlevel::WordLevel::builder().vocab(vocab).build().unwrap();
+        let mut inner = Tokenizer::new(model);
+        inner.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        let tok = BareTokenizer { inner };
+        let mut parser = InklingStreamParser::new(false);
+        for _ in 0..1024 {
+            assert_eq!(parser.push_token(0, &tok), [ParsedDelta::Content("a".into())]);
+        }
+        assert!(parser.span_tokens.is_empty(), "already-emitted text was retained");
+        // E2 82 AC spans three token IDs. FF is invalid; like the full decoder,
+        // hold its replacement character until the following printable token.
+        for id in [1, 2] {
+            assert!(parser.push_token(id, &tok).is_empty());
+        }
+        assert_eq!(parser.push_token(3, &tok), [ParsedDelta::Content("€".into())]);
+        assert!(parser.push_token(4, &tok).is_empty());
+        assert_eq!(parser.push_token(0, &tok), [ParsedDelta::Content("�a".into())]);
+        parser.push_token(1, &tok);
+        parser.push_token(TOK_CONTENT_THINKING, &tok);
+        assert_eq!(parser.push_token(0, &tok), [ParsedDelta::Reasoning("a".into())]);
+    }
+
+    #[test]
+    fn byte_level_deltas_match_full_prefix_decoding() {
+        let pieces = ["â", "Ĥ", "¬", "Ġ雪", "�", "aâ", "ÿ"];
+        let vocab = pieces.into_iter().enumerate().map(|(i, s)| (s.to_owned(), i as u32)).collect();
+        let model = tokenizers::models::wordlevel::WordLevel::builder().vocab(vocab).build().unwrap();
+        let mut inner = Tokenizer::new(model);
+        inner.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        inner.add_special_tokens(&[tokenizers::AddedToken::from("<extra>", true)]);
+        let extra = inner.token_to_id("<extra>").unwrap();
+        let tok = BareTokenizer { inner };
+        let mut parser = InklingStreamParser::new(false);
+        for marker in [TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_CONTENT_TEXT] {
+            assert!(parser.push_token(marker, &tok).is_empty());
+            let mut ids = Vec::new();
+            let mut emitted = String::new();
+            for id in [0, 999, 1, 2, 3, 4, extra, 5, 6, 3, 5] {
+                ids.push(id);
+                let full = tok.decode(&ids, false).unwrap();
+                let mut expected = Vec::new();
+                if !full.ends_with('\u{FFFD}') && full != emitted {
+                    let delta = full.strip_prefix(&emitted).unwrap().to_owned();
+                    expected.push(if marker == TOK_CONTENT_TEXT {
+                        ParsedDelta::Content(delta)
+                    } else {
+                        ParsedDelta::Reasoning(delta)
+                    });
+                    emitted = full;
+                }
+                assert_eq!(parser.push_token(id, &tok), expected);
+            }
+        }
+        for marker in [TOK_MSG_MODEL, TOK_CONTENT_TOOL_JSON, TOK_END_MESSAGE, TOK_END_SAMPLING] {
+            assert!(parser.push_token(marker, &tok).is_empty());
+        }
+    }
+
+    /// Run on each revision with the same BARE_MODEL_DIR to isolate CPU stream
+    /// parsing from model execution, networking, and checkpoint load.
+    #[test]
+    #[ignore]
+    fn bench_inkling_stream_parser() {
+        let tok = BareTokenizer::from_dir(std::env::var("BARE_MODEL_DIR").unwrap()).unwrap();
+        let text = "fn sum(xs: &[usize]) -> usize { xs.iter().sum() } // € 日本語\n";
+        let input = tok.encode(text, false).unwrap();
+        for n in [256, 1024, 4096] {
+            let ids: Vec<_> = input.iter().copied().cycle().take(n).collect();
+            let expected = (0..=ids.len()).rev().map(|end| tok.decode(&ids[..end], false).unwrap())
+                .find(|s| !s.ends_with('\u{FFFD}')).unwrap();
+            let mut parser = InklingStreamParser::new(false);
+            let mut emitted = String::new();
+            let start = std::time::Instant::now();
+            for id in ids {
+                for event in parser.push_token(id, &tok) {
+                    if let ParsedDelta::Content(delta) = event {
+                        emitted.push_str(&delta);
+                    }
+                }
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(emitted, expected);
+            println!("{n} tokens: {ms:.3} ms");
+        }
     }
 
     #[test]
