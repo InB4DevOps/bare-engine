@@ -300,12 +300,13 @@ impl Schema {
                 entries,
                 key,
                 phase,
+                member_rules,
             }) => {
-                if rules.types & OBJECT == 0
-                    || !entries
-                        .iter()
-                        .all(|(name, v)| rules.property(name).matches(v))
-                {
+                if rules.types & OBJECT == 0 {
+                    return false;
+                }
+                let already_checked = member_rules.is_some_and(|checked| std::ptr::eq(checked, rules));
+                if !already_checked && !entries.iter().all(|(k, v)| rules.property(k).matches(v)) {
                     return false;
                 }
                 if let Some(name) = key {
@@ -451,8 +452,11 @@ impl Phase {
 }
 
 #[derive(Clone)]
-enum Frame {
+enum Frame<'a> {
     Object {
+        // Every completed member has passed this particular schema's property rule.
+        // Alternative schemas still have to inspect the entries themselves.
+        member_rules: Option<&'a Constraints>,
         entries: Rc<Map<String, Value>>,
         key: Option<String>,
         phase: Phase,
@@ -687,7 +691,7 @@ impl JsonString {
 #[derive(Clone)]
 pub struct JsonState<'a> {
     schema: &'a Schema,
-    frames: Vec<Frame>,
+    frames: Vec<Frame<'a>>,
     lex: Lex,
     root: Option<Rc<Value>>,
 }
@@ -736,6 +740,7 @@ impl<'a> JsonState<'a> {
                 entries,
                 key,
                 phase,
+                ..
             }) => {
                 let Some(want) = value.as_object() else {
                     return false;
@@ -805,6 +810,7 @@ impl<'a> JsonState<'a> {
                             entries,
                             key,
                             phase,
+                            ..
                         }) = self.frames.last_mut()
                         else {
                             return Err(());
@@ -892,12 +898,29 @@ impl<'a> JsonState<'a> {
         }
     }
 
+    /// Follow only unconditional property/item rules, never a union branch.
+    fn object_member_rules(&self) -> Option<&'a Constraints> {
+        let mut schema = self.schema;
+        for frame in &self.frames {
+            let Schema::Constraints(rules) = schema else { return None };
+            schema = match frame {
+                Frame::Object { key, .. } => rules.property(key.as_deref()?),
+                Frame::Array { .. } => &rules.items,
+            };
+        }
+        match schema {
+            Schema::Constraints(rules) => Some(rules),
+            _ => None,
+        }
+    }
+
     fn start_value(&mut self, byte: u8) -> Result<(), ()> {
         if self.frames.len() >= MAX_DEPTH {
             return Err(());
         }
         match byte {
             b'{' => self.frames.push(Frame::Object {
+                member_rules: self.object_member_rules(),
                 entries: Rc::default(),
                 key: None,
                 phase: Phase::First,
@@ -934,8 +957,13 @@ impl<'a> JsonState<'a> {
                 entries,
                 key,
                 phase,
+                member_rules,
             }) if *phase == Phase::Value => {
-                Rc::make_mut(entries).insert(key.take().ok_or(())?, value);
+                let name = key.take().ok_or(())?;
+                if member_rules.is_some_and(|rules| !rules.property(&name).matches(&value)) {
+                    return Err(());
+                }
+                Rc::make_mut(entries).insert(name, value);
                 *phase = Phase::After;
             }
             Some(Frame::Array { entries, phase, .. }) if *phase == Phase::Value => {
@@ -1777,5 +1805,36 @@ mod tests {
         assert_eq!(vocab.piece(1), Some([0xc3].as_slice()));
         assert_eq!(vocab.piece(2), Some([0xa9].as_slice()));
         assert_eq!(vocab.piece(3), None);
+    }
+
+    #[test]
+    fn object_members_are_checked_before_insertion_on_each_fork() {
+        let schema = Schema::compile(&json!({"properties":{"rows":{"type":"array","items":{
+            "type":"object","properties":{"label":{"const":"ok"}},
+            "additionalProperties":{"type":"integer"}
+        }}}})).unwrap();
+        let parent = feed(&schema, &[br#"{"rows":[{"z":7,"a":"#]).unwrap();
+        let mut bad = parent.clone();
+        for &byte in b"fals" {
+            bad.push(byte).unwrap();
+        }
+        assert!(bad.push(b'e').is_err());
+        assert!(parent.advance(br#"1,"label":"ok"}]}"#).unwrap().complete());
+        assert!(parent.advance(br#"1,"label":"no"}]}"#).is_none());
+    }
+
+    #[test]
+    fn object_members_checked_for_one_schema_do_not_satisfy_another() {
+        let schema = Schema::compile(&json!({"properties":{"row":{"type":"object","oneOf":[
+            {"additionalProperties":{"type":"string"}},
+            {"additionalProperties":{"type":"integer"}}
+        ]}}})).unwrap();
+        let parent = feed(&schema, &[br#"{"row":{"a":"#]).unwrap();
+        let ints = parent.advance(br#"1,"b":"#).unwrap();
+        let strings = parent.advance(br#""one","b":"#).unwrap();
+        assert!(ints.advance(br#""two","#).is_none());
+        assert!(strings.advance(b"2,").is_none());
+        assert!(ints.advance(b"2}}").unwrap().complete());
+        assert!(strings.advance(br#""two"}}"#).unwrap().complete());
     }
 }
