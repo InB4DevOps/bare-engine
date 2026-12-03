@@ -1,20 +1,23 @@
 """Capture the independent text checkpoint oracle. Output files are little-endian FP32.
 
 Run on GB10 under `flock /tmp/bare-gpu.lock` with the pinned runtime recorded
-in the manifest. Example (a host with working NVIDIA CDI):
+in the manifest. Example (Bash, a host with working NVIDIA CDI):
 
     HUB=$HOME/.cache/huggingface/hub
+    ROOT=$HUB/models--unsloth--Qwen3.8-27B-NVFP4
+    shared=()
+    if test -d "$HUB/blobs"; then shared=(-v "$HUB/blobs:/blobs:ro"); fi
     REV=f0b7c9e722f5565102fff8481c99e4d86ae099c7
     OUT=/tmp/opencode/qwen35-oracle
     IMAGE=docker.io/vllm/vllm-openai@sha256:c2914767605584b6d8f45686b82de173ecc99e781897aa3d0a66dacd72c51ae1
     # To reproduce the frozen capture on a fresh machine, restore its tuning JSONs.
     mkdir -p "$OUT/cache"
-    tar -C "$OUT/cache" -xzf "$OUT/tuning-json.tar.gz"
+    cp -R scripts/qwen35-tuning/. "$OUT/cache/"
     flock /tmp/bare-gpu.lock podman run --rm --network=none --device nvidia.com/gpu=all \\
-      --shm-size=2g -v "$HUB:/hub:ro" -v "$PWD/scripts:/scripts:ro" -v "$OUT:/out" \\
+      --shm-size=2g -v "$ROOT:/snapshot:ro" "${shared[@]}" -v "$PWD/scripts:/scripts:ro" -v "$OUT:/out" \\
       -e XDG_CACHE_HOME=/out/cache -e TRITON_CACHE_DIR=/out/cache/triton-locked \\
       -e TRITON_CACHE_AUTOTUNING=1 -e OMP_NUM_THREADS=4 --entrypoint python3 "$IMAGE" \\
-      /scripts/qwen35_reference.py /hub/models--unsloth--Qwen3.8-27B-NVFP4/snapshots/$REV /out/new
+      /scripts/qwen35_reference.py /snapshot/snapshots/$REV /out/new
 
 The output directory must not exist. `.f32` files are raw row-major arrays:
 eight rows after the tokens at `positions`, with vocabulary columns for logits
@@ -139,6 +142,14 @@ def audit_model(model, snapshot):
     return scales
 
 
+def sampled_residual(branch, residual, starts, lane):
+    # In vLLM 0.29's nonspeculative runner the head receives
+    # hidden_states[query_start_loc[1:] - 1]. Use that same packed token.
+    row = int(starts[lane + 1]) - 1
+    assert 0 <= starts[lane] <= row < branch.shape[0]
+    return branch[row] + residual[row]
+
+
 @torch.inference_mode()
 def capture(llm, case, batch, teacher, hidden=False, serial=False):
     """Each batch consists of equally long identical requests (no reordering ambiguity).
@@ -150,7 +161,9 @@ def capture(llm, case, batch, teacher, hidden=False, serial=False):
     saved = []
     activations = {i: [] for i in LAYERS}
     # This capture deliberately uses the in-process, single-worker executor.
-    model = llm.llm_engine.model_executor.driver_worker.model_runner.model
+    runner = llm.llm_engine.model_executor.driver_worker.model_runner
+    model = runner.model
+    lane = 0
     # A one-token fresh prompt can take vLLM's recurrent *decode* path, which
     # reads both states before writing. Set the mathematical initial condition
     # explicitly between independent requests, never between their tokens.
@@ -170,7 +183,7 @@ def capture(llm, case, batch, teacher, hidden=False, serial=False):
         scores = compute(*args, **kwargs)
         assert scores.shape == (batch, VOCAB)
         step = len(saved)
-        saved.append(scores[0].detach().float().cpu().numpy().copy())
+        saved.append(scores[lane].detach().float().cpu().numpy().copy())
         if step < len(forced_prefix) or teacher:
             forced = torch.full_like(scores, -float("inf"))
             token = (forced_prefix[step] if step < len(forced_prefix)
@@ -182,7 +195,8 @@ def capture(llm, case, batch, teacher, hidden=False, serial=False):
     def layer_hook(i):
         def hook(module, inputs, outputs):
             branch, residual = outputs
-            activations[i].append((branch[-1] + residual[-1]).float().cpu().numpy().copy())
+            sample = sampled_residual(branch, residual, runner.query_start_loc.np, lane)
+            activations[i].append(sample.float().cpu().numpy().copy())
         return hook
 
     try:
@@ -200,7 +214,7 @@ def capture(llm, case, batch, teacher, hidden=False, serial=False):
     assert len(saved) == steps
     rows = np.stack(saved[-STEPS:]).astype("<f4")
     assert rows.shape == (STEPS, VOCAB) and np.isfinite(rows).all()
-    emitted = list(result[0].outputs[0].token_ids)
+    emitted = list(result[lane].outputs[0].token_ids)
     assert emitted[:-STEPS] == forced_prefix
     ids = emitted[-STEPS:]
     assert ids == (case["teacher_ids"] if teacher else rows.argmax(axis=1).tolist())
@@ -296,9 +310,11 @@ def main():
                         "must all be <= that case's measured bounds. Teacher top-1 must be an "
                         "observed winner at that exact position AND within near_tie of the "
                         "canonical winner, scored on the canonical row. For greedy sequences "
-                        "require canonical IDs up to the first divergence; accept an alternate "
-                        "only if observed from the same prefix in a reference run and within "
-                        "near_tie. Report strict agreement and first divergence separately."))
+                        "every emitted prefix, including the full eight IDs, must match a "
+                        "recorded greedy run through that position. At a divergence from the "
+                        "canonical trajectory require the observed alternate to be within "
+                        "near_tie on the canonical row for that prefix. No suffix splicing. "
+                        "Report strict agreement and first divergence separately."))
     (args.output / "manifest.json").write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n")
 
 

@@ -1,0 +1,37 @@
+{
+  "key": [
+    48,
+    128,
+    128,
+    64,
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.bfloat16",
+    "torch.float32",
+    "torch.bfloat16",
+    "torch.int32",
+    "torch.int32"
+  ],
+  "configs_timings": [
+    [
+      {
+        "kwargs": {
+          "BK": 64,
+          "BV": 64
+        },
+        "num_warps": 4,
+        "num_ctas": 1,
+        "num_stages": 2,
+        "maxnreg": null,
+        "pre_hook": null,
+        "ir_override": null
+      },
+      [
+        0.037728000432252884,
+        0.03683200106024742,
+        0.03798399865627289
+      ]
+    ]
+  ]
+}

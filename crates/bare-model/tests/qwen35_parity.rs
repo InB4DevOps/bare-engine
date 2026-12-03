@@ -6,7 +6,7 @@ const REVISION: &str = "f0b7c9e722f5565102fff8481c99e4d86ae099c7";
 const VOCAB: usize = 248_320;
 // Binds the prompts, positions, observed winners and per-case tolerances to the
 // independent GB10 capture. Candidate changes cannot silently move the goalposts.
-const FROZEN_MANIFEST: &str = "578de62d7cf821b1518e848f23cad9bd82a6244ef904b4d4d2230f454027c67d";
+const FROZEN_MANIFEST: &str = "144a461e13d8541bbffed8f8a6e02780f9979506e8917d7f0159c0d8381d99e2";
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -28,6 +28,7 @@ struct Case {
     sha256: String,
     hidden: BTreeMap<String, HiddenFile>,
     runs: BTreeMap<String, Run>,
+    tolerances: BTreeMap<String, f64>,
 }
 
 #[derive(Deserialize)]
@@ -43,6 +44,49 @@ struct Run {
 struct HiddenFile {
     file: String,
     sha256: String,
+}
+
+fn valid_greedy(
+    candidate: &[usize],
+    canonical: &[usize],
+    observed: &[&[usize]],
+    near_tie: f64,
+    canonical_score: impl Fn(usize, usize) -> f32,
+) -> bool {
+    // Full path membership proves every token has an observed exact prefix,
+    // including the suffix after an alternate. Canonical logits apply only
+    // while the prefixes are identical.
+    if candidate.len() != canonical.len() || !observed.contains(&candidate) {
+        return false;
+    }
+    if let Some(step) = candidate.iter().zip(canonical).position(|(a, b)| a != b) {
+        let gap = canonical_score(step, canonical[step]) - canonical_score(step, candidate[step]);
+        return f64::from(gap) <= near_tie;
+    }
+    true
+}
+
+#[test]
+fn raw_42_alternate_must_follow_its_own_prefix() {
+    let canonical = [3649, 1277, 54647, 175134, 188420, 1524, 30248, 80338];
+    let batch2 = [1219, 73, 3706, 23102, 288, 37105, 163283, 627];
+    let observed: &[&[usize]] = &[&canonical, &batch2];
+    let score = |step, id| match (step, id) {
+        (0, 3649) => 11.8125,
+        (0, 1219) => 11.75,
+        _ => panic!("not conditioned on the canonical prefix"),
+    };
+    let accepted =
+        |candidate: &[usize]| valid_greedy(candidate, &canonical, observed, 0.0625, score);
+    assert!(accepted(&canonical));
+    assert!(accepted(&batch2));
+    assert!(!valid_greedy(&batch2, &canonical, observed, 0.03125, score));
+    for step in 1..batch2.len() {
+        let mut spliced = batch2;
+        spliced[step] = canonical[step];
+        assert!(!accepted(&spliced), "unchecked suffix at {step}");
+    }
+    assert!(!accepted(&batch2[..2]));
 }
 
 fn check_rows(path: &Path, rows: usize, columns: usize, digest: &str) -> Vec<usize> {
@@ -137,11 +181,32 @@ fn qwen35_reference_manifest() {
         assert_eq!(case.logits_file, single.logits_file);
         assert_eq!(case.sha256, single.sha256);
         assert_eq!(case.greedy_ids, single.greedy_ids);
+        let observed: Vec<_> = case
+            .runs
+            .values()
+            .map(|run| run.greedy_ids.as_slice())
+            .collect();
+        let canonical_logits =
+            fs::read(dir.join(&single.greedy_file)).expect("canonical greedy rows");
+        let score = |step, token| {
+            let index: usize = (step * VOCAB + token) * 4;
+            f32::from_le_bytes(canonical_logits[index..index + 4].try_into().unwrap())
+        };
         for label in ["single", "repeat", "batch2", "serial"] {
             let run = &case.runs[label];
             let forced = check_rows(&dir.join(&run.logits_file), 8, VOCAB, &run.sha256);
             let greedy = check_rows(&dir.join(&run.greedy_file), 8, VOCAB, &run.greedy_sha256);
             assert_eq!(greedy, run.greedy_ids, "{name}.{label}: wrong greedy IDs");
+            assert!(
+                valid_greedy(
+                    &greedy,
+                    &single.greedy_ids,
+                    &observed,
+                    case.tolerances["near_tie"],
+                    score
+                ),
+                "{name}.{label}: unobserved trajectory"
+            );
             assert_eq!(forced[0], greedy[0], "{name}.{label}: different prefill");
         }
         assert_eq!(
