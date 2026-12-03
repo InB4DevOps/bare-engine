@@ -49,6 +49,41 @@ fn time<F: FnMut()>(stream: &CudaStream, iters: usize, mut f: F) -> f32 {
 }
 
 #[test]
+#[ignore = "needs a GB10 GPU"]
+fn kbench_conv_commit_slot_bitexact() {
+    use bare_cuda::kernels::ConvCommitEntry;
+
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let kernels = InklingKernels::load().unwrap();
+    let stream = CudaStream::new().unwrap();
+    let widths = [144usize, 864]; // 16-byte vectors in KV and hidden conv histories
+    let mut table = DeviceBuffer::alloc_managed(widths.len() * size_of::<ConvCommitEntry>()).unwrap();
+    let mut states = Vec::new();
+    for (i, &vecs) in widths.iter().enumerate() {
+        let words = vecs * 8;
+        let mut saved = DeviceBuffer::alloc_managed(8 * words * 2).unwrap();
+        fill_bf16_full(&mut saved, 8 * words, 17 + 2 * i as u32);
+        let cache = DeviceBuffer::alloc_managed(words * 2).unwrap();
+        unsafe {
+            table.as_host_slice_mut::<ConvCommitEntry>()[i] = ConvCommitEntry {
+                saved: saved.as_device_ptr(), cache: cache.as_device_ptr(), vecs: vecs as i32, pad: 0,
+            };
+        }
+        states.push((saved, cache, words));
+    }
+    for slot in 0..8 {
+        kernels.conv_commit_slot(&stream, table.as_device_ptr(), widths.len() as u32, slot as i32).unwrap();
+        stream.synchronize().unwrap();
+        for (saved, cache, words) in &states {
+            unsafe {
+                assert_eq!(cache.as_host_slice::<u16>(), &saved.as_host_slice::<u16>()[slot * words..(slot + 1) * words]);
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore]
 fn kbench_seg_bitexact() {
     let dev = CudaDevice::get(0).unwrap();
