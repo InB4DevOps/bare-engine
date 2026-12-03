@@ -1519,10 +1519,10 @@ struct ArCmnArgs {
     float eps;
 };
 
-template <int MODE>
+template <int MODE, int FIXED_SOURCES = 0>
 __device__ __forceinline__ void attn_res_prefill_body(
     const AttnResSources& sources,
-    int n_sources,
+    int source_count,
     const uint16_t* __restrict__ partial_addend,
     const float* __restrict__ queries_scaled,
     int n_queries,
@@ -1536,8 +1536,9 @@ __device__ __forceinline__ void attn_res_prefill_body(
     int write_f32,
     const ArCmnArgs& cmn
 ) {
+    const int n_sources = FIXED_SOURCES ? FIXED_SOURCES : source_count;
     constexpr bool NORM = MODE == AR_NORM;
-    __shared__ float red[32][16][4];   // [warp][source][sum_sq, dot q0..q2]
+    __shared__ float red[32][FIXED_SOURCES ? FIXED_SOURCES : 16][4];   // [warp][source][sum_sq, dot q0..q2]
     __shared__ float rstd_s[16];
     __shared__ float logit_s[16][3];
     int t = blockIdx.x;
@@ -1571,9 +1572,16 @@ __device__ __forceinline__ void attn_res_prefill_body(
         }
     };
 
+    // Keep the controller's two bank inputs live from scoring through mixing.
+    // Dynamic source lists are reloaded rather than reserving 16 rows per thread.
+    float cached[FIXED_SOURCES ? FIXED_SOURCES : 1][8];
     for (int s = 0; s < n_sources; ++s) {
         float v[8];
         load_src(s, v);
+        if constexpr (FIXED_SOURCES) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) cached[s][j] = v[j];
+        }
         float r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -1631,7 +1639,12 @@ __device__ __forceinline__ void attn_res_prefill_body(
         for (int j = 0; j < 8; ++j) acc[q][j] = 0.0f;
     for (int s = 0; s < n_sources; ++s) {
         float v[8];
-        load_src(s, v);
+        if constexpr (FIXED_SOURCES) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = cached[s][j];
+        } else {
+            load_src(s, v);
+        }
         float nrm = normalize_values ? rstd_s[s] : 1.0f;
         #pragma unroll
         for (int q = 0; q < 3; ++q) {
@@ -1753,6 +1766,24 @@ extern "C" __global__ void __launch_bounds__(1024) attn_res_cmn_prefill_f32(
     AttnResNormTargets none = {};
     attn_res_prefill_body<AR_CMN>(sources, n_sources, partial_addend, queries_scaled, 1, m_tokens, hidden,
                                   normalize_values, eps, out, none, 0.0f, 1, cmn);
+}
+
+// A separate entry keeps the fixed and dynamic cases' shared scratch disjoint.
+extern "C" __global__ void __launch_bounds__(1024) attn_res_cmn_two_source_prefill_f32(
+    AttnResSources sources,
+    int /* n_sources = 2 */,
+    const uint16_t* /* partial_addend = nullptr */,
+    const float* __restrict__ queries_scaled,
+    int m_tokens,
+    int hidden,
+    int normalize_values,
+    float eps,
+    float* __restrict__ out,
+    ArCmnArgs cmn
+) {
+    AttnResNormTargets none = {};
+    attn_res_prefill_body<AR_CMN, 2>(sources, 2, nullptr, queries_scaled, 1, m_tokens, hidden,
+                                     normalize_values, eps, out, none, 0.0f, 1, cmn);
 }
 
 // Loop-controller mix for batched prefill (as controller_mix_apply_batch_f32 with rank 64):
