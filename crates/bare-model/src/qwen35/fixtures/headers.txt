@@ -1,0 +1,48 @@
+global lm_head.weight F8_E4M3 248320 5120
+global lm_head.weight_scale BF16 248320 1
+global model.language_model.embed_tokens.weight BF16 248320 5120
+norm input_layernorm.weight BF16 5120
+packed mlp.down_proj.input_global_scale F32 1
+packed mlp.down_proj.weight_global_scale F32 1
+packed mlp.down_proj.weight_packed U8 5120 8704
+packed mlp.down_proj.weight_scale F8_E4M3 5120 1088
+packed mlp.gate_proj.input_global_scale F32 1
+packed mlp.gate_proj.weight_global_scale F32 1
+packed mlp.gate_proj.weight_packed U8 17408 2560
+packed mlp.gate_proj.weight_scale F8_E4M3 17408 320
+packed mlp.up_proj.input_global_scale F32 1
+packed mlp.up_proj.weight_global_scale F32 1
+packed mlp.up_proj.weight_packed U8 17408 2560
+packed mlp.up_proj.weight_scale F8_E4M3 17408 320
+norm post_attention_layernorm.weight BF16 5120
+attention self_attn.k_norm.weight BF16 256
+attention self_attn.k_proj.weight F8_E4M3 1024 5120
+attention self_attn.k_proj.weight_scale BF16 1024 1
+attention self_attn.k_scale BF16 1
+attention self_attn.o_proj.weight F8_E4M3 5120 6144
+attention self_attn.o_proj.weight_scale BF16 5120 1
+attention self_attn.q_norm.weight BF16 256
+attention self_attn.q_proj.weight F8_E4M3 12288 5120
+attention self_attn.q_proj.weight_scale BF16 12288 1
+attention self_attn.v_proj.weight F8_E4M3 1024 5120
+attention self_attn.v_proj.weight_scale BF16 1024 1
+attention self_attn.v_scale BF16 1
+attention linear_attn.A_log BF16 48
+attention linear_attn.conv1d.weight BF16 10240 1 4
+attention linear_attn.dt_bias BF16 48
+attention linear_attn.in_proj_a.weight BF16 48 5120
+attention linear_attn.in_proj_b.weight BF16 48 5120
+attention linear_attn.in_proj_qkv.weight F8_E4M3 10240 5120
+attention linear_attn.in_proj_qkv.weight_scale BF16 10240 1
+attention linear_attn.in_proj_z.weight F8_E4M3 6144 5120
+attention linear_attn.in_proj_z.weight_scale BF16 6144 1
+attention linear_attn.norm.weight BF16 128
+attention linear_attn.out_proj.weight F8_E4M3 5120 6144
+attention linear_attn.out_proj.weight_scale BF16 5120 1
+fp8 mlp.down_proj.weight F8_E4M3 5120 17408
+fp8 mlp.down_proj.weight_scale BF16 5120 1
+fp8 mlp.gate_proj.weight F8_E4M3 17408 5120
+fp8 mlp.gate_proj.weight_scale BF16 17408 1
+fp8 mlp.up_proj.weight F8_E4M3 17408 5120
+fp8 mlp.up_proj.weight_scale BF16 17408 1
+global model.language_model.norm.weight BF16 5120

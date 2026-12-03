@@ -1,0 +1,324 @@
+use super::config::*;
+use crate::{DType, ShardedSafetensors, TensorView};
+
+/// A slot in the binding's upload list and its address relative to the device arena.
+#[derive(Debug, Copy, Clone)]
+pub struct TensorId {
+    index: usize,
+    offset: u64,
+}
+
+impl TensorId {
+    pub fn offset(self) -> u64 {
+        self.offset
+    }
+}
+
+pub struct BoundTensor<'a> {
+    pub view: TensorView<'a>,
+    pub shard: usize,
+    /// Byte offset in a single packed device arena, aligned for GPU kernels.
+    pub offset: u64,
+}
+
+pub struct Fp8 {
+    pub weight: TensorId,
+    pub channel_scale: TensorId,
+}
+
+pub struct Nvfp4 {
+    pub packed: TensorId,
+    pub block_scale: TensorId,
+    pub input_global_scale: TensorId,
+    pub weight_global_scale: TensorId,
+}
+
+pub struct Projections<P> {
+    pub gate: P,
+    pub up: P,
+    pub down: P,
+}
+
+pub enum Mlp {
+    Fp8(Projections<Fp8>),
+    Nvfp4(Projections<Nvfp4>),
+}
+
+pub struct FullAttention {
+    pub q: Fp8,
+    pub k: Fp8,
+    pub v: Fp8,
+    pub o: Fp8,
+    pub q_norm: TensorId,
+    pub k_norm: TensorId,
+    pub k_scale: TensorId,
+    pub v_scale: TensorId,
+}
+
+pub struct LinearAttention {
+    pub qkv: Fp8,
+    pub z: Fp8,
+    pub out: Fp8,
+    pub a: TensorId,
+    pub b: TensorId,
+    pub conv: TensorId,
+    pub a_log: TensorId,
+    pub dt_bias: TensorId,
+    pub norm: TensorId,
+}
+
+pub enum Attention {
+    Full(FullAttention),
+    Linear(LinearAttention),
+}
+
+pub struct Layer {
+    pub input_norm: TensorId,
+    pub post_attention_norm: TensorId,
+    pub attention: Attention,
+    pub mlp: Mlp,
+}
+
+/// Engine-side projection/layout metadata; does not borrow the mapped files.
+pub struct Qwen35Weights {
+    pub embed: TensorId,
+    pub final_norm: TensorId,
+    pub lm_head: Fp8,
+    pub layers: Vec<Layer>,
+}
+
+pub struct Qwen35Binding<'a> {
+    weights: Qwen35Weights,
+    tensors: Vec<BoundTensor<'a>>,
+    pub(super) weight_payload: u64,
+    pub(super) weight_arena: u64,
+    pub(super) max_context: usize,
+}
+
+pub(super) fn aligned(bytes: u64) -> Result<u64, String> {
+    bytes
+        .checked_next_multiple_of(256)
+        .ok_or_else(|| "alignment size overflow".into())
+}
+
+struct Binder<'a> {
+    archive: &'a ShardedSafetensors,
+    tensors: Vec<BoundTensor<'a>>,
+    payload: u64,
+    arena: u64,
+}
+
+impl Binder<'_> {
+    fn tensor(&mut self, name: &str, dtype: DType, shape: &[usize]) -> Result<TensorId, String> {
+        let (shard, view) = self.archive.get(name)?;
+        view.expect_dtype(dtype)?;
+        view.expect_shape(shape)?;
+        let bytes = view.byte_len() as u64;
+        let id = TensorId {
+            index: self.tensors.len(),
+            offset: self.arena,
+        };
+        self.tensors.push(BoundTensor {
+            view,
+            shard,
+            offset: self.arena,
+        });
+        self.payload = self
+            .payload
+            .checked_add(bytes)
+            .ok_or("weight payload size overflow")?;
+        self.arena = self
+            .arena
+            .checked_add(aligned(bytes)?)
+            .ok_or("weight arena size overflow")?;
+        Ok(id)
+    }
+
+    fn scalar(&mut self, name: &str, dtype: DType) -> Result<TensorId, String> {
+        let id = self.tensor(name, dtype, &[1])?;
+        let data = self.tensors[id.index].view.data;
+        let value = match dtype {
+            DType::BF16 => {
+                f32::from_bits(u32::from(u16::from_le_bytes(data.try_into().unwrap())) << 16)
+            }
+            DType::F32 => f32::from_le_bytes(data.try_into().unwrap()),
+            _ => unreachable!("only BF16 and F32 calibration scalars"),
+        };
+        if !value.is_finite() || value <= 0. {
+            return Err(format!(
+                "{name}: expected positive finite scale, got {value}"
+            ));
+        }
+        Ok(id)
+    }
+
+    fn reject_suffixes(&self, prefix: &str, suffixes: &[&str]) -> Result<(), String> {
+        for suffix in suffixes {
+            let name = format!("{prefix}.{suffix}");
+            if self.archive.contains(&name) {
+                return Err(format!("contradictory projection tensor {name}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn fp8(&mut self, p: &str, rows: usize, cols: usize) -> Result<Fp8, String> {
+        self.reject_suffixes(
+            p,
+            &[
+                "weight_packed",
+                "weight_global_scale",
+                "input_global_scale",
+                "input_scale",
+                "weight_zero_point",
+                "bias",
+            ],
+        )?;
+        Ok(Fp8 {
+            weight: self.tensor(&format!("{p}.weight"), DType::F8E4M3, &[rows, cols])?,
+            channel_scale: self.tensor(&format!("{p}.weight_scale"), DType::BF16, &[rows, 1])?,
+        })
+    }
+
+    fn packed(&mut self, p: &str, rows: usize, cols: usize) -> Result<Nvfp4, String> {
+        self.reject_suffixes(p, &["weight", "input_scale", "weight_zero_point", "bias"])?;
+        Ok(Nvfp4 {
+            packed: self.tensor(&format!("{p}.weight_packed"), DType::U8, &[rows, cols / 2])?,
+            block_scale: self.tensor(
+                &format!("{p}.weight_scale"),
+                DType::F8E4M3,
+                &[rows, cols / 16],
+            )?,
+            input_global_scale: self.scalar(&format!("{p}.input_global_scale"), DType::F32)?,
+            weight_global_scale: self.scalar(&format!("{p}.weight_global_scale"), DType::F32)?,
+        })
+    }
+
+    fn mlp<P>(
+        &mut self,
+        p: &str,
+        projection: fn(&mut Self, &str, usize, usize) -> Result<P, String>,
+    ) -> Result<Projections<P>, String> {
+        Ok(Projections {
+            gate: projection(self, &format!("{p}.mlp.gate_proj"), INTERMEDIATE, HIDDEN)?,
+            up: projection(self, &format!("{p}.mlp.up_proj"), INTERMEDIATE, HIDDEN)?,
+            down: projection(self, &format!("{p}.mlp.down_proj"), HIDDEN, INTERMEDIATE)?,
+        })
+    }
+
+    fn full(&mut self, p: &str) -> Result<FullAttention, String> {
+        let q = QUERY_HEADS * HEAD_DIM;
+        let kv = KV_HEADS * HEAD_DIM;
+        Ok(FullAttention {
+            q: self.fp8(&format!("{p}.q_proj"), 2 * q, HIDDEN)?,
+            k: self.fp8(&format!("{p}.k_proj"), kv, HIDDEN)?,
+            v: self.fp8(&format!("{p}.v_proj"), kv, HIDDEN)?,
+            o: self.fp8(&format!("{p}.o_proj"), HIDDEN, q)?,
+            q_norm: self.tensor(&format!("{p}.q_norm.weight"), DType::BF16, &[HEAD_DIM])?,
+            k_norm: self.tensor(&format!("{p}.k_norm.weight"), DType::BF16, &[HEAD_DIM])?,
+            k_scale: self.scalar(&format!("{p}.k_scale"), DType::BF16)?,
+            v_scale: self.scalar(&format!("{p}.v_scale"), DType::BF16)?,
+        })
+    }
+
+    fn linear(&mut self, p: &str) -> Result<LinearAttention, String> {
+        Ok(LinearAttention {
+            qkv: self.fp8(&format!("{p}.in_proj_qkv"), CONV_CHANNELS, HIDDEN)?,
+            z: self.fp8(&format!("{p}.in_proj_z"), LINEAR_VALUES, HIDDEN)?,
+            out: self.fp8(&format!("{p}.out_proj"), HIDDEN, LINEAR_VALUES)?,
+            a: self.tensor(
+                &format!("{p}.in_proj_a.weight"),
+                DType::BF16,
+                &[LINEAR_VALUE_HEADS, HIDDEN],
+            )?,
+            b: self.tensor(
+                &format!("{p}.in_proj_b.weight"),
+                DType::BF16,
+                &[LINEAR_VALUE_HEADS, HIDDEN],
+            )?,
+            conv: self.tensor(
+                &format!("{p}.conv1d.weight"),
+                DType::BF16,
+                &[CONV_CHANNELS, 1, CONV_TAPS],
+            )?,
+            a_log: self.tensor(&format!("{p}.A_log"), DType::BF16, &[LINEAR_VALUE_HEADS])?,
+            dt_bias: self.tensor(&format!("{p}.dt_bias"), DType::BF16, &[LINEAR_VALUE_HEADS])?,
+            norm: self.tensor(
+                &format!("{p}.norm.weight"),
+                DType::BF16,
+                &[LINEAR_VALUE_DIM],
+            )?,
+        })
+    }
+}
+
+impl<'a> Qwen35Binding<'a> {
+    pub fn bind(cfg: &Qwen35Config, archive: &'a ShardedSafetensors) -> Result<Self, String> {
+        let mut b = Binder {
+            archive,
+            tensors: vec![],
+            payload: 0,
+            arena: 0,
+        };
+        let embed = b.tensor(
+            "model.language_model.embed_tokens.weight",
+            DType::BF16,
+            &[VOCAB, HIDDEN],
+        )?;
+        let final_norm = b.tensor("model.language_model.norm.weight", DType::BF16, &[HIDDEN])?;
+        let lm_head = b.fp8("lm_head", VOCAB, HIDDEN)?;
+        let mut layers = Vec::with_capacity(LAYERS);
+        for (i, kind) in cfg.layer_types().iter().enumerate() {
+            let p = format!("model.language_model.layers.{i}");
+            layers.push(Layer {
+                input_norm: b.tensor(
+                    &format!("{p}.input_layernorm.weight"),
+                    DType::BF16,
+                    &[HIDDEN],
+                )?,
+                post_attention_norm: b.tensor(
+                    &format!("{p}.post_attention_layernorm.weight"),
+                    DType::BF16,
+                    &[HIDDEN],
+                )?,
+                attention: match kind {
+                    LayerType::LinearAttention => {
+                        Attention::Linear(b.linear(&format!("{p}.linear_attn"))?)
+                    }
+                    LayerType::FullAttention => Attention::Full(b.full(&format!("{p}.self_attn"))?),
+                },
+                mlp: if i < FIRST_FP8_MLP {
+                    Mlp::Nvfp4(b.mlp(&p, Binder::packed)?)
+                } else {
+                    Mlp::Fp8(b.mlp(&p, Binder::fp8)?)
+                },
+            });
+        }
+        Ok(Self {
+            weights: Qwen35Weights {
+                embed,
+                final_norm,
+                lm_head,
+                layers,
+            },
+            tensors: b.tensors,
+            weight_payload: b.payload,
+            weight_arena: b.arena,
+            max_context: cfg.max_position_embeddings,
+        })
+    }
+
+    pub fn tensors(&self) -> &[BoundTensor<'a>] {
+        &self.tensors
+    }
+    pub fn weights(&self) -> &Qwen35Weights {
+        &self.weights
+    }
+
+    pub fn into_weights(self) -> Qwen35Weights {
+        self.weights
+    }
+    pub fn tensor(&self, id: TensorId) -> &BoundTensor<'a> {
+        &self.tensors[id.index]
+    }
+}

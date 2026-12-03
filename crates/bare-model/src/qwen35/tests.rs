@@ -1,0 +1,364 @@
+use super::*;
+use crate::ShardedSafetensors;
+use bare_runtime::mem_guard::{HostMemInfo, MemoryGuard, MemoryGuardConfig, GIB};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{Seek, SeekFrom, Write},
+    path::PathBuf,
+};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bare-qwen35-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn config(&self, edit: impl FnOnce(&mut Value)) -> Result<Qwen35Config, String> {
+        let mut doc = serde_json::from_str(include_str!("fixtures/config.json")).unwrap();
+        edit(&mut doc);
+        let path = self.0.join("config.json");
+        fs::write(&path, doc.to_string()).unwrap();
+        Qwen35Config::from_file(&path)
+    }
+
+    // Expand representative pinned headers into a sparse, ordinary safetensors
+    // file. Only scalar scales need physical payload pages.
+    fn archive(
+        &self,
+        edit: impl FnOnce(&mut serde_json::Map<String, Value>),
+    ) -> ShardedSafetensors {
+        let mut h = serde_json::Map::new();
+        for line in include_str!("fixtures/headers.txt").lines() {
+            let mut fields = line.split_whitespace();
+            let group = fields.next().unwrap();
+            let name = fields.next().unwrap();
+            let dtype = fields.next().unwrap();
+            let shape: Vec<usize> = fields.map(|d| d.parse().unwrap()).collect();
+            let entry = json!({"dtype":dtype,"shape":shape});
+            if group == "global" {
+                h.insert(name.into(), entry);
+                continue;
+            }
+            for i in 0..64 {
+                let include = match group {
+                    "norm" => true,
+                    "packed" => i < 56,
+                    "fp8" => i >= 56,
+                    "attention" => (i % 4 == 3) == name.starts_with("self_attn."),
+                    _ => panic!("{group}"),
+                };
+                if include {
+                    h.insert(
+                        format!("model.language_model.layers.{i}.{name}"),
+                        entry.clone(),
+                    );
+                }
+            }
+        }
+        edit(&mut h);
+        let mut len = 0u64;
+        let mut scalars = vec![];
+        for t in h.values_mut() {
+            let elements = t["shape"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n.as_u64().unwrap())
+                .product::<u64>();
+            let size = match t["dtype"].as_str().unwrap() {
+                "BF16" => 2,
+                "F32" => 4,
+                _ => 1,
+            };
+            if elements == 1 {
+                scalars.push((len, size));
+            }
+            let end = len + elements * size;
+            t["data_offsets"] = json!([len, end]);
+            len = end;
+        }
+        let header = serde_json::to_vec(&h).unwrap();
+        let mut file = fs::File::create(self.0.join("model.safetensors")).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(&header).unwrap();
+        let start = 8 + header.len() as u64;
+        file.set_len(start + len).unwrap();
+        for (off, size) in scalars {
+            file.seek(SeekFrom::Start(start + off)).unwrap();
+            if size == 4 {
+                file.write_all(&1f32.to_le_bytes()).unwrap();
+            } else {
+                file.write_all(&0x3f80u16.to_le_bytes()).unwrap();
+            }
+        }
+        ShardedSafetensors::open_dir(&self.0).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn malformed_configs_name_the_field() {
+    let f = Fixture::new();
+    for (pointer, value, field) in [
+        ("/model_type", json!("qwen3_moe"), "model_type"),
+        ("/text_config/model_type", json!("qwen3"), "model_type"),
+        (
+            "/text_config/layer_types/55",
+            json!("linear_attention"),
+            "layer_types",
+        ),
+        (
+            "/text_config/num_key_value_heads",
+            json!(5),
+            "num_key_value_heads",
+        ),
+        (
+            "/text_config/linear_num_value_heads",
+            json!(47),
+            "linear_num_value_heads",
+        ),
+        (
+            "/quantization_config/config_groups/group_1/weights/group_size",
+            json!(32),
+            "group_size",
+        ),
+        (
+            "/quantization_config/config_groups/group_0/input_activations/dynamic",
+            json!(false),
+            "dynamic",
+        ),
+        (
+            "/quantization_config/config_groups/group_0/targets/3",
+            json!("re:.*"),
+            "targets",
+        ),
+        (
+            "/quantization_config/kv_cache_scheme/dynamic",
+            json!(true),
+            "dynamic",
+        ),
+        (
+            "/quantization_config/transform_config",
+            json!({"transform_groups":{"rotate_inputs":{}}}),
+            "transform_config",
+        ),
+    ] {
+        let error = f
+            .config(|c| *c.pointer_mut(pointer).unwrap() = value)
+            .unwrap_err();
+        assert!(error.contains(field), "{pointer}: {error}");
+    }
+}
+
+#[test]
+fn malformed_weights_name_the_tensor() {
+    let f = Fixture::new();
+    let cfg = f.config(|_| {}).unwrap();
+    for (name, edit) in [
+        (
+            "model.language_model.layers.55.mlp.gate_proj.weight_packed",
+            "shape",
+        ),
+        (
+            "model.language_model.layers.55.mlp.up_proj.weight_scale",
+            "dtype",
+        ),
+        (
+            "model.language_model.layers.56.mlp.down_proj.weight_scale",
+            "shape",
+        ),
+        (
+            "model.language_model.layers.55.mlp.down_proj.weight_global_scale",
+            "remove",
+        ),
+        (
+            "model.language_model.layers.56.mlp.up_proj.weight_packed",
+            "extra",
+        ),
+        ("model.language_model.layers.3.self_attn.k_scale", "remove"),
+        (
+            "model.language_model.layers.3.self_attn.q_proj.bias",
+            "extra",
+        ),
+        ("lm_head.weight", "remove"),
+    ] {
+        let st = f.archive(|h| match edit {
+            "shape" => h[name]["shape"] = json!([1, 2]),
+            "dtype" => h[name]["dtype"] = json!("BF16"),
+            "remove" => {
+                h.remove(name).unwrap();
+            }
+            "extra" => {
+                h.insert(name.into(), json!({"dtype":"U8","shape":[2]}));
+            }
+            _ => unreachable!(),
+        });
+        let error = Qwen35Binding::bind(&cfg, &st)
+            .err()
+            .expect("bad archive accepted");
+        assert!(error.contains(name), "{name}: {error}");
+    }
+}
+
+#[test]
+fn context_budget_and_guard_boundary() {
+    let f = Fixture::new();
+    let cfg = f.config(|_| {}).unwrap();
+    let st = f.archive(|_| {});
+    let b = Qwen35Binding::bind(&cfg, &st).unwrap();
+    let m = b.estimate(131072, 64).unwrap();
+    let next = b.estimate(131073, 64).unwrap();
+    assert_eq!(next.kv_bytes - m.kv_bytes, 32768);
+    assert_eq!(m.recurrent_bytes, 144 << 20);
+    assert_eq!(m.conv_history_bytes, 48 * 10240 * 3 * 2);
+    assert_eq!(m.scratch_bytes, b.estimate(64, 64).unwrap().scratch_bytes);
+    assert_eq!(m.logits_bytes, 248320 * 4);
+    assert_eq!(m.alignment_bytes, 108_160);
+    assert_eq!(
+        m.total_bytes,
+        m.weights_bytes
+            + m.kv_bytes
+            + m.recurrent_bytes
+            + m.conv_history_bytes
+            + m.scratch_bytes
+            + m.logits_bytes
+            + m.alignment_bytes
+    );
+    let err = b.estimate(usize::MAX, 1).unwrap_err();
+    assert!(err.contains("context") && err.contains("overflow"), "{err}");
+    for (context, chunk, field) in [
+        (0, 1, "context"),
+        (262145, 1, "context"),
+        (1, 0, "chunk"),
+        (1, usize::MAX, "chunk"),
+    ] {
+        assert!(b.estimate(context, chunk).unwrap_err().contains(field));
+    }
+    let guard = MemoryGuard::new(MemoryGuardConfig {
+        max_mem_bytes: Some(64 * GIB),
+        os_reserve_bytes: Some(GIB),
+    });
+    let mut info = HostMemInfo {
+        mem_total_bytes: 128 * GIB,
+        mem_available_bytes: m.total_bytes + GIB,
+        swap_total_bytes: 0,
+        swap_free_bytes: 0,
+    };
+    m.check_budget(
+        &guard
+            .compute_budget_from_info(&info, m.weights_bytes)
+            .unwrap(),
+    )
+    .unwrap();
+    info.mem_available_bytes -= 1;
+    let err = m
+        .check_budget(
+            &guard
+                .compute_budget_from_info(&info, m.weights_bytes)
+                .unwrap(),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains(&m.total_bytes.to_string()) && err.contains(&(m.total_bytes - 1).to_string()),
+        "{err}"
+    );
+    info.mem_available_bytes = 112 * GIB;
+    for (cap, ceiling) in [(Some(64 * GIB), 56 * GIB), (None, 100 * GIB)] {
+        let guard = MemoryGuard::new(MemoryGuardConfig {
+            max_mem_bytes: cap,
+            os_reserve_bytes: None,
+        });
+        let budget = guard
+            .compute_budget_from_info(&info, m.weight_arena_bytes)
+            .unwrap();
+        assert_eq!(budget.hard_ceiling_bytes, ceiling);
+        m.check_budget(&budget).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires BARE_QWEN35_MODEL pointing to the pinned snapshot"]
+fn pinned_text_binding() {
+    let dir = PathBuf::from(std::env::var_os("BARE_QWEN35_MODEL").expect("set BARE_QWEN35_MODEL"));
+    let cfg = Qwen35Config::from_file(dir.join("config.json")).unwrap();
+    let st = ShardedSafetensors::open_dir(&dir).unwrap();
+    assert!(st.contains("model.visual.blocks.0.attn.proj.weight"));
+    assert!(st.contains("mtp.fc.weight"));
+    let b = Qwen35Binding::bind(&cfg, &st).unwrap();
+    assert_eq!(b.weights().layers.len(), 64);
+    assert_eq!(
+        b.weights()
+            .layers
+            .iter()
+            .filter(|l| matches!(l.attention, Attention::Linear(_)))
+            .count(),
+        48
+    );
+    let Mlp::Nvfp4(low) = &b.weights().layers[55].mlp else {
+        panic!("55 must be packed")
+    };
+    let Mlp::Fp8(high) = &b.weights().layers[56].mlp else {
+        panic!("56 must be FP8")
+    };
+    let Attention::Full(full) = &b.weights().layers[55].attention else {
+        panic!("55 must use KV")
+    };
+    for (slot, suffix) in [
+        (low.gate.packed, "55.mlp.gate_proj.weight_packed"),
+        (
+            low.up.input_global_scale,
+            "55.mlp.up_proj.input_global_scale",
+        ),
+        (
+            low.up.weight_global_scale,
+            "55.mlp.up_proj.weight_global_scale",
+        ),
+        (high.up.channel_scale, "56.mlp.up_proj.weight_scale"),
+        (full.k_scale, "55.self_attn.k_scale"),
+        (full.v_scale, "55.self_attn.v_scale"),
+    ] {
+        assert_eq!(
+            b.tensor(slot).view.meta.name,
+            format!("model.language_model.layers.{suffix}")
+        );
+    }
+    assert_eq!(b.tensors().len(), 1620);
+    assert_eq!(
+        b.estimate(131072, 64).unwrap().weights_bytes,
+        21_646_480_768
+    );
+    let m = b.estimate(131072, 64).unwrap();
+    assert_eq!(m.total_bytes, 26_112_484_352);
+    let mut end = 0;
+    for t in b.tensors() {
+        assert!(
+            t.view.meta.name.starts_with("model.language_model.")
+                || t.view.meta.name.starts_with("lm_head.")
+        );
+        assert_eq!(t.offset % 256, 0);
+        assert!(t.offset >= end);
+        end = t.offset + t.view.byte_len() as u64;
+    }
+    assert!(end <= m.weight_arena_bytes);
+    // The device engine keeps the typed offsets after releasing the CPU maps.
+    let head_offset = b.tensor(b.weights().lm_head.weight).offset;
+    let weights = b.into_weights();
+    drop(st);
+    assert_eq!(weights.lm_head.weight.offset(), head_offset);
+}
