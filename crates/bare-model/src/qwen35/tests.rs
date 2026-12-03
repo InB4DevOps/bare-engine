@@ -270,6 +270,108 @@ fn shard_fixture(left: &[&str], right: &[&str], owners: Value) -> Fixture {
 const EMBED: &str = "model.language_model.embed_tokens.weight";
 const HEAD: &str = "lm_head.weight";
 
+fn raw_shard(f: &Fixture, file: &str, header: &str, payload: &[u8]) {
+    let mut shard = fs::File::create(f.0.join(file)).unwrap();
+    shard
+        .write_all(&(header.len() as u64).to_le_bytes())
+        .unwrap();
+    shard.write_all(header.as_bytes()).unwrap();
+    shard.write_all(payload).unwrap();
+}
+
+#[test]
+fn repeated_text_key_in_one_raw_header_is_rejected() {
+    let f = Fixture::new();
+    let header = r#"{"lm_head.weight":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"lm_head.weight":{"dtype":"U8","shape":[2],"data_offsets":[2,4]}}"#;
+    raw_shard(&f, "head.safetensors", header, &[1, 2, 3, 4]);
+    f.write_index(json!({HEAD:"head.safetensors"}));
+    let err = Qwen35Archive::open_dir(&f.0)
+        .err()
+        .expect("last header entry hid the duplicate");
+    assert!(
+        err.contains("duplicate") && err.contains(HEAD) && err.contains("head.safetensors"),
+        "{err}"
+    );
+    let legacy = crate::ShardedSafetensors::open_dir(&f.0).unwrap();
+    assert_eq!(legacy.get(HEAD).unwrap().1.data, &[3, 4]);
+}
+
+#[test]
+fn unindexed_i8_drafter_does_not_block_bind_or_hide_text() {
+    let f = Fixture::new();
+    let cfg = f.config(|_| {}).unwrap();
+    drop(f.archive(|_| {}));
+    raw_shard(
+        &f,
+        "draft.safetensors",
+        r#"{"drafter.q.weight":{"dtype":"I8","shape":[2],"data_offsets":[0,2]}}"#,
+        &[1, 2],
+    );
+    let st = Qwen35Archive::open_dir(&f.0).unwrap();
+    assert_eq!(
+        Qwen35Binding::bind(&cfg, &st).unwrap().tensors().len(),
+        1620
+    );
+    drop(st);
+    raw_shard(
+        &f,
+        "draft.safetensors",
+        r#"{"drafter.q.weight":{"dtype":"I8","shape":[2],"data_offsets":[0,2]},"lm_head.extra":{"dtype":"I8","shape":[1],"data_offsets":[2,3]}}"#,
+        &[1, 2, 3],
+    );
+    let err = Qwen35Archive::open_dir(&f.0)
+        .err()
+        .expect("missed unindexed text");
+    assert!(
+        err.contains("unindexed") && err.contains("lm_head.extra"),
+        "{err}"
+    );
+}
+
+#[test]
+fn indexed_nontext_only_and_mixed_shards_skip_nontext_metadata() {
+    let f = Fixture::new();
+    raw_shard(
+        &f,
+        "mixed.safetensors",
+        r#"{"model.visual.bias":{"dtype":"I8","shape":[1],"data_offsets":[0,1]},"lm_head.weight":{"dtype":"U8","shape":[2],"data_offsets":[1,3]}}"#,
+        &[7, 8, 9],
+    );
+    // Unknown metadata representations in excluded branches need not be understood.
+    raw_shard(
+        &f,
+        "mtp.safetensors",
+        r#"{"mtp.fc.weight":{"other_metadata":true}}"#,
+        &[],
+    );
+    f.write_index(json!({HEAD:"mixed.safetensors","model.visual.bias":"mixed.safetensors","mtp.fc.weight":"mtp.safetensors"}));
+    let archive = Qwen35Archive::open_dir(&f.0).unwrap();
+    let (_, head) = archive.as_sharded().get(HEAD).unwrap();
+    assert_eq!(head.data, &[8, 9]);
+    assert!(!archive.as_sharded().contains("model.visual.bias"));
+    assert!(!archive.as_sharded().contains("mtp.fc.weight"));
+    // A text-only local checkout need not contain the separate MTP shard.
+    fs::remove_file(f.0.join("mtp.safetensors")).unwrap();
+    assert!(Qwen35Archive::open_dir(&f.0).is_ok());
+}
+
+#[test]
+fn strict_scan_bounds_advertised_header_size() {
+    let f = Fixture::new();
+    f.write_index(json!({}));
+    let len = 100_000_001u64;
+    let mut file = fs::File::create(f.0.join("side.safetensors")).unwrap();
+    file.write_all(&len.to_le_bytes()).unwrap();
+    file.set_len(8 + len).unwrap();
+    let err = Qwen35Archive::open_dir(&f.0)
+        .err()
+        .expect("oversized header accepted");
+    assert!(
+        err.contains("header") && err.contains("limit") && err.contains("side.safetensors"),
+        "{err}"
+    );
+}
+
 #[test]
 fn misassigned_text_shard_is_rejected() {
     let f = shard_fixture(
@@ -454,10 +556,10 @@ fn pinned_text_binding() {
     let dir = PathBuf::from(std::env::var_os("BARE_QWEN35_MODEL").expect("set BARE_QWEN35_MODEL"));
     let cfg = Qwen35Config::from_file(dir.join("config.json")).unwrap();
     let st = Qwen35Archive::open_dir(&dir).unwrap();
-    assert!(st
+    assert!(!st
         .as_sharded()
         .contains("model.visual.blocks.0.attn.proj.weight"));
-    assert!(st.as_sharded().contains("mtp.fc.weight"));
+    assert!(!st.as_sharded().contains("mtp.fc.weight"));
     let b = Qwen35Binding::bind(&cfg, &st).unwrap();
     assert_eq!(b.weights().layers.len(), 64);
     assert_eq!(

@@ -1,4 +1,4 @@
-use crate::ShardedSafetensors;
+use crate::{SafetensorsArchive, ShardedSafetensors};
 use serde::{de, Deserialize, Deserializer};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,7 +50,13 @@ impl Qwen35Archive {
         let bytes = fs::read(&index).map_err(|e| format!("{}: {e}", index.display()))?;
         let Index { weight_map } =
             serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", index.display()))?;
-        let mut files: BTreeSet<_> = weight_map.values().map(|name| dir.join(name)).collect();
+        let mut files = BTreeSet::new();
+        for (tensor, filename) in &weight_map {
+            let path = dir.join(filename);
+            if !files.contains(&path) && (is_text(tensor) || path.is_file()) {
+                files.insert(path);
+            }
+        }
         // A shard omitted entirely from the index can still contain text weights.
         for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
             let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
@@ -58,11 +64,25 @@ impl Qwen35Archive {
                 files.insert(path);
             }
         }
-        let shards = ShardedSafetensors::open_files(&files.into_iter().collect::<Vec<_>>())?;
+        let mut archives = Vec::new();
+        let select = |name: &str| {
+            let selected = is_text(name);
+            if selected && !weight_map.contains_key(name) {
+                return Err(format!("unindexed text tensor {name}"));
+            }
+            Ok(selected)
+        };
+        for path in files {
+            let shard = SafetensorsArchive::open_selected(&path, &select)?;
+            if !shard.is_empty() {
+                archives.push(shard);
+            }
+        }
+        let shards = ShardedSafetensors::from_archives(archives);
         let mut actual = BTreeMap::new();
         for shard in shards.archives() {
             let path = shard.file_path();
-            for name in shard.names().filter(|n| is_text(n)) {
+            for name in shard.names() {
                 if let Some(other) = actual.insert(name, path) {
                     return Err(format!(
                         "duplicate text tensor {name} in {} and {}",
@@ -72,20 +92,15 @@ impl Qwen35Archive {
                 }
             }
         }
-        for (&name, &path) in &actual {
-            let declared = weight_map
-                .get(name)
-                .ok_or_else(|| format!("unindexed text tensor {name} in {}", path.display()))?;
+        for (name, declared) in weight_map.iter().filter(|(n, _)| is_text(n)) {
+            let &path = actual
+                .get(name.as_str())
+                .ok_or_else(|| format!("missing indexed text tensor {name} in {declared}"))?;
             if path != dir.join(declared) {
                 return Err(format!(
                     "text tensor {name}: index declares {declared}, found in {}",
                     path.display()
                 ));
-            }
-        }
-        for (name, declared) in &weight_map {
-            if is_text(name) && !actual.contains_key(name.as_str()) {
-                return Err(format!("missing indexed text tensor {name} in {declared}"));
             }
         }
         Ok(Self(shards))
@@ -97,10 +112,6 @@ impl Qwen35Archive {
     }
 
     pub(super) fn text_names(&self) -> impl Iterator<Item = &str> {
-        self.0
-            .archives()
-            .iter()
-            .flat_map(|shard| shard.names())
-            .filter(|n| is_text(n))
+        self.0.archives().iter().flat_map(|shard| shard.names())
     }
 }

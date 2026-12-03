@@ -199,20 +199,18 @@ impl ShardedSafetensors {
         } else {
             vec![dir.join("model.safetensors")]
         };
-        Self::open_files(&files)
+        let archives = files.iter().map(SafetensorsArchive::open).collect::<Result<_, _>>()?;
+        Ok(Self::from_archives(archives))
     }
 
-    pub(crate) fn open_files(files: &[PathBuf]) -> Result<Self, String> {
-        let mut archives = Vec::with_capacity(files.len());
+    pub(crate) fn from_archives(archives: Vec<SafetensorsArchive>) -> Self {
         let mut by_name = HashMap::new();
-        for (i, f) in files.iter().enumerate() {
-            let a = SafetensorsArchive::open(f)?;
+        for (i, a) in archives.iter().enumerate() {
             for n in a.names() {
                 by_name.insert(n.to_string(), i);
             }
-            archives.push(a);
         }
-        Ok(Self { archives, by_name })
+        Self { archives, by_name }
     }
 
     pub(crate) fn archives(&self) -> &[SafetensorsArchive] {
