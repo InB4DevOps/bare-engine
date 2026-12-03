@@ -1,0 +1,83 @@
+{
+  "_metadata": {
+    "flashinfer_version": "0.6.18",
+    "cuda_version": "13.0",
+    "cublas_version": "13.1.1",
+    "cudnn_version": "92000",
+    "cudnn_frontend_version": "1.28.0",
+    "gpu": "NVIDIA GB10"
+  },
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((1, 2560), (2560, 34816), (-1, 320), (320, 34816), (), (0,), (-1, 34816), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    6
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((1, 8704), (8704, 5120), (-1, 1088), (1088, 5120), (), (0,), (-1, 5120), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    6
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((128, 2560), (2560, 34816), (-1, 320), (320, 34816), (), (0,), (-1, 34816), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    13
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((128, 8704), (8704, 5120), (-1, 1088), (1088, 5120), (), (0,), (-1, 5120), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    15
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((16, 2560), (2560, 34816), (-1, 320), (320, 34816), (), (0,), (-1, 34816), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    12
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((16, 8704), (8704, 5120), (-1, 1088), (1088, 5120), (), (0,), (-1, 5120), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    4
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((2, 2560), (2560, 34816), (-1, 320), (320, 34816), (), (0,), (-1, 34816), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    6
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((2, 8704), (8704, 5120), (-1, 1088), (1088, 5120), (), (0,), (-1, 5120), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    6
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((256, 2560), (2560, 34816), (-1, 320), (320, 34816), (), (0,), (-1, 34816), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    12
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((256, 8704), (8704, 5120), (-1, 1088), (1088, 5120), (), (0,), (-1, 5120), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    15
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((32, 2560), (2560, 34816), (-1, 320), (320, 34816), (), (0,), (-1, 34816), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    6
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((32, 8704), (8704, 5120), (-1, 1088), (1088, 5120), (), (0,), (-1, 5120), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    13
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((4, 2560), (2560, 34816), (-1, 320), (320, 34816), (), (0,), (-1, 34816), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    4
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((4, 8704), (8704, 5120), (-1, 1088), (1088, 5120), (), (0,), (-1, 5120), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    4
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((64, 2560), (2560, 34816), (-1, 320), (320, 34816), (), (0,), (-1, 34816), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    7
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((64, 8704), (8704, 5120), (-1, 1088), (1088, 5120), (), (0,), (-1, 5120), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    12
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((8, 2560), (2560, 34816), (-1, 320), (320, 34816), (), (0,), (-1, 34816), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    12
+  ],
+  "('fp4_gemm', 'CutlassFp4GemmRunner', ((8, 8704), (8704, 5120), (-1, 1088), (1088, 5120), (), (0,), (-1, 5120), (0,), (0,), (-1,)), ())": [
+    "CutlassFp4GemmRunner",
+    4
+  ],
+  "_generation": "4fb572e0659aec4893208a92a2b4e571d8ef121096e80aa0c1d2d161ee76ac4e"
+}

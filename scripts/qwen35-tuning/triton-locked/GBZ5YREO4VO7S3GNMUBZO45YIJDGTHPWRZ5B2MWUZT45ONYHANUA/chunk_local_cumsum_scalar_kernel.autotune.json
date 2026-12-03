@@ -1,0 +1,31 @@
+{
+  "key": [
+    1,
+    48,
+    64,
+    true,
+    false,
+    "torch.float32",
+    "torch.float32",
+    "torch.int32",
+    "torch.int32"
+  ],
+  "configs_timings": [
+    [
+      {
+        "kwargs": {},
+        "num_warps": 1,
+        "num_ctas": 1,
+        "num_stages": 3,
+        "maxnreg": null,
+        "pre_hook": null,
+        "ir_override": null
+      },
+      [
+        0.006144000217318535,
+        0.006111999973654747,
+        0.006144000217318535
+      ]
+    ]
+  ]
+}
