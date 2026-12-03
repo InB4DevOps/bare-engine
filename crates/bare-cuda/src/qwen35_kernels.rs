@@ -1,4 +1,4 @@
-//! Qwen3.5 compressed-tensors projections and full attention on GB10.
+//! Qwen3.5 compressed-tensors projections, full attention and gated delta rule on GB10.
 use crate::ffi::{cuLaunchKernel, CUfunction};
 use crate::{check, CudaError, CudaModule, CudaStream};
 use std::ffi::c_void;
@@ -64,6 +64,41 @@ pub struct AttentionCache {
     pub capacity: u32,
 }
 
+/// Contiguous BF16 projections for a single sequence, in token order.
+#[derive(Clone, Copy)]
+pub struct DeltaInputs {
+    /// `[rows,10240]`, concatenated Q, K, V (2048 + 2048 + 6144).
+    pub qkv: u64,
+    /// `[rows,6144]`, output gate.
+    pub z: u64,
+    /// `[rows,48]`, from BF16 `in_proj_a` (decay).
+    pub a: u64,
+    /// `[rows,48]`, from BF16 `in_proj_b` (update).
+    pub b: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct DeltaWeights {
+    /// Serialized BF16 `[10240,1,4]`, oldest tap first.
+    pub conv: u64,
+    /// Serialized BF16 `[48]` (widen before exponentiating).
+    pub a_log: u64,
+    /// Serialized BF16 `[48]`.
+    pub dt_bias: u64,
+    /// Serialized BF16 `[128]`, direct multiplier, shared by all heads.
+    pub norm: u64,
+    pub eps: f32,
+}
+
+/// One linear layer of one sequence. Zero both regions for a fresh sequence.
+#[derive(Clone, Copy)]
+pub struct DeltaState {
+    /// FP32 `[48,128,128]`, value head, value coordinate, contiguous key coordinate.
+    pub matrix: u64,
+    /// BF16 `[3,10240]`, raw pre-convolution QKV, oldest row first.
+    pub history: u64,
+}
+
 pub struct Qwen35Kernels {
     _module: CudaModule,
     quant_fp8: CUfunction,
@@ -73,6 +108,10 @@ pub struct Qwen35Kernels {
     prepare_qkv: CUfunction,
     attend: CUfunction,
     merge_gate: CUfunction,
+    delta_conv: CUfunction,
+    delta_prepare: CUfunction,
+    delta_recur: CUfunction,
+    delta_norm: CUfunction,
 }
 
 // SAFETY: handles are immutable, owned by the retained module, and the driver
@@ -124,6 +163,10 @@ impl Qwen35Kernels {
             prepare_qkv: get("qwen35_prepare_qkv")?,
             attend: get("qwen35_attend")?,
             merge_gate: get("qwen35_merge_gate")?,
+            delta_conv: get("qwen35_delta_conv")?,
+            delta_prepare: get("qwen35_delta_prepare")?,
+            delta_recur: get("qwen35_delta_recur")?,
+            delta_norm: get("qwen35_delta_norm")?,
             _module: module,
         })
     }
@@ -240,6 +283,80 @@ impl Qwen35Kernels {
     /// At most four online-softmax partials (256 numerators, max, sum) per head.
     pub fn attention_scratch_bytes(rows: u32) -> usize {
         rows as usize * 24 * 4 * 258 * size_of::<f32>()
+    }
+
+    /// BF16 convolved QKV, FP32 normalized Q/K, then FP32 decay/beta pairs.
+    pub fn delta_scratch_bytes(rows: u32) -> usize {
+        rows as usize * (10240 * 2 + (4096 + 2 * 48) * 4)
+    }
+
+    /// Advance both state planes by `rows`; emit BF16 `[rows,6144]` for the
+    /// FP8 `out_proj`. The same transition handles prefill and decode.
+    ///
+    /// # Safety
+    /// Device addresses must name disjoint, live regions of the documented
+    /// extents in the current CUDA context. `matrix` and `scratch` need
+    /// 16-byte alignment; BF16 buffers need 2. Supply `delta_scratch_bytes(rows)`
+    /// bytes of guarded scratch. Enforce all state, input and buffer dependencies
+    /// in stream order; keep the allocations live until the last use completes.
+    /// If a launch fails partway, invalidate the sequence until reset.
+    pub unsafe fn delta(
+        &self,
+        stream: &CudaStream,
+        inputs: DeltaInputs,
+        weights: DeltaWeights,
+        state: DeltaState,
+        rows: u32,
+        scratch: u64,
+        out: u64,
+    ) -> Result<(), CudaError> {
+        if rows == 0 || rows > i32::MAX as u32 {
+            return Err(CudaError {
+                code: 1,
+                name: "INVALID_SHAPE".into(),
+                message: format!("expected 1..=i32::MAX rows, got {rows}"),
+                op: "qwen35 delta",
+            });
+        }
+        let DeltaInputs { qkv, z, a, b } = inputs;
+        let DeltaWeights {
+            conv,
+            a_log,
+            dt_bias,
+            norm,
+            eps,
+        } = weights;
+        let DeltaState { matrix, history } = state;
+        let qk = scratch + u64::from(rows) * 10240 * 2;
+        let gates = qk + u64::from(rows) * 4096 * 4;
+        launch(
+            self.delta_conv,
+            (10240 / 128, 1),
+            128,
+            stream,
+            args![qkv, conv, history, rows, scratch],
+        )?;
+        launch(
+            self.delta_prepare,
+            (rows, 16),
+            32,
+            stream,
+            args![scratch, a, b, a_log, dt_bias, qk, gates],
+        )?;
+        launch(
+            self.delta_recur,
+            (128 / 4, 48),
+            128,
+            stream,
+            args![scratch, qk, gates, matrix, rows, out],
+        )?;
+        launch(
+            self.delta_norm,
+            (rows, 48),
+            32,
+            stream,
+            args![z, norm, eps, out],
+        )
     }
 
     /// Append projected BF16 rows and emit gated BF16 `[rows,24,256]` for o_proj.

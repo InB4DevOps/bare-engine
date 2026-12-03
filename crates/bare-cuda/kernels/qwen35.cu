@@ -286,3 +286,114 @@ extern "C" __global__ void qwen35_merge_gate(
     __nv_bfloat16 sigmoid = __float2bfloat16_rn(1.f / (1.f + expf(-gate)));
     out[head * 256 + threadIdx.x] = __hmul(attention, sigmoid);
 }
+
+// Qwen3.5 GDN uses contiguous [Q|K|V] and grouped (not interleaved)
+// value heads. Sizes here are the geometry validated by Qwen35Binding.
+namespace {
+constexpr int key_heads = 16, value_heads = 48, head_width = 128;
+constexpr int key_width = key_heads * head_width, value_width = value_heads * head_width;
+constexpr int conv_width = 2 * key_width + value_width;
+
+__device__ float delta_div(float x, float y) {
+    float r;
+    asm("div.full.f32 %0,%1,%2;" : "=f"(r) : "f"(x), "f"(y));
+    return r;
+}
+
+__device__ float delta_dot(float4 x, float4 y) {
+    // Reduction order of packed recurrent decode: four adjacent keys per lane.
+    float sum = fmaf(x.x, y.x, x.y * y.y);
+    return warp_sum(fmaf(x.w, y.w, fmaf(x.z, y.z, sum)));
+}
+
+__device__ float4 normalized(const __nv_bfloat16* src, float scale) {
+    float4 x = make_float4(float(src[0]), float(src[1]), float(src[2]), float(src[3]));
+    float sum = delta_dot(x, x) + 1e-6f, norm;
+    asm("sqrt.approx.ftz.f32 %0,%1;" : "=f"(norm) : "f"(sum));
+    return make_float4(delta_div(x.x, norm) * scale, delta_div(x.y, norm) * scale,
+                       delta_div(x.z, norm) * scale, delta_div(x.w, norm) * scale);
+}
+}  // namespace
+
+// Each lane owns its entire channel history. Products round to BF16 *before*
+// the FP32 sum in vLLM's Triton causal_conv1d_update kernel.
+extern "C" __global__ void qwen35_delta_conv(
+    const __nv_bfloat16* qkv, const __nv_bfloat16* weight, __nv_bfloat16* history,
+    uint32_t rows, __nv_bfloat16* filtered
+) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    __nv_bfloat16 x0 = history[c], x1 = history[conv_width+c], x2 = history[2*conv_width+c];
+    const __nv_bfloat16* w = weight + 4*c;
+    for (size_t t = 0; t < rows; ++t) {
+        size_t index = t * conv_width + c;
+        __nv_bfloat16 x3 = qkv[index];
+        float sum = float(__hmul(x0, w[0])) + float(__hmul(x1, w[1]))
+                  + float(__hmul(x2, w[2])) + float(__hmul(x3, w[3]));
+        filtered[index] = __float2bfloat16_rn(delta_div(sum, 1.f + __expf(-sum)));
+        x0 = x1; x1 = x2; x2 = x3;
+    }
+    history[c] = x0; history[conv_width+c] = x1; history[2*conv_width+c] = x2;
+}
+
+extern "C" __global__ void qwen35_delta_prepare(
+    const __nv_bfloat16* filtered, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const __nv_bfloat16* a_log, const __nv_bfloat16* dt_bias, float4* qk, float2* gates
+) {
+    size_t t = blockIdx.x;
+    int kh = blockIdx.y, lane = threadIdx.x;
+    const auto* src = filtered + t * conv_width + kh * head_width + 4*lane;
+    float4* dst = qk + (t * 2 * key_heads + kh) * 32 + lane;
+    dst[0] = normalized(src, 0.08838834764831844f);  // 1/sqrt(128)
+    dst[key_width/4] = normalized(src + key_width, 1.f);
+    if (lane < value_heads / key_heads) {
+        int vh = kh * (value_heads / key_heads) + lane;
+        size_t i = t * value_heads + vh;
+        float x = float(a[i]) + float(dt_bias[vh]);
+        float dt = x <= 20.f ? logf(1.f + __expf(x)) : x;
+        gates[i] = make_float2(__expf(-__expf(float(a_log[vh])) * dt),
+                               delta_div(1.f, 1.f + __expf(-float(b[i]))));
+    }
+}
+
+// One warp owns a complete [key_dim] row of the persistent matrix. Keep it
+// in registers throughout the chunk; neither other warps nor adjacent chunks
+// need an intermediate copy of the state.
+extern "C" __global__ void qwen35_delta_recur(
+    const __nv_bfloat16* filtered, const float4* qk, const float2* gates,
+    float4* matrix, uint32_t rows, __nv_bfloat16* out
+) {
+    int lane = threadIdx.x % 32, vh = blockIdx.y;
+    int v = vh * head_width + blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    int kh = vh / (value_heads / key_heads);
+    float4 s = matrix[v * 32 + lane];
+    for (size_t t = 0; t < rows; ++t) {
+        const float4* head = qk + (t * 2 * key_heads + kh) * 32 + lane;
+        float4 q = head[0], k = head[key_width/4];
+        float2 gate = gates[t * value_heads + vh];
+        s.x *= gate.x; s.y *= gate.x; s.z *= gate.x; s.w *= gate.x;
+        float value = float(filtered[t * conv_width + 2 * key_width + v]);
+        float residual = (value - delta_dot(s, k)) * gate.y;
+        s.x = fmaf(k.x, residual, s.x); s.y = fmaf(k.y, residual, s.y);
+        s.z = fmaf(k.z, residual, s.z); s.w = fmaf(k.w, residual, s.w);
+        float y = delta_dot(s, q);
+        if (lane == 0) out[t * value_width + v] = __float2bfloat16_rn(y);
+    }
+    matrix[v * 32 + lane] = s;
+}
+
+extern "C" __global__ void qwen35_delta_norm(
+    const __nv_bfloat16* z, const __nv_bfloat16* weight, float eps, __nv_bfloat16* out
+) {
+    size_t head = size_t(blockIdx.x) * value_heads + blockIdx.y;
+    int d = threadIdx.x * 4;
+    size_t start = head * head_width + d;
+    float4 x = make_float4(float(out[start]), float(out[start+1]),
+                           float(out[start+2]), float(out[start+3]));
+    float inv = rsqrtf(delta_dot(x, x) / head_width + eps);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float g = float(z[start+i]);
+        float swish = g * delta_div(1.f, 1.f + __expf(-g));
+        out[start+i] = __float2bfloat16_rn(float(out[start+i]) * inv * float(weight[d+i]) * swish);
+    }
+}

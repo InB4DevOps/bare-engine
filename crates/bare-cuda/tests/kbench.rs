@@ -2680,3 +2680,339 @@ fn kbench_qwen35_full_attention() {
     }
     assert!(fixture.is_empty());
 }
+
+#[test]
+#[ignore = "GB10; optionally set BARE_QWEN35_DELTA to the pinned layer fixture directory"]
+fn kbench_qwen35_delta() {
+    use std::collections::BTreeMap;
+
+    use bare_cuda::qwen35_kernels::{
+        DeltaInputs, DeltaState, DeltaWeights, ProjectionOutput, ProjectionWeights, Qwen35Kernels,
+    };
+
+    const H: usize = 48;
+    const D: usize = 128;
+    const K: usize = 16 * D;
+    const V: usize = H * D;
+    const C: usize = 2 * K + V;
+    const T: usize = 9;
+    const LENGTHS: [usize; 5] = [1, 3, 4, 5, T];
+
+    fn bf(x: f32) -> u16 {
+        let bits = x.to_bits();
+        ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+    }
+    fn widen(x: u16) -> f32 {
+        f32::from_bits(u32::from(x) << 16)
+    }
+    fn words(v: &[u16]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+    fn floats(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    // Independent scalar recurrence. Embed six distinct 5x4 matrices in the
+    // actual layout so a transposition or cyclic (instead of grouped) K-head
+    // expansion changes the answer. All other matrix entries remain zero.
+    fn tiny() -> BTreeMap<String, Vec<u8>> {
+        let mut data = BTreeMap::new();
+        let sample =
+            |i: usize, salt: usize| bf((((i * 13 + salt * 23 + i / 5) % 79) as f32 - 38.) / 51.);
+        let mut qkv = vec![0; T * C];
+        let mut history = vec![0; 3 * C];
+        let mut state = vec![0f32; V * D];
+        let mut channels = Vec::new();
+        for kh in 0..2 {
+            for d in 0..4 {
+                channels.extend([kh * D + d, K + kh * D + d]);
+            }
+        }
+        for h in 0..6 {
+            for v in 0..5 {
+                channels.push(2 * K + h * D + v);
+                for k in 0..4 {
+                    let i = (h * D + v) * D + k;
+                    state[i] = (i % 29) as f32 * 0.0012345 - 0.019;
+                }
+            }
+        }
+        for &c in &channels {
+            for r in 0..T {
+                qkv[r * C + c] = sample(r * C + c, 1);
+            }
+            for r in 0..3 {
+                history[r * C + c] = sample(r * C + c, 2);
+            }
+        }
+        let field = |n, salt| (0..n).map(|i| sample(i, salt)).collect::<Vec<_>>();
+        let conv = field(C * 4, 4);
+        let a = field(T * H, 5);
+        let b = field(T * H, 6);
+        let alog = field(H, 7);
+        let bias = field(H, 8);
+        let z = field(T * V, 9);
+        let norm = field(D, 10);
+        for (name, tensor) in [
+            ("qkv", &qkv),
+            ("a", &a),
+            ("b", &b),
+            ("alog", &alog),
+            ("bias", &bias),
+            ("z", &z),
+            ("norm", &norm),
+            ("conv", &conv),
+            ("history.0", &history),
+        ] {
+            data.insert(name.into(), words(tensor));
+        }
+        data.insert("state.0".into(), floats(&state));
+        let mut output = vec![0; T * V];
+        let f = |x| f64::from(widen(x));
+        for row in 0..T {
+            let raw = &qkv[row * C..][..C];
+            let mut filtered = vec![0.; C];
+            for &c in &channels {
+                let samples = [history[c], history[C + c], history[2 * C + c], raw[c]];
+                let x: f64 = samples
+                    .iter()
+                    .enumerate()
+                    .map(|(tap, &s)| f(bf(widen(s) * widen(conv[4 * c + tap]))))
+                    .sum();
+                filtered[c] = f(bf((x / (1. + (-x).exp())) as f32));
+            }
+            history.copy_within(C.., 0);
+            history[2 * C..].copy_from_slice(raw);
+            for h in 0..6 {
+                let head = (h / 3) * D;
+                let normalized = |offset: usize| {
+                    let x = &filtered[offset + head..][..4];
+                    let length = (1e-6 + x.iter().map(|v| v * v).sum::<f64>()).sqrt();
+                    x.iter().map(|v| v / length).collect::<Vec<_>>()
+                };
+                let q = normalized(0);
+                let k = normalized(K);
+                let dt = (f(a[row * H + h]) + f(bias[h])).exp().ln_1p();
+                let decay = (-f(alog[h]).exp() * dt).exp();
+                let beta = 1. / (1. + (-f(b[row * H + h])).exp());
+                let mut core = [0.; 5];
+                for (v, y) in core.iter_mut().enumerate() {
+                    let s = &mut state[(h * D + v) * D..][..4];
+                    let prediction = k
+                        .iter()
+                        .zip(s.iter())
+                        .map(|(k, s)| k * decay * f64::from(*s))
+                        .sum::<f64>();
+                    let correction = beta * (filtered[2 * K + h * D + v] - prediction);
+                    for (s, k) in s.iter_mut().zip(&k) {
+                        *s = (decay * f64::from(*s) + correction * k) as f32;
+                    }
+                    let dot = q.iter().zip(s).map(|(q, s)| q * f64::from(*s)).sum::<f64>();
+                    *y = f(bf((dot / (D as f64).sqrt()) as f32));
+                }
+                let rms = (core.iter().map(|v| v * v).sum::<f64>() / D as f64 + 1e-6).sqrt();
+                for (v, y) in core.iter().enumerate() {
+                    let index = row * V + h * D + v;
+                    let gate = f(z[index]);
+                    output[index] = bf((y / rms * f(norm[v]) * gate / (1. + (-gate).exp())) as f32);
+                }
+            }
+            let n = row + 1;
+            if LENGTHS.contains(&n) {
+                data.insert(format!("state.{n}"), floats(&state));
+                data.insert(format!("history.{n}"), words(&history));
+            }
+        }
+        data.insert("gated".into(), words(&output));
+        data
+    }
+
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    let run = |read: &dyn Fn(&str) -> Vec<u8>, real| {
+        let rows = if real { 65 } else { T };
+        // Check every raw file extent before exposing device addresses.
+        let upload = |name, bytes| {
+            let host = read(name);
+            assert_eq!(host.len(), bytes, "{name}");
+            let buf = DeviceBuffer::alloc(bytes).unwrap();
+            bare_cuda::copy_to_device_sync(buf.as_device_ptr(), &host).unwrap();
+            buf
+        };
+        let download = |buf: &DeviceBuffer, bytes| {
+            let mut dst = vec![0u8; bytes];
+            buf.copy_to_host(&mut dst, &stream).unwrap();
+            stream.synchronize().unwrap();
+            dst
+        };
+        let qkv = upload("qkv", rows * C * 2);
+        let z = upload("z", rows * V * 2);
+        let a = upload("a", rows * H * 2);
+        let b = upload("b", rows * H * 2);
+        let conv = upload("conv", C * 4 * 2);
+        let alog = upload("alog", H * 2);
+        let bias = upload("bias", H * 2);
+        let norm = upload("norm", D * 2);
+        let weights = DeltaWeights {
+            conv: conv.as_device_ptr(),
+            a_log: alog.as_device_ptr(),
+            dt_bias: bias.as_device_ptr(),
+            norm: norm.as_device_ptr(),
+            eps: 1e-6,
+        };
+        let scratch = DeviceBuffer::alloc(Qwen35Kernels::delta_scratch_bytes(rows as u32)).unwrap();
+        let out = DeviceBuffer::alloc(rows * V * 2).unwrap();
+        let output = read("gated");
+        assert_eq!(output.len(), rows * V * 2);
+        let call = |matrix: &DeviceBuffer, history: &DeviceBuffer, start: usize, rows: usize| {
+            let address =
+                |buf: &DeviceBuffer, stride| buf.as_device_ptr() + (start * stride * 2) as u64;
+            unsafe {
+                kernels.delta(
+                    &stream,
+                    DeltaInputs {
+                        qkv: address(&qkv, C),
+                        z: address(&z, V),
+                        a: address(&a, H),
+                        b: address(&b, H),
+                    },
+                    weights,
+                    DeltaState {
+                        matrix: matrix.as_device_ptr(),
+                        history: history.as_device_ptr(),
+                    },
+                    rows as u32,
+                    scratch.as_device_ptr(),
+                    address(&out, V),
+                )
+            }
+        };
+        let seeded = || (upload("state.0", V * D * 4), upload("history.0", 3 * C * 2));
+        let poison = vec![0xff; out.len_bytes()];
+        for n in LENGTHS.into_iter().chain(real.then_some(rows)) {
+            let expected_matrix = read(&format!("state.{n}"));
+            let expected_history = read(&format!("history.{n}"));
+            assert_eq!(expected_matrix.len(), V * D * 4);
+            let mut baseline = None;
+            for split in 0..=n {
+                let (matrix, history) = seeded();
+                bare_cuda::copy_to_device_sync(out.as_device_ptr(), &poison).unwrap();
+                // 0 = one chunk; n = all single-token decode; otherwise every binary split.
+                if split == n {
+                    for r in 0..n {
+                        call(&matrix, &history, r, 1).unwrap();
+                    }
+                } else {
+                    if split != 0 {
+                        call(&matrix, &history, 0, split).unwrap();
+                    }
+                    call(&matrix, &history, split, n - split).unwrap();
+                }
+                let y = download(&out, n * V * 2);
+                let s = download(&matrix, V * D * 4);
+                let hist = download(&history, 3 * C * 2);
+                assert!(hist == expected_history, "history length={n} split={split}");
+                if let Some((first_y, first_s)) = &baseline {
+                    assert!(
+                        &y == first_y && &s == first_s,
+                        "split-dependent result {n}/{split}"
+                    );
+                } else {
+                    for (i, (x, r)) in y
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(output.as_chunks::<2>().0)
+                        .enumerate()
+                    {
+                        let got = widen(u16::from_le_bytes(*x));
+                        let expected = widen(u16::from_le_bytes(*r));
+                        assert_eq!(got, expected, "gated output {i} length={n}");
+                    }
+                    let mut max_error = 0f32;
+                    for (x, r) in s
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(expected_matrix.as_chunks::<4>().0)
+                    {
+                        let diff = (f32::from_le_bytes(*x) - f32::from_le_bytes(*r)).abs();
+                        assert!(diff <= 2e-6, "matrix diff {diff} length {n}");
+                        max_error = max_error.max(diff);
+                    }
+                    println!("real={real} n={n}: max state error {max_error:e}");
+                    if real {
+                        assert!(s == expected_matrix, "vLLM FP32 matrix length={n}");
+                        assert!(y == output[..n * V * 2], "vLLM BF16 gated length={n}");
+                    }
+                    baseline = Some((y, s));
+                }
+            }
+        }
+        if real {
+            let w = upload("out_w", 5120 * V);
+            let scale = upload("out_scale", 5120 * 2);
+            let projection = ProjectionWeights::Fp8 {
+                weight: w.as_device_ptr(),
+                channel_scale: scale.as_device_ptr(),
+            };
+            let projected = DeviceBuffer::alloc(rows * 5120 * 2).unwrap();
+            assert!(scratch.len_bytes() >= projection.scratch_bytes(rows as u32, V as u32));
+            unsafe {
+                kernels
+                    .project(
+                        &stream,
+                        out.as_device_ptr(),
+                        projection,
+                        rows as u32,
+                        V as u32,
+                        5120,
+                        scratch.as_device_ptr(),
+                        ProjectionOutput::Bf16(projected.as_device_ptr()),
+                    )
+                    .unwrap();
+            }
+            assert!(
+                download(&projected, projected.len_bytes()) == read("projected"),
+                "out_proj"
+            );
+        }
+        let (mut matrix, mut history) = seeded();
+        assert!(call(&matrix, &history, 0, 0).is_err());
+        call(&matrix, &history, 0, 4).unwrap(); // A
+        let collect_b = |matrix: &DeviceBuffer, history: &DeviceBuffer| {
+            call(matrix, history, 4, 5).unwrap();
+            (
+                download(&out, T * V * 2)[4 * V * 2..].to_vec(),
+                download(matrix, V * D * 4),
+                download(history, 3 * C * 2),
+            )
+        };
+        let continued = collect_b(&matrix, &history);
+        let (mut fresh_m, mut fresh_h) = (
+            DeviceBuffer::alloc(V * D * 4).unwrap(),
+            DeviceBuffer::alloc(3 * C * 2).unwrap(),
+        );
+        fresh_m.memset_zero(&stream).unwrap();
+        fresh_h.memset_zero(&stream).unwrap();
+        let fresh = collect_b(&fresh_m, &fresh_h);
+        assert!(continued.0 != fresh.0, "nonzero state must affect prompt B");
+        matrix.memset_zero(&stream).unwrap();
+        history.memset_zero(&stream).unwrap();
+        assert!(collect_b(&matrix, &history) == fresh, "reset vs fresh");
+        for n in [1, rows] {
+            let ms = time(&stream, 20, || call(&matrix, &history, 0, n).unwrap());
+            println!("real={real}: {ms:.4} ms / {n}-row chunk");
+        }
+    };
+    let synthetic = tiny();
+    run(&|key| synthetic[key].clone(), false);
+    if let Some(dir) = std::env::var_os("BARE_QWEN35_DELTA") {
+        run(
+            &|name| std::fs::read(std::path::Path::new(&dir).join(name)).unwrap(),
+            true,
+        );
+    }
+}
