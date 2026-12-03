@@ -2201,7 +2201,7 @@ __host__ __device__ constexpr int nq_smem_bytes(int k) {
         + (FMT == PM_FMT_NVFP4 ? NqCfg<FMT>::STAGES * (NQ_BM + NQ_BN) * 8 : (NQ_BM + NQ_BN) * (k / 32));
 }
 
-template <int FMT, bool W13>
+template <int FMT, bool W13, bool SMALL = false>
 __device__ __forceinline__ void nq_body(
     const NqArgs& g, uint8_t* smem, const int* s_slot, const int* s_arow, int e, int cnt, int r0, size_t grow0
 ) {
@@ -2251,13 +2251,18 @@ __device__ __forceinline__ void nq_body(
     int lane = tid & 31;
     int gid = lane >> 2;
     int tq = lane & 3;
-    int wm = warp & 1;                 // slot half: rows wm * 128 ..
+    int wm = warp & 1;
     int wn = warp >> 1;                // weight rows wn * 32 ..
-    int my_mi = min(max((cnt - wm * 128 + 15) >> 4, 0), 8);   // active 16-slot blocks of this warp
+    // Interleave 16-slot fragments for short groups so both slot warps can
+    // contribute. Full groups retain their contiguous 128-slot halves.
+    constexpr int fragments = SMALL ? 4 : 8;
+    constexpr int stride = SMALL ? 32 : 16;
+    int first = wm * (SMALL ? 16 : 128);
+    int my_mi = min(max((cnt - first + stride - 1) / stride, 0), fragments);
 
-    float acc[8][4][4];
+    float acc[fragments][4][4];
     #pragma unroll
-    for (int mi = 0; mi < 8; ++mi)
+    for (int mi = 0; mi < fragments; ++mi)
         #pragma unroll
         for (int ni = 0; ni < 4; ++ni)
             #pragma unroll
@@ -2299,9 +2304,9 @@ __device__ __forceinline__ void nq_body(
                 else sb[ni] = Ss[(NQ_BM + r) * spr + kb * 2 + j];
             }
             #pragma unroll
-            for (int mi = 0; mi < 8; ++mi) {
+            for (int mi = 0; mi < fragments; ++mi) {
                 if (mi < my_mi) {
-                    int arow0 = wm * 128 + mi * 16;
+                    int arow0 = first + mi * stride;
                     uint32_t af[4];
                     p2_ldsm_x4(af, a_base + nq_off(arow0 + ld_row, 2 * j + ld_chk));
                     int ar = arow0 + sa_row;
@@ -2324,11 +2329,11 @@ __device__ __forceinline__ void nq_body(
     float gs = 1.0f;
     if constexpr (FP4) gs = g.amax[e] / g.outer_denom[0];
     #pragma unroll
-    for (int mi = 0; mi < 8; ++mi) {
+    for (int mi = 0; mi < fragments; ++mi) {
         if (mi >= my_mi) continue;
         #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
-            int i = wm * 128 + mi * 16 + gid + hh * 8;
+            int i = first + mi * stride + gid + hh * 8;
             int sl = s_slot[i];
             if (sl < 0) continue;
             float sc = gs;
@@ -2384,6 +2389,12 @@ __device__ __forceinline__ void nq_impl(const NqArgs& g) {
             const uint8_t* src = r < cnt ? g.as + (size_t)s_arow[r] * spr : g.ws + (grow0 + (r - cnt)) * spr;
             int dr = r < cnt ? r : NQ_BM + (r - cnt);
             p2_cp_async4(Ss + dr * spr + c * 4, src + c * 4);
+        }
+    }
+    if constexpr (FMT == PM_FMT_NVFP4) {
+        if (cnt <= 128) {
+            nq_body<FMT, W13, true>(g, nq_smem, s_slot, s_arow, e, cnt, r0, grow0);
+            return;
         }
     }
     nq_body<FMT, W13>(g, nq_smem, s_slot, s_arow, e, cnt, r0, grow0);
