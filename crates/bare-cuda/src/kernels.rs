@@ -1763,7 +1763,12 @@ impl InklingKernels {
         ];
         // M > 8 (batched prefill): final state written in place into `cache`, no save slots.
         let func = if m_tokens > 8 { self.sconv_static_prefill } else { self.sconv_static_batch };
-        launch_raw(func, (grid, 1, 1), (256, 1, 1), stream, &mut p)
+        launch_raw(func, (grid, Self::sconv_time_tiles(m_tokens), 1), (256, 1, 1), stream, &mut p)
+    }
+
+    fn sconv_time_tiles(rows: i32) -> u32 {
+        // SCONV_TILE in inkling2.cu; for verify (<= 8) keep a single block in y.
+        (rows.max(1) as u32).div_ceil(8).min(65_535)
     }
 
     pub fn sconv_dynamic_batch(
@@ -1794,7 +1799,7 @@ impl InklingKernels {
             &mut saved_caches as *mut _ as *mut c_void,
         ];
         let func = if m_tokens > 8 { self.sconv_dynamic_prefill } else { self.sconv_dynamic_batch };
-        launch_raw(func, (grid, 1, 1), (256, 1, 1), stream, &mut p)
+        launch_raw(func, (grid, Self::sconv_time_tiles(m_tokens), 1), (256, 1, 1), stream, &mut p)
     }
 
     pub fn linear_bf16_batched(

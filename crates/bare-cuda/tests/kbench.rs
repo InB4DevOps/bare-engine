@@ -50,6 +50,65 @@ fn time<F: FnMut()>(stream: &CudaStream, iters: usize, mut f: F) -> f32 {
 
 #[test]
 #[ignore]
+fn prefill_short_conv_matches_verify_tiles() {
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let kernels = InklingKernels::load().unwrap();
+    let stream = CudaStream::new().unwrap();
+    let alloc = |elements| DeviceBuffer::alloc_managed(elements * 2).unwrap();
+    let ptr = |buffer: &DeviceBuffer| buffer.as_device_ptr();
+    let dim = 384usize; // includes a partial channel block
+    let heads = 3usize;
+    for rows in [9usize, 16, 257] {
+        let mut x = alloc(rows * dim);
+        let mut weights = alloc(4 * dim);
+        let mut dynamic_weights = alloc(rows * heads * 4);
+        let fill = |buf: &mut DeviceBuffer, n, seed| {
+            fill_bf16_full(buf, n, seed);
+            for bits in unsafe { buf.as_host_slice_mut::<u16>() } {
+                // Preserve random signs/mantissas and use finite mixed exponents.
+                *bits = (*bits & 0x807f) | ((120 + ((*bits >> 7) & 15)) << 7);
+            }
+        };
+        fill(&mut x, rows * dim, 11);
+        fill(&mut weights, 4 * dim, 21);
+        fill(&mut dynamic_weights, rows * heads * 4, 31);
+        let mut cache = alloc(3 * dim);
+        let expected = alloc(rows * dim);
+        let actual = alloc(rows * dim);
+        let saved = alloc(8 * 3 * dim);
+        for dynamic in [false, true] {
+            fill(&mut cache, 3 * dim, 41);
+            let run = |start: usize, n: usize, history, output: &DeviceBuffer| {
+                let offset = (start * dim * 2) as u64;
+                let input = ptr(&x) + offset;
+                let out = ptr(output) + offset;
+                if dynamic {
+                    let dw = ptr(&dynamic_weights) + (start * heads * 4 * 2) as u64;
+                    kernels.sconv_dynamic_batch(&stream, input, ptr(&weights), dw, history,
+                        n as i32, dim as i32, 128, 1.0 / 3.0, out, ptr(&saved)).unwrap();
+                } else {
+                    kernels.sconv_static_batch(&stream, input, ptr(&weights), history,
+                        n as i32, dim as i32, 5f32.powf(-0.5), out, ptr(&saved)).unwrap();
+                }
+            };
+            for start in (0..rows).step_by(8) {
+                let history = if start == 0 { ptr(&cache) } else { ptr(&x) + ((start - 3) * dim * 2) as u64 };
+                run(start, (rows - start).min(8), history, &expected);
+            }
+            run(0, rows, ptr(&cache), &actual);
+            stream.synchronize().unwrap();
+            unsafe {
+                assert_eq!(expected.as_host_slice::<u16>(), actual.as_host_slice::<u16>());
+                let last = (rows - 1) % 8 * 3 * dim;
+                assert_eq!(cache.as_host_slice::<u16>(), &saved.as_host_slice::<u16>()[last..last + 3 * dim]);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
 fn kbench_seg_bitexact() {
     let dev = CudaDevice::get(0).unwrap();
     let _ctx = CudaContext::primary(&dev).unwrap();
