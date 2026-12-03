@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::ptr;
 
 use bare_runtime::comm::ShardConfig;
-use serde::Deserialize;
+use serde::{de, Deserialize, Deserializer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DType {
@@ -171,6 +171,41 @@ struct RawTensorEntry {
     data_offsets: [usize; 2],
 }
 
+// Unlike deserializing a JSON object into a HashMap, MapAccess exposes every
+// key occurrence. Ignore excluded values without interpreting tensor metadata.
+type SelectTensor<'a> = dyn Fn(&str) -> Result<bool, String> + 'a;
+
+struct SelectedHeader<'a> {
+    select: &'a SelectTensor<'a>,
+}
+
+impl<'de> de::Visitor<'de> for SelectedHeader<'_> {
+    type Value = HashMap<String, serde_json::Value>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a safetensors header object")
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+        let mut tensors = HashMap::new();
+        while let Some(name) = entries.next_key::<String>()? {
+            if !(self.select)(&name).map_err(de::Error::custom)? {
+                entries.next_value::<de::IgnoredAny>()?;
+                continue;
+            }
+            match tensors.entry(name) {
+                Entry::Occupied(entry) => {
+                    return Err(de::Error::custom(format!("duplicate tensor {}", entry.key())));
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(entries.next_value()?);
+                }
+            }
+        }
+        Ok(tensors)
+    }
+}
+
 pub struct SafetensorsArchive {
     path: std::path::PathBuf,
     mmap: MmapFile,
@@ -180,7 +215,14 @@ pub struct SafetensorsArchive {
 
 impl SafetensorsArchive {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
-        let path = path.as_ref();
+        Self::open_impl(path.as_ref(), None)
+    }
+
+    pub(crate) fn open_selected(path: &Path, select: &SelectTensor<'_>) -> Result<Self, String> {
+        Self::open_impl(path, Some(select))
+    }
+
+    fn open_impl(path: &Path, select: Option<&SelectTensor<'_>>) -> Result<Self, String> {
         let mmap = MmapFile::open(path)?;
         let bytes = mmap.as_slice();
         if bytes.len() < 8 {
@@ -190,7 +232,18 @@ impl SafetensorsArchive {
                 bytes.len()
             ));
         }
-        let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+        let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        // Bound strict inventory scans before touching even the header pages.
+        // The safetensors format's reference implementation uses this same cap.
+        const MAX_HEADER_BYTES: u64 = 100_000_000;
+        if select.is_some() && header_len > MAX_HEADER_BYTES {
+            return Err(format!(
+                "{}: safetensors header exceeds {MAX_HEADER_BYTES}-byte limit",
+                path.display()
+            ));
+        }
+        let header_len =
+            usize::try_from(header_len).map_err(|_| "safetensors header length overflow")?;
         let data_start = 8usize
             .checked_add(header_len)
             .ok_or_else(|| String::from("safetensors header length overflow"))?;
@@ -203,8 +256,19 @@ impl SafetensorsArchive {
 
         let header_json = std::str::from_utf8(&bytes[8..data_start])
             .map_err(|e| format!("invalid UTF-8 in safetensors header: {e}"))?;
-        let raw_map: HashMap<String, serde_json::Value> = serde_json::from_str(header_json)
-            .map_err(|e| format!("failed to parse safetensors header JSON: {e}"))?;
+        let raw_map = if let Some(select) = select {
+            let mut reader = serde_json::Deserializer::from_str(header_json);
+            let tensors = reader
+                .deserialize_map(SelectedHeader { select })
+                .map_err(|e| format!("{}: invalid safetensors header: {e}", path.display()))?;
+            reader
+                .end()
+                .map_err(|e| format!("{}: invalid safetensors header: {e}", path.display()))?;
+            tensors
+        } else {
+            serde_json::from_str(header_json)
+                .map_err(|e| format!("failed to parse safetensors header JSON: {e}"))?
+        };
 
         let payload_len = bytes.len() - data_start;
         let mut tensors = HashMap::with_capacity(raw_map.len());
@@ -215,7 +279,10 @@ impl SafetensorsArchive {
             }
             let raw: RawTensorEntry = serde_json::from_value(val)
                 .map_err(|e| format!("invalid metadata for tensor '{name}': {e}"))?;
-            let dtype = DType::from_str_tag(&raw.dtype)?;
+            let dtype = DType::from_str_tag(&raw.dtype).map_err(|e| match select {
+                Some(_) => format!("tensor '{name}' in {}: {e}", path.display()),
+                None => e,
+            })?;
             let start = raw.data_offsets[0];
             let end = raw.data_offsets[1];
             if start > end || end > payload_len {
