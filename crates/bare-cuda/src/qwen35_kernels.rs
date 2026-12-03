@@ -1,4 +1,4 @@
-//! Compressed-tensors W8A8 and W4A4 projections on GB10.
+//! Qwen3.5 compressed-tensors projections and full attention on GB10.
 use crate::ffi::{cuLaunchKernel, CUfunction};
 use crate::{check, CudaError, CudaModule, CudaStream};
 use std::ffi::c_void;
@@ -44,12 +44,35 @@ pub enum ProjectionOutput {
     LogitsF32(u64),
 }
 
+#[derive(Clone, Copy)]
+pub struct AttentionNorm {
+    /// Serialized BF16 `[256]` offsets (the kernel adds one).
+    pub q_weight: u64,
+    pub k_weight: u64,
+    pub eps: f32,
+    pub rope_theta: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct AttentionCache {
+    /// Two E4M3 `[capacity,4,256]` planes for one full-attention layer.
+    pub key: u64,
+    pub value: u64,
+    /// Device addresses of the separate serialized BF16 dequantization scales.
+    pub k_scale: u64,
+    pub v_scale: u64,
+    pub capacity: u32,
+}
+
 pub struct Qwen35Kernels {
     _module: CudaModule,
     quant_fp8: CUfunction,
     project_fp8: CUfunction,
     quant_nvfp4: CUfunction,
     project_nvfp4: CUfunction,
+    prepare_qkv: CUfunction,
+    attend: CUfunction,
+    merge_gate: CUfunction,
 }
 
 // SAFETY: handles are immutable, owned by the retained module, and the driver
@@ -60,6 +83,7 @@ unsafe impl Sync for Qwen35Kernels {}
 fn launch(
     func: CUfunction,
     grid: (u32, u32),
+    threads: u32,
     stream: &CudaStream,
     args: &mut [*mut c_void],
 ) -> Result<(), CudaError> {
@@ -70,7 +94,7 @@ fn launch(
                 grid.0,
                 grid.1,
                 1,
-                128,
+                threads,
                 1,
                 1,
                 0,
@@ -83,6 +107,11 @@ fn launch(
     )
 }
 
+// Driver copies scalar/pointer arguments during cuLaunchKernel.
+macro_rules! args {
+    ($($arg:ident),*) => { &mut [$(std::ptr::from_ref(&$arg).cast_mut().cast::<c_void>()),*] };
+}
+
 impl Qwen35Kernels {
     pub fn load() -> Result<Self, CudaError> {
         let module = CudaModule::from_cubin(CUBIN)?;
@@ -92,6 +121,9 @@ impl Qwen35Kernels {
             project_fp8: get("qwen35_project_fp8")?,
             quant_nvfp4: get("qwen35_quant_nvfp4")?,
             project_nvfp4: get("qwen35_project_nvfp4")?,
+            prepare_qkv: get("qwen35_prepare_qkv")?,
+            attend: get("qwen35_attend")?,
+            merge_gate: get("qwen35_merge_gate")?,
             _module: module,
         })
     }
@@ -134,10 +166,6 @@ impl Qwen35Kernels {
                 op: "qwen35 projection",
             });
         }
-        // Driver copies scalar/pointer arguments during cuLaunchKernel.
-        macro_rules! args {
-            ($($arg:ident),*) => { &mut [$(std::ptr::from_ref(&$arg).cast_mut().cast::<c_void>()),*] };
-        }
         // Put tokens on grid.x: grid.y is limited to 65535 blocks, well
         // above the largest channel tile count but below supported contexts.
         let grid = (rows.div_ceil(16), n.div_ceil(32));
@@ -150,12 +178,14 @@ impl Qwen35Kernels {
                 launch(
                     self.quant_fp8,
                     (rows, 1),
+                    128,
                     stream,
                     args![x, scratch, scales, k],
                 )?;
                 launch(
                     self.project_fp8,
                     grid,
+                    128,
                     stream,
                     args![
                         scratch,
@@ -180,12 +210,14 @@ impl Qwen35Kernels {
                 launch(
                     self.quant_nvfp4,
                     (rows, (k / 16).div_ceil(128)),
+                    128,
                     stream,
                     args![x, scratch, scales, k, input_global_scale],
                 )?;
                 launch(
                     self.project_nvfp4,
                     grid,
+                    128,
                     stream,
                     args![
                         scratch,
@@ -203,5 +235,85 @@ impl Qwen35Kernels {
                 )
             }
         }
+    }
+
+    /// At most four online-softmax partials (256 numerators, max, sum) per head.
+    pub fn attention_scratch_bytes(rows: u32) -> usize {
+        rows as usize * 24 * 4 * 258 * size_of::<f32>()
+    }
+
+    /// Append projected BF16 rows and emit gated BF16 `[rows,24,256]` for o_proj.
+    /// `q_gate` is contiguous `[rows,24,2,256]`; `key,value` are `[rows,4,256]`.
+    /// `position` is the number of committed cache rows. No position is advanced.
+    ///
+    /// # Safety
+    /// Device addresses must denote aligned, disjoint, live regions of these
+    /// shapes in the current context. Use 16-byte aligned allocations for row
+    /// data, 4-byte alignment for `scratch` (at least `attention_scratch_bytes(rows)`
+    /// bytes), and BF16-aligned norm weights/scales. Scales and normalization
+    /// parameters must be validated by the binding. Order all prior cache writes
+    /// on the stream. If a launch fails after the append, invalidate the sequence.
+    pub unsafe fn full_attention(
+        &self,
+        stream: &CudaStream,
+        q_gate: u64,
+        key: u64,
+        value: u64,
+        norm: AttentionNorm,
+        cache: AttentionCache,
+        position: u32,
+        rows: u32,
+        scratch: u64,
+        out: u64,
+    ) -> Result<(), CudaError> {
+        if rows == 0 || position > cache.capacity || rows > cache.capacity - position {
+            return Err(CudaError {
+                code: 1,
+                name: "INVALID_SHAPE".into(),
+                message: format!(
+                    "{rows} rows at {position}, cache capacity {}",
+                    cache.capacity
+                ),
+                op: "qwen35 full attention",
+            });
+        }
+        let AttentionNorm {
+            q_weight,
+            k_weight,
+            eps,
+            rope_theta,
+        } = norm;
+        let AttentionCache {
+            key: kc,
+            value: vc,
+            k_scale,
+            v_scale,
+            ..
+        } = cache;
+        let splits = (position + rows).div_ceil(64).min(4);
+        launch(
+            self.prepare_qkv,
+            (rows, 28),
+            128,
+            stream,
+            args![
+                q_gate, key, value, q_weight, k_weight, k_scale, v_scale, position, eps,
+                rope_theta, kc, vc, out
+            ],
+        )?;
+        launch(
+            self.attend,
+            (rows, 24 * splits),
+            256,
+            stream,
+            args![out, kc, vc, k_scale, position, splits, scratch],
+        )?;
+        launch(
+            self.merge_gate,
+            (rows, 24),
+            256,
+            stream,
+            args![scratch, splits, v_scale, q_gate, out],
+        )
     }
 }

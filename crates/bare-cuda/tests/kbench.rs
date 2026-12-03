@@ -2514,3 +2514,169 @@ fn kbench_qwen35_projection() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs a GB10 GPU"]
+fn kbench_qwen35_full_attention() {
+    use bare_cuda::qwen35_kernels::{AttentionCache, AttentionNorm, Qwen35Kernels};
+
+    const ROWS: usize = 4;
+    const Q: usize = 24 * 256;
+    const KV: usize = 4 * 256;
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    let mut fixture = include_bytes!("fixtures/qwen35/attention.bin").as_slice();
+    let mut take = |n: usize| fixture.split_off(..n).unwrap();
+    let upload = |src: &[u8]| {
+        let b = DeviceBuffer::alloc(src.len()).unwrap();
+        bare_cuda::copy_to_device_sync(b.as_device_ptr(), src).unwrap();
+        b
+    };
+    let scales = upload(take(4));
+    let qw = upload(take(512));
+    let kw = upload(take(512));
+    let norm = AttentionNorm {
+        q_weight: qw.as_device_ptr(),
+        k_weight: kw.as_device_ptr(),
+        eps: 1e-6,
+        rope_theta: 10_000_000.,
+    };
+    let qg = upload(take(ROWS * 4 * Q));
+    let k = upload(take(ROWS * 2 * KV));
+    let v = upload(take(ROWS * 2 * KV));
+    let prefixes = [take(2 * KV), take(2 * KV)];
+    let widen = |s: &[u8]| {
+        s.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
+            .collect::<Vec<_>>()
+    };
+    for base in [0, 3, 63, 131_068] {
+        let expected = [take(ROWS * KV), take(ROWS * KV)];
+        let ideal = widen(take(ROWS * 2 * Q));
+        let flash = widen(take(ROWS * 2 * Q));
+        let xqa = widen(take(ROWS * 2 * Q));
+        let stats = |a: &[f32], b: &[f32]| {
+            let mut max = 0f32;
+            let mut sum = 0f64;
+            for (&a, &b) in a.iter().zip(b) {
+                assert!(a.is_finite() && b.is_finite());
+                let diff = (a - b).abs();
+                max = max.max(diff);
+                sum += f64::from(diff);
+            }
+            (max, sum / a.len() as f64)
+        };
+        let prefill_variation = stats(&ideal, &flash);
+        let decode_variation = stats(&ideal, &xqa);
+        let shape_variation = stats(&flash, &xqa);
+        let budget = (
+            prefill_variation
+                .0
+                .max(decode_variation.0)
+                .max(shape_variation.0),
+            prefill_variation
+                .1
+                .max(decode_variation.1)
+                .max(shape_variation.1),
+        );
+        let mut batch = Vec::new();
+        for chunks in [&[4][..], &[2, 1, 1], &[1, 1, 1, 1]] {
+            let capacity = base + ROWS;
+            let planes = prefixes.map(|prefix| {
+                let mut b = DeviceBuffer::alloc_managed(capacity * KV).unwrap();
+                let host = unsafe { b.as_host_slice_mut::<u8>() };
+                for (i, dst) in host[..base * KV].as_chunks_mut::<KV>().0.iter_mut().enumerate() {
+                    let start = usize::from(i >= base / 2) * KV;
+                    dst.copy_from_slice(&prefix[start..start + KV]);
+                }
+                host[base * KV..].fill(0x7f);
+                b
+            });
+            let cache = AttentionCache {
+                key: planes[0].as_device_ptr(),
+                value: planes[1].as_device_ptr(),
+                k_scale: scales.as_device_ptr(),
+                v_scale: scales.as_device_ptr() + 2,
+                capacity: capacity as u32,
+            };
+            let out = DeviceBuffer::alloc_managed(ROWS * 2 * Q).unwrap();
+            let scratch = DeviceBuffer::alloc(Qwen35Kernels::attention_scratch_bytes(
+                *chunks.iter().max().unwrap() as u32,
+            ))
+            .unwrap();
+            let call = |row: usize, pos: usize, count: usize| unsafe {
+                kernels.full_attention(
+                    &stream,
+                    qg.as_device_ptr() + (row * 4 * Q) as u64,
+                    k.as_device_ptr() + (row * 2 * KV) as u64,
+                    v.as_device_ptr() + (row * 2 * KV) as u64,
+                    norm,
+                    cache,
+                    pos as u32,
+                    count as u32,
+                    scratch.as_device_ptr(),
+                    out.as_device_ptr() + (row * 2 * Q) as u64,
+                )
+            };
+            assert!(call(0, capacity, 1).is_err());
+            assert!(call(0, u32::MAX as usize, 2).is_err());
+            assert!(call(0, base, 0).is_err());
+            let mut row = 0;
+            for &count in chunks {
+                call(row, base + row, count).unwrap();
+                stream.synchronize().unwrap();
+                row += count;
+                for (plane, (b, reference)) in planes.iter().zip(expected).enumerate() {
+                    let host = unsafe { b.as_host_slice::<u8>() };
+                    let appended = &host[base * KV..(base + row) * KV];
+                    if let Some(i) = appended.iter().zip(reference).position(|(a, b)| a != b) {
+                        panic!(
+                            "base={base} plane={plane} appended byte {i}: {} vs {}",
+                            appended[i], reference[i]
+                        );
+                    }
+                    assert!(host[(base + row) * KV..].iter().all(|&b| b == 0x7f));
+                }
+            }
+            for (b, prefix) in planes.iter().zip(prefixes) {
+                let host = unsafe { b.as_host_slice::<u8>() };
+                for (i, token) in host[..base * KV].as_chunks::<KV>().0.iter().enumerate() {
+                    let start = usize::from(i >= base / 2) * KV;
+                    assert_eq!(token, &prefix[start..start + KV]);
+                }
+            }
+            let bytes = unsafe { out.as_host_slice::<u8>() };
+            if batch.is_empty() {
+                let got = widen(bytes);
+                let error = stats(&got, &ideal);
+                let prefill_error = stats(&got, &flash);
+                let decode_error = stats(&got, &xqa);
+                println!("base={base}: max/mean vs dense {error:?}, FlashInfer {prefill_error:?}, XQA {decode_error:?}; ref envelope {budget:?}");
+                assert!(error.0 <= prefill_variation.0 && error.1 <= prefill_variation.1);
+                for (max, mean) in [prefill_error, decode_error] {
+                    assert!(max <= budget.0 && mean <= budget.1);
+                }
+                if base < 4 {
+                    assert_eq!(decode_error.0, 0.0, "single-tile XQA oracle");
+                }
+                if base == 0 {
+                    assert_eq!(&got[..Q], &ideal[..Q], "one visible key: exact gated V");
+                }
+                batch.extend_from_slice(bytes);
+            } else {
+                assert!(bytes == batch, "chunking changed output at base={base}");
+            }
+            if base == 131_068 && chunks.iter().all(|&count| count == chunks[0]) {
+                let count = chunks[0];
+                call(0, base, count).unwrap(); // migrate managed pages before timing
+                let ms = time(&stream, 8, || call(0, base, count).unwrap());
+                println!("base={base} rows={count}: {ms:.3} ms/append (one layer)");
+            }
+        }
+    }
+    assert!(fixture.is_empty());
+}
