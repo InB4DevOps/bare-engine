@@ -1034,22 +1034,31 @@ fn kbench_verify_v2_bitexact() {
                 for b in [&mut p1, &mut p2] {
                     poison(b, n_part);
                 }
-                for (v2, act, part) in [(false, &a1, &p1), (true, &a2, &p2)] {
+                let grouped = |v2, staged, act: &DeviceBuffer, part: &DeviceBuffer| {
                     k.set_verify_v2(v2);
                     if fmt == "nvfp4" {
-                        k.moe_nvfp4_w13_grouped(&s, 64, false, d(&x), d(w13), d(s13), d(&amax), d(&denom), d(&ue), d(&cnt), d(&slots), d(&ng), d(&wts), hidden as i32, inter as i32, 4.0, 25.0, d(act)).unwrap();
-                        k.moe_nvfp4_w2_grouped(&s, 64, false, d(&act_in), d(w2), d(s2), d(&amax), d(&denom), d(&ue), d(&cnt), d(&slots), d(&ng), hidden as i32, inter as i32, d(part)).unwrap();
+                        k.moe_nvfp4_w13_grouped(&s, 64, staged, d(&x), d(w13), d(s13), d(&amax), d(&denom), d(&ue), d(&cnt), d(&slots), d(&ng), d(&wts), hidden as i32, inter as i32, 4.0, 25.0, d(act)).unwrap();
+                        k.moe_nvfp4_w2_grouped(&s, 64, staged, d(&act_in), d(w2), d(s2), d(&amax), d(&denom), d(&ue), d(&cnt), d(&slots), d(&ng), hidden as i32, inter as i32, d(part)).unwrap();
                     } else {
                         k.moe_mxfp8_w13_grouped(&s, 64, d(&x), d(w13), d(s13), d(&ue), d(&cnt), d(&slots), d(&ng), d(&wts), hidden as i32, inter as i32, 4.0, 25.0, d(act)).unwrap();
                         k.moe_mxfp8_w2_grouped(&s, 64, d(&act_in), d(w2), d(s2), d(&ue), d(&cnt), d(&slots), d(&ng), hidden as i32, inter as i32, d(part)).unwrap();
                     }
-                }
-                k.set_verify_v2(true);
+                };
+                grouped(false, false, &a1, &p1);
+                grouped(true, false, &a2, &p2);
                 s.synchronize().unwrap();
                 let nu = unsafe { ng.as_host_slice::<i32>()[0] };
                 let (da, dp) = (bits_eq(&a1, &a2, n_act), bits_eq(&p1, &p2, n_part));
                 println!("moe {fmt} hidden={hidden} inter={inter} M={m} groups={nu}: differing bytes act={da} part={dp}");
                 assert_eq!((da, dp), (0, 0), "{fmt} M={m} hidden={hidden}");
+                if fmt == "nvfp4" {
+                    // Same routing groups, but stage the input rows as in exact prefill.
+                    poison(&mut a2, n_act);
+                    poison(&mut p2, n_part);
+                    grouped(true, true, &a2, &p2);
+                    s.synchronize().unwrap();
+                    assert_eq!((bits_eq(&a1, &a2, n_act), bits_eq(&p1, &p2, n_part)), (0, 0), "staged NVFP4 M={m} hidden={hidden}");
+                }
             }
         }
     }
