@@ -85,6 +85,65 @@ fn kbench_conv_commit_slot_bitexact() {
 
 #[test]
 #[ignore]
+fn prefill_short_conv_matches_verify_tiles() {
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let kernels = InklingKernels::load().unwrap();
+    let stream = CudaStream::new().unwrap();
+    let alloc = |elements| DeviceBuffer::alloc_managed(elements * 2).unwrap();
+    let ptr = |buffer: &DeviceBuffer| buffer.as_device_ptr();
+    let dim = 384usize; // includes a partial channel block
+    let heads = 3usize;
+    for rows in [9usize, 16, 257] {
+        let mut x = alloc(rows * dim);
+        let mut weights = alloc(4 * dim);
+        let mut dynamic_weights = alloc(rows * heads * 4);
+        let fill = |buf: &mut DeviceBuffer, n, seed| {
+            fill_bf16_full(buf, n, seed);
+            for bits in unsafe { buf.as_host_slice_mut::<u16>() } {
+                // Preserve random signs/mantissas and use finite mixed exponents.
+                *bits = (*bits & 0x807f) | ((120 + ((*bits >> 7) & 15)) << 7);
+            }
+        };
+        fill(&mut x, rows * dim, 11);
+        fill(&mut weights, 4 * dim, 21);
+        fill(&mut dynamic_weights, rows * heads * 4, 31);
+        let mut cache = alloc(3 * dim);
+        let expected = alloc(rows * dim);
+        let actual = alloc(rows * dim);
+        let saved = alloc(8 * 3 * dim);
+        for dynamic in [false, true] {
+            fill(&mut cache, 3 * dim, 41);
+            let run = |start: usize, n: usize, history, output: &DeviceBuffer| {
+                let offset = (start * dim * 2) as u64;
+                let input = ptr(&x) + offset;
+                let out = ptr(output) + offset;
+                if dynamic {
+                    let dw = ptr(&dynamic_weights) + (start * heads * 4 * 2) as u64;
+                    kernels.sconv_dynamic_batch(&stream, input, ptr(&weights), dw, history,
+                        n as i32, dim as i32, 128, 1.0 / 3.0, out, ptr(&saved)).unwrap();
+                } else {
+                    kernels.sconv_static_batch(&stream, input, ptr(&weights), history,
+                        n as i32, dim as i32, 5f32.powf(-0.5), out, ptr(&saved)).unwrap();
+                }
+            };
+            for start in (0..rows).step_by(8) {
+                let history = if start == 0 { ptr(&cache) } else { ptr(&x) + ((start - 3) * dim * 2) as u64 };
+                run(start, (rows - start).min(8), history, &expected);
+            }
+            run(0, rows, ptr(&cache), &actual);
+            stream.synchronize().unwrap();
+            unsafe {
+                assert_eq!(expected.as_host_slice::<u16>(), actual.as_host_slice::<u16>());
+                let last = (rows - 1) % 8 * 3 * dim;
+                assert_eq!(cache.as_host_slice::<u16>(), &saved.as_host_slice::<u16>()[last..last + 3 * dim]);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
 fn kbench_seg_bitexact() {
     let dev = CudaDevice::get(0).unwrap();
     let _ctx = CudaContext::primary(&dev).unwrap();
@@ -1069,22 +1128,31 @@ fn kbench_verify_v2_bitexact() {
                 for b in [&mut p1, &mut p2] {
                     poison(b, n_part);
                 }
-                for (v2, act, part) in [(false, &a1, &p1), (true, &a2, &p2)] {
+                let grouped = |v2, staged, act: &DeviceBuffer, part: &DeviceBuffer| {
                     k.set_verify_v2(v2);
                     if fmt == "nvfp4" {
-                        k.moe_nvfp4_w13_grouped(&s, 64, false, d(&x), d(w13), d(s13), d(&amax), d(&denom), d(&ue), d(&cnt), d(&slots), d(&ng), d(&wts), hidden as i32, inter as i32, 4.0, 25.0, d(act)).unwrap();
-                        k.moe_nvfp4_w2_grouped(&s, 64, false, d(&act_in), d(w2), d(s2), d(&amax), d(&denom), d(&ue), d(&cnt), d(&slots), d(&ng), hidden as i32, inter as i32, d(part)).unwrap();
+                        k.moe_nvfp4_w13_grouped(&s, 64, staged, d(&x), d(w13), d(s13), d(&amax), d(&denom), d(&ue), d(&cnt), d(&slots), d(&ng), d(&wts), hidden as i32, inter as i32, 4.0, 25.0, d(act)).unwrap();
+                        k.moe_nvfp4_w2_grouped(&s, 64, staged, d(&act_in), d(w2), d(s2), d(&amax), d(&denom), d(&ue), d(&cnt), d(&slots), d(&ng), hidden as i32, inter as i32, d(part)).unwrap();
                     } else {
                         k.moe_mxfp8_w13_grouped(&s, 64, d(&x), d(w13), d(s13), d(&ue), d(&cnt), d(&slots), d(&ng), d(&wts), hidden as i32, inter as i32, 4.0, 25.0, d(act)).unwrap();
                         k.moe_mxfp8_w2_grouped(&s, 64, d(&act_in), d(w2), d(s2), d(&ue), d(&cnt), d(&slots), d(&ng), hidden as i32, inter as i32, d(part)).unwrap();
                     }
-                }
-                k.set_verify_v2(true);
+                };
+                grouped(false, false, &a1, &p1);
+                grouped(true, false, &a2, &p2);
                 s.synchronize().unwrap();
                 let nu = unsafe { ng.as_host_slice::<i32>()[0] };
                 let (da, dp) = (bits_eq(&a1, &a2, n_act), bits_eq(&p1, &p2, n_part));
                 println!("moe {fmt} hidden={hidden} inter={inter} M={m} groups={nu}: differing bytes act={da} part={dp}");
                 assert_eq!((da, dp), (0, 0), "{fmt} M={m} hidden={hidden}");
+                if fmt == "nvfp4" {
+                    // Same routing groups, but stage the input rows as in exact prefill.
+                    poison(&mut a2, n_act);
+                    poison(&mut p2, n_part);
+                    grouped(true, true, &a2, &p2);
+                    s.synchronize().unwrap();
+                    assert_eq!((bits_eq(&a1, &a2, n_act), bits_eq(&p1, &p2, n_part)), (0, 0), "staged NVFP4 M={m} hidden={hidden}");
+                }
             }
         }
     }

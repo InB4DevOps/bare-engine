@@ -3948,7 +3948,9 @@ impl InklingEngine {
                 }
                 taps
             };
-            if chunk_len <= MAX_VERIFY_B {
+            // Convolution kernels dispatch on the actual row count. A short final
+            // chunk uses verify save slots even when submitted through prefill_batch.
+            if chunk.len() <= MAX_VERIFY_B {
                 self.commit_prefill_chunk(chunk.len())?;
             } else {
                 // Batched prefill updated the conv states in place.

@@ -4,10 +4,13 @@
 //! Model directory: `$BARE_MODEL_DIR`, else the first complete Hugging Face cache snapshot.
 //!
 //! - Exact prefill (`set_exact_prefill(true)`) must be bit-identical to 8-token chunks.
-//! - Tensor-core prefill (default) must give the same next-token distributions: identical
+//! - BF16-activation tensor-core prefill must give the same next-token distributions: identical
 //!   top-1, softmax-probability cosine > 0.999 and KL(exact || mma) < 5e-2 nats on the final
 //!   prefill logits and on every row of a speculative verify pass run on top (which reads
 //!   all KV / conv state prefill wrote).
+//! - Native tensor-core prefill quantizes the expert activations. Check chunk invariance
+//!   at that precision and top-1 / probability cosine against exact. The separate
+//!   `native_moe_prefill_parity` test reports cross-precision next-token NLL.
 //!
 //!   Raw-logit cosine is reported but not gated: across 48 effective layers this model
 //!   amplifies any rounding change into large shifts of low-probability tail logits. Even
@@ -40,6 +43,17 @@ fn model_dir() -> Option<PathBuf> {
 struct Run {
     first_tok: u32,
     rows: Vec<Vec<f32>>, // [prefill logits, verify row 0..8]
+}
+
+fn assert_same_rows(reference: &Run, got: &Run, name: &str, mode: &str, chunk: usize) {
+    let d = reference.rows.iter().zip(&got.rows).map(|(a, b)| max_abs_diff(a, b)).fold(0.0, f32::max);
+    eprintln!("[{name}] {mode} chunk={chunk}: max_abs_diff={d:e}");
+    assert_eq!(got.first_tok, reference.first_tok);
+    assert_eq!(reference.rows.len(), got.rows.len());
+    for (r, (a, b)) in reference.rows.iter().zip(&got.rows).enumerate() {
+        assert!(a.iter().map(|x| x.to_bits()).eq(b.iter().map(|x| x.to_bits())),
+            "[{name}] {mode} chunk={chunk}: row {r} not bit-identical");
+    }
 }
 
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
@@ -130,10 +144,11 @@ fn batched_prefill_parity() {
         ids.truncate(len);
         let verify_block: Vec<u32> = ids[..8].to_vec();
 
-        let mut run = |chunk: usize, exact: bool| -> Run {
+        let mut run = |chunk: usize, exact: bool, native_moe: bool| -> Run {
             eng.reset_caches().unwrap();
             eng.set_prefill_chunk(chunk);
             eng.set_exact_prefill(exact);
+            eng.set_native_moe_prefill(native_moe);
             let first_tok = eng.prefill_chunked(&ids, &[], |_, _, _, _| Ok(())).unwrap();
             let mut rows = vec![eng.prefill_logits().to_vec()];
             eng.verify_block_argmax(&verify_block).unwrap();
@@ -141,23 +156,15 @@ fn batched_prefill_parity() {
             Run { first_tok, rows }
         };
 
-        let reference = run(8, true);
+        let reference = run(8, true, false);
 
-        for chunk in [13usize, 64, MAX_PREFILL_B] {
-            let got = run(chunk, true);
-            let d = (0..9).map(|r| max_abs_diff(&reference.rows[r], &got.rows[r])).fold(0.0, f32::max);
-            eprintln!("[{name}] exact chunk={chunk}: max_abs_diff={d:e}");
-            assert_eq!(got.first_tok, reference.first_tok);
-            for r in 0..9 {
-                assert!(
-                    reference.rows[r].iter().zip(&got.rows[r]).all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "[{name}] exact chunk={chunk}: row {r} not bit-identical"
-                );
-            }
+        // Chunk 14 leaves a verify-sized tail (3 prose rows / 5 code rows).
+        for chunk in [13usize, 14, 64, MAX_PREFILL_B] {
+            assert_same_rows(&reference, &run(chunk, true, false), name, "exact", chunk);
         }
 
         for chunk in [64usize, MAX_PREFILL_B] {
-            let got = run(chunk, false);
+            let got = run(chunk, false, false);
             let mut min_cos = 1.0f64;
             let mut min_pcos = 1.0f64;
             let mut max_kl = 0.0f64;
@@ -182,6 +189,17 @@ fn batched_prefill_parity() {
             assert_eq!(got.first_tok, reference.first_tok, "[{name}] mma chunk={chunk}: first token");
             assert!(min_pcos > 0.999, "[{name}] mma chunk={chunk}: probability cosine {min_pcos}");
             assert!(max_kl < 5e-2, "[{name}] mma chunk={chunk}: KL {max_kl}");
+        }
+
+        // Both layouts use native MoE on every prompt row (no verify-sized tail).
+        let native = run(MAX_PREFILL_B, false, true);
+        assert_same_rows(&native, &run(64, false, true), name, "native", 64);
+        assert_eq!(native.first_tok, reference.first_tok);
+        for (r, (a, b)) in reference.rows.iter().zip(&native.rows).enumerate() {
+            let (a, b) = (&a[..vocab], &b[..vocab]);
+            assert_eq!(argmax(a), argmax(b), "[{name}] native row {r}: top-1");
+            let pc = cosine_f64(&softmax(a), &softmax(b));
+            assert!(pc > 0.999, "[{name}] native row {r}: probability cosine {pc}");
         }
     }
 }

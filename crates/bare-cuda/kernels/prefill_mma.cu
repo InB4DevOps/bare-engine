@@ -1519,10 +1519,10 @@ struct ArCmnArgs {
     float eps;
 };
 
-template <int MODE>
+template <int MODE, int FIXED_SOURCES = 0>
 __device__ __forceinline__ void attn_res_prefill_body(
     const AttnResSources& sources,
-    int n_sources,
+    int source_count,
     const uint16_t* __restrict__ partial_addend,
     const float* __restrict__ queries_scaled,
     int n_queries,
@@ -1536,8 +1536,9 @@ __device__ __forceinline__ void attn_res_prefill_body(
     int write_f32,
     const ArCmnArgs& cmn
 ) {
+    const int n_sources = FIXED_SOURCES ? FIXED_SOURCES : source_count;
     constexpr bool NORM = MODE == AR_NORM;
-    __shared__ float red[32][16][4];   // [warp][source][sum_sq, dot q0..q2]
+    __shared__ float red[32][FIXED_SOURCES ? FIXED_SOURCES : 16][4];   // [warp][source][sum_sq, dot q0..q2]
     __shared__ float rstd_s[16];
     __shared__ float logit_s[16][3];
     int t = blockIdx.x;
@@ -1571,9 +1572,16 @@ __device__ __forceinline__ void attn_res_prefill_body(
         }
     };
 
+    // Keep the controller's two bank inputs live from scoring through mixing.
+    // Dynamic source lists are reloaded rather than reserving 16 rows per thread.
+    float cached[FIXED_SOURCES ? FIXED_SOURCES : 1][8];
     for (int s = 0; s < n_sources; ++s) {
         float v[8];
         load_src(s, v);
+        if constexpr (FIXED_SOURCES) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) cached[s][j] = v[j];
+        }
         float r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -1631,7 +1639,12 @@ __device__ __forceinline__ void attn_res_prefill_body(
         for (int j = 0; j < 8; ++j) acc[q][j] = 0.0f;
     for (int s = 0; s < n_sources; ++s) {
         float v[8];
-        load_src(s, v);
+        if constexpr (FIXED_SOURCES) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[j] = cached[s][j];
+        } else {
+            load_src(s, v);
+        }
         float nrm = normalize_values ? rstd_s[s] : 1.0f;
         #pragma unroll
         for (int q = 0; q < 3; ++q) {
@@ -1753,6 +1766,24 @@ extern "C" __global__ void __launch_bounds__(1024) attn_res_cmn_prefill_f32(
     AttnResNormTargets none = {};
     attn_res_prefill_body<AR_CMN>(sources, n_sources, partial_addend, queries_scaled, 1, m_tokens, hidden,
                                   normalize_values, eps, out, none, 0.0f, 1, cmn);
+}
+
+// A separate entry keeps the fixed and dynamic cases' shared scratch disjoint.
+extern "C" __global__ void __launch_bounds__(1024) attn_res_cmn_two_source_prefill_f32(
+    AttnResSources sources,
+    int /* n_sources = 2 */,
+    const uint16_t* /* partial_addend = nullptr */,
+    const float* __restrict__ queries_scaled,
+    int m_tokens,
+    int hidden,
+    int normalize_values,
+    float eps,
+    float* __restrict__ out,
+    ArCmnArgs cmn
+) {
+    AttnResNormTargets none = {};
+    attn_res_prefill_body<AR_CMN, 2>(sources, 2, nullptr, queries_scaled, 1, m_tokens, hidden,
+                                     normalize_values, eps, out, none, 0.0f, 1, cmn);
 }
 
 // Loop-controller mix for batched prefill (as controller_mix_apply_batch_f32 with rank 64):
@@ -2201,7 +2232,7 @@ __host__ __device__ constexpr int nq_smem_bytes(int k) {
         + (FMT == PM_FMT_NVFP4 ? NqCfg<FMT>::STAGES * (NQ_BM + NQ_BN) * 8 : (NQ_BM + NQ_BN) * (k / 32));
 }
 
-template <int FMT, bool W13>
+template <int FMT, bool W13, bool SMALL = false>
 __device__ __forceinline__ void nq_body(
     const NqArgs& g, uint8_t* smem, const int* s_slot, const int* s_arow, int e, int cnt, int r0, size_t grow0
 ) {
@@ -2251,13 +2282,18 @@ __device__ __forceinline__ void nq_body(
     int lane = tid & 31;
     int gid = lane >> 2;
     int tq = lane & 3;
-    int wm = warp & 1;                 // slot half: rows wm * 128 ..
+    int wm = warp & 1;
     int wn = warp >> 1;                // weight rows wn * 32 ..
-    int my_mi = min(max((cnt - wm * 128 + 15) >> 4, 0), 8);   // active 16-slot blocks of this warp
+    // Interleave 16-slot fragments for short groups so both slot warps can
+    // contribute. Full groups retain their contiguous 128-slot halves.
+    constexpr int fragments = SMALL ? 4 : 8;
+    constexpr int stride = SMALL ? 32 : 16;
+    int first = wm * (SMALL ? 16 : 128);
+    int my_mi = min(max((cnt - first + stride - 1) / stride, 0), fragments);
 
-    float acc[8][4][4];
+    float acc[fragments][4][4];
     #pragma unroll
-    for (int mi = 0; mi < 8; ++mi)
+    for (int mi = 0; mi < fragments; ++mi)
         #pragma unroll
         for (int ni = 0; ni < 4; ++ni)
             #pragma unroll
@@ -2299,9 +2335,9 @@ __device__ __forceinline__ void nq_body(
                 else sb[ni] = Ss[(NQ_BM + r) * spr + kb * 2 + j];
             }
             #pragma unroll
-            for (int mi = 0; mi < 8; ++mi) {
+            for (int mi = 0; mi < fragments; ++mi) {
                 if (mi < my_mi) {
-                    int arow0 = wm * 128 + mi * 16;
+                    int arow0 = first + mi * stride;
                     uint32_t af[4];
                     p2_ldsm_x4(af, a_base + nq_off(arow0 + ld_row, 2 * j + ld_chk));
                     int ar = arow0 + sa_row;
@@ -2324,11 +2360,11 @@ __device__ __forceinline__ void nq_body(
     float gs = 1.0f;
     if constexpr (FP4) gs = g.amax[e] / g.outer_denom[0];
     #pragma unroll
-    for (int mi = 0; mi < 8; ++mi) {
+    for (int mi = 0; mi < fragments; ++mi) {
         if (mi >= my_mi) continue;
         #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
-            int i = wm * 128 + mi * 16 + gid + hh * 8;
+            int i = first + mi * stride + gid + hh * 8;
             int sl = s_slot[i];
             if (sl < 0) continue;
             float sc = gs;
@@ -2384,6 +2420,12 @@ __device__ __forceinline__ void nq_impl(const NqArgs& g) {
             const uint8_t* src = r < cnt ? g.as + (size_t)s_arow[r] * spr : g.ws + (grow0 + (r - cnt)) * spr;
             int dr = r < cnt ? r : NQ_BM + (r - cnt);
             p2_cp_async4(Ss + dr * spr + c * 4, src + c * 4);
+        }
+    }
+    if constexpr (FMT == PM_FMT_NVFP4) {
+        if (cnt <= 128) {
+            nq_body<FMT, W13, true>(g, nq_smem, s_slot, s_arow, e, cnt, r0, grow0);
+            return;
         }
     }
     nq_body<FMT, W13>(g, nq_smem, s_slot, s_arow, e, cnt, r0, grow0);

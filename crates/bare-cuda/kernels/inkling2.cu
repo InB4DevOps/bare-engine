@@ -1409,6 +1409,20 @@ extern "C" __global__ void sconv_dynamic_batch_bf16(
 
 // Batched-prefill short convs (M > 8): same per-token arithmetic as the *_batch kernels;
 // only the final conv state is kept, written in place (no per-token save slots).
+// A time tile needs only the three input rows immediately before it. Tile zero
+// alone reads/writes the carried state; all other tiles read immutable input.
+static constexpr int SCONV_TILE = 8;
+__device__ __forceinline__ void sconv_prefill_commit(
+    const uint16_t* x, uint16_t* cache, int m_tokens, int dim, int d
+) {
+    if (blockIdx.y == 0) {
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            cache[i * dim + d] = f32_to_bf16(bf16_to_f32(x[(size_t)(m_tokens - 3 + i) * dim + d]));
+        }
+    }
+}
+
 extern "C" __global__ void sconv_static_prefill_bf16(
     const uint16_t* __restrict__ x,
     const uint16_t* __restrict__ weight,
@@ -1421,16 +1435,20 @@ extern "C" __global__ void sconv_static_prefill_bf16(
 ) {
     int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= dim) return;
-    float c0 = bf16_to_f32(cache[0 * dim + d]);
-    float c1 = bf16_to_f32(cache[1 * dim + d]);
-    float c2 = bf16_to_f32(cache[2 * dim + d]);
+    int start = blockIdx.y * SCONV_TILE;
+    const uint16_t* history = start == 0 ? cache : x + (size_t)(start - 3) * dim;
+    float c0 = bf16_to_f32(history[d]);
+    float c1 = bf16_to_f32(history[dim + d]);
+    float c2 = bf16_to_f32(history[2 * dim + d]);
     const uint16_t* w = weight + (size_t)d * 4;
     float w0 = bf16_to_f32(w[0]);
     float w1 = bf16_to_f32(w[1]);
     float w2 = bf16_to_f32(w[2]);
     float w3 = bf16_to_f32(w[3]);
 
-    for (int t = 0; t < m_tokens; ++t) {
+    // The final tile also covers the remainder if the host capped grid.y.
+    int end = blockIdx.y + 1 == gridDim.y ? m_tokens : start + SCONV_TILE;
+    for (int t = start; t < end; ++t) {
         float x_cur = bf16_to_f32(x[(size_t)t * dim + d]);
         float acc = w0 * c0 + w1 * c1 + w2 * c2 + w3 * x_cur + x_cur;
         out[(size_t)t * dim + d] = f32_to_bf16(acc * scale);
@@ -1438,12 +1456,8 @@ extern "C" __global__ void sconv_static_prefill_bf16(
         c1 = c2;
         c2 = x_cur;
     }
-    // Batched prefill commits every token: write the final state in place (each thread
-    // owns its channel d, so reading then overwriting `cache` is race-free).
     (void)saved_caches;
-    cache[0 * dim + d] = f32_to_bf16(c0);
-    cache[1 * dim + d] = f32_to_bf16(c1);
-    cache[2 * dim + d] = f32_to_bf16(c2);
+    sconv_prefill_commit(x, cache, m_tokens, dim, d);
 }
 
 extern "C" __global__ void sconv_dynamic_prefill_bf16(
@@ -1462,15 +1476,18 @@ extern "C" __global__ void sconv_dynamic_prefill_bf16(
     if (d >= dim) return;
     int h = d / head_dim;
     int n_heads = dim / head_dim;
-    float c0 = bf16_to_f32(cache[0 * dim + d]);
-    float c1 = bf16_to_f32(cache[1 * dim + d]);
-    float c2 = bf16_to_f32(cache[2 * dim + d]);
+    int start = blockIdx.y * SCONV_TILE;
+    const uint16_t* history = start == 0 ? cache : x + (size_t)(start - 3) * dim;
+    float c0 = bf16_to_f32(history[d]);
+    float c1 = bf16_to_f32(history[dim + d]);
+    float c2 = bf16_to_f32(history[2 * dim + d]);
     float sw0 = bf16_to_f32(static_w[0 * dim + d]);
     float sw1 = bf16_to_f32(static_w[1 * dim + d]);
     float sw2 = bf16_to_f32(static_w[2 * dim + d]);
     float sw3 = bf16_to_f32(static_w[3 * dim + d]);
 
-    for (int t = 0; t < m_tokens; ++t) {
+    int end = blockIdx.y + 1 == gridDim.y ? m_tokens : start + SCONV_TILE;
+    for (int t = start; t < end; ++t) {
         float x_cur = bf16_to_f32(x[(size_t)t * dim + d]);
         const uint16_t* dw = dyn_w + ((size_t)t * n_heads + h) * 4;
         float w0 = sw0 + bf16_to_f32(dw[0]);
@@ -1483,12 +1500,8 @@ extern "C" __global__ void sconv_dynamic_prefill_bf16(
         c1 = c2;
         c2 = x_cur;
     }
-    // Batched prefill commits every token: write the final state in place (each thread
-    // owns its channel d, so reading then overwriting `cache` is race-free).
     (void)saved_caches;
-    cache[0 * dim + d] = f32_to_bf16(c0);
-    cache[1 * dim + d] = f32_to_bf16(c1);
-    cache[2 * dim + d] = f32_to_bf16(c2);
+    sconv_prefill_commit(x, cache, m_tokens, dim, d);
 }
 
 // Batched GEMM (M <= 8) using sm_121a Tensor Core mma.sync.aligned.m16n8k16.
@@ -3006,10 +3019,10 @@ __device__ __forceinline__ void moe_nvfp4_w13_prefill_core(
                 for (int j = 0; j < 8; ++j) {
                     float2 g2 = e2m1x2_to_f32x2(wgb_s[j]);
                     float2 u2 = e2m1x2_to_f32x2(wub_s[j]);
-                    wg_f[2 * j]     = g2.x * scale_g;
-                    wg_f[2 * j + 1] = g2.y * scale_g;
-                    wu_f[2 * j]     = u2.x * scale_u;
-                    wu_f[2 * j + 1] = u2.y * scale_u;
+                    wg_f[2 * j]     = g2.x;
+                    wg_f[2 * j + 1] = g2.y;
+                    wu_f[2 * j]     = u2.x;
+                    wu_f[2 * j + 1] = u2.y;
                 }
 
                 #pragma unroll
@@ -3029,8 +3042,9 @@ __device__ __forceinline__ void moe_nvfp4_w13_prefill_core(
                         pu += f0.x * wu_f[2 * q] + f0.y * wu_f[2 * q + 1]
                             + f1.x * wu_f[8 + 2 * q] + f1.y * wu_f[8 + 2 * q + 1];
                     }
-                    acc_g[c] += pg;
-                    acc_u[c] += pu;
+                    // Match verify: scale each 16-element dot, not each weight.
+                    acc_g[c] += pg * scale_g;
+                    acc_u[c] += pu * scale_u;
                 }
             }
         }
@@ -3462,16 +3476,13 @@ __device__ __forceinline__ void moe_nvfp4_w2_grouped_impl(
                     uint4 xv1 = load_xj<STAGE>(arow4[0], (base >> 3) + 1);
                     const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
                     const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
-                    // Must stay arithmetically identical to the cnt > 1 path below
-                    // (pre-scaled weights, same sum order): a token's MoE output must
-                    // not depend on whether another token in the verify block shares
-                    // its expert, or greedy output changes with the draft length K.
+                    // Match verify and the multi-slot path: scale after the dot.
                     float wf[16];
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         float2 f2 = e2m1x2_to_f32x2(wb_s[j]);
-                        wf[2 * j]     = f2.x * sc;
-                        wf[2 * j + 1] = f2.y * sc;
+                        wf[2 * j]     = f2.x;
+                        wf[2 * j + 1] = f2.y;
                     }
                     float p = 0.0f;
                     #pragma unroll
@@ -3481,7 +3492,7 @@ __device__ __forceinline__ void moe_nvfp4_w2_grouped_impl(
                         p += f0.x * wf[2 * q] + f0.y * wf[2 * q + 1]
                            + f1.x * wf[8 + 2 * q] + f1.y * wf[8 + 2 * q + 1];
                     }
-                    acc0 += p;
+                    acc0 += p * sc;
                 }
             }
             acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 4);
@@ -3507,8 +3518,8 @@ __device__ __forceinline__ void moe_nvfp4_w2_grouped_impl(
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     float2 f2 = e2m1x2_to_f32x2(wb_s[j]);
-                    wf[2 * j]     = f2.x * sc;
-                    wf[2 * j + 1] = f2.y * sc;
+                    wf[2 * j]     = f2.x;
+                    wf[2 * j + 1] = f2.y;
                 }
 
                 for (int c = 0; c < cnt; ++c) {
@@ -3524,7 +3535,7 @@ __device__ __forceinline__ void moe_nvfp4_w2_grouped_impl(
                         p += f0.x * wf[2 * q] + f0.y * wf[2 * q + 1]
                            + f1.x * wf[8 + 2 * q] + f1.y * wf[8 + 2 * q + 1];
                     }
-                    acc[c] += p;
+                    acc[c] += p * sc;
                 }
             }
         }

@@ -359,6 +359,7 @@ pub struct InklingKernels {
     // Vectorized prefill glue (prefill_mma.cu), bit-identical to the scalar kernels they replace.
     attn_res_norm_prefill: *mut c_void,
     attn_res_cmn_prefill: *mut c_void,
+    attn_res_cmn_two_source_prefill: *mut c_void,
     rms_norm_f32_to_bf16_prefill: *mut c_void,
     rms_norm_bf16_rows128_prefill: *mut c_void,
     controller_mix_norm_prefill: *mut c_void,
@@ -583,6 +584,7 @@ impl InklingKernels {
             "attn_res_prefill_f32",
             "attn_res_norm_prefill_f32",
             "attn_res_cmn_prefill_f32",
+            "attn_res_cmn_two_source_prefill_f32",
             "controller_mix_apply_prefill_f32",
             "rms_norm_f32_to_bf16_prefill",
             "controller_mix_norm_prefill_bf16",
@@ -691,6 +693,7 @@ impl InklingKernels {
             linear_nvfp4_mma_prefill: get_mma("linear_nvfp4_mma_prefill_bf16")?,
             attn_res_norm_prefill: get_mma("attn_res_norm_prefill_f32")?,
             attn_res_cmn_prefill: get_mma("attn_res_cmn_prefill_f32")?,
+            attn_res_cmn_two_source_prefill: get_mma("attn_res_cmn_two_source_prefill_f32")?,
             rms_norm_f32_to_bf16_prefill: get_mma("rms_norm_f32_to_bf16_prefill")?,
             rms_norm_bf16_rows128_prefill: get_mma("rms_norm_bf16_rows128_prefill")?,
             controller_mix_norm_prefill: get_mma("controller_mix_norm_prefill_bf16")?,
@@ -1612,7 +1615,8 @@ impl InklingKernels {
                 &mut msg_out as *mut _ as *mut c_void,
                 &mut args as *mut _ as *mut c_void,
             ];
-            return launch_raw(self.attn_res_cmn_prefill, (m_tokens as u32, 1, 1), ((hidden / 8) as u32, 1, 1), stream, &mut p);
+            let func = if n_sources == 2 { self.attn_res_cmn_two_source_prefill } else { self.attn_res_cmn_prefill };
+            return launch_raw(func, (m_tokens as u32, 1, 1), ((hidden / 8) as u32, 1, 1), stream, &mut p);
         }
         self.attn_res_batch(stream, sources, n_sources, 0, queries_scaled, 1, m_tokens, hidden, normalize_values, eps, msg_out)?;
         self.controller_mix_norm_batch(stream, m_tokens as u32, dest_bf16, dest_f32, msg_out, hidden, eps, concat)
@@ -1765,7 +1769,12 @@ impl InklingKernels {
         ];
         // M > 8 (batched prefill): final state written in place into `cache`, no save slots.
         let func = if m_tokens > 8 { self.sconv_static_prefill } else { self.sconv_static_batch };
-        launch_raw(func, (grid, 1, 1), (256, 1, 1), stream, &mut p)
+        launch_raw(func, (grid, Self::sconv_time_tiles(m_tokens), 1), (256, 1, 1), stream, &mut p)
+    }
+
+    fn sconv_time_tiles(rows: i32) -> u32 {
+        // SCONV_TILE in inkling2.cu; for verify (<= 8) keep a single block in y.
+        (rows.max(1) as u32).div_ceil(8).min(65_535)
     }
 
     pub fn sconv_dynamic_batch(
@@ -1796,7 +1805,7 @@ impl InklingKernels {
             &mut saved_caches as *mut _ as *mut c_void,
         ];
         let func = if m_tokens > 8 { self.sconv_dynamic_prefill } else { self.sconv_dynamic_batch };
-        launch_raw(func, (grid, 1, 1), (256, 1, 1), stream, &mut p)
+        launch_raw(func, (grid, Self::sconv_time_tiles(m_tokens), 1), (256, 1, 1), stream, &mut p)
     }
 
     pub fn linear_bf16_batched(

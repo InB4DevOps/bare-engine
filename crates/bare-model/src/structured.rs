@@ -27,7 +27,8 @@ pub enum Schema {
 #[derive(Debug)]
 pub struct Constraints {
     types: u8,
-    properties: BTreeMap<String, Schema>,
+    // Frozen at compilation in key order for exact and prefix lookup.
+    properties: Vec<(String, Schema)>,
     required: BTreeSet<String>,
     additional: Schema,
     items: Schema,
@@ -45,7 +46,7 @@ impl Default for Constraints {
     fn default() -> Self {
         Self {
             types: ALL,
-            properties: BTreeMap::new(),
+            properties: Vec::new(),
             required: BTreeSet::new(),
             additional: Schema::Any,
             items: Schema::Any,
@@ -116,12 +117,13 @@ impl Schema {
                 }
                 "properties" => {
                     for (name, schema) in value.as_object().ok_or("properties must be an object")? {
-                        rules.properties.insert(
+                        rules.properties.push((
                             name.clone(),
                             Self::compile_at(schema, depth + 1)
                                 .map_err(|e| format!("properties.{name}: {e}"))?,
-                        );
+                        ));
                     }
+                    rules.properties.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 }
                 "required" => {
                     for name in value.as_array().ok_or("required must be an array")? {
@@ -203,7 +205,7 @@ impl Schema {
             && rules
                 .required
                 .iter()
-                .any(|name| !rules.properties.contains_key(name))
+                .any(|name| rules.property_index(name).is_err())
         {
             return Err("required property is forbidden by additionalProperties".into());
         }
@@ -300,12 +302,13 @@ impl Schema {
                 entries,
                 key,
                 phase,
+                member_rules,
             }) => {
-                if rules.types & OBJECT == 0
-                    || !entries
-                        .iter()
-                        .all(|(name, v)| rules.property(name).matches(v))
-                {
+                if rules.types & OBJECT == 0 {
+                    return false;
+                }
+                let already_checked = member_rules.is_some_and(|checked| std::ptr::eq(checked, rules));
+                if !already_checked && !entries.iter().all(|(k, v)| rules.property(k).matches(v)) {
                     return false;
                 }
                 if let Some(name) = key {
@@ -316,13 +319,25 @@ impl Schema {
                     Lex::String(s, true) if at + 1 == parser.frames.len() => Some(s),
                     _ => None,
                 };
-                !restricted
-                    || (prefix.is_none() && *phase != Phase::Key)
-                    || rules.properties.iter().any(|(name, s)| {
-                        prefix.is_none_or(|prefix| prefix.is_prefix_of(name))
-                            && !entries.contains_key(name)
-                            && !matches!(s, Self::Never)
-                    })
+                if !restricted || (prefix.is_none() && *phase != Phase::Key) {
+                    return true;
+                }
+                let available = |name: &String, s: &Schema| !matches!(s, Self::Never) && !entries.contains_key(name);
+                let Some(prefix) = prefix else {
+                    return rules.properties.iter().any(|(name, s)| available(name, s));
+                };
+                // In lexical order all names starting with the decoded text
+                // are contiguous. An unfinished scalar/escape further narrows
+                // that range but must not be used as literal key bytes.
+                let text = prefix.text.as_str();
+                let start = rules.properties.partition_point(|(name, _)| name.as_str() < text);
+                for (name, s) in &rules.properties[start..] {
+                    let Some(rest) = name.strip_prefix(text) else { break };
+                    if prefix.tail_matches(rest) && available(name, s) {
+                        return true;
+                    }
+                }
+                false
             }
             Some(Frame::Array { entries, checked, phase }) => {
                 if rules.types & ARRAY == 0 {
@@ -413,8 +428,15 @@ fn bounded_integer_prefix(text: &str, min: Option<f64>, max: Option<f64>) -> boo
 }
 
 impl Constraints {
+    fn property_index(&self, name: &str) -> Result<usize, usize> {
+        self.properties.binary_search_by(|(key, _)| key.as_str().cmp(name))
+    }
+
     fn property(&self, name: &str) -> &Schema {
-        self.properties.get(name).unwrap_or(&self.additional)
+        match self.property_index(name) {
+            Ok(i) => &self.properties[i].1,
+            Err(_) => &self.additional,
+        }
     }
 }
 
@@ -451,8 +473,11 @@ impl Phase {
 }
 
 #[derive(Clone)]
-enum Frame {
+enum Frame<'a> {
     Object {
+        // Every completed member has passed this particular schema's property rule.
+        // Alternative schemas still have to inspect the entries themselves.
+        member_rules: Option<&'a Constraints>,
         entries: Rc<Map<String, Value>>,
         key: Option<String>,
         phase: Phase,
@@ -644,9 +669,10 @@ impl JsonString {
     }
 
     fn is_prefix_of(&self, target: &str) -> bool {
-        let Some(rest) = target.strip_prefix(self.text.as_str()) else {
-            return false;
-        };
+        target.strip_prefix(self.text.as_str()).is_some_and(|rest| self.tail_matches(rest))
+    }
+
+    fn tail_matches(&self, rest: &str) -> bool {
         if self.tail == StringTail::Normal {
             return true;
         }
@@ -687,7 +713,7 @@ impl JsonString {
 #[derive(Clone)]
 pub struct JsonState<'a> {
     schema: &'a Schema,
-    frames: Vec<Frame>,
+    frames: Vec<Frame<'a>>,
     lex: Lex,
     root: Option<Rc<Value>>,
 }
@@ -736,6 +762,7 @@ impl<'a> JsonState<'a> {
                 entries,
                 key,
                 phase,
+                ..
             }) => {
                 let Some(want) = value.as_object() else {
                     return false;
@@ -805,6 +832,7 @@ impl<'a> JsonState<'a> {
                             entries,
                             key,
                             phase,
+                            ..
                         }) = self.frames.last_mut()
                         else {
                             return Err(());
@@ -892,12 +920,29 @@ impl<'a> JsonState<'a> {
         }
     }
 
+    /// Follow only unconditional property/item rules, never a union branch.
+    fn object_member_rules(&self) -> Option<&'a Constraints> {
+        let mut schema = self.schema;
+        for frame in &self.frames {
+            let Schema::Constraints(rules) = schema else { return None };
+            schema = match frame {
+                Frame::Object { key, .. } => rules.property(key.as_deref()?),
+                Frame::Array { .. } => &rules.items,
+            };
+        }
+        match schema {
+            Schema::Constraints(rules) => Some(rules),
+            _ => None,
+        }
+    }
+
     fn start_value(&mut self, byte: u8) -> Result<(), ()> {
         if self.frames.len() >= MAX_DEPTH {
             return Err(());
         }
         match byte {
             b'{' => self.frames.push(Frame::Object {
+                member_rules: self.object_member_rules(),
                 entries: Rc::default(),
                 key: None,
                 phase: Phase::First,
@@ -934,8 +979,13 @@ impl<'a> JsonState<'a> {
                 entries,
                 key,
                 phase,
+                member_rules,
             }) if *phase == Phase::Value => {
-                Rc::make_mut(entries).insert(key.take().ok_or(())?, value);
+                let name = key.take().ok_or(())?;
+                if member_rules.is_some_and(|rules| !rules.property(&name).matches(&value)) {
+                    return Err(());
+                }
+                Rc::make_mut(entries).insert(name, value);
                 *phase = Phase::After;
             }
             Some(Frame::Array { entries, phase, .. }) if *phase == Phase::Value => {
@@ -1486,6 +1536,37 @@ mod tests {
     }
 
     #[test]
+    fn restricted_key_search_matches_linear_scan_at_each_byte() {
+        let mut rule = json!({
+            "additionalProperties": false,
+            "properties":{"":true, "gone":true, "gone🦀":false, "gone🍌":true, "goneé":true, "z":true}
+        });
+        for i in 0..24 {
+            rule["properties"][format!("field_{i}")] = json!(true);
+        }
+        let schema = Schema::compile(&rule).unwrap();
+        let Schema::Constraints(rules) = &schema else { unreachable!() };
+        for key in ["", "gone", "gone🍌", "gone🦀", r"gone\uD83C\uDF4C",
+                    r"gone\uD83E\uDD80", r"gone\u00E9", r"gone\u0000", "goof", "a", "zz"] {
+            let mut state = feed(&schema, &[br#"{"gone":0,""#]).unwrap();
+            for byte in std::iter::once(None).chain(key.bytes().map(Some)) {
+                if let Some(byte) = byte {
+                    state.push(byte).unwrap();
+                }
+                let Lex::String(prefix, true) = &state.lex else { unreachable!() };
+                let allowed = rules.properties.iter().any(|(k, s)| {
+                    k != "gone" && !matches!(s, Schema::Never) && prefix.is_prefix_of(k)
+                });
+                assert_eq!(state.viable(), allowed, "key={key}, byte={byte:?}");
+            }
+        }
+        // The only name in this range is already present; unlike "gone",
+        // it has no unused extension that would keep the prefix viable.
+        let used = feed(&schema, &[br#"{"z":0,""#]).unwrap();
+        assert!(used.advance(b"z").is_none());
+    }
+
+    #[test]
     fn nested_constraints_prune_keys_types_and_closing_delimiters() {
         let schema = Schema::compile(&json!({
             "type":"object", "required":["answers"], "additionalProperties":false,
@@ -1777,5 +1858,36 @@ mod tests {
         assert_eq!(vocab.piece(1), Some([0xc3].as_slice()));
         assert_eq!(vocab.piece(2), Some([0xa9].as_slice()));
         assert_eq!(vocab.piece(3), None);
+    }
+
+    #[test]
+    fn object_members_are_checked_before_insertion_on_each_fork() {
+        let schema = Schema::compile(&json!({"properties":{"rows":{"type":"array","items":{
+            "type":"object","properties":{"label":{"const":"ok"}},
+            "additionalProperties":{"type":"integer"}
+        }}}})).unwrap();
+        let parent = feed(&schema, &[br#"{"rows":[{"z":7,"a":"#]).unwrap();
+        let mut bad = parent.clone();
+        for &byte in b"fals" {
+            bad.push(byte).unwrap();
+        }
+        assert!(bad.push(b'e').is_err());
+        assert!(parent.advance(br#"1,"label":"ok"}]}"#).unwrap().complete());
+        assert!(parent.advance(br#"1,"label":"no"}]}"#).is_none());
+    }
+
+    #[test]
+    fn object_members_checked_for_one_schema_do_not_satisfy_another() {
+        let schema = Schema::compile(&json!({"properties":{"row":{"type":"object","oneOf":[
+            {"additionalProperties":{"type":"string"}},
+            {"additionalProperties":{"type":"integer"}}
+        ]}}})).unwrap();
+        let parent = feed(&schema, &[br#"{"row":{"a":"#]).unwrap();
+        let ints = parent.advance(br#"1,"b":"#).unwrap();
+        let strings = parent.advance(br#""one","b":"#).unwrap();
+        assert!(ints.advance(br#""two","#).is_none());
+        assert!(strings.advance(b"2,").is_none());
+        assert!(ints.advance(b"2}}").unwrap().complete());
+        assert!(strings.advance(br#""two"}}"#).unwrap().complete());
     }
 }
