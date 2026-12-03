@@ -199,6 +199,10 @@ impl ShardedSafetensors {
         } else {
             vec![dir.join("model.safetensors")]
         };
+        Self::open_files(&files)
+    }
+
+    pub(crate) fn open_files(files: &[PathBuf]) -> Result<Self, String> {
         let mut archives = Vec::with_capacity(files.len());
         let mut by_name = HashMap::new();
         for (i, f) in files.iter().enumerate() {
@@ -209,6 +213,10 @@ impl ShardedSafetensors {
             archives.push(a);
         }
         Ok(Self { archives, by_name })
+    }
+
+    pub(crate) fn archives(&self) -> &[SafetensorsArchive] {
+        &self.archives
     }
 
     pub fn contains(&self, name: &str) -> bool {

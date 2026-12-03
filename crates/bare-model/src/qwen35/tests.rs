@@ -1,5 +1,4 @@
 use super::*;
-use crate::ShardedSafetensors;
 use bare_runtime::mem_guard::{HostMemInfo, MemoryGuard, MemoryGuardConfig, GIB};
 use serde_json::{json, Value};
 use std::{
@@ -33,10 +32,7 @@ impl Fixture {
 
     // Expand representative pinned headers into a sparse, ordinary safetensors
     // file. Only scalar scales need physical payload pages.
-    fn archive(
-        &self,
-        edit: impl FnOnce(&mut serde_json::Map<String, Value>),
-    ) -> ShardedSafetensors {
+    fn archive(&self, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Qwen35Archive {
         let mut h = serde_json::Map::new();
         for line in include_str!("fixtures/headers.txt").lines() {
             let mut fields = line.split_whitespace();
@@ -66,6 +62,28 @@ impl Fixture {
             }
         }
         edit(&mut h);
+        let (head, text): (serde_json::Map<_, _>, _) =
+            h.into_iter().partition(|(n, _)| n.starts_with("lm_head."));
+        let mut owners = serde_json::Map::new();
+        for (file, tensors) in [("model.safetensors", text), ("head.safetensors", head)] {
+            for name in tensors.keys() {
+                owners.insert(name.clone(), json!(file));
+            }
+            self.write_shard(file, tensors);
+        }
+        self.write_index(json!(owners));
+        Qwen35Archive::open_dir(&self.0).unwrap()
+    }
+
+    fn write_index(&self, owners: Value) {
+        fs::write(
+            self.0.join("model.safetensors.index.json"),
+            json!({"weight_map":owners}).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn write_shard(&self, filename: &str, mut h: serde_json::Map<String, Value>) {
         let mut len = 0u64;
         let mut scalars = vec![];
         for t in h.values_mut() {
@@ -88,7 +106,7 @@ impl Fixture {
             len = end;
         }
         let header = serde_json::to_vec(&h).unwrap();
-        let mut file = fs::File::create(self.0.join("model.safetensors")).unwrap();
+        let mut file = fs::File::create(self.0.join(filename)).unwrap();
         file.write_all(&(header.len() as u64).to_le_bytes())
             .unwrap();
         file.write_all(&header).unwrap();
@@ -102,7 +120,6 @@ impl Fixture {
                 file.write_all(&0x3f80u16.to_le_bytes()).unwrap();
             }
         }
-        ShardedSafetensors::open_dir(&self.0).unwrap()
     }
 }
 
@@ -217,6 +234,145 @@ fn malformed_weights_name_the_tensor() {
 }
 
 #[test]
+fn unexpected_indexed_text_tensor_is_not_dropped() {
+    let f = Fixture::new();
+    let cfg = f.config(|_| {}).unwrap();
+    for name in [
+        "model.language_model.layers.0.linear_attn.conv1d.bias",
+        "model.language_model.layers.0.self_attn.q_proj.weight",
+        "lm_head.adapter",
+    ] {
+        let st = f.archive(|h| {
+            h.insert(name.into(), json!({"dtype":"U8","shape":[2]}));
+        });
+        let error = Qwen35Binding::bind(&cfg, &st)
+            .err()
+            .expect("unexpected text weight was dropped");
+        assert!(error.contains(name), "{error}");
+    }
+}
+
+fn shard_fixture(left: &[&str], right: &[&str], owners: Value) -> Fixture {
+    let f = Fixture::new();
+    for (file, names) in [("model.safetensors", left), ("head.safetensors", right)] {
+        f.write_shard(
+            file,
+            names
+                .iter()
+                .map(|n| (n.to_string(), json!({"dtype":"U8","shape":[2]})))
+                .collect(),
+        );
+    }
+    f.write_index(owners);
+    f
+}
+
+const EMBED: &str = "model.language_model.embed_tokens.weight";
+const HEAD: &str = "lm_head.weight";
+
+#[test]
+fn misassigned_text_shard_is_rejected() {
+    let f = shard_fixture(
+        &[EMBED],
+        &[HEAD],
+        json!({EMBED:"head.safetensors",HEAD:"model.safetensors"}),
+    );
+    let err = Qwen35Archive::open_dir(&f.0)
+        .err()
+        .expect("ignored swapped index assignments");
+    assert!(
+        (err.contains(EMBED) || err.contains(HEAD))
+            && err.contains("model.safetensors")
+            && err.contains("head.safetensors"),
+        "{err}"
+    );
+}
+
+#[test]
+fn duplicate_text_owner_is_rejected() {
+    let f = shard_fixture(
+        &[EMBED, HEAD],
+        &[HEAD],
+        json!({EMBED:"model.safetensors",HEAD:"head.safetensors"}),
+    );
+    let err = Qwen35Archive::open_dir(&f.0)
+        .err()
+        .expect("chose one of two owners");
+    assert!(
+        err.contains("duplicate")
+            && err.contains(HEAD)
+            && err.contains("model.safetensors")
+            && err.contains("head.safetensors"),
+        "{err}"
+    );
+    // The existing loader used by other backends keeps its last-shard behavior.
+    let legacy = crate::ShardedSafetensors::open_dir(&f.0).unwrap();
+    let (owner, _) = legacy.get(HEAD).unwrap();
+    assert_eq!(
+        legacy.archive(owner).file_path(),
+        f.0.join("model.safetensors")
+    );
+}
+
+#[test]
+fn nontext_names_do_not_require_unique_index_ownership() {
+    let f = shard_fixture(
+        &[EMBED, "model.visual.norm.weight", "mtp.fc.weight"],
+        &[HEAD, "model.visual.norm.weight", "mtp.fc.weight"],
+        json!({EMBED:"model.safetensors",HEAD:"head.safetensors"}),
+    );
+    let st = Qwen35Archive::open_dir(&f.0).unwrap();
+    assert_eq!(st.text_names().count(), 2);
+}
+
+#[test]
+fn unindexed_text_tensor_is_rejected() {
+    for owners in [
+        json!({EMBED:"model.safetensors","mtp.fc.weight":"head.safetensors"}),
+        json!({EMBED:"model.safetensors"}),
+    ] {
+        let f = shard_fixture(&[EMBED], &[HEAD, "mtp.fc.weight"], owners);
+        let err = Qwen35Archive::open_dir(&f.0)
+            .err()
+            .expect("unindexed text weight accepted");
+        assert!(
+            err.contains(HEAD) && err.contains("head.safetensors"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn strict_index_requires_declared_tensors_and_a_single_assignment() {
+    let f = shard_fixture(
+        &[EMBED],
+        &[],
+        json!({EMBED:"model.safetensors",HEAD:"head.safetensors"}),
+    );
+    let err = Qwen35Archive::open_dir(&f.0)
+        .err()
+        .expect("missing indexed text weight accepted");
+    assert!(err.contains(HEAD), "{err}");
+    let idx = f.0.join("model.safetensors.index.json");
+    fs::write(
+        &idx,
+        format!(
+            r#"{{"weight_map":{{"{EMBED}":"head.safetensors","{EMBED}":"model.safetensors"}}}}"#
+        ),
+    )
+    .unwrap();
+    let err = Qwen35Archive::open_dir(&f.0)
+        .err()
+        .expect("repeated index key accepted");
+    assert!(err.contains("duplicate") && err.contains(EMBED), "{err}");
+    fs::remove_file(idx).unwrap();
+    let err = Qwen35Archive::open_dir(&f.0)
+        .err()
+        .expect("missing index accepted");
+    assert!(err.contains("model.safetensors.index.json"), "{err}");
+}
+
+#[test]
 fn context_budget_and_guard_boundary() {
     let f = Fixture::new();
     let cfg = f.config(|_| {}).unwrap();
@@ -297,9 +453,11 @@ fn context_budget_and_guard_boundary() {
 fn pinned_text_binding() {
     let dir = PathBuf::from(std::env::var_os("BARE_QWEN35_MODEL").expect("set BARE_QWEN35_MODEL"));
     let cfg = Qwen35Config::from_file(dir.join("config.json")).unwrap();
-    let st = ShardedSafetensors::open_dir(&dir).unwrap();
-    assert!(st.contains("model.visual.blocks.0.attn.proj.weight"));
-    assert!(st.contains("mtp.fc.weight"));
+    let st = Qwen35Archive::open_dir(&dir).unwrap();
+    assert!(st
+        .as_sharded()
+        .contains("model.visual.blocks.0.attn.proj.weight"));
+    assert!(st.as_sharded().contains("mtp.fc.weight"));
     let b = Qwen35Binding::bind(&cfg, &st).unwrap();
     assert_eq!(b.weights().layers.len(), 64);
     assert_eq!(

@@ -1,6 +1,8 @@
 //! CPU checkpoint validation and allocation plan for the dense hybrid text target.
+mod archive;
 pub mod config;
 mod weights;
+pub use archive::Qwen35Archive;
 pub use config::{LayerType, Qwen35Config};
 pub use weights::*;
 

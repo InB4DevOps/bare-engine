@@ -1,5 +1,7 @@
 use super::config::*;
+use super::Qwen35Archive;
 use crate::{DType, ShardedSafetensors, TensorView};
+use std::collections::HashSet;
 
 /// A slot in the binding's upload list and its address relative to the device arena.
 #[derive(Debug, Copy, Clone)]
@@ -152,28 +154,7 @@ impl Binder<'_> {
         Ok(id)
     }
 
-    fn reject_suffixes(&self, prefix: &str, suffixes: &[&str]) -> Result<(), String> {
-        for suffix in suffixes {
-            let name = format!("{prefix}.{suffix}");
-            if self.archive.contains(&name) {
-                return Err(format!("contradictory projection tensor {name}"));
-            }
-        }
-        Ok(())
-    }
-
     fn fp8(&mut self, p: &str, rows: usize, cols: usize) -> Result<Fp8, String> {
-        self.reject_suffixes(
-            p,
-            &[
-                "weight_packed",
-                "weight_global_scale",
-                "input_global_scale",
-                "input_scale",
-                "weight_zero_point",
-                "bias",
-            ],
-        )?;
         Ok(Fp8 {
             weight: self.tensor(&format!("{p}.weight"), DType::F8E4M3, &[rows, cols])?,
             channel_scale: self.tensor(&format!("{p}.weight_scale"), DType::BF16, &[rows, 1])?,
@@ -181,7 +162,6 @@ impl Binder<'_> {
     }
 
     fn packed(&mut self, p: &str, rows: usize, cols: usize) -> Result<Nvfp4, String> {
-        self.reject_suffixes(p, &["weight", "input_scale", "weight_zero_point", "bias"])?;
         Ok(Nvfp4 {
             packed: self.tensor(&format!("{p}.weight_packed"), DType::U8, &[rows, cols / 2])?,
             block_scale: self.tensor(
@@ -253,9 +233,17 @@ impl Binder<'_> {
 }
 
 impl<'a> Qwen35Binding<'a> {
-    pub fn bind(cfg: &Qwen35Config, archive: &'a ShardedSafetensors) -> Result<Self, String> {
+    /// Binding requires verified shard ownership, including for a single-file checkpoint.
+    ///
+    /// ```compile_fail,E0308
+    /// use bare_model::{qwen35::{Qwen35Binding, Qwen35Config}, ShardedSafetensors};
+    /// fn unchecked(cfg: &Qwen35Config, shards: &ShardedSafetensors) {
+    ///     let _ = Qwen35Binding::bind(cfg, shards);
+    /// }
+    /// ```
+    pub fn bind(cfg: &Qwen35Config, archive: &'a Qwen35Archive) -> Result<Self, String> {
         let mut b = Binder {
-            archive,
+            archive: archive.as_sharded(),
             tensors: vec![],
             payload: 0,
             arena: 0,
@@ -293,6 +281,14 @@ impl<'a> Qwen35Binding<'a> {
                     Mlp::Fp8(b.mlp(&p, Binder::fp8)?)
                 },
             });
+        }
+        let consumed: HashSet<_> = b
+            .tensors
+            .iter()
+            .map(|t| t.view.meta.name.as_str())
+            .collect();
+        if let Some(extra) = archive.text_names().filter(|n| !consumed.contains(n)).min() {
+            return Err(format!("unexpected text tensor {extra}"));
         }
         Ok(Self {
             weights: Qwen35Weights {
