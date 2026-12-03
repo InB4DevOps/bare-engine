@@ -1,5 +1,6 @@
 //! Incremental JSON grammar and token filtering for structured chat completions.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
@@ -324,14 +325,25 @@ impl Schema {
                             && !matches!(s, Self::Never)
                     })
             }
-            Some(Frame::Array { entries, phase }) => {
-                rules.types & ARRAY != 0
-                    && entries.iter().all(|value| rules.items.matches(value))
-                    && (!phase.expects_value()
-                        || rules.items.viable(parser, at + 1)
-                        || (*phase == Phase::First
-                            && parser.lex.is_idle()
-                            && at + 1 == parser.frames.len()))
+            Some(Frame::Array { entries, checked, phase }) => {
+                if rules.types & ARRAY == 0 {
+                    return false;
+                }
+                // Completed items are append-only. A speculative fork inherits
+                // its parent's prefix length but never advances the parent's cursor.
+                let item_schema = std::ptr::NonNull::from(&rules.items);
+                let start = checked.get()
+                    .filter(|(schema, _)| *schema == item_schema)
+                    .map_or(0, |(_, len)| len);
+                if !entries[start..].iter().all(|value| rules.items.matches(value)) {
+                    return false;
+                }
+                checked.set(Some((item_schema, entries.len())));
+                !phase.expects_value()
+                    || rules.items.viable(parser, at + 1)
+                    || (*phase == Phase::First
+                        && parser.lex.is_idle()
+                        && at + 1 == parser.frames.len())
             }
             None => match &parser.lex {
                 Lex::String(s, false) => {
@@ -451,6 +463,9 @@ enum Frame<'a> {
     },
     Array {
         entries: Rc<Vec<Value>>,
+        // Identity only (never dereferenced). JsonState borrows this immutable
+        // schema tree for the entire lifetime of all its frames and forks.
+        checked: Cell<Option<(std::ptr::NonNull<Schema>, usize)>>,
         phase: Phase,
     },
 }
@@ -748,7 +763,7 @@ impl<'a> JsonState<'a> {
                     _ => *phase != Phase::Key || entries.len() < want.len(),
                 }
             }
-            Some(Frame::Array { entries, phase }) => {
+            Some(Frame::Array { entries, phase, .. }) => {
                 let Some(want) = value.as_array() else {
                     return false;
                 };
@@ -912,6 +927,7 @@ impl<'a> JsonState<'a> {
             }),
             b'[' => self.frames.push(Frame::Array {
                 entries: Rc::default(),
+                checked: Cell::new(None),
                 phase: Phase::First,
             }),
             b'"' => self.lex = Lex::String(JsonString::new(), false),
@@ -950,7 +966,7 @@ impl<'a> JsonState<'a> {
                 Rc::make_mut(entries).insert(name, value);
                 *phase = Phase::After;
             }
-            Some(Frame::Array { entries, phase }) if *phase == Phase::Value => {
+            Some(Frame::Array { entries, phase, .. }) if *phase == Phase::Value => {
                 Rc::make_mut(entries).push(value);
                 *phase = Phase::After;
             }
@@ -1018,7 +1034,8 @@ impl TokenTrie {
 /// tokenizer would replace partial UTF-8 sequences and lose their original bytes.
 pub struct TokenVocabulary {
     pieces: Vec<Option<Box<[u8]>>>,
-    plain_ids: Vec<u32>,
+    // Unicode scalar count by token ID; zero for pieces needing the grammar.
+    plain_chars: Vec<usize>,
     plain: TokenTrie,
     syntax: TokenTrie,
 }
@@ -1105,16 +1122,16 @@ impl TokenVocabulary {
     }
 
     fn new(pieces: Vec<Option<Box<[u8]>>>) -> Self {
-        let mut plain_ids = Vec::new();
+        let mut plain_chars = vec![0; pieces.len()];
         let mut plain = TokenTrie::new();
         let mut syntax = TokenTrie::new();
         for (id, token) in pieces.iter().enumerate() {
             if let Some(piece) = token {
                 let id = id as u32;
-                if std::str::from_utf8(piece).is_ok()
-                    && piece.iter().all(|b| !matches!(b, 0..=31 | b'"' | b'\\'))
-                {
-                    plain_ids.push(id);
+                if let Some(text) = std::str::from_utf8(piece).ok().filter(|s|
+                    !s.is_empty() && s.bytes().all(|b| !matches!(b, 0..=31 | b'"' | b'\\'))
+                ) {
+                    plain_chars[id as usize] = text.chars().count();
                     plain.insert(piece, id);
                 } else {
                     syntax.insert(piece, id);
@@ -1123,7 +1140,7 @@ impl TokenVocabulary {
         }
         Self {
             pieces,
-            plain_ids,
+            plain_chars,
             plain,
             syntax,
         }
@@ -1134,11 +1151,10 @@ impl TokenVocabulary {
     }
 
     fn mask(&self, state: &JsonState<'_>, logits: &[f32], masked: &mut [f32]) {
-        if state.unrestricted_string() {
-            for &token in &self.plain_ids {
-                let token = token as usize;
-                if token < masked.len() {
-                    masked[token] = logits[token];
+        if let Some(remaining) = state.plain_string_budget() {
+            for ((dst, &src), &chars) in masked.iter_mut().zip(logits).zip(&self.plain_chars) {
+                if chars != 0 && chars <= remaining {
+                    *dst = src;
                 }
             }
         } else {
@@ -1149,17 +1165,22 @@ impl TokenVocabulary {
 }
 
 impl JsonState<'_> {
-    fn unrestricted_string(&self) -> bool {
-        matches!(&self.lex, Lex::String(s, false) if s.tail == StringTail::Normal)
-            && self.schema.permits_string_extension(self, 0)
+    /// Only valid at a scalar boundary in a value string. Keys, escapes and
+    /// value-dependent schemas still need the exact incremental parser.
+    fn plain_string_budget(&self) -> Option<usize> {
+        match &self.lex {
+            Lex::String(s, false) if s.tail == StringTail::Normal =>
+                self.schema.string_limit(self, 0)?.checked_sub(s.len),
+            _ => None,
+        }
     }
 }
 
 impl Schema {
-    fn permits_string_extension(&self, state: &JsonState<'_>, at: usize) -> bool {
+    fn string_limit(&self, state: &JsonState<'_>, at: usize) -> Option<usize> {
         let r = match self {
-            Schema::Any => return true,
-            Schema::Never => return false,
+            Schema::Any => return Some(usize::MAX),
+            Schema::Never => return None,
             Schema::Constraints(r) => r,
         };
         if r.constant.is_some()
@@ -1167,15 +1188,15 @@ impl Schema {
             || !r.any_of.is_empty()
             || !r.one_of.is_empty()
         {
-            return false;
+            return None;
         }
         match state.frames.get(at) {
             Some(Frame::Object {
                 key: Some(name), ..
-            }) => r.property(name).permits_string_extension(state, at + 1),
-            Some(Frame::Array { .. }) => r.items.permits_string_extension(state, at + 1),
-            Some(_) => false,
-            None => r.max_length.is_none(),
+            }) => r.property(name).string_limit(state, at + 1),
+            Some(Frame::Array { .. }) => r.items.string_limit(state, at + 1),
+            Some(_) => None,
+            None => Some(r.max_length.unwrap_or(usize::MAX)),
         }
     }
 }
@@ -1230,7 +1251,7 @@ impl<'a> StructuredSampler<'a> {
         self.state.complete()
     }
 
-    fn accepts(&self, token: u32, can_finish: bool, free_string: bool) -> bool {
+    fn accepts(&self, token: u32, can_finish: bool, string_budget: Option<usize>) -> bool {
         if let Some(boundary) = self.boundary {
             token == boundary
                 || self.reasoning_controls.contains(&token)
@@ -1239,8 +1260,11 @@ impl<'a> StructuredSampler<'a> {
             can_finish
         } else {
             self.vocabulary.piece(token).is_some_and(|bytes| {
-                (free_string && self.vocabulary.is_plain(token))
-                    || self.state.advance(bytes).is_some()
+                let chars = self.vocabulary.plain_chars[token as usize];
+                match string_budget {
+                    Some(remaining) if chars != 0 => chars <= remaining,
+                    _ => self.state.advance(bytes).is_some(),
+                }
             })
         }
     }
@@ -1249,8 +1273,7 @@ impl<'a> StructuredSampler<'a> {
     /// active JSON grammar, avoiding a full-vocabulary CPU logit scan when true.
     pub fn allows(&self, token: u32) -> bool {
         let can_finish = self.boundary.is_none() && self.state.can_finish();
-        let free_string = self.boundary.is_none() && self.state.unrestricted_string();
-        self.accepts(token, can_finish, free_string)
+        self.accepts(token, can_finish, self.state.plain_string_budget())
     }
 
     pub(crate) fn fork(&self) -> Self {
@@ -1269,11 +1292,11 @@ impl<'a> StructuredSampler<'a> {
     /// Restricts a proposal distribution to the current grammar and renormalizes it.
     pub(crate) fn mask_proposal(&self, probs: &mut [f32]) -> bool {
         let can_finish = self.boundary.is_none() && self.state.can_finish();
-        let free_string = self.boundary.is_none() && self.state.unrestricted_string();
+        let string_budget = self.state.plain_string_budget();
         let mut total = 0.0f64;
         for (id, probability) in probs.iter_mut().enumerate() {
             if probability.is_finite() && *probability > 0.0
-                && self.accepts(id as u32, can_finish, free_string)
+                && self.accepts(id as u32, can_finish, string_budget)
             {
                 total += f64::from(*probability);
             } else {
@@ -1296,7 +1319,7 @@ impl<'a> StructuredSampler<'a> {
         params: &SamplingParams,
     ) -> Result<u32, String> {
         let logits = &logits[..logits.len().min(vocab_size)];
-        let free_string = self.boundary.is_none() && self.state.unrestricted_string();
+        let string_budget = self.state.plain_string_budget();
         let can_finish = self.boundary.is_none() && self.state.can_finish();
         let no_candidate = || "no finite logits satisfy the structured output grammar".to_string();
         if params.is_greedy() {
@@ -1306,7 +1329,7 @@ impl<'a> StructuredSampler<'a> {
             for (token, &score) in logits.iter().enumerate() {
                 if score.is_finite()
                     && best.is_none_or(|(_, high)| score > high)
-                    && self.accepts(token as u32, can_finish, free_string)
+                    && self.accepts(token as u32, can_finish, string_budget)
                 {
                     best = Some((token as u32, score));
                 }
@@ -1322,13 +1345,12 @@ impl<'a> StructuredSampler<'a> {
         &mut self, logits: &[f32], vocab_size: usize, params: &SamplingParams,
     ) -> Result<Vec<f32>, String> {
         let logits = &logits[..logits.len().min(vocab_size)];
-        let free_string = self.boundary.is_none() && self.state.unrestricted_string();
         let can_finish = self.boundary.is_none() && self.state.can_finish();
         self.masked.resize(logits.len(), f32::NEG_INFINITY);
         self.masked.fill(f32::NEG_INFINITY);
         if self.boundary.is_some() {
             for (token, &score) in logits.iter().enumerate() {
-                if self.accepts(token as u32, can_finish, free_string) {
+                if self.accepts(token as u32, can_finish, None) {
                     self.masked[token] = score;
                 }
             }
@@ -1409,12 +1431,6 @@ impl<'a> StructuredSampler<'a> {
     }
 }
 
-impl TokenVocabulary {
-    fn is_plain(&self, id: u32) -> bool {
-        self.plain_ids.binary_search(&id).is_ok()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1472,34 +1488,29 @@ mod tests {
     }
 
     #[test]
-    fn object_members_are_checked_before_insertion_on_each_fork() {
-        let schema = Schema::compile(&json!({"properties":{"rows":{"type":"array","items":{
-            "type":"object","properties":{"label":{"const":"ok"}},
-            "additionalProperties":{"type":"integer"}
-        }}}})).unwrap();
-        let parent = feed(&schema, &[br#"{"rows":[{"z":7,"a":"#]).unwrap();
-        let mut bad = parent.clone();
-        for &byte in b"fals" {
-            bad.push(byte).unwrap();
-        }
-        assert!(bad.push(b'e').is_err());
-        assert!(parent.advance(br#"1,"label":"ok"}]}"#).unwrap().complete());
-        assert!(parent.advance(br#"1,"label":"no"}]}"#).is_none());
-    }
+    fn array_item_validation_is_local_to_each_fork_and_schema() {
+        let integers = Schema::compile(&json!({"items":{"type":"integer"}})).unwrap();
+        let parent = feed(&integers, &[b"[1,"]).unwrap();
+        assert!(parent.advance(b"2,").is_some());
+        assert!(parent.advance(b"false,").is_none());
+        assert!(parent.advance(b"").is_some());
 
-    #[test]
-    fn object_members_checked_for_one_schema_do_not_satisfy_another() {
-        let schema = Schema::compile(&json!({"properties":{"row":{"type":"object","oneOf":[
-            {"additionalProperties":{"type":"string"}},
-            {"additionalProperties":{"type":"integer"}}
-        ]}}})).unwrap();
-        let parent = feed(&schema, &[br#"{"row":{"a":"#]).unwrap();
-        let ints = parent.advance(br#"1,"b":"#).unwrap();
-        let strings = parent.advance(br#""one","b":"#).unwrap();
-        assert!(ints.advance(br#""two","#).is_none());
-        assert!(strings.advance(b"2,").is_none());
-        assert!(ints.advance(b"2}}").unwrap().complete());
-        assert!(strings.advance(br#""two"}}"#).unwrap().complete());
+        let schema = Schema::compile(&json!({"type":"array","anyOf":[
+            {"items":{"type":"integer","minimum":1}},
+            {"items":{"type":"integer","maximum":1}}
+        ]})).unwrap();
+        let parent = feed(&schema, &[b"[1,1,"]).unwrap();
+        let high = parent.advance(b"2,").unwrap();
+        let low = parent.advance(b"0,").unwrap();
+
+        assert!(high.advance(b"3]").unwrap().complete());
+        assert!(low.advance(b"0]").unwrap().complete());
+        assert!(high.advance(b"0,").is_none());
+        assert!(low.advance(b"2,").is_none());
+        // Several complete items may arrive in the same token; an invalid
+        // middle item must not be hidden by a valid final item.
+        assert!(parent.advance(b"2,0,1,").is_none());
+        assert!(parent.advance(b"1]").unwrap().complete());
     }
 
     #[test]
@@ -1608,6 +1619,41 @@ mod tests {
                 .map(|piece| (!piece.is_empty()).then(|| Box::<[u8]>::from(*piece)))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn bounded_plain_string_mask_matches_token_transitions() {
+        let schema = Schema::compile(&json!({"properties":{"words":{"type":"array","items":{
+            "type":"string", "minLength":1, "maxLength":3
+        }}}})).unwrap();
+        let vocab = vocabulary(&[b"x", "🍌".as_bytes(), "aé".as_bytes(), b"three", b"\"",
+                                 b"\\n", &[0xf0], &[0x8d], br#"","next"#, &[0x9f, 0x8d, 0x8c]]);
+        let logits: Vec<_> = (0..vocab.pieces.len()).map(|i| i as f32).collect();
+        let check = |schema: &Schema, prefix: &[u8]| {
+            let mut sampler = StructuredSampler::new(schema, &vocab, None, &[], &[], None);
+            sampler.state = feed(schema, &[prefix]).unwrap();
+            let mut masked = vec![f32::NEG_INFINITY; logits.len()];
+            vocab.mask(&sampler.state, &logits, &mut masked);
+            for (id, &score) in masked.iter().enumerate() {
+                let id = id as u32;
+                let allowed = sampler.state.advance(vocab.piece(id).unwrap()).is_some();
+                assert_eq!(score.is_finite(), allowed, "prefix={prefix:?}, id={id}");
+                assert_eq!(sampler.allows(id), allowed, "prefix={prefix:?}, id={id}");
+            }
+        };
+        for prefix in [r#"{"words":[""#, r#"{"words":["é"#, r#"{"words":["a🍌"#,
+                       r#"{"words":["abc"#, r#"{"words":["abc","z"#, r#"{"words":["\"#] {
+            check(&schema, prefix.as_bytes());
+        }
+        check(&schema, b"{\"words\":[\"\xf0");
+        for rule in [json!({"const":{"x":"x"}}), json!({"enum":[{"x":"x"}]}),
+                     json!({"anyOf":[{"properties":{"x":{"const":"x"}}}]}),
+                     json!({"oneOf":[{"properties":{"x":{"const":"x"}}}]}),
+                     json!({"properties":{"x":{"maxLength":2}},"additionalProperties":false})] {
+            let schema = Schema::compile(&rule).unwrap();
+            check(&schema, br#"{"x":""#);
+            check(&schema, br#"{"x"#);
+        }
     }
 
     #[test]
@@ -1759,5 +1805,36 @@ mod tests {
         assert_eq!(vocab.piece(1), Some([0xc3].as_slice()));
         assert_eq!(vocab.piece(2), Some([0xa9].as_slice()));
         assert_eq!(vocab.piece(3), None);
+    }
+
+    #[test]
+    fn object_members_are_checked_before_insertion_on_each_fork() {
+        let schema = Schema::compile(&json!({"properties":{"rows":{"type":"array","items":{
+            "type":"object","properties":{"label":{"const":"ok"}},
+            "additionalProperties":{"type":"integer"}
+        }}}})).unwrap();
+        let parent = feed(&schema, &[br#"{"rows":[{"z":7,"a":"#]).unwrap();
+        let mut bad = parent.clone();
+        for &byte in b"fals" {
+            bad.push(byte).unwrap();
+        }
+        assert!(bad.push(b'e').is_err());
+        assert!(parent.advance(br#"1,"label":"ok"}]}"#).unwrap().complete());
+        assert!(parent.advance(br#"1,"label":"no"}]}"#).is_none());
+    }
+
+    #[test]
+    fn object_members_checked_for_one_schema_do_not_satisfy_another() {
+        let schema = Schema::compile(&json!({"properties":{"row":{"type":"object","oneOf":[
+            {"additionalProperties":{"type":"string"}},
+            {"additionalProperties":{"type":"integer"}}
+        ]}}})).unwrap();
+        let parent = feed(&schema, &[br#"{"row":{"a":"#]).unwrap();
+        let ints = parent.advance(br#"1,"b":"#).unwrap();
+        let strings = parent.advance(br#""one","b":"#).unwrap();
+        assert!(ints.advance(br#""two","#).is_none());
+        assert!(strings.advance(b"2,").is_none());
+        assert!(ints.advance(b"2}}").unwrap().complete());
+        assert!(strings.advance(br#""two"}}"#).unwrap().complete());
     }
 }
