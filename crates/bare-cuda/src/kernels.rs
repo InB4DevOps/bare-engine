@@ -358,6 +358,7 @@ pub struct InklingKernels {
     // Vectorized prefill glue (prefill_mma.cu), bit-identical to the scalar kernels they replace.
     attn_res_norm_prefill: *mut c_void,
     attn_res_cmn_prefill: *mut c_void,
+    attn_res_cmn_two_source_prefill: *mut c_void,
     rms_norm_f32_to_bf16_prefill: *mut c_void,
     rms_norm_bf16_rows128_prefill: *mut c_void,
     controller_mix_norm_prefill: *mut c_void,
@@ -582,6 +583,7 @@ impl InklingKernels {
             "attn_res_prefill_f32",
             "attn_res_norm_prefill_f32",
             "attn_res_cmn_prefill_f32",
+            "attn_res_cmn_two_source_prefill_f32",
             "controller_mix_apply_prefill_f32",
             "rms_norm_f32_to_bf16_prefill",
             "controller_mix_norm_prefill_bf16",
@@ -689,6 +691,7 @@ impl InklingKernels {
             linear_nvfp4_mma_prefill: get_mma("linear_nvfp4_mma_prefill_bf16")?,
             attn_res_norm_prefill: get_mma("attn_res_norm_prefill_f32")?,
             attn_res_cmn_prefill: get_mma("attn_res_cmn_prefill_f32")?,
+            attn_res_cmn_two_source_prefill: get_mma("attn_res_cmn_two_source_prefill_f32")?,
             rms_norm_f32_to_bf16_prefill: get_mma("rms_norm_f32_to_bf16_prefill")?,
             rms_norm_bf16_rows128_prefill: get_mma("rms_norm_bf16_rows128_prefill")?,
             controller_mix_norm_prefill: get_mma("controller_mix_norm_prefill_bf16")?,
@@ -1610,7 +1613,8 @@ impl InklingKernels {
                 &mut msg_out as *mut _ as *mut c_void,
                 &mut args as *mut _ as *mut c_void,
             ];
-            return launch_raw(self.attn_res_cmn_prefill, (m_tokens as u32, 1, 1), ((hidden / 8) as u32, 1, 1), stream, &mut p);
+            let func = if n_sources == 2 { self.attn_res_cmn_two_source_prefill } else { self.attn_res_cmn_prefill };
+            return launch_raw(func, (m_tokens as u32, 1, 1), ((hidden / 8) as u32, 1, 1), stream, &mut p);
         }
         self.attn_res_batch(stream, sources, n_sources, 0, queries_scaled, 1, m_tokens, hidden, normalize_values, eps, msg_out)?;
         self.controller_mix_norm_batch(stream, m_tokens as u32, dest_bf16, dest_f32, msg_out, hidden, eps, concat)

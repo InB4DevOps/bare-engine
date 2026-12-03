@@ -1764,13 +1764,26 @@ extern "C" __global__ void __launch_bounds__(1024) attn_res_cmn_prefill_f32(
     ArCmnArgs cmn
 ) {
     AttnResNormTargets none = {};
-    if (n_sources == 2 && partial_addend == nullptr) {
-        attn_res_prefill_body<AR_CMN, 2>(sources, 2, nullptr, queries_scaled, 1, m_tokens, hidden,
-                                         normalize_values, eps, out, none, 0.0f, 1, cmn);
-        return;
-    }
     attn_res_prefill_body<AR_CMN>(sources, n_sources, partial_addend, queries_scaled, 1, m_tokens, hidden,
                                   normalize_values, eps, out, none, 0.0f, 1, cmn);
+}
+
+// A separate entry keeps the fixed and dynamic cases' shared scratch disjoint.
+extern "C" __global__ void __launch_bounds__(1024) attn_res_cmn_two_source_prefill_f32(
+    AttnResSources sources,
+    int /* n_sources = 2 */,
+    const uint16_t* /* partial_addend = nullptr */,
+    const float* __restrict__ queries_scaled,
+    int m_tokens,
+    int hidden,
+    int normalize_values,
+    float eps,
+    float* __restrict__ out,
+    ArCmnArgs cmn
+) {
+    AttnResNormTargets none = {};
+    attn_res_prefill_body<AR_CMN, 2>(sources, 2, nullptr, queries_scaled, 1, m_tokens, hidden,
+                                     normalize_values, eps, out, none, 0.0f, 1, cmn);
 }
 
 // Loop-controller mix for batched prefill (as controller_mix_apply_batch_f32 with rank 64):
