@@ -1033,19 +1033,7 @@ impl TokenVocabulary {
             }
         }
         let mut pieces = Vec::new();
-        let mut next = 256;
-        let alphabet: BTreeMap<char, u8> = (0..=255u8)
-            .map(|byte| {
-                let code = if matches!(byte, 33..=126 | 161..=172 | 174..=255) {
-                    u32::from(byte)
-                } else {
-                    let code = next;
-                    next += 1;
-                    code
-                };
-                (char::from_u32(code).unwrap(), byte)
-            })
-            .collect();
+        let alphabet = crate::tokenizer::byte_level_alphabet();
         let mut insert = |id: u32, bytes: Vec<u8>| -> Result<(), String> {
             let id = id as usize;
             if id >= vocab.len() + added.len() + 4096 {

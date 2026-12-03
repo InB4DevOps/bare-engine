@@ -335,6 +335,7 @@ def run_chat_stream(
     temperature: float,
     top_p: float = 0.9,
     seed: int = 42,
+    require_full_length: bool = False,
 ) -> dict:
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -366,6 +367,8 @@ def run_chat_stream(
     content_parts: list[str] = []
     usage_completion = 0
     usage_prompt = 0
+    done = False
+    finish = None
 
     with urllib.request.urlopen(req, timeout=600.0) as resp:
         for raw in resp:
@@ -374,14 +377,19 @@ def run_chat_stream(
                 continue
             payload = line[6:]
             if payload == "[DONE]":
+                done = True
                 break
             obj = json.loads(payload)
+            if require_full_length and "error" in obj:
+                raise ValueError(f"SSE generation error: {obj['error']}")
             if "usage" in obj and obj["usage"]:
                 usage_completion = obj["usage"].get("completion_tokens", usage_completion)
                 usage_prompt = obj["usage"].get("prompt_tokens", usage_prompt)
             choices = obj.get("choices") or []
             if not choices:
                 continue
+            if choices[0].get("finish_reason"):
+                finish = choices[0]["finish_reason"]
             delta = choices[0].get("delta") or {}
             rc = delta.get("reasoning_content") or ""
             ct = delta.get("content") or ""
@@ -397,6 +405,11 @@ def run_chat_stream(
                     content_parts.append(ct)
 
     t_end = time.perf_counter()
+    if require_full_length and not (
+        done and finish == "length" and usage_completion == max_tokens and t_first is not None
+    ):
+        raise ValueError(f"Incomplete SSE generation: done={done}, finish={finish}, "
+                         f"reported tokens={usage_completion}/{max_tokens}")
     if t_first is None:
         t_first = t_end
 
@@ -435,7 +448,7 @@ def run_chat_stream(
         "prompt_tokens": usage_prompt,
         "completion_tokens": comp_tokens,
         "ttft_ms": round(ttft_ms, 2),
-        "tok_s": round(tok_s, 2),
+        "tok_s": tok_s if require_full_length else round(tok_s, 2),
         "mean_tpot_ms": round(mean_tpot_ms, 2),
         "median_tpot_ms": round(median_tpot_ms, 2),
         "content": full_content,
