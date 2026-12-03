@@ -7,15 +7,21 @@ in the manifest. Example (a host with working NVIDIA CDI):
     REV=f0b7c9e722f5565102fff8481c99e4d86ae099c7
     OUT=/tmp/opencode/qwen35-oracle
     IMAGE=docker.io/vllm/vllm-openai@sha256:c2914767605584b6d8f45686b82de173ecc99e781897aa3d0a66dacd72c51ae1
+    # To reproduce the frozen capture on a fresh machine, restore its tuning JSONs.
+    mkdir -p "$OUT/cache"
+    tar -C "$OUT/cache" -xzf "$OUT/tuning-json.tar.gz"
     flock /tmp/bare-gpu.lock podman run --rm --network=none --device nvidia.com/gpu=all \\
       --shm-size=2g -v "$HUB:/hub:ro" -v "$PWD/scripts:/scripts:ro" -v "$OUT:/out" \\
-      -e XDG_CACHE_HOME=/out/cache -e OMP_NUM_THREADS=4 --entrypoint python3 "$IMAGE" \\
+      -e XDG_CACHE_HOME=/out/cache -e TRITON_CACHE_DIR=/out/cache/triton-locked \\
+      -e TRITON_CACHE_AUTOTUNING=1 -e OMP_NUM_THREADS=4 --entrypoint python3 "$IMAGE" \\
       /scripts/qwen35_reference.py /hub/models--unsloth--Qwen3.8-27B-NVFP4/snapshots/$REV /out/new
 
 The output directory must not exist. `.f32` files are raw row-major arrays:
 eight rows after the tokens at `positions`, with vocabulary columns for logits
 and 5120 columns for the post-residual hidden states. `teacher_ids[j]` is scored
 at `positions[j]` and consumed *after* that row has been saved.
+Keep the FlashInfer and Triton tuning JSONs with the oracle: a new timing
+search may choose different reduction kernels even on the same GPU.
 """
 import argparse
 import hashlib
