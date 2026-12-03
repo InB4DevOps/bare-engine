@@ -2399,3 +2399,118 @@ fn kbench_paged_attention_bitexact() {
     }
     println!("paged attention: {checked} cases, 0 differing bytes; paged KV write + row copy round trip identical");
 }
+
+#[test]
+#[ignore = "needs a GB10 GPU"]
+fn kbench_qwen35_projection() {
+    use bare_cuda::qwen35_kernels::{ProjectionOutput, ProjectionWeights, Qwen35Kernels};
+
+    fn upload(src: &[u8]) -> DeviceBuffer {
+        let buf = DeviceBuffer::alloc(src.len()).unwrap();
+        bare_cuda::copy_to_device_sync(buf.as_device_ptr(), src).unwrap();
+        buf
+    }
+
+    fn check_bytes(label: &str, got: &[u8], expected: &[u8]) {
+        assert_eq!(got.len(), expected.len());
+        if let Some(i) = got.iter().zip(expected).position(|(a, b)| a != b) {
+            panic!("{label}: byte {i}, got {:02x}, expected {:02x}", got[i], expected[i]);
+        }
+    }
+
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    let check = |label: &str, mut data: &[u8], packed: bool, logits: bool, swap: bool| {
+        let [m, n, k] = std::array::from_fn(|_| {
+            u32::from_le_bytes(data.split_off(..4).unwrap().try_into().unwrap()) as usize
+        });
+        let input_global = upload(data.split_off(..4).unwrap());
+        let weight_global = upload(data.split_off(..4).unwrap());
+        let input = data.split_off(..m * k * 2).unwrap();
+        let x = upload(input);
+        let row_bytes = if packed { k / 2 } else { k };
+        let weight_bytes = data.split_off(..n * row_bytes).unwrap();
+        let w = if swap {
+            upload(&weight_bytes.iter().map(|b| b.rotate_left(4)).collect::<Vec<_>>())
+        } else {
+            upload(weight_bytes)
+        };
+        let scales = upload(data.split_off(..n * if packed { k / 16 } else { 2 }).unwrap());
+        let weights = if packed {
+            ProjectionWeights::Nvfp4 {
+                packed: w.as_device_ptr(),
+                block_scale: scales.as_device_ptr(),
+                input_global_scale: input_global.as_device_ptr(),
+                weight_global_scale: weight_global.as_device_ptr(),
+            }
+        } else {
+            ProjectionWeights::Fp8 { weight: w.as_device_ptr(), channel_scale: scales.as_device_ptr() }
+        };
+        let scale_bytes = if packed { k / 16 } else { 4 };
+        let aq = data.split_off(..m * row_bytes).unwrap();
+        let a_scales = data.split_off(..m * scale_bytes).unwrap();
+        let batch = data.split_off(..m * n * 2).unwrap();
+        let single = data.split_off(..n * 2).unwrap();
+        assert!(data.is_empty());
+        for (rows, expected) in [(1, single), (m, batch)] {
+            let scratch = DeviceBuffer::alloc_managed(weights.scratch_bytes(rows as u32, k as u32)).unwrap();
+            let out = DeviceBuffer::alloc_managed(rows * n * if logits { 4 } else { 2 }).unwrap();
+            let output = if logits {
+                ProjectionOutput::LogitsF32(out.as_device_ptr())
+            } else {
+                ProjectionOutput::Bf16(out.as_device_ptr())
+            };
+            unsafe {
+                kernels.project(&stream, x.as_device_ptr(), weights, rows as u32, k as u32,
+                                n as u32, scratch.as_device_ptr(), output).unwrap();
+            }
+            stream.synchronize().unwrap();
+            let scratch = unsafe { scratch.as_host_slice::<u8>() };
+            let (q, s) = scratch.split_at(rows * row_bytes);
+            check_bytes(&format!("{label} m={rows} activation scales"), s, &a_scales[..rows * scale_bytes]);
+            check_bytes(&format!("{label} m={rows} packed activations"), q, &aq[..q.len()]);
+            let got = unsafe { out.as_host_slice::<u8>() };
+            if logits {
+                let expected_f32: Vec<_> = expected.as_chunks::<2>().0.iter()
+                    .flat_map(|b| [0, 0, b[0], b[1]]).collect();
+                check_bytes(label, got, &expected_f32);
+            } else if swap {
+                assert_ne!(got, expected, "fixture did not detect swapped nibbles");
+            } else {
+                check_bytes(label, got, expected);
+            }
+        }
+        println!("{label}: m=1,{m}, n={n}, k={k}");
+        // A caller can select its chunk independently of context. CUDA grid.y's
+        // 65535-block limit must not be a token limit. Reuse the oracle's
+        // first token/channel and check every row, including the final tile.
+        if label == "NVFP4" {
+            let rows = 65_537;
+            let x = upload(&input[..k * 2].repeat(rows));
+            let scratch = DeviceBuffer::alloc(weights.scratch_bytes(rows as u32, k as u32)).unwrap();
+            let out = DeviceBuffer::alloc_managed(2 * rows).unwrap();
+            unsafe {
+                kernels.project(&stream, x.as_device_ptr(), weights, rows as u32, k as u32,
+                                1, scratch.as_device_ptr(), ProjectionOutput::Bf16(out.as_device_ptr())).unwrap();
+            }
+            stream.synchronize().unwrap();
+            check_bytes("tall partial NVFP4 tile", unsafe { out.as_host_slice() }, &single[..2].repeat(rows));
+        }
+    };
+    let nvfp4 = include_bytes!("fixtures/qwen35/nvfp4.bin");
+    let fp8 = include_bytes!("fixtures/qwen35/fp8.bin");
+    check("NVFP4", nvfp4, true, false, false);
+    check("NVFP4 swapped nibbles (negative control)", nvfp4, true, false, true);
+    check("FP8", fp8, false, false, false);
+    check("FP8 logits", fp8, false, true, false);
+    if let Some(dir) = std::env::var_os("BARE_QWEN35_PROJECTIONS") {
+        for (name, packed, logits) in [
+            ("lower-mlp", true, false), ("upper-mlp", false, false), ("lm-head", false, true)
+        ] {
+            let bytes = std::fs::read(std::path::Path::new(&dir).join(format!("{name}.bin"))).unwrap();
+            check(name, &bytes, packed, logits, false);
+        }
+    }
+}

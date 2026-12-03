@@ -60,6 +60,7 @@ fn compile_kernel(nvcc: &Path, src_rel: &str, cubin_name: &str, out_dir: &Path) 
 fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=BARE_CUDA_STUBS");
+    println!("cargo:rerun-if-changed=kernels/nvfp4_mma.cuh");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let nvcc = find_nvcc();
@@ -69,6 +70,7 @@ fn main() {
     compile_kernel(&nvcc, "kernels/fp8_dense.cu", "fp8_dense.cubin", &out_dir);
     compile_kernel(&nvcc, "kernels/prefill_mma.cu", "prefill_mma.cubin", &out_dir);
     compile_kernel(&nvcc, "kernels/qwen.cu", "qwen.cubin", &out_dir);
+    compile_kernel(&nvcc, "kernels/qwen35.cu", "qwen35.cubin", &out_dir);
     compile_kernel(&nvcc, "kernels/dspark.cu", "dspark.cubin", &out_dir);
     compile_kernel(&nvcc, "kernels/dflash2.cu", "dflash2.cubin", &out_dir);
     compile_kernel(&nvcc, "kernels/vision.cu", "vision.cubin", &out_dir);
