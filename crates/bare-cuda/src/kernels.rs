@@ -319,6 +319,7 @@ pub struct InklingKernels {
     conv_commit_lanes: *mut c_void,
     accept_greedy_chain: *mut c_void,
     conv_commit_dev: *mut c_void,
+    conv_commit_slot: *mut c_void,
     tree_commit_compact_dev: *mut c_void,
     moe_route_topk8_batch: *mut c_void,
     moe_nvfp4_w13_swiglu_batch: *mut c_void,
@@ -653,6 +654,7 @@ impl InklingKernels {
             conv_commit_lanes: get("conv_commit_lanes")?,
             accept_greedy_chain: get("accept_greedy_chain_i32")?,
             conv_commit_dev: get("conv_commit_dev")?,
+            conv_commit_slot: get("conv_commit_slot")?,
             tree_commit_compact_dev: get("tree_commit_compact_dev")?,
             moe_route_topk8_batch: get("moe_route_topk8_batch_f32")?,
             moe_nvfp4_w13_swiglu_batch: get("moe_nvfp4_w13_swiglu_batch_bf16")?,
@@ -2350,6 +2352,12 @@ impl InklingKernels {
         }
         let mut p = [&mut table as *mut _ as *mut c_void, &mut state as *mut _ as *mut c_void];
         launch_raw(self.conv_commit_dev, (n_entries, 1, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    /// Restore each entry in the conv commit table from the same host-selected save slot.
+    pub fn conv_commit_slot(&self, stream: &CudaStream, mut table: u64, n_entries: u32, mut slot: i32) -> Result<(), CudaError> {
+        let mut p = [&mut table as *mut _ as *mut c_void, &mut slot as *mut _ as *mut c_void];
+        launch_raw(self.conv_commit_slot, (n_entries, 1, 1), (256, 1, 1), stream, &mut p)
     }
 
     /// Tree-commit compaction (KV rows of `n_layers` layers in a `KvPtrs` table and taps

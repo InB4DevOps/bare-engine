@@ -5962,11 +5962,17 @@ struct ConvCommitEntry {
     int pad;
 };
 
-extern "C" __global__ void conv_commit_dev(const ConvCommitEntry* __restrict__ table, const int* __restrict__ state) {
-    ConvCommitEntry e = table[blockIdx.x];
-    int slot = state[ACC_PATH + state[ACC_N_COMMIT] - 1];
+__device__ __forceinline__ void restore_conv_slot(ConvCommitEntry e, int slot) {
     const uint4* src = e.saved + (size_t)slot * e.vecs;
     for (int i = threadIdx.x; i < e.vecs; i += blockDim.x) e.cache[i] = src[i];
+}
+
+extern "C" __global__ void conv_commit_dev(const ConvCommitEntry* __restrict__ table, const int* __restrict__ state) {
+    restore_conv_slot(table[blockIdx.x], state[ACC_PATH + state[ACC_N_COMMIT] - 1]);
+}
+
+extern "C" __global__ void conv_commit_slot(const ConvCommitEntry* __restrict__ table, int slot) {
+    restore_conv_slot(table[blockIdx.x], slot);
 }
 
 // Tree commit compaction driven by the accepted path in `state` (no-op for a straight

@@ -3951,7 +3951,7 @@ impl InklingEngine {
             // Convolution kernels dispatch on the actual row count. A short final
             // chunk uses verify save slots even when submitted through prefill_batch.
             if chunk.len() <= MAX_VERIFY_B {
-                self.commit_verified(chunk.len())?;
+                self.commit_prefill_chunk(chunk.len())?;
             } else {
                 // Batched prefill updated the conv states in place.
                 self.pos += chunk.len();
@@ -4112,6 +4112,24 @@ impl InklingEngine {
         self.pos += n;
         self.resident_tokens.extend_from_slice(&committed);
         Ok(AcceptOutcome { path, emitted, hit_stop: st[ACC_HIT_STOP] != 0, taps: self.taps_bf16 })
+    }
+
+    /// All prefill rows are committed: the slot is known without running acceptance.
+    fn commit_prefill_chunk(&mut self, rows: usize) -> Result<(), String> {
+        debug_assert!((1..=MAX_VERIFY_B).contains(&rows));
+        let tc = &self.cfg.text_config;
+        // The commit table counts whole 16-byte vectors of bf16. Use the original
+        // element-counted copies if either history has a partial vector.
+        if !tc.hidden_size.is_multiple_of(8) || !(tc.num_key_value_heads * tc.head_dim).is_multiple_of(8) {
+            return self.commit_verified(rows);
+        }
+        self.last_tree_parents.clear();
+        self.kernels
+            .conv_commit_slot(&self.stream, self.conv_commit_table.as_device_ptr(), 4 * self.k_caches.len() as u32, (rows - 1) as i32)
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        self.pos += rows;
+        Ok(())
     }
 
     pub fn commit_verified(&mut self, accepted_len: usize) -> Result<(), String> {
