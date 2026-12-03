@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Compare two bare binaries' single-stream decode rates on the same long copy task."""
+"""Compare two bare binaries' single-stream decode rates on the same workload."""
 
 import argparse
 import contextlib
 import json
+import re
 import socket
 import statistics
 import subprocess
@@ -49,13 +50,30 @@ def main():
     parser.add_argument("candidate")
     parser.add_argument("model")
     parser.add_argument("--drafter", default="dflash2")
-    parser.add_argument("--tokens", type=int, default=16384)
+    parser.add_argument("--workload", choices=["copy", "bounded-json"], default="copy")
+    parser.add_argument("--tokens", type=int)
     parser.add_argument("--pairs", type=int, default=4)
     args = parser.parse_args()
+    if args.tokens is None:
+        args.tokens = 128 if args.workload == "bounded-json" else 16384
     if not 2 <= args.tokens <= 24000 or args.pairs < 2:
         parser.error("use 2..24000 tokens and at least two pairs")
-    prompt = ("Copy the following text verbatim, in its entirety, with no commentary:\n\n"
-              + "The quick brown fox jumps over the lazy dog.\n" * (args.tokens // 8 + 16))
+    temperature = 0
+    response_format = None
+    if args.workload == "bounded-json":
+        if args.tokens < 16:
+            parser.error("bounded-json requires at least 16 tokens to reach the description")
+        prompt = "Write a detailed field guide to the plants of the Pacific Northwest in the description field."
+        temperature = 0.7
+        # Keep a length-capped run inside the value string (rather than at EOS).
+        schema = {"type": "object", "required": ["description"], "additionalProperties": False,
+                  "properties": {"description": {"type": "string", "minLength": 16 * args.tokens,
+                                                 "maxLength": 32 * args.tokens}}}
+        response_format = {"type": "json_schema", "json_schema": {"name": "guide", "strict": True,
+                                                                  "schema": schema}}
+    else:
+        prompt = ("Copy the following text verbatim, in its entirety, with no commentary:\n\n"
+                  + "The quick brown fox jumps over the lazy dog.\n" * (args.tokens // 8 + 16))
     messages = [{"role": "user", "content": prompt}]
     reference = None
     deltas = []
@@ -66,10 +84,13 @@ def main():
         rates = {}
         for arm, binary in order:
             with serve(binary, args) as url:
-                run_chat_stream(url, "bare", None, messages, 128, 0, require_full_length=True)
-                run = run_chat_stream(url, "bare", None, messages, args.tokens, 0,
-                                      require_full_length=True)
-            run.pop("content")
+                options = dict(require_full_length=True, response_format=response_format)
+                warmup = 16 if args.workload == "bounded-json" else 128
+                run_chat_stream(url, "bare", None, messages, warmup, temperature, **options)
+                run = run_chat_stream(url, "bare", None, messages, args.tokens, temperature, **options)
+            content = run.pop("content")
+            if args.workload == "bounded-json" and not re.match(r'\s*\{\s*"description"\s*:\s*"[^"]', content):
+                raise ValueError(f"{arm} did not stream a nonempty description")
             run.pop("reasoning")
             print(json.dumps(dict(pair=pair + 1, arm=arm, **run)), flush=True)
             if run["completion_tokens"] != args.tokens:
