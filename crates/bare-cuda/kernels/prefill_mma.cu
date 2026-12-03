@@ -961,7 +961,7 @@ __device__ __forceinline__ void p2_ldsm_x4_trans(uint32_t (&r)[4], uint32_t addr
                  : "r"(addr));
 }
 
-template <bool RELPROJ, bool OUT_BF16 = false>
+template <bool RELPROJ, bool OUT_BF16 = false, bool GATED = false>
 __device__ __forceinline__ void attention_prefill_mma_impl(
     const uint16_t* __restrict__ q,         // [m][num_q_heads][128]
     const uint16_t* __restrict__ k_cache,   // [kv_cap][num_kv_heads * 128]
@@ -978,7 +978,9 @@ __device__ __forceinline__ void attention_prefill_mma_impl(
     int kv_cap,
     float attn_scale,
     float* __restrict__ out_f32,            // [m][num_q_heads][128]
-    float* __restrict__ lse_f32             // [m][num_q_heads]
+    float* __restrict__ lse_f32,            // [m][num_q_heads], unused for GATED
+    const uint16_t* __restrict__ gate = nullptr,
+    const uint16_t* __restrict__ sinks = nullptr
 ) {
     extern __shared__ __align__(128) uint8_t pa_smem[];
     uint16_t* Ks = reinterpret_cast<uint16_t*>(pa_smem);
@@ -1243,9 +1245,23 @@ __device__ __forceinline__ void attention_prefill_mma_impl(
         if (!live[row]) continue;
         float inv = lrow[row] > 0.0f ? 1.0f / lrow[row] : 0.0f;
         size_t obase = ((size_t)tr[row] * num_q_heads + h) * 128;
+        float sink_scale = 0.0f;
+        if constexpr (GATED) {
+            if (tq == 0) {
+                float lse = lrow[row] > 0.0f ? mrow[row] + logf(lrow[row]) : -1e30f;
+                sink_scale = sigmoidf(lse - bf16_to_f32(sinks[obase / 128]));
+            }
+            // Only live rows participate; each is owned by four consecutive lanes.
+            sink_scale = __shfl_sync(0xfu << (lane & ~3), sink_scale, 0, 4);
+        }
         #pragma unroll
         for (int dn = 0; dn < 16; ++dn) {
             float2 v = make_float2(o[dn][2 * row] * inv, o[dn][2 * row + 1] * inv);
+            if constexpr (GATED) {
+                uint32_t g = *reinterpret_cast<const uint32_t*>(gate + obase + dn * 8 + tq * 2);
+                v.x = v.x * sigmoidf(bf16_to_f32((uint16_t)g)) * sink_scale;
+                v.y = v.y * sigmoidf(bf16_to_f32((uint16_t)(g >> 16))) * sink_scale;
+            }
             if constexpr (OUT_BF16) {
                 // out_f32 carries a BF16 [m][heads][128] buffer: f32_to_bf16 of the F32 output.
                 uint32_t packed = (uint32_t)f32_to_bf16(v.x) | ((uint32_t)f32_to_bf16(v.y) << 16);
@@ -1254,7 +1270,7 @@ __device__ __forceinline__ void attention_prefill_mma_impl(
                 *reinterpret_cast<float2*>(out_f32 + obase + dn * 8 + tq * 2) = v;
             }
         }
-        if (tq == 0) {
+        if (!GATED && tq == 0) {
             lse_f32[(size_t)tr[row] * num_q_heads + h] = lrow[row] > 0.0f ? mrow[row] + logf(lrow[row]) : -1e30f;
         }
     }
@@ -1327,6 +1343,20 @@ extern "C" __global__ void __launch_bounds__(128, 2) attention_prefill_mma_relpr
     attention_prefill_mma_impl<true>(q, k_cache, v_cache, nullptr, rel_r, rel_proj, base_pos_ptr, m_tokens,
                                      num_q_heads, num_kv_heads, rel_extent, window_size, kv_cap, attn_scale,
                                      out_f32, lse_f32);
+}
+
+// Default text prefill only consumes the gated BF16 result.
+extern "C" __global__ void __launch_bounds__(128, 2) attention_prefill_mma_relproj_gate_bf16(
+    const uint16_t* __restrict__ q, const uint16_t* __restrict__ k_cache,
+    const uint16_t* __restrict__ v_cache, const uint16_t* __restrict__ rel_r,
+    const uint16_t* __restrict__ rel_proj, const int* __restrict__ base_pos_ptr,
+    int m_tokens, int num_q_heads, int num_kv_heads, int rel_extent, int window_size, int kv_cap,
+    float attn_scale, const uint16_t* __restrict__ gate, const uint16_t* __restrict__ sinks,
+    uint16_t* __restrict__ out_bf16
+) {
+    attention_prefill_mma_impl<true, true, true>(q, k_cache, v_cache, nullptr, rel_r, rel_proj,
+        base_pos_ptr, m_tokens, num_q_heads, num_kv_heads, rel_extent, window_size, kv_cap,
+        attn_scale, reinterpret_cast<float*>(out_bf16), nullptr, gate, sinks);
 }
 
 __constant__ int pa_launch_cfg[2] = {128, PA_SMEM_BYTES};

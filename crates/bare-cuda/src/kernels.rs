@@ -350,6 +350,7 @@ pub struct InklingKernels {
     moe_mxfp8_w2_mma: *mut c_void,
     attention_prefill_mma: *mut c_void,
     attention_prefill_mma_relproj: *mut c_void,
+    attention_prefill_mma_relproj_gate: *mut c_void,
     attention_prefill_mma_bf16: *mut c_void,
     attn_res_prefill: *mut c_void,
     controller_mix_apply_prefill: *mut c_void,
@@ -562,7 +563,8 @@ impl InklingKernels {
         for name in ["linear_bf16_mma_prefill_bf16", "linear_bf16_mma_prefill_f32"] {
             set_max_dyn_smem(get_mma(name)?, PM_LIN_SMEM, "linear_bf16_mma_prefill")?;
         }
-        for name in ["attention_prefill_mma_f32", "attention_prefill_mma_relproj_f32", "attention_prefill_mma_bf16"] {
+        for name in ["attention_prefill_mma_f32", "attention_prefill_mma_relproj_f32", "attention_prefill_mma_bf16",
+            "attention_prefill_mma_relproj_gate_bf16"] {
             set_max_dyn_smem(get_mma(name)?, PM_ATTN_SMEM, "attention_prefill_mma")?;
         }
         for name in ["moe_mxfp8_w13_mma", "moe_mxfp8_w2_mma"] {
@@ -682,6 +684,7 @@ impl InklingKernels {
             moe_mxfp8_w2_mma: get_mma("moe_mxfp8_w2_mma")?,
             attention_prefill_mma: get_mma("attention_prefill_mma_f32")?,
             attention_prefill_mma_relproj: get_mma("attention_prefill_mma_relproj_f32")?,
+            attention_prefill_mma_relproj_gate: get_mma("attention_prefill_mma_relproj_gate_bf16")?,
             attention_prefill_mma_bf16: get_mma("attention_prefill_mma_bf16")?,
             attn_res_prefill: get_mma("attn_res_prefill_f32")?,
             controller_mix_apply_prefill: get_mma("controller_mix_apply_prefill_f32")?,
@@ -3468,6 +3471,57 @@ impl InklingKernels {
         ];
         let grid = ((m_tokens.max(1) as u32).div_ceil(64), num_q_heads as u32, 1);
         launch_raw_smem(self.attention_prefill_mma_relproj, grid, (128, 1, 1), PM_ATTN_SMEM as u32, stream, &mut p)
+    }
+
+    /// `attention_prefill_mma_relproj` followed by `gate_sink_batch`, without the F32 intermediates.
+    pub fn attention_prefill_mma_relproj_gate(
+        &self,
+        stream: &CudaStream,
+        mut m_tokens: i32,
+        mut q: u64,
+        mut k_cache: u64,
+        mut v_cache: u64,
+        mut rel_r: u64,
+        mut rel_proj: u64,
+        mut base_pos_ptr: u64,
+        mut num_q_heads: i32,
+        mut num_kv_heads: i32,
+        mut rel_extent: i32,
+        mut window_size: i32,
+        mut kv_cap: i32,
+        mut attn_scale: f32,
+        mut gate: u64,
+        mut sinks: u64,
+        mut out_bf16: u64,
+    ) -> Result<(), CudaError> {
+        if rel_extent % 8 != 0 {
+            return Err(CudaError {
+                code: -1,
+                name: String::from("SHAPE"),
+                message: format!("attention_prefill_mma_relproj_gate needs rel_extent % 8 == 0 (got {rel_extent})"),
+                op: "attention_prefill_mma_relproj_gate",
+            });
+        }
+        let mut p = [
+            &mut q as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut rel_r as *mut _ as *mut c_void,
+            &mut rel_proj as *mut _ as *mut c_void,
+            &mut base_pos_ptr as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut num_q_heads as *mut _ as *mut c_void,
+            &mut num_kv_heads as *mut _ as *mut c_void,
+            &mut rel_extent as *mut _ as *mut c_void,
+            &mut window_size as *mut _ as *mut c_void,
+            &mut kv_cap as *mut _ as *mut c_void,
+            &mut attn_scale as *mut _ as *mut c_void,
+            &mut gate as *mut _ as *mut c_void,
+            &mut sinks as *mut _ as *mut c_void,
+            &mut out_bf16 as *mut _ as *mut c_void,
+        ];
+        let grid = ((m_tokens.max(1) as u32).div_ceil(64), num_q_heads as u32, 1);
+        launch_raw_smem(self.attention_prefill_mma_relproj_gate, grid, (128, 1, 1), PM_ATTN_SMEM as u32, stream, &mut p)
     }
 
     /// Tensor-core NVFP4 dense GEMM for batched prefill (BF16 out, per-tensor global scale).

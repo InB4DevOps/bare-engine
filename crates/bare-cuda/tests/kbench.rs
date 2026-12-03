@@ -807,7 +807,21 @@ fn kbench_attention_relproj_prefill_accuracy() {
             rel as i32, window, kv_cap as i32, scale, d(&out_a), d(&lse_a)).unwrap();
         k.attention_prefill_mma_relproj(&s, m as i32, d(&q), d(&kc), d(&vc), d(&r), d(&proj), d(&pos), heads as i32,
             kv_heads as i32, rel as i32, window, kv_cap as i32, scale, d(&out_b), d(&lse_b)).unwrap();
+        let n = m * heads * 128;
+        let (mut gate, mut sinks) = (alloc(n * 2), alloc(m * heads * 2));
+        fill_bf16(&mut gate, n, 29);
+        fill_bf16(&mut sinks, m * heads, 31);
+        let (expected, fused) = (alloc(n * 2), alloc(n * 2));
+        k.gate_sink_batch(&s, d(&out_b), d(&gate), d(&lse_b), d(&sinks), m as i32,
+            heads as i32, 128, d(&expected)).unwrap();
+        k.attention_prefill_mma_relproj_gate(&s, m as i32, d(&q), d(&kc), d(&vc), d(&r), d(&proj), d(&pos),
+            heads as i32, kv_heads as i32, rel as i32, window, kv_cap as i32, scale, d(&gate), d(&sinks), d(&fused)).unwrap();
         s.synchronize().unwrap();
+        let mismatches = unsafe {
+            expected.as_host_slice::<u16>()[..n].iter().zip(&fused.as_host_slice::<u16>()[..n])
+                .filter(|(a, b)| a != b).count()
+        };
+        assert_eq!(mismatches, 0, "gated output: m={m} base={base} window={window}");
         let (oa, ob) = unsafe { (&out_a.as_host_slice::<f32>()[..m * heads * 128], &out_b.as_host_slice::<f32>()[..m * heads * 128]) };
         let (la, lb) = unsafe { (&lse_a.as_host_slice::<f32>()[..m * heads], &lse_b.as_host_slice::<f32>()[..m * heads]) };
         let (r_out, _) = rel_err(ob, oa);

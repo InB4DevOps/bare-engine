@@ -2688,7 +2688,7 @@ impl InklingEngine {
         // batches and batched prefill with identical per-row arithmetic.
         if fused_rel {
             self.kernels
-                .attention_prefill_mma_relproj(
+                .attention_prefill_mma_relproj_gate(
                     &self.stream,
                     m,
                     self.q_bf16,
@@ -2703,10 +2703,12 @@ impl InklingEngine {
                     window,
                     self.kv_caps[eff_id] as i32,
                     attn_scale,
-                    self.attn_out_f32,
-                    self.lse_f32,
+                    self.gate_bf16,
+                    self.sinks_bf16,
+                    self.gated_bf16,
                 )
                 .map_err(|e| e.to_string())?;
+            gated_fused = true;
         } else if mma_attn {
             self.kernels
                 .attention_prefill_mma(
