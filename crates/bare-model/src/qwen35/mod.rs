@@ -20,7 +20,10 @@ pub struct MemoryEstimate {
     pub recurrent_bytes: u64,
     pub conv_history_bytes: u64,
     pub scratch_bytes: u64,
+    /// Full FP32 score row written by the device head.
     pub logits_bytes: u64,
+    /// Persistent CPU copy exposed by `logits()`, charged to the GB10 shared budget.
+    pub host_logits_bytes: u64,
     pub alignment_bytes: u64,
     pub total_bytes: u64,
 }
@@ -62,7 +65,11 @@ impl Qwen35Binding<'_> {
             linear * (LINEAR_VALUE_HEADS * LINEAR_KEY_DIM * LINEAR_VALUE_DIM * 4) as u64;
         let conv_history_bytes = linear * (CONV_CHANNELS * (CONV_TAPS - 1) * 2) as u64;
         let logits_bytes = (VOCAB * 4) as u64;
-        let mut total_bytes = self.weight_arena;
+        let host_logits_bytes = logits_bytes;
+        let mut total_bytes = self
+            .weight_arena
+            .checked_add(host_logits_bytes)
+            .ok_or("total memory size overflow")?;
         let mut alignment_bytes = self.weight_arena - self.weight_payload;
         for bytes in [
             kv_bytes,
@@ -86,6 +93,7 @@ impl Qwen35Binding<'_> {
             scratch_bytes,
             logits_bytes,
             alignment_bytes,
+            host_logits_bytes,
             total_bytes,
         })
     }

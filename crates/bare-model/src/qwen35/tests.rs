@@ -487,6 +487,8 @@ fn context_budget_and_guard_boundary() {
     assert_eq!(m.conv_history_bytes, 48 * 10240 * 3 * 2);
     assert_eq!(m.scratch_bytes, b.estimate(64, 64).unwrap().scratch_bytes);
     assert_eq!(m.logits_bytes, 248320 * 4);
+    assert_eq!(m.host_logits_bytes, 993_280);
+    assert_eq!(m.total_bytes, 26_113_477_632);
     assert_eq!(m.alignment_bytes, 108_160);
     assert_eq!(
         m.total_bytes,
@@ -496,6 +498,7 @@ fn context_budget_and_guard_boundary() {
             + m.conv_history_bytes
             + m.scratch_bytes
             + m.logits_bytes
+            + m.host_logits_bytes
             + m.alignment_bytes
     );
     let err = b.estimate(usize::MAX, 1).unwrap_err();
@@ -604,7 +607,7 @@ fn pinned_text_binding() {
         21_646_480_768
     );
     let m = b.estimate(131072, 64).unwrap();
-    assert_eq!(m.total_bytes, 26_112_484_352);
+    assert_eq!(m.total_bytes, 26_113_477_632);
     let mut end = 0;
     for t in b.tensors() {
         assert!(

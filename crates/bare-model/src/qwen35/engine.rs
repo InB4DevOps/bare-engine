@@ -76,7 +76,7 @@ impl Qwen35Engine {
             histories: alloc(plan.conv_history_bytes)?,
             workspace: alloc(plan.scratch_bytes)?,
             scores: alloc(plan.logits_bytes)?,
-            logits: vec![0.; VOCAB],
+            logits: vec![0.; plan.host_logits_bytes as usize / size_of::<f32>()],
             position: 0,
             capacity: max_seq_len,
             valid: false,
