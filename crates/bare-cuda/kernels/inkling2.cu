@@ -3019,10 +3019,10 @@ __device__ __forceinline__ void moe_nvfp4_w13_prefill_core(
                 for (int j = 0; j < 8; ++j) {
                     float2 g2 = e2m1x2_to_f32x2(wgb_s[j]);
                     float2 u2 = e2m1x2_to_f32x2(wub_s[j]);
-                    wg_f[2 * j]     = g2.x * scale_g;
-                    wg_f[2 * j + 1] = g2.y * scale_g;
-                    wu_f[2 * j]     = u2.x * scale_u;
-                    wu_f[2 * j + 1] = u2.y * scale_u;
+                    wg_f[2 * j]     = g2.x;
+                    wg_f[2 * j + 1] = g2.y;
+                    wu_f[2 * j]     = u2.x;
+                    wu_f[2 * j + 1] = u2.y;
                 }
 
                 #pragma unroll
@@ -3042,8 +3042,9 @@ __device__ __forceinline__ void moe_nvfp4_w13_prefill_core(
                         pu += f0.x * wu_f[2 * q] + f0.y * wu_f[2 * q + 1]
                             + f1.x * wu_f[8 + 2 * q] + f1.y * wu_f[8 + 2 * q + 1];
                     }
-                    acc_g[c] += pg;
-                    acc_u[c] += pu;
+                    // Match verify: scale each 16-element dot, not each weight.
+                    acc_g[c] += pg * scale_g;
+                    acc_u[c] += pu * scale_u;
                 }
             }
         }
@@ -3475,16 +3476,13 @@ __device__ __forceinline__ void moe_nvfp4_w2_grouped_impl(
                     uint4 xv1 = load_xj<STAGE>(arow4[0], (base >> 3) + 1);
                     const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
                     const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
-                    // Must stay arithmetically identical to the cnt > 1 path below
-                    // (pre-scaled weights, same sum order): a token's MoE output must
-                    // not depend on whether another token in the verify block shares
-                    // its expert, or greedy output changes with the draft length K.
+                    // Match verify and the multi-slot path: scale after the dot.
                     float wf[16];
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         float2 f2 = e2m1x2_to_f32x2(wb_s[j]);
-                        wf[2 * j]     = f2.x * sc;
-                        wf[2 * j + 1] = f2.y * sc;
+                        wf[2 * j]     = f2.x;
+                        wf[2 * j + 1] = f2.y;
                     }
                     float p = 0.0f;
                     #pragma unroll
@@ -3494,7 +3492,7 @@ __device__ __forceinline__ void moe_nvfp4_w2_grouped_impl(
                         p += f0.x * wf[2 * q] + f0.y * wf[2 * q + 1]
                            + f1.x * wf[8 + 2 * q] + f1.y * wf[8 + 2 * q + 1];
                     }
-                    acc0 += p;
+                    acc0 += p * sc;
                 }
             }
             acc0 += __shfl_down_sync(0xFFFFFFFFu, acc0, 4);
@@ -3520,8 +3518,8 @@ __device__ __forceinline__ void moe_nvfp4_w2_grouped_impl(
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     float2 f2 = e2m1x2_to_f32x2(wb_s[j]);
-                    wf[2 * j]     = f2.x * sc;
-                    wf[2 * j + 1] = f2.y * sc;
+                    wf[2 * j]     = f2.x;
+                    wf[2 * j + 1] = f2.y;
                 }
 
                 for (int c = 0; c < cnt; ++c) {
@@ -3537,7 +3535,7 @@ __device__ __forceinline__ void moe_nvfp4_w2_grouped_impl(
                         p += f0.x * wf[2 * q] + f0.y * wf[2 * q + 1]
                            + f1.x * wf[8 + 2 * q] + f1.y * wf[8 + 2 * q + 1];
                     }
-                    acc[c] += p;
+                    acc[c] += p * sc;
                 }
             }
         }
