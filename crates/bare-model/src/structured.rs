@@ -27,7 +27,8 @@ pub enum Schema {
 #[derive(Debug)]
 pub struct Constraints {
     types: u8,
-    properties: BTreeMap<String, Schema>,
+    // Frozen at compilation in key order for exact and prefix lookup.
+    properties: Vec<(String, Schema)>,
     required: BTreeSet<String>,
     additional: Schema,
     items: Schema,
@@ -45,7 +46,7 @@ impl Default for Constraints {
     fn default() -> Self {
         Self {
             types: ALL,
-            properties: BTreeMap::new(),
+            properties: Vec::new(),
             required: BTreeSet::new(),
             additional: Schema::Any,
             items: Schema::Any,
@@ -116,12 +117,13 @@ impl Schema {
                 }
                 "properties" => {
                     for (name, schema) in value.as_object().ok_or("properties must be an object")? {
-                        rules.properties.insert(
+                        rules.properties.push((
                             name.clone(),
                             Self::compile_at(schema, depth + 1)
                                 .map_err(|e| format!("properties.{name}: {e}"))?,
-                        );
+                        ));
                     }
+                    rules.properties.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 }
                 "required" => {
                     for name in value.as_array().ok_or("required must be an array")? {
@@ -203,7 +205,7 @@ impl Schema {
             && rules
                 .required
                 .iter()
-                .any(|name| !rules.properties.contains_key(name))
+                .any(|name| rules.property_index(name).is_err())
         {
             return Err("required property is forbidden by additionalProperties".into());
         }
@@ -317,13 +319,25 @@ impl Schema {
                     Lex::String(s, true) if at + 1 == parser.frames.len() => Some(s),
                     _ => None,
                 };
-                !restricted
-                    || (prefix.is_none() && *phase != Phase::Key)
-                    || rules.properties.iter().any(|(name, s)| {
-                        prefix.is_none_or(|prefix| prefix.is_prefix_of(name))
-                            && !entries.contains_key(name)
-                            && !matches!(s, Self::Never)
-                    })
+                if !restricted || (prefix.is_none() && *phase != Phase::Key) {
+                    return true;
+                }
+                let available = |name: &String, s: &Schema| !matches!(s, Self::Never) && !entries.contains_key(name);
+                let Some(prefix) = prefix else {
+                    return rules.properties.iter().any(|(name, s)| available(name, s));
+                };
+                // In lexical order all names starting with the decoded text
+                // are contiguous. An unfinished scalar/escape further narrows
+                // that range but must not be used as literal key bytes.
+                let text = prefix.text.as_str();
+                let start = rules.properties.partition_point(|(name, _)| name.as_str() < text);
+                for (name, s) in &rules.properties[start..] {
+                    let Some(rest) = name.strip_prefix(text) else { break };
+                    if prefix.tail_matches(rest) && available(name, s) {
+                        return true;
+                    }
+                }
+                false
             }
             Some(Frame::Array { entries, checked, phase }) => {
                 if rules.types & ARRAY == 0 {
@@ -414,8 +428,15 @@ fn bounded_integer_prefix(text: &str, min: Option<f64>, max: Option<f64>) -> boo
 }
 
 impl Constraints {
+    fn property_index(&self, name: &str) -> Result<usize, usize> {
+        self.properties.binary_search_by(|(key, _)| key.as_str().cmp(name))
+    }
+
     fn property(&self, name: &str) -> &Schema {
-        self.properties.get(name).unwrap_or(&self.additional)
+        match self.property_index(name) {
+            Ok(i) => &self.properties[i].1,
+            Err(_) => &self.additional,
+        }
     }
 }
 
@@ -648,9 +669,10 @@ impl JsonString {
     }
 
     fn is_prefix_of(&self, target: &str) -> bool {
-        let Some(rest) = target.strip_prefix(self.text.as_str()) else {
-            return false;
-        };
+        target.strip_prefix(self.text.as_str()).is_some_and(|rest| self.tail_matches(rest))
+    }
+
+    fn tail_matches(&self, rest: &str) -> bool {
         if self.tail == StringTail::Normal {
             return true;
         }
@@ -1511,6 +1533,37 @@ mod tests {
         // middle item must not be hidden by a valid final item.
         assert!(parent.advance(b"2,0,1,").is_none());
         assert!(parent.advance(b"1]").unwrap().complete());
+    }
+
+    #[test]
+    fn restricted_key_search_matches_linear_scan_at_each_byte() {
+        let mut rule = json!({
+            "additionalProperties": false,
+            "properties":{"":true, "gone":true, "gone🦀":false, "gone🍌":true, "goneé":true, "z":true}
+        });
+        for i in 0..24 {
+            rule["properties"][format!("field_{i}")] = json!(true);
+        }
+        let schema = Schema::compile(&rule).unwrap();
+        let Schema::Constraints(rules) = &schema else { unreachable!() };
+        for key in ["", "gone", "gone🍌", "gone🦀", r"gone\uD83C\uDF4C",
+                    r"gone\uD83E\uDD80", r"gone\u00E9", r"gone\u0000", "goof", "a", "zz"] {
+            let mut state = feed(&schema, &[br#"{"gone":0,""#]).unwrap();
+            for byte in std::iter::once(None).chain(key.bytes().map(Some)) {
+                if let Some(byte) = byte {
+                    state.push(byte).unwrap();
+                }
+                let Lex::String(prefix, true) = &state.lex else { unreachable!() };
+                let allowed = rules.properties.iter().any(|(k, s)| {
+                    k != "gone" && !matches!(s, Schema::Never) && prefix.is_prefix_of(k)
+                });
+                assert_eq!(state.viable(), allowed, "key={key}, byte={byte:?}");
+            }
+        }
+        // The only name in this range is already present; unlike "gone",
+        // it has no unused extension that would keep the prefix viable.
+        let used = feed(&schema, &[br#"{"z":0,""#]).unwrap();
+        assert!(used.advance(b"z").is_none());
     }
 
     #[test]
