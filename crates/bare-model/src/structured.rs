@@ -1,5 +1,6 @@
 //! Incremental JSON grammar and token filtering for structured chat completions.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
@@ -323,14 +324,25 @@ impl Schema {
                             && !matches!(s, Self::Never)
                     })
             }
-            Some(Frame::Array { entries, phase }) => {
-                rules.types & ARRAY != 0
-                    && entries.iter().all(|value| rules.items.matches(value))
-                    && (!phase.expects_value()
-                        || rules.items.viable(parser, at + 1)
-                        || (*phase == Phase::First
-                            && parser.lex.is_idle()
-                            && at + 1 == parser.frames.len()))
+            Some(Frame::Array { entries, checked, phase }) => {
+                if rules.types & ARRAY == 0 {
+                    return false;
+                }
+                // Completed items are append-only. A speculative fork inherits
+                // its parent's prefix length but never advances the parent's cursor.
+                let item_schema = std::ptr::NonNull::from(&rules.items);
+                let start = checked.get()
+                    .filter(|(schema, _)| *schema == item_schema)
+                    .map_or(0, |(_, len)| len);
+                if !entries[start..].iter().all(|value| rules.items.matches(value)) {
+                    return false;
+                }
+                checked.set(Some((item_schema, entries.len())));
+                !phase.expects_value()
+                    || rules.items.viable(parser, at + 1)
+                    || (*phase == Phase::First
+                        && parser.lex.is_idle()
+                        && at + 1 == parser.frames.len())
             }
             None => match &parser.lex {
                 Lex::String(s, false) => {
@@ -447,6 +459,9 @@ enum Frame {
     },
     Array {
         entries: Rc<Vec<Value>>,
+        // Identity only (never dereferenced). JsonState borrows this immutable
+        // schema tree for the entire lifetime of all its frames and forks.
+        checked: Cell<Option<(std::ptr::NonNull<Schema>, usize)>>,
         phase: Phase,
     },
 }
@@ -743,7 +758,7 @@ impl<'a> JsonState<'a> {
                     _ => *phase != Phase::Key || entries.len() < want.len(),
                 }
             }
-            Some(Frame::Array { entries, phase }) => {
+            Some(Frame::Array { entries, phase, .. }) => {
                 let Some(want) = value.as_array() else {
                     return false;
                 };
@@ -889,6 +904,7 @@ impl<'a> JsonState<'a> {
             }),
             b'[' => self.frames.push(Frame::Array {
                 entries: Rc::default(),
+                checked: Cell::new(None),
                 phase: Phase::First,
             }),
             b'"' => self.lex = Lex::String(JsonString::new(), false),
@@ -922,7 +938,7 @@ impl<'a> JsonState<'a> {
                 Rc::make_mut(entries).insert(key.take().ok_or(())?, value);
                 *phase = Phase::After;
             }
-            Some(Frame::Array { entries, phase }) if *phase == Phase::Value => {
+            Some(Frame::Array { entries, phase, .. }) if *phase == Phase::Value => {
                 Rc::make_mut(entries).push(value);
                 *phase = Phase::After;
             }
@@ -1441,6 +1457,32 @@ mod tests {
         assert!(feed(&int, &[b"0"]).is_none());
         assert!(feed(&int, &[b"16"]).is_none());
         assert!(feed(&int, &[b"-"]).is_none());
+    }
+
+    #[test]
+    fn array_item_validation_is_local_to_each_fork_and_schema() {
+        let integers = Schema::compile(&json!({"items":{"type":"integer"}})).unwrap();
+        let parent = feed(&integers, &[b"[1,"]).unwrap();
+        assert!(parent.advance(b"2,").is_some());
+        assert!(parent.advance(b"false,").is_none());
+        assert!(parent.advance(b"").is_some());
+
+        let schema = Schema::compile(&json!({"type":"array","anyOf":[
+            {"items":{"type":"integer","minimum":1}},
+            {"items":{"type":"integer","maximum":1}}
+        ]})).unwrap();
+        let parent = feed(&schema, &[b"[1,1,"]).unwrap();
+        let high = parent.advance(b"2,").unwrap();
+        let low = parent.advance(b"0,").unwrap();
+
+        assert!(high.advance(b"3]").unwrap().complete());
+        assert!(low.advance(b"0]").unwrap().complete());
+        assert!(high.advance(b"0,").is_none());
+        assert!(low.advance(b"2,").is_none());
+        // Several complete items may arrive in the same token; an invalid
+        // middle item must not be hidden by a valid final item.
+        assert!(parent.advance(b"2,0,1,").is_none());
+        assert!(parent.advance(b"1]").unwrap().complete());
     }
 
     #[test]
