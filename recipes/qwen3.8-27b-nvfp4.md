@@ -53,7 +53,7 @@ Use `temperature: 0` for greedy HTTP requests. Sampled requests use ordinary
 target sampling. MTP and DFlash2 are mutually exclusive. When neither is
 selected, no speculative weights or rollback buffers are allocated.
 
-On GB10, the initial integrated CLI comparison matched `d0daada`'s entire
+On GB10, the integrated CLI comparison after the sliding-window correction matched `d0daada`'s entire
 greedy output in all 21 trials. The table gives median decode tokens/s from
 three fresh runs per mode, alternating execution order, with identical prompt
 IDs, a 256-token budget and MTP off. Loading, prefill and the first prediction
@@ -62,17 +62,17 @@ its first capture is included in decode time. Counts are per trial.
 
 | Prompt | Target only | DFlash2 | Speed ratio | Accepted / proposed |
 |---|---:|---:|---:|---:|
-| Rust (21 IDs) | 11.31 | 38.92 | 3.44× | 53 / 63 |
-| Prose (10 IDs) | 11.26 | 10.20 | 0.91× | 103 / 497 |
-| 128 IDs | 11.26 | 50.23 | 4.46× | 223 / 223 |
-| 512 IDs | 11.30 | 50.11 | 4.43× | 223 / 223 |
-| 1,024 IDs | 11.28 | 49.83 | 4.42× | 223 / 223 |
-| 2,048 IDs | 11.23 | 49.53 | 4.41× | 223 / 223 |
-| 4,096 IDs | 11.12 | 48.83 | 4.39× | 223 / 223 |
+| Rust (21 IDs) | 11.32 | 38.92 | 3.44× | 53 / 63 |
+| Prose (10 IDs) | 11.25 | 10.15 | 0.90× | 103 / 497 |
+| 128 IDs | 11.25 | 50.09 | 4.45× | 223 / 223 |
+| 512 IDs | 11.29 | 50.04 | 4.43× | 223 / 223 |
+| 1,024 IDs | 11.28 | 49.77 | 4.41× | 223 / 223 |
+| 2,048 IDs | 11.22 | 49.29 | 4.39× | 223 / 223 |
+| 4,096 IDs | 11.14 | 48.73 | 4.38× | 223 / 223 |
 
 The five length-scaling prompts generate repetitive continuations: all 223
 proposals were accepted for each. The prose prompt illustrates the cost of
-rejections: only 20.7% were accepted, and decode was 9.4% slower.
+rejections: only 20.7% were accepted, and decode was 9.7% slower.
 
 ## Accuracy against the checkpoint
 
