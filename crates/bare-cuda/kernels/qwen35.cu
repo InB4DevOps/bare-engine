@@ -61,7 +61,7 @@ extern "C" __global__ void qwen35_quant_nvfp4(
 // Each lane owns four matrix elements of a 16x8 output tile. Both native
 // instructions consume 32 packed bytes of each A/B row per K step (four
 // lane groups reading four bytes at a time in each 16-byte half).
-template<bool NVFP4, bool Interleaved = false>
+template<bool NVFP4, bool Interleaved = false, bool Paired = false>
 __device__ void projection(
     const uint32_t* aq, const uint32_t* w, const void* as, const void* ws,
     const float* input_global, const float* weight_global,
@@ -84,7 +84,17 @@ __device__ void projection(
     float acc[4] = {};
     for (uint32_t j = 0; j < words; j += 8) {
         constexpr size_t stride_b = Interleaved ? 8 : 1;
-        uint32_t b0 = b[j * stride_b], b1 = b[(j + 4) * stride_b];
+        uint32_t b0, b1;
+        if constexpr (Paired) {
+            size_t tile_offset = (size_t)(n0 / 128 * 128) * words;
+            const uint2* stripe = reinterpret_cast<const uint2*>(w + tile_offset + (size_t)j * 128);
+            uint2 pair = stripe[(n0 % 128) * 4 + lane];
+            b0 = pair.x;
+            b1 = pair.y;
+        } else {
+            b0 = b[j * stride_b];
+            b1 = b[(j + 4) * stride_b];
+        }
         uint32_t a[4] = {a0[j], a1[j], a0[j+4], a1[j+4]};
         if constexpr (NVFP4) {
             uint32_t ar = (sub & 1) ? row1 : row0;
@@ -157,6 +167,27 @@ extern "C" __global__ void qwen35_project_nvfp4_interleaved(
         projection<true, true>(aq, w, as, ws, input_global, weight_global, 1, k, n, out, wide);
     else
         projection<true, true>(aq, w, as, ws, input_global, weight_global, m, k, n, out, wide);
+}
+
+extern "C" __global__ void qwen35_project_fp8_paired(
+    const uint32_t* aq, const uint32_t* w, const float* as, const __nv_bfloat16* ws,
+    uint32_t m, uint32_t k, uint32_t n, void* out, int wide
+) {
+    if (m == 1)
+        projection<false, true, true>(aq, w, as, ws, nullptr, nullptr, 1, k, n, out, wide);
+    else
+        projection<false, true, true>(aq, w, as, ws, nullptr, nullptr, m, k, n, out, wide);
+}
+
+extern "C" __global__ void qwen35_project_nvfp4_paired(
+    const uint32_t* aq, const uint32_t* w, const uint8_t* as, const uint8_t* ws,
+    uint32_t m, uint32_t k, uint32_t n, void* out, int wide,
+    const float* input_global, const float* weight_global
+) {
+    if (m == 1)
+        projection<true, true, true>(aq, w, as, ws, input_global, weight_global, 1, k, n, out, wide);
+    else
+        projection<true, true, true>(aq, w, as, ws, input_global, weight_global, m, k, n, out, wide);
 }
 
 __device__ __forceinline__ float warp_sum(float x) {

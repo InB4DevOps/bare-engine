@@ -2532,6 +2532,61 @@ fn kbench_qwen35_projection() {
     };
     let nvfp4 = include_bytes!("fixtures/qwen35/nvfp4.bin");
     let fp8 = include_bytes!("fixtures/qwen35/fp8.bin");
+    // Both checked-in fixtures are narrower than a paired tile. Exercise two
+    // full tiles with distinct weights, using the checked row-major path as oracle.
+    for (packed, fixture) in [(true, nvfp4.as_slice()), (false, fp8.as_slice())] {
+        let n = 256usize;
+        let k = 128usize;
+        let m = 19usize;
+        let row_bytes = if packed { k / 2 } else { k };
+        let input = upload(&fixture[20..20 + m * k * 2]);
+        let ig = upload(&fixture[12..16]);
+        let wg = upload(&fixture[16..20]);
+        let scale_bytes = if packed { vec![0x38; n * k / 16] } else { [0x80, 0x3f].repeat(n) };
+        let scales = upload(&scale_bytes);
+        let mut rng = 42u32;
+        let logical: Vec<u8> = (0..n * row_bytes).map(|_| {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 24) as u8 & 0xbf // finite FP8 values
+        }).collect();
+        let row_major = upload(&logical);
+        let mut paired = Vec::with_capacity(logical.len());
+        for tile in logical.chunks_exact(128 * row_bytes) {
+            for col in (0..row_bytes).step_by(32) {
+                for row in tile.chunks_exact(row_bytes) {
+                    for lane in (0..16).step_by(4) {
+                        let at = col + lane;
+                        paired.extend_from_slice(&row[at..at + 4]);
+                        paired.extend_from_slice(&row[at + 16..at + 20]);
+                    }
+                }
+            }
+        }
+        let paired = upload(&paired);
+        for rows in [1, m as u32] {
+            for wide in [false, true] {
+                let run = |matrix: &DeviceBuffer, use_paired: bool| {
+                    let weights = if packed {
+                        ProjectionWeights::Nvfp4 { packed: matrix.as_device_ptr(), block_scale: scales.as_device_ptr(),
+                            input_global_scale: ig.as_device_ptr(), weight_global_scale: wg.as_device_ptr() }
+                    } else {
+                        ProjectionWeights::Fp8 { weight: matrix.as_device_ptr(), channel_scale: scales.as_device_ptr() }
+                    };
+                    let scratch = guarded(weights.scratch_bytes(rows, k as u32));
+                    let out = guarded(rows as usize * n * if wide {4} else {2});
+                    let ptr = out.as_device_ptr() + GUARD as u64;
+                    let output = if wide {ProjectionOutput::LogitsF32(ptr)} else {ProjectionOutput::Bf16(ptr)};
+                    let project = if use_paired {Qwen35Kernels::project_paired} else {Qwen35Kernels::project};
+                    unsafe { project(&kernels, &stream, input.as_device_ptr(), weights, rows, k as u32, n as u32,
+                                     scratch.as_device_ptr() + GUARD as u64, output).unwrap(); }
+                    stream.synchronize().unwrap();
+                    checked_payload("paired comparison scratch", &scratch);
+                    checked_payload("paired comparison output", &out).to_vec()
+                };
+                check_bytes("paired vs row-major", &run(&paired, true), &run(&row_major, false));
+            }
+        }
+    }
     for interleaved in [false, true] {
         check("NVFP4", nvfp4, true, false, false, interleaved);
         check("FP8", fp8, false, false, false, interleaved);

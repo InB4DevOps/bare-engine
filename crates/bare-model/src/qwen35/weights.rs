@@ -26,17 +26,21 @@ pub struct BoundTensor<'a> {
 }
 
 fn interleave_tiles(src: &[u8], row_bytes: usize, dst: &mut [u8]) {
-    // Each warp consumes a 16-byte stripe from each of eight output rows.
-    // Store these 128 bytes together; the values within each stripe are unchanged.
-    let tile_bytes = 8 * row_bytes;
+    // Each lane reads one word from each half of a 32-byte input stripe.
+    // Store its two words together, then advance through all 128 output rows.
+    let tile_bytes = 128 * row_bytes;
     for (rows, tile) in src
         .chunks_exact(tile_bytes)
         .zip(dst.chunks_exact_mut(tile_bytes))
     {
-        for (stripe, block) in tile.as_chunks_mut::<128>().0.iter_mut().enumerate() {
-            for (row, fragment) in block.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-                let at = row * row_bytes + stripe * 16;
-                fragment.copy_from_slice(&rows[at..at + 16]);
+        for (stripe, block) in tile.as_chunks_mut::<4096>().0.iter_mut().enumerate() {
+            for (row, fragment) in block.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                let start = row * row_bytes + stripe * 32;
+                for (lane, pair) in fragment.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let at = start + lane * 4;
+                    pair[..4].copy_from_slice(&rows[at..at + 4]);
+                    pair[4..].copy_from_slice(&rows[at + 16..at + 20]);
+                }
             }
         }
     }
@@ -66,18 +70,19 @@ impl BoundTensor<'_> {
 }
 #[test]
 fn projection_layout_preserves_fragment_bytes_across_tiles() {
-    let source: Vec<_> = (0..16 * 48).map(|i| (i % 251) as u8).collect();
+    let source: Vec<_> = (0..256 * 64).map(|i| (i % 251) as u8).collect();
     let mut result = vec![0; source.len()];
-    interleave_tiles(&source, 48, &mut result);
+    interleave_tiles(&source, 64, &mut result);
     check_interleaved(&result, &source);
 }
 
 #[cfg(test)]
 fn check_interleaved(bytes: &[u8], source: &[u8]) {
-    for row in 0..source.len() / 48 {
-        for col in 0..48 {
-            let offset = row / 8 * 384 + col / 16 * 128 + row % 8 * 16 + col % 16;
-            assert_eq!(bytes[offset], source[row * 48 + col]);
+    for row in 0..source.len() / 64 {
+        for col in 0..64 {
+            let pair = (row / 128 * 2 + col / 32) * 128 + row % 128;
+            let offset = pair * 32 + col % 16 / 4 * 8 + col % 32 / 16 * 4 + col % 4;
+            assert_eq!(bytes[offset], source[row * 64 + col]);
         }
     }
 }
@@ -89,11 +94,11 @@ fn projection_upload_respects_offset_and_final_short_slab() {
         copy_from_device_sync, copy_to_device_sync, CudaContext, CudaDevice, DeviceBuffer,
     };
     let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
-    let source: Vec<_> = (0..264 * 48).map(|i| (i % 251) as u8).collect();
+    let source: Vec<_> = (0..384 * 64).map(|i| (i % 251) as u8).collect();
     let meta = crate::TensorMeta {
         name: "projection".into(),
         dtype: DType::F8E4M3,
-        shape: vec![264, 48],
+        shape: vec![384, 64],
         data_offsets: (0, source.len()),
     };
     let tensor = BoundTensor {
@@ -103,10 +108,10 @@ fn projection_upload_respects_offset_and_final_short_slab() {
         },
         shard: 0,
         offset: 256,
-        projection_row_bytes: Some(48),
+        projection_row_bytes: Some(64),
     };
     // Allow room for a mistaken full second slab so its overwrite is detectable.
-    let mut result = vec![0xff; 256 + 512 * 48];
+    let mut result = vec![0xff; 256 + 512 * 64];
     let arena = DeviceBuffer::alloc(result.len()).unwrap();
     copy_to_device_sync(arena.as_device_ptr(), &result).unwrap();
     tensor
@@ -266,9 +271,10 @@ impl Binder<'_> {
         rows: usize,
         row_bytes: usize,
     ) -> Result<TensorId, String> {
-        if rows == 0 || !rows.is_multiple_of(8) || row_bytes == 0 || !row_bytes.is_multiple_of(16) {
+        if rows == 0 || !rows.is_multiple_of(128) || row_bytes == 0 || !row_bytes.is_multiple_of(32)
+        {
             return Err(format!(
-                "{name}: invalid eight-row projection tile for {rows} rows of {row_bytes} bytes"
+                "{name}: invalid paired projection tile for {rows} rows of {row_bytes} bytes"
             ));
         }
         let id = self.tensor(name, dtype, &[rows, row_bytes])?;

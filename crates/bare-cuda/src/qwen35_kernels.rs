@@ -103,11 +103,10 @@ pub struct DeltaState {
 pub struct Qwen35Kernels {
     _module: CudaModule,
     quant_fp8: CUfunction,
-    project_fp8: CUfunction,
-    project_fp8_interleaved: CUfunction,
+    row_major: ProjectionFunctions,
+    interleaved: ProjectionFunctions,
+    paired: ProjectionFunctions,
     quant_nvfp4: CUfunction,
-    project_nvfp4: CUfunction,
-    project_nvfp4_interleaved: CUfunction,
     prepare_qkv: CUfunction,
     attend: CUfunction,
     merge_gate: CUfunction,
@@ -118,6 +117,11 @@ pub struct Qwen35Kernels {
     hidden_norm: CUfunction,
     delta_ab: CUfunction,
     swiglu: CUfunction,
+}
+
+struct ProjectionFunctions {
+    fp8: CUfunction,
+    nvfp4: CUfunction,
 }
 
 // SAFETY: handles are immutable, owned by the retained module, and the driver
@@ -163,11 +167,19 @@ impl Qwen35Kernels {
         let get = |name| module.function(name).map(|f| f.raw());
         Ok(Self {
             quant_fp8: get("qwen35_quant_fp8")?,
-            project_fp8: get("qwen35_project_fp8")?,
-            project_fp8_interleaved: get("qwen35_project_fp8_interleaved")?,
+            row_major: ProjectionFunctions {
+                fp8: get("qwen35_project_fp8")?,
+                nvfp4: get("qwen35_project_nvfp4")?,
+            },
+            interleaved: ProjectionFunctions {
+                fp8: get("qwen35_project_fp8_interleaved")?,
+                nvfp4: get("qwen35_project_nvfp4_interleaved")?,
+            },
+            paired: ProjectionFunctions {
+                fp8: get("qwen35_project_fp8_paired")?,
+                nvfp4: get("qwen35_project_nvfp4_paired")?,
+            },
             quant_nvfp4: get("qwen35_quant_nvfp4")?,
-            project_nvfp4: get("qwen35_project_nvfp4")?,
-            project_nvfp4_interleaved: get("qwen35_project_nvfp4_interleaved")?,
             prepare_qkv: get("qwen35_prepare_qkv")?,
             attend: get("qwen35_attend")?,
             merge_gate: get("qwen35_merge_gate")?,
@@ -269,7 +281,19 @@ impl Qwen35Kernels {
         scratch: u64,
         output: ProjectionOutput,
     ) -> Result<(), CudaError> {
-        unsafe { self.project_layout(stream, x, weights, rows, k, n, scratch, output, false) }
+        unsafe {
+            self.project_layout(
+                stream,
+                x,
+                weights,
+                rows,
+                k,
+                n,
+                scratch,
+                output,
+                &self.row_major,
+            )
+        }
     }
 
     /// Like `project`, with the weight matrix reordered in groups of eight
@@ -293,7 +317,60 @@ impl Qwen35Kernels {
                 message:format!("interleaved projection requires complete eight-row tiles, got {n} output channels"),
                 op:"qwen35 projection" });
         }
-        unsafe { self.project_layout(stream, x, weights, rows, k, n, scratch, output, true) }
+        unsafe {
+            self.project_layout(
+                stream,
+                x,
+                weights,
+                rows,
+                k,
+                n,
+                scratch,
+                output,
+                &self.interleaved,
+            )
+        }
+    }
+
+    /// Project using 128-output-row tiles. Within each 32-byte input stripe,
+    /// each row holds four pairs of words from its first and second 16-byte halves.
+    /// # Safety
+    /// As for `project`, with an 8-byte aligned weight matrix in this paired layout.
+    /// All scales retain their original layout.
+    pub unsafe fn project_paired(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        weights: ProjectionWeights,
+        rows: u32,
+        k: u32,
+        n: u32,
+        scratch: u64,
+        output: ProjectionOutput,
+    ) -> Result<(), CudaError> {
+        if !n.is_multiple_of(128) {
+            return Err(CudaError {
+                code: 1,
+                name: "INVALID_SHAPE".into(),
+                message: format!(
+                    "paired projection requires complete 128-row tiles, got {n} output channels"
+                ),
+                op: "qwen35 projection",
+            });
+        }
+        unsafe {
+            self.project_layout(
+                stream,
+                x,
+                weights,
+                rows,
+                k,
+                n,
+                scratch,
+                output,
+                &self.paired,
+            )
+        }
     }
 
     unsafe fn project_layout(
@@ -306,7 +383,7 @@ impl Qwen35Kernels {
         n: u32,
         scratch: u64,
         output: ProjectionOutput,
-        interleaved: bool,
+        functions: &ProjectionFunctions,
     ) -> Result<(), CudaError> {
         let (out, wide) = match output {
             ProjectionOutput::Bf16(p) => (p, 0i32),
@@ -343,11 +420,7 @@ impl Qwen35Kernels {
                     args![x, scratch, scales, k],
                 )?;
                 launch(
-                    if interleaved {
-                        self.project_fp8_interleaved
-                    } else {
-                        self.project_fp8
-                    },
+                    functions.fp8,
                     grid,
                     128,
                     stream,
@@ -379,11 +452,7 @@ impl Qwen35Kernels {
                     args![x, scratch, scales, k, input_global_scale],
                 )?;
                 launch(
-                    if interleaved {
-                        self.project_nvfp4_interleaved
-                    } else {
-                        self.project_nvfp4
-                    },
+                    functions.nvfp4,
                     grid,
                     128,
                     stream,

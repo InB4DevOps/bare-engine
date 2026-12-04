@@ -433,7 +433,7 @@ impl<'a> Chunk<'a> {
         out: u64,
     ) -> Result<(), CudaError> {
         unsafe {
-            self.e.kernels.project_interleaved(
+            self.e.kernels.project_paired(
                 &self.e.stream,
                 x,
                 w.device(self.e),
@@ -580,7 +580,7 @@ impl<'a> Chunk<'a> {
     fn logits_from(&self, hidden: u64, out: u64) -> Result<(), CudaError> {
         let e = self.e;
         unsafe {
-            e.kernels.project_interleaved(
+            e.kernels.project_paired(
                 &e.stream,
                 hidden,
                 e.weights.lm_head.device(e),
