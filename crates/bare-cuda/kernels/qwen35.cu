@@ -694,6 +694,137 @@ extern "C" __global__ void qwen35_attend(const __nv_bfloat16* query, const __nv_
     }
 }
 
+__device__ __forceinline__ void attention_mma(float (&c)[4], uint32_t a0, uint32_t a1,
+                                              uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ uint32_t attention_pair(float x, float y) {
+    return __bfloat16_as_ushort(__float2bfloat16_rn(x)) |
+           (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(y))) << 16);
+}
+
+// Six query heads share each KV head. Flatten those heads and their token rows
+// into a 16-query MMA tile. Each warp computes eight scores for all 16 queries;
+// after the softmax it computes 32 output channels for those same queries.
+extern "C" __global__ void qwen35_attend_tile(const uint32_t *query, const __nv_fp8x2_e4m3 *keys,
+                                               const __nv_fp8_e4m3 *values, const __nv_bfloat16 *k_scale,
+                                               uint32_t position, uint32_t rows, float *partials) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, group = lane / 4, sub = lane % 4;
+    const int kv = blockIdx.y / 4, split = blockIdx.y % 4, base = blockIdx.x * 16;
+    const int last = rows * 6 - 1;
+    const int first = min(base + group, last), second = min(base + group + 8, last);
+    const int q0 = (first / 6 * 24 + kv * 6 + first % 6) * 128;
+    const int q1 = (second / 6 * 24 + kv * 6 + second % 6) * 128;
+    uint32_t q[16][4];
+#pragma unroll
+    for (int d = 0; d < 16; ++d) {
+        int col = 8 * d + sub;
+        q[d][0] = query[q0 + col]; q[d][1] = query[q1 + col];
+        q[d][2] = query[q0 + col + 4]; q[d][3] = query[q1 + col + 4];
+    }
+    __shared__ float scores[16][64], rescale[16], maxima[16], denominators[16];
+    __shared__ __nv_bfloat16 probabilities[16][64];
+    if (threadIdx.x < 16) {
+        maxima[threadIdx.x] = -INFINITY;
+        denominators[threadIdx.x] = 0.f;
+    }
+    const int min_visible = position + base / 6 + 1;
+    const int max_visible = position + min(base + 15, last) / 6 + 1;
+    const int begin = split * ((min_visible + 255) / 256) * 64;
+    const int end = min(max_visible, (split + 1) * ((max_visible + 255) / 256) * 64);
+    const float scale = float(*k_scale) * (1.f / 16);
+    // Keep eight independent accumulators as in the SIMT path. Summing
+    // all keys into a single running numerator changes strip rescaling.
+    float output[8][4][4] = {};
+    for (int stripe = begin; stripe < end; stripe += 64) {
+        const int key_row = stripe + warp * 8 + group;
+        const int safe_key = min(key_row, max_visible - 1);
+        const auto *key = keys + (size_t(safe_key) * 4 + kv) * 128 + sub;
+        float dot[4] = {};
+#pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            const float2 a = float2(key[d * 8]), b = float2(key[d * 8 + 4]);
+            float fragment[4] = {};
+            attention_mma(fragment, q[d][0], q[d][1], q[d][2], q[d][3],
+                          attention_pair(a.x, a.y), attention_pair(b.x, b.y));
+#pragma unroll
+            for (int j = 0; j < 4; ++j) dot[j] += fragment[j];
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = group + (j / 2) * 8, key_offset = warp * 8 + sub * 2 + j % 2;
+            const int visible = position + min(base + r, last) / 6 + 1;
+            const int span = ((visible + 255) / 256) * 64;
+            const int token = stripe + key_offset;
+            scores[r][key_offset] = token >= split * span && token < min(visible, (split + 1) * span)
+                                  ? dot[j] * scale : -INFINITY;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int r = warp + j * 8;
+            const float s0 = scores[r][lane], s1 = scores[r][lane + 32];
+            const float old_max = maxima[r];
+            float m = fmaxf(old_max, fmaxf(s0, s1));
+            for (int d = 16; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, d));
+            const float old = m == -INFINITY ? 1.f : __expf(old_max - m);
+            const auto p0 = __float2bfloat16_rn(s0 == -INFINITY ? 0.f : __expf(s0 - m));
+            const auto p1 = __float2bfloat16_rn(s1 == -INFINITY ? 0.f : __expf(s1 - m));
+            // P*V consumes each group of eight keys (i, i+8, ..., i+56)
+            // contiguously as the reduction axis of an m16n8k8 fragment.
+            const int off = (lane % 8) * 8 + lane / 8;
+            probabilities[r][off] = p0; probabilities[r][off + 4] = p1;
+            const float sum = warp_sum(float(p0) + float(p1));
+            if (lane == 0) {
+                maxima[r] = m; rescale[r] = old; denominators[r] = denominators[r] * old + sum;
+            }
+        }
+        __syncthreads();
+        const auto *p0 = reinterpret_cast<const uint32_t *>(probabilities[group]) + sub;
+        const auto *p1 = reinterpret_cast<const uint32_t *>(probabilities[group + 8]) + sub;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int t = stripe + i + sub * 16;
+            const auto* v0 = values + (size_t(min(t, max_visible - 1)) * 4 + kv) * 256;
+            const auto* v1 = values + (size_t(min(t + 8, max_visible - 1)) * 4 + kv) * 256;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int channel = warp * 32 + c * 8 + group;
+                const uint32_t v = attention_pair(float(v0[channel]), float(v1[channel]));
+                float tile[4] = {};
+                asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.bf16.bf16.f32 "
+                             "{%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+                             : "+f"(tile[0]), "+f"(tile[1]), "+f"(tile[2]), "+f"(tile[3])
+                             : "r"(p0[i * 4]), "r"(p1[i * 4]), "r"(v));
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    output[i][c][j] = output[i][c][j] * rescale[group + (j / 2) * 8] + tile[j];
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int r = group + (j / 2) * 8, index = base + r;
+        if (index > last) continue;
+        float *out = partials + ((size_t(index / 6) * 24 + kv * 6 + index % 6) * 4 + split) * 258;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            float num = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) num += output[i][c][j];
+            out[warp * 32 + c * 8 + sub * 2 + j % 2] = num;
+        }
+        if (warp == 0 && sub == 0 && j % 2 == 0) {
+            out[256] = maxima[r]; out[257] = denominators[r];
+        }
+    }
+}
+
 extern "C" __global__ void qwen35_merge_gate(
     const float* partials, uint32_t splits, const __nv_bfloat16* v_scale,
     const __nv_bfloat16* q_gate, __nv_bfloat16* out
