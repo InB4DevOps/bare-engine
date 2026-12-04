@@ -119,6 +119,7 @@ pub struct Qwen35Kernels {
     interleaved: ProjectionFunctions,
     paired: ProjectionFunctions,
     wide: ProjectionFunctions,
+    wide_tiled_scales: ProjectionFunctions,
     quant_fp8_vector: CUfunction,
     quant_nvfp4: CUfunction,
     prepare_qkv: CUfunction,
@@ -194,6 +195,10 @@ impl Qwen35Kernels {
             wide: ProjectionFunctions {
                 fp8: get("qwen35_project_fp8_wide")?,
                 nvfp4: get("qwen35_project_nvfp4_wide")?,
+            },
+            wide_tiled_scales: ProjectionFunctions {
+                fp8: get("qwen35_project_fp8_wide")?,
+                nvfp4: get("qwen35_project_nvfp4_tiled_scales")?,
             },
             paired: ProjectionFunctions {
                 fp8: get("qwen35_project_fp8_paired")?,
@@ -414,6 +419,54 @@ impl Qwen35Kernels {
         scratch: u64,
         output: ProjectionOutput,
     ) -> Result<(), CudaError> {
+        unsafe {
+            self.project_target_layout(stream, x, weights, rows, k, n, scratch, output, &self.wide)
+        }
+    }
+
+    /// Project using the engine's tiled weights and NVFP4 gate/up scale layout.
+    /// # Safety
+    /// As for `project_target`, except that for a `(512,128)` NVFP4 weight tile
+    /// the associated block scales must be 16-byte aligned, in `(512,16)` tiles
+    /// ordered by output tile, input stripe, then row within the tile.
+    pub unsafe fn project_target_tiled_scales(
+        &self,
+        stream: &CudaStream,
+        x: Option<u64>,
+        weights: ProjectionWeights,
+        rows: u32,
+        k: u32,
+        n: u32,
+        scratch: u64,
+        output: ProjectionOutput,
+    ) -> Result<(), CudaError> {
+        unsafe {
+            self.project_target_layout(
+                stream,
+                x,
+                weights,
+                rows,
+                k,
+                n,
+                scratch,
+                output,
+                &self.wide_tiled_scales,
+            )
+        }
+    }
+
+    unsafe fn project_target_layout(
+        &self,
+        stream: &CudaStream,
+        x: Option<u64>,
+        weights: ProjectionWeights,
+        rows: u32,
+        k: u32,
+        n: u32,
+        scratch: u64,
+        output: ProjectionOutput,
+        wide: &ProjectionFunctions,
+    ) -> Result<(), CudaError> {
         let fp8 = matches!(weights, ProjectionWeights::Fp8 { .. });
         let (_, stripe) = target_weight_tile(fp8, n as usize, if fp8 { k } else { k / 2 } as usize);
         if !n.is_multiple_of(128) {
@@ -424,11 +477,7 @@ impl Qwen35Kernels {
                 op: "qwen35 projection",
             });
         }
-        let funcs = if stripe == 32 {
-            &self.paired
-        } else {
-            &self.wide
-        };
+        let funcs = if stripe == 32 { &self.paired } else { wide };
         unsafe { self.project_layout(stream, x, weights, rows, k, n, scratch, output, funcs) }
     }
 

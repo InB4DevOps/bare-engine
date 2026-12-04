@@ -450,7 +450,7 @@ impl<'a> Chunk<'a> {
         out: u64,
     ) -> Result<(), CudaError> {
         unsafe {
-            self.e.kernels.project_target(
+            self.e.kernels.project_target_tiled_scales(
                 &self.e.stream,
                 x,
                 w.device(self.e),

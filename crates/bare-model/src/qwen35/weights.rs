@@ -21,8 +21,8 @@ pub struct BoundTensor<'a> {
     pub shard: usize,
     /// Byte offset in a single packed device arena, aligned for GPU kernels.
     pub offset: u64,
-    /// Byte width of a projection matrix row, if this matrix needs repacking.
-    pub(super) projection_row_bytes: Option<usize>,
+    /// (Output rows, stripe bytes) for matrices tiled during upload.
+    upload_tile: Option<(usize, usize)>,
 }
 
 fn interleave_tiles(
@@ -59,16 +59,12 @@ impl BoundTensor<'_> {
             bare_cuda::copy_to_device_sync(dst, bytes)
                 .map_err(|e| format!("uploading {}: {e}", self.view.meta.name))
         };
-        let Some(row_bytes) = self.projection_row_bytes else {
+        let Some((tile_rows, stripe_bytes)) = self.upload_tile else {
             return copy(dst, self.view.data);
         };
+        let row_bytes = self.view.meta.shape[1];
         // Reuse a bounded host slab. Every matrix and slab ends at a tile
         // boundary, including the last (possibly shorter) slab.
-        let (tile_rows, stripe_bytes) = bare_cuda::qwen35_kernels::target_weight_tile(
-            self.view.meta.dtype == DType::F8E4M3,
-            self.view.data.len() / row_bytes,
-            row_bytes,
-        );
         let slab_bytes = (tile_rows.max(256) * row_bytes).min(self.view.data.len());
         staging.resize(slab_bytes, 0);
         for (index, slab) in self.view.data.chunks(slab_bytes).enumerate() {
@@ -107,6 +103,23 @@ fn wide_projection_layout_groups_consecutive_mma_words() {
     }
 }
 
+#[test]
+fn nvfp4_gate_scales_group_sixteen_bytes_from_each_row() {
+    let rows = 1024;
+    let row_bytes = 320;
+    let source: Vec<u8> = (0..rows * row_bytes).map(|i| (i % 251) as u8).collect();
+    let mut result = vec![0; source.len()];
+    interleave_tiles(&source, row_bytes, &mut result, 512, 16);
+    // At upload, scales for each group of four MMAs must be a contiguous
+    // stripe of 512 row fragments, including stripes in the second tile.
+    for row in 0..rows {
+        for col in 0..row_bytes {
+            let at = (row / 512 * row_bytes + col / 16 * 16) * 512 + row % 512 * 16 + col % 16;
+            assert_eq!(result[at], source[row * row_bytes + col]);
+        }
+    }
+}
+
 #[cfg(test)]
 fn check_interleaved(bytes: &[u8], source: &[u8]) {
     for row in 0..source.len() / 64 {
@@ -139,7 +152,7 @@ fn projection_upload_respects_offset_and_final_short_slab() {
         },
         shard: 0,
         offset: 256,
-        projection_row_bytes: Some(64),
+        upload_tile: Some((128, 32)),
     };
     // Allow room for a mistaken full second slab so its overwrite is detectable.
     let mut result = vec![0xff; 256 + 512 * 64];
@@ -259,7 +272,7 @@ impl Binder<'_> {
             view,
             shard,
             offset: self.arena,
-            projection_row_bytes: None,
+            upload_tile: None,
         });
         self.payload = self
             .payload
@@ -311,23 +324,30 @@ impl Binder<'_> {
             ));
         }
         let id = self.tensor(name, dtype, &[rows, row_bytes])?;
-        self.tensors[id.index].projection_row_bytes = Some(row_bytes);
+        self.tensors[id.index].upload_tile = Some(bare_cuda::qwen35_kernels::target_weight_tile(
+            dtype == DType::F8E4M3,
+            rows,
+            row_bytes,
+        ));
         Ok(id)
     }
 
     fn packed(&mut self, p: &str, rows: usize, cols: usize) -> Result<Nvfp4, String> {
+        let packed =
+            self.projection_matrix(&format!("{p}.weight_packed"), DType::U8, rows, cols / 2)?;
+        let block_scale = self.tensor(
+            &format!("{p}.weight_scale"),
+            DType::F8E4M3,
+            &[rows, cols / 16],
+        )?;
+        // A 128-byte packed weight stripe has sixteen E4M3 block scales.
+        // Store those sixteen bytes together for each of the 512 output rows.
+        if self.tensors[packed.index].upload_tile == Some((512, 128)) {
+            self.tensors[block_scale.index].upload_tile = Some((512, 16));
+        }
         Ok(Nvfp4 {
-            packed: self.projection_matrix(
-                &format!("{p}.weight_packed"),
-                DType::U8,
-                rows,
-                cols / 2,
-            )?,
-            block_scale: self.tensor(
-                &format!("{p}.weight_scale"),
-                DType::F8E4M3,
-                &[rows, cols / 16],
-            )?,
+            packed,
+            block_scale,
             input_global_scale: self.scalar(&format!("{p}.input_global_scale"), DType::F32)?,
             weight_global_scale: self.scalar(&format!("{p}.weight_global_scale"), DType::F32)?,
         })

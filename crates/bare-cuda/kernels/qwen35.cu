@@ -91,7 +91,7 @@ extern "C" __global__ void qwen35_quant_nvfp4(
 // Each lane owns four matrix elements of a 16x8 output tile. Both native
 // instructions consume 32 packed bytes of each A/B row per K step (four
 // lane groups reading four bytes at a time in each 16-byte half).
-template <bool NVFP4, bool Interleaved = false, bool Paired = false, int Groups = 1>
+template <bool NVFP4, bool Interleaved = false, bool Paired = false, int Groups = 1, bool TiledScales = false>
 __device__ void projection(const uint32_t *aq, const uint32_t *w, const void *as, const void *ws,
                            const float *input_global, const float *weight_global, uint32_t m, uint32_t k,
                            uint32_t n, void *out, int wide) {
@@ -146,7 +146,16 @@ __device__ void projection(const uint32_t *aq, const uint32_t *w, const void *as
                 uint32_t ar = (sub & 1) ? row1 : row0;
                 size_t stride = k / 64; // four consecutive scale bytes per MMA
                 uint32_t sa = static_cast<const uint32_t *>(as)[ar * stride + j / 8];
-                uint32_t sb = static_cast<const uint32_t *>(ws)[col * stride + j / 8];
+                uint32_t sb;
+                if constexpr (TiledScales) {
+                    static_assert(Groups == 4);
+                    // Four consecutive MMAs share a 16-byte scale fragment.
+                    const auto *tile = static_cast<const uint32_t *>(ws) + size_t(n0 / 512 * 512) * stride;
+                    uint4 scales = reinterpret_cast<const uint4 *>(tile + size_t(chunk / 8) * 512)[col % 512];
+                    sb = i == 0 ? scales.x : i == 1 ? scales.y : i == 2 ? scales.z : scales.w;
+                } else {
+                    sb = static_cast<const uint32_t *>(ws)[col * stride + j / 8];
+                }
                 nq_mma_nvfp4(acc, a, b0, b1, sa, sb);
             } else {
                 asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
@@ -253,6 +262,15 @@ extern "C" __global__ void qwen35_project_nvfp4_wide(const uint32_t *aq, const u
         projection<true, true, true, 4>(aq, w, as, ws, input_global, weight_global, 1, k, n, out, wide);
     else
         projection<true, true, true, 4>(aq, w, as, ws, input_global, weight_global, m, k, n, out, wide);
+}
+
+extern "C" __global__ void qwen35_project_nvfp4_tiled_scales(
+    const uint32_t *aq, const uint32_t *w, const uint8_t *as, const uint8_t *ws, uint32_t m,
+    uint32_t k, uint32_t n, void *out, int wide, const float *input_global, const float *weight_global) {
+    if (m == 1)
+        projection<true, true, true, 4, true>(aq, w, as, ws, input_global, weight_global, 1, k, n, out, wide);
+    else
+        projection<true, true, true, 4, true>(aq, w, as, ws, input_global, weight_global, m, k, n, out, wide);
 }
 
 __device__ __forceinline__ float warp_sum(float x) {

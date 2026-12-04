@@ -167,11 +167,32 @@ for shape in ("rust", "prose", "32768", "65536", "131072"):
 The Qwen loader repacks FP8 and NVFP4 matrix bytes once at load time.
 The base layout pairs words in 128-row tiles with 32-byte input stripes.
 Eligible FP8 matrices use 512-row tiles with 64-byte stripes; the NVFP4
-gate/up matrices use 512-row tiles with 128-byte stripes. Scale
-tensors remain in checkpoint order. This changes neither the checkpoint nor
+gate/up matrices use 512-row tiles with 128-byte stripes. At upload, their
+block scales are grouped into matching 16-byte stripes, so each gate/up
+projection can read four consecutive MMA scale words at once. All other
+scale tensors remain in checkpoint order. This changes neither the checkpoint nor
 the number of device bytes used for weights. `qwen35_bench_ids` reports
 `load_ms` for engine construction separately from prefill and decode; it
 excludes device/context creation.
+
+With tiled NVFP4 gate/up block scales, a direct GB10 comparison gave the
+following median decode rates in tok/s (three runs per engine and prompt,
+rotating engine order, batch one, MTP off). Startup, prefill and the first
+prediction are excluded.
+
+| Prompt | BARE `17d938f` | BARE tiled scales | vLLM 0.34.0 eager |
+|---|---:|---:|---:|
+| Rust (21 tokens) | 11.014 | 11.264 | 10.985 |
+| Prose (10 tokens) | 10.984 | 11.238 | 10.980 |
+| 128 tokens | 10.981 | 11.228 | 10.976 |
+| 512 tokens | 11.023 | 11.270 | 10.965 |
+| 1,024 tokens | 10.998 | 11.249 | 10.960 |
+| 2,048 tokens | 10.953 | 11.204 | 10.938 |
+| 4,096 tokens | 10.862 | 11.114 | 10.912 |
+
+All 21 tiled-scale runs preserved the preceding BARE build's exact output
+IDs. Both engines emitted identical IDs except on prose, where their greedy
+continuations already differed. At 4k, all 256 IDs matched on each repeat.
 
 With decode graph replay, full-tile attention, vectorized quantization,
 activation reuse, wider weight loads and vectorized hidden normalization,
