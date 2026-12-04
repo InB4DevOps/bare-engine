@@ -422,16 +422,8 @@ impl Backend {
     }
 }
 
-impl InferenceBackend for Backend {
-    fn strict_text_api() -> bool {
-        true
-    }
-
-    fn model_id(&self) -> &str {
-        &self.model_id
-    }
-
-    fn request_validator(&self) -> RequestValidator {
+impl Backend {
+    fn prompt_validator(&self, count_only: bool) -> RequestValidator {
         let vocab = self.engine.vocab_size();
         let capacity = self.engine.max_seq_len();
         let tokenizer = self.tokenizer.clone();
@@ -449,7 +441,7 @@ impl InferenceBackend for Backend {
                 return Err("qwen3_5 tool calling is unsupported".into());
             }
             let ids = request_ids(params, &tokenizer, &template)?;
-            if ids.is_empty() || ids.len() > capacity {
+            if ids.is_empty() || (!count_only && ids.len() > capacity) {
                 return Err(format!(
                     "prompt length {} outside 1..={capacity}",
                     ids.len()
@@ -465,6 +457,24 @@ impl InferenceBackend for Backend {
             }
             Ok(())
         })
+    }
+}
+
+impl InferenceBackend for Backend {
+    fn strict_text_api() -> bool {
+        true
+    }
+
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn request_validator(&self) -> RequestValidator {
+        self.prompt_validator(false)
+    }
+
+    fn count_tokens_validator(&self) -> Option<RequestValidator> {
+        Some(self.prompt_validator(true))
     }
 
     fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {
@@ -598,6 +608,70 @@ pub(super) fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires GB10 and pinned BARE_QWEN35_MODEL"]
+    fn count_route_accepts_prompts_beyond_generation_context() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let dir = std::env::var("BARE_QWEN35_MODEL").unwrap();
+        let capacity = 64;
+        let backend = Backend::load(
+            Path::new(&dir),
+            Some(capacity),
+            Default::default(),
+            &Accelerator::Target,
+        )
+        .unwrap();
+        let messages = [json!({"role":"user","content":" test".repeat(100)})];
+        let expected = backend.encode_chat(&messages, 0.).unwrap().len();
+        assert!(expected > capacity);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            bare_server::serve_connections(
+                listener.incoming().take(3),
+                backend,
+                ServeConfig::default(),
+            )
+            .unwrap();
+        });
+        let post = |path, body: serde_json::Value| {
+            let mut socket = TcpStream::connect(addr).unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let body = body.to_string();
+            write!(
+                socket,
+                "POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).unwrap();
+            response
+        };
+        let count = "/v1/messages/count_tokens";
+        let mut body = json!({"model":"fixture","messages":messages,"max_tokens":1});
+        let reply = post("/v1/messages", body.clone());
+        assert!(
+            reply.starts_with("HTTP/1.1 400") && reply.contains("prompt length"),
+            "{reply}"
+        );
+        let reply = post(count, body.clone());
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let json: serde_json::Value =
+            serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(json["input_tokens"], expected);
+        body["unsupported_option"] = json!(true);
+        let reply = post(count, body);
+        assert!(
+            reply.starts_with("HTTP/1.1 400") && reply.contains("unsupported_option"),
+            "{reply}"
+        );
+    }
 
     #[test]
     #[ignore = "requires pinned BARE_QWEN35_MODEL tokenizer (CPU only)"]

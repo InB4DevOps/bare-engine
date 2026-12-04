@@ -139,6 +139,10 @@ pub trait BatchInferenceBackend {
         crate::text_prompt_validator()
     }
 
+    fn count_tokens_validator(&self) -> Option<crate::RequestValidator> {
+        None
+    }
+
     fn validate_response_format(format: &ResponseFormat) -> Result<(), String>
     where
         Self: Sized,
@@ -157,6 +161,9 @@ impl<B: InferenceBackend> BatchInferenceBackend for B {
     fn strict_text_api() -> bool { B::strict_text_api() }
     fn request_validator(&self) -> crate::RequestValidator {
         InferenceBackend::request_validator(self)
+    }
+    fn count_tokens_validator(&self) -> Option<crate::RequestValidator> {
+        InferenceBackend::count_tokens_validator(self)
     }
     fn model_id(&self) -> &str {
         InferenceBackend::model_id(self)

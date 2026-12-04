@@ -239,6 +239,12 @@ pub trait InferenceBackend {
         text_prompt_validator()
     }
 
+    /// Override when counting should skip generation-only limits.
+    /// By default counts share the generation request validator.
+    fn count_tokens_validator(&self) -> Option<RequestValidator> {
+        None
+    }
+
     fn count_tokens(&mut self, _params: &GenerateParams) -> Result<usize, String> {
         Err("token counting is unavailable on this backend".into())
     }
@@ -858,6 +864,7 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     }
     let model_id: Arc<str> = Arc::from(backend.model_id());
     let validate = backend.request_validator();
+    let validate_count = backend.count_tokens_validator().unwrap_or_else(|| validate.clone());
     let (queue, rx) = RequestQueue::new(config.max_queue.max(1));
     let metrics = Arc::new(ServerMetrics::new());
     let worker_metrics = metrics.clone();
@@ -868,7 +875,8 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
         let (model_id, config, queue, metrics) =
             (model_id.clone(), config.clone(), queue.clone(), metrics.clone());
         let validate = validate.clone();
-        std::thread::spawn(move || handle_connection::<B>(stream, &queue, &metrics, &config, &model_id, &validate));
+        let validate_count = validate_count.clone();
+        std::thread::spawn(move || handle_connection::<B>(stream, &queue, &metrics, &config, &model_id, &validate, &validate_count));
     }
     Ok(())
 }
@@ -880,6 +888,7 @@ fn handle_connection<B: BatchInferenceBackend>(
     config: &ServeConfig,
     model_id: &str,
     validate: &RequestValidator,
+    validate_count: &RequestValidator,
 ) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
@@ -1038,7 +1047,8 @@ fn handle_connection<B: BatchInferenceBackend>(
             (parsed.params, parsed.stream)
         }
     };
-    if let Err(message) = validate(&mut params) {
+    let validator = if protocol == Protocol::CountTokens { validate_count } else { validate };
+    if let Err(message) = validator(&mut params) {
         if protocol == Protocol::OpenAi {
             write_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &message);
         } else {
@@ -1490,6 +1500,7 @@ mod tests {
                     &Arc::new(ServerMetrics::new()),
                     &ServeConfig::default(),
                     "fixture",
+                    &text_prompt_validator(),
                     &text_prompt_validator(),
                 );
             });
