@@ -273,6 +273,66 @@ extern "C" __global__ void qwen35_project_nvfp4_tiled_scales(
         projection<true, true, true, 4, true>(aq, w, as, ws, input_global, weight_global, m, k, n, out, wide);
 }
 
+// Native SM121 block-scaled MMA. A packed 128-byte stripe holds four
+// successive K=64 fragments, with all four scale words in one aligned load.
+// In the gate/up prefill variant, two token tiles share each weight fragment.
+template<int K, int N, int Rows, int TokenTiles, int Warps, int Unroll>
+__device__ void nvfp4_mlp_tile(
+    const uint32_t *__restrict__ aq, const uint32_t *__restrict__ packed,
+    const uint32_t *__restrict__ activation_scales, const uint32_t *__restrict__ weight_scales,
+    __nv_bfloat16 *out, const float *input_global, const float *weight_global) {
+    constexpr int words = K / 8, scale_words = K / 64;
+    const int lane = threadIdx.x % 32, group = lane / 4, sub = lane % 4;
+    const int first_row = blockIdx.x * (16 * TokenTiles);
+    const int channel = (blockIdx.y * Warps + threadIdx.x / 32) * 8;
+    const int tile = channel / 512 * 512, within = channel % 512;
+    const auto *weights = reinterpret_cast<const uint4 *>(packed + tile * words) + (within * 4 + lane) * 2;
+    const auto *scales = reinterpret_cast<const uint4 *>(weight_scales + tile * scale_words) + within + group;
+    float acc[TokenTiles][4] = {};
+#pragma unroll Unroll
+    for (int stripe = 0; stripe < scale_words / 4; ++stripe) {
+        const uint4 b[2] = {weights[stripe * (512 * 8)], weights[stripe * (512 * 8) + 1]};
+        const uint4 sb = scales[stripe * 512];
+#pragma unroll
+        for (int t = 0; t < TokenTiles; ++t) {
+            const int row = first_row + 16 * t + group, row1 = min(row + 8, Rows - 1);
+            const auto *sa_row = activation_scales + ((sub & 1) ? row1 : row) * scale_words;
+            const uint4 sa = reinterpret_cast<const uint4 *>(sa_row)[stripe];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int word = stripe * 32 + j * 8 + sub;
+                const uint32_t a[4] = {aq[row * words + word], aq[row1 * words + word],
+                                       aq[row * words + word + 4], aq[row1 * words + word + 4]};
+                const uint4 pair = b[j / 2];
+                nq_mma_nvfp4(acc[t], a, (j & 1) ? pair.z : pair.x, (j & 1) ? pair.w : pair.y,
+                             j == 0 ? sa.x : j == 1 ? sa.y : j == 2 ? sa.z : sa.w,
+                             j == 0 ? sb.x : j == 1 ? sb.y : j == 2 ? sb.z : sb.w);
+            }
+        }
+    }
+    const float alpha = (1.f / *input_global) * (1.f / *weight_global);
+#pragma unroll
+    for (int t = 0; t < TokenTiles; ++t) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = first_row + t * 16 + group + (i / 2) * 8;
+            if (r < Rows) out[r * N + channel + sub * 2 + i % 2] = __float2bfloat16_rn(acc[t][i] * alpha);
+        }
+    }
+}
+
+extern "C" __global__ void qwen35_project_nvfp4_mlp(
+    const uint32_t *aq, const uint32_t *w, const uint32_t *as, const uint32_t *ws,
+    uint32_t rows, uint32_t k, uint32_t n, __nv_bfloat16 *out, int wide,
+    const float *input_global, const float *weight_global) {
+    if (k == 5120)
+        nvfp4_mlp_tile<5120, 17408, 64, 2, 4, 2>(aq, w, as, ws, out, input_global, weight_global);
+    else if (rows == 64)
+        nvfp4_mlp_tile<17408, 5120, 64, 1, 8, 4>(aq, w, as, ws, out, input_global, weight_global);
+    else
+        nvfp4_mlp_tile<17408, 5120, 8, 1, 4, 4>(aq, w, as, ws, out, input_global, weight_global);
+}
+
 __device__ __forceinline__ float warp_sum(float x) {
     for (int d = 16; d; d >>= 1) x += __shfl_xor_sync(0xffffffff, x, d);
     return x;

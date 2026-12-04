@@ -141,6 +141,98 @@ fn check_interleaved(bytes: &[u8], source: &[u8]) {
 }
 
 #[test]
+#[ignore = "requires GB10 for exact NVFP4 MLP projection comparison"]
+fn nvfp4_mlp_tiles_match_row_major() {
+    use bare_cuda::qwen35_kernels::{ProjectionOutput, ProjectionWeights, Qwen35Kernels};
+    use bare_cuda::{
+        copy_from_device_sync, copy_to_device_sync, CudaContext, CudaDevice, CudaStream,
+        DeviceBuffer,
+    };
+
+    fn upload(src: &[u8]) -> DeviceBuffer {
+        let b = DeviceBuffer::alloc(src.len()).unwrap();
+        copy_to_device_sync(b.as_device_ptr(), src).unwrap();
+        b
+    }
+
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    let input_global = upload(&1.5f32.to_le_bytes());
+    let weight_global = upload(&2.25f32.to_le_bytes());
+    for (k, n) in [(5120usize, 17408usize), (17408, 5120)] {
+        let logical: Vec<u8> = (0..n * k / 2)
+            .map(|i| (i.wrapping_mul(131) ^ (i >> 9) ^ (i / (512 * k / 2))) as u8)
+            .collect();
+        let scales: Vec<u8> = (0..n * k / 16)
+            .map(|i| 0x30 + ((i ^ (i >> 7) ^ (i / (512 * k / 16))) % 16) as u8)
+            .collect();
+        let packed = upload(&logical);
+        let scale = upload(&scales);
+        let mut tiled = vec![0; logical.len()];
+        interleave_tiles(&logical, k / 2, &mut tiled, 512, 128);
+        let tiled_weight = upload(&tiled);
+        interleave_tiles(&scales, k / 16, &mut tiled[..scales.len()], 512, 16);
+        let tiled_scale = upload(&tiled[..scales.len()]);
+        let input: Vec<u8> = (0..64 * k)
+            .flat_map(|i| {
+                let value = ((i * 13 + i / k) % 97) as f32 - 48.;
+                ((value.to_bits() >> 16) as u16).to_le_bytes()
+            })
+            .collect();
+        let x = upload(&input);
+        for rows in [7, 8, 63, 64] {
+            let run = |matrix: &DeviceBuffer, block_scale: &DeviceBuffer, target: bool| {
+                let weights = ProjectionWeights::Nvfp4 {
+                    packed: matrix.as_device_ptr(),
+                    block_scale: block_scale.as_device_ptr(),
+                    input_global_scale: input_global.as_device_ptr(),
+                    weight_global_scale: weight_global.as_device_ptr(),
+                };
+                let scratch = DeviceBuffer::alloc(weights.scratch_bytes(rows, k as u32)).unwrap();
+                // Distinct initial contents make a missed output store observable.
+                let mut bytes = vec![if target { 0xff } else { 0 }; rows as usize * n * 2];
+                let dst = upload(&bytes);
+                let out = ProjectionOutput::Bf16(dst.as_device_ptr());
+                unsafe {
+                    if target {
+                        kernels.project_target_tiled_scales(
+                            &stream,
+                            Some(x.as_device_ptr()),
+                            weights,
+                            rows,
+                            k as u32,
+                            n as u32,
+                            scratch.as_device_ptr(),
+                            out,
+                        )
+                    } else {
+                        kernels.project(
+                            &stream,
+                            x.as_device_ptr(),
+                            weights,
+                            rows,
+                            k as u32,
+                            n as u32,
+                            scratch.as_device_ptr(),
+                            out,
+                        )
+                    }
+                }
+                .unwrap();
+                stream.synchronize().unwrap();
+                copy_from_device_sync(&mut bytes, dst.as_device_ptr()).unwrap();
+                bytes
+            };
+            let expected = run(&packed, &scale, false);
+            let actual = run(&tiled_weight, &tiled_scale, true);
+            let mismatch = actual.iter().zip(&expected).position(|(a, b)| a != b);
+            assert_eq!(mismatch, None, "{rows}x{k} -> {n}: first mismatched byte");
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires CUDA for the projection upload"]
 fn projection_upload_respects_offset_and_final_short_slab() {
     use bare_cuda::{

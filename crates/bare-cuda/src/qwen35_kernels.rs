@@ -30,7 +30,7 @@ pub enum ProjectionWeights {
 pub fn target_weight_tile(fp8: bool, rows: usize, row_bytes: usize) -> (usize, usize) {
     if fp8 && rows.is_multiple_of(512) && row_bytes.is_multiple_of(64) {
         (512, 64)
-    } else if !fp8 && rows == 17408 && row_bytes == 2560 {
+    } else if !fp8 && matches!((rows, row_bytes), (17408, 2560) | (5120, 8704)) {
         (512, 128)
     } else {
         (128, 32)
@@ -121,6 +121,7 @@ pub struct Qwen35Kernels {
     paired: ProjectionFunctions,
     wide: ProjectionFunctions,
     wide_tiled_scales: ProjectionFunctions,
+    nvfp4_mlp: CUfunction,
     quant_fp8_vector: CUfunction,
     quant_nvfp4: CUfunction,
     prepare_qkv: CUfunction,
@@ -202,6 +203,7 @@ impl Qwen35Kernels {
                 fp8: get("qwen35_project_fp8_wide")?,
                 nvfp4: get("qwen35_project_nvfp4_tiled_scales")?,
             },
+            nvfp4_mlp: get("qwen35_project_nvfp4_mlp")?,
             paired: ProjectionFunctions {
                 fp8: get("qwen35_project_fp8_paired")?,
                 nvfp4: get("qwen35_project_nvfp4_paired")?,
@@ -448,7 +450,7 @@ impl Qwen35Kernels {
         }
     }
 
-    /// Project using the engine's tiled weights and NVFP4 gate/up scale layout.
+    /// Project using the engine's tiled weights and NVFP4 MLP scale layout.
     /// # Safety
     /// As for `project_target`, except that for a `(512,128)` NVFP4 weight tile
     /// the associated block scales must be 16-byte aligned, in `(512,16)` tiles
@@ -592,10 +594,25 @@ impl Qwen35Kernels {
                         args![x, scratch, scales, k, input_global_scale],
                     )?;
                 }
+                // Only the tiled-scale layout can use the full-stripe MLP kernel.
+                // Tails, wider outputs and 4-byte-only scratch retain the general path.
+                let general = (functions.nvfp4, grid, 128);
+                let (kernel, grid, threads) = if std::ptr::eq(functions, &self.wide_tiled_scales)
+                    && wide == 0 && scales.is_multiple_of(16)
+                {
+                    match (rows, k, n) {
+                        (64, 5120, 17408) => (self.nvfp4_mlp, (2, n / 32), 128),
+                        (64, 17408, 5120) => (self.nvfp4_mlp, (4, n / 64), 256),
+                        (8, 17408, 5120) => (self.nvfp4_mlp, (1, n / 32), 128),
+                        _ => general,
+                    }
+                } else {
+                    general
+                };
                 launch(
-                    functions.nvfp4,
+                    kernel,
                     grid,
-                    128,
+                    threads,
                     stream,
                     args![
                         scratch,

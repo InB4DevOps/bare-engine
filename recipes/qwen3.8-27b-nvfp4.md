@@ -209,13 +209,28 @@ for shape in ("rust", "prose", "32768", "65536", "131072"):
 The Qwen loader repacks FP8 and NVFP4 matrix bytes once at load time.
 The base layout pairs words in 128-row tiles with 32-byte input stripes.
 Eligible FP8 matrices use 512-row tiles with 64-byte stripes; the NVFP4
-gate/up matrices use 512-row tiles with 128-byte stripes. At upload, their
-block scales are grouped into matching 16-byte stripes, so each gate/up
+gate, up and down matrices use 512-row tiles with 128-byte stripes. At upload,
+their block scales are grouped into matching 16-byte stripes, so each
 projection can read four consecutive MMA scale words at once. All other
 scale tensors remain in checkpoint order. This changes neither the checkpoint nor
 the number of device bytes used for weights. `qwen35_bench_ids` reports
 `load_ms` for engine construction separately from prefill and decode; it
 excludes device/context creation.
+
+At **8,192 prompt IDs with DFlash2**, switching the down projection to this
+layout and specializing the NVFP4 kernels for full prompt chunks and verifier
+blocks gave the following GB10 release results. These are medians (min–max)
+of three alternating baseline/candidate pairs using the exact-ID harness,
+`--max-mem-gb 64`, and the repeated prose/code prompt described above.
+
+| Metric | Baseline `b990098` | NVFP4 update |
+|---|---:|---:|
+| Prefill through first token, s | 21.335 (21.289–21.353) | 19.756 (19.742–19.786) |
+| Decode, tok/s | 47.44 (47.41–47.46) | 47.94 (47.84–47.97) |
+
+Every run emitted the same 256 IDs and accepted all 223 proposals. Decode
+times the 255 tokens after the first. The small decode gain was measured on
+this high-acceptance workload; model loading is excluded from both phases.
 
 With tiled NVFP4 gate/up block scales, a direct GB10 comparison gave the
 following median decode rates in tok/s (three runs per engine and prompt,
