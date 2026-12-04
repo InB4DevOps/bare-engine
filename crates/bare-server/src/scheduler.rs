@@ -2,7 +2,7 @@
 
 use std::io::ErrorKind;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -14,6 +14,42 @@ pub enum ServerChunk {
     Event(usize, StreamEvent),
     Finished(usize, Result<GenerateStats, String>),
     Count(Result<usize, String>),
+}
+
+/// One pending queue entry, reserved before parsing and released on dequeue.
+/// Running jobs (including every lane of an active batch) no longer occupy it.
+pub(crate) struct QueueSlot(Arc<RequestQueue>);
+
+impl QueueSlot {
+    pub fn enqueue(self, job: BatchRequest) -> bool {
+        self.0.sender.clone().send((self, job)).is_ok()
+    }
+}
+
+impl Drop for QueueSlot {
+    fn drop(&mut self) {
+        self.0.available.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct RequestQueue {
+    available: AtomicUsize,
+    sender: mpsc::Sender<(QueueSlot, BatchRequest)>,
+}
+
+impl RequestQueue {
+    pub fn new(capacity: usize) -> (Arc<Self>, mpsc::Receiver<(QueueSlot, BatchRequest)>) {
+        let (sender, receiver) = mpsc::channel();
+        let queue = Self { available: AtomicUsize::new(capacity), sender };
+        (Arc::new(queue), receiver)
+    }
+
+    pub fn try_reserve(self: &Arc<Self>) -> Option<QueueSlot> {
+        self.available
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .ok()
+            .map(|_| QueueSlot(self.clone()))
+    }
 }
 
 /// One HTTP request. A batch backend can interleave events from several requests
@@ -156,10 +192,11 @@ impl<B: InferenceBackend> BatchInferenceBackend for B {
 
 pub(crate) fn run(
     mut backend: impl BatchInferenceBackend,
-    rx: mpsc::Receiver<BatchRequest>,
+    rx: mpsc::Receiver<(QueueSlot, BatchRequest)>,
     metrics: &ServerMetrics,
 ) {
-    while let Ok(first) = rx.recv() {
+    while let Ok((slot, first)) = rx.recv() {
+        drop(slot);
         let capacity = backend.max_batch_size().max(1);
         let mut jobs = Vec::with_capacity(capacity);
         if !first.is_cancelled() {
@@ -172,7 +209,8 @@ pub(crate) fn run(
                     break;
                 };
                 match rx.recv_timeout(rem) {
-                    Ok(next) => {
+                    Ok((slot, next)) => {
+                        drop(slot);
                         if !next.is_cancelled() {
                             jobs.push(next);
                         }
@@ -182,7 +220,7 @@ pub(crate) fn run(
             }
         }
         while jobs.len() < capacity {
-            let Ok(next) = rx.try_recv() else { break };
+            let Ok((_, next)) = rx.try_recv() else { break };
             if !next.is_cancelled() {
                 jobs.push(next);
             }
@@ -336,6 +374,14 @@ mod tests {
     }
 
     impl BatchInferenceBackend for GateBackend {
+        fn request_validator(&self) -> crate::RequestValidator {
+            Arc::new(|params| {
+                if params.prompt == "overflow" {
+                    return Err("overflow reached validation".into());
+                }
+                Ok(())
+            })
+        }
         fn model_id(&self) -> &str {
             "batch"
         }
@@ -448,6 +494,48 @@ mod tests {
     }
 
     struct Choices;
+
+    #[test]
+    fn validating_requests_reserve_queue_space_and_return_it_on_error() {
+        struct Validating {
+            entered: mpsc::Sender<()>,
+            release: Arc<std::sync::Mutex<mpsc::Receiver<()>>>,
+        }
+        impl InferenceBackend for Validating {
+            fn model_id(&self) -> &str { "fixture" }
+            fn request_validator(&self) -> crate::RequestValidator {
+                let entered = self.entered.clone();
+                let release = self.release.clone();
+                Arc::new(move |params| {
+                    if params.prompt == "validate" {
+                        entered.send(()).unwrap();
+                        release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                        return Err("validation failed".into());
+                    }
+                    Ok(())
+                })
+            }
+            fn generate_stream(&mut self, _: &GenerateParams, _: &mut dyn FnMut(StreamEvent) -> bool) -> Result<GenerateStats, String> {
+                Ok(GenerateStats::default())
+            }
+        }
+        let (entered, started) = mpsc::channel();
+        let (unblock, release) = mpsc::channel();
+        let addr = start(Validating { entered, release: Arc::new(std::sync::Mutex::new(release)) }, 4);
+        let mut first = http(addr, "POST", OPENAI, chat("validate"));
+        let mut second = http(addr, "POST", OPENAI, chat("validate"));
+        for _ in 0..2 {
+            started.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        let mut overflow = http(addr, "POST", "/v1/completions", json!({"prompt":"overflow"}));
+        assert!(headers(&mut overflow).starts_with("HTTP/1.1 429"));
+        for _ in 0..2 { unblock.send(()).unwrap(); }
+        assert!(headers(&mut first).starts_with("HTTP/1.1 400"));
+        assert!(headers(&mut second).starts_with("HTTP/1.1 400"));
+        let mut next = http(addr, "POST", OPENAI, chat("next"));
+        assert!(headers(&mut next).starts_with("HTTP/1.1 200"));
+    }
+
     impl InferenceBackend for Choices {
         fn model_id(&self) -> &str {
             "single"

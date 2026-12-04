@@ -12,7 +12,7 @@ pub mod metrics;
 mod refusal_guard;
 pub mod scheduler;
 
-use scheduler::{ResponseEvents, ServerChunk};
+use scheduler::{QueueSlot, RequestQueue, ResponseEvents, ServerChunk};
 
 pub use metrics::{MetricsBackend, ServerMetrics};
 pub use scheduler::{BatchInferenceBackend, BatchRequest};
@@ -858,24 +858,24 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     }
     let model_id: Arc<str> = Arc::from(backend.model_id());
     let validate = backend.request_validator();
-    let (tx, rx) = mpsc::sync_channel(config.max_queue.max(1));
+    let (queue, rx) = RequestQueue::new(config.max_queue.max(1));
     let metrics = Arc::new(ServerMetrics::new());
     let worker_metrics = metrics.clone();
     std::thread::spawn(move || scheduler::run(backend, rx, &worker_metrics));
 
     let config = Arc::new(config);
     for stream in connections.into_iter().flatten() {
-        let (model_id, config, tx, metrics) =
-            (model_id.clone(), config.clone(), tx.clone(), metrics.clone());
+        let (model_id, config, queue, metrics) =
+            (model_id.clone(), config.clone(), queue.clone(), metrics.clone());
         let validate = validate.clone();
-        std::thread::spawn(move || handle_connection::<B>(stream, &tx, &metrics, &config, &model_id, &validate));
+        std::thread::spawn(move || handle_connection::<B>(stream, &queue, &metrics, &config, &model_id, &validate));
     }
     Ok(())
 }
 
 fn handle_connection<B: BatchInferenceBackend>(
     mut stream: TcpStream,
-    tx: &mpsc::SyncSender<BatchRequest>,
+    queue: &Arc<RequestQueue>,
     metrics: &Arc<ServerMetrics>,
     config: &ServeConfig,
     model_id: &str,
@@ -914,23 +914,14 @@ fn handle_connection<B: BatchInferenceBackend>(
         return;
     }
 
-    let submit = |stream: &mut TcpStream, mut params, protocol, streaming| {
-        if let Err(message) = validate(&mut params) {
-            if protocol == Protocol::OpenAi {
-                write_openai_error(stream, "400 Bad Request", "invalid_request_error", &message);
-            } else {
-                write_json_response(stream, "400 Bad Request", &anthropic::error("invalid_request_error", &message).to_string());
-            }
-            return;
-        }
-        deliver::<B>(stream, tx, metrics, model_id, params, protocol, streaming);
-    };
-    match (req.method.as_str(), req.path.as_str()) {
+    let protocol = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
             write_json_response(&mut stream, "200 OK", r#"{"status":"ok"}"#);
+            return;
         }
         ("GET", "/metrics") => {
             write_text_response(&mut stream, "200 OK", metrics::METRICS_CONTENT_TYPE, &metrics.render());
+            return;
         }
         ("GET", "/v1/models") => {
             let body = json!({
@@ -943,8 +934,26 @@ fn handle_connection<B: BatchInferenceBackend>(
             })
             .to_string();
             write_json_response(&mut stream, "200 OK", &body);
+            return;
         }
-        ("POST", "/v1/completions") => {
+        ("POST", "/v1/completions" | "/v1/chat/completions") => Protocol::OpenAi,
+        ("POST", "/v1/messages") => Protocol::Anthropic,
+        ("POST", "/v1/messages/count_tokens") => Protocol::CountTokens,
+        _ => {
+            write_json_response(&mut stream, "404 Not Found", r#"{"error":"not found"}"#);
+            return;
+        }
+    };
+    let Some(slot) = queue.try_reserve() else {
+        if protocol == Protocol::OpenAi {
+            write_openai_error(&mut stream, "429 Too Many Requests", "rate_limit_error", "request queue full");
+        } else {
+            write_json_response(&mut stream, "429 Too Many Requests", &anthropic::error("rate_limit_error", "request queue full").to_string());
+        }
+        return;
+    };
+    let (mut params, streaming) = match protocol {
+        Protocol::OpenAi if req.path == "/v1/completions" => {
             let mut parsed: CompletionReq = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(e) => {
@@ -999,10 +1008,10 @@ fn handle_connection<B: BatchInferenceBackend>(
                 choice_count: parsed.n,
                 retain_prompt: true,
             };
-            submit(&mut stream, params, Protocol::OpenAi, parsed.stream);
+            (params, parsed.stream)
         }
-        ("POST", "/v1/chat/completions") => {
-            let (params, streaming) = match parse_chat_request::<B>(&req.body) {
+        Protocol::OpenAi => {
+            match parse_chat_request::<B>(&req.body) {
                 Ok(v) => v,
                 Err(e) => {
                     write_json_response(
@@ -1012,11 +1021,10 @@ fn handle_connection<B: BatchInferenceBackend>(
                     );
                     return;
                 }
-            };
-            submit(&mut stream, params, Protocol::OpenAi, streaming);
+            }
         }
-        ("POST", "/v1/messages" | "/v1/messages/count_tokens") => {
-            let count_only = req.path.ends_with("/count_tokens");
+        Protocol::Anthropic | Protocol::CountTokens => {
+            let count_only = protocol == Protocol::CountTokens;
             let parsed = match anthropic::parse(&req.body, count_only, B::strict_text_api()) {
                 Ok(parsed) => parsed,
                 Err(error) => {
@@ -1027,17 +1035,18 @@ fn handle_connection<B: BatchInferenceBackend>(
                     return;
                 }
             };
-            let protocol = if count_only { Protocol::CountTokens } else { Protocol::Anthropic };
-            submit(&mut stream, parsed.params, protocol, parsed.stream);
+            (parsed.params, parsed.stream)
         }
-        _ => {
-            write_json_response(
-                &mut stream,
-                "404 Not Found",
-                r#"{"error":"not found"}"#,
-            );
+    };
+    if let Err(message) = validate(&mut params) {
+        if protocol == Protocol::OpenAi {
+            write_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &message);
+        } else {
+            write_json_response(&mut stream, "400 Bad Request", &anthropic::error("invalid_request_error", &message).to_string());
         }
+        return;
     }
+    deliver::<B>(&mut stream, slot, metrics, model_id, params, protocol, streaming);
 }
 
 /// After rejecting a request whose bytes were not all read, half-close and discard a
@@ -1055,7 +1064,7 @@ fn write_openai_error(stream: &mut TcpStream, status: &str, kind: &str, message:
 
 fn deliver<B: BatchInferenceBackend>(
     stream: &mut TcpStream,
-    tx: &mpsc::SyncSender<BatchRequest>,
+    slot: QueueSlot,
     metrics: &Arc<ServerMetrics>,
     model_id: &str,
     mut params: GenerateParams,
@@ -1082,20 +1091,19 @@ fn deliver<B: BatchInferenceBackend>(
     let is_chat = job.params.is_chat;
     let thinking = job.params.reasoning_effort > 0.0;
     if let Some(text) = guard_reply {
+        drop(slot);
         for index in 0..choices {
             job.event(index, StreamEvent::Start { prompt_tokens: 0, cached_tokens: 0 });
             job.event(index, StreamEvent::Content(text.clone()));
             job.finish(index, Ok(GenerateStats { finish_reason: "stop".into(), ..Default::default() }));
         }
-    } else if let Err(e) = tx.try_send(job) {
-        let (status, openai_kind, anthropic_kind, message) = match e {
-            mpsc::TrySendError::Full(_) => ("429 Too Many Requests", "rate_limit_error", "rate_limit_error", "request queue full"),
-            mpsc::TrySendError::Disconnected(_) => ("503 Service Unavailable", "server_error", "api_error", "inference worker unavailable"),
-        };
+    } else if !slot.enqueue(job) {
+        let status = "503 Service Unavailable";
+        let message = "inference worker unavailable";
         if protocol == Protocol::OpenAi {
-            write_openai_error(stream, status, openai_kind, message);
+            write_openai_error(stream, status, "server_error", message);
         } else {
-            write_json_response(stream, status, &anthropic::error(anthropic_kind, message).to_string());
+            write_json_response(stream, status, &anthropic::error("api_error", message).to_string());
         }
         return;
     }
@@ -1474,18 +1482,18 @@ mod tests {
             )
             .unwrap();
 
-            let (tx, rx) = mpsc::sync_channel(1);
+            let (queue, rx) = RequestQueue::new(1);
             let handler = std::thread::spawn(move || {
                 handle_connection::<StructuredFixture>(
                     socket,
-                    &tx,
+                    &queue,
                     &Arc::new(ServerMetrics::new()),
                     &ServeConfig::default(),
                     "fixture",
                     &text_prompt_validator(),
                 );
             });
-            let job = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let (_, job) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
             let retain_prompt = job.params.retain_prompt;
             drop(job);
             handler.join().unwrap();
