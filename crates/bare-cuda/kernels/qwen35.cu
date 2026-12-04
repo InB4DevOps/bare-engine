@@ -685,6 +685,17 @@ extern "C" __global__ void qwen35_delta_norm(
 }
 
 // Flatten launch coordinates in element units (not bytes).
+extern "C" __global__ void qwen35_capture_feature(const __nv_bfloat16 *residual,
+                                                  const __nv_bfloat16 *branch,
+                                                  __nv_bfloat16 *feature, uint32_t row_stride) {
+    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr uint32_t hidden = 5120;
+    if (col < hidden) {
+        size_t src = size_t(blockIdx.y) * hidden + col;
+        feature[size_t(blockIdx.y) * row_stride + col] = __hadd(residual[src], branch[src]);
+    }
+}
+
 __host__ __device__ constexpr size_t row_offset(uint32_t row, uint32_t width) {
     return size_t(row) * width;
 }

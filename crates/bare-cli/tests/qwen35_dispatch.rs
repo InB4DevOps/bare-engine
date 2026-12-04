@@ -37,20 +37,22 @@ fn qwen35_dispatches_local_directory_and_cached_repo() {
         fs::write(snapshot.join(file), "").unwrap();
     }
     for spec in [snapshot.to_str().unwrap(), "test/renamed"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_bare"))
-            .args(["run", spec, "--drafter", "dflash2"])
-            .env("HOME", &home)
-            .env_remove("HF_HUB_CACHE")
-            .env_remove("HF_HOME")
-            .env("PATH", "")
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success());
-        assert!(
-            stderr.contains("qwen3_5") && stderr.contains("--drafter"),
-            "{stderr}"
-        );
+        for cmd in ["run", "bench", "serve"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_bare"))
+                .args([cmd, spec, "--drafter", "dflash2"])
+                .env("HOME", &home)
+                .env_remove("HF_HUB_CACHE")
+                .env_remove("HF_HOME")
+                .env("PATH", "")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success());
+            assert!(
+                stderr.contains("Qwen3.8-27B-DFlash2") && stderr.contains("model.safetensors"),
+                "{stderr}"
+            );
+        }
     }
     for slots in ["1", "2"] {
         let output = Command::new(env!("CARGO_BIN_EXE_bare"))

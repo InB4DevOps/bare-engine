@@ -19,6 +19,7 @@ const TOP_K: usize = 16;
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawRopeParams {
+    rope_type: Option<String>,
     rope_theta: f32,
 }
 
@@ -26,18 +27,20 @@ struct RawRopeParams {
 struct RawDflashSubConfig {
     block_size: usize,
     conv_group_size: usize,
-    #[allow(dead_code)]
     conv_kernel_size: usize,
+    #[serde(default)]
     final_logit_softcapping: f32,
     mask_token_id: u32,
     selector_rank: usize,
     selector_top_k: usize,
-    #[allow(dead_code)]
     target_layer_ids: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawDflash2Config {
+    is_causal: Option<bool>,
+    #[serde(default)]
+    layer_types: Vec<String>,
     hidden_size: usize,
     intermediate_size: usize,
     num_hidden_layers: usize,
@@ -53,6 +56,7 @@ struct RawDflash2Config {
 
 #[derive(Debug, Clone)]
 pub struct DFlash2Config {
+    qwen_attention_supported: bool,
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
@@ -69,9 +73,103 @@ pub struct DFlash2Config {
     pub mask_token_id: u32,
     pub selector_rank: usize,
     pub selector_top_k: usize,
+    pub target_layer_ids: Vec<usize>,
+    conv_kernel_size: usize,
+}
+
+#[test]
+fn qwen_dflash_config_accepts_five_taps_without_softcap() {
+    let raw: RawDflash2Config =
+        serde_json::from_str(include_str!("qwen35/fixtures/dflash2-config.json")).unwrap();
+    assert_eq!(raw.dflash_config.target_layer_ids, [5, 19, 33, 47, 61]);
+    assert_eq!(raw.dflash_config.final_logit_softcapping, 0.);
+}
+
+#[test]
+#[ignore = "requires the pinned BARE_QWEN35_DFLASH2 checkpoint"]
+fn qwen_dflash_rejects_unsupported_attention_semantics() {
+    let source = std::path::PathBuf::from(std::env::var_os("BARE_QWEN35_DFLASH2").unwrap());
+    let archive = SafetensorsArchive::open(source.join("model.safetensors")).unwrap();
+    let temp = std::env::temp_dir().join(format!("qwen-dflash-config-{}", std::process::id()));
+    std::fs::create_dir(&temp).unwrap();
+    for (field, invalid) in [
+        ("/is_causal", serde_json::json!(true)),
+        ("/layer_types/2", serde_json::json!("full_attention")),
+        ("/rope_parameters/rope_type", serde_json::json!("linear")),
+    ] {
+        let mut cfg: serde_json::Value =
+            serde_json::from_str(include_str!("qwen35/fixtures/dflash2-config.json")).unwrap();
+        *cfg.pointer_mut(field).unwrap() = invalid;
+        std::fs::write(temp.join("config.json"), cfg.to_string()).unwrap();
+        let config = DFlash2Config::from_dir(&temp).unwrap();
+        assert!(config.validate_qwen(&archive).is_err(), "accepted {field}");
+    }
+    std::fs::remove_file(temp.join("config.json")).unwrap();
+    std::fs::remove_dir(temp).unwrap();
 }
 
 impl DFlash2Config {
+    pub(crate) fn validate_qwen(&self, archive: &SafetensorsArchive) -> Result<(), String> {
+        let h = self.hidden_size;
+        let inter = self.intermediate_size;
+        if (h, inter, self.vocab_size, self.num_hidden_layers) != (5120, 17408, 248320, 5)
+            || (
+                self.num_attention_heads,
+                self.num_key_value_heads,
+                self.head_dim,
+            ) != (32, 8, 128)
+            || (self.block_size, self.mask_token_id, self.sliding_window) != (8, 248070, 2048)
+            || (
+                self.conv_group_size,
+                self.conv_kernel_size,
+                self.selector_rank,
+                self.selector_top_k,
+            ) != (16, 2, 256, 16)
+            || !self.qwen_attention_supported
+            || self.final_logit_softcapping != 0.
+            || self.target_layer_ids != [5, 19, 33, 47, 61]
+            || self.rope_theta != 10_000_000.
+            || self.rms_norm_eps != 1e-6
+        {
+            return Err("unsupported Qwen3.8-27B DFlash2 configuration".into());
+        }
+        let check = |name: &str, shape: &[usize]| {
+            let view = archive.get(name)?;
+            view.expect_dtype(crate::DType::BF16)?;
+            view.expect_shape(shape)
+        };
+        check("fc.weight", &[h, h * self.target_layer_ids.len()])?;
+        for name in ["norm.weight", "hidden_norm.weight"] {
+            check(name, &[h])?;
+        }
+        check("candidate_selector.hidden_projection.weight", &[256, h])?;
+        for cb in ["predecessor_codebook", "successor_codebook"] {
+            check(&format!("candidate_selector.{cb}"), &[self.vocab_size, 256])?;
+        }
+        for i in 0..self.num_hidden_layers {
+            for (name, shape) in [
+                ("input_layernorm.weight", &[h][..]),
+                ("post_attention_layernorm.weight", &[h]),
+                ("self_attn.q_norm.weight", &[128]),
+                ("self_attn.k_norm.weight", &[128]),
+                ("self_attn.q_proj.weight", &[4096, h]),
+                ("self_attn.k_proj.weight", &[1024, h]),
+                ("self_attn.v_proj.weight", &[1024, h]),
+                ("self_attn.o_proj.weight", &[h, 4096]),
+                ("mlp.gate_proj.weight", &[inter, h]),
+                ("mlp.up_proj.weight", &[inter, h]),
+                ("mlp.down_proj.weight", &[h, inter]),
+                ("attention_conv.base_kernel", &[2, 2, h]),
+                ("mlp_conv.base_kernel", &[2, 2, h]),
+                ("attention_conv.kernel_projection.weight", &[1280, h]),
+                ("mlp_conv.kernel_projection.weight", &[1280, h]),
+            ] {
+                check(&format!("layers.{i}.{name}"), shape)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_dir(dir: &Path) -> Result<Self, String> {
         let cfg_path = dir.join("config.json");
         let text = std::fs::read_to_string(&cfg_path)
@@ -79,6 +177,10 @@ impl DFlash2Config {
         let raw: RawDflash2Config = serde_json::from_str(&text)
             .map_err(|e| format!("failed to parse {}: {e}", cfg_path.display()))?;
         Ok(Self {
+            qwen_attention_supported: raw.is_causal == Some(false)
+                && raw.layer_types.len() == raw.num_hidden_layers
+                && raw.layer_types.iter().all(|kind| kind == "sliding_attention")
+                && raw.rope_parameters.rope_type.as_deref() == Some("default"),
             hidden_size: raw.hidden_size,
             intermediate_size: raw.intermediate_size,
             num_hidden_layers: raw.num_hidden_layers,
@@ -95,6 +197,8 @@ impl DFlash2Config {
             mask_token_id: raw.dflash_config.mask_token_id,
             selector_rank: raw.dflash_config.selector_rank,
             selector_top_k: raw.dflash_config.selector_top_k,
+            target_layer_ids: raw.dflash_config.target_layer_ids,
+            conv_kernel_size: raw.dflash_config.conv_kernel_size,
         })
     }
 }
@@ -258,8 +362,44 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> Result<(), String>
     Ok(())
 }
 
+/// Target-owned stream, projections and activation conventions used by the shared drafter.
+#[derive(Copy, Clone)]
+pub(crate) enum DraftTarget<'a> {
+    Inkling(&'a InklingEngine),
+    Qwen(
+        &'a crate::qwen35::Qwen35Engine,
+        &'a bare_cuda::kernels::InklingKernels,
+    ),
+}
+impl<'a> DraftTarget<'a> {
+    fn capacity(self) -> usize {
+        match self {
+            Self::Inkling(e) => e.max_seq_len,
+            Self::Qwen(e, _) => crate::BareModelEngine::max_seq_len(e),
+        }
+    }
+    fn stream(self) -> &'a bare_cuda::CudaStream {
+        match self {
+            Self::Inkling(e) => e.stream(),
+            Self::Qwen(e, _) => e.dflash_stream(),
+        }
+    }
+    fn inkling_kernels(self) -> &'a bare_cuda::kernels::InklingKernels {
+        match self {
+            Self::Inkling(e) => e.inkling_kernels(),
+            Self::Qwen(_, k) => k,
+        }
+    }
+    fn fp8_kernels(self) -> Option<&'a bare_cuda::fp8_kernels::Fp8DenseKernels> {
+        match self {
+            Self::Inkling(e) => e.fp8_kernels(),
+            Self::Qwen(..) => None,
+        }
+    }
+}
+
 fn linear_bf16_or_fp8(
-    engine: &InklingEngine,
+    engine: DraftTarget<'_>,
     mat: DenseMat,
     x: u64,
     m: i32,
@@ -280,7 +420,7 @@ fn linear_bf16_or_fp8(
 }
 
 fn linear_ctx(
-    engine: &InklingEngine,
+    engine: DraftTarget<'_>,
     mat: DenseMat,
     x: u64,
     m: i32,
@@ -306,6 +446,21 @@ impl DFlash2Engine {
         max_seq_len: usize,
     ) -> Result<Self, String> {
         engine.ctx().set_current().map_err(|e| e.to_string())?;
+        Self::load_target(dir, DraftTarget::Inkling(engine), guard, max_seq_len)
+    }
+
+    pub(crate) fn load_target(
+        dir: &Path,
+        engine: DraftTarget<'_>,
+        guard: &MemoryGuard,
+        max_seq_len: usize,
+    ) -> Result<Self, String> {
+        if max_seq_len != engine.capacity() {
+            return Err(format!(
+                "DFlash2 cache capacity {max_seq_len} must match target capacity {}",
+                engine.capacity()
+            ));
+        }
         let cfg = DFlash2Config::from_dir(dir)?;
         if !(2..=8).contains(&cfg.block_size) {
             return Err(format!("DFlash2 block_size must be in 2..=8, got {}", cfg.block_size));
@@ -327,7 +482,18 @@ impl DFlash2Engine {
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let inter = cfg.intermediate_size;
         let blk = cfg.block_size;
-        let valid_vocab_size = engine.config().text_config.unpadded_vocab_size;
+        let valid_vocab_size = match engine {
+            DraftTarget::Inkling(e) => {
+                if h != e.config().text_config.hidden_size || cfg.target_layer_ids.len() != 4 {
+                    return Err("DFlash2 checkpoint does not match Inkling target".into());
+                }
+                e.config().text_config.unpadded_vocab_size
+            }
+            DraftTarget::Qwen(e, _) => {
+                cfg.validate_qwen(&archive)?;
+                crate::BareModelEngine::vocab_size(e)
+            }
+        };
 
         let total_weight_bytes = archive.file_size_bytes();
         let tensor_count = archive.len();
@@ -420,7 +586,7 @@ impl DFlash2Engine {
         // Optional FP8 quantization of fc + 5-layer dense weights when --fp8-dense is active.
         let fp8_arena = if let Some(fk) = engine.fp8_kernels() {
             let fc_n = h;
-            let fc_k = 4 * h;
+            let fc_k = cfg.target_layer_ids.len() * h;
             let per_layer_fp8 =
                 q_dim * h + kv_dim * h + kv_dim * h + h * q_dim + inter * h + inter * h + h * inter;
             let per_layer_scales = (q_dim + kv_dim + kv_dim + h + inter + inter + h) * 4;
@@ -460,14 +626,15 @@ impl DFlash2Engine {
             None
         };
 
-        let nvfp4_head = if engine.fp8_unembed().is_some()
-            && std::env::var("BARE_DFLASH2_FP4_HEAD").as_deref() != Ok("0")
-        {
-            Some(Nvfp4Head::load(engine, &d2k, guard, valid_vocab_size, h)?)
-        } else {
-            None
+        let nvfp4_head = match engine {
+            DraftTarget::Inkling(e)
+                if e.fp8_unembed().is_some()
+                    && std::env::var("BARE_DFLASH2_FP4_HEAD").as_deref() != Ok("0") =>
+            {
+                Some(Nvfp4Head::load(e, &d2k, guard, valid_vocab_size, h)?)
+            }
+            _ => None,
         };
-
         let mut alloc = |bytes: usize| -> Result<u64, String> {
             arena
                 .alloc_aligned(bytes.max(16), DEFAULT_ARENA_ALIGN)
@@ -490,18 +657,19 @@ impl DFlash2Engine {
             draft_toks_buf.as_host_slice_mut::<i32>()[0] = cfg.mask_token_id as i32;
         }
         // Precompute mask_embed using InklingEngine's embed + embed_norm convention.
-        engine
-            .inkling_kernels()
-            .embed_lookup(
-                engine.stream(),
-                engine.embed_ptr(),
-                engine.embed_norm_ptr(),
+        match engine {
+            DraftTarget::Inkling(e) => e.inkling_kernels().embed_lookup(
+                e.stream(),
+                e.embed_ptr(),
+                e.embed_norm_ptr(),
                 draft_toks_buf.as_device_ptr(),
                 h as i32,
-                engine.config().text_config.rms_norm_eps,
+                e.config().text_config.rms_norm_eps,
                 mask_embed,
-            )
-            .map_err(|e| e.to_string())?;
+            ),
+            DraftTarget::Qwen(e, _) => e.dflash_embedding(cfg.mask_token_id, mask_embed),
+        }
+        .map_err(|e| e.to_string())?;
         engine.stream().synchronize().map_err(|e| e.to_string())?;
 
         let ctx_fc_out = alloc(CTX_PREFILL_BATCH * h * 2)?;
@@ -667,13 +835,13 @@ impl DFlash2Engine {
         if count == 0 {
             return Ok(());
         }
-        self.enqueue_context(engine, taps_bf16, start_pos, count)?;
+        self.enqueue_context(DraftTarget::Inkling(engine), taps_bf16, start_pos, count)?;
         engine.stream().synchronize().map_err(|e| e.to_string())
     }
 
-    fn enqueue_context(
+    pub(crate) fn enqueue_context(
         &self,
-        engine: &InklingEngine,
+        engine: DraftTarget<'_>,
         taps_bf16: u64,
         start_pos: usize,
         count: usize,
@@ -690,9 +858,18 @@ impl DFlash2Engine {
             let m = m_usize as i32;
             let m_u32 = m_usize as u32;
             let pos = start_pos + done;
-            let taps_chunk = taps_bf16 + (done * 4 * self.cfg.hidden_size * 2) as u64;
+            let features = self.cfg.target_layer_ids.len();
+            let taps_chunk = taps_bf16 + (done * features * self.cfg.hidden_size * 2) as u64;
 
-            linear_ctx(engine, self.fc, taps_chunk, m, 4 * h, h, self.ctx_fc_out)?;
+            linear_ctx(
+                engine,
+                self.fc,
+                taps_chunk,
+                m,
+                features as i32 * h,
+                h,
+                self.ctx_fc_out,
+            )?;
             ik.rms_norm_bf16(
                 stream,
                 m_u32,
@@ -728,18 +905,19 @@ impl DFlash2Engine {
                         self.cfg.rope_theta,
                     )
                     .map_err(|e| e.to_string())?;
-                self.d2k.write_context_kv(
-                    stream,
-                    self.ctx_k,
-                    self.ctx_v,
-                    self.k_ctx_caches[i],
-                    self.v_ctx_caches[i],
-                    pos as i32,
-                    m,
-                    kv_dim,
-                    engine.max_seq_len as i32,
-                )
-                .map_err(|e| e.to_string())?;
+                self.d2k
+                    .write_context_kv(
+                        stream,
+                        self.ctx_k,
+                        self.ctx_v,
+                        self.k_ctx_caches[i],
+                        self.v_ctx_caches[i],
+                        pos as i32,
+                        m,
+                        kv_dim,
+                        engine.capacity() as i32,
+                    )
+                    .map_err(|e| e.to_string())?;
             }
 
             done += m_usize;
@@ -748,11 +926,7 @@ impl DFlash2Engine {
         Ok(())
     }
 
-    fn run_draft_block_backbone(
-        &self,
-        engine: &InklingEngine,
-        blk: usize,
-    ) -> Result<(), String> {
+    fn run_draft_block_backbone(&self, engine: DraftTarget<'_>, blk: usize) -> Result<(), String> {
         let stream = engine.stream();
         let ik = engine.inkling_kernels();
         let m = blk as i32;
@@ -768,16 +942,18 @@ impl DFlash2Engine {
         let attn_scale = (self.cfg.head_dim as f32).powf(-0.5);
         let win = self.cfg.sliding_window as i32;
 
-        ik.embed_lookup(
-            stream,
-            engine.embed_ptr(),
-            engine.embed_norm_ptr(),
-            self.draft_toks_buf.as_device_ptr(),
-            h,
-            eps,
-            self.blk_hidden,
-        )
-        .map_err(|e| e.to_string())?;
+        if let DraftTarget::Inkling(engine) = engine {
+            ik.embed_lookup(
+                stream,
+                engine.embed_ptr(),
+                engine.embed_norm_ptr(),
+                self.draft_toks_buf.as_device_ptr(),
+                h,
+                eps,
+                self.blk_hidden,
+            )
+            .map_err(|e| e.to_string())?;
+        }
         for b in 1..blk {
             ik.copy_bf16(
                 stream,
@@ -878,7 +1054,7 @@ impl DFlash2Engine {
 
             const NUM_SPLITS: i32 = 8;
             self.d2k
-                .attn_flash_splitk_posptr(
+                .attn_flash_splitk_window(
                     stream,
                     self.blk_q,
                     self.k_ctx_caches[i],
@@ -895,6 +1071,7 @@ impl DFlash2Engine {
                     self.blk_attn_part_out,
                     self.blk_attn_part_m,
                     self.blk_attn_part_l,
+                    matches!(engine, DraftTarget::Qwen(..)),
                 )
                 .map_err(|e| e.to_string())?;
             self.dk
@@ -1013,36 +1190,50 @@ impl DFlash2Engine {
         // Project rows 1..blk-1 through the draft head and selector.
         let m_draft = (blk - 1) as i32;
         let h_draft = self.blk_normed + (self.cfg.hidden_size * 2) as u64;
-        if let Some(head) = &self.nvfp4_head {
-            self.d2k.linear_nvfp4_batched_f32(
-                stream, h_draft, head.packed, head.block_scales, head.row_scales,
-                m_draft, h, self.valid_vocab_size as i32, self.logits_f32,
-            ).map_err(|e| e.to_string())?;
-        } else if let (Some((u_fp8, u_scales)), Some(fk)) = (engine.fp8_unembed(), engine.fp8_kernels()) {
-            fk.linear_fp8_batched_f32(
-                stream,
-                h_draft,
-                u_fp8,
-                u_scales,
-                m_draft,
-                h,
-                self.valid_vocab_size as i32,
-                self.logits_f32,
-            )
-            .map_err(|e| e.to_string())?;
-        } else {
-            ik.linear_f32_batched(
-                stream,
-                h_draft,
-                engine.unembed_ptr(),
-                m_draft,
-                h,
-                self.valid_vocab_size as i32,
-                self.logits_f32,
-            )
-            .map_err(|e| e.to_string())?;
+        if let DraftTarget::Qwen(e, _) = engine {
+            e.dflash_project_head(h_draft, m_draft as usize, self.logits_f32)?;
+        } else if let DraftTarget::Inkling(engine) = engine {
+            if let Some(head) = &self.nvfp4_head {
+                self.d2k
+                    .linear_nvfp4_batched_f32(
+                        stream,
+                        h_draft,
+                        head.packed,
+                        head.block_scales,
+                        head.row_scales,
+                        m_draft,
+                        h,
+                        self.valid_vocab_size as i32,
+                        self.logits_f32,
+                    )
+                    .map_err(|e| e.to_string())?;
+            } else if let (Some((u_fp8, u_scales)), Some(fk)) =
+                (engine.fp8_unembed(), engine.fp8_kernels())
+            {
+                fk.linear_fp8_batched_f32(
+                    stream,
+                    h_draft,
+                    u_fp8,
+                    u_scales,
+                    m_draft,
+                    h,
+                    self.valid_vocab_size as i32,
+                    self.logits_f32,
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                ik.linear_f32_batched(
+                    stream,
+                    h_draft,
+                    engine.unembed_ptr(),
+                    m_draft,
+                    h,
+                    self.valid_vocab_size as i32,
+                    self.logits_f32,
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
-
         ik.linear_bf16_batched(
             stream,
             h_draft,
@@ -1069,7 +1260,7 @@ impl DFlash2Engine {
             .map_err(|e| e.to_string())
     }
 
-    fn ensure_draft_graph(&mut self, engine: &InklingEngine, blk: usize) -> Result<(), String> {
+    fn ensure_draft_graph(&mut self, engine: DraftTarget<'_>, blk: usize) -> Result<(), String> {
         if self.draft_graphs[blk].is_some() {
             return Ok(());
         }
@@ -1104,11 +1295,15 @@ impl DFlash2Engine {
 
     fn launch_draft_graph(
         &mut self,
-        engine: &InklingEngine,
+        engine: DraftTarget<'_>,
         anchor_tok: u32,
         start_pos: usize,
         blk: usize,
     ) -> Result<(), String> {
+        if let DraftTarget::Qwen(e, _) = engine {
+            e.dflash_embedding(anchor_tok, self.blk_hidden)
+                .map_err(|e| e.to_string())?;
+        }
         self.ensure_draft_graph(engine, blk)?;
         // Only the preceding draft graph touches these buffers, and it was
         // synchronized before its tokens were read. Commits use value positions.
@@ -1128,6 +1323,20 @@ impl DFlash2Engine {
         start_pos: usize,
         draft_steps: usize,
     ) -> Result<Vec<u32>, String> {
+        self.draft_target_block(
+            DraftTarget::Inkling(engine),
+            anchor_tok,
+            start_pos,
+            draft_steps,
+        )
+    }
+    pub(crate) fn draft_target_block(
+        &mut self,
+        engine: DraftTarget<'_>,
+        anchor_tok: u32,
+        start_pos: usize,
+        draft_steps: usize,
+    ) -> Result<Vec<u32>, String> {
         let k_steps = draft_steps.clamp(1, self.cfg.block_size - 1);
         let blk = k_steps + 1;
         self.launch_draft_graph(engine, anchor_tok, start_pos, blk)?;
@@ -1143,14 +1352,30 @@ impl DFlash2Engine {
         Ok(out)
     }
 
-    fn ensure_tree_draft_graph(&mut self, engine: &InklingEngine, blk: usize) -> Result<(), String> {
+    #[cfg(test)]
+    pub(crate) fn test_candidates(&self) -> Vec<i32> {
+        let mut bytes = vec![0; 7 * TOP_K * 4];
+        bare_cuda::copy_from_device_sync(&mut bytes, self.topk_ids).unwrap();
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i32::from_le_bytes(*b))
+            .collect()
+    }
+
+    fn ensure_tree_draft_graph(
+        &mut self,
+        engine: &InklingEngine,
+        blk: usize,
+    ) -> Result<(), String> {
         if self.tree_draft_graphs[blk].is_some() {
             return Ok(());
         }
         let stream = engine.stream();
         let mut launch_error = None;
         let graph = CudaGraphExec::capture(stream, || {
-            if let Err(err) = self.run_draft_block_backbone(engine, blk) {
+            if let Err(err) = self.run_draft_block_backbone(DraftTarget::Inkling(engine), blk) {
                 launch_error = Some(err);
                 return Err(CudaError {
                     code: -1,
@@ -1235,7 +1460,7 @@ impl DFlash2Engine {
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
         let k_steps = draft_steps.clamp(1, self.cfg.block_size - 1);
         let blk = k_steps + 1;
-        self.launch_draft_graph(engine, anchor_tok, start_pos, blk)?;
+        self.launch_draft_graph(DraftTarget::Inkling(engine), anchor_tok, start_pos, blk)?;
 
 
         let mut top_ids = vec![0i32; k_steps * TOP_K];
@@ -1309,7 +1534,7 @@ impl SpecDrafter {
         if let Self::Dflash2(d) = self {
             for k in steps {
                 let blk = k.clamp(1, d.cfg.block_size - 1) + 1;
-                d.ensure_draft_graph(engine, blk)?;
+                d.ensure_draft_graph(DraftTarget::Inkling(engine), blk)?;
             }
         }
         Ok(())
@@ -1326,7 +1551,9 @@ impl SpecDrafter {
         match self {
             Self::Dspark(d) => d.commit_context(engine, taps_bf16, start_pos, count),
             Self::Dflash2(d) if final_step => d.commit_context(engine, taps_bf16, start_pos, count),
-            Self::Dflash2(d) => d.enqueue_context(engine, taps_bf16, start_pos, count),
+            Self::Dflash2(d) => {
+                d.enqueue_context(DraftTarget::Inkling(engine), taps_bf16, start_pos, count)
+            }
         }
     }
 

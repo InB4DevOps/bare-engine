@@ -27,9 +27,7 @@ impl<'a> TargetOnlyFlags<'a> {
     pub fn observe(&mut self, flag: &'a str) {
         if matches!(
             flag,
-            "--drafter"
-                | "--spec"
-                | "--draft-steps"
+            "--draft-steps"
                 | "--image"
                 | "--fp8-dense"
                 | "--exact-prefill"
@@ -119,6 +117,13 @@ impl Prompt<'_> {
     }
 }
 
+#[derive(Debug)]
+pub(super) enum Accelerator {
+    Target,
+    Mtp(usize),
+    Dflash2(std::path::PathBuf),
+}
+
 struct Backend {
     engine: Qwen35Engine,
     tokenizer: Arc<BareTokenizer>,
@@ -133,7 +138,7 @@ impl Backend {
         dir: &Path,
         context: Option<usize>,
         mem: MemoryGuardConfig,
-        mtp: usize,
+        accelerator: &Accelerator,
     ) -> Result<Self, String> {
         let start = Instant::now();
         let tokenizer = BareTokenizer::from_dir(dir)?;
@@ -147,13 +152,17 @@ impl Backend {
         let think_end = marker("</think>")?;
         let dev = CudaDevice::get(0).map_err(|e| e.to_string())?;
         let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
-        let engine = Qwen35Engine::load_with_mtp_depth(
-            dir,
-            ctx,
-            &MemoryGuard::new(mem),
-            context.unwrap_or(DEFAULT_CONTEXT),
-            mtp,
-        )?;
+        let guard = MemoryGuard::new(mem);
+        let cap = context.unwrap_or(DEFAULT_CONTEXT);
+        let engine = match accelerator {
+            Accelerator::Dflash2(path) => {
+                Qwen35Engine::load_with_dflash2(dir, ctx, &guard, cap, path)?
+            }
+            Accelerator::Mtp(mtp) => {
+                Qwen35Engine::load_with_mtp_depth(dir, ctx, &guard, cap, *mtp)?
+            }
+            Accelerator::Target => Qwen35Engine::load(dir, ctx, &guard, cap)?,
+        };
         println!(
             "Cold load: {:.1} ms (qwen3_5, context={}, chunk={})",
             start.elapsed().as_secs_f64() * 1000.,
@@ -501,9 +510,9 @@ pub(super) fn run(
     prompt: Prompt,
     max_tokens: usize,
     sampling: &SamplingParams,
-    mtp: usize,
+    accelerator: &Accelerator,
 ) -> Result<(), String> {
-    let mut backend = Backend::load(dir, context, mem, mtp)?;
+    let mut backend = Backend::load(dir, context, mem, accelerator)?;
     let ids = prompt.encode(&backend)?;
     let mut text = String::new();
     let mut reasoning = String::new();
@@ -547,9 +556,9 @@ pub(super) fn bench(
     mem: MemoryGuardConfig,
     prompt: Prompt,
     tokens: usize,
-    mtp: usize,
+    accelerator: &Accelerator,
 ) -> Result<(), String> {
-    let mut backend = Backend::load(dir, context, mem, mtp)?;
+    let mut backend = Backend::load(dir, context, mem, accelerator)?;
     let ids = prompt.encode(&backend)?;
     let sampling = SamplingParams::default();
     let engine = &mut backend.engine;
@@ -559,9 +568,13 @@ pub(super) fn bench(
     engine.reset_caches()?;
     let gen = generate_stream(engine, &ids, tokens, &sampling, &mut |_| true)?;
     print_metrics(ids.len(), &gen);
-    if mtp != 0 {
+    if matches!(accelerator, Accelerator::Mtp(_)) {
         let (proposed, accepted) = engine.mtp_counts();
         println!("MTP drafts accepted: {accepted}/{proposed}");
+    }
+    if matches!(accelerator, Accelerator::Dflash2(_)) {
+        let (p, a) = engine.dflash2_counts();
+        println!("DFlash2 drafts accepted: {a}/{p}");
     }
     println!("Output Hash: {:016x}", super::fnv1a_tokens(&gen.token_ids));
     Ok(())
@@ -574,11 +587,11 @@ pub(super) fn serve(
     bind: &str,
     model_id: String,
     config: ServeConfig,
-    mtp: usize,
+    accelerator: &Accelerator,
 ) -> Result<(), String> {
-    let mut backend = Backend::load(dir, context, mem, mtp)?;
+    let mut backend = Backend::load(dir, context, mem, accelerator)?;
     backend.model_id = model_id;
-    println!("bare serve listening on http://{bind} (qwen3_5 text, mtp={mtp})");
+    println!("bare serve listening on http://{bind} (qwen3_5 text, {accelerator:?})");
     serve_http_with_config(bind, backend, config)
 }
 

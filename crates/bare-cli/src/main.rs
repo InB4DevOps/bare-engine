@@ -104,6 +104,36 @@ fn parse_drafter_flag(args: &[String], idx: &mut usize) -> Result<DrafterChoice,
     }
 }
 
+fn qwen_accelerator(
+    choice: &DrafterChoice,
+    enabled: bool,
+    mtp: usize,
+) -> Result<qwen35_cli::Accelerator, String> {
+    use qwen35_cli::Accelerator;
+    if !enabled {
+        return Ok(if mtp == 0 {
+            Accelerator::Target
+        } else {
+            Accelerator::Mtp(mtp)
+        });
+    }
+    if mtp != 0 {
+        return Err("--drafter and --mtp cannot be combined".into());
+    }
+    let DrafterChoice::Dflash2(explicit) = choice else {
+        return Err(
+            "qwen3_5 speculation requires --drafter dflash2 or a Qwen DFlash2 checkpoint path"
+                .into(),
+        );
+    };
+    let path = explicit.clone().unwrap_or_else(|| {
+        hf_hub_dir().join(
+            "models--z-lab--Qwen3.8-27B-DFlash2/snapshots/50307d4c4cde6860d4eee73e2547cd786fe8e8a4",
+        )
+    });
+    resolve_dflash2_dir(Some(&path)).map(Accelerator::Dflash2)
+}
+
 fn resolve_dflash2_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
         if p.join("config.json").is_file() && p.join("model.safetensors").is_file() {
@@ -266,6 +296,17 @@ fn download_hf_file(spec: &str, dir: &Path, fname: &str) -> Result<(), String> {
     fs::rename(&part, &dst).map_err(|e| format!("failed to finalize {}: {e}", dst.display()))
 }
 
+fn hf_hub_dir() -> PathBuf {
+    env::var_os("HF_HUB_CACHE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            env::var_os("HF_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home_dir().join(".cache/huggingface"))
+                .join("hub")
+        })
+}
+
 fn resolve_model_dir(spec: &str, need_spec: bool, mtp: bool) -> Result<PathBuf, String> {
     let p = Path::new(spec);
     if p.is_dir() {
@@ -292,10 +333,7 @@ fn resolve_model_dir(spec: &str, need_spec: bool, mtp: bool) -> Result<PathBuf, 
         return selected(bare_dir);
     }
 
-    let hub = env::var_os("HF_HUB_CACHE").map(PathBuf::from).unwrap_or_else(|| {
-        env::var_os("HF_HOME").map(PathBuf::from)
-            .unwrap_or_else(|| home_dir().join(".cache/huggingface")).join("hub")
-    });
+    let hub = hf_hub_dir();
     let repo = hub.join(format!("models--{slug}"));
     let hf_snaps = repo.join("snapshots");
     if let Ok(revision) = fs::read_to_string(repo.join("refs/main")) {
@@ -601,7 +639,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--spec] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--spec | --drafter <name-or-path>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1]"
                 );
                 return Ok(());
             }
@@ -621,12 +659,22 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     }
     if kind == ModelKind::Qwen35 {
         qwen35_flags.check()?;
+        let accelerator = qwen_accelerator(&drafter_choice, use_spec, mtp)?;
         if raw_prompt && reasoning_effort.is_some() {
             return Err("--reasoning-effort requires a chat prompt".into());
         }
-        return qwen35_cli::run(&dir, max_seq_len, mem_cfg, qwen35_cli::Prompt {
-            text: &prompt, effort: (!raw_prompt).then(|| reasoning_effort.unwrap_or(0.9)),
-        }, max_tokens, &sampling, mtp);
+        return qwen35_cli::run(
+            &dir,
+            max_seq_len,
+            mem_cfg,
+            qwen35_cli::Prompt {
+                text: &prompt,
+                effort: (!raw_prompt).then(|| reasoning_effort.unwrap_or(0.9)),
+            },
+            max_tokens,
+            &sampling,
+            &accelerator,
+        );
     }
     let reasoning_effort = reasoning_effort.unwrap_or(0.0);
     if kind == ModelKind::Qwen3Moe {
@@ -838,9 +886,18 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     }
     if kind == ModelKind::Qwen35 {
         qwen35_flags.check()?;
-        return qwen35_cli::bench(&dir, max_seq_len, mem_cfg, qwen35_cli::Prompt {
-            text: &prompt, effort: chat.then_some(reasoning_effort),
-        }, tokens, mtp);
+        let accelerator = qwen_accelerator(&drafter_choice, use_spec, mtp)?;
+        return qwen35_cli::bench(
+            &dir,
+            max_seq_len,
+            mem_cfg,
+            qwen35_cli::Prompt {
+                text: &prompt,
+                effort: chat.then_some(reasoning_effort),
+            },
+            tokens,
+            &accelerator,
+        );
     }
     if kind == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
@@ -2167,14 +2224,23 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     }
     if kind == ModelKind::Qwen35 {
         qwen35_flags.check()?;
+        let accelerator =
+            qwen_accelerator(&engine_options.drafter_choice, engine_options.use_spec, mtp)?;
         if batch_lanes != 1 {
             return Err("qwen3_5 supports one live sequence".into());
         }
         if prefix_slots.is_some_and(|n| n > 0) {
             return Err("qwen3_5 cannot reuse a prefix; use --prefix-slots 0 or auto".into());
         }
-        return qwen35_cli::serve(&dir, engine_options.max_seq_len, engine_options.mem_cfg,
-            &bind_addr, model_spec.to_string_lossy().into_owned(), serve_config, mtp);
+        return qwen35_cli::serve(
+            &dir,
+            engine_options.max_seq_len,
+            engine_options.mem_cfg,
+            &bind_addr,
+            model_spec.to_string_lossy().into_owned(),
+            serve_config,
+            &accelerator,
+        );
     }
     let ssd = engine_options.ssd_config()?;
     if kind == ModelKind::Qwen3Moe {

@@ -10,7 +10,9 @@ use std::path::Path;
 
 pub const PREFILL_CHUNK: usize = 64;
 mod draft;
+mod flash;
 use draft::Draft;
+use flash::Flash;
 
 fn cuda(e: CudaError) -> String {
     e.to_string()
@@ -36,6 +38,8 @@ fn high_padding_scores_are_excluded_from_generation() {
 /// One sequence, one ordered CUDA stream. The context outlives every allocation.
 pub struct Qwen35Engine {
     // Graphs retain device addresses. Drop them before the stream and arenas.
+    flash: Option<Flash>,
+    flash_active: bool,
     decode_graphs: Vec<std::sync::OnceLock<bare_cuda::CudaGraphExec>>,
     kernels: Qwen35Kernels,
     stream: CudaStream,
@@ -93,6 +97,25 @@ impl Qwen35Engine {
         max_seq_len: usize,
         depth: usize,
     ) -> Result<Self, String> {
+        Self::load_configured(dir, ctx, guard, max_seq_len, depth, None)
+    }
+    pub fn load_with_dflash2(
+        dir: &Path,
+        ctx: CudaContext,
+        guard: &MemoryGuard,
+        max_seq_len: usize,
+        drafter: &Path,
+    ) -> Result<Self, String> {
+        Self::load_configured(dir, ctx, guard, max_seq_len, 0, Some(drafter))
+    }
+    fn load_configured(
+        dir: &Path,
+        ctx: CudaContext,
+        guard: &MemoryGuard,
+        max_seq_len: usize,
+        depth: usize,
+        drafter: Option<&Path>,
+    ) -> Result<Self, String> {
         let config = Qwen35Config::from_file(dir.join("config.json"))?;
         let sampleable_vocab =
             crate::tokenizer::BareTokenizer::from_dir(dir)?.contiguous_vocab_size(VOCAB)?;
@@ -108,6 +131,9 @@ impl Qwen35Engine {
         if let Some(binding) = &draft {
             binding.include_depth(&mut plan, max_seq_len, chunk, depth)?;
         }
+        if let Some(dir) = drafter {
+            Flash::budget(dir, &mut plan, max_seq_len, chunk)?;
+        }
         plan.guarded_budget(guard)?;
         ctx.set_current().map_err(cuda)?;
         let alloc = |n: u64| DeviceBuffer::alloc(n as usize).map_err(cuda);
@@ -121,6 +147,8 @@ impl Qwen35Engine {
         let weights = binding.into_weights();
         drop(archive);
         let mut engine = Self {
+            flash: None,
+            flash_active: false,
             decode_graphs: (0..LAYERS).map(|_| Default::default()).collect(),
             kernels: Qwen35Kernels::load().map_err(cuda)?,
             stream: CudaStream::new().map_err(cuda)?,
@@ -143,8 +171,46 @@ impl Qwen35Engine {
             draft_active: depth != 0,
             ctx,
         };
+        if let Some(dir) = drafter {
+            engine.flash = Some(Flash::load(&engine, dir, guard, chunk)?);
+        }
         engine.reset_caches()?;
         Ok(engine)
+    }
+    pub(crate) fn dflash_stream(&self) -> &CudaStream {
+        &self.stream
+    }
+    pub(crate) fn dflash_embedding(&self, token: u32, dst: u64) -> Result<(), CudaError> {
+        copy_device_async(
+            dst,
+            self.ptr(self.weights.embed) + u64::from(token) * draft::ROW,
+            HIDDEN * 2,
+            &self.stream,
+        )
+    }
+    pub(crate) fn dflash_project_head(
+        &self,
+        hidden: u64,
+        rows: usize,
+        out: u64,
+    ) -> Result<(), String> {
+        let chunk = Chunk::new(self, 1);
+        for row in 0..rows {
+            chunk
+                .logits_from(
+                    hidden + row as u64 * draft::ROW,
+                    self.scores.as_device_ptr(),
+                )
+                .map_err(cuda)?;
+            copy_device_async(
+                out + (row * self.sampleable_vocab * 4) as u64,
+                self.scores.as_device_ptr(),
+                self.sampleable_vocab * 4,
+                &self.stream,
+            )
+            .map_err(cuda)?;
+        }
+        Ok(())
     }
     fn ptr(&self, id: TensorId) -> u64 {
         self.arena.as_device_ptr() + id.offset()
@@ -182,6 +248,7 @@ impl Qwen35Engine {
         // Partial enqueues, asynchronous faults and observer failures all require
         // resetting the entire hybrid state. Commit only after the logits transfer.
         self.valid = false;
+        self.finish_flash_block()?;
         if let Some(d) = self.draft.as_mut() {
             d.pending.clear();
             d.prepared = None;
@@ -197,6 +264,9 @@ impl Qwen35Engine {
                 if pos + ids.len() == end { layers } else { &[] },
                 &mut observe,
             )?;
+            if self.flash_active {
+                self.commit_flash_context(pos, ids.len())?;
+            }
             if self.draft_active {
                 let draft = self.draft.as_ref().unwrap();
                 chunk
@@ -274,6 +344,10 @@ impl BareModelEngine for Qwen35Engine {
     }
     fn reset_caches(&mut self) -> Result<(), String> {
         self.valid = false;
+        self.flash_active = self.flash.is_some();
+        if let Some(f) = &mut self.flash {
+            f.clear();
+        }
         self.draft_active = self.draft.is_some();
         if let Some(d) = self.draft.as_mut() {
             d.pending.clear();
@@ -300,12 +374,18 @@ impl BareModelEngine for Qwen35Engine {
         self.prefill(&[token])
     }
     fn prepare_generation(&mut self, greedy: bool) {
+        self.flash_active =
+            self.flash.is_some() && greedy && (self.position == 0 || self.flash_active);
         // A live target-only prefix has no draft KV and cannot switch to MTP.
         self.draft_active =
             self.draft.is_some() && greedy && (self.position == 0 || self.draft_active);
     }
     fn greedy_step(&mut self, token: u32, remaining: usize) -> Result<u32, String> {
-        self.decode_greedy_step(token, remaining)
+        if self.flash_active {
+            self.flash_step(token, remaining)
+        } else {
+            self.decode_greedy_step(token, remaining)
+        }
     }
     fn logits(&self) -> &[f32] {
         if self.valid && self.position > 0 {
@@ -404,6 +484,22 @@ impl<'a> Chunk<'a> {
             }
             if matches!(layer.attention, Attention::Linear(_)) {
                 linear += 1;
+            }
+            if e.flash_active {
+                let flash = e.flash.as_ref().unwrap();
+                if let Some(slot) = flash.taps.iter().position(|&id| id == i) {
+                    unsafe {
+                        e.kernels.capture_feature(
+                            &e.stream,
+                            self.rows,
+                            self.residual,
+                            self.branch,
+                            flash.features.as_device_ptr() + slot as u64 * draft::ROW,
+                            (flash.taps.len() * HIDDEN) as u32,
+                        )
+                    }
+                    .map_err(cuda)?;
+                }
             }
             if layers.contains(&i) {
                 observe(i, &self.last_residual().map_err(cuda)?)?;

@@ -183,7 +183,7 @@ impl Draft {
     }
 }
 
-fn read_scores(device: u64, scores: &mut [f32]) -> Result<(), CudaError> {
+pub(super) fn read_scores(device: u64, scores: &mut [f32]) -> Result<(), CudaError> {
     // All bit patterns are valid f32 and we overwrite the whole initialized row.
     let bytes = unsafe {
         std::slice::from_raw_parts_mut(

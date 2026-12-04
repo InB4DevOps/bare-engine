@@ -292,6 +292,46 @@ impl Dflash2Kernels {
     pub fn attn_flash_splitk_posptr(
         &self,
         stream: &CudaStream,
+        q: u64,
+        k_ctx: u64,
+        v_ctx: u64,
+        k_blk: u64,
+        v_blk: u64,
+        ctx_len: u64,
+        blk_len: i32,
+        num_q_heads: i32,
+        num_kv_heads: i32,
+        window_size: i32,
+        num_splits: i32,
+        attn_scale: f32,
+        part_out: u64,
+        part_m: u64,
+        part_l: u64,
+    ) -> Result<(), CudaError> {
+        self.attn_flash_splitk_window(
+            stream,
+            q,
+            k_ctx,
+            v_ctx,
+            k_blk,
+            v_blk,
+            ctx_len,
+            blk_len,
+            num_q_heads,
+            num_kv_heads,
+            window_size,
+            num_splits,
+            attn_scale,
+            part_out,
+            part_m,
+            part_l,
+            false,
+        )
+    }
+
+    pub fn attn_flash_splitk_window(
+        &self,
+        stream: &CudaStream,
         mut q: u64,
         mut k_ctx: u64,
         mut v_ctx: u64,
@@ -307,7 +347,9 @@ impl Dflash2Kernels {
         mut part_out: u64,
         mut part_m: u64,
         mut part_l: u64,
+        per_query_window: bool,
     ) -> Result<(), CudaError> {
+        let mut per_query_window = i32::from(per_query_window);
         let g = num_q_heads / num_kv_heads;
         let threads = (32 * g * blk_len) as u32;
         let mut p = [
@@ -326,6 +368,7 @@ impl Dflash2Kernels {
             &mut part_out as *mut _ as *mut c_void,
             &mut part_m as *mut _ as *mut c_void,
             &mut part_l as *mut _ as *mut c_void,
+            &mut per_query_window as *mut _ as *mut c_void,
         ];
         launch_raw(
             self.attn_flash_splitk_posptr,

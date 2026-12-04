@@ -18,7 +18,7 @@ flock /tmp/bare-gpu.lock "$B" run "$M" --prompt 'Name one planet in the solar sy
 flock /tmp/bare-gpu.lock "$B" serve "$M" --max-seq-len 33024 --max-mem-gb 64 --port 8080
 ```
 
-Default chat uses the shipped generation template with thinking enabled; `--reasoning-effort none` disables it. `run --raw` skips chat formatting. On the loopback listener, `/v1/completions` accepts plain text or one flat array of token IDs. Supplying `[198,198]` rather than its decoded text preserves both input positions. The adapter streams text and reasoning separately; `248046` and `248044` both stop generation and count as a completion token without emitting text. It resets KV position, recurrent matrices and convolution history between requests. Images, tools, structured output, prefix reuse, multi-lane inference and DFlash2 are outside this backend.
+Default chat uses the shipped generation template with thinking enabled; `--reasoning-effort none` disables it. `run --raw` skips chat formatting. On the loopback listener, `/v1/completions` accepts plain text or one flat array of token IDs. Supplying `[198,198]` rather than its decoded text preserves both input positions. The adapter streams text and reasoning separately; `248046` and `248044` both stop generation and count as a completion token without emitting text. It resets KV position, recurrent matrices and convolution history between requests. Images, tools, structured output, prefix reuse and multi-lane inference are outside this backend.
 
 ```bash
 curl -fsS localhost:8080/health
@@ -31,6 +31,48 @@ curl -fsS localhost:8080/v1/messages -H 'Content-Type: application/json' \
 ```
 
 On the pinned model, raw `[42]` returned `ıbrıs Türk Elektrik Kurumu` (1 input, 8 output, zero cached). Chat and Anthropic JSON/SSE with thinking disabled returned `Mars` (20 input, 3 output including EOS); the Anthropic stream ended with `message_stop`. On a decode disconnect the server generated 2 of 1,024 budgeted tokens; replay after both decode and prefill disconnects matched the original response and usage.
+
+## DFlash2 greedy decode
+
+Download the native BF16 drafter once. `--drafter dflash2` resolves the pinned
+snapshot in the Hugging Face cache; `--drafter /path/to/checkpoint` selects a
+local directory containing `config.json` and `model.safetensors`.
+
+```bash
+hf download z-lab/Qwen3.8-27B-DFlash2 config.json model.safetensors \
+    --revision 50307d4c4cde6860d4eee73e2547cd786fe8e8a4
+flock /tmp/bare-gpu.lock "$B" run "$M" --drafter dflash2 --raw --prompt 'The capital of France is'
+flock /tmp/bare-gpu.lock "$B" bench "$M" --drafter dflash2 --prompt 'The capital of France is' --tokens 128
+flock /tmp/bare-gpu.lock "$B" serve "$M" --drafter dflash2 --max-seq-len 4352 --port 8080
+```
+
+The drafter consumes five target hidden layers and proposes seven continuation
+IDs per block. The target verifies a bounded prefix. `bench` reports accepted
+and proposed tokens; proposals beyond the remaining token budget are excluded.
+Use `temperature: 0` for greedy HTTP requests. Sampled requests use ordinary
+target sampling. MTP and DFlash2 are mutually exclusive. When neither is
+selected, no speculative weights or rollback buffers are allocated.
+
+On GB10, the initial integrated CLI comparison matched `d0daada`'s entire
+greedy output in all 21 trials. The table gives median decode tokens/s from
+three fresh runs per mode, alternating execution order, with identical prompt
+IDs, a 256-token budget and MTP off. Loading, prefill and the first prediction
+are excluded. The two-prediction warmup does not capture the DFlash2 graph;
+its first capture is included in decode time. Counts are per trial.
+
+| Prompt | Target only | DFlash2 | Speed ratio | Accepted / proposed |
+|---|---:|---:|---:|---:|
+| Rust (21 IDs) | 11.31 | 38.92 | 3.44× | 53 / 63 |
+| Prose (10 IDs) | 11.26 | 10.20 | 0.91× | 103 / 497 |
+| 128 IDs | 11.26 | 50.23 | 4.46× | 223 / 223 |
+| 512 IDs | 11.30 | 50.11 | 4.43× | 223 / 223 |
+| 1,024 IDs | 11.28 | 49.83 | 4.42× | 223 / 223 |
+| 2,048 IDs | 11.23 | 49.53 | 4.41× | 223 / 223 |
+| 4,096 IDs | 11.12 | 48.83 | 4.39× | 223 / 223 |
+
+The five length-scaling prompts generate repetitive continuations: all 223
+proposals were accepted for each. The prose prompt illustrates the cost of
+rejections: only 20.7% were accepted, and decode was 9.4% slower.
 
 ## Accuracy against the checkpoint
 
