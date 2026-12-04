@@ -5,7 +5,7 @@ mod engine;
 mod mtp;
 pub use mtp::{parse_mtp_depth,MtpBinding, MAX_MTP_DEPTH,MTP_FILE};
 mod weights;
-pub use archive::{is_text_tensor, Qwen35Archive};
+pub use archive::{is_relative_shard_path, is_text_tensor, Qwen35Archive};
 pub use config::{LayerType, Qwen35Config};
 pub use engine::{Qwen35Engine, PREFILL_CHUNK};
 pub use weights::*;
@@ -32,7 +32,10 @@ pub struct MemoryEstimate {
     /// Persistent CPU copy exposed by `logits()`, charged to the GB10 shared budget.
     pub host_logits_bytes: u64,
     pub alignment_bytes: u64,
+    /// Persistent allocations after loading.
     pub total_bytes: u64,
+    /// Largest set of coexisting allocations while streaming target or drafter weights.
+    pub upload_peak_bytes: u64,
 }
 
 /// Four BF16 hidden slabs and three FP32-sized intermediate slabs. The engine
@@ -102,13 +105,16 @@ impl Qwen35Binding<'_> {
             alignment_bytes,
             host_logits_bytes,
             total_bytes,
+            upload_peak_bytes: self.weight_arena
+                .checked_add(self.staging_bytes() as u64)
+                .ok_or("target upload size overflow")?,
         })
     }
 }
 
 impl MemoryEstimate {
     pub fn check_budget(&self, budget: &MemoryBudget) -> Result<(), String> {
-        if self.total_bytes > budget.hard_ceiling_bytes {
+        if self.total_bytes.max(self.upload_peak_bytes) > budget.hard_ceiling_bytes {
             return Err(self.shortfall(budget.hard_ceiling_bytes));
         }
         Ok(())
@@ -117,7 +123,7 @@ impl MemoryEstimate {
     fn shortfall(&self, available: u64) -> String {
         format!(
             "Qwen35 requires {} bytes, available {available} bytes after OS reserve",
-            self.total_bytes
+            self.total_bytes.max(self.upload_peak_bytes)
         )
     }
 

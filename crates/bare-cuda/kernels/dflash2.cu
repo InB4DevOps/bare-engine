@@ -375,7 +375,8 @@ extern "C" __global__ void dflash2_attn_flash_splitk_posptr_bf16(
     float* __restrict__ part_out,
     float* __restrict__ part_m,
     float* __restrict__ part_l,
-    int kv_cap
+    int kv_cap,
+    int per_query_window
 ) {
     int ctx_len = *position;
     int kv_h = blockIdx.x;
@@ -442,6 +443,8 @@ extern "C" __global__ void dflash2_attn_flash_splitk_posptr_bf16(
         __syncthreads();
 
         for (int ti = 0; ti < tile_len; ++ti) {
+            // Qwen's noncausal local attention uses each query's own sliding window.
+            if (per_query_window && window_size > 0 && ctx_len + t_tok - (ctx_start + t_tile + ti) >= window_size) continue;
             const uint2* sm_k2 = reinterpret_cast<const uint2*>(smem_k[ti]);
             uint2 kv = sm_k2[lane];
             const __nv_bfloat162* kp = reinterpret_cast<const __nv_bfloat162*>(&kv);

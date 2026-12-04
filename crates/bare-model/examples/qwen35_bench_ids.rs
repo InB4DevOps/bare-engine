@@ -24,6 +24,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             depth
         };
     }
+    let drafter = if let Some(i) = args
+        .iter()
+        .skip(3)
+        .position(|s| s == "--drafter")
+        .map(|i| i + 3)
+    {
+        if depth != 0 || i + 1 >= args.len() {
+            return Err("expected --drafter DIR without MTP".into());
+        }
+        args.remove(i);
+        Some(args.remove(i))
+    } else {
+        None
+    };
     let mut mem = MemoryGuardConfig::default();
     match args.get(3..) {
         Some([]) => {}
@@ -37,7 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => {
             return Err(
-                "usage: qwen35_bench_ids MODEL IDS.json EXPECTED_LENGTH [--max-mem-gb N] [--mtp]"
+                "usage: qwen35_bench_ids MODEL IDS.json EXPECTED_LENGTH [--max-mem-gb N] [--mtp | --drafter DIR]"
                     .into(),
             )
         }
@@ -52,13 +66,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let device = CudaDevice::get(0)?;
     let ctx = CudaContext::primary(&device)?;
     let load_start = std::time::Instant::now();
-    let mut engine = Qwen35Engine::load_with_mtp_depth(
-        Path::new(&args[0]),
-        ctx,
-        &MemoryGuard::new(mem),
-        cap,
-        depth,
-    )?;
+    let guard = MemoryGuard::new(mem);
+    let mut engine = match &drafter {
+        Some(dir) => {
+            Qwen35Engine::load_with_dflash2(Path::new(&args[0]), ctx, &guard, cap, Path::new(dir))?
+        }
+        None => Qwen35Engine::load_with_mtp_depth(Path::new(&args[0]), ctx, &guard, cap, depth)?,
+    };
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.;
     let greedy = SamplingParams::default();
     generate_stream(
@@ -75,13 +89,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let timed = out.token_ids.len() - 1;
     assert_eq!(engine.pos(), expected + timed);
     let eos = engine.is_stop_token(out.token_ids[timed]);
-    let (proposed, accepted) = engine.mtp_counts();
+    let (proposed, accepted) = if drafter.is_some() {
+        engine.dflash2_counts()
+    } else {
+        engine.mtp_counts()
+    };
     assert!(eos || out.token_ids.len() == BUDGET);
     println!(
         "{}",
         json!({
             "prompt": ids.len(), "cap": engine.max_seq_len(), "budget": BUDGET, "load_ms":load_ms,
-            "mtp":depth>0,"depth":depth,"verified_by_position":engine.mtp_counts_by_position(), "proposed":proposed,"accepted":accepted,
+            "dflash2":drafter.is_some(),"mtp":depth>0,"depth":depth,"verified_by_position":engine.mtp_counts_by_position(), "proposed":proposed,"accepted":accepted,
             "emitted": out.token_ids.len(), "timed": timed, "eos": eos,
             "prefill_ms": out.prefill_ms, "decode_ms": out.decode_ms,
             "decode_tok_s": out.decode_tok_s, "output_ids": out.token_ids

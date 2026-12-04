@@ -359,6 +359,22 @@ fn shard_fixture(left: &[&str], right: &[&str], owners: Value) -> Fixture {
 const EMBED: &str = "model.language_model.embed_tokens.weight";
 const HEAD: &str = "lm_head.weight";
 
+#[test]
+fn shard_names_are_relative_even_for_optional_weights() {
+    let f = Fixture::new();
+    for name in [HEAD, "model.visual.bias"] {
+        for path in ["", "/not-a-shard", "../other/model.safetensors", "parts/../head.safetensors"] {
+            f.write_index(json!({name: path}));
+            let err = Qwen35Archive::open_dir(&f.0).err().expect("invalid shard name accepted");
+            assert!(err.contains("invalid shard path") && err.contains(name), "{err}");
+        }
+    }
+    fs::create_dir(f.0.join("parts")).unwrap();
+    raw_shard(&f, "parts/head.safetensors", r#"{"lm_head.weight":{"dtype":"U8","shape":[2],"data_offsets":[0,2]}}"#, &[1, 2]);
+    f.write_index(json!({HEAD: "parts/head.safetensors"}));
+    assert!(Qwen35Archive::open_dir(&f.0).is_ok());
+}
+
 fn raw_shard(f: &Fixture, file: &str, header: &str, payload: &[u8]) {
     let mut shard = fs::File::create(f.0.join(file)).unwrap();
     shard
@@ -366,6 +382,26 @@ fn raw_shard(f: &Fixture, file: &str, header: &str, payload: &[u8]) {
         .unwrap();
     shard.write_all(header.as_bytes()).unwrap();
     shard.write_all(payload).unwrap();
+}
+
+#[test]
+fn selected_tensor_ranges_must_not_overlap_within_a_shard() {
+    let f = Fixture::new();
+    f.write_index(json!({EMBED:"model.safetensors", HEAD:"model.safetensors"}));
+    for (offsets, allowed) in [([2, 4], true), ([1, 3], false), ([0, 2], false)] {
+        let header = json!({
+            EMBED: {"dtype":"U8","shape":[2],"data_offsets":[0,2]},
+            HEAD: {"dtype":"U8","shape":[2],"data_offsets":offsets}
+        });
+        raw_shard(&f, "model.safetensors", &header.to_string(), &[1, 2, 3, 4]);
+        let result = Qwen35Archive::open_dir(&f.0);
+        if allowed {
+            assert!(result.is_ok());
+        } else {
+            let err = result.err().expect("overlap accepted");
+            assert!(err.contains(EMBED) && err.contains(HEAD) && err.contains("overlap"), "{err}");
+        }
+    }
 }
 
 #[test]
@@ -578,6 +614,11 @@ fn context_budget_and_guard_boundary() {
     assert_eq!(m.logits_bytes, 248320 * 4);
     assert_eq!(m.host_logits_bytes, 993_280);
     assert_eq!(m.total_bytes, 26_113_477_632);
+    // The widest tiled FP8 projection uses a single 512-row slab.
+    assert_eq!(
+        m.upload_peak_bytes,
+        m.weight_arena_bytes + (512 * INTERMEDIATE) as u64
+    );
     assert_eq!(m.alignment_bytes, 108_160);
     assert_eq!(
         m.total_bytes,
@@ -628,6 +669,16 @@ fn context_budget_and_guard_boundary() {
         err.contains(&m.total_bytes.to_string()) && err.contains(&(m.total_bytes - 1).to_string()),
         "{err}"
     );
+    // A peak above steady state must participate in the same one-byte guard boundary.
+    let mut upload_limited = m.clone();
+    upload_limited.upload_peak_bytes = m.total_bytes + 1;
+    info.mem_available_bytes = m.total_bytes + GIB;
+    let budget = guard
+        .compute_budget_from_info(&info, m.weights_bytes)
+        .unwrap();
+    assert!(upload_limited.check_budget(&budget).is_err());
+    upload_limited.upload_peak_bytes -= 1;
+    upload_limited.check_budget(&budget).unwrap();
     info.mem_available_bytes = 112 * GIB;
     for (cap, ceiling) in [(Some(64 * GIB), 56 * GIB), (None, 100 * GIB)] {
         let guard = MemoryGuard::new(MemoryGuardConfig {

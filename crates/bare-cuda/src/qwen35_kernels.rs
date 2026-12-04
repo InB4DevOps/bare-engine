@@ -113,6 +113,7 @@ pub struct DeltaState {
 }
 
 pub struct Qwen35Kernels {
+    capture_feature: CUfunction,
     _module: CudaModule,
     quant_fp8: CUfunction,
     row_major: ProjectionFunctions,
@@ -182,6 +183,7 @@ impl Qwen35Kernels {
         let module = CudaModule::from_cubin(CUBIN)?;
         let get = |name| module.function(name).map(|f| f.raw());
         Ok(Self {
+            capture_feature: get("qwen35_capture_feature")?,
             quant_fp8: get("qwen35_quant_fp8")?,
             row_major: ProjectionFunctions {
                 fp8: get("qwen35_project_fp8")?,
@@ -218,6 +220,28 @@ impl Qwen35Kernels {
             swiglu: get("qwen35_swiglu")?,
             _module: module,
         })
+    }
+
+    /// Capture one layer in a row-major `[rows,taps,5120]` feature buffer.
+    /// # Safety
+    /// Inputs must each hold `rows*5120` BF16 values. `feature` must point at
+    /// the first output fragment with BF16 row stride `row_stride >= 5120`.
+    pub unsafe fn capture_feature(
+        &self,
+        stream: &CudaStream,
+        rows: u32,
+        residual: u64,
+        branch: u64,
+        feature: u64,
+        row_stride: u32,
+    ) -> Result<(), CudaError> {
+        launch(
+            self.capture_feature,
+            (20, rows),
+            256,
+            stream,
+            args![residual, branch, feature, row_stride],
+        )
     }
 
     /// Normalize `[rows,5120]` and optionally add a branch to the residual.

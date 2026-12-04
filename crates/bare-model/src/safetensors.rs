@@ -315,6 +315,18 @@ impl SafetensorsArchive {
             );
         }
 
+        if select.is_some() {
+            let mut ranges: Vec<_> = tensors.values()
+                .filter(|t| t.data_offsets.0 < t.data_offsets.1)
+                .collect();
+            ranges.sort_unstable_by_key(|t| t.data_offsets);
+            for pair in ranges.windows(2) {
+                if pair[0].data_offsets.1 > pair[1].data_offsets.0 {
+                    return Err(format!("overlapping tensors {} and {} in {}",
+                        pair[0].name, pair[1].name, path.display()));
+                }
+            }
+        }
         Ok(Self {
             path: path.to_path_buf(),
             mmap,
