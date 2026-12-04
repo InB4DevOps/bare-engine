@@ -38,13 +38,14 @@ pub fn target_weight_tile(fp8: bool, rows: usize, row_bytes: usize) -> (usize, u
 }
 
 impl ProjectionWeights {
-    /// Contiguous quantized rows followed by the activation scales. For every
-    /// supported model width this fits inside one chunk-sized FP32 input slab.
+    /// Contiguous quantized rows followed by activation scales. Long MLP
+    /// prefill also keeps a fragment-ordered view after the row-major data.
     pub fn scratch_bytes(self, rows: u32, input_width: u32) -> usize {
         let k = input_width as usize;
         rows as usize
             * match self {
                 Self::Fp8 { .. } => k + 4,
+                Self::Nvfp4 { .. } if rows == 512 && matches!(k, 5120 | 17408) => k + k / 8,
                 Self::Nvfp4 { .. } => k / 2 + k / 16,
             }
     }
@@ -125,6 +126,7 @@ pub struct Qwen35Kernels {
     nvfp4_gate_up: CUfunction,
     nvfp4_gate_up_prefill: CUfunction,
     nvfp4_down_prefill: CUfunction,
+    nvfp4_pack_prefill: CUfunction,
     quant_fp8_vector: CUfunction,
     quant_nvfp4: CUfunction,
     prepare_qkv: CUfunction,
@@ -210,6 +212,7 @@ impl Qwen35Kernels {
             nvfp4_gate_up: get("qwen35_nvfp4_gate_up")?,
             nvfp4_gate_up_prefill: get("qwen35_nvfp4_gate_up_prefill")?,
             nvfp4_down_prefill: get("qwen35_nvfp4_down_prefill")?,
+            nvfp4_pack_prefill: get("qwen35_nvfp4_pack_prefill")?,
             paired: ProjectionFunctions {
                 fp8: get("qwen35_project_fp8_paired")?,
                 nvfp4: get("qwen35_project_nvfp4_paired")?,
@@ -323,6 +326,25 @@ impl Qwen35Kernels {
         )
     }
 
+    fn pack_nvfp4_prefill(
+        &self,
+        stream: &CudaStream,
+        k: u32,
+        scratch: u64,
+        scales: u64,
+    ) -> Result<(u64, u64), CudaError> {
+        let packed = scales + u64::from(512 * (k / 16));
+        let packed_scales = packed + u64::from(512 * (k / 2));
+        launch(
+            self.nvfp4_pack_prefill,
+            (32, k / 256),
+            128,
+            stream,
+            args![scratch, scales, packed, packed_scales, k],
+        )?;
+        Ok((packed, packed_scales))
+    }
+
     /// Try the shared-input NVFP4 MLP. Returns false without launching if ineligible.
     /// # Safety
     /// Input is BF16 `[rows,5120]`; output is BF16 `[rows,17408]`. For eligible
@@ -343,8 +365,7 @@ impl Qwen35Kernels {
         out: u64,
     ) -> Result<bool, CudaError> {
         let warps: u32 = match rows {
-            512 => 8,
-            64 => 4,
+            64 | 512 => 4,
             8 => 1,
             _ => return Ok(false),
         };
@@ -380,11 +401,13 @@ impl Qwen35Kernels {
             stream,
             args![x, scratch, scales, k, ig],
         )?;
-        let (kernel, grid) = if rows == 512 {
-            (self.nvfp4_gate_up_prefill, (4, 17408 / 64))
+        let (kernel, grid, input) = if rows == 512 {
+            let input = self.pack_nvfp4_prefill(stream, k, scratch, scales)?;
+            (self.nvfp4_gate_up_prefill, (8, 17408 / 64), input)
         } else {
-            (self.nvfp4_gate_up, (rows.div_ceil(16), 17408 / (8 * warps)))
+            (self.nvfp4_gate_up, (rows.div_ceil(16), 17408 / (8 * warps)), (scratch, scales))
         };
+        let (scratch, scales) = input;
         launch(
             kernel,
             grid,
@@ -682,12 +705,17 @@ impl Qwen35Kernels {
                     match (rows, k, n) {
                         (64, 5120, 17408) => (self.nvfp4_mlp, (2, n / 32), 128),
                         (64, 17408, 5120) => (self.nvfp4_mlp, (4, n / 64), 256),
-                        (512, 17408, 5120) => (self.nvfp4_down_prefill, (4, n / 128), 256),
+                        (512, 17408, 5120) => (self.nvfp4_down_prefill, (8, n / 128), 128),
                         (8, 17408, 5120) => (self.nvfp4_mlp, (1, n / 32), 128),
                         _ => general,
                     }
                 } else {
                     general
+                };
+                let (scratch, scales) = if kernel == self.nvfp4_down_prefill {
+                    self.pack_nvfp4_prefill(stream, k, scratch, scales)?
+                } else {
+                    (scratch, scales)
                 };
                 launch(
                     kernel,
