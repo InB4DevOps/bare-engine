@@ -420,6 +420,96 @@ extern "C" __global__ void qwen35_nvfp4_gate_up(
     else gate_up_tile<false, 2>(aq, as, g, u, gs, us, ig, gg, ug, out);
 }
 
+// A 512-token chunk fills every tile. Four warps share a swizzled 64 x
+// 256 activation stripe; each holds its weights across four token fragments.
+// In the fused kernel adjacent register tiles represent gate/up of the same
+// channels, so they also share the activation fragment and its block scales.
+template<bool Fused>
+__device__ __forceinline__ void nvfp4_prefill_tile(
+    const uint4 *aq, const uint4 *as, const uint4 *w, const uint4 *ws,
+    const uint4 *up, const uint4 *us, const float *ig, const float *wg,
+    const float *ug, __nv_bfloat16 *out) {
+    constexpr int k = Fused ? 5120 : 17408, n = Fused ? 17408 : 5120;
+    constexpr int rows = 64, columns = Fused ? 16 : 32;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int first = blockIdx.x * rows;
+    const int col = (blockIdx.y * 4 + warp) * columns;
+    const int tile = col / 512 * 512;
+    __shared__ uint4 activ[rows][8];
+    float acc[rows / 16][4][4] = {};
+    for (int stripe = 0; stripe < k / 256; ++stripe) {
+#pragma unroll
+        for (int i = threadIdx.x; i < rows * 8; i += 128) {
+            const int r = i / 8, part = i % 8;
+            activ[r][part ^ (r % 8)] = aq[(first + r) * (k / 32) + stripe * 8 + part];
+        }
+        uint4 b[4][2], sb[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const bool upper = Fused && c % 2;
+            const int within = col % 512 + (Fused ? c / 2 : c) * 8;
+            const int wi = tile * (k / 32) + stripe * 4096 + (within * 4 + lane) * 2;
+            const int si = tile * (k / 256) + stripe * 512 + within + lane / 4;
+            load_gate_up_stripe<false>((upper ? up : w) + wi, b[c]);
+            sb[c] = (upper ? us : ws)[si];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < rows / 16; ++r) {
+            const int sr = first + 16 * r + lane / 4 + (lane & 1) * 8;
+            const uint4 sa = as[sr * (k / 256) + stripe];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                // Lanes 0..15 supply rows for the first 16 bytes; lanes
+                // 16..31 supply the second half of the same MMA fragment.
+                const int part = (2 * j + lane / 16) ^ (lane % 8);
+                const auto addr = (uint32_t)__cvta_generic_to_shared(&activ[16 * r + lane % 16][part]);
+                uint32_t a[4];
+                asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr));
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const uint4 v = b[c][j / 2];
+                    nq_mma_nvfp4(acc[r][c], a, j % 2 ? v.z : v.x, j % 2 ? v.w : v.y,
+                                 stripe_word(sa, j), stripe_word(sb[c], j));
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const float alpha = (1.f / *ig) * (1.f / *wg);
+    const float up_alpha = Fused ? (1.f / *ig) * (1.f / *ug) : 0.f;
+#pragma unroll
+    for (int r = 0; r < rows / 16; ++r) {
+#pragma unroll
+        for (int c = 0; c < columns / 8; ++c) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int row = first + 16 * r + lane / 4 + (j / 2) * 8;
+                const int channel = col + c * 8 + lane % 4 * 2 + j % 2;
+                __nv_bfloat16 value = __float2bfloat16_rn(acc[r][Fused ? 2 * c : c][j] * alpha);
+                if constexpr (Fused)
+                    value = swiglu_product(value, __float2bfloat16_rn(acc[r][2 * c + 1][j] * up_alpha));
+                out[row * n + channel] = value;
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void qwen35_nvfp4_gate_up_prefill(
+    const uint4 *aq, const uint4 *as, const uint4 *g, const uint4 *u,
+    const uint4 *gs, const uint4 *us, const float *ig, const float *gg, const float *ug,
+    uint32_t rows, __nv_bfloat16 *out) {
+    nvfp4_prefill_tile<true>(aq, as, g, gs, u, us, ig, gg, ug, out);
+}
+
+extern "C" __global__ __launch_bounds__(128) void qwen35_nvfp4_down_prefill(
+    const uint4 *aq, const uint4 *w, const uint4 *as, const uint4 *ws,
+    uint32_t rows, uint32_t k, uint32_t n, __nv_bfloat16 *out, int wide,
+    const float *ig, const float *wg) {
+    nvfp4_prefill_tile<false>(aq, as, w, ws, nullptr, nullptr, ig, wg, nullptr, out);
+}
+
 __device__ __forceinline__ float warp_sum(float x) {
     for (int d = 16; d; d >>= 1) x += __shfl_xor_sync(0xffffffff, x, d);
     return x;
