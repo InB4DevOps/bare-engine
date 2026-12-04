@@ -1,0 +1,138 @@
+# Unsloth Qwen3.8-27B NVFP4 on DGX Spark
+
+Run the dense text decoder in [`unsloth/Qwen3.8-27B-NVFP4`](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4/tree/f0b7c9e722f5565102fff8481c99e4d86ae099c7) with one sequence on a GB10. The checkpoint name says “3.8”; its config selects `qwen3_5` / `qwen3_5_text`. BARE reads the indexed text tensors and untied LM head directly. The checkpoint's visual and MTP weights are not part of this decoder.
+
+## Run and serve
+
+From the repository root, in Bash:
+
+```bash
+REV=f0b7c9e722f5565102fff8481c99e4d86ae099c7
+export BARE_QWEN35_MODEL="$(hf download unsloth/Qwen3.8-27B-NVFP4 --revision "$REV" --quiet)"
+M="$BARE_QWEN35_MODEL"
+cargo build --locked --release -p bare-cli
+B="${CARGO_TARGET_DIR:-target}/release/bare"
+"$B" inspect "$M" --max-seq-len 131328 --max-mem-gb 64
+flock /tmp/bare-gpu.lock "$B" run "$M" --prompt 'Name one planet in the solar system.' \
+    --reasoning-effort none --max-tokens 8
+flock /tmp/bare-gpu.lock "$B" serve "$M" --max-seq-len 33024 --max-mem-gb 64 --port 8080
+```
+
+Default chat uses the shipped generation template with thinking enabled; `--reasoning-effort none` disables it. `run --raw` skips chat formatting. On the loopback listener, `/v1/completions` accepts plain text or one flat array of token IDs. Supplying `[198,198]` rather than its decoded text preserves both input positions. The adapter streams text and reasoning separately; `248046` and `248044` both stop generation and count as a completion token without emitting text. It resets KV position, recurrent matrices and convolution history between requests. Images, tools, structured output, prefix reuse, multi-lane inference and speculative decoding (MTP or DFlash2) are outside this backend.
+
+```bash
+curl -fsS localhost:8080/health
+curl -fsS localhost:8080/v1/completions -H 'Content-Type: application/json' \
+    -d '{"prompt":[42],"max_tokens":8,"temperature":0}'
+curl -fsS localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+    -d '{"messages":[{"role":"user","content":"Name one planet in the solar system."}],"chat_template_kwargs":{"enable_thinking":false},"max_tokens":8,"stream":true}'
+curl -fsS localhost:8080/v1/messages -H 'Content-Type: application/json' \
+    -d '{"model":"unsloth/Qwen3.8-27B-NVFP4","messages":[{"role":"user","content":"Name one planet in the solar system."}],"thinking":{"type":"disabled"},"temperature":0,"max_tokens":8}'
+```
+
+On the pinned model, raw `[42]` returned `ıbrıs Türk Elektrik Kurumu` (1 input, 8 output, zero cached). Chat and Anthropic JSON/SSE with thinking disabled returned `Mars` (20 input, 3 output including EOS); the Anthropic stream ended with `message_stop`. On a decode disconnect the server generated 2 of 1,024 budgeted tokens; replay after both decode and prefill disconnects matched the original response and usage.
+
+## Accuracy against the checkpoint
+
+The independent reference is vLLM 0.29.0, PyTorch 2.13.0+cu130, FlashInfer 0.6.18, compressed-tensors 0.17.0, Transformers 5.16.1 and tokenizers 0.23.2. The reference loads the same compressed-tensors weights: group-16 NVFP4 W4A4 MLPs at layers 0–55; dynamic per-token activation / per-channel weight FP8 projections in attention, the final eight MLPs and the LM head. The 16 full-attention layers use static E4M3 KV with the checkpoint's per-layer K/V scales. The 48 gated delta-rule layers use FP32 recurrent state and BF16 convolution history.
+
+Use the [capture script and its pinned container command](../scripts/qwen35_reference.py) with the [shipped tuning JSONs](../scripts/qwen35-tuning). The oracle uses eager execution, seed 123, no prefix cache, context 256, 2 GiB FP8 KV, and clears both recurrent state planes between independent trials. Retune in a fresh cache and vLLM can choose a different prefill reduction. Verify the frozen `manifest.json` SHA-256: `144a461e13d8541bbffed8f8a6e02780f9979506e8917d7f0159c0d8381d99e2`. It includes the source digests, rendered prompts, token IDs, per-case bounds and all array hashes. In particular:
+
+| File | SHA-256 |
+|---|---|
+| `model.safetensors` | `c473512c70eace07e2256fe9fd76596ac03e3295bee7d54cfb72676416afcc05` |
+| `tokenizer.json` | `06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523` |
+| `chat_template.jinja` | `12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce` |
+
+Eight teacher-forced predictions per prompt, over all 248,320 logits (248,077 IDs are sampleable). `single` is vLLM prompt prefill followed by one-token decode. NLL is in nats, on the **same fixed next IDs**; mean absolute Δ is computed per position before averaging. A separate self-fed run takes eight predictions even across EOS to check the full trajectory.
+
+| Prompt | Strict top-1 vs `single` | Mean NLL, `single` | Mean NLL, BARE | Mean absolute Δ |
+|---|---:|---:|---:|---:|
+| Rust (21 IDs) | 8/8 | 1.452402 | 1.484565 | 0.032492 |
+| Prose (10 IDs) | 8/8 | 1.716433 | 1.736573 | 0.102530 |
+| Raw `[42]` | 8/8 | 10.448479 | 10.448479 | 0 |
+| Planet, thinking on (60 IDs) | 6/8 | 1.336178 | 1.482176 | 0.330368 |
+| Planet, thinking off (20 IDs) | 8/8 | 1.191698 | 1.244541 | 0.189577 |
+
+The two thinking-on disagreements were also observed in vLLM's serial run (all prompt tokens consumed one by one). Its self-fed path first differs from `single` on prediction 3. Across the 13 fixture/chunk combinations (1, 7, 64 where applicable), BARE's full teacher and self-fed logit hashes match the frozen serial arrays. The comparison still uses the original `single` reference, its observed alternate trajectories and independently frozen precision bounds. The long benchmarks below measure capacity and speed; there is no whole-model 32k–128k oracle comparison.
+
+As a quick CLI check, `bare bench "$M" --prompt "$prompt" --tokens 8 --max-seq-len 128` produced FNV-1a `Output Hash` `0eb39a2976b58995` for Rust and `b0b5f1b4bceb2d21` for prose on two fresh runs each. With `--chat` and the planet prompt, default thinking emitted 8 (`6675b2295b6f0215`); `--reasoning-effort none` emitted 3 (`022af2cc3bf6ff51`). Both measured 5.84 decode tok/s in these short smoke runs.
+
+## Capacity and phase timings
+
+BARE engine `4a6937f`, NVIDIA GB10, driver 580.178.04, CUDA toolkit 13.0.88, Rust 1.100.1, release build. Set `--max-seq-len` to **prompt + generation budget**; a context of 131,072 alone cannot fit the 131,072-ID prompt plus 256 predictions. For these runs the fixed prefill chunk is 64.
+
+| Actual prompt IDs | Capacity | Planned bytes (`bare inspect`) |
+|---:|---:|---:|
+| 21 | 277 | 21,827,587,072 |
+| 10 | 266 | 21,827,226,624 |
+| 32,768 | 33,024 | 22,900,640,768 |
+| 65,536 | 65,792 | 23,974,382,592 |
+| 131,072 | 131,328 | 26,121,866,240 |
+
+At 131,328: 21,646,480,768 bytes of text weights, 4,303,355,904 KV, 150,994,944 recurrent state, 2,949,120 history, 15,990,784 scratch, two 993,280-byte logits buffers, and 108,160 alignment. Scratch is bounded; KV grows by 32,768 bytes per position. The 64 GiB profile reserves 8 GiB (60,129,542,144-byte ceiling here); the normal GB10 profile reserves 12 GiB and uses live available memory (85,982,441,472-byte ceiling at inspection). These are allocation plans. During the first 128k prefill `nvidia-smi` attributed 25,084 MiB to the benchmark process; that is a process sample, not a peak.
+
+The [release benchmark](../crates/bare-model/examples/qwen35_bench_ids.rs) uses `Qwen35Engine::load` and the same `generate_stream` as `bare bench`. Each invocation reads a JSON ID file (the longest is over 700 KiB), checks its exact count and creates a fresh engine. Like `bare bench`, it warms up on at most 16 IDs for two predictions, then fully resets before timing. No tokenizer, model load, warmup, reset, HTTP or detokenization time is charged. Prefill wall time includes processing the **entire** prompt, final synchronization, logits readback and first greedy pick. Decode wall time includes subsequent synchronous steps and host bookkeeping; its numerator is **emitted − 1**, since prefill already generated the first prediction. EOS stays enabled.
+
+### Reproduce the speed runs
+
+The short inputs are `fn sum_squares(xs: &[i32]) -> i32 {\n    xs.iter()` (one literal newline and four spaces) and `After the rain, the little garden behind the library`. Long inputs cycle the concatenated **prose then Rust IDs** and take the first *n* IDs. These repeated tokens exercise real model state, not language quality on long documents.
+
+```bash
+export D="$(mktemp -d)"
+python3 - <<'PY'
+import json, os
+from pathlib import Path
+d = Path(os.environ["D"])
+rust = [8556,2542,625,39507,51532,25,43112,72,18,17,2387,1411,585,18,17,313,198,262,11604,18879,363]
+prose = [5836,279,10849,11,279,2545,13159,4661,279,6522]
+cycle = prose + rust
+inputs = {"rust": rust, "prose": prose}
+for n in (32768, 65536, 131072):
+    inputs[str(n)] = (cycle * ((n + len(cycle) - 1) // len(cycle)))[:n]
+for shape, ids in inputs.items():
+    (d / (shape + ".json")).write_text(json.dumps(ids))
+PY
+cargo build --locked --release -p bare-model --example qwen35_bench_ids
+BENCH="${CARGO_TARGET_DIR:-target}/release/examples/qwen35_bench_ids"
+for repeat in 1 2 3; do
+  mem=(--max-mem-gb 64); if [[ $repeat == 3 ]]; then mem=(); fi
+  for shape in 131072 32768 65536 rust prose; do
+    case $shape in rust) n=21;; prose) n=10;; *) n=$shape;; esac
+    flock /tmp/bare-gpu.lock "$BENCH" "$M" "$D/$shape.json" "$n" "${mem[@]}" \
+      > "$D/$shape-$repeat.out" || exit 1
+  done
+done
+```
+
+Each `.out` contains the exact emitted IDs. Hash their unsigned 32-bit little-endian representation, not the output text or the JSON serialization:
+
+```python
+import hashlib, json, os, statistics, struct
+from pathlib import Path
+d = Path(os.environ["D"])
+for shape in ("rust", "prose", "32768", "65536", "131072"):
+    runs = [json.loads((d / f"{shape}-{i}.out").read_text()) for i in (1, 2, 3)]
+    ids = runs[0]["output_ids"]
+    assert all(r["output_ids"] == ids for r in runs)
+    print(shape, "emitted/timed", len(ids), len(ids)-1, "EOS", runs[0]["eos"],
+          hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids)).hexdigest())
+    for metric in ("prefill_ms", "decode_tok_s"):
+        values = [r[metric] for r in runs]
+        print(metric, statistics.median(values), (min(values), max(values)))
+```
+
+### Reproduce the parity and integration checks
+
+Point `BARE_QWEN35_REFERENCE` at the captured manifest (keep its `.f32` siblings). To reproduce the additional kernel fixtures, run the following scripts in the same pinned container as the oracle: `qwen35_projection_reference.py OUT --snapshot SNAPSHOT`, `qwen35_delta_reference.py SNAPSHOT MANIFEST OUT`, and `qwen35_attention_reference.py boundary.bin --boundary`. Export their respective output paths as `BARE_QWEN35_PROJECTIONS`, `BARE_QWEN35_DELTA`, and `BARE_QWEN35_ATTENTION_BOUNDARY`.
+
+```bash
+cargo clippy --workspace --all-targets --locked -- -D warnings
+flock /tmp/bare-gpu.lock cargo test --workspace --locked -- --test-threads=1
+cargo test --locked --release -p bare-model --lib pinned_text_binding -- --ignored
+cargo test --locked -p bare-model --test qwen35_chat -- --include-ignored
+flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-cuda --test kbench \
+    kbench_qwen35_ -- --ignored --nocapture --test-threads=1
+flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-model --test qwen35_parity \
+    -- --ignored --nocapture --test-threads=1
+```
