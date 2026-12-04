@@ -159,6 +159,10 @@ impl<'de> Deserialize<'de> for ResponseFormat {
 #[derive(Debug, Clone)]
 pub struct GenerateParams {
     pub prompt: String,
+    /// An exact, already-tokenized prompt; never round-trip token-ID input through text.
+    pub prompt_ids: Option<Vec<u32>>,
+    /// Unknown wire options, so a backend can reject unsupported inference modes.
+    pub unsupported_options: Vec<String>,
     pub messages: Vec<Value>,
     pub tools: Option<Vec<Value>>,
     pub tool_choice: Option<Value>,
@@ -175,6 +179,18 @@ pub struct GenerateParams {
     pub choice_index: usize,
     pub choice_count: usize,
     pub retain_prompt: bool,
+}
+
+pub type RequestValidator = Arc<dyn Fn(&mut GenerateParams) -> Result<(), String> + Send + Sync>;
+
+fn text_prompt_validator() -> RequestValidator {
+    Arc::new(|params| {
+        if params.prompt_ids.is_some() {
+            Err("token-ID completion prompts are unavailable on this backend".into())
+        } else {
+            Ok(())
+        }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +229,10 @@ pub struct GenerateStats {
 pub trait InferenceBackend {
     fn model_id(&self) -> &str;
 
+    fn request_validator(&self) -> RequestValidator {
+        text_prompt_validator()
+    }
+
     fn count_tokens(&mut self, _params: &GenerateParams) -> Result<usize, String> {
         Err("token counting is unavailable on this backend".into())
     }
@@ -232,11 +252,30 @@ pub trait InferenceBackend {
         params: &GenerateParams,
         on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String>;
+
+    /// Also poll during long prefills and tokens that produce no visible text.
+    fn generate_cancellable(
+        &mut self,
+        params: &GenerateParams,
+        _cancelled: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<GenerateStats, String> {
+        self.generate_stream(params, on_event)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged, expecting = "a prompt string or a flat array of unsigned token IDs")]
+enum CompletionPrompt {
+    Text(String),
+    TokenIds(Vec<u32>),
 }
 
 #[derive(Debug, Deserialize)]
 struct CompletionReq {
-    prompt: String,
+    prompt: CompletionPrompt,
+    #[serde(flatten)]
+    extra: ExtraOptions,
     #[serde(default = "default_max_tokens")]
     max_tokens: usize,
     #[serde(default = "one_choice")]
@@ -250,12 +289,14 @@ struct CompletionReq {
     #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
-    stop: Option<Value>,
+    stop: Option<StopSequences>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ChatCompletionReq {
     messages: Vec<Value>,
+    #[serde(flatten)]
+    extra: ExtraOptions,
     #[serde(default = "default_max_tokens")]
     max_tokens: usize,
     #[serde(default = "one_choice")]
@@ -265,13 +306,15 @@ struct ChatCompletionReq {
     #[serde(default)]
     reasoning_effort: Option<Value>,
     #[serde(default)]
+    chat_template_kwargs: TemplateKwargs,
+    #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
     top_p: Option<f32>,
     #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
-    stop: Option<Value>,
+    stop: Option<StopSequences>,
     #[serde(default)]
     tools: Option<Vec<Value>>,
     #[serde(default)]
@@ -280,6 +323,23 @@ struct ChatCompletionReq {
     response_format: ResponseFormat,
     #[serde(default = "enabled_by_default")]
     refusal_guard: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct TemplateKwargs {
+    enable_thinking: Option<bool>,
+}
+
+type ExtraOptions = std::collections::BTreeMap<String, Value>;
+
+fn unsupported_options(mut extra: ExtraOptions) -> Vec<String> {
+    // The listener has a single served model, and includes final usage in SSE.
+    extra.remove("model");
+    if extra.get("stream_options").is_some_and(|v| v == &json!({"include_usage":true})) {
+        extra.remove("stream_options");
+    }
+    extra.into_keys().collect()
 }
 
 fn enabled_by_default() -> bool {
@@ -301,8 +361,16 @@ fn validate_choices(n: usize, stream: bool, temperature: f32) -> Result<(), Stri
 fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(GenerateParams, bool), String> {
     let parsed: ChatCompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     validate_choices(parsed.n, parsed.stream, parsed.temperature.unwrap_or(0.0))?;
-    let reasoning_effort = parse_effort(parsed.reasoning_effort.as_ref())?;
-    let stop = parse_stop_sequences(parsed.stop.as_ref());
+    let mut reasoning_effort = parse_effort(parsed.reasoning_effort.as_ref())?;
+    if let Some(enabled) = parsed.chat_template_kwargs.enable_thinking {
+        if parsed.reasoning_effort.is_some() && enabled != (reasoning_effort > 0.0) {
+            return Err("conflicting enable_thinking and reasoning_effort".into());
+        }
+        if !enabled {
+            reasoning_effort = 0.0;
+        }
+    }
+    let stop = parse_stop_sequences(parsed.stop);
     if parsed.response_format.is_structured() {
         if !stop.is_empty() {
             return Err(
@@ -324,6 +392,8 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
     Ok((
         GenerateParams {
             prompt,
+            prompt_ids: None,
+            unsupported_options: unsupported_options(parsed.extra),
             messages: parsed.messages,
             tools: parsed.tools,
             tool_choice: parsed.tool_choice,
@@ -349,14 +419,17 @@ fn default_max_tokens() -> usize {
     512
 }
 
-fn parse_stop_sequences(val: Option<&Value>) -> Vec<String> {
+#[derive(Debug, Deserialize)]
+#[serde(untagged, expecting = "a stop string or an array of stop strings")]
+enum StopSequences {
+    One(String),
+    Many(Vec<String>),
+}
+
+fn parse_stop_sequences(val: Option<StopSequences>) -> Vec<String> {
     match val {
-        Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .filter(|s| !s.is_empty())
-            .collect(),
+        Some(StopSequences::One(s)) if !s.is_empty() => vec![s],
+        Some(StopSequences::Many(strings)) => strings.into_iter().filter(|s| !s.is_empty()).collect(),
         _ => Vec::new(),
     }
 }
@@ -752,6 +825,7 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
         validate_cors_origin(origin)?;
     }
     let model_id: Arc<str> = Arc::from(backend.model_id());
+    let validate = backend.request_validator();
     let (tx, rx) = mpsc::sync_channel(config.max_queue.max(1));
     let metrics = Arc::new(ServerMetrics::new());
     let worker_metrics = metrics.clone();
@@ -761,7 +835,8 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     for stream in connections.into_iter().flatten() {
         let (model_id, config, tx, metrics) =
             (model_id.clone(), config.clone(), tx.clone(), metrics.clone());
-        std::thread::spawn(move || handle_connection::<B>(stream, &tx, &metrics, &config, &model_id));
+        let validate = validate.clone();
+        std::thread::spawn(move || handle_connection::<B>(stream, &tx, &metrics, &config, &model_id, &validate));
     }
     Ok(())
 }
@@ -772,6 +847,7 @@ fn handle_connection<B: BatchInferenceBackend>(
     metrics: &Arc<ServerMetrics>,
     config: &ServeConfig,
     model_id: &str,
+    validate: &RequestValidator,
 ) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
@@ -806,6 +882,17 @@ fn handle_connection<B: BatchInferenceBackend>(
         return;
     }
 
+    let submit = |stream: &mut TcpStream, mut params, protocol, streaming| {
+        if let Err(message) = validate(&mut params) {
+            if protocol == Protocol::OpenAi {
+                write_openai_error(stream, "400 Bad Request", "invalid_request_error", &message);
+            } else {
+                write_json_response(stream, "400 Bad Request", &anthropic::error("invalid_request_error", &message).to_string());
+            }
+            return;
+        }
+        deliver(stream, tx, metrics, model_id, params, protocol, streaming);
+    };
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
             write_json_response(&mut stream, "200 OK", r#"{"status":"ok"}"#);
@@ -841,8 +928,14 @@ fn handle_connection<B: BatchInferenceBackend>(
                 write_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &e);
                 return;
             }
+            let (prompt, prompt_ids) = match parsed.prompt {
+                CompletionPrompt::Text(text) => (text, None),
+                CompletionPrompt::TokenIds(ids) => (String::new(), Some(ids)),
+            };
             let params = GenerateParams {
-                prompt: parsed.prompt,
+                prompt,
+                prompt_ids,
+                unsupported_options: unsupported_options(parsed.extra),
                 messages: Vec::new(),
                 tools: None,
                 tool_choice: None,
@@ -851,7 +944,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 temperature: parsed.temperature.unwrap_or(0.0),
                 top_p: parsed.top_p.unwrap_or(1.0),
                 seed: parsed.seed,
-                stop: parse_stop_sequences(parsed.stop.as_ref()),
+                stop: parse_stop_sequences(parsed.stop),
                 reasoning_effort: 0.0,
                 image_urls: Vec::new(),
                 response_format: ResponseFormat::Text,
@@ -860,7 +953,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 choice_count: parsed.n,
                 retain_prompt: true,
             };
-            deliver(&mut stream, tx, metrics, model_id, params, Protocol::OpenAi, parsed.stream);
+            submit(&mut stream, params, Protocol::OpenAi, parsed.stream);
         }
         ("POST", "/v1/chat/completions") => {
             let (params, streaming) = match parse_chat_request::<B>(&req.body) {
@@ -874,7 +967,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                     return;
                 }
             };
-            deliver(&mut stream, tx, metrics, model_id, params, Protocol::OpenAi, streaming);
+            submit(&mut stream, params, Protocol::OpenAi, streaming);
         }
         ("POST", "/v1/messages" | "/v1/messages/count_tokens") => {
             let count_only = req.path.ends_with("/count_tokens");
@@ -889,7 +982,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 }
             };
             let protocol = if count_only { Protocol::CountTokens } else { Protocol::Anthropic };
-            deliver(&mut stream, tx, metrics, model_id, parsed.params, protocol, parsed.stream);
+            submit(&mut stream, parsed.params, protocol, parsed.stream);
         }
         _ => {
             write_json_response(
@@ -1068,29 +1161,25 @@ fn handle_generation(
                     return;
                 }
             };
-            if is_chat {
-                let mut usage = json!({
-                    "prompt_tokens": prompt_toks,
-                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
-                    "completion_tokens": comp_toks,
-                    "total_tokens": prompt_toks + comp_toks
-                });
-                if let Some(dps) = decode_tok_s {
-                    usage["decode_tok_s"] = json!(dps);
-                }
-                if let Some(ttft) = ttft_ms {
-                    usage["ttft_ms"] = json!(ttft);
-                }
-                let end_payload = json!({
-                    "id": id,
-                    "object": "chat.completion.chunk",
-                    "model": model_id,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
-                    "usage": usage
-                })
-                .to_string();
-                let _ = stream.write_all(format_sse_data(&end_payload).as_bytes());
+            let mut usage = json!({
+                "prompt_tokens": prompt_toks,
+                "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                "completion_tokens": comp_toks,
+                "total_tokens": prompt_toks + comp_toks
+            });
+            if let Some(dps) = decode_tok_s {
+                usage["decode_tok_s"] = json!(dps);
             }
+            if let Some(ttft) = ttft_ms {
+                usage["ttft_ms"] = json!(ttft);
+            }
+            let (object, choice) = if is_chat {
+                ("chat.completion.chunk", json!({"index":0,"delta":{},"finish_reason":finish}))
+            } else {
+                ("text_completion", json!({"index":0,"text":"","finish_reason":finish}))
+            };
+            let end_payload = json!({"id":id,"object":object,"model":model_id,"choices":[choice],"usage":usage});
+            let _ = stream.write_all(format_sse_data(&end_payload.to_string()).as_bytes());
             let done = format_sse_data("[DONE]");
             let _ = stream.write_all(done.as_bytes());
             let _ = stream.flush();
@@ -1344,6 +1433,7 @@ mod tests {
                     &Arc::new(ServerMetrics::new()),
                     &ServeConfig::default(),
                     "fixture",
+                    &text_prompt_validator(),
                 );
             });
             let job = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();

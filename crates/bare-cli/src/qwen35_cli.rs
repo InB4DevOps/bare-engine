@@ -1,0 +1,509 @@
+//! Single-sequence, target-only text entry points for the dense hybrid checkpoint.
+use std::{borrow::Cow, path::Path, sync::Arc, time::Instant};
+
+use bare_cuda::{CudaContext, CudaDevice};
+use bare_model::{
+    generate_stream,
+    qwen35::{
+        is_generation_eos, Qwen35Archive, Qwen35Binding, Qwen35Config, Qwen35Engine, PREFILL_CHUNK,
+    },
+    tokenizer::Qwen35ChatTemplate,
+    BareModelEngine, BareTokenizer, GenOutput, SamplingParams,
+};
+use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig};
+use bare_server::{
+    serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, RequestValidator,
+    ServeConfig, StreamEvent,
+};
+use serde_json::json;
+
+const DEFAULT_CONTEXT: usize = 32768;
+
+/// Record explicit flags during parsing (a prompt or path may itself look like a flag).
+#[derive(Default)]
+pub(super) struct TargetOnlyFlags<'a>(Option<&'a str>);
+
+impl<'a> TargetOnlyFlags<'a> {
+    pub fn observe(&mut self, flag: &'a str) {
+        if matches!(
+            flag,
+            "--drafter"
+                | "--spec"
+                | "--draft-steps"
+                | "--image"
+                | "--fp8-dense"
+                | "--exact-prefill"
+                | "--prefill-chunk"
+                | "--ssd-cache-dir"
+                | "--ssd-cache-gb"
+        ) {
+            self.0.get_or_insert(flag);
+        }
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if let Some(flag) = self.0 {
+            return Err(format!(
+                "qwen3_5 target-only text inference does not support {flag}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn inspect(
+    dir: &Path,
+    context: Option<usize>,
+    mem: MemoryGuardConfig,
+) -> Result<(), String> {
+    let cfg = Qwen35Config::from_file(dir.join("config.json"))?;
+    let archive = Qwen35Archive::open_dir(dir)?;
+    let binding = Qwen35Binding::bind(&cfg, &archive)?;
+    let context = context.unwrap_or(DEFAULT_CONTEXT);
+    let chunk = PREFILL_CHUNK.min(context);
+    let estimate = binding.estimate(context, chunk)?;
+    let budget = estimate.guarded_budget(&MemoryGuard::new(mem))?;
+    let tokenizer = BareTokenizer::from_dir(dir)?;
+    Qwen35ChatTemplate::load(dir)?;
+    println!(
+        "Architecture: qwen3_5 (target-only text)\nModel dir: {}",
+        dir.display()
+    );
+    println!(
+        "Context: {context} | prefill chunk: {chunk} | vocabulary: {}",
+        tokenizer.vocab_size()
+    );
+    println!(
+        "Planned bytes (one sequence, {} text tensors):",
+        binding.tensors().len()
+    );
+    for (label, bytes) in [
+        ("Text weight payload", estimate.weights_bytes),
+        ("Full-attention FP8 KV", estimate.kv_bytes),
+        ("Recurrent matrices", estimate.recurrent_bytes),
+        ("Convolution history", estimate.conv_history_bytes),
+        ("Prefill scratch", estimate.scratch_bytes),
+        ("Device logits", estimate.logits_bytes),
+        ("Host logits", estimate.host_logits_bytes),
+        ("Alignment", estimate.alignment_bytes),
+        ("Total", estimate.total_bytes),
+    ] {
+        println!("  {label}: {bytes}");
+    }
+    println!(
+        "MemoryGuard: {} | available after reserve: {} bytes",
+        budget.profile, budget.hard_ceiling_bytes
+    );
+    Ok(())
+}
+
+pub(super) struct Prompt<'a> {
+    pub text: &'a str,
+    /// None for raw text; zero for chat with disabled thinking.
+    pub effort: Option<f32>,
+}
+
+impl Prompt<'_> {
+    fn encode(&self, backend: &Backend) -> Result<Vec<u32>, String> {
+        if let Some(effort) = self.effort {
+            let messages = [json!({"role":"user","content":self.text})];
+            backend.encode_chat(&messages, effort)
+        } else {
+            backend.tokenizer.encode(self.text, false)
+        }
+    }
+}
+
+struct Backend {
+    engine: Qwen35Engine,
+    tokenizer: Arc<BareTokenizer>,
+    template: Arc<Qwen35ChatTemplate>,
+    think_start: u32,
+    think_end: u32,
+    model_id: String,
+}
+
+impl Backend {
+    fn load(dir: &Path, context: Option<usize>, mem: MemoryGuardConfig) -> Result<Self, String> {
+        let start = Instant::now();
+        let tokenizer = BareTokenizer::from_dir(dir)?;
+        let template = Qwen35ChatTemplate::load(dir)?;
+        let marker = |text| match tokenizer.encode(text, false)?.as_slice() {
+            &[id] => Ok(id),
+            _ => Err(format!("qwen3_5 tokenizer needs a single token for {text}")),
+        };
+        let think_start = marker("<think>")?;
+        let think_end = marker("</think>")?;
+        let dev = CudaDevice::get(0).map_err(|e| e.to_string())?;
+        let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
+        let engine = Qwen35Engine::load(
+            dir,
+            ctx,
+            &MemoryGuard::new(mem),
+            context.unwrap_or(DEFAULT_CONTEXT),
+        )?;
+        println!(
+            "Cold load: {:.1} ms (qwen3_5, context={}, chunk={})",
+            start.elapsed().as_secs_f64() * 1000.,
+            engine.max_seq_len(),
+            PREFILL_CHUNK.min(engine.max_seq_len())
+        );
+        Ok(Self {
+            engine,
+            tokenizer: Arc::new(tokenizer),
+            template: Arc::new(template),
+            think_start,
+            think_end,
+            model_id: dir.display().to_string(),
+        })
+    }
+
+    fn encode_chat(&self, messages: &[serde_json::Value], effort: f32) -> Result<Vec<u32>, String> {
+        self.tokenizer
+            .encode(&self.template.render(messages, effort)?, false)
+    }
+}
+
+fn request_ids<'a>(
+    params: &'a GenerateParams,
+    tokenizer: &BareTokenizer,
+    template: &Qwen35ChatTemplate,
+) -> Result<Cow<'a, [u32]>, String> {
+    if let Some(ids) = &params.prompt_ids {
+        return Ok(Cow::Borrowed(ids));
+    }
+    let text = if params.is_chat {
+        Cow::Owned(template.render(&params.messages, params.reasoning_effort)?)
+    } else {
+        Cow::Borrowed(params.prompt.as_str())
+    };
+    Ok(Cow::Owned(tokenizer.encode(&text, false)?))
+}
+
+/// Keep only a suffix that could still become a stop string. Never send a partial
+/// delimiter to an SSE client, even when it spans tokens or ends inside a token.
+#[derive(Default)]
+struct StopText(String);
+
+impl StopText {
+    fn push(&mut self, delta: String, stops: &[String]) -> (String, bool) {
+        if stops.is_empty() {
+            return (delta, false);
+        }
+        self.0.push_str(&delta);
+        if let Some(cut) = stops
+            .iter()
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| self.0.find(s))
+            .min()
+        {
+            self.0.truncate(cut);
+            return (std::mem::take(&mut self.0), true);
+        }
+        let max = stops.iter().map(String::len).max().unwrap_or(0);
+        let cut = self
+            .0
+            .char_indices()
+            .filter(|(i, _)| self.0.len() - i < max)
+            .find(|(i, _)| stops.iter().any(|s| s.starts_with(&self.0[*i..])))
+            .map_or(self.0.len(), |(i, _)| i);
+        (self.0.drain(..cut).collect(), false)
+    }
+}
+
+struct Output<'a> {
+    chat: bool,
+    thinking: bool,
+    sampling: &'a SamplingParams,
+    max_tokens: usize,
+}
+
+impl Backend {
+    fn generate(
+        &mut self,
+        ids: &[u32],
+        output: Output<'_>,
+        cancelled: &dyn Fn() -> bool,
+        event: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<(GenOutput, GenerateStats), String> {
+        if ids.is_empty() || ids.len() > self.engine.max_seq_len() {
+            return Err(format!(
+                "prompt length {} outside 1..={}",
+                ids.len(),
+                self.engine.max_seq_len()
+            ));
+        }
+        let started = Instant::now();
+        if !event(StreamEvent::Start {
+            prompt_tokens: ids.len(),
+            cached_tokens: 0,
+        }) {
+            return Err("request cancelled".into());
+        }
+        self.engine.reset_caches()?;
+        // Bound in-flight prefill on disconnect. The engine synchronizes each append;
+        // reset before the next request discards every component of the old sequence.
+        let mut tail = ids;
+        while tail.len() > PREFILL_CHUNK {
+            if cancelled() {
+                return Err("request cancelled".into());
+            }
+            self.engine.prefill(&tail[..PREFILL_CHUNK])?;
+            tail = &tail[PREFILL_CHUNK..];
+        }
+        if cancelled() {
+            return Err("request cancelled".into());
+        }
+        let prefix_ms = started.elapsed().as_secs_f64() * 1000.;
+        let mut decode = self.tokenizer.incremental_decoder();
+        let mut error = None;
+        let mut ttft_ms = None;
+        let mut thinking = output.thinking;
+        let mut after_think = false;
+        let mut stopped = false;
+        let mut pending = StopText::default();
+        let mut emit = |text: String, reasoning| {
+            text.is_empty()
+                || event(if reasoning {
+                    StreamEvent::Reasoning(text)
+                } else {
+                    StreamEvent::Content(text)
+                })
+        };
+        let mut gen = generate_stream(
+            &mut self.engine,
+            tail,
+            output.max_tokens,
+            output.sampling,
+            &mut |tokens| {
+                for &id in tokens {
+                    if cancelled() {
+                        return false;
+                    }
+                    ttft_ms.get_or_insert_with(|| started.elapsed().as_secs_f64() * 1000.);
+                    if is_generation_eos(id) {
+                        stopped = true;
+                        return false;
+                    }
+                    if output.chat && (id == self.think_start || id == self.think_end) {
+                        if !emit(std::mem::take(&mut pending.0), thinking) {
+                            return false;
+                        }
+                        thinking = id == self.think_start;
+                        after_think = !thinking;
+                        continue;
+                    }
+                    let mut delta = match decode(id) {
+                        Ok(Some(delta)) => delta,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            error = Some(e);
+                            return false;
+                        }
+                    };
+                    if after_think {
+                        delta = delta.trim_start_matches('\n').to_owned();
+                        after_think = delta.is_empty();
+                    }
+                    let (text, stop) = pending.push(delta, &output.sampling.stop);
+                    stopped = stop;
+                    if !emit(text, thinking) || stop {
+                        return false;
+                    }
+                }
+                true
+            },
+        )?;
+        if let Some(e) = error {
+            return Err(e);
+        }
+        if !cancelled() {
+            emit(pending.0, thinking);
+        }
+        gen.prefill_ms += prefix_ms;
+        let stats = GenerateStats {
+            prompt_tokens: ids.len(),
+            completion_tokens: gen.token_ids.len(),
+            ttft_ms,
+            finish_reason: if stopped { "stop" } else { "length" }.into(),
+            decode_tok_s: Some(gen.decode_tok_s),
+            ..Default::default()
+        };
+        Ok((gen, stats))
+    }
+}
+
+impl InferenceBackend for Backend {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn request_validator(&self) -> RequestValidator {
+        let vocab = self.engine.vocab_size();
+        let capacity = self.engine.max_seq_len();
+        let tokenizer = self.tokenizer.clone();
+        let template = self.template.clone();
+        Arc::new(move |params| {
+            if !params.unsupported_options.is_empty() {
+                return Err(format!(
+                    "unsupported qwen3_5 request options: {}",
+                    params.unsupported_options.join(", ")
+                ));
+            }
+            if params.tools.as_ref().is_some_and(|t| !t.is_empty())
+                || params.tool_choice.as_ref().is_some_and(|c| c != "none")
+            {
+                return Err("qwen3_5 tool calling is unsupported".into());
+            }
+            let ids = request_ids(params, &tokenizer, &template)?;
+            if ids.is_empty() || ids.len() > capacity {
+                return Err(format!(
+                    "prompt length {} outside 1..={capacity}",
+                    ids.len()
+                ));
+            }
+            if let Some(id) = ids.iter().find(|&&id| id as usize >= vocab) {
+                return Err(format!(
+                    "invalid qwen3_5 token ID {id}; vocabulary size {vocab}"
+                ));
+            }
+            if let Cow::Owned(ids) = ids {
+                params.prompt_ids = Some(ids);
+            }
+            Ok(())
+        })
+    }
+
+    fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {
+        Ok(request_ids(params, &self.tokenizer, &self.template)?.len())
+    }
+
+    fn generate_stream(
+        &mut self,
+        params: &GenerateParams,
+        event: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<GenerateStats, String> {
+        self.generate_cancellable(params, &|| false, event)
+    }
+
+    fn generate_cancellable(
+        &mut self,
+        params: &GenerateParams,
+        cancelled: &dyn Fn() -> bool,
+        event: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<GenerateStats, String> {
+        let ids = request_ids(params, &self.tokenizer, &self.template)?;
+        let sampling = SamplingParams {
+            temperature: params.temperature,
+            top_p: params.top_p,
+            seed: params.seed,
+            stop: params.stop.clone(),
+        };
+        let output = Output {
+            chat: params.is_chat,
+            thinking: params.is_chat && params.reasoning_effort > 0.,
+            max_tokens: params.max_tokens,
+            sampling: &sampling,
+        };
+        self.generate(&ids, output, cancelled, event)
+            .map(|(_, stats)| stats)
+    }
+}
+
+pub(super) fn run(
+    dir: &Path,
+    context: Option<usize>,
+    mem: MemoryGuardConfig,
+    prompt: Prompt,
+    max_tokens: usize,
+    sampling: &SamplingParams,
+) -> Result<(), String> {
+    let mut backend = Backend::load(dir, context, mem)?;
+    let ids = prompt.encode(&backend)?;
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let output = Output {
+        chat: prompt.effort.is_some(),
+        thinking: prompt.effort.is_some_and(|e| e > 0.),
+        max_tokens,
+        sampling,
+    };
+    let (gen, _) = backend.generate(&ids, output, &|| false, &mut |ev| {
+        match ev {
+            StreamEvent::Content(s) => text.push_str(&s),
+            StreamEvent::Reasoning(s) => reasoning.push_str(&s),
+            _ => {}
+        }
+        true
+    })?;
+    print_metrics(ids.len(), &gen);
+    println!("Token IDs: {:?}", gen.token_ids);
+    if !reasoning.is_empty() {
+        println!("Reasoning: {reasoning}");
+    }
+    println!("Output: {text}");
+    Ok(())
+}
+
+fn print_metrics(prompt_tokens: usize, gen: &GenOutput) {
+    println!(
+        "Prompt Toks: {prompt_tokens}\nGenerated Toks: {}",
+        gen.token_ids.len()
+    );
+    println!(
+        "Prefill: {:.1} ms\nDecode: {:.1} ms ({:.2} tok/s)",
+        gen.prefill_ms, gen.decode_ms, gen.decode_tok_s
+    );
+}
+
+pub(super) fn bench(
+    dir: &Path,
+    context: Option<usize>,
+    mem: MemoryGuardConfig,
+    prompt: Prompt,
+    tokens: usize,
+) -> Result<(), String> {
+    let mut backend = Backend::load(dir, context, mem)?;
+    let ids = prompt.encode(&backend)?;
+    let sampling = SamplingParams::default();
+    let engine = &mut backend.engine;
+    generate_stream(engine, &ids[..ids.len().min(16)], 2, &sampling, &mut |_| {
+        true
+    })?;
+    engine.reset_caches()?;
+    let gen = generate_stream(engine, &ids, tokens, &sampling, &mut |_| true)?;
+    print_metrics(ids.len(), &gen);
+    println!("Output Hash: {:016x}", super::fnv1a_tokens(&gen.token_ids));
+    Ok(())
+}
+
+pub(super) fn serve(
+    dir: &Path,
+    context: Option<usize>,
+    mem: MemoryGuardConfig,
+    bind: &str,
+    model_id: String,
+    config: ServeConfig,
+) -> Result<(), String> {
+    let mut backend = Backend::load(dir, context, mem)?;
+    backend.model_id = model_id;
+    println!("bare serve listening on http://{bind} (qwen3_5 target-only text)");
+    serve_http_with_config(bind, backend, config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_text_holds_partial_matches_across_utf8_deltas() {
+        let mut pending = StopText::default();
+        let stops = ["é!".into(), "END".into()];
+        assert_eq!(pending.push("oneé".into(), &stops), ("one".into(), false));
+        assert_eq!(pending.push("x E".into(), &stops), ("éx ".into(), false));
+        assert_eq!(
+            pending.push("NDextra".into(), &stops),
+            (String::new(), true)
+        );
+    }
+}

@@ -214,6 +214,9 @@ impl BareModelEngine for Qwen35Engine {
     fn eos_token_id(&self) -> u32 {
         248044
     }
+    fn is_stop_token(&self, token: u32) -> bool {
+        super::is_generation_eos(token)
+    }
     fn vocab_size(&self) -> usize {
         self.sampleable_vocab
     }

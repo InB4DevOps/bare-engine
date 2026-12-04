@@ -97,6 +97,11 @@ pub trait BatchInferenceBackend {
     fn model_id(&self) -> &str;
     fn max_batch_size(&self) -> usize;
 
+    /// Connection-side validation, before SSE headers, refusal handling or GPU work.
+    fn request_validator(&self) -> crate::RequestValidator {
+        crate::text_prompt_validator()
+    }
+
     fn validate_response_format(format: &ResponseFormat) -> Result<(), String>
     where
         Self: Sized,
@@ -112,6 +117,9 @@ pub trait BatchInferenceBackend {
 }
 
 impl<B: InferenceBackend> BatchInferenceBackend for B {
+    fn request_validator(&self) -> crate::RequestValidator {
+        InferenceBackend::request_validator(self)
+    }
     fn model_id(&self) -> &str {
         InferenceBackend::model_id(self)
     }
@@ -132,7 +140,7 @@ impl<B: InferenceBackend> BatchInferenceBackend for B {
                 if job.is_cancelled() {
                     break;
                 }
-                let result = self.generate_stream(&job.choice_params(index), &mut |event| {
+                let result = self.generate_cancellable(&job.choice_params(index), &|| job.is_cancelled(), &mut |event| {
                     job.event(index, event)
                 });
                 let failed = result.is_err();

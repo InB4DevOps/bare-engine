@@ -250,6 +250,33 @@ fn load_engine(limit: usize) -> Qwen35Engine {
 
 #[test]
 #[ignore = "requires GB10 and pinned checkpoint"]
+fn generation_stops_at_both_qwen35_terminators() {
+    let path = std::env::var("BARE_QWEN35_REFERENCE").unwrap();
+    check_sha256(Path::new(&path), FROZEN_MANIFEST);
+    let manifest: Manifest = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let case = &manifest.cases["thinking_off"];
+    let mut engine = load_engine(64);
+    for (step, eos) in [(2, 248_046), (4, 248_044)] {
+        assert_eq!(case.greedy_ids[step], eos as usize);
+        let prompt: Vec<_> = case
+            .input_ids
+            .iter()
+            .chain(&case.greedy_ids[..step])
+            .map(|&id| id as u32)
+            .collect();
+        engine.reset_caches().unwrap();
+        let gen =
+            bare_model::generate_stream(&mut engine, &prompt, 8, &Default::default(), &mut |_| {
+                true
+            })
+            .unwrap();
+        assert_eq!(gen.token_ids, [eos]);
+        assert_eq!(engine.pos(), prompt.len());
+    }
+}
+
+#[test]
+#[ignore = "requires GB10 and pinned checkpoint"]
 fn qwen35_sequence_lifecycle() {
     let mut e = load_engine(65);
     // Fresh B vs A -> interrupted append -> reset -> B. Rejected preflight

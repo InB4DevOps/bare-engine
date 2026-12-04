@@ -30,6 +30,7 @@ use bare_server::{
 
 mod chat_cli;
 mod qwen_cli;
+mod qwen35_cli;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -192,30 +193,40 @@ fn home_dir() -> PathBuf {
 }
 
 /// Shard files listed in `model.safetensors.index.json`.
-fn index_shards(dir: &Path) -> Option<Vec<String>> {
+fn index_shards(dir: &Path, text_only: bool) -> Option<Vec<String>> {
     let text = fs::read_to_string(dir.join("model.safetensors.index.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     let mut shards: Vec<String> = v
         .get("weight_map")?
         .as_object()?
-        .values()
-        .filter_map(|f| f.as_str().map(String::from))
-        .collect();
+        .iter()
+        .filter(|(k, _)| !text_only || bare_model::qwen35::is_text_tensor(k))
+        .map(|(_, f)| {
+            let name = f.as_str()?;
+            let relative = Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+            (relative && !name.is_empty()).then(|| name.to_owned())
+        })
+        .collect::<Option<_>>()?;
     shards.sort();
     shards.dedup();
     Some(shards)
 }
 
 fn has_required_files(dir: &Path, need_spec: bool) -> bool {
-    let base = ["config.json", "hf_quant_config.json", "tokenizer.json"];
-    if !base.iter().all(|f| dir.join(f).is_file()) {
+    let Ok(kind) = ModelKind::detect(dir) else { return false };
+    if !dir.join("tokenizer.json").is_file()
+        || (kind != ModelKind::Qwen35 && !dir.join("hf_quant_config.json").is_file())
+    {
         return false;
     }
-    match ModelKind::detect(dir) {
-        Ok(ModelKind::Qwen3Moe) => {
-            index_shards(dir).is_some_and(|s| !s.is_empty() && s.iter().all(|f| dir.join(f).is_file()))
+    match kind {
+        ModelKind::Qwen3Moe | ModelKind::Qwen35 => {
+            let text_only = kind == ModelKind::Qwen35;
+            (!text_only || dir.join("chat_template.jinja").is_file())
+                && index_shards(dir, text_only)
+                    .is_some_and(|s| !s.is_empty() && s.iter().all(|f| dir.join(f).is_file()))
         }
-        _ => dir.join("model-00001-of-00001.safetensors").is_file() && (!need_spec || dir.join("mtp.safetensors").is_file()),
+        ModelKind::Inkling => dir.join("model-00001-of-00001.safetensors").is_file() && (!need_spec || dir.join("mtp.safetensors").is_file()),
     }
 }
 
@@ -223,6 +234,9 @@ fn download_hf_file(spec: &str, dir: &Path, fname: &str) -> Result<(), String> {
     let dst = dir.join(fname);
     if dst.is_file() {
         return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
     let part = dir.join(format!("{fname}.part"));
     let url = format!("https://huggingface.co/{spec}/resolve/main/{fname}");
@@ -257,10 +271,18 @@ fn resolve_model_dir(spec: &str, need_spec: bool) -> Result<PathBuf, String> {
         return Ok(bare_dir);
     }
 
-    let hf_snaps = home_dir()
-        .join(".cache/huggingface/hub")
-        .join(format!("models--{slug}"))
-        .join("snapshots");
+    let hub = env::var_os("HF_HUB_CACHE").map(PathBuf::from).unwrap_or_else(|| {
+        env::var_os("HF_HOME").map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".cache/huggingface")).join("hub")
+    });
+    let repo = hub.join(format!("models--{slug}"));
+    let hf_snaps = repo.join("snapshots");
+    if let Ok(revision) = fs::read_to_string(repo.join("refs/main")) {
+        let snap = hf_snaps.join(revision.trim());
+        if has_required_files(&snap, need_spec) {
+            return Ok(snap);
+        }
+    }
     if let Ok(entries) = fs::read_dir(&hf_snaps) {
         for entry in entries.flatten() {
             let snap = entry.path();
@@ -275,12 +297,15 @@ fn resolve_model_dir(spec: &str, need_spec: bool) -> Result<PathBuf, String> {
     // config.json first: the model type decides which files the checkpoint has.
     download_hf_file(spec, &bare_dir, "config.json")?;
     let kind = ModelKind::detect(&bare_dir)?;
-    let mut files: Vec<String> = ["hf_quant_config.json", "tokenizer.json"].iter().map(|s| s.to_string()).collect();
+    let mut files = vec![String::from("tokenizer.json")];
+    if kind != ModelKind::Qwen35 {
+        files.push("hf_quant_config.json".into());
+    }
     match kind {
-        ModelKind::Qwen3Moe => {
-            files.push(String::from("tokenizer_config.json"));
+        ModelKind::Qwen3Moe | ModelKind::Qwen35 => {
+            files.push(if kind == ModelKind::Qwen35 { "chat_template.jinja" } else { "tokenizer_config.json" }.into());
             download_hf_file(spec, &bare_dir, "model.safetensors.index.json")?;
-            files.extend(index_shards(&bare_dir).ok_or_else(|| String::from("model.safetensors.index.json has no shards"))?);
+            files.extend(index_shards(&bare_dir, kind == ModelKind::Qwen35).filter(|s| !s.is_empty()).ok_or_else(|| String::from("model.safetensors.index.json has no valid shards"))?);
         }
         ModelKind::Inkling => {
             files.push(String::from("model-00001-of-00001.safetensors"));
@@ -347,16 +372,18 @@ fn run_diag(args: &[String]) -> Result<(), String> {
 
 fn run_inspect(args: &[String]) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = None;
+    let mut context = None;
     let mut mem_cfg = MemoryGuardConfig::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--max-seq-len" => context = Some(parse_u64_flag(args, &mut i, "--max-seq-len")? as usize),
             "--max-mem-gb" => {
                 let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
                 mem_cfg.max_mem_bytes = Some(gb.saturating_mul(GIB));
             }
             "-h" | "--help" => {
-                println!("USAGE: bare inspect <model_dir> [--max-mem-gb <N>]");
+                println!("USAGE: bare inspect <model_dir> [--max-mem-gb <N>] [--max-seq-len <N> (qwen3_5)]");
                 return Ok(());
             }
             other if !other.starts_with('-') && model_dir.is_none() => {
@@ -369,6 +396,12 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare inspect <model_dir_or_hf_repo>"))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), true)?;
+    if ModelKind::detect(&dir)? == ModelKind::Qwen35 {
+        return qwen35_cli::inspect(&dir, context, mem_cfg);
+    }
+    if context.is_some() {
+        return Err("inspect --max-seq-len requires qwen3_5".into());
+    }
     let t0 = Instant::now();
 
     let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
@@ -495,11 +528,13 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut use_spec = false;
     let mut drafter_choice = DrafterChoice::Dspark;
     let mut sampling = SamplingParams::default();
-    let mut reasoning_effort: f32 = 0.0;
+    let mut reasoning_effort = None;
     let mut mem_cfg = MemoryGuardConfig::default();
 
+    let mut qwen35_flags = qwen35_cli::TargetOnlyFlags::default();
     let mut i = 0;
     while i < args.len() {
+        qwen35_flags.observe(&args[i]);
         match args[i].as_str() {
             "--prompt" => prompt = parse_str_flag(args, &mut i, "--prompt")?,
             "--image" => images.push(parse_str_flag(args, &mut i, "--image")?),
@@ -525,7 +560,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--stop" => sampling.stop.push(parse_str_flag(args, &mut i, "--stop")?),
             "--reasoning-effort" => {
                 let s = parse_str_flag(args, &mut i, "--reasoning-effort")?;
-                reasoning_effort = parse_reasoning_effort_str(&s)?;
+                reasoning_effort = Some(parse_reasoning_effort_str(&s)?);
             }
             "--max-mem-gb" => {
                 let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
@@ -549,7 +584,18 @@ fn run_inference(args: &[String]) -> Result<(), String> {
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
-    if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
+    let kind = ModelKind::detect(&dir)?;
+    if kind == ModelKind::Qwen35 {
+        qwen35_flags.check()?;
+        if raw_prompt && reasoning_effort.is_some() {
+            return Err("--reasoning-effort requires a chat prompt".into());
+        }
+        return qwen35_cli::run(&dir, max_seq_len, mem_cfg, qwen35_cli::Prompt {
+            text: &prompt, effort: (!raw_prompt).then(|| reasoning_effort.unwrap_or(0.9)),
+        }, max_tokens, &sampling);
+    }
+    let reasoning_effort = reasoning_effort.unwrap_or(0.0);
+    if kind == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
         let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
         return qwen_cli::run_inference(&dir, opts, &prompt, raw_prompt, max_tokens, &sampling, reasoning_effort);
@@ -700,8 +746,10 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let mut drafter_choice = DrafterChoice::Dspark;
     let mut mem_cfg = MemoryGuardConfig::default();
 
+    let mut qwen35_flags = qwen35_cli::TargetOnlyFlags::default();
     let mut i = 0;
     while i < args.len() {
+        qwen35_flags.observe(&args[i]);
         match args[i].as_str() {
             "--tokens" => tokens = parse_u64_flag(args, &mut i, "--tokens")? as usize,
             "--max-seq-len" => {
@@ -748,7 +796,14 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let reasoning_effort = reasoning_effort.unwrap_or(0.9);
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare bench <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
-    if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
+    let kind = ModelKind::detect(&dir)?;
+    if kind == ModelKind::Qwen35 {
+        qwen35_flags.check()?;
+        return qwen35_cli::bench(&dir, max_seq_len, mem_cfg, qwen35_cli::Prompt {
+            text: &prompt, effort: chat.then_some(reasoning_effort),
+        }, tokens);
+    }
+    if kind == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
         let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
         let prompt = if chat {
@@ -2010,8 +2065,10 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut batch_lanes: usize = 1;
 
     let mut engine_options = EngineOptions::default();
+    let mut qwen35_flags = qwen35_cli::TargetOnlyFlags::default();
     let mut i = 0;
     while i < args.len() {
+        qwen35_flags.observe(&args[i]);
         if engine_options.parse_flag(args, &mut i)? {
             i += 1;
             continue;
@@ -2059,10 +2116,19 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         eprintln!("{warning}");
     }
 
-    let ssd = engine_options.ssd_config()?;
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec)?;
-    if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
+    let kind = ModelKind::detect(&dir)?;
+    if kind == ModelKind::Qwen35 {
+        qwen35_flags.check()?;
+        if batch_lanes != 1 || prefix_slots.is_some_and(|n| n > 1) {
+            return Err("qwen3_5 supports one live sequence and no saved prefix slots".into());
+        }
+        return qwen35_cli::serve(&dir, engine_options.max_seq_len, engine_options.mem_cfg,
+            &bind_addr, model_spec.to_string_lossy().into_owned(), serve_config);
+    }
+    let ssd = engine_options.ssd_config()?;
+    if kind == ModelKind::Qwen3Moe {
         warn_no_spec(engine_options.use_spec, engine_options.draft_steps);
         let opts = engine_options.qwen_options();
         let model_id = model_spec.to_string_lossy().trim_end_matches('/').to_string();

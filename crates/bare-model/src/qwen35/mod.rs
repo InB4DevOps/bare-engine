@@ -3,10 +3,15 @@ mod archive;
 pub mod config;
 mod engine;
 mod weights;
-pub use archive::Qwen35Archive;
+pub use archive::{is_text_tensor, Qwen35Archive};
 pub use config::{LayerType, Qwen35Config};
 pub use engine::{Qwen35Engine, PREFILL_CHUNK};
 pub use weights::*;
+
+/// Both terminators in the checkpoint's generation_config.json.
+pub fn is_generation_eos(token: u32) -> bool {
+    matches!(token, 248_046 | 248_044)
+}
 
 use bare_runtime::mem_guard::{MemoryBudget, MemoryGuard, MemoryGuardError};
 use config::*;

@@ -171,6 +171,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         let dir = resolve_model_dir(model, engine.use_spec)?;
         let (backend, max_seq_len): (Box<dyn InferenceBackend>, _) = match ModelKind::detect(&dir)?
         {
+            ModelKind::Qwen35 => return Err("for qwen3_5 use bare run or connect bare chat to bare serve".into()),
             ModelKind::Inkling => {
                 let (backend, _) = load_inkling_backend(dir, engine, Some(1), 1, ssd)?;
                 let max_seq_len = backend.engine.max_seq_len;
@@ -241,6 +242,8 @@ impl Transport {
                 max_seq_len,
             } => backend.generate_stream(
                 &GenerateParams {
+                    prompt_ids: None,
+                    unsupported_options: Vec::new(),
                     prompt: history
                         .last()
                         .and_then(|m| m["content"].as_str())

@@ -11,6 +11,8 @@ use crate::{GenerateParams, GenerateStats, ResponseFormat, StreamEvent};
 
 #[derive(Deserialize)]
 struct Request {
+    #[serde(flatten)]
+    extra: crate::ExtraOptions,
     model: String,
     max_tokens: Option<usize>,
     system: Option<Value>,
@@ -272,6 +274,8 @@ pub(crate) fn parse(body: &[u8], count_only: bool) -> Result<Parsed, String> {
     Ok(Parsed {
         params: GenerateParams {
             prompt,
+            prompt_ids: None,
+            unsupported_options: req.extra.into_keys().collect(),
             messages,
             tools,
             tool_choice,

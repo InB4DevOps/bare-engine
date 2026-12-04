@@ -4,6 +4,9 @@ use std::path::Path;
 use serde_json::Value;
 use tokenizers::Tokenizer;
 
+mod qwen35_chat;
+pub use qwen35_chat::Qwen35ChatTemplate;
+
 pub const TOK_MSG_USER: u32 = 200000;
 pub const TOK_MSG_MODEL: u32 = 200001;
 pub const TOK_MSG_SYSTEM: u32 = 200002;
@@ -55,6 +58,12 @@ impl BareTokenizer {
         self.inner
             .decode(ids, skip_special_tokens)
             .map_err(|e| format!("tokenizer decode error: {e}"))
+    }
+
+    /// Emit only complete text, retaining partial byte-level UTF-8 between tokens.
+    pub fn incremental_decoder(&self) -> impl FnMut(u32) -> Result<Option<String>, String> + '_ {
+        let mut stream = self.inner.decode_stream(false);
+        move |id| stream.step(id).map_err(|e| format!("tokenizer decode error: {e}"))
     }
 
     pub fn vocab_size(&self) -> usize {
