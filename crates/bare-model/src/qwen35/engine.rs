@@ -342,6 +342,10 @@ impl BareModelEngine for Qwen35Engine {
     fn pos(&self) -> usize {
         self.position
     }
+    // This backend limits prompt plus emitted tokens to the selected context.
+    fn remaining_output_tokens(&self) -> usize {
+        self.capacity - self.position
+    }
     fn reset_caches(&mut self) -> Result<(), String> {
         self.valid = false;
         self.flash_active = self.flash.is_some();

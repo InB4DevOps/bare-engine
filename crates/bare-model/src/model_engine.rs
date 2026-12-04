@@ -21,6 +21,10 @@ pub trait BareModelEngine {
     fn max_seq_len(&self) -> usize;
     /// Number of successfully committed input tokens.
     fn pos(&self) -> usize;
+    /// With a consumed-input KV limit, the last resident row still predicts one token.
+    fn remaining_output_tokens(&self) -> usize {
+        self.max_seq_len().saturating_sub(self.pos()).saturating_add(1)
+    }
     fn reset_caches(&mut self) -> Result<(), String>;
     /// Prompt tokens already resident that a request may skip (0 = reset required).
     fn prefix_reuse_len(&self, prompt: &[u32]) -> usize;
@@ -101,9 +105,7 @@ pub fn generate_stream(
     let t_pre = Instant::now();
     engine.prepare_generation(sampling.is_greedy());
     let g = engine.prefill(prompt)?;
-    // The KV cursor counts consumed inputs, while the callback sees the
-    // prediction one position ahead. Bound emitted IDs, including the first.
-    let max_new_tokens = max_new_tokens.min(engine.max_seq_len().saturating_sub(engine.pos()));
+    let max_new_tokens = max_new_tokens.min(engine.remaining_output_tokens());
     let mut next = pick(engine, g, &mut rng);
     let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
 

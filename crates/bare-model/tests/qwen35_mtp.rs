@@ -58,9 +58,17 @@ impl BareModelEngine for PairStream {
 }
 
 #[test]
+fn full_kv_cache_can_emit_the_prefill_prediction() {
+    let mut e = PairStream { pos: 0, capacity: 4, first: 12, consumed: vec![] };
+    let out = generate_stream(&mut e, &[1, 2, 3, 4], 2, &SamplingParams::default(), &mut |_| true).unwrap();
+    assert_eq!(out.token_ids, [42]);
+    assert_eq!(e.pos(), 4);
+}
+
+#[test]
 fn emission_stops_before_pending_bonus() {
     for (capacity, first, cancel, expected) in [
-        (4, 12, 99, vec![42, 12]),
+        (3, 12, 99, vec![42, 12]),
         (8, 248044, 99, vec![42, 248044]),
         (8, 248046, 99, vec![42, 248046]),
         (8, 12, 2, vec![42, 12]),
@@ -106,6 +114,10 @@ fn engine(mtp: bool) -> Qwen35Engine {
 fn verify_matches_serial_after_accept_and_reject() {
     let mut e = engine(true);
     let mut t = engine(false);
+    let limit = t.max_seq_len();
+    let full = generate_stream(&mut t, &vec![42; limit], 1, &SamplingParams::default(), &mut |_| true).unwrap();
+    assert!(full.token_ids.is_empty());
+    t.reset_caches().unwrap();
     let mut current = e.prefill(&[42, 314, 26]).unwrap();
     assert_eq!(current, t.prefill(&[42, 314, 26]).unwrap());
     for accept in [false, true, true, false] {
