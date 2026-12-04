@@ -1,3 +1,4 @@
+#include <type_traits>
 #include <cuda_bf16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
@@ -23,6 +24,35 @@ extern "C" __global__ void qwen35_quant_fp8(
     for (size_t j = threadIdx.x; j < k; j += blockDim.x) {
         q[base + j] = __nv_cvt_float_to_fp8(__bfloat162float(x[base + j]) / scale,
                                              __NV_SATFINITE, __NV_E4M3);
+    }
+}
+
+extern "C" __global__ void qwen35_quant_fp8_vector(const __nv_bfloat16 *x, uint8_t *q, float *scales,
+                                                   uint32_t k) {
+    const size_t base = (size_t)blockIdx.x * k;
+    const auto *in = reinterpret_cast<const __nv_bfloat162 *>(x + base);
+    auto *out = reinterpret_cast<__nv_fp8x2_storage_t *>(q + base);
+    float amax = 0;
+    for (uint32_t j = threadIdx.x; j < k / 2; j += blockDim.x) {
+        float2 v = __bfloat1622float2(in[j]);
+        amax = fmaxf(amax, fmaxf(fabsf(v.x), fabsf(v.y)));
+    }
+    for (int d = 16; d; d >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, d));
+    __shared__ float maxima[8];
+    if (threadIdx.x % 32 == 0)
+        maxima[threadIdx.x / 32] = amax;
+    __syncthreads();
+    float row_max = 0;
+#pragma unroll
+    for (int i = 0; i < 8; i++)
+        row_max = fmaxf(row_max, maxima[i]);
+    float scale = fmaxf(row_max / 448.f, 1.f / (448.f * 512.f));
+    if (threadIdx.x == 0)
+        scales[blockIdx.x] = scale;
+    for (uint32_t j = threadIdx.x; j < k / 2; j += blockDim.x) {
+        float2 v = __bfloat1622float2(in[j]);
+        out[j] = __nv_cvt_float2_to_fp8x2(make_float2(v.x / scale, v.y / scale), __NV_SATFINITE, __NV_E4M3);
     }
 }
 
@@ -61,12 +91,10 @@ extern "C" __global__ void qwen35_quant_nvfp4(
 // Each lane owns four matrix elements of a 16x8 output tile. Both native
 // instructions consume 32 packed bytes of each A/B row per K step (four
 // lane groups reading four bytes at a time in each 16-byte half).
-template<bool NVFP4, bool Interleaved = false, bool Paired = false>
-__device__ void projection(
-    const uint32_t* aq, const uint32_t* w, const void* as, const void* ws,
-    const float* input_global, const float* weight_global,
-    uint32_t m, uint32_t k, uint32_t n, void* out, int wide
-) {
+template <bool NVFP4, bool Interleaved = false, bool Paired = false, int Groups = 1>
+__device__ void projection(const uint32_t *aq, const uint32_t *w, const void *as, const void *ws,
+                           const float *input_global, const float *weight_global, uint32_t m, uint32_t k,
+                           uint32_t n, void *out, int wide) {
     uint32_t lane = threadIdx.x % 32, group = lane / 4, sub = lane % 4;
     uint32_t m0 = blockIdx.x * 16;
     uint32_t n0 = (blockIdx.y * 4 + threadIdx.x / 32) * 8;
@@ -82,32 +110,50 @@ __device__ void projection(
     const uint32_t* b = Interleaved ? w + (size_t)n0 * words + lane
                                     : w + (size_t)col * words + sub;
     float acc[4] = {};
-    for (uint32_t j = 0; j < words; j += 8) {
-        constexpr size_t stride_b = Interleaved ? 8 : 1;
-        uint32_t b0, b1;
-        if constexpr (Paired) {
-            size_t tile_offset = (size_t)(n0 / 128 * 128) * words;
-            const uint2* stripe = reinterpret_cast<const uint2*>(w + tile_offset + (size_t)j * 128);
-            uint2 pair = stripe[(n0 % 128) * 4 + lane];
-            b0 = pair.x;
-            b1 = pair.y;
-        } else {
-            b0 = b[j * stride_b];
-            b1 = b[(j + 4) * stride_b];
+    for (uint32_t chunk = 0; chunk < words; chunk += 8 * Groups) {
+        uint2 pairs[Groups];
+        if constexpr (Groups > 1) {
+            size_t tile_offset = size_t(n0 / 512 * 512) * words;
+            const uint4 *stripe = reinterpret_cast<const uint4 *>(w + tile_offset + size_t(chunk) * 512);
+            unsigned slot = (n0 % 512) * 4 + lane;
+#pragma unroll
+            for (int i = 0; i < Groups / 2; i++) {
+                uint4 v = stripe[slot * (Groups / 2) + i];
+                pairs[i * 2] = make_uint2(v.x, v.y);
+                pairs[i * 2 + 1] = make_uint2(v.z, v.w);
+            }
         }
-        uint32_t a[4] = {a0[j], a1[j], a0[j+4], a1[j+4]};
-        if constexpr (NVFP4) {
-            uint32_t ar = (sub & 1) ? row1 : row0;
-            size_t stride = k / 64;  // four consecutive scale bytes per MMA
-            uint32_t sa = static_cast<const uint32_t*>(as)[ar * stride + j / 8];
-            uint32_t sb = static_cast<const uint32_t*>(ws)[col * stride + j / 8];
-            nq_mma_nvfp4(acc, a, b0, b1, sa, sb);
-        } else {
-            asm volatile(
-                "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#pragma unroll
+        for (int i = 0; i < Groups; i++) {
+            uint32_t j = chunk + i * 8;
+            constexpr size_t stride_b = Interleaved ? 8 : 1;
+            uint32_t b0, b1;
+            if constexpr (Groups > 1) {
+                b0 = pairs[i].x;
+                b1 = pairs[i].y;
+            } else if constexpr (Paired) {
+                size_t tile_offset = (size_t)(n0 / 128 * 128) * words;
+                const uint2 *stripe = reinterpret_cast<const uint2 *>(w + tile_offset + (size_t)j * 128);
+                uint2 pair = stripe[(n0 % 128) * 4 + lane];
+                b0 = pair.x;
+                b1 = pair.y;
+            } else {
+                b0 = b[j * stride_b];
+                b1 = b[(j + 4) * stride_b];
+            }
+            uint32_t a[4] = {a0[j], a1[j], a0[j + 4], a1[j + 4]};
+            if constexpr (NVFP4) {
+                uint32_t ar = (sub & 1) ? row1 : row0;
+                size_t stride = k / 64; // four consecutive scale bytes per MMA
+                uint32_t sa = static_cast<const uint32_t *>(as)[ar * stride + j / 8];
+                uint32_t sb = static_cast<const uint32_t *>(ws)[col * stride + j / 8];
+                nq_mma_nvfp4(acc, a, b0, b1, sa, sb);
+            } else {
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                             : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                             : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+            }
         }
     }
     float alpha = 1.f;
@@ -188,6 +234,25 @@ extern "C" __global__ void qwen35_project_nvfp4_paired(
         projection<true, true, true>(aq, w, as, ws, input_global, weight_global, 1, k, n, out, wide);
     else
         projection<true, true, true>(aq, w, as, ws, input_global, weight_global, m, k, n, out, wide);
+}
+
+extern "C" __global__ void qwen35_project_fp8_wide(const uint32_t *aq, const uint32_t *w, const float *as,
+                                                   const __nv_bfloat16 *ws, uint32_t m, uint32_t k,
+                                                   uint32_t n, void *out, int wide) {
+    if (m == 1)
+        projection<false, true, true, 2>(aq, w, as, ws, nullptr, nullptr, 1, k, n, out, wide);
+    else
+        projection<false, true, true, 2>(aq, w, as, ws, nullptr, nullptr, m, k, n, out, wide);
+}
+
+extern "C" __global__ void qwen35_project_nvfp4_wide(const uint32_t *aq, const uint32_t *w, const uint8_t *as,
+                                                     const uint8_t *ws, uint32_t m, uint32_t k, uint32_t n,
+                                                     void *out, int wide, const float *input_global,
+                                                     const float *weight_global) {
+    if (m == 1)
+        projection<true, true, true, 4>(aq, w, as, ws, input_global, weight_global, 1, k, n, out, wide);
+    else
+        projection<true, true, true, 4>(aq, w, as, ws, input_global, weight_global, m, k, n, out, wide);
 }
 
 __device__ __forceinline__ float warp_sum(float x) {
@@ -393,50 +458,62 @@ extern "C" __global__ void qwen35_attend(const __nv_bfloat16* query, const __nv_
     size_t tiles_per_split = (tiles + 3) / 4;
     size_t end = min(visible, (split + 1) * tiles_per_split * 64);
     for (size_t stripe = split * tiles_per_split * 64; stripe < end; stripe += 64) {
-        for (int i = warp; i < 64; i += 8) {
-            float score = -INFINITY;
-            if (stripe + i < visible) {
-                size_t idx = ((stripe + i) * 4 + head / 6) * 64 + lane;
-                float dot = 0.f;
-                #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    float4 k = float4(keys[idx + j * 32]);
-                    dot += qreg[j*4] * k.x + qreg[j*4+1] * k.y
-                         + qreg[j*4+2] * k.z + qreg[j*4+3] * k.w;
+        // Only the final incomplete stripe needs bounds checks inside the unrolled loops.
+        auto accumulate = [&](auto full) {
+#pragma unroll
+            for (int i = warp; i < 64; i += 8) {
+                float score = -INFINITY;
+                if (decltype(full)::value || stripe + i < visible) {
+                    size_t idx = ((stripe + i) * 4 + head / 6) * 64 + lane;
+                    float dot = 0.f;
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        float4 k = float4(keys[idx + j * 32]);
+                        dot += qreg[j * 4] * k.x + qreg[j * 4 + 1] * k.y + qreg[j * 4 + 2] * k.z +
+                               qreg[j * 4 + 3] * k.w;
+                    }
+                    score = warp_sum(dot) * scale;
                 }
-                score = warp_sum(dot) * scale;
+                if (lane == 0)
+                    scores[i] = score;
             }
-            if (lane == 0) scores[i] = score;
-        }
-        __syncthreads();
-        float s0 = scores[lane], s1 = scores[lane + 32];
-        float m = fmaxf(max_score, fmaxf(s0, s1));
-        for (int d = 16; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, d));
-        float old = __expf(max_score - m);
-        float p0 = float(__float2bfloat16_rn(__expf(s0 - m)));
-        float p1 = float(__float2bfloat16_rn(__expf(s1 - m)));
-        if (warp == 0) {
-            weights[lane] = p0;
-            weights[lane + 32] = p1;
-        }
-        denom = denom * old + warp_sum(p0 + p1);
-        max_score = m;
-        __syncthreads();
-        float tile[8] = {};
-        for (int i = warp; i < 64 && stripe + i < visible; i += 8) {
-            size_t idx = ((stripe + i) * 4 + head / 6) * 64 + lane;
-            float weight = weights[i];
-            #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                float4 v = float4(values[idx + j * 32]);
-                tile[j*4]   += weight * v.x;
-                tile[j*4+1] += weight * v.y;
-                tile[j*4+2] += weight * v.z;
-                tile[j*4+3] += weight * v.w;
+            __syncthreads();
+            float s0 = scores[lane], s1 = scores[lane + 32];
+            float m = fmaxf(max_score, fmaxf(s0, s1));
+            for (int d = 16; d; d >>= 1)
+                m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, d));
+            float old = __expf(max_score - m);
+            float p0 = float(__float2bfloat16_rn(__expf(s0 - m)));
+            float p1 = float(__float2bfloat16_rn(__expf(s1 - m)));
+            if (warp == 0) {
+                weights[lane] = p0;
+                weights[lane + 32] = p1;
             }
-        }
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) acc[i] = acc[i] * old + tile[i];
+            denom = denom * old + warp_sum(p0 + p1);
+            max_score = m;
+            __syncthreads();
+            float tile[8] = {};
+#pragma unroll
+            for (int i = warp; i < 64 && (decltype(full)::value || stripe + i < visible); i += 8) {
+                size_t idx = ((stripe + i) * 4 + head / 6) * 64 + lane;
+                float weight = weights[i];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    float4 v = float4(values[idx + j * 32]);
+                    tile[j * 4] += weight * v.x;
+                    tile[j * 4 + 1] += weight * v.y;
+                    tile[j * 4 + 2] += weight * v.z;
+                    tile[j * 4 + 3] += weight * v.w;
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                acc[i] = acc[i] * old + tile[i];
+        };
+        if (stripe + 64 <= visible)
+            accumulate(std::true_type{});
+        else
+            accumulate(std::false_type{});
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i)
@@ -633,6 +710,81 @@ extern "C" __global__ void qwen35_hidden_norm(__nv_bfloat16 *residual, const __n
             residual[base + j] = __float2bfloat16_rn(x);
         }
         out[base + j] = __float2bfloat16_rn(x * inv * (1.f + float(weight[j])));
+    }
+}
+
+extern "C" __global__ void qwen35_hidden_norm_vector(__nv_bfloat16 *residual, const __nv_bfloat16 *branch,
+                                                     const __nv_bfloat16 *weight, float eps,
+                                                     __nv_bfloat16 *out) {
+    constexpr int width = 5120;
+    size_t base = row_offset(blockIdx.x, width);
+    // The pinned FP32 mean sums four independent strided vectors, then
+    // halves the partials from the full block width down to one lane.
+    float sums[4] = {};
+    // Keep the unrounded residual sum for scaling after the reduction.
+    float values[3][4];
+    const int t = threadIdx.x;
+#pragma unroll
+    for (int stripe = 0; stripe < 3; stripe++) {
+        const int col = (stripe * 512 + t) * 4;
+        if (col >= width)
+            continue;
+        const auto read4 = [](const __nv_bfloat16 *ptr) { return *reinterpret_cast<const uint2 *>(ptr); };
+        uint2 r = read4(residual + base + col), b = make_uint2(0, 0);
+        if (branch)
+            b = read4(branch + base + col);
+#pragma unroll
+        for (int v = 0; v < 4; v++) {
+            unsigned shift = (v % 2) * 16;
+            float x = float(__ushort_as_bfloat16(static_cast<unsigned short>((v < 2 ? r.x : r.y) >> shift)));
+            if (branch)
+                x += float(__ushort_as_bfloat16(static_cast<unsigned short>((v < 2 ? b.x : b.y) >> shift)));
+            values[stripe][v] = x;
+            sums[v] += __fmul_rn(x, x);
+        }
+    }
+    __shared__ float partial[512];
+    float sum = ((sums[0] + sums[1]) + sums[2]) + sums[3];
+    partial[t] = sum;
+#pragma unroll
+    for (int stride = 256; stride >= 32; stride >>= 1) {
+        __syncthreads();
+        if (t < stride) {
+            sum += partial[t + stride];
+            partial[t] = sum;
+        }
+    }
+    // Finish the same binary reduction tree within the first warp.
+    if (t < 32) {
+#pragma unroll
+        for (int stride = 16; stride; stride >>= 1)
+            sum += __shfl_down_sync(0xffffffff, sum, stride);
+        if (!t)
+            partial[0] = rsqrtf(__fmul_rn(sum, 1.f / width) + eps);
+    }
+    __syncthreads();
+    float inv = partial[0];
+#pragma unroll
+    for (int stripe = 0; stripe < 3; stripe++) {
+        int col = (stripe * 512 + t) * 4;
+        if (col >= width)
+            continue;
+        auto w = *reinterpret_cast<const uint2 *>(weight + col);
+        unsigned short rr[4], yy[4];
+#pragma unroll
+        for (int v = 0; v < 4; v++) {
+            float x = values[stripe][v], weight_v = float(__ushort_as_bfloat16(static_cast<unsigned short>(
+                                             (v < 2 ? w.x : w.y) >> ((v % 2) * 16))));
+            yy[v] = __bfloat16_as_ushort(__float2bfloat16_rn(x * inv * (1.f + weight_v)));
+            rr[v] = __bfloat16_as_ushort(__float2bfloat16_rn(x));
+        }
+        auto packed = [](const unsigned short *a) {
+            return make_uint2(unsigned(a[0]) | (unsigned(a[1]) << 16),
+                              unsigned(a[2]) | (unsigned(a[3]) << 16));
+        };
+        *reinterpret_cast<uint2 *>(out + base + col) = packed(yy);
+        if (branch)
+            *reinterpret_cast<uint2 *>(residual + base + col) = packed(rr);
     }
 }
 

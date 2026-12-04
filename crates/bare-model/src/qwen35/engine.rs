@@ -35,6 +35,8 @@ fn high_padding_scores_are_excluded_from_generation() {
 
 /// One sequence, one ordered CUDA stream. The context outlives every allocation.
 pub struct Qwen35Engine {
+    // Graphs retain device addresses. Drop them before the stream and arenas.
+    decode_graphs: Vec<std::sync::OnceLock<bare_cuda::CudaGraphExec>>,
     kernels: Qwen35Kernels,
     stream: CudaStream,
     arena: DeviceBuffer,
@@ -119,6 +121,7 @@ impl Qwen35Engine {
         let weights = binding.into_weights();
         drop(archive);
         let mut engine = Self {
+            decode_graphs: (0..LAYERS).map(|_| Default::default()).collect(),
             kernels: Qwen35Kernels::load().map_err(cuda)?,
             stream: CudaStream::new().map_err(cuda)?,
             arena,
@@ -368,26 +371,40 @@ impl<'a> Chunk<'a> {
             )
             .map_err(cuda)?;
         }
+        let replay = self.rows == 1 && !checkpoint && layers.is_empty() && e.draft.is_none();
         for (i, layer) in e.weights.layers.iter().enumerate() {
-            self.norm(layer.input_norm, (i != 0).then_some(self.branch))
-                .map_err(cuda)?;
-            match &layer.attention {
-                Attention::Full(w) => {
-                    self.full(w, full, pos).map_err(cuda)?;
-                    full += 1;
-                }
-                Attention::Linear(w) => {
-                    self.linear(w, linear, checkpoint).map_err(cuda)?;
-                    linear += 1;
-                }
+            let branch = (i != 0).then_some(self.branch);
+            // Full attention takes the current position by value: enqueue that part eagerly.
+            if let Attention::Full(w) = &layer.attention {
+                self.norm(layer.input_norm, branch).map_err(cuda)?;
+                self.full(w, full, pos).map_err(cuda)?;
+                full += 1;
             }
-            self.norm(layer.post_attention_norm, Some(self.branch))
-                .map_err(cuda)?;
-            match &layer.mlp {
-                Mlp::Fp8(w) => self.mlp(w),
-                Mlp::Nvfp4(w) => self.mlp(w),
+            let enqueue = || {
+                if let Attention::Linear(w) = &layer.attention {
+                    self.norm(layer.input_norm, branch)?;
+                    self.linear(w, linear, checkpoint)?;
+                }
+                self.norm(layer.post_attention_norm, Some(self.branch))?;
+                match &layer.mlp {
+                    Mlp::Fp8(w) => self.mlp(w),
+                    Mlp::Nvfp4(w) => self.mlp(w),
+                }
+            };
+            if replay {
+                let slot = &e.decode_graphs[i];
+                if slot.get().is_none() {
+                    let graph =
+                        bare_cuda::CudaGraphExec::capture(&e.stream, enqueue).map_err(cuda)?;
+                    let _ = slot.set(graph);
+                }
+                slot.get().unwrap().launch(&e.stream).map_err(cuda)?;
+            } else {
+                enqueue().map_err(cuda)?;
             }
-            .map_err(cuda)?;
+            if matches!(layer.attention, Attention::Linear(_)) {
+                linear += 1;
+            }
             if layers.contains(&i) {
                 observe(i, &self.last_residual().map_err(cuda)?)?;
             }
@@ -426,14 +443,14 @@ impl<'a> Chunk<'a> {
     }
     fn project(
         &self,
-        x: u64,
+        x: Option<u64>,
         w: &impl DeviceWeights,
         k: usize,
         n: usize,
         out: u64,
     ) -> Result<(), CudaError> {
         unsafe {
-            self.e.kernels.project_paired(
+            self.e.kernels.project_target(
                 &self.e.stream,
                 x,
                 w.device(self.e),
@@ -457,8 +474,8 @@ impl<'a> Chunk<'a> {
         let a = z + self.bf16_bytes(LINEAR_VALUES);
         let b = a + self.bf16_bytes(LINEAR_VALUE_HEADS);
         let gated = b + self.bf16_bytes(LINEAR_VALUE_HEADS);
-        self.project(self.normed, &w.qkv, HIDDEN, CONV_CHANNELS, qkv)?;
-        self.project(self.normed, &w.z, HIDDEN, LINEAR_VALUES, z)?;
+        self.project(Some(self.normed), &w.qkv, HIDDEN, CONV_CHANNELS, qkv)?;
+        self.project(None, &w.z, HIDDEN, LINEAR_VALUES, z)?;
         unsafe {
             e.kernels.delta_ab(
                 &e.stream,
@@ -505,7 +522,7 @@ impl<'a> Chunk<'a> {
                 }),
             )?;
         }
-        self.project(gated, &w.out, LINEAR_VALUES, HIDDEN, self.branch)
+        self.project(Some(gated), &w.out, LINEAR_VALUES, HIDDEN, self.branch)
     }
     fn full(&self, w: &FullAttention, ordinal: usize, position: usize) -> Result<(), CudaError> {
         const Q: usize = QUERY_HEADS * HEAD_DIM;
@@ -515,9 +532,9 @@ impl<'a> Chunk<'a> {
         let key = q + self.bf16_bytes(2 * Q);
         let value = key + self.bf16_bytes(KV);
         let gated = value + self.bf16_bytes(KV);
-        self.project(self.normed, &w.q, HIDDEN, 2 * Q, q)?;
-        self.project(self.normed, &w.k, HIDDEN, KV, key)?;
-        self.project(self.normed, &w.v, HIDDEN, KV, value)?;
+        self.project(Some(self.normed), &w.q, HIDDEN, 2 * Q, q)?;
+        self.project(None, &w.k, HIDDEN, KV, key)?;
+        self.project(None, &w.v, HIDDEN, KV, value)?;
         let plane = (e.capacity * KV) as u64;
         let kc = e.kv.as_device_ptr() + 2 * ordinal as u64 * plane;
         let cache = AttentionCache {
@@ -547,19 +564,25 @@ impl<'a> Chunk<'a> {
                 gated,
             )?;
         }
-        self.project(gated, &w.o, Q, HIDDEN, self.branch)
+        self.project(Some(gated), &w.o, Q, HIDDEN, self.branch)
     }
     fn mlp(&self, w: &Projections<impl DeviceWeights>) -> Result<(), CudaError> {
         let gate = self.operands;
         let up = gate + self.bf16_bytes(INTERMEDIATE);
-        self.project(self.normed, &w.gate, HIDDEN, INTERMEDIATE, gate)?;
-        self.project(self.normed, &w.up, HIDDEN, INTERMEDIATE, up)?;
+        self.project(Some(self.normed), &w.gate, HIDDEN, INTERMEDIATE, gate)?;
+        self.project(
+            (!w.reuse_gate_input).then_some(self.normed),
+            &w.up,
+            HIDDEN,
+            INTERMEDIATE,
+            up,
+        )?;
         unsafe {
             self.e
                 .kernels
                 .swiglu(&self.e.stream, gate, up, self.rows * INTERMEDIATE as u32)?;
         }
-        self.project(gate, &w.down, INTERMEDIATE, HIDDEN, self.branch)
+        self.project(Some(gate), &w.down, INTERMEDIATE, HIDDEN, self.branch)
     }
     fn head(&self) -> Result<(), CudaError> {
         let e = self.e;
@@ -580,9 +603,9 @@ impl<'a> Chunk<'a> {
     fn logits_from(&self, hidden: u64, out: u64) -> Result<(), CudaError> {
         let e = self.e;
         unsafe {
-            e.kernels.project_paired(
+            e.kernels.project_target(
                 &e.stream,
-                hidden,
+                Some(hidden),
                 e.weights.lm_head.device(e),
                 1,
                 HIDDEN as u32,

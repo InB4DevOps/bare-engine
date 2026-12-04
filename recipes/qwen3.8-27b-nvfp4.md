@@ -164,15 +164,23 @@ for shape in ("rust", "prose", "32768", "65536", "131072"):
 
 ### GB10 target-only weight layout
 
-The Qwen loader repacks FP8 and NVFP4 matrix bytes once at load time. Within
-each tile of 128 output rows it groups 32-byte input stripes and puts the
-two words consumed by each CUDA lane next to each other. Scale
+The Qwen loader repacks FP8 and NVFP4 matrix bytes once at load time.
+The base layout pairs words in 128-row tiles with 32-byte input stripes.
+Eligible FP8 matrices use 512-row tiles with 64-byte stripes; the NVFP4
+gate/up matrices use 512-row tiles with 128-byte stripes. Scale
 tensors remain in checkpoint order. This changes neither the checkpoint nor
 the number of device bytes used for weights. `qwen35_bench_ids` reports
 `load_ms` for engine construction separately from prefill and decode; it
 excludes device/context creation.
 
-The paired-load release build measured **10.42 tok/s on Rust, 10.39 on prose
+With decode graph replay, full-tile attention, vectorized quantization,
+activation reuse, wider weight loads and vectorized hidden normalization,
+the release build measured **10.876 tok/s at 4,096 tokens, 11.032 on Rust,
+and 11.002 on prose**. Paired medians for the preceding `f5843ef` build
+were 10.147, 10.374 and 10.363 tok/s, respectively. All nine pairs matched
+output IDs exactly (three trials per prompt, batch one, MTP off).
+
+The earlier paired-load release build measured **10.42 tok/s on Rust, 10.39 on prose
 and 10.18 at 4,096 prompt tokens** (three-run medians; MTP off). Every emitted
 ID matched the preceding BARE build. Separate vLLM 0.34.0 eager medians were
 10.98, 10.98 and 10.91 tok/s, respectively; the prose continuations differ

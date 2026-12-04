@@ -25,21 +25,27 @@ pub struct BoundTensor<'a> {
     pub(super) projection_row_bytes: Option<usize>,
 }
 
-fn interleave_tiles(src: &[u8], row_bytes: usize, dst: &mut [u8]) {
-    // Each lane reads one word from each half of a 32-byte input stripe.
-    // Store its two words together, then advance through all 128 output rows.
-    let tile_bytes = 128 * row_bytes;
+fn interleave_tiles(
+    src: &[u8],
+    row_bytes: usize,
+    dst: &mut [u8],
+    tile_rows: usize,
+    stripe_bytes: usize,
+) {
+    let tile_bytes = tile_rows * row_bytes;
     for (rows, tile) in src
         .chunks_exact(tile_bytes)
         .zip(dst.chunks_exact_mut(tile_bytes))
     {
-        for (stripe, block) in tile.as_chunks_mut::<4096>().0.iter_mut().enumerate() {
-            for (row, fragment) in block.as_chunks_mut::<32>().0.iter_mut().enumerate() {
-                let start = row * row_bytes + stripe * 32;
-                for (lane, pair) in fragment.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-                    let at = start + lane * 4;
-                    pair[..4].copy_from_slice(&rows[at..at + 4]);
-                    pair[4..].copy_from_slice(&rows[at + 16..at + 20]);
+        for (stripe, block) in tile.chunks_exact_mut(tile_rows * stripe_bytes).enumerate() {
+            for (row, fragment) in block.chunks_exact_mut(stripe_bytes).enumerate() {
+                let start = row * row_bytes + stripe * stripe_bytes;
+                // Four lanes per output row; consecutive 16-byte slices contribute one word to each lane.
+                for (lane, words) in fragment.chunks_exact_mut(stripe_bytes / 4).enumerate() {
+                    for (word, dest) in words.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let at = start + 16 * word + lane * 4;
+                        dest.copy_from_slice(&rows[at..at + 4]);
+                    }
                 }
             }
         }
@@ -58,11 +64,16 @@ impl BoundTensor<'_> {
         };
         // Reuse a bounded host slab. Every matrix and slab ends at a tile
         // boundary, including the last (possibly shorter) slab.
-        let slab_bytes = (256 * row_bytes).min(self.view.data.len());
+        let (tile_rows, stripe_bytes) = bare_cuda::qwen35_kernels::target_weight_tile(
+            self.view.meta.dtype == DType::F8E4M3,
+            self.view.data.len() / row_bytes,
+            row_bytes,
+        );
+        let slab_bytes = (tile_rows.max(256) * row_bytes).min(self.view.data.len());
         staging.resize(slab_bytes, 0);
         for (index, slab) in self.view.data.chunks(slab_bytes).enumerate() {
             let bytes = &mut staging[..slab.len()];
-            interleave_tiles(slab, row_bytes, bytes);
+            interleave_tiles(slab, row_bytes, bytes, tile_rows, stripe_bytes);
             copy(dst + (index * slab_bytes) as u64, bytes)?;
         }
         Ok(())
@@ -72,8 +83,28 @@ impl BoundTensor<'_> {
 fn projection_layout_preserves_fragment_bytes_across_tiles() {
     let source: Vec<_> = (0..256 * 64).map(|i| (i % 251) as u8).collect();
     let mut result = vec![0; source.len()];
-    interleave_tiles(&source, 64, &mut result);
+    interleave_tiles(&source, 64, &mut result, 128, 32);
     check_interleaved(&result, &source);
+}
+
+#[test]
+fn wide_projection_layout_groups_consecutive_mma_words() {
+    for stripe in [64, 128] {
+        let row_bytes = 2 * stripe;
+        let source: Vec<u8> = (0..1024 * row_bytes).map(|i| (i % 251) as u8).collect();
+        let mut dest = vec![0; source.len()];
+        interleave_tiles(&source, row_bytes, &mut dest, 512, stripe);
+        for (index, byte) in source.iter().enumerate() {
+            let row = index / row_bytes;
+            let col = index % row_bytes;
+            let at = (row / 512 * 2 + col / stripe) * 512 * stripe
+                + row % 512 * stripe
+                + (col % 16 / 4) * (stripe / 4)
+                + (col % stripe / 16) * 4
+                + col % 4;
+            assert_eq!(dest[at], *byte);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -141,6 +172,8 @@ pub struct Projections<P> {
     pub gate: P,
     pub up: P,
     pub down: P,
+    /// Both branches quantize the same input with identical calibration.
+    pub(super) reuse_gate_input: bool,
 }
 
 pub enum Mlp {
@@ -306,6 +339,7 @@ impl Binder<'_> {
         projection: fn(&mut Self, &str, usize, usize) -> Result<P, String>,
     ) -> Result<Projections<P>, String> {
         Ok(Projections {
+            reuse_gate_input: true, // FP8 uses only the activation's dynamic scale.
             gate: projection(self, &format!("{p}.mlp.gate_proj"), INTERMEDIATE, HIDDEN)?,
             up: projection(self, &format!("{p}.mlp.up_proj"), INTERMEDIATE, HIDDEN)?,
             down: projection(self, &format!("{p}.mlp.down_proj"), HIDDEN, INTERMEDIATE)?,
@@ -402,7 +436,13 @@ impl<'a> Qwen35Binding<'a> {
                     LayerType::FullAttention => Attention::Full(b.full(&format!("{p}.self_attn"))?),
                 },
                 mlp: if i < FIRST_FP8_MLP {
-                    Mlp::Nvfp4(b.mlp(&p, Binder::packed)?)
+                    let mut projections = b.mlp(&p, Binder::packed)?;
+                    let gate = projections.gate.input_global_scale;
+                    let up = projections.up.input_global_scale;
+                    // Equal calibration bytes allow both branches to consume one quantized input.
+                    projections.reuse_gate_input =
+                        b.tensors[gate.index].view.data == b.tensors[up.index].view.data;
+                    Mlp::Nvfp4(projections)
                 } else {
                     Mlp::Fp8(b.mlp(&p, Binder::fp8)?)
                 },

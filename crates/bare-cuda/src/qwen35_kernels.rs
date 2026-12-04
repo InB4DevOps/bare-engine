@@ -25,6 +25,18 @@ pub enum ProjectionWeights {
     },
 }
 
+/// Number of matrix rows and bytes per input stripe in a native Qwen weight tile.
+/// The same shape rule is used for upload and kernel dispatch.
+pub fn target_weight_tile(fp8: bool, rows: usize, row_bytes: usize) -> (usize, usize) {
+    if fp8 && rows.is_multiple_of(512) && row_bytes.is_multiple_of(64) {
+        (512, 64)
+    } else if !fp8 && rows == 17408 && row_bytes == 2560 {
+        (512, 128)
+    } else {
+        (128, 32)
+    }
+}
+
 impl ProjectionWeights {
     /// Contiguous quantized rows followed by the activation scales. For every
     /// supported model width this fits inside one chunk-sized FP32 input slab.
@@ -106,6 +118,8 @@ pub struct Qwen35Kernels {
     row_major: ProjectionFunctions,
     interleaved: ProjectionFunctions,
     paired: ProjectionFunctions,
+    wide: ProjectionFunctions,
+    quant_fp8_vector: CUfunction,
     quant_nvfp4: CUfunction,
     prepare_qkv: CUfunction,
     attend: CUfunction,
@@ -115,6 +129,7 @@ pub struct Qwen35Kernels {
     delta_recur: CUfunction,
     delta_norm: CUfunction,
     hidden_norm: CUfunction,
+    hidden_norm_vector: CUfunction,
     delta_ab: CUfunction,
     swiglu: CUfunction,
 }
@@ -175,6 +190,11 @@ impl Qwen35Kernels {
                 fp8: get("qwen35_project_fp8_interleaved")?,
                 nvfp4: get("qwen35_project_nvfp4_interleaved")?,
             },
+            quant_fp8_vector: get("qwen35_quant_fp8_vector")?,
+            wide: ProjectionFunctions {
+                fp8: get("qwen35_project_fp8_wide")?,
+                nvfp4: get("qwen35_project_nvfp4_wide")?,
+            },
             paired: ProjectionFunctions {
                 fp8: get("qwen35_project_fp8_paired")?,
                 nvfp4: get("qwen35_project_nvfp4_paired")?,
@@ -189,6 +209,7 @@ impl Qwen35Kernels {
             delta_norm: get("qwen35_delta_norm")?,
             delta_ab: get("qwen35_delta_ab")?,
             hidden_norm: get("qwen35_hidden_norm")?,
+            hidden_norm_vector: get("qwen35_hidden_norm_vector")?,
             swiglu: get("qwen35_swiglu")?,
             _module: module,
         })
@@ -210,7 +231,11 @@ impl Qwen35Kernels {
     ) -> Result<(), CudaError> {
         let branch = branch.unwrap_or(0);
         launch(
-            self.hidden_norm,
+            if ((residual | branch | weight | out) & 7) == 0 {
+                self.hidden_norm_vector
+            } else {
+                self.hidden_norm
+            },
             (rows, 1),
             512,
             stream,
@@ -284,7 +309,7 @@ impl Qwen35Kernels {
         unsafe {
             self.project_layout(
                 stream,
-                x,
+                Some(x),
                 weights,
                 rows,
                 k,
@@ -320,7 +345,7 @@ impl Qwen35Kernels {
         unsafe {
             self.project_layout(
                 stream,
-                x,
+                Some(x),
                 weights,
                 rows,
                 k,
@@ -361,7 +386,7 @@ impl Qwen35Kernels {
         unsafe {
             self.project_layout(
                 stream,
-                x,
+                Some(x),
                 weights,
                 rows,
                 k,
@@ -373,10 +398,44 @@ impl Qwen35Kernels {
         }
     }
 
+    /// Project using the loader's shape-selected `target_weight_tile` layout.
+    /// # Safety
+    /// As for `project_paired`, with 16-byte aligned model weights. If `x` is
+    /// None, scratch must still contain the quantized input of the same shape,
+    /// format and (for NVFP4) input global scale from the preceding projection.
+    pub unsafe fn project_target(
+        &self,
+        stream: &CudaStream,
+        x: Option<u64>,
+        weights: ProjectionWeights,
+        rows: u32,
+        k: u32,
+        n: u32,
+        scratch: u64,
+        output: ProjectionOutput,
+    ) -> Result<(), CudaError> {
+        let fp8 = matches!(weights, ProjectionWeights::Fp8 { .. });
+        let (_, stripe) = target_weight_tile(fp8, n as usize, if fp8 { k } else { k / 2 } as usize);
+        if !n.is_multiple_of(128) {
+            return Err(CudaError {
+                code: 1,
+                name: "INVALID_SHAPE".into(),
+                message: "target projection requires complete 128-row tiles".into(),
+                op: "qwen35 projection",
+            });
+        }
+        let funcs = if stripe == 32 {
+            &self.paired
+        } else {
+            &self.wide
+        };
+        unsafe { self.project_layout(stream, x, weights, rows, k, n, scratch, output, funcs) }
+    }
+
     unsafe fn project_layout(
         &self,
         stream: &CudaStream,
-        x: u64,
+        x: Option<u64>,
         weights: ProjectionWeights,
         rows: u32,
         k: u32,
@@ -412,13 +471,20 @@ impl Qwen35Kernels {
                 channel_scale,
             } => {
                 let scales = scratch + u64::from(rows) * u64::from(k);
-                launch(
-                    self.quant_fp8,
-                    (rows, 1),
-                    128,
-                    stream,
-                    args![x, scratch, scales, k],
-                )?;
+                if let Some(x) = x {
+                    let (kernel, threads) = if x.is_multiple_of(4) {
+                        (self.quant_fp8_vector, 256)
+                    } else {
+                        (self.quant_fp8, 128)
+                    };
+                    launch(
+                        kernel,
+                        (rows, 1),
+                        threads,
+                        stream,
+                        args![x, scratch, scales, k],
+                    )?;
+                }
                 launch(
                     functions.fp8,
                     grid,
@@ -444,13 +510,15 @@ impl Qwen35Kernels {
                 weight_global_scale,
             } => {
                 let scales = scratch + u64::from(rows) * u64::from(k / 2);
-                launch(
-                    self.quant_nvfp4,
-                    (rows, (k / 16).div_ceil(128)),
-                    128,
-                    stream,
-                    args![x, scratch, scales, k, input_global_scale],
-                )?;
+                if let Some(x) = x {
+                    launch(
+                        self.quant_nvfp4,
+                        (rows, (k / 16).div_ceil(128)),
+                        128,
+                        stream,
+                        args![x, scratch, scales, k, input_global_scale],
+                    )?;
+                }
                 launch(
                     functions.nvfp4,
                     grid,
