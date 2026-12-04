@@ -39,6 +39,8 @@ struct RawDflashSubConfig {
 #[derive(Debug, Clone, Deserialize)]
 struct RawDflash2Config {
     is_causal: Option<bool>,
+    hidden_act: Option<String>,
+    attention_bias: Option<bool>,
     #[serde(default)]
     layer_types: Vec<String>,
     hidden_size: usize,
@@ -57,6 +59,7 @@ struct RawDflash2Config {
 #[derive(Debug, Clone)]
 pub struct DFlash2Config {
     qwen_attention_supported: bool,
+    qwen_bias_free_swiglu: bool,
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
@@ -93,6 +96,8 @@ fn qwen_dflash_rejects_unsupported_attention_semantics() {
     let temp = std::env::temp_dir().join(format!("qwen-dflash-config-{}", std::process::id()));
     std::fs::create_dir(&temp).unwrap();
     for (field, invalid) in [
+        ("/hidden_act", serde_json::json!("gelu")),
+        ("/attention_bias", serde_json::json!(true)),
         ("/is_causal", serde_json::json!(true)),
         ("/layer_types/2", serde_json::json!("full_attention")),
         ("/rope_parameters/rope_type", serde_json::json!("linear")),
@@ -110,6 +115,9 @@ fn qwen_dflash_rejects_unsupported_attention_semantics() {
 
 impl DFlash2Config {
     pub(crate) fn validate_qwen(&self, archive: &SafetensorsArchive) -> Result<(), String> {
+        if !self.qwen_bias_free_swiglu {
+            return Err("Qwen DFlash2 requires hidden_act=silu and attention_bias=false".into());
+        }
         let h = self.hidden_size;
         let inter = self.intermediate_size;
         if (h, inter, self.vocab_size, self.num_hidden_layers) != (5120, 17408, 248320, 5)
@@ -177,6 +185,8 @@ impl DFlash2Config {
         let raw: RawDflash2Config = serde_json::from_str(&text)
             .map_err(|e| format!("failed to parse {}: {e}", cfg_path.display()))?;
         Ok(Self {
+            qwen_bias_free_swiglu: raw.hidden_act.as_deref() == Some("silu")
+                && raw.attention_bias == Some(false),
             qwen_attention_supported: raw.is_causal == Some(false)
                 && raw.layer_types.len() == raw.num_hidden_layers
                 && raw.layer_types.iter().all(|kind| kind == "sliding_attention")
