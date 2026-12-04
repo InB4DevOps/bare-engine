@@ -65,20 +65,59 @@ impl BoundTensor<'_> {
     }
 }
 #[test]
-fn projection_layout_preserves_fragment_bytes_across_tiles_and_slabs() {
-    let source: Vec<_> = (0..24 * 48).map(|i| (i % 251) as u8).collect();
-    let mut result = Vec::new();
-    for slab in source.chunks(16 * 48) {
-        let mut dest = vec![0; slab.len()];
-        interleave_tiles(slab, 48, &mut dest);
-        result.extend(dest);
-    }
-    for row in 0..24 {
+fn projection_layout_preserves_fragment_bytes_across_tiles() {
+    let source: Vec<_> = (0..16 * 48).map(|i| (i % 251) as u8).collect();
+    let mut result = vec![0; source.len()];
+    interleave_tiles(&source, 48, &mut result);
+    check_interleaved(&result, &source);
+}
+
+#[cfg(test)]
+fn check_interleaved(bytes: &[u8], source: &[u8]) {
+    for row in 0..source.len() / 48 {
         for col in 0..48 {
             let offset = row / 8 * 384 + col / 16 * 128 + row % 8 * 16 + col % 16;
-            assert_eq!(result[offset], source[row * 48 + col]);
+            assert_eq!(bytes[offset], source[row * 48 + col]);
         }
     }
+}
+
+#[test]
+#[ignore = "requires CUDA for the projection upload"]
+fn projection_upload_respects_offset_and_final_short_slab() {
+    use bare_cuda::{
+        copy_from_device_sync, copy_to_device_sync, CudaContext, CudaDevice, DeviceBuffer,
+    };
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let source: Vec<_> = (0..264 * 48).map(|i| (i % 251) as u8).collect();
+    let meta = crate::TensorMeta {
+        name: "projection".into(),
+        dtype: DType::F8E4M3,
+        shape: vec![264, 48],
+        data_offsets: (0, source.len()),
+    };
+    let tensor = BoundTensor {
+        view: TensorView {
+            meta: &meta,
+            data: &source,
+        },
+        shard: 0,
+        offset: 256,
+        projection_row_bytes: Some(48),
+    };
+    // Allow room for a mistaken full second slab so its overwrite is detectable.
+    let mut result = vec![0xff; 256 + 512 * 48];
+    let arena = DeviceBuffer::alloc(result.len()).unwrap();
+    copy_to_device_sync(arena.as_device_ptr(), &result).unwrap();
+    tensor
+        .upload(arena.as_device_ptr(), &mut Vec::new())
+        .unwrap();
+    copy_from_device_sync(&mut result, arena.as_device_ptr()).unwrap();
+    assert!(result[..256]
+        .iter()
+        .chain(&result[256 + source.len()..])
+        .all(|&b| b == 0xff));
+    check_interleaved(&result[256..256 + source.len()], &source);
 }
 
 pub struct Fp8 {

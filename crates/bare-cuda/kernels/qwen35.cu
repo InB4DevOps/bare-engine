@@ -83,7 +83,7 @@ __device__ void projection(
                                     : w + (size_t)col * words + sub;
     float acc[4] = {};
     for (uint32_t j = 0; j < words; j += 8) {
-        constexpr unsigned stride_b = Interleaved ? 8 : 1;
+        constexpr size_t stride_b = Interleaved ? 8 : 1;
         uint32_t b0 = b[j * stride_b], b1 = b[(j + 4) * stride_b];
         uint32_t a[4] = {a0[j], a1[j], a0[j+4], a1[j+4]};
         if constexpr (NVFP4) {
