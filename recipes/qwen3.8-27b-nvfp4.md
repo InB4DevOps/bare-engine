@@ -36,7 +36,13 @@ On the pinned model, raw `[42]` returned `ıbrıs Türk Elektrik Kurumu` (1 inpu
 
 The independent reference is vLLM 0.29.0, PyTorch 2.13.0+cu130, FlashInfer 0.6.18, compressed-tensors 0.17.0, Transformers 5.16.1 and tokenizers 0.23.2. The reference loads the same compressed-tensors weights: group-16 NVFP4 W4A4 MLPs at layers 0–55; dynamic per-token activation / per-channel weight FP8 projections in attention, the final eight MLPs and the LM head. The 16 full-attention layers use static E4M3 KV with the checkpoint's per-layer K/V scales. The 48 gated delta-rule layers use FP32 recurrent state and BF16 convolution history.
 
-Use the [capture script and its pinned container command](../scripts/qwen35_reference.py) with the [shipped tuning JSONs](../scripts/qwen35-tuning). The oracle uses eager execution, seed 123, no prefix cache, context 256, 2 GiB FP8 KV, and clears both recurrent state planes between independent trials. Retune in a fresh cache and vLLM can choose a different prefill reduction. Verify the frozen `manifest.json` SHA-256: `144a461e13d8541bbffed8f8a6e02780f9979506e8917d7f0159c0d8381d99e2`. It includes the source digests, rendered prompts, token IDs, per-case bounds and all array hashes. In particular:
+From the repo root, print the [capture script](../scripts/qwen35_reference.py)'s Bash example with its line continuations rendered. This reads the docstring without importing the script or its GPU dependencies:
+
+```bash
+python3 -c 'import ast, pathlib; print(ast.get_docstring(ast.parse(pathlib.Path("scripts/qwen35_reference.py").read_text())))'
+```
+
+Run the printed block from `HUB=...` through `/out/new` on a GB10 host with NVIDIA CDI and the pinned image. Use a fresh `OUT` directory and the [shipped tuning JSONs](../scripts/qwen35-tuning); a fresh tuning search can select a different prefill reduction. The oracle uses eager execution, seed 123, no prefix cache, context 256, 2 GiB FP8 KV, and clears both recurrent state planes between independent trials. Verify the resulting `$OUT/new/manifest.json` SHA-256: `144a461e13d8541bbffed8f8a6e02780f9979506e8917d7f0159c0d8381d99e2`. It includes the source digests, rendered prompts, token IDs, per-case bounds and all array hashes. In particular:
 
 | File | SHA-256 |
 |---|---|
@@ -58,9 +64,23 @@ The two thinking-on disagreements were also observed in vLLM's serial run (all p
 
 As a quick CLI check, `bare bench "$M" --prompt "$prompt" --tokens 8 --max-seq-len 128` produced FNV-1a `Output Hash` `0eb39a2976b58995` for Rust and `b0b5f1b4bceb2d21` for prose on two fresh runs each. With `--chat` and the planet prompt, default thinking emitted 8 (`6675b2295b6f0215`); `--reasoning-effort none` emitted 3 (`022af2cc3bf6ff51`). Both measured 5.84 decode tok/s in these short smoke runs.
 
+For the 512-token determinism check, run the public `bare bench` twice on the same raw Rust prompt with room for all 512 predictions:
+
+```bash
+prompt=$'fn sum_squares(xs: &[i32]) -> i32 {\n    xs.iter()'
+(
+  flock -x 9 || exit 1
+  for run in 1 2; do
+    "$B" bench "$M" --prompt "$prompt" --tokens 512 --max-seq-len 533 || exit 1
+  done
+) 9>/tmp/bare-gpu.lock
+```
+
+Both runs reached EOS after **63 emitted tokens** (62 timed decode steps) from 21 prompt tokens. The CLI's FNV-1a `Output Hash` was `5ad927f6d758b503` on run 1 and `5ad927f6d758b503` on run 2.
+
 ## Capacity and phase timings
 
-BARE engine `4a6937f`, NVIDIA GB10, driver 580.178.04, CUDA toolkit 13.0.88, Rust 1.100.1, release build. Set `--max-seq-len` to **prompt + generation budget**; a context of 131,072 alone cannot fit the 131,072-ID prompt plus 256 predictions. For these runs the fixed prefill chunk is 64.
+To reproduce the measurements, build at `b8d93a0`: it adds the measured exact-ID benchmark harness to engine base `4a6937f` without changing the engine. Measurements used a release build on NVIDIA GB10, driver 580.178.04, CUDA toolkit 13.0.88, Rust 1.100.1. Set `--max-seq-len` to **prompt + generation budget**; a context of 131,072 alone cannot fit the 131,072-ID prompt plus 256 predictions. For these runs the fixed prefill chunk is 64.
 
 | Actual prompt IDs | Capacity | Planned bytes (`bare inspect`) |
 |---:|---:|---:|
@@ -70,7 +90,7 @@ BARE engine `4a6937f`, NVIDIA GB10, driver 580.178.04, CUDA toolkit 13.0.88, Rus
 | 65,536 | 65,792 | 23,974,382,592 |
 | 131,072 | 131,328 | 26,121,866,240 |
 
-At 131,328: 21,646,480,768 bytes of text weights, 4,303,355,904 KV, 150,994,944 recurrent state, 2,949,120 history, 15,990,784 scratch, two 993,280-byte logits buffers, and 108,160 alignment. Scratch is bounded; KV grows by 32,768 bytes per position. The 64 GiB profile reserves 8 GiB (60,129,542,144-byte ceiling here); the normal GB10 profile reserves 12 GiB and uses live available memory (85,982,441,472-byte ceiling at inspection). These are allocation plans. During the first 128k prefill `nvidia-smi` attributed 25,084 MiB to the benchmark process; that is a process sample, not a peak.
+At capacity 131,328 the plan totals **26,121,866,240 bytes (24.328 GiB; 26.122 GB)**: 21,646,480,768 bytes of text weights, 4,303,355,904 KV, 150,994,944 recurrent state, 2,949,120 history, 15,990,784 scratch, two 993,280-byte logits buffers, and 108,160 alignment. Scratch is bounded; KV grows by 32,768 bytes per position. The 64 GiB profile reserves 8 GiB (60,129,542,144-byte ceiling here); the normal GB10 profile reserves 12 GiB and uses live available memory (85,982,441,472-byte ceiling at inspection). These are allocation plans. During the first 128k prefill `nvidia-smi` attributed 25,084 MiB to the benchmark process; that is a process sample, not a peak.
 
 The [release benchmark](../crates/bare-model/examples/qwen35_bench_ids.rs) uses `Qwen35Engine::load` and the same `generate_stream` as `bare bench`. Each invocation reads a JSON ID file (the longest is over 700 KiB), checks its exact count and creates a fresh engine. Like `bare bench`, it warms up on at most 16 IDs for two predictions, then fully resets before timing. No tokenizer, model load, warmup, reset, HTTP or detokenization time is charged. Prefill wall time includes processing the **entire** prompt, final synchronization, logits readback and first greedy pick. Decode wall time includes subsequent synchronous steps and host bookkeeping; its numerator is **emitted − 1**, since prefill already generated the first prediction. EOS stays enabled.
 
