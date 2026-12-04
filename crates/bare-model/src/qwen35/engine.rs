@@ -419,7 +419,7 @@ impl BareModelEngine for Qwen35Engine {
     }
     fn logits(&self) -> &[f32] {
         if self.valid && self.position > 0 {
-            &self.logits
+            self.flash.as_ref().and_then(|f| f.logits_at(self.position)).unwrap_or(&self.logits)
         } else {
             &[]
         }

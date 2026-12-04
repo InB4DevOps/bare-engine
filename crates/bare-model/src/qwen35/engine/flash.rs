@@ -9,6 +9,7 @@ struct Verification {
     start: usize,
     inputs: Vec<u32>,
     verified_rows: usize,
+    winners: [u32; BLOCK],
 }
 
 pub(super) struct Flash {
@@ -84,6 +85,12 @@ impl Flash {
         self.proposed = 0;
         self.accepted = 0;
     }
+
+    pub(super) fn logits_at(&self, position: usize) -> Option<&[f32]> {
+        let block = self.block.as_ref()?;
+        let index = position.checked_sub(block.start + 1)?;
+        (index < block.verified_rows).then(|| &self.host_scores[index * VOCAB..(index + 1) * VOCAB])
+    }
 }
 
 impl Qwen35Engine {
@@ -153,11 +160,8 @@ impl Qwen35Engine {
         if let Some(block) = &self.flash.as_ref().unwrap().block {
             let row = self.position - block.start;
             if row < block.verified_rows && block.inputs[row] == token {
-                self.logits.copy_from_slice(
-                    &self.flash.as_ref().unwrap().host_scores[row * VOCAB..(row + 1) * VOCAB],
-                );
                 self.position += 1;
-                return Ok(sampleable_argmax(&self.logits, self.sampleable_vocab));
+                return Ok(block.winners[row]);
             }
         }
         // Never verify across the attention kernel's change in split count.
@@ -241,30 +245,28 @@ impl Qwen35Engine {
         let f = self.flash.as_mut().unwrap();
         draft::read_scores(f.scores.as_device_ptr(), &mut f.host_scores[..rows * VOCAB])
             .map_err(cuda)?;
-        let accepted = inputs[1..]
-            .iter()
-            .zip(
-                f.host_scores
-                    .as_chunks::<VOCAB>()
-                    .0
-                    .iter()
-                    .map(|row| row.as_slice()),
-            )
-            .take_while(|(id, scores)| **id == sampleable_argmax(scores, self.sampleable_vocab))
-            .count();
+        let mut winners = [0; BLOCK];
+        let mut accepted = 0;
+        for (row, scores) in f.host_scores[..rows * VOCAB].chunks_exact(VOCAB).enumerate() {
+            winners[row] = sampleable_argmax(scores, self.sampleable_vocab);
+            if inputs.get(row + 1) != Some(&winners[row]) {
+                break;
+            }
+            accepted += 1;
+        }
         f.proposed += rows - 1;
         f.accepted += accepted;
         f.block = Some(Verification {
             start: self.position,
             inputs,
             verified_rows: 1 + accepted,
+            winners,
         });
-        self.logits.copy_from_slice(&f.host_scores[..VOCAB]);
         self.commit_flash_context(self.position, 1 + accepted)?;
         self.stream.synchronize().map_err(cuda)?;
         self.position += 1;
         self.valid = true;
-        Ok(sampleable_argmax(&self.logits, self.sampleable_vocab))
+        Ok(winners[0])
     }
 }
 
