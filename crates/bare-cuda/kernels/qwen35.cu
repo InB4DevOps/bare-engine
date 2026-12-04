@@ -327,6 +327,8 @@ extern "C" __global__ void qwen35_project_nvfp4_mlp(
     const float *input_global, const float *weight_global) {
     if (k == 5120)
         nvfp4_mlp_tile<5120, 17408, 64, 2, 4, 2>(aq, w, as, ws, out, input_global, weight_global);
+    else if (rows == 512)
+        nvfp4_mlp_tile<17408, 5120, 512, 1, 8, 4>(aq, w, as, ws, out, input_global, weight_global);
     else if (rows == 64)
         nvfp4_mlp_tile<17408, 5120, 64, 1, 8, 4>(aq, w, as, ws, out, input_global, weight_global);
     else

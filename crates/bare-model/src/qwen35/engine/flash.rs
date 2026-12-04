@@ -281,7 +281,7 @@ mod tests {
         let archive = Qwen35Archive::open_dir(&target).unwrap();
         let cfg = Qwen35Config::from_file(target.join("config.json")).unwrap();
         let cap = 320;
-        let chunk = PREFILL_CHUNK;
+        let chunk = PREFILL_CHUNK.min(cap);
         let mut plan = Qwen35Binding::bind(&cfg, &archive)
             .unwrap()
             .estimate(cap, chunk)
@@ -311,6 +311,7 @@ mod tests {
 
     pub(super) fn load(flash: bool) -> Qwen35Engine {
         let dir = PathBuf::from(std::env::var_os("BARE_QWEN35_MODEL").unwrap());
+        let capacity = 320.max(PREFILL_CHUNK + 1);
         let ctx = CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
         let guard = MemoryGuard::new(Default::default());
         if flash {
@@ -318,12 +319,12 @@ mod tests {
                 &dir,
                 ctx,
                 &guard,
-                320,
+                capacity,
                 &PathBuf::from(std::env::var_os("BARE_QWEN35_DFLASH2").unwrap()),
             )
             .unwrap()
         } else {
-            Qwen35Engine::load(&dir, ctx, &guard, 320).unwrap()
+            Qwen35Engine::load(&dir, ctx, &guard, capacity).unwrap()
         }
     }
 

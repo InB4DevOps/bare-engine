@@ -8,7 +8,7 @@ use bare_cuda::{
 use bare_runtime::mem_guard::MemoryGuard;
 use std::path::Path;
 
-pub const PREFILL_CHUNK: usize = 64;
+pub const PREFILL_CHUNK: usize = 512;
 mod draft;
 mod flash;
 use draft::Draft;

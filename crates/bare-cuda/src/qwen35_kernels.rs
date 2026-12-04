@@ -339,7 +339,7 @@ impl Qwen35Kernels {
         out: u64,
     ) -> Result<bool, CudaError> {
         let warps: u32 = match rows {
-            64 => 4,
+            64 | 512 => 4,
             8 => 1,
             _ => return Ok(false),
         };
@@ -672,6 +672,7 @@ impl Qwen35Kernels {
                     match (rows, k, n) {
                         (64, 5120, 17408) => (self.nvfp4_mlp, (2, n / 32), 128),
                         (64, 17408, 5120) => (self.nvfp4_mlp, (4, n / 64), 256),
+                        (512, 17408, 5120) => (self.nvfp4_mlp, (32, n / 64), 256),
                         (8, 17408, 5120) => (self.nvfp4_mlp, (1, n / 32), 128),
                         _ => general,
                     }
