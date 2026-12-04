@@ -18,7 +18,7 @@ pub(super) struct Flash {
     pub(super) taps: Vec<usize>,
     matrices: DeviceBuffer,
     histories: DeviceBuffer,
-    scores: DeviceBuffer,
+    pub(super) scores: DeviceBuffer,
     host_scores: Vec<f32>,
     block: Option<Verification>,
     proposed: usize,

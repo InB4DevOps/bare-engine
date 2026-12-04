@@ -194,6 +194,32 @@ impl Qwen35Engine {
         rows: usize,
         out: u64,
     ) -> Result<(), String> {
+        // The verifier reads its logits back before drafting the next block.
+        // Use the idle padded score buffer to project all draft rows in one
+        // pass over the shared vocabulary matrix, then compact the rows.
+        if let Some(flash) = &self.flash {
+            let bytes = VOCAB * size_of::<f32>();
+            if rows > flash.scores.len_bytes() / bytes {
+                return Err("draft head exceeds verifier score capacity".into());
+            }
+            unsafe {
+                self.kernels.project_target(
+                    &self.stream, Some(hidden), self.weights.lm_head.device(self), rows as u32,
+                    HIDDEN as u32, VOCAB as u32, self.workspace.as_device_ptr(),
+                    ProjectionOutput::LogitsF32(flash.scores.as_device_ptr()),
+                )
+            }
+            .map_err(cuda)?;
+            for row in 0..rows {
+                copy_device_async(
+                    out + (row * self.sampleable_vocab * 4) as u64,
+                    flash.scores.as_device_ptr() + (row * bytes) as u64,
+                    self.sampleable_vocab * 4, &self.stream,
+                )
+                .map_err(cuda)?;
+            }
+            return Ok(());
+        }
         let chunk = Chunk::new(self, 1);
         for row in 0..rows {
             chunk
