@@ -1,0 +1,88 @@
+use super::{config::*, weights::aligned, MemoryEstimate};
+use crate::{DType, SafetensorsArchive};
+use std::path::Path;
+
+pub const MTP_FILE: &str = "model_mtp.safetensors";
+const Q: usize = QUERY_HEADS * HEAD_DIM;
+const KV: usize = KV_HEADS * HEAD_DIM;
+
+#[derive(Clone, Copy)]
+pub(super) struct MtpOffsets {
+    pub fc: u64,
+    pub embed_norm: u64,
+    pub hidden_norm: u64,
+    pub input_norm: u64,
+    pub post_norm: u64,
+    pub q_norm: u64,
+    pub k_norm: u64,
+    pub q: u64,
+    pub k: u64,
+    pub v: u64,
+    pub o: u64,
+    pub gate: u64,
+    pub up: u64,
+    pub down: u64,
+    pub norm: u64,
+}
+
+pub struct MtpBinding {
+    pub(super) archive: SafetensorsArchive,
+    pub(super) tensors: Vec<(String, u64)>,
+    pub(super) offsets: MtpOffsets,
+    size: u64,
+}
+
+impl MtpBinding {
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        let archive = SafetensorsArchive::open(dir.join(MTP_FILE))?;
+        let mut size = 0u64;
+        let mut tensors = Vec::new();
+        let mut bind = |name: &str, shape: &[usize]| -> Result<u64, String> {
+            let name = format!("mtp.{name}.weight");
+            let view = archive.get(&name)?;
+            view.expect_dtype(DType::BF16)?;
+            view.expect_shape(shape)?;
+            let offset = size;
+            size = size.checked_add(aligned(view.byte_len() as u64)?).ok_or("MTP weights overflow")?;
+            tensors.push((name, offset));
+            Ok(offset)
+        };
+        let offsets = MtpOffsets {
+            fc: bind("fc", &[HIDDEN, 2 * HIDDEN])?,
+            embed_norm: bind("pre_fc_norm_embedding", &[HIDDEN])?,
+            hidden_norm: bind("pre_fc_norm_hidden", &[HIDDEN])?,
+            input_norm: bind("layers.0.input_layernorm", &[HIDDEN])?,
+            post_norm: bind("layers.0.post_attention_layernorm", &[HIDDEN])?,
+            q_norm: bind("layers.0.self_attn.q_norm", &[HEAD_DIM])?,
+            k_norm: bind("layers.0.self_attn.k_norm", &[HEAD_DIM])?,
+            q: bind("layers.0.self_attn.q_proj", &[2 * Q, HIDDEN])?,
+            k: bind("layers.0.self_attn.k_proj", &[KV, HIDDEN])?,
+            v: bind("layers.0.self_attn.v_proj", &[KV, HIDDEN])?,
+            o: bind("layers.0.self_attn.o_proj", &[HIDDEN, Q])?,
+            gate: bind("layers.0.mlp.gate_proj", &[INTERMEDIATE, HIDDEN])?,
+            up: bind("layers.0.mlp.up_proj", &[INTERMEDIATE, HIDDEN])?,
+            down: bind("layers.0.mlp.down_proj", &[HIDDEN, INTERMEDIATE])?,
+            norm: bind("norm", &[HIDDEN])?,
+        };
+        Ok(Self { archive, tensors, offsets, size })
+    }
+
+    pub fn arena_bytes(&self) -> u64 { self.size }
+
+    pub fn extra_bytes(&self, target: &MemoryEstimate, capacity: usize, chunk: usize) -> Result<u64, String> {
+        // Draft KV is E4M3, unit scale. Scratch is shared with the target once
+        // final hidden rows have been retained outside the chunk workspace.
+        let kv = (capacity as u64).checked_mul((2 * KV) as u64).ok_or("MTP KV overflow")?;
+        let hidden = (chunk as u64).checked_add(2).and_then(|n| n.checked_mul((HIDDEN * 2) as u64)).ok_or("MTP hidden overflow")?;
+        [self.size, kv, hidden, target.recurrent_bytes, target.conv_history_bytes,
+         target.logits_bytes, target.host_logits_bytes, 2].into_iter().try_fold(0u64, |sum, n| {
+            sum.checked_add(aligned(n)?).ok_or_else(|| "MTP memory overflow".into())
+        })
+    }
+
+    pub fn include_in(&self, estimate: &mut MemoryEstimate, capacity: usize, chunk: usize) -> Result<u64, String> {
+        let extra = self.extra_bytes(estimate, capacity, chunk)?;
+        estimate.total_bytes = estimate.total_bytes.checked_add(extra).ok_or("total memory size overflow")?;
+        Ok(extra)
+    }
+}

@@ -2,6 +2,8 @@
 mod archive;
 pub mod config;
 mod engine;
+mod mtp;
+pub use mtp::{MtpBinding, MTP_FILE};
 mod weights;
 pub use archive::{is_text_tensor, Qwen35Archive};
 pub use config::{LayerType, Qwen35Config};

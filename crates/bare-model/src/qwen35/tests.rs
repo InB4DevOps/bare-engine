@@ -10,6 +10,27 @@ use std::{
 struct Fixture(PathBuf);
 
 #[test]
+fn mtp_binding_reports_absent_or_invalid_head() {
+    let f = Fixture::new();
+    assert!(MtpBinding::open(&f.0).err().unwrap().contains("model_mtp.safetensors"));
+    let mut entries = serde_json::Map::new();
+    entries.insert("mtp.fc.weight".into(), json!({"dtype":"BF16","shape":[2,2]}));
+    f.write_shard("model_mtp.safetensors", entries.clone());
+    assert!(MtpBinding::open(&f.0).err().unwrap().contains("mtp.fc.weight"));
+    entries["mtp.fc.weight"]["shape"] = json!([5120,10240]);
+    f.write_shard("model_mtp.safetensors", entries);
+    assert!(MtpBinding::open(&f.0).err().unwrap().contains("norm"));
+}
+
+#[test]
+#[ignore = "requires pinned model"]
+fn mtp_binding_pinned() {
+    let dir = PathBuf::from(std::env::var("BARE_QWEN35_MODEL").unwrap());
+    let m = MtpBinding::open(&dir).unwrap();
+    assert_eq!(m.arena_bytes(), 849_398_784);
+}
+
+#[test]
 fn sampleable_ids_include_added_tokens_but_not_head_padding_or_holes() {
     let f = Fixture::new();
     let load = |last_base_id: u32, width| {
