@@ -245,8 +245,7 @@ fn index_shards(dir: &Path, text_only: bool) -> Option<Vec<String>> {
         .filter(|(k, _)| !text_only || bare_model::qwen35::is_text_tensor(k))
         .map(|(_, f)| {
             let name = f.as_str()?;
-            let relative = Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_)));
-            (relative && !name.is_empty()).then(|| name.to_owned())
+            bare_model::qwen35::is_relative_shard_path(name).then(|| name.to_owned())
         })
         .collect::<Option<_>>()?;
     shards.sort();

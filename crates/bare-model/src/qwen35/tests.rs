@@ -359,6 +359,22 @@ fn shard_fixture(left: &[&str], right: &[&str], owners: Value) -> Fixture {
 const EMBED: &str = "model.language_model.embed_tokens.weight";
 const HEAD: &str = "lm_head.weight";
 
+#[test]
+fn shard_names_are_relative_even_for_optional_weights() {
+    let f = Fixture::new();
+    for name in [HEAD, "model.visual.bias"] {
+        for path in ["", "/not-a-shard", "../other/model.safetensors", "parts/../head.safetensors"] {
+            f.write_index(json!({name: path}));
+            let err = Qwen35Archive::open_dir(&f.0).err().expect("invalid shard name accepted");
+            assert!(err.contains("invalid shard path") && err.contains(name), "{err}");
+        }
+    }
+    fs::create_dir(f.0.join("parts")).unwrap();
+    raw_shard(&f, "parts/head.safetensors", r#"{"lm_head.weight":{"dtype":"U8","shape":[2],"data_offsets":[0,2]}}"#, &[1, 2]);
+    f.write_index(json!({HEAD: "parts/head.safetensors"}));
+    assert!(Qwen35Archive::open_dir(&f.0).is_ok());
+}
+
 fn raw_shard(f: &Fixture, file: &str, header: &str, payload: &[u8]) {
     let mut shard = fs::File::create(f.0.join(file)).unwrap();
     shard

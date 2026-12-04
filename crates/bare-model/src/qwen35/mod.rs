@@ -5,7 +5,7 @@ mod engine;
 mod mtp;
 pub use mtp::{parse_mtp_depth,MtpBinding, MAX_MTP_DEPTH,MTP_FILE};
 mod weights;
-pub use archive::{is_text_tensor, Qwen35Archive};
+pub use archive::{is_relative_shard_path, is_text_tensor, Qwen35Archive};
 pub use config::{LayerType, Qwen35Config};
 pub use engine::{Qwen35Engine, PREFILL_CHUNK};
 pub use weights::*;

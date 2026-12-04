@@ -11,6 +11,11 @@ pub fn is_text_tensor(name: &str) -> bool {
     name.starts_with("model.language_model.") || name.starts_with("lm_head.")
 }
 
+/// Validate the index spelling, leaving ordinary snapshot symlinks intact.
+pub fn is_relative_shard_path(name: &str) -> bool {
+    !name.is_empty() && Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 #[derive(Deserialize)]
 struct Index {
     #[serde(deserialize_with = "read_assignments")]
@@ -53,6 +58,9 @@ impl Qwen35Archive {
             serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", index.display()))?;
         let mut files = BTreeSet::new();
         for (tensor, filename) in &weight_map {
+            if !is_relative_shard_path(filename) {
+                return Err(format!("invalid shard path {filename:?} for {tensor}"));
+            }
             let path = dir.join(filename);
             if !files.contains(&path) && (is_text_tensor(tensor) || path.is_file()) {
                 files.insert(path);
