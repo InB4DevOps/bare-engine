@@ -262,12 +262,20 @@ fn qwen35_sequence_lifecycle() {
     assert_eq!(e.logits(), fresh);
     e.reset_caches().unwrap();
     assert!(e.logits().is_empty());
-    e.prefill(&[42]).unwrap();
+    e.prefill(&[248_076, 17]).unwrap();
+    let uninterrupted = e.logits().to_vec();
+    e.reset_caches().unwrap();
+    e.prefill(&[248_076]).unwrap();
     let saved = e.logits().to_vec();
+    assert!(e.prefill(&[0, 248_077]).is_err());
+    assert!(e.decode_step(248_077).is_err());
+    assert_eq!(e.vocab_size(), 248_077);
+    assert_eq!(e.logits().len(), VOCAB);
     assert!(e.prefill(&[0, VOCAB as u32]).is_err());
     assert_eq!(e.logits(), saved);
     assert_eq!(e.pos(), 1);
     e.decode_step(17).unwrap();
+    assert_eq!(e.logits(), uninterrupted);
     assert!(e
         .prefill_observed(&[1], &[3], |_, _| Err("interrupted".into()))
         .is_err());

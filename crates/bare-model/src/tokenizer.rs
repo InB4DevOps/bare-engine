@@ -60,6 +60,21 @@ impl BareTokenizer {
     pub fn vocab_size(&self) -> usize {
         self.inner.get_vocab_size(true)
     }
+
+    /// Validate the prefix of head rows that may be sampled or embedded,
+    /// including added tokens. A count alone cannot detect holes in token IDs.
+    pub(crate) fn contiguous_vocab_size(&self, head_width: usize) -> Result<usize, String> {
+        let mut ids: Vec<_> = self.inner.get_vocab(true).into_values().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() || ids.len() > head_width {
+            return Err(format!("tokenizer has {} distinct IDs for {head_width} head rows", ids.len()));
+        }
+        if let Some((expected, id)) = ids.iter().enumerate().find(|&(i, id)| i != *id as usize) {
+            return Err(format!("noncontiguous tokenizer IDs: expected {expected}, found {id}"));
+        }
+        Ok(ids.len())
+    }
 }
 
 /// Formats a single-turn chat prompt using Inkling-2-Mini's chat_template.jinja structure.

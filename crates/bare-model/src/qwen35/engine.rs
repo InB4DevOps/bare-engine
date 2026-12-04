@@ -14,6 +14,23 @@ fn cuda(e: CudaError) -> String {
     e.to_string()
 }
 
+fn sampleable_argmax(scores: &[f32], vocab_size: usize) -> u32 {
+    argmax_f32(&scores[..vocab_size]) as u32
+}
+
+#[cfg(test)]
+#[test]
+fn high_padding_scores_are_excluded_from_generation() {
+    let mut scores = vec![0.; VOCAB];
+    scores[248_076] = 100.;
+    scores[248_077] = 200.;
+    scores[VOCAB - 1] = 300.;
+    assert_eq!(sampleable_argmax(&scores, 248_077), 248_076);
+    let probs = crate::sampling::logits_to_probs(&scores, 248_077, 1., 1.);
+    assert_eq!(probs.len(), 248_077);
+    assert_eq!(argmax_f32(&probs), 248_076);
+}
+
 /// One sequence, one ordered CUDA stream. The context outlives every allocation.
 pub struct Qwen35Engine {
     kernels: Qwen35Kernels,
@@ -27,6 +44,7 @@ pub struct Qwen35Engine {
     workspace: DeviceBuffer,
     scores: DeviceBuffer,
     logits: Vec<f32>,
+    sampleable_vocab: usize,
     position: usize,
     capacity: usize,
     valid: bool,
@@ -51,6 +69,11 @@ impl Qwen35Engine {
         max_seq_len: usize,
     ) -> Result<Self, String> {
         let config = Qwen35Config::from_file(dir.join("config.json"))?;
+        let sampleable_vocab =
+            crate::tokenizer::BareTokenizer::from_dir(dir)?.contiguous_vocab_size(VOCAB)?;
+        if sampleable_vocab <= 248_046 {
+            return Err("Qwen35 tokenizer is missing required generation EOS IDs".into());
+        }
         let archive = Qwen35Archive::open_dir(dir)?;
         let binding = Qwen35Binding::bind(&config, &archive)?;
         u32::try_from(max_seq_len).map_err(|_| "context exceeds CUDA position range")?;
@@ -77,6 +100,7 @@ impl Qwen35Engine {
             workspace: alloc(plan.scratch_bytes)?,
             scores: alloc(plan.logits_bytes)?,
             logits: vec![0.; plan.host_logits_bytes as usize / size_of::<f32>()],
+            sampleable_vocab,
             position: 0,
             capacity: max_seq_len,
             valid: false,
@@ -108,7 +132,10 @@ impl Qwen35Engine {
                 self.capacity
             ));
         }
-        if let Some(id) = tokens.iter().find(|&&id| id as usize >= VOCAB) {
+        if let Some(id) = tokens
+            .iter()
+            .find(|&&id| id as usize >= self.sampleable_vocab)
+        {
             return Err(format!("invalid Qwen35 token ID {id}"));
         }
         if layers.iter().any(|&i| i >= LAYERS) {
@@ -176,7 +203,7 @@ impl Qwen35Engine {
         copy_from_device_sync(bytes, self.scores.as_device_ptr()).map_err(cuda)?;
         self.position = end;
         self.valid = true;
-        Ok(argmax_f32(&self.logits) as u32)
+        Ok(sampleable_argmax(&self.logits, self.sampleable_vocab))
     }
 }
 
@@ -188,7 +215,7 @@ impl BareModelEngine for Qwen35Engine {
         248044
     }
     fn vocab_size(&self) -> usize {
-        VOCAB
+        self.sampleable_vocab
     }
     fn max_seq_len(&self) -> usize {
         self.capacity

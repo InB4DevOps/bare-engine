@@ -9,6 +9,25 @@ use std::{
 
 struct Fixture(PathBuf);
 
+#[test]
+fn sampleable_ids_include_added_tokens_but_not_head_padding_or_holes() {
+    let f = Fixture::new();
+    let load = |last_base_id: u32, width| {
+        let value = json!({
+            "model":{"type":"WordLevel","vocab":{"[UNK]":0,"word":last_base_id},"unk_token":"[UNK]"},
+            "added_tokens":[{"id":2,"content":"<end>","single_word":false,
+                "lstrip":false,"rstrip":false,"normalized":false,"special":true}]
+        });
+        fs::write(f.0.join("tokenizer.json"), value.to_string()).unwrap();
+        crate::tokenizer::BareTokenizer::from_dir(&f.0)
+            .unwrap()
+            .contiguous_vocab_size(width)
+    };
+    assert_eq!(load(1, 4).unwrap(), 3);
+    assert!(load(1, 2).is_err());
+    assert!(load(7, 16).is_err());
+}
+
 impl Fixture {
     fn new() -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
