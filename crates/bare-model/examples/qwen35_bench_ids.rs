@@ -6,7 +6,24 @@ use serde_json::json;
 use std::{env, fs, path::Path};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = env::args().skip(1).collect();
+    let mut args: Vec<_> = env::args().skip(1).collect();
+    let mut depth = 0;
+    if let Some(i) = args
+        .iter()
+        .enumerate()
+        .skip(3)
+        .find_map(|(i, s)| matches!(s.as_str(), "--mtp" | "-mtp").then_some(i))
+    {
+        let flag = args.remove(i);
+        depth = if flag == "--mtp" && args.get(i).is_none_or(|s| s.starts_with("--")) {
+            1
+        } else {
+            let value = args.get(i).ok_or("missing MTP depth")?;
+            let depth = bare_model::qwen35::parse_mtp_depth(value)?;
+            args.remove(i);
+            depth
+        };
+    }
     let mut mem = MemoryGuardConfig::default();
     match args.get(3..) {
         Some([]) => {}
@@ -20,7 +37,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => {
             return Err(
-                "usage: qwen35_bench_ids MODEL IDS.json EXPECTED_LENGTH [--max-mem-gb N]".into(),
+                "usage: qwen35_bench_ids MODEL IDS.json EXPECTED_LENGTH [--max-mem-gb N] [--mtp]"
+                    .into(),
             )
         }
     }
@@ -33,7 +51,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cap = expected.checked_add(BUDGET).ok_or("capacity overflow")?;
     let device = CudaDevice::get(0)?;
     let ctx = CudaContext::primary(&device)?;
-    let mut engine = Qwen35Engine::load(Path::new(&args[0]), ctx, &MemoryGuard::new(mem), cap)?;
+    let mut engine = Qwen35Engine::load_with_mtp_depth(
+        Path::new(&args[0]),
+        ctx,
+        &MemoryGuard::new(mem),
+        cap,
+        depth,
+    )?;
     let greedy = SamplingParams::default();
     generate_stream(
         &mut engine,
@@ -49,11 +73,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let timed = out.token_ids.len() - 1;
     assert_eq!(engine.pos(), expected + timed);
     let eos = engine.is_stop_token(out.token_ids[timed]);
+    let (proposed, accepted) = engine.mtp_counts();
     assert!(eos || out.token_ids.len() == BUDGET);
     println!(
         "{}",
         json!({
             "prompt": ids.len(), "cap": engine.max_seq_len(), "budget": BUDGET,
+            "mtp":depth>0,"depth":depth,"verified_by_position":engine.mtp_counts_by_position(), "proposed":proposed,"accepted":accepted,
             "emitted": out.token_ids.len(), "timed": timed, "eos": eos,
             "prefill_ms": out.prefill_ms, "decode_ms": out.decode_ms,
             "decode_tok_s": out.decode_tok_s, "output_ids": out.token_ids
