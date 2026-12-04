@@ -1,6 +1,6 @@
 # Unsloth Qwen3.8-27B NVFP4 on DGX Spark
 
-Run the dense text decoder in [`unsloth/Qwen3.8-27B-NVFP4`](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4/tree/f0b7c9e722f5565102fff8481c99e4d86ae099c7) with one sequence on a GB10. The checkpoint name says “3.8”; its config selects `qwen3_5` / `qwen3_5_text`. BARE reads the indexed text tensors and untied LM head directly. The checkpoint's visual and MTP weights are not part of this decoder.
+Run the dense text decoder in [`unsloth/Qwen3.8-27B-NVFP4`](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4/tree/f0b7c9e722f5565102fff8481c99e4d86ae099c7) with one sequence on a GB10. The checkpoint name says “3.8”; its config selects `qwen3_5` / `qwen3_5_text`. BARE reads the indexed text tensors and untied LM head directly. Native one-token MTP is opt-in. Visual weights are not used.
 
 ## Run and serve
 
@@ -18,7 +18,7 @@ flock /tmp/bare-gpu.lock "$B" run "$M" --prompt 'Name one planet in the solar sy
 flock /tmp/bare-gpu.lock "$B" serve "$M" --max-seq-len 33024 --max-mem-gb 64 --port 8080
 ```
 
-Default chat uses the shipped generation template with thinking enabled; `--reasoning-effort none` disables it. `run --raw` skips chat formatting. On the loopback listener, `/v1/completions` accepts plain text or one flat array of token IDs. Supplying `[198,198]` rather than its decoded text preserves both input positions. The adapter streams text and reasoning separately; `248046` and `248044` both stop generation and count as a completion token without emitting text. It resets KV position, recurrent matrices and convolution history between requests. Images, tools, structured output, prefix reuse, multi-lane inference and speculative decoding (MTP or DFlash2) are outside this backend.
+Default chat uses the shipped generation template with thinking enabled; `--reasoning-effort none` disables it. `run --raw` skips chat formatting. On the loopback listener, `/v1/completions` accepts plain text or one flat array of token IDs. Supplying `[198,198]` rather than its decoded text preserves both input positions. The adapter streams text and reasoning separately; `248046` and `248044` both stop generation and count as a completion token without emitting text. It resets KV position, recurrent matrices and convolution history between requests. Images, tools, structured output, prefix reuse, multi-lane inference and DFlash2 are outside this backend.
 
 ```bash
 curl -fsS localhost:8080/health
@@ -161,6 +161,33 @@ for shape in ("rust", "prose", "32768", "65536", "131072"):
         values = [r[metric] for r in runs]
         print(metric, statistics.median(values), (min(values), max(values)))
 ```
+
+### Native one-token MTP
+
+Pass `--mtp` to `inspect`, `run`, `bench` or `serve`. Greedy generation drafts with `model_mtp.safetensors` and verifies two causal positions together. Sampled requests on an MTP-enabled server use ordinary target sampling. The default without `--mtp` does not allocate the drafter. At capacity 131,328, `inspect --mtp` adds **1,274,965,248 bytes** to the plan, bringing the total to **27,396,831,488 bytes**.
+
+```bash
+"$B" inspect "$M" --mtp --max-seq-len 131328 --max-mem-gb 64
+flock /tmp/bare-gpu.lock "$B" bench "$M" --mtp --prompt "$prompt" --tokens 256 --max-seq-len 277
+```
+
+For paired measurements use the exact-ID inputs and `BENCH` from the preceding section. Alternate run order with the same memory cap for every pair:
+
+```bash
+for shape in rust prose 32768 65536 131072; do
+  case $shape in rust) n=21;; prose) n=10;; *) n=$shape;; esac
+  for repeat in 1 2 3; do
+    order=(on off); if [[ $repeat == 2 ]]; then order=(off on); fi
+    for mode in "${order[@]}"; do
+      flags=(); if [[ $mode == on ]]; then flags=(--mtp); fi
+      flock /tmp/bare-gpu.lock "$BENCH" "$M" "$D/$shape.json" "$n" --max-mem-gb 64 "${flags[@]}" \
+        > "$D/$shape-$mode-$repeat.json" || exit 1
+    done
+  done
+done
+```
+
+Each JSON includes `proposed`, `accepted`, full `output_ids`, and separate prefill and decode times. Decode tok/s counts emitted tokens after the first. Compare all six ID arrays with the published hashes before computing `100 × (median_on / median_off − 1)`. Acceptance is pooled accepted/proposed; an accepted draft does not by itself establish a speedup.
 
 ### Reproduce the parity and integration checks
 

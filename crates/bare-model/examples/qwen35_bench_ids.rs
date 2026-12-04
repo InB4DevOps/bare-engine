@@ -6,7 +6,13 @@ use serde_json::json;
 use std::{env, fs, path::Path};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = env::args().skip(1).collect();
+    let mut args: Vec<_> = env::args().skip(1).collect();
+    let mtp = args
+        .get(3..)
+        .and_then(|flags| flags.iter().position(|v| v == "--mtp"));
+    if let Some(i) = mtp {
+        args.remove(i + 3);
+    }
     let mut mem = MemoryGuardConfig::default();
     match args.get(3..) {
         Some([]) => {}
@@ -20,7 +26,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => {
             return Err(
-                "usage: qwen35_bench_ids MODEL IDS.json EXPECTED_LENGTH [--max-mem-gb N]".into(),
+                "usage: qwen35_bench_ids MODEL IDS.json EXPECTED_LENGTH [--max-mem-gb N] [--mtp]"
+                    .into(),
             )
         }
     }
@@ -33,7 +40,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cap = expected.checked_add(BUDGET).ok_or("capacity overflow")?;
     let device = CudaDevice::get(0)?;
     let ctx = CudaContext::primary(&device)?;
-    let mut engine = Qwen35Engine::load(Path::new(&args[0]), ctx, &MemoryGuard::new(mem), cap)?;
+    let load = if mtp.is_some() {
+        Qwen35Engine::load_with_mtp
+    } else {
+        Qwen35Engine::load
+    };
+    let mut engine = load(Path::new(&args[0]), ctx, &MemoryGuard::new(mem), cap)?;
     let greedy = SamplingParams::default();
     generate_stream(
         &mut engine,
@@ -49,11 +61,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let timed = out.token_ids.len() - 1;
     assert_eq!(engine.pos(), expected + timed);
     let eos = engine.is_stop_token(out.token_ids[timed]);
+    let (proposed, accepted) = engine.mtp_counts();
     assert!(eos || out.token_ids.len() == BUDGET);
     println!(
         "{}",
         json!({
             "prompt": ids.len(), "cap": engine.max_seq_len(), "budget": BUDGET,
+            "mtp":mtp.is_some(), "proposed":proposed,"accepted":accepted,
             "emitted": out.token_ids.len(), "timed": timed, "eos": eos,
             "prefill_ms": out.prefill_ms, "decode_ms": out.decode_ms,
             "decode_tok_s": out.decode_tok_s, "output_ids": out.token_ids

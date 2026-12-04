@@ -46,6 +46,17 @@ fn qwen35_dispatches_local_directory_and_cached_repo() {
             "{error}"
         );
     }
+    let output = Command::new(env!("CARGO_BIN_EXE_bare"))
+        .args([
+            "run",
+            snapshot.to_str().unwrap(),
+            "--mtp",
+            "--draft-steps",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--draft-steps"));
     // Both snapshots satisfy file discovery. Switch refs/main twice so a
     // directory-order fallback cannot accidentally satisfy both checks.
     let snapshots = snapshot.parent().unwrap();

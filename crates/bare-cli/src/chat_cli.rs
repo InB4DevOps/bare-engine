@@ -168,7 +168,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             .expect("standalone has a model path");
         let engine = &options.engine;
         let ssd = engine.ssd_config()?;
-        let dir = resolve_model_dir(model, engine.use_spec)?;
+        let dir = resolve_model_dir(model, engine.use_spec, false)?;
         let (backend, max_seq_len): (Box<dyn InferenceBackend>, _) = match ModelKind::detect(&dir)?
         {
             ModelKind::Qwen35 => return Err("for qwen3_5 use bare run or connect bare chat to bare serve".into()),

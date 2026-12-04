@@ -1,4 +1,4 @@
-//! Single-sequence, target-only text entry points for the dense hybrid checkpoint.
+//! Single-sequence text entry points for the dense hybrid checkpoint.
 use std::{borrow::Cow, path::Path, sync::Arc, time::Instant};
 
 use bare_cuda::{CudaContext, CudaDevice};
@@ -55,20 +55,25 @@ pub(super) fn inspect(
     dir: &Path,
     context: Option<usize>,
     mem: MemoryGuardConfig,
+    mtp: bool,
 ) -> Result<(), String> {
     let cfg = Qwen35Config::from_file(dir.join("config.json"))?;
     let archive = Qwen35Archive::open_dir(dir)?;
     let binding = Qwen35Binding::bind(&cfg, &archive)?;
     let context = context.unwrap_or(DEFAULT_CONTEXT);
     let chunk = PREFILL_CHUNK.min(context);
-    let estimate = binding.estimate(context, chunk)?;
+    let mut estimate = binding.estimate(context, chunk)?;
+    if mtp {
+        let head = bare_model::qwen35::MtpBinding::open(dir)?;
+        println!(
+            "Native one-token MTP: {} extra bytes",
+            head.include_in(&mut estimate, context, chunk)?
+        );
+    }
     let budget = estimate.guarded_budget(&MemoryGuard::new(mem))?;
     let tokenizer = BareTokenizer::from_dir(dir)?;
     Qwen35ChatTemplate::load(dir)?;
-    println!(
-        "Architecture: qwen3_5 (target-only text)\nModel dir: {}",
-        dir.display()
-    );
+    println!("Architecture: qwen3_5 (text)\nModel dir: {}", dir.display());
     println!(
         "Context: {context} | prefill chunk: {chunk} | vocabulary: {}",
         tokenizer.vocab_size()
@@ -124,7 +129,12 @@ struct Backend {
 }
 
 impl Backend {
-    fn load(dir: &Path, context: Option<usize>, mem: MemoryGuardConfig) -> Result<Self, String> {
+    fn load(
+        dir: &Path,
+        context: Option<usize>,
+        mem: MemoryGuardConfig,
+        mtp: bool,
+    ) -> Result<Self, String> {
         let start = Instant::now();
         let tokenizer = BareTokenizer::from_dir(dir)?;
         tokenizer.byte_level_decoder()?;
@@ -137,7 +147,12 @@ impl Backend {
         let think_end = marker("</think>")?;
         let dev = CudaDevice::get(0).map_err(|e| e.to_string())?;
         let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
-        let engine = Qwen35Engine::load(
+        let load = if mtp {
+            Qwen35Engine::load_with_mtp
+        } else {
+            Qwen35Engine::load
+        };
+        let engine = load(
             dir,
             ctx,
             &MemoryGuard::new(mem),
@@ -321,6 +336,7 @@ impl Backend {
             return Err("request cancelled".into());
         }
         self.engine.reset_caches()?;
+        self.engine.prepare_generation(output.sampling.is_greedy());
         // Bound in-flight prefill on disconnect. The engine synchronizes each append;
         // reset before the next request discards every component of the old sequence.
         let mut tail = ids;
@@ -489,8 +505,9 @@ pub(super) fn run(
     prompt: Prompt,
     max_tokens: usize,
     sampling: &SamplingParams,
+    mtp: bool,
 ) -> Result<(), String> {
-    let mut backend = Backend::load(dir, context, mem)?;
+    let mut backend = Backend::load(dir, context, mem, mtp)?;
     let ids = prompt.encode(&backend)?;
     let mut text = String::new();
     let mut reasoning = String::new();
@@ -534,8 +551,9 @@ pub(super) fn bench(
     mem: MemoryGuardConfig,
     prompt: Prompt,
     tokens: usize,
+    mtp: bool,
 ) -> Result<(), String> {
-    let mut backend = Backend::load(dir, context, mem)?;
+    let mut backend = Backend::load(dir, context, mem, mtp)?;
     let ids = prompt.encode(&backend)?;
     let sampling = SamplingParams::default();
     let engine = &mut backend.engine;
@@ -545,6 +563,10 @@ pub(super) fn bench(
     engine.reset_caches()?;
     let gen = generate_stream(engine, &ids, tokens, &sampling, &mut |_| true)?;
     print_metrics(ids.len(), &gen);
+    if mtp {
+        let (proposed, accepted) = engine.mtp_counts();
+        println!("MTP drafts accepted: {accepted}/{proposed}");
+    }
     println!("Output Hash: {:016x}", super::fnv1a_tokens(&gen.token_ids));
     Ok(())
 }
@@ -556,10 +578,11 @@ pub(super) fn serve(
     bind: &str,
     model_id: String,
     config: ServeConfig,
+    mtp: bool,
 ) -> Result<(), String> {
-    let mut backend = Backend::load(dir, context, mem)?;
+    let mut backend = Backend::load(dir, context, mem, mtp)?;
     backend.model_id = model_id;
-    println!("bare serve listening on http://{bind} (qwen3_5 target-only text)");
+    println!("bare serve listening on http://{bind} (qwen3_5 text, mtp={mtp})");
     serve_http_with_config(bind, backend, config)
 }
 
