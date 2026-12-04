@@ -180,6 +180,28 @@ BARE's output IDs; the vLLM 0.34.0 eager Rust continuation also matched.
 | Rust (21 IDs) | 5.88 | 9.90 | 11.07 |
 | Prose (10 IDs) | 5.87 | 9.88 | 11.06 |
 
+With the integrated layout, a fresh alternating-order comparison (three runs
+per engine per prompt) measured **9.90 vs 5.88 tok/s** on Rust and **9.86 vs
+5.86 tok/s** on prose (feature vs stock). All emitted IDs matched. Median
+`load_ms` for feature vs stock was 5.52 vs 42.87 s on Rust and 5.05 vs
+39.81 s on prose on this host; these are engine-construction times, not
+process-start or cold-disk measurements.
+
+For process-start latency at `6a8eab9`, time a fresh release `bare run "$M"
+--raw --prompt "$prompt" --max-tokens 1 --temperature 0` until the host
+reads the `Token IDs:` line from stdout. Acquire the GPU lock **before**
+starting the timer. With a local checkpoint, default context, no cache
+eviction and one prediction, three launches per prompt gave:
+
+| Raw prompt | Startup to first printed token ID, median (min–max) | ID |
+|---|---:|---:|
+| Rust | 6.460 s (6.445–6.495) | 198 |
+| Prose | 6.405 s (6.371–6.466) | 557 |
+
+This includes spawning the process, tokenizer and model loading, CUDA setup,
+prefill and CLI formatting. The one-token budget matters: `bare run` prints
+the token IDs after generation returns.
+
 Target-only prototype prefill through the first token, at fixed capacity
 65,537 with no prefix reuse, three reset trials per length:
 
