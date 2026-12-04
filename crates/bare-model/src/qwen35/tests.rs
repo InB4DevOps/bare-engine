@@ -12,12 +12,21 @@ struct Fixture(PathBuf);
 #[test]
 fn mtp_binding_reports_absent_or_invalid_head() {
     let f = Fixture::new();
-    assert!(MtpBinding::open(&f.0).err().unwrap().contains("model_mtp.safetensors"));
+    assert!(MtpBinding::open(&f.0)
+        .err()
+        .unwrap()
+        .contains("model_mtp.safetensors"));
     let mut entries = serde_json::Map::new();
-    entries.insert("mtp.fc.weight".into(), json!({"dtype":"BF16","shape":[2,2]}));
+    entries.insert(
+        "mtp.fc.weight".into(),
+        json!({"dtype":"BF16","shape":[2,2]}),
+    );
     f.write_shard("model_mtp.safetensors", entries.clone());
-    assert!(MtpBinding::open(&f.0).err().unwrap().contains("mtp.fc.weight"));
-    entries["mtp.fc.weight"]["shape"] = json!([5120,10240]);
+    assert!(MtpBinding::open(&f.0)
+        .err()
+        .unwrap()
+        .contains("mtp.fc.weight"));
+    entries["mtp.fc.weight"]["shape"] = json!([5120, 10240]);
     f.write_shard("model_mtp.safetensors", entries);
     assert!(MtpBinding::open(&f.0).err().unwrap().contains("norm"));
 }
@@ -28,6 +37,19 @@ fn mtp_binding_pinned() {
     let dir = PathBuf::from(std::env::var("BARE_QWEN35_MODEL").unwrap());
     let m = MtpBinding::open(&dir).unwrap();
     assert_eq!(m.arena_bytes(), 849_398_784);
+    let target = Qwen35Archive::open_dir(&dir).unwrap();
+    let cfg = Qwen35Config::from_file(dir.join("config.json")).unwrap();
+    let mut estimate = Qwen35Binding::bind(&cfg, &target)
+        .unwrap()
+        .estimate(131328, 64)
+        .unwrap();
+    let guard = MemoryGuard::new(MemoryGuardConfig::default());
+    let mut budget = guard.compute_budget(estimate.weight_arena_bytes).unwrap();
+    budget.hard_ceiling_bytes = estimate.total_bytes;
+    estimate.check_budget(&budget).unwrap();
+    let extra = m.include_in(&mut estimate, 131328, 64).unwrap();
+    assert!(extra >= 849_398_784 + 2 * 1024 * 131328 + 150_994_944 + 2_949_120);
+    assert!(estimate.check_budget(&budget).is_err());
 }
 
 #[test]

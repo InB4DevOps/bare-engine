@@ -34,7 +34,7 @@ pub struct MtpBinding {
 
 impl MtpBinding {
     pub fn open(dir: &Path) -> Result<Self, String> {
-        let archive = SafetensorsArchive::open(dir.join(MTP_FILE))?;
+        let archive = SafetensorsArchive::open_selected(&dir.join(MTP_FILE), &|_| Ok(true))?;
         let mut size = 0u64;
         let mut tensors = Vec::new();
         let mut bind = |name: &str, shape: &[usize]| -> Result<u64, String> {
@@ -43,7 +43,9 @@ impl MtpBinding {
             view.expect_dtype(DType::BF16)?;
             view.expect_shape(shape)?;
             let offset = size;
-            size = size.checked_add(aligned(view.byte_len() as u64)?).ok_or("MTP weights overflow")?;
+            size = size
+                .checked_add(aligned(view.byte_len() as u64)?)
+                .ok_or("MTP weights overflow")?;
             tensors.push((name, offset));
             Ok(offset)
         };
@@ -64,25 +66,80 @@ impl MtpBinding {
             down: bind("layers.0.mlp.down_proj", &[HIDDEN, INTERMEDIATE])?,
             norm: bind("norm", &[HIDDEN])?,
         };
-        Ok(Self { archive, tensors, offsets, size })
-    }
-
-    pub fn arena_bytes(&self) -> u64 { self.size }
-
-    pub fn extra_bytes(&self, target: &MemoryEstimate, capacity: usize, chunk: usize) -> Result<u64, String> {
-        // Draft KV is E4M3, unit scale. Scratch is shared with the target once
-        // final hidden rows have been retained outside the chunk workspace.
-        let kv = (capacity as u64).checked_mul((2 * KV) as u64).ok_or("MTP KV overflow")?;
-        let hidden = (chunk as u64).checked_add(2).and_then(|n| n.checked_mul((HIDDEN * 2) as u64)).ok_or("MTP hidden overflow")?;
-        [self.size, kv, hidden, target.recurrent_bytes, target.conv_history_bytes,
-         target.logits_bytes, target.host_logits_bytes, 2].into_iter().try_fold(0u64, |sum, n| {
-            sum.checked_add(aligned(n)?).ok_or_else(|| "MTP memory overflow".into())
+        let mut spans = tensors
+            .iter()
+            .map(|(name, _)| archive.get(name).map(|view| view.meta.data_offsets))
+            .collect::<Result<Vec<_>, _>>()?;
+        spans.sort_unstable();
+        if spans.windows(2).any(|p| p[0].1 > p[1].0) {
+            return Err(format!("overlapping tensors in {MTP_FILE}"));
+        }
+        let config_path = dir.join("config.json");
+        let config: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&config_path).map_err(|e| format!("{}: {e}", config_path.display()))?,
+        )
+        .map_err(|e| format!("{}: {e}", config_path.display()))?;
+        let text = &config["text_config"];
+        if text["mtp_num_hidden_layers"].as_u64() != Some(1)
+            || text["mtp_use_dedicated_embeddings"].as_bool() != Some(false)
+        {
+            return Err("Qwen MTP requires one layer and shared target embeddings".into());
+        }
+        Ok(Self {
+            archive,
+            tensors,
+            offsets,
+            size,
         })
     }
 
-    pub fn include_in(&self, estimate: &mut MemoryEstimate, capacity: usize, chunk: usize) -> Result<u64, String> {
+    pub fn arena_bytes(&self) -> u64 {
+        self.size
+    }
+
+    fn extra_bytes(
+        &self,
+        target: &MemoryEstimate,
+        capacity: usize,
+        chunk: usize,
+    ) -> Result<u64, String> {
+        // Draft KV is E4M3, unit scale. Scratch is shared with the target once
+        // final hidden rows have been retained outside the chunk workspace.
+        let kv = (capacity as u64)
+            .checked_mul((2 * KV) as u64)
+            .ok_or("MTP KV overflow")?;
+        let hidden = (chunk as u64)
+            .checked_add(2)
+            .and_then(|n| n.checked_mul((HIDDEN * 2) as u64))
+            .ok_or("MTP hidden overflow")?;
+        [
+            self.size,
+            kv,
+            hidden,
+            target.recurrent_bytes,
+            target.conv_history_bytes,
+            target.logits_bytes,
+            target.host_logits_bytes,
+            2,
+        ]
+        .into_iter()
+        .try_fold(0u64, |sum, n| {
+            sum.checked_add(aligned(n)?)
+                .ok_or_else(|| "MTP memory overflow".into())
+        })
+    }
+
+    pub fn include_in(
+        &self,
+        estimate: &mut MemoryEstimate,
+        capacity: usize,
+        chunk: usize,
+    ) -> Result<u64, String> {
         let extra = self.extra_bytes(estimate, capacity, chunk)?;
-        estimate.total_bytes = estimate.total_bytes.checked_add(extra).ok_or("total memory size overflow")?;
+        estimate.total_bytes = estimate
+            .total_bytes
+            .checked_add(extra)
+            .ok_or("total memory size overflow")?;
         Ok(extra)
     }
 }

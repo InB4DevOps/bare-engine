@@ -383,6 +383,24 @@ impl Qwen35Kernels {
         scratch: u64,
         out: u64,
     ) -> Result<(), CudaError> {
+        unsafe { self.delta_checkpoint(stream, inputs, weights, state, rows, scratch, out, None) }
+    }
+
+    /// Like `delta`, also saves state immediately after row zero for pair verification.
+    /// # Safety
+    /// Same requirements as `delta`. `first`, when present, must provide a
+    /// second disjoint matrix and convolution history of the same sizes.
+    pub unsafe fn delta_checkpoint(
+        &self,
+        stream: &CudaStream,
+        inputs: DeltaInputs,
+        weights: DeltaWeights,
+        state: DeltaState,
+        rows: u32,
+        scratch: u64,
+        out: u64,
+        first: Option<DeltaState>,
+    ) -> Result<(), CudaError> {
         if rows == 0 || rows > i32::MAX as u32 {
             return Err(CudaError {
                 code: 1,
@@ -400,6 +418,12 @@ impl Qwen35Kernels {
             eps,
         } = weights;
         let DeltaState { matrix, history } = state;
+        let first = first.unwrap_or(DeltaState {
+            matrix: 0,
+            history: 0,
+        });
+        let first_history = first.history;
+        let first_matrix = first.matrix;
         let qk = scratch + u64::from(rows) * 10240 * 2;
         let gates = qk + u64::from(rows) * 4096 * 4;
         launch(
@@ -407,7 +431,7 @@ impl Qwen35Kernels {
             (10240 / 128, 1),
             128,
             stream,
-            args![qkv, conv, history, rows, scratch],
+            args![qkv, conv, history, rows, scratch, first_history],
         )?;
         launch(
             self.delta_prepare,
@@ -421,7 +445,7 @@ impl Qwen35Kernels {
             (128 / 4, 48),
             128,
             stream,
-            args![scratch, qk, gates, matrix, rows, out],
+            args![scratch, qk, gates, matrix, rows, out, first_matrix],
         )?;
         launch(
             self.delta_norm,
@@ -429,6 +453,53 @@ impl Qwen35Kernels {
             32,
             stream,
             args![z, norm, eps, out],
+        )
+    }
+
+    /// Cache rotary-normalized K and V without computing attention or querying the LM head.
+    /// # Safety
+    /// Same cache, norm, stream and KV buffer requirements as `full_attention`.
+    pub unsafe fn append_kv(
+        &self,
+        stream: &CudaStream,
+        key: u64,
+        value: u64,
+        norm: AttentionNorm,
+        cache: AttentionCache,
+        position: u32,
+        rows: u32,
+    ) -> Result<(), CudaError> {
+        if rows == 0 || position > cache.capacity || rows > cache.capacity - position {
+            return Err(CudaError {
+                code: 1,
+                name: "INVALID_SHAPE".into(),
+                message: "MTP cache range".into(),
+                op: "append_kv",
+            });
+        }
+        let AttentionNorm {
+            q_weight,
+            k_weight,
+            eps,
+            rope_theta,
+        } = norm;
+        let AttentionCache {
+            key: kc,
+            value: vc,
+            k_scale,
+            v_scale,
+            ..
+        } = cache;
+        let null = 0u64;
+        launch(
+            self.prepare_qkv,
+            (rows, 4),
+            128,
+            stream,
+            args![
+                null, key, value, q_weight, k_weight, k_scale, v_scale, position, eps, rope_theta,
+                kc, vc, null
+            ],
         )
     }
 

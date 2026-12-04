@@ -9,6 +9,8 @@ use bare_runtime::mem_guard::MemoryGuard;
 use std::path::Path;
 
 pub const PREFILL_CHUNK: usize = 64;
+mod draft;
+use draft::Draft;
 
 fn cuda(e: CudaError) -> String {
     e.to_string()
@@ -48,6 +50,8 @@ pub struct Qwen35Engine {
     position: usize,
     capacity: usize,
     valid: bool,
+    draft: Option<Draft>,
+    draft_active: bool,
     ctx: CudaContext,
 }
 
@@ -68,6 +72,25 @@ impl Qwen35Engine {
         guard: &MemoryGuard,
         max_seq_len: usize,
     ) -> Result<Self, String> {
+        Self::load_mode(dir, ctx, guard, max_seq_len, false)
+    }
+
+    pub fn load_with_mtp(
+        dir: &Path,
+        ctx: CudaContext,
+        guard: &MemoryGuard,
+        max_seq_len: usize,
+    ) -> Result<Self, String> {
+        Self::load_mode(dir, ctx, guard, max_seq_len, true)
+    }
+
+    fn load_mode(
+        dir: &Path,
+        ctx: CudaContext,
+        guard: &MemoryGuard,
+        max_seq_len: usize,
+        mtp: bool,
+    ) -> Result<Self, String> {
         let config = Qwen35Config::from_file(dir.join("config.json"))?;
         let sampleable_vocab =
             crate::tokenizer::BareTokenizer::from_dir(dir)?.contiguous_vocab_size(VOCAB)?;
@@ -77,7 +100,12 @@ impl Qwen35Engine {
         let archive = Qwen35Archive::open_dir(dir)?;
         let binding = Qwen35Binding::bind(&config, &archive)?;
         u32::try_from(max_seq_len).map_err(|_| "context exceeds CUDA position range")?;
-        let plan = binding.estimate(max_seq_len, PREFILL_CHUNK.min(max_seq_len))?;
+        let chunk = PREFILL_CHUNK.min(max_seq_len);
+        let mut plan = binding.estimate(max_seq_len, chunk)?;
+        let draft = mtp.then(|| MtpBinding::open(dir)).transpose()?;
+        if let Some(binding) = &draft {
+            binding.include_in(&mut plan, max_seq_len, chunk)?;
+        }
         plan.guarded_budget(guard)?;
         ctx.set_current().map_err(cuda)?;
         let alloc = |n: u64| DeviceBuffer::alloc(n as usize).map_err(cuda);
@@ -104,6 +132,10 @@ impl Qwen35Engine {
             position: 0,
             capacity: max_seq_len,
             valid: false,
+            draft: draft
+                .map(|binding| Draft::load(binding, &plan, max_seq_len, chunk))
+                .transpose()?,
+            draft_active: mtp,
             ctx,
         };
         engine.reset_caches()?;
@@ -145,51 +177,60 @@ impl Qwen35Engine {
         // Partial enqueues, asynchronous faults and observer failures all require
         // resetting the entire hybrid state. Commit only after the logits transfer.
         self.valid = false;
+        if let Some(d) = self.draft.as_mut() {
+            d.pending = None;
+            d.prepared = None;
+        }
         let mut pos = self.position;
         let end = pos + tokens.len();
         for ids in tokens.chunks(PREFILL_CHUNK) {
             let chunk = Chunk::new(self, ids.len());
-            let mut linear = 0;
-            let mut full = 0;
-            for (row, &id) in ids.iter().enumerate() {
+            chunk.target(
+                ids,
+                pos,
+                false,
+                if pos + ids.len() == end { layers } else { &[] },
+                &mut observe,
+            )?;
+            if self.draft_active {
+                let draft = self.draft.as_ref().unwrap();
+                chunk
+                    .norm(self.weights.final_norm, Some(chunk.branch))
+                    .map_err(cuda)?;
+                let first = draft.hidden.as_device_ptr() + draft::ROW;
+                copy_device_async(first, chunk.normed, ids.len() * HIDDEN * 2, &self.stream)
+                    .map_err(cuda)?;
+                if pos + ids.len() == end {
+                    chunk
+                        .logits_from(
+                            first + (ids.len() - 1) as u64 * draft::ROW,
+                            self.scores.as_device_ptr(),
+                        )
+                        .map_err(cuda)?;
+                }
+                let skip = usize::from(pos == 0);
+                if ids.len() > skip {
+                    draft
+                        .forward(
+                            self,
+                            &ids[skip..],
+                            draft.hidden.as_device_ptr() + skip as u64 * draft::ROW,
+                            pos.saturating_sub(1),
+                            false,
+                        )
+                        .map_err(cuda)?;
+                }
                 copy_device_async(
-                    chunk.residual + row as u64 * (HIDDEN * 2) as u64,
-                    self.ptr(self.weights.embed) + u64::from(id) * (HIDDEN * 2) as u64,
+                    draft.hidden.as_device_ptr(),
+                    first + (ids.len() - 1) as u64 * draft::ROW,
                     HIDDEN * 2,
                     &self.stream,
                 )
                 .map_err(cuda)?;
-            }
-            for (i, layer) in self.weights.layers.iter().enumerate() {
-                chunk
-                    .norm(layer.input_norm, (i != 0).then_some(chunk.branch))
-                    .map_err(cuda)?;
-                match &layer.attention {
-                    Attention::Full(w) => {
-                        chunk.full(w, full, pos).map_err(cuda)?;
-                        full += 1;
-                    }
-                    Attention::Linear(w) => {
-                        chunk.linear(w, linear).map_err(cuda)?;
-                        linear += 1;
-                    }
-                }
-                chunk
-                    .norm(layer.post_attention_norm, Some(chunk.branch))
-                    .map_err(cuda)?;
-                match &layer.mlp {
-                    Mlp::Fp8(w) => chunk.mlp(w),
-                    Mlp::Nvfp4(w) => chunk.mlp(w),
-                }
-                .map_err(cuda)?;
-                if pos + ids.len() == end && layers.contains(&i) {
-                    observe(i, &chunk.last_residual().map_err(cuda)?)?;
-                }
-            }
-            pos += ids.len();
-            if pos == end {
+            } else if pos + ids.len() == end {
                 chunk.head().map_err(cuda)?;
             }
+            pos += ids.len();
         }
         self.stream.synchronize().map_err(cuda)?;
         // SAFETY: all bit patterns are valid f32, the slice covers just this
@@ -228,6 +269,12 @@ impl BareModelEngine for Qwen35Engine {
     }
     fn reset_caches(&mut self) -> Result<(), String> {
         self.valid = false;
+        if let Some(d) = self.draft.as_mut() {
+            d.pending = None;
+            d.prepared = None;
+            d.proposed = 0;
+            d.accepted = 0;
+        }
         self.ctx.set_current().map_err(cuda)?;
         self.histories.memset_zero(&self.stream).map_err(cuda)?;
         self.matrices.memset_zero(&self.stream).map_err(cuda)?;
@@ -245,6 +292,14 @@ impl BareModelEngine for Qwen35Engine {
     }
     fn decode_step(&mut self, token: u32) -> Result<u32, String> {
         self.prefill(&[token])
+    }
+    fn prepare_generation(&mut self, greedy: bool) {
+        // A live target-only prefix has no draft KV and cannot switch to MTP.
+        self.draft_active =
+            self.draft.is_some() && greedy && (self.position == 0 || self.draft_active);
+    }
+    fn greedy_step(&mut self, token: u32, remaining: usize) -> Result<u32, String> {
+        self.decode_greedy_step(token, remaining)
     }
     fn logits(&self) -> &[f32] {
         if self.valid && self.position > 0 {
@@ -290,6 +345,52 @@ struct Chunk<'a> {
     scratch: u64,
 }
 impl<'a> Chunk<'a> {
+    fn target(
+        &self,
+        ids: &[u32],
+        pos: usize,
+        checkpoint: bool,
+        layers: &[usize],
+        observe: &mut impl FnMut(usize, &[f32]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let e = self.e;
+        let mut linear = 0;
+        let mut full = 0;
+        for (row, &id) in ids.iter().enumerate() {
+            copy_device_async(
+                self.residual + row as u64 * draft::ROW,
+                e.ptr(e.weights.embed) + u64::from(id) * draft::ROW,
+                HIDDEN * 2,
+                &e.stream,
+            )
+            .map_err(cuda)?;
+        }
+        for (i, layer) in e.weights.layers.iter().enumerate() {
+            self.norm(layer.input_norm, (i != 0).then_some(self.branch))
+                .map_err(cuda)?;
+            match &layer.attention {
+                Attention::Full(w) => {
+                    self.full(w, full, pos).map_err(cuda)?;
+                    full += 1;
+                }
+                Attention::Linear(w) => {
+                    self.linear(w, linear, checkpoint).map_err(cuda)?;
+                    linear += 1;
+                }
+            }
+            self.norm(layer.post_attention_norm, Some(self.branch))
+                .map_err(cuda)?;
+            match &layer.mlp {
+                Mlp::Fp8(w) => self.mlp(w),
+                Mlp::Nvfp4(w) => self.mlp(w),
+            }
+            .map_err(cuda)?;
+            if layers.contains(&i) {
+                observe(i, &self.last_residual().map_err(cuda)?)?;
+            }
+        }
+        Ok(())
+    }
     fn new(e: &'a Qwen35Engine, rows: usize) -> Self {
         let residual = e.workspace.as_device_ptr();
         let stride = (rows * HIDDEN * 2) as u64;
@@ -341,7 +442,12 @@ impl<'a> Chunk<'a> {
             )
         }
     }
-    fn linear(&self, w: &LinearAttention, ordinal: usize) -> Result<(), CudaError> {
+    fn linear(
+        &self,
+        w: &LinearAttention,
+        ordinal: usize,
+        checkpoint: bool,
+    ) -> Result<(), CudaError> {
         let e = self.e;
         let qkv = self.operands;
         let z = qkv + self.bf16_bytes(CONV_CHANNELS);
@@ -375,7 +481,7 @@ impl<'a> Chunk<'a> {
             eps: e.config.rms_norm_eps,
         };
         unsafe {
-            e.kernels.delta(
+            e.kernels.delta_checkpoint(
                 &e.stream,
                 DeltaInputs { qkv, z, a, b },
                 weights,
@@ -383,6 +489,15 @@ impl<'a> Chunk<'a> {
                 self.rows,
                 self.scratch,
                 gated,
+                checkpoint.then(|| {
+                    let d = e.draft.as_ref().unwrap();
+                    DeltaState {
+                        matrix: d.matrices.as_device_ptr()
+                            + (state.matrix - e.matrices.as_device_ptr()),
+                        history: d.histories.as_device_ptr()
+                            + (state.history - e.histories.as_device_ptr()),
+                    }
+                }),
             )?;
         }
         self.project(gated, &w.out, LINEAR_VALUES, HIDDEN, self.branch)
@@ -454,15 +569,21 @@ impl<'a> Chunk<'a> {
                 e.config.rms_norm_eps,
                 self.normed,
             )?;
+        }
+        self.logits_from(self.normed, e.scores.as_device_ptr())
+    }
+    fn logits_from(&self, hidden: u64, out: u64) -> Result<(), CudaError> {
+        let e = self.e;
+        unsafe {
             e.kernels.project(
                 &e.stream,
-                self.normed,
+                hidden,
                 e.weights.lm_head.device(e),
                 1,
                 HIDDEN as u32,
                 VOCAB as u32,
                 self.scratch,
-                ProjectionOutput::LogitsF32(e.scores.as_device_ptr()),
+                ProjectionOutput::LogitsF32(out),
             )
         }
     }

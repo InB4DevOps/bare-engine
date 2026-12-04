@@ -29,6 +29,12 @@ pub trait BareModelEngine {
     fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String>;
     /// Feeds one token; returns the greedy next token and updates `logits()`.
     fn decode_step(&mut self, token: u32) -> Result<u32, String>;
+    /// Configure an optional greedy accelerator before the first prompt chunk.
+    fn prepare_generation(&mut self, _greedy: bool) {}
+    /// Return one verified prediction, leaving the cursor at the consumed input.
+    fn greedy_step(&mut self, token: u32, _remaining: usize) -> Result<u32, String> {
+        self.decode_step(token)
+    }
     /// Logits of the most recent `prefill` / `decode_step`.
     fn logits(&self) -> &[f32];
 }
@@ -93,6 +99,7 @@ pub fn generate_stream(
         }
     };
     let t_pre = Instant::now();
+    engine.prepare_generation(sampling.is_greedy());
     let g = engine.prefill(prompt)?;
     let mut next = pick(engine, g, &mut rng);
     let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
@@ -107,7 +114,11 @@ pub fn generate_stream(
         if engine.pos() + 1 > engine.max_seq_len() {
             break;
         }
-        let g = engine.decode_step(next)?;
+        let g = if sampling.is_greedy() {
+            engine.greedy_step(next, max_new_tokens - generated.len())?
+        } else {
+            engine.decode_step(next)?
+        };
         next = pick(engine, g, &mut rng);
     }
     let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
