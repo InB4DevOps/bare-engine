@@ -74,6 +74,26 @@ At 131,328: 21,646,480,768 bytes of text weights, 4,303,355,904 KV, 150,994,944 
 
 The [release benchmark](../crates/bare-model/examples/qwen35_bench_ids.rs) uses `Qwen35Engine::load` and the same `generate_stream` as `bare bench`. Each invocation reads a JSON ID file (the longest is over 700 KiB), checks its exact count and creates a fresh engine. Like `bare bench`, it warms up on at most 16 IDs for two predictions, then fully resets before timing. No tokenizer, model load, warmup, reset, HTTP or detokenization time is charged. Prefill wall time includes processing the **entire** prompt, final synchronization, logits readback and first greedy pick. Decode wall time includes subsequent synchronous steps and host bookkeeping; its numerator is **emitted − 1**, since prefill already generated the first prediction. EOS stays enabled.
 
+### Measured target-only generation
+
+Three fresh processes per shape: repeats 1 and 2 used `--max-mem-gb 64`, repeat 3 used the normal GB10 profile. All five shapes fit both profiles. The 131,072-ID prefill alone took about 38 minutes. Every long run generated the full 256-token budget; both short prompts stopped earlier, on the same EOS in each repeat. Counts include EOS, and hashes cover **all emitted IDs**.
+
+| Prompt (IDs) | Emitted / timed | Stop | Prefill s, median (min–max) | Decode tok/s, median (min–max) |
+|---|---:|---|---:|---:|
+| Rust (21) | 63 / 62 | EOS 248044 | 0.181 (0.181–0.182) | 5.823 (5.816–5.823) |
+| Prose (10) | 175 / 174 | EOS 248044 | 0.176 (0.175–0.177) | 5.822 (5.819–5.841) |
+| 32,768 | 256 / 255 | Length | 189.559 (188.777–189.573) | 5.252 (5.249–5.261) |
+| 65,536 | 256 / 255 | Length | 591.981 (591.534–592.432) | 4.796 (4.793–4.803) |
+| 131,072 | 256 / 255 | Length | 2,285.033 (2,283.927–2,286.008) | 4.077 (4.072–4.088) |
+
+| Prompt | Output SHA-256 (identical across all three runs) |
+|---|---|
+| Rust | `ec9b0a2df08d05b3ad4515370769ae5919f20d76348e674402dda1be93acb150` |
+| Prose | `c45efff5f812569a083d2addac67ec9b04f107f4cef2b39e823b2530e861868f` |
+| 32,768 | `1982761e5a0324e93133f52972baeee880eee68f673a44ac49f78ed731aef2ca` |
+| 65,536 | `86c46aeca263f6d590e2e12854d902547fef0b52900279904b6a358386365a3b` |
+| 131,072 | `2b440dc8483ee64bb909abed843f5ea081b15d0f83597d104d30a365727c9f7c` |
+
 ### Reproduce the speed runs
 
 The short inputs are `fn sum_squares(xs: &[i32]) -> i32 {\n    xs.iter()` (one literal newline and four spaces) and `After the rain, the little garden behind the library`. Long inputs cycle the concatenated **prose then Rust IDs** and take the first *n* IDs. These repeated tokens exercise real model state, not language quality on long documents.
