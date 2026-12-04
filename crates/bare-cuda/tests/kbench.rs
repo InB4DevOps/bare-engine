@@ -2399,3 +2399,673 @@ fn kbench_paged_attention_bitexact() {
     }
     println!("paged attention: {checked} cases, 0 differing bytes; paged KV write + row copy round trip identical");
 }
+
+#[test]
+#[ignore = "needs a GB10 GPU"]
+fn kbench_qwen35_projection() {
+    use bare_cuda::qwen35_kernels::{ProjectionOutput, ProjectionWeights, Qwen35Kernels};
+
+    fn upload(src: &[u8]) -> DeviceBuffer {
+        let buf = DeviceBuffer::alloc(src.len()).unwrap();
+        bare_cuda::copy_to_device_sync(buf.as_device_ptr(), src).unwrap();
+        buf
+    }
+
+    fn check_bytes(label: &str, got: &[u8], expected: &[u8]) {
+        assert_eq!(got.len(), expected.len());
+        if let Some(i) = got.iter().zip(expected).position(|(a, b)| a != b) {
+            panic!("{label}: byte {i}, got {:02x}, expected {:02x}", got[i], expected[i]);
+        }
+    }
+
+    // Keep the kernel address aligned; check both immediately adjacent guards
+    // after synchronization. Quantized rows and scales share one scratch extent.
+    const GUARD: usize = 256;
+    fn guarded(bytes: usize) -> DeviceBuffer {
+        let mut buf = DeviceBuffer::alloc_managed(GUARD + bytes + GUARD).unwrap();
+        unsafe { buf.as_host_slice_mut::<u8>() }.fill(0xa5);
+        buf
+    }
+    fn checked_payload<'a>(label: &str, buf: &'a DeviceBuffer) -> &'a [u8] {
+        let bytes = unsafe { buf.as_host_slice::<u8>() };
+        let end = bytes.len() - GUARD;
+        check_bytes(label, &bytes[..GUARD], &[0xa5; GUARD]);
+        check_bytes(label, &bytes[end..], &[0xa5; GUARD]);
+        &bytes[GUARD..end]
+    }
+
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    let check = |label: &str, mut data: &[u8], packed: bool, logits: bool, swap: bool| {
+        let [m, n, k] = std::array::from_fn(|_| {
+            u32::from_le_bytes(data.split_off(..4).unwrap().try_into().unwrap()) as usize
+        });
+        let input_global = upload(data.split_off(..4).unwrap());
+        let weight_global = upload(data.split_off(..4).unwrap());
+        let input = data.split_off(..m * k * 2).unwrap();
+        let x = upload(input);
+        let row_bytes = if packed { k / 2 } else { k };
+        let weight_bytes = data.split_off(..n * row_bytes).unwrap();
+        let w = if swap {
+            upload(&weight_bytes.iter().map(|b| b.rotate_left(4)).collect::<Vec<_>>())
+        } else {
+            upload(weight_bytes)
+        };
+        let scales = upload(data.split_off(..n * if packed { k / 16 } else { 2 }).unwrap());
+        let weights = if packed {
+            ProjectionWeights::Nvfp4 {
+                packed: w.as_device_ptr(),
+                block_scale: scales.as_device_ptr(),
+                input_global_scale: input_global.as_device_ptr(),
+                weight_global_scale: weight_global.as_device_ptr(),
+            }
+        } else {
+            ProjectionWeights::Fp8 { weight: w.as_device_ptr(), channel_scale: scales.as_device_ptr() }
+        };
+        let scale_bytes = if packed { k / 16 } else { 4 };
+        let aq = data.split_off(..m * row_bytes).unwrap();
+        let a_scales = data.split_off(..m * scale_bytes).unwrap();
+        let batch = data.split_off(..m * n * 2).unwrap();
+        let single = data.split_off(..n * 2).unwrap();
+        assert!(data.is_empty());
+        for (rows, expected) in [(1, single), (m, batch)] {
+            let scratch = guarded(weights.scratch_bytes(rows as u32, k as u32));
+            let out = guarded(rows * n * if logits { 4 } else { 2 });
+            let out_ptr = out.as_device_ptr() + GUARD as u64;
+            let output = if logits {
+                ProjectionOutput::LogitsF32(out_ptr)
+            } else {
+                ProjectionOutput::Bf16(out_ptr)
+            };
+            unsafe {
+                kernels.project(&stream, x.as_device_ptr(), weights, rows as u32, k as u32,
+                                n as u32, scratch.as_device_ptr() + GUARD as u64, output).unwrap();
+            }
+            stream.synchronize().unwrap();
+            let scratch = checked_payload("projection scratch guard", &scratch);
+            let (q, s) = scratch.split_at(rows * row_bytes);
+            check_bytes(&format!("{label} m={rows} activation scales"), s, &a_scales[..rows * scale_bytes]);
+            check_bytes(&format!("{label} m={rows} packed activations"), q, &aq[..q.len()]);
+            let got = checked_payload("projection output guard", &out);
+            if logits {
+                let expected_f32: Vec<_> = expected.as_chunks::<2>().0.iter()
+                    .flat_map(|b| [0, 0, b[0], b[1]]).collect();
+                check_bytes(label, got, &expected_f32);
+            } else if swap {
+                assert_ne!(got, expected, "fixture did not detect swapped nibbles");
+            } else {
+                check_bytes(label, got, expected);
+            }
+        }
+        println!("{label}: m=1,{m}, n={n}, k={k}");
+        // A caller can select its chunk independently of context. CUDA grid.y's
+        // 65535-block limit must not be a token limit. Reuse the oracle's
+        // first token/channel and check every row, including the final tile.
+        if label == "NVFP4" {
+            let rows = 65_537;
+            let x = upload(&input[..k * 2].repeat(rows));
+            let scratch = guarded(weights.scratch_bytes(rows as u32, k as u32));
+            let out = guarded(2 * rows);
+            unsafe {
+                kernels.project(&stream, x.as_device_ptr(), weights, rows as u32, k as u32,
+                                1, scratch.as_device_ptr() + GUARD as u64,
+                                ProjectionOutput::Bf16(out.as_device_ptr() + GUARD as u64)).unwrap();
+            }
+            stream.synchronize().unwrap();
+            checked_payload("tall projection scratch guard", &scratch);
+            check_bytes("tall partial NVFP4 tile", checked_payload("tall projection output guard", &out), &single[..2].repeat(rows));
+        }
+    };
+    let nvfp4 = include_bytes!("fixtures/qwen35/nvfp4.bin");
+    let fp8 = include_bytes!("fixtures/qwen35/fp8.bin");
+    check("NVFP4", nvfp4, true, false, false);
+    check("NVFP4 swapped nibbles (negative control)", nvfp4, true, false, true);
+    check("FP8", fp8, false, false, false);
+    check("FP8 logits", fp8, false, true, false);
+    if let Some(dir) = std::env::var_os("BARE_QWEN35_PROJECTIONS") {
+        for (name, packed, logits) in [
+            ("lower-mlp", true, false), ("upper-mlp", false, false), ("lm-head", false, true)
+        ] {
+            let bytes = std::fs::read(std::path::Path::new(&dir).join(format!("{name}.bin"))).unwrap();
+            check(name, &bytes, packed, logits, false);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GB10 GPU"]
+fn kbench_qwen35_full_attention() {
+    check_qwen35_full_attention(
+        include_bytes!("fixtures/qwen35/attention.bin"),
+        &[0, 3, 63, 131_068],
+        2,
+    );
+    if let Some(path) = std::env::var_os("BARE_QWEN35_ATTENTION_BOUNDARY") {
+        check_qwen35_full_attention(&std::fs::read(path).unwrap(), &[255], 255);
+    }
+}
+
+fn check_qwen35_full_attention(mut fixture: &[u8], bases: &[usize], prefix_rows: usize) {
+    use bare_cuda::qwen35_kernels::{AttentionCache, AttentionNorm, Qwen35Kernels};
+
+    const ROWS: usize = 4;
+    const Q: usize = 24 * 256;
+    const KV: usize = 4 * 256;
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    let mut take = |n: usize| fixture.split_off(..n).unwrap();
+    let upload = |src: &[u8]| {
+        let b = DeviceBuffer::alloc(src.len()).unwrap();
+        bare_cuda::copy_to_device_sync(b.as_device_ptr(), src).unwrap();
+        b
+    };
+    let scales = upload(take(4));
+    let qw = upload(take(512));
+    let kw = upload(take(512));
+    let norm = AttentionNorm {
+        q_weight: qw.as_device_ptr(),
+        k_weight: kw.as_device_ptr(),
+        eps: 1e-6,
+        rope_theta: 10_000_000.,
+    };
+    let qg = upload(take(ROWS * 4 * Q));
+    let k = upload(take(ROWS * 2 * KV));
+    let v = upload(take(ROWS * 2 * KV));
+    let prefixes = [take(prefix_rows * KV), take(prefix_rows * KV)];
+    let widen = |s: &[u8]| {
+        s.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
+            .collect::<Vec<_>>()
+    };
+    for &base in bases {
+        // The large-context fixture stores two runs. The boundary fixture
+        // stores every prefix row independently.
+        let prefix_index = |row: usize| match prefix_rows {
+            2 => usize::from(row >= base / 2),
+            n if n == base => row,
+            _ => panic!("prefix fixture has {prefix_rows} rows for base {base}"),
+        };
+        let expected = [take(ROWS * KV), take(ROWS * KV)];
+        let ideal = widen(take(ROWS * 2 * Q));
+        let flash = widen(take(ROWS * 2 * Q));
+        let xqa = widen(take(ROWS * 2 * Q));
+        let stats = |a: &[f32], b: &[f32]| {
+            let mut max = 0f32;
+            let mut sum = 0f64;
+            for (&a, &b) in a.iter().zip(b) {
+                assert!(a.is_finite() && b.is_finite());
+                let diff = (a - b).abs();
+                max = max.max(diff);
+                sum += f64::from(diff);
+            }
+            (max, sum / a.len() as f64)
+        };
+        let prefill_variation = stats(&ideal, &flash);
+        let decode_variation = stats(&ideal, &xqa);
+        let shape_variation = stats(&flash, &xqa);
+        let budget = (
+            prefill_variation
+                .0
+                .max(decode_variation.0)
+                .max(shape_variation.0),
+            prefill_variation
+                .1
+                .max(decode_variation.1)
+                .max(shape_variation.1),
+        );
+        let mut batch = Vec::new();
+        for chunks in [&[4][..], &[2, 1, 1], &[1, 1, 1, 1]] {
+            let capacity = base + ROWS;
+            let planes = prefixes.map(|prefix| {
+                let mut b = DeviceBuffer::alloc_managed(capacity * KV).unwrap();
+                let host = unsafe { b.as_host_slice_mut::<u8>() };
+                for (i, dst) in host[..base * KV].as_chunks_mut::<KV>().0.iter_mut().enumerate() {
+                    let start = prefix_index(i) * KV;
+                    dst.copy_from_slice(&prefix[start..start + KV]);
+                }
+                host[base * KV..].fill(0x7f);
+                b
+            });
+            let cache = AttentionCache {
+                key: planes[0].as_device_ptr(),
+                value: planes[1].as_device_ptr(),
+                k_scale: scales.as_device_ptr(),
+                v_scale: scales.as_device_ptr() + 2,
+                capacity: capacity as u32,
+            };
+            let out = DeviceBuffer::alloc_managed(ROWS * 2 * Q).unwrap();
+            let scratch = DeviceBuffer::alloc(Qwen35Kernels::attention_scratch_bytes(
+                *chunks.iter().max().unwrap() as u32,
+            ))
+            .unwrap();
+            let call = |row: usize, pos: usize, count: usize| unsafe {
+                kernels.full_attention(
+                    &stream,
+                    qg.as_device_ptr() + (row * 4 * Q) as u64,
+                    k.as_device_ptr() + (row * 2 * KV) as u64,
+                    v.as_device_ptr() + (row * 2 * KV) as u64,
+                    norm,
+                    cache,
+                    pos as u32,
+                    count as u32,
+                    scratch.as_device_ptr(),
+                    out.as_device_ptr() + (row * 2 * Q) as u64,
+                )
+            };
+            assert!(call(0, capacity, 1).is_err());
+            assert!(call(0, u32::MAX as usize, 2).is_err());
+            assert!(call(0, base, 0).is_err());
+            let mut row = 0;
+            for &count in chunks {
+                call(row, base + row, count).unwrap();
+                stream.synchronize().unwrap();
+                row += count;
+                for (plane, (b, reference)) in planes.iter().zip(expected).enumerate() {
+                    let host = unsafe { b.as_host_slice::<u8>() };
+                    let appended = &host[base * KV..(base + row) * KV];
+                    if let Some(i) = appended.iter().zip(reference).position(|(a, b)| a != b) {
+                        panic!(
+                            "base={base} plane={plane} appended byte {i}: {} vs {}",
+                            appended[i], reference[i]
+                        );
+                    }
+                    assert!(host[(base + row) * KV..].iter().all(|&b| b == 0x7f));
+                }
+            }
+            for (b, prefix) in planes.iter().zip(prefixes) {
+                let host = unsafe { b.as_host_slice::<u8>() };
+                for (i, token) in host[..base * KV].as_chunks::<KV>().0.iter().enumerate() {
+                    let start = prefix_index(i) * KV;
+                    assert_eq!(token, &prefix[start..start + KV]);
+                }
+            }
+            let bytes = unsafe { out.as_host_slice::<u8>() };
+            if batch.is_empty() {
+                let got = widen(bytes);
+                let error = stats(&got, &ideal);
+                let prefill_error = stats(&got, &flash);
+                let decode_error = stats(&got, &xqa);
+                println!("base={base}: max/mean vs dense {error:?}, FlashInfer {prefill_error:?}, XQA {decode_error:?}; ref envelope {budget:?}");
+                if prefix_rows == base {
+                    for row in 0..ROWS {
+                        let r = row * Q..(row + 1) * Q;
+                        let dense_error = stats(&got[r.clone()], &ideal[r.clone()]);
+                        let dense_limit = stats(&flash[r.clone()], &ideal[r.clone()]);
+                        println!("visible={} vs dense {:?}, vs XQA {:?}", base + row + 1,
+                            dense_error, stats(&got[r.clone()], &xqa[r]));
+                        assert!(dense_error.0 <= dense_limit.0 && dense_error.1 <= dense_limit.1);
+                    }
+                }
+                assert!(error.0 <= prefill_variation.0 && error.1 <= prefill_variation.1);
+                for (max, mean) in [prefill_error, decode_error] {
+                    assert!(max <= budget.0 && mean <= budget.1);
+                }
+                if base < 4 {
+                    assert_eq!(decode_error.0, 0.0, "single-tile XQA oracle");
+                }
+                if base == 0 {
+                    assert_eq!(&got[..Q], &ideal[..Q], "one visible key: exact gated V");
+                }
+                batch.extend_from_slice(bytes);
+            } else {
+                assert!(bytes == batch, "chunking changed output at base={base}");
+            }
+            if base == 131_068 && chunks.iter().all(|&count| count == chunks[0]) {
+                let count = chunks[0];
+                call(0, base, count).unwrap(); // migrate managed pages before timing
+                let ms = time(&stream, 8, || call(0, base, count).unwrap());
+                println!("base={base} rows={count}: {ms:.3} ms/append (one layer)");
+            }
+        }
+    }
+    assert!(fixture.is_empty());
+}
+
+#[test]
+#[ignore = "GB10; optionally set BARE_QWEN35_DELTA to the pinned layer fixture directory"]
+fn kbench_qwen35_delta() {
+    use std::collections::BTreeMap;
+
+    use bare_cuda::qwen35_kernels::{
+        DeltaInputs, DeltaState, DeltaWeights, ProjectionOutput, ProjectionWeights, Qwen35Kernels,
+    };
+
+    const H: usize = 48;
+    const D: usize = 128;
+    const K: usize = 16 * D;
+    const V: usize = H * D;
+    const C: usize = 2 * K + V;
+    const T: usize = 9;
+    const LENGTHS: [usize; 5] = [1, 3, 4, 5, T];
+
+    fn bf(x: f32) -> u16 {
+        let bits = x.to_bits();
+        ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+    }
+    fn widen(x: u16) -> f32 {
+        f32::from_bits(u32::from(x) << 16)
+    }
+    fn words(v: &[u16]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+    fn floats(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    // Independent scalar recurrence. Embed six distinct 5x4 matrices in the
+    // actual layout so a transposition or cyclic (instead of grouped) K-head
+    // expansion changes the answer. All other matrix entries remain zero.
+    fn tiny() -> BTreeMap<String, Vec<u8>> {
+        let mut data = BTreeMap::new();
+        let sample =
+            |i: usize, salt: usize| bf((((i * 13 + salt * 23 + i / 5) % 79) as f32 - 38.) / 51.);
+        let mut qkv = vec![0; T * C];
+        let mut history = vec![0; 3 * C];
+        let mut state = vec![0f32; V * D];
+        let mut channels = Vec::new();
+        for kh in 0..2 {
+            for d in 0..4 {
+                channels.extend([kh * D + d, K + kh * D + d]);
+            }
+        }
+        for h in 0..6 {
+            for v in 0..5 {
+                channels.push(2 * K + h * D + v);
+                for k in 0..4 {
+                    let i = (h * D + v) * D + k;
+                    state[i] = (i % 29) as f32 * 0.0012345 - 0.019;
+                }
+            }
+        }
+        for &c in &channels {
+            for r in 0..T {
+                qkv[r * C + c] = sample(r * C + c, 1);
+            }
+            for r in 0..3 {
+                history[r * C + c] = sample(r * C + c, 2);
+            }
+        }
+        let field = |n, salt| (0..n).map(|i| sample(i, salt)).collect::<Vec<_>>();
+        let conv = field(C * 4, 4);
+        let a = field(T * H, 5);
+        let b = field(T * H, 6);
+        let alog = field(H, 7);
+        let bias = field(H, 8);
+        let z = field(T * V, 9);
+        let norm = field(D, 10);
+        for (name, tensor) in [
+            ("qkv", &qkv),
+            ("a", &a),
+            ("b", &b),
+            ("alog", &alog),
+            ("bias", &bias),
+            ("z", &z),
+            ("norm", &norm),
+            ("conv", &conv),
+            ("history.0", &history),
+        ] {
+            data.insert(name.into(), words(tensor));
+        }
+        data.insert("state.0".into(), floats(&state));
+        let mut output = vec![0; T * V];
+        let f = |x| f64::from(widen(x));
+        for row in 0..T {
+            let raw = &qkv[row * C..][..C];
+            let mut filtered = vec![0.; C];
+            for &c in &channels {
+                let samples = [history[c], history[C + c], history[2 * C + c], raw[c]];
+                let x: f64 = samples
+                    .iter()
+                    .enumerate()
+                    .map(|(tap, &s)| f(bf(widen(s) * widen(conv[4 * c + tap]))))
+                    .sum();
+                filtered[c] = f(bf((x / (1. + (-x).exp())) as f32));
+            }
+            history.copy_within(C.., 0);
+            history[2 * C..].copy_from_slice(raw);
+            for h in 0..6 {
+                let head = (h / 3) * D;
+                let normalized = |offset: usize| {
+                    let x = &filtered[offset + head..][..4];
+                    let length = (1e-6 + x.iter().map(|v| v * v).sum::<f64>()).sqrt();
+                    x.iter().map(|v| v / length).collect::<Vec<_>>()
+                };
+                let q = normalized(0);
+                let k = normalized(K);
+                let dt = (f(a[row * H + h]) + f(bias[h])).exp().ln_1p();
+                let decay = (-f(alog[h]).exp() * dt).exp();
+                let beta = 1. / (1. + (-f(b[row * H + h])).exp());
+                let mut core = [0.; 5];
+                for (v, y) in core.iter_mut().enumerate() {
+                    let s = &mut state[(h * D + v) * D..][..4];
+                    let prediction = k
+                        .iter()
+                        .zip(s.iter())
+                        .map(|(k, s)| k * decay * f64::from(*s))
+                        .sum::<f64>();
+                    let correction = beta * (filtered[2 * K + h * D + v] - prediction);
+                    for (s, k) in s.iter_mut().zip(&k) {
+                        *s = (decay * f64::from(*s) + correction * k) as f32;
+                    }
+                    let dot = q.iter().zip(s).map(|(q, s)| q * f64::from(*s)).sum::<f64>();
+                    *y = f(bf((dot / (D as f64).sqrt()) as f32));
+                }
+                let rms = (core.iter().map(|v| v * v).sum::<f64>() / D as f64 + 1e-6).sqrt();
+                for (v, y) in core.iter().enumerate() {
+                    let index = row * V + h * D + v;
+                    let gate = f(z[index]);
+                    output[index] = bf((y / rms * f(norm[v]) * gate / (1. + (-gate).exp())) as f32);
+                }
+            }
+            let n = row + 1;
+            if LENGTHS.contains(&n) {
+                data.insert(format!("state.{n}"), floats(&state));
+                data.insert(format!("history.{n}"), words(&history));
+            }
+        }
+        data.insert("gated".into(), words(&output));
+        data
+    }
+
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    let run = |read: &dyn Fn(&str) -> Vec<u8>, real| {
+        let rows = if real { 65 } else { T };
+        // Check every raw file extent before exposing device addresses.
+        let upload = |name, bytes| {
+            let host = read(name);
+            assert_eq!(host.len(), bytes, "{name}");
+            let buf = DeviceBuffer::alloc(bytes).unwrap();
+            bare_cuda::copy_to_device_sync(buf.as_device_ptr(), &host).unwrap();
+            buf
+        };
+        let download = |buf: &DeviceBuffer, bytes| {
+            let mut dst = vec![0u8; bytes];
+            buf.copy_to_host(&mut dst, &stream).unwrap();
+            stream.synchronize().unwrap();
+            dst
+        };
+        let qkv = upload("qkv", rows * C * 2);
+        let z = upload("z", rows * V * 2);
+        let a = upload("a", rows * H * 2);
+        let b = upload("b", rows * H * 2);
+        let conv = upload("conv", C * 4 * 2);
+        let alog = upload("alog", H * 2);
+        let bias = upload("bias", H * 2);
+        let norm = upload("norm", D * 2);
+        let weights = DeltaWeights {
+            conv: conv.as_device_ptr(),
+            a_log: alog.as_device_ptr(),
+            dt_bias: bias.as_device_ptr(),
+            norm: norm.as_device_ptr(),
+            eps: 1e-6,
+        };
+        let scratch = DeviceBuffer::alloc(Qwen35Kernels::delta_scratch_bytes(rows as u32)).unwrap();
+        let out = DeviceBuffer::alloc(rows * V * 2).unwrap();
+        let output = read("gated");
+        assert_eq!(output.len(), rows * V * 2);
+        let call = |matrix: &DeviceBuffer, history: &DeviceBuffer, start: usize, rows: usize| {
+            let address =
+                |buf: &DeviceBuffer, stride| buf.as_device_ptr() + (start * stride * 2) as u64;
+            unsafe {
+                kernels.delta(
+                    &stream,
+                    DeltaInputs {
+                        qkv: address(&qkv, C),
+                        z: address(&z, V),
+                        a: address(&a, H),
+                        b: address(&b, H),
+                    },
+                    weights,
+                    DeltaState {
+                        matrix: matrix.as_device_ptr(),
+                        history: history.as_device_ptr(),
+                    },
+                    rows as u32,
+                    scratch.as_device_ptr(),
+                    address(&out, V),
+                )
+            }
+        };
+        let seeded = || (upload("state.0", V * D * 4), upload("history.0", 3 * C * 2));
+        let poison = vec![0xff; out.len_bytes()];
+        for n in LENGTHS.into_iter().chain(real.then_some(rows)) {
+            let expected_matrix = read(&format!("state.{n}"));
+            let expected_history = read(&format!("history.{n}"));
+            assert_eq!(expected_matrix.len(), V * D * 4);
+            let mut baseline = None;
+            for split in 0..=n {
+                let (matrix, history) = seeded();
+                bare_cuda::copy_to_device_sync(out.as_device_ptr(), &poison).unwrap();
+                // 0 = one chunk; n = all single-token decode; otherwise every binary split.
+                if split == n {
+                    for r in 0..n {
+                        call(&matrix, &history, r, 1).unwrap();
+                    }
+                } else {
+                    if split != 0 {
+                        call(&matrix, &history, 0, split).unwrap();
+                    }
+                    call(&matrix, &history, split, n - split).unwrap();
+                }
+                let y = download(&out, n * V * 2);
+                let s = download(&matrix, V * D * 4);
+                let hist = download(&history, 3 * C * 2);
+                assert!(hist == expected_history, "history length={n} split={split}");
+                if let Some((first_y, first_s)) = &baseline {
+                    assert!(
+                        &y == first_y && &s == first_s,
+                        "split-dependent result {n}/{split}"
+                    );
+                } else {
+                    for (i, (x, r)) in y
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(output.as_chunks::<2>().0)
+                        .enumerate()
+                    {
+                        let got = widen(u16::from_le_bytes(*x));
+                        let expected = widen(u16::from_le_bytes(*r));
+                        assert_eq!(got, expected, "gated output {i} length={n}");
+                    }
+                    let mut max_error = 0f32;
+                    for (x, r) in s
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(expected_matrix.as_chunks::<4>().0)
+                    {
+                        let diff = (f32::from_le_bytes(*x) - f32::from_le_bytes(*r)).abs();
+                        assert!(diff <= 2e-6, "matrix diff {diff} length {n}");
+                        max_error = max_error.max(diff);
+                    }
+                    println!("real={real} n={n}: max state error {max_error:e}");
+                    if real {
+                        assert!(s == expected_matrix, "vLLM FP32 matrix length={n}");
+                        assert!(y == output[..n * V * 2], "vLLM BF16 gated length={n}");
+                    }
+                    baseline = Some((y, s));
+                }
+            }
+        }
+        if real {
+            let w = upload("out_w", 5120 * V);
+            let scale = upload("out_scale", 5120 * 2);
+            let projection = ProjectionWeights::Fp8 {
+                weight: w.as_device_ptr(),
+                channel_scale: scale.as_device_ptr(),
+            };
+            let projected = DeviceBuffer::alloc(rows * 5120 * 2).unwrap();
+            assert!(scratch.len_bytes() >= projection.scratch_bytes(rows as u32, V as u32));
+            unsafe {
+                kernels
+                    .project(
+                        &stream,
+                        out.as_device_ptr(),
+                        projection,
+                        rows as u32,
+                        V as u32,
+                        5120,
+                        scratch.as_device_ptr(),
+                        ProjectionOutput::Bf16(projected.as_device_ptr()),
+                    )
+                    .unwrap();
+            }
+            assert!(
+                download(&projected, projected.len_bytes()) == read("projected"),
+                "out_proj"
+            );
+        }
+        let (mut matrix, mut history) = seeded();
+        assert!(call(&matrix, &history, 0, 0).is_err());
+        call(&matrix, &history, 0, 4).unwrap(); // A
+        let collect_b = |matrix: &DeviceBuffer, history: &DeviceBuffer, poison: u16| {
+            // Distinct BF16 NaN sentinels detect skipped stores even if the same
+            // lanes are skipped on fresh and reset. Only overwrite B's five rows.
+            stream.synchronize().unwrap();
+            let b_start = out.as_device_ptr() + (4 * V * 2) as u64;
+            bare_cuda::copy_to_device_sync(b_start, &poison.to_le_bytes().repeat(5 * V)).unwrap();
+            call(matrix, history, 4, 5).unwrap();
+            let b = download(&out, T * V * 2)[4 * V * 2..].to_vec();
+            assert!(b.as_chunks::<2>().0.iter().all(|w| *w != poison.to_le_bytes()), "unwritten B output");
+            (
+                b,
+                download(matrix, V * D * 4),
+                download(history, 3 * C * 2),
+            )
+        };
+        let continued = collect_b(&matrix, &history, 0x7fc1);
+        let (mut fresh_m, mut fresh_h) = (
+            DeviceBuffer::alloc(V * D * 4).unwrap(),
+            DeviceBuffer::alloc(3 * C * 2).unwrap(),
+        );
+        fresh_m.memset_zero(&stream).unwrap();
+        fresh_h.memset_zero(&stream).unwrap();
+        let fresh = collect_b(&fresh_m, &fresh_h, 0x7fc2);
+        assert!(continued.0 != fresh.0, "nonzero state must affect prompt B");
+        matrix.memset_zero(&stream).unwrap();
+        history.memset_zero(&stream).unwrap();
+        assert!(collect_b(&matrix, &history, 0x7fc3) == fresh, "reset vs fresh");
+        for n in [1, rows] {
+            let ms = time(&stream, 20, || call(&matrix, &history, 0, n).unwrap());
+            println!("real={real}: {ms:.4} ms / {n}-row chunk");
+        }
+    };
+    let synthetic = tiny();
+    run(&|key| synthetic[key].clone(), false);
+    if let Some(dir) = std::env::var_os("BARE_QWEN35_DELTA") {
+        run(
+            &|name| std::fs::read(std::path::Path::new(&dir).join(name)).unwrap(),
+            true,
+        );
+    }
+}
