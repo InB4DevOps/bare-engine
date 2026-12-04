@@ -668,6 +668,21 @@ impl<'a> Chunk<'a> {
     }
     fn mlp(&self, w: &Projections<impl DeviceWeights>) -> Result<(), CudaError> {
         let gate = self.operands;
+        let fused = unsafe {
+            self.e.kernels.try_nvfp4_gate_up(
+                &self.e.stream,
+                self.normed,
+                w.gate.device(self.e),
+                w.up.device(self.e),
+                w.reuse_gate_input,
+                self.rows,
+                self.scratch,
+                gate,
+            )?
+        };
+        if fused {
+            return self.project(Some(gate), &w.down, INTERMEDIATE, HIDDEN, self.branch);
+        }
         let up = gate + self.bf16_bytes(INTERMEDIATE);
         self.project(Some(self.normed), &w.gate, HIDDEN, INTERMEDIATE, gate)?;
         self.project(

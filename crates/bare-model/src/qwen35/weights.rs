@@ -233,6 +233,129 @@ fn nvfp4_mlp_tiles_match_row_major() {
 }
 
 #[test]
+#[ignore = "requires GB10 for fused NVFP4 gate/up projection comparison"]
+fn fused_gate_up_matches_separate_projections() {
+    use bare_cuda::qwen35_kernels::{ProjectionOutput, ProjectionWeights, Qwen35Kernels};
+    use bare_cuda::{
+        copy_from_device_sync, copy_to_device_sync, CudaContext, CudaDevice, CudaStream,
+        DeviceBuffer,
+    };
+
+    fn upload(src: &[u8]) -> DeviceBuffer {
+        let b = DeviceBuffer::alloc(src.len()).unwrap();
+        copy_to_device_sync(b.as_device_ptr(), src).unwrap();
+        b
+    }
+
+    const K: u32 = 5120;
+    const N: u32 = 17408;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    let x = upload(
+        &(0..64 * K)
+            .flat_map(|i| {
+                let value = ((i * 17 + i / K) % 97) as f32 - 48.;
+                ((value.to_bits() >> 16) as u16).to_le_bytes()
+            })
+            .collect::<Vec<_>>(),
+    );
+    let input_global = upload(&1.5f32.to_le_bytes());
+    let matrix = |seed: u32, divisor: f32| {
+        let data = |i: u32| ((i ^ seed).wrapping_mul(0x7feb352d) >> 21) as u8;
+        // Generate directly in the engine's packed layout, with different gate/up tiles.
+        (
+            upload(&(0..K * N / 2).map(data).collect::<Vec<_>>()),
+            upload(
+                &(0..K * N / 16)
+                    .map(|i| 0x20 + (data(i) & 15))
+                    .collect::<Vec<_>>(),
+            ),
+            upload(&divisor.to_le_bytes()),
+        )
+    };
+    let gate = matrix(83, 2.25);
+    let up = matrix(171, 1.75);
+    let descriptor = |w: &(DeviceBuffer, DeviceBuffer, DeviceBuffer)| ProjectionWeights::Nvfp4 {
+        packed: w.0.as_device_ptr(),
+        block_scale: w.1.as_device_ptr(),
+        input_global_scale: input_global.as_device_ptr(),
+        weight_global_scale: w.2.as_device_ptr(),
+    };
+    let gate = descriptor(&gate);
+    let up = descriptor(&up);
+    let scratch = DeviceBuffer::alloc(gate.scratch_bytes(64, K)).unwrap();
+    for rows in [7, 8, 63, 64] {
+        let len = (rows * N * 2) as usize;
+        let reference = DeviceBuffer::alloc(len).unwrap();
+        let product = DeviceBuffer::alloc(len).unwrap();
+        let result = upload(&vec![0xff; len]);
+        let run = |g, u, reuse| unsafe {
+            kernels
+                .try_nvfp4_gate_up(
+                    &stream,
+                    x.as_device_ptr(),
+                    g,
+                    u,
+                    reuse,
+                    rows,
+                    scratch.as_device_ptr(),
+                    result.as_device_ptr(),
+                )
+                .unwrap()
+        };
+        assert!(!run(gate, up, false));
+        assert!(!run(
+            ProjectionWeights::Fp8 {
+                weight: 0,
+                channel_scale: 0
+            },
+            up,
+            true
+        ));
+        if !run(gate, up, true) {
+            assert!(matches!(rows, 7 | 63));
+            continue;
+        }
+        assert!(matches!(rows, 8 | 64));
+        unsafe {
+            for (w, out) in [(gate, &reference), (up, &product)] {
+                kernels
+                    .project_target_tiled_scales(
+                        &stream,
+                        Some(x.as_device_ptr()),
+                        w,
+                        rows,
+                        K,
+                        N,
+                        scratch.as_device_ptr(),
+                        ProjectionOutput::Bf16(out.as_device_ptr()),
+                    )
+                    .unwrap();
+            }
+            kernels
+                .swiglu(
+                    &stream,
+                    reference.as_device_ptr(),
+                    product.as_device_ptr(),
+                    rows * N,
+                )
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let mut a = vec![0; len];
+        let mut b = vec![0; len];
+        copy_from_device_sync(&mut a, reference.as_device_ptr()).unwrap();
+        copy_from_device_sync(&mut b, result.as_device_ptr()).unwrap();
+        assert_eq!(
+            a.iter().zip(b).position(|(a, b)| *a != b),
+            None,
+            "{rows} rows"
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires CUDA for the projection upload"]
 fn projection_upload_respects_offset_and_final_short_slab() {
     use bare_cuda::{

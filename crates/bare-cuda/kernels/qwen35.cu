@@ -333,6 +333,60 @@ extern "C" __global__ void qwen35_project_nvfp4_mlp(
         nvfp4_mlp_tile<17408, 5120, 8, 1, 4, 4>(aq, w, as, ws, out, input_global, weight_global);
 }
 
+__device__ __forceinline__ __nv_bfloat16 swiglu_product(__nv_bfloat16 gate, __nv_bfloat16 up) {
+    float x = float(gate);
+    return __float2bfloat16_rn(x / (1.f + expf(-x))) * up;
+}
+
+__device__ __forceinline__ uint32_t stripe_word(uint4 v, int j) {
+    return j == 0 ? v.x : j == 1 ? v.y : j == 2 ? v.z : v.w;
+}
+
+// Each lane's two accumulators consume the same activation fragment and scale.
+// As in nvfp4_mlp_tile, a uint4 scale load covers four K=64 MMA steps.
+extern "C" __global__ void qwen35_nvfp4_gate_up(
+    const uint32_t *aq, const uint4 *activation_scales,
+    const uint4 *gate, const uint4 *up, const uint4 *gate_scales, const uint4 *up_scales,
+    const float *input_global, const float *gate_global, const float *up_global,
+    uint32_t rows, __nv_bfloat16 *out) {
+    constexpr int k = 5120, n = 17408;
+    const int lane = threadIdx.x % 32, group = lane / 4, sub = lane % 4;
+    const int row = blockIdx.x * 16 + group, row1 = min(row + 8, int(rows) - 1);
+    const int channel = (blockIdx.y * blockDim.x / 32 + threadIdx.x / 32) * 8;
+    const int tile = channel / 512 * 512, within = channel % 512;
+    const int weight_base = tile * (k / 32) + (within * 4 + lane) * 2;
+    const int scale_base = tile * (k / 256) + within + group;
+    float gate_acc[4] = {}, up_acc[4] = {};
+#pragma unroll 2
+    for (int stripe = 0; stripe < k / 256; ++stripe) {
+        const int wi = weight_base + stripe * 4096, si = scale_base + stripe * 512;
+        const uint4 gate_words[2] = {gate[wi], gate[wi + 1]};
+        const uint4 up_words[2] = {up[wi], up[wi + 1]};
+        const uint4 gs = gate_scales[si], us = up_scales[si];
+        const uint4 as = activation_scales[((sub & 1) ? row1 : row) * (k / 256) + stripe];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int word = stripe * 32 + j * 8 + sub;
+            const uint32_t a[4] = {aq[row * (k / 8) + word], aq[row1 * (k / 8) + word],
+                                   aq[row * (k / 8) + word + 4], aq[row1 * (k / 8) + word + 4]};
+            const uint4 g = gate_words[j / 2], u = up_words[j / 2];
+            nq_mma_nvfp4(gate_acc, a, (j & 1) ? g.z : g.x, (j & 1) ? g.w : g.y,
+                         stripe_word(as, j), stripe_word(gs, j));
+            nq_mma_nvfp4(up_acc, a, (j & 1) ? u.z : u.x, (j & 1) ? u.w : u.y,
+                         stripe_word(as, j), stripe_word(us, j));
+        }
+    }
+    const float gate_alpha = (1.f / *input_global) * (1.f / *gate_global);
+    const float up_alpha = (1.f / *input_global) * (1.f / *up_global);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int r = row + (j / 2) * 8;
+        if (r < rows) out[r * n + channel + sub * 2 + j % 2] =
+            swiglu_product(__float2bfloat16_rn(gate_acc[j] * gate_alpha),
+                           __float2bfloat16_rn(up_acc[j] * up_alpha));
+    }
+}
+
 __device__ __forceinline__ float warp_sum(float x) {
     for (int d = 16; d; d >>= 1) x += __shfl_xor_sync(0xffffffff, x, d);
     return x;
@@ -879,10 +933,7 @@ extern "C" __global__ void qwen35_hidden_norm_vector(__nv_bfloat16 *residual, co
 
 extern "C" __global__ void qwen35_swiglu(__nv_bfloat16 *gate, const __nv_bfloat16 *up, unsigned n) {
     size_t i = row_offset(blockIdx.x, blockDim.x) + threadIdx.x;
-    if (i < n) {
-        float x = float(gate[i]);
-        gate[i] = __float2bfloat16_rn(x / (1.f + expf(-x))) * up[i];
-    }
+    if (i < n) gate[i] = swiglu_product(gate[i], up[i]);
 }
 
 // Two unquantized 48x5120 projections feed each recurrence. Use the same

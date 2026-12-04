@@ -122,6 +122,7 @@ pub struct Qwen35Kernels {
     wide: ProjectionFunctions,
     wide_tiled_scales: ProjectionFunctions,
     nvfp4_mlp: CUfunction,
+    nvfp4_gate_up: CUfunction,
     quant_fp8_vector: CUfunction,
     quant_nvfp4: CUfunction,
     prepare_qkv: CUfunction,
@@ -204,6 +205,7 @@ impl Qwen35Kernels {
                 nvfp4: get("qwen35_project_nvfp4_tiled_scales")?,
             },
             nvfp4_mlp: get("qwen35_project_nvfp4_mlp")?,
+            nvfp4_gate_up: get("qwen35_nvfp4_gate_up")?,
             paired: ProjectionFunctions {
                 fp8: get("qwen35_project_fp8_paired")?,
                 nvfp4: get("qwen35_project_nvfp4_paired")?,
@@ -315,6 +317,69 @@ impl Qwen35Kernels {
             stream,
             args![gate, up, n],
         )
+    }
+
+    /// Try the shared-input NVFP4 MLP. Returns false without launching if ineligible.
+    /// # Safety
+    /// Input is BF16 `[rows,5120]`; output is BF16 `[rows,17408]`. For eligible
+    /// calls both matrices and scales must use the target gate/up tile layout.
+    /// `reuse_input` requires equal positive input divisors, even if stored at
+    /// different addresses. Scratch must hold `gate.scratch_bytes(rows,5120)`.
+    /// Writable regions must be disjoint from all others; order and retain all
+    /// regions on `stream` until completion.
+    pub unsafe fn try_nvfp4_gate_up(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        gate: ProjectionWeights,
+        up: ProjectionWeights,
+        reuse_input: bool,
+        rows: u32,
+        scratch: u64,
+        out: u64,
+    ) -> Result<bool, CudaError> {
+        let warps: u32 = match rows {
+            64 => 4,
+            8 => 8,
+            _ => return Ok(false),
+        };
+        let (
+            ProjectionWeights::Nvfp4 {
+                packed: g,
+                block_scale: gs,
+                input_global_scale: ig,
+                weight_global_scale: gg,
+            },
+            ProjectionWeights::Nvfp4 {
+                packed: u,
+                block_scale: us,
+                weight_global_scale: ug,
+                ..
+            },
+        ) = (gate, up)
+        else {
+            return Ok(false);
+        };
+        if !reuse_input || !(scratch | g | gs | u | us).is_multiple_of(16) {
+            return Ok(false);
+        }
+        let k = 5120u32;
+        let scales = scratch + u64::from(rows * (k / 2));
+        launch(
+            self.quant_nvfp4,
+            (rows, (k / 16).div_ceil(128)),
+            128,
+            stream,
+            args![x, scratch, scales, k, ig],
+        )?;
+        launch(
+            self.nvfp4_gate_up,
+            (rows.div_ceil(16), 17408 / (8 * warps)),
+            32 * warps,
+            stream,
+            args![scratch, scales, g, u, gs, us, ig, gg, ug, rows, out],
+        )?;
+        Ok(true)
     }
 
     /// Quantize BF16 `[rows,k]` then project to `[rows,n]`. Asynchronous,
@@ -598,7 +663,8 @@ impl Qwen35Kernels {
                 // Tails, wider outputs and 4-byte-only scratch retain the general path.
                 let general = (functions.nvfp4, grid, 128);
                 let (kernel, grid, threads) = if std::ptr::eq(functions, &self.wide_tiled_scales)
-                    && wide == 0 && scales.is_multiple_of(16)
+                    && wide == 0
+                    && scales.is_multiple_of(16)
                 {
                     match (rows, k, n) {
                         (64, 5120, 17408) => (self.nvfp4_mlp, (2, n / 32), 128),
