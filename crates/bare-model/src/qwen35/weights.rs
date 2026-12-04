@@ -21,6 +21,64 @@ pub struct BoundTensor<'a> {
     pub shard: usize,
     /// Byte offset in a single packed device arena, aligned for GPU kernels.
     pub offset: u64,
+    /// Byte width of a projection matrix row, if this matrix needs repacking.
+    pub(super) projection_row_bytes: Option<usize>,
+}
+
+fn interleave_tiles(src: &[u8], row_bytes: usize, dst: &mut [u8]) {
+    // Each warp consumes a 16-byte stripe from each of eight output rows.
+    // Store these 128 bytes together; the values within each stripe are unchanged.
+    let tile_bytes = 8 * row_bytes;
+    for (rows, tile) in src
+        .chunks_exact(tile_bytes)
+        .zip(dst.chunks_exact_mut(tile_bytes))
+    {
+        for (stripe, block) in tile.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+            for (row, fragment) in block.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                let at = row * row_bytes + stripe * 16;
+                fragment.copy_from_slice(&rows[at..at + 16]);
+            }
+        }
+    }
+}
+
+impl BoundTensor<'_> {
+    pub(super) fn upload(&self, base: u64, staging: &mut Vec<u8>) -> Result<(), String> {
+        let dst = base + self.offset;
+        let copy = |dst, bytes: &[u8]| {
+            bare_cuda::copy_to_device_sync(dst, bytes)
+                .map_err(|e| format!("uploading {}: {e}", self.view.meta.name))
+        };
+        let Some(row_bytes) = self.projection_row_bytes else {
+            return copy(dst, self.view.data);
+        };
+        // Reuse a bounded host slab. Every matrix and slab ends at a tile
+        // boundary, including the last (possibly shorter) slab.
+        let slab_bytes = (256 * row_bytes).min(self.view.data.len());
+        staging.resize(slab_bytes, 0);
+        for (index, slab) in self.view.data.chunks(slab_bytes).enumerate() {
+            let bytes = &mut staging[..slab.len()];
+            interleave_tiles(slab, row_bytes, bytes);
+            copy(dst + (index * slab_bytes) as u64, bytes)?;
+        }
+        Ok(())
+    }
+}
+#[test]
+fn projection_layout_preserves_fragment_bytes_across_tiles_and_slabs() {
+    let source: Vec<_> = (0..24 * 48).map(|i| (i % 251) as u8).collect();
+    let mut result = Vec::new();
+    for slab in source.chunks(16 * 48) {
+        let mut dest = vec![0; slab.len()];
+        interleave_tiles(slab, 48, &mut dest);
+        result.extend(dest);
+    }
+    for row in 0..24 {
+        for col in 0..48 {
+            let offset = row / 8 * 384 + col / 16 * 128 + row % 8 * 16 + col % 16;
+            assert_eq!(result[offset], source[row * 48 + col]);
+        }
+    }
 }
 
 pub struct Fp8 {
@@ -124,6 +182,7 @@ impl Binder<'_> {
             view,
             shard,
             offset: self.arena,
+            projection_row_bytes: None,
         });
         self.payload = self
             .payload
@@ -156,14 +215,36 @@ impl Binder<'_> {
 
     fn fp8(&mut self, p: &str, rows: usize, cols: usize) -> Result<Fp8, String> {
         Ok(Fp8 {
-            weight: self.tensor(&format!("{p}.weight"), DType::F8E4M3, &[rows, cols])?,
+            weight: self.projection_matrix(&format!("{p}.weight"), DType::F8E4M3, rows, cols)?,
             channel_scale: self.tensor(&format!("{p}.weight_scale"), DType::BF16, &[rows, 1])?,
         })
     }
 
+    fn projection_matrix(
+        &mut self,
+        name: &str,
+        dtype: DType,
+        rows: usize,
+        row_bytes: usize,
+    ) -> Result<TensorId, String> {
+        if rows == 0 || !rows.is_multiple_of(8) || row_bytes == 0 || !row_bytes.is_multiple_of(16) {
+            return Err(format!(
+                "{name}: invalid eight-row projection tile for {rows} rows of {row_bytes} bytes"
+            ));
+        }
+        let id = self.tensor(name, dtype, &[rows, row_bytes])?;
+        self.tensors[id.index].projection_row_bytes = Some(row_bytes);
+        Ok(id)
+    }
+
     fn packed(&mut self, p: &str, rows: usize, cols: usize) -> Result<Nvfp4, String> {
         Ok(Nvfp4 {
-            packed: self.tensor(&format!("{p}.weight_packed"), DType::U8, &[rows, cols / 2])?,
+            packed: self.projection_matrix(
+                &format!("{p}.weight_packed"),
+                DType::U8,
+                rows,
+                cols / 2,
+            )?,
             block_scale: self.tensor(
                 &format!("{p}.weight_scale"),
                 DType::F8E4M3,

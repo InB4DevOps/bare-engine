@@ -5,7 +5,8 @@ use std::ffi::c_void;
 
 const CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen35.cubin"));
 
-/// Device addresses in the serialized, row-major `[out, in]` layout.
+/// Device addresses for a projection. `project` expects row-major weights;
+/// `project_interleaved` expects the same matrix reordered in eight-row tiles.
 #[derive(Clone, Copy)]
 pub enum ProjectionWeights {
     Fp8 {
@@ -103,8 +104,10 @@ pub struct Qwen35Kernels {
     _module: CudaModule,
     quant_fp8: CUfunction,
     project_fp8: CUfunction,
+    project_fp8_interleaved: CUfunction,
     quant_nvfp4: CUfunction,
     project_nvfp4: CUfunction,
+    project_nvfp4_interleaved: CUfunction,
     prepare_qkv: CUfunction,
     attend: CUfunction,
     merge_gate: CUfunction,
@@ -161,8 +164,10 @@ impl Qwen35Kernels {
         Ok(Self {
             quant_fp8: get("qwen35_quant_fp8")?,
             project_fp8: get("qwen35_project_fp8")?,
+            project_fp8_interleaved: get("qwen35_project_fp8_interleaved")?,
             quant_nvfp4: get("qwen35_quant_nvfp4")?,
             project_nvfp4: get("qwen35_project_nvfp4")?,
+            project_nvfp4_interleaved: get("qwen35_project_nvfp4_interleaved")?,
             prepare_qkv: get("qwen35_prepare_qkv")?,
             attend: get("qwen35_attend")?,
             merge_gate: get("qwen35_merge_gate")?,
@@ -264,6 +269,45 @@ impl Qwen35Kernels {
         scratch: u64,
         output: ProjectionOutput,
     ) -> Result<(), CudaError> {
+        unsafe { self.project_layout(stream, x, weights, rows, k, n, scratch, output, false) }
+    }
+
+    /// Like `project`, with the weight matrix reordered in groups of eight
+    /// output rows, then by 16-byte stripe, then row within the group.
+    /// # Safety
+    /// As for `project`, but only `weight`/`packed` uses this layout. All
+    /// scale buffers retain their original layout.
+    pub unsafe fn project_interleaved(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        weights: ProjectionWeights,
+        rows: u32,
+        k: u32,
+        n: u32,
+        scratch: u64,
+        output: ProjectionOutput,
+    ) -> Result<(), CudaError> {
+        if !n.is_multiple_of(8) {
+            return Err(CudaError { code:1, name:"INVALID_SHAPE".into(),
+                message:format!("interleaved projection requires complete eight-row tiles, got {n} output channels"),
+                op:"qwen35 projection" });
+        }
+        unsafe { self.project_layout(stream, x, weights, rows, k, n, scratch, output, true) }
+    }
+
+    unsafe fn project_layout(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        weights: ProjectionWeights,
+        rows: u32,
+        k: u32,
+        n: u32,
+        scratch: u64,
+        output: ProjectionOutput,
+        interleaved: bool,
+    ) -> Result<(), CudaError> {
         let (out, wide) = match output {
             ProjectionOutput::Bf16(p) => (p, 0i32),
             ProjectionOutput::LogitsF32(p) => (p, 1i32),
@@ -299,7 +343,11 @@ impl Qwen35Kernels {
                     args![x, scratch, scales, k],
                 )?;
                 launch(
-                    self.project_fp8,
+                    if interleaved {
+                        self.project_fp8_interleaved
+                    } else {
+                        self.project_fp8
+                    },
                     grid,
                     128,
                     stream,
@@ -331,7 +379,11 @@ impl Qwen35Kernels {
                     args![x, scratch, scales, k, input_global_scale],
                 )?;
                 launch(
-                    self.project_nvfp4,
+                    if interleaved {
+                        self.project_nvfp4_interleaved
+                    } else {
+                        self.project_nvfp4
+                    },
                     grid,
                     128,
                     stream,

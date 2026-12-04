@@ -2438,7 +2438,7 @@ fn kbench_qwen35_projection() {
     let _ctx = CudaContext::primary(&dev).unwrap();
     let stream = CudaStream::new().unwrap();
     let kernels = Qwen35Kernels::load().unwrap();
-    let check = |label: &str, mut data: &[u8], packed: bool, logits: bool, swap: bool| {
+    let check = |label: &str, mut data: &[u8], packed: bool, logits: bool, swap: bool, interleaved: bool| {
         let [m, n, k] = std::array::from_fn(|_| {
             u32::from_le_bytes(data.split_off(..4).unwrap().try_into().unwrap()) as usize
         });
@@ -2448,7 +2448,18 @@ fn kbench_qwen35_projection() {
         let x = upload(input);
         let row_bytes = if packed { k / 2 } else { k };
         let weight_bytes = data.split_off(..n * row_bytes).unwrap();
-        let w = if swap {
+        let w = if interleaved {
+            assert!(n.is_multiple_of(8) && row_bytes.is_multiple_of(16));
+            let mut tiled = Vec::with_capacity(weight_bytes.len());
+            for tile in weight_bytes.chunks_exact(8 * row_bytes) {
+                for col in (0..row_bytes).step_by(16) {
+                    for row in tile.chunks_exact(row_bytes) {
+                        tiled.extend_from_slice(&row[col..col + 16]);
+                    }
+                }
+            }
+            upload(&tiled)
+        } else if swap {
             upload(&weight_bytes.iter().map(|b| b.rotate_left(4)).collect::<Vec<_>>())
         } else {
             upload(weight_bytes)
@@ -2480,7 +2491,8 @@ fn kbench_qwen35_projection() {
                 ProjectionOutput::Bf16(out_ptr)
             };
             unsafe {
-                kernels.project(&stream, x.as_device_ptr(), weights, rows as u32, k as u32,
+                let project = if interleaved { Qwen35Kernels::project_interleaved } else { Qwen35Kernels::project };
+                project(&kernels, &stream, x.as_device_ptr(), weights, rows as u32, k as u32,
                                 n as u32, scratch.as_device_ptr() + GUARD as u64, output).unwrap();
             }
             stream.synchronize().unwrap();
@@ -2503,7 +2515,7 @@ fn kbench_qwen35_projection() {
         // A caller can select its chunk independently of context. CUDA grid.y's
         // 65535-block limit must not be a token limit. Reuse the oracle's
         // first token/channel and check every row, including the final tile.
-        if label == "NVFP4" {
+        if label == "NVFP4" && !interleaved {
             let rows = 65_537;
             let x = upload(&input[..k * 2].repeat(rows));
             let scratch = guarded(weights.scratch_bytes(rows as u32, k as u32));
@@ -2520,16 +2532,20 @@ fn kbench_qwen35_projection() {
     };
     let nvfp4 = include_bytes!("fixtures/qwen35/nvfp4.bin");
     let fp8 = include_bytes!("fixtures/qwen35/fp8.bin");
-    check("NVFP4", nvfp4, true, false, false);
-    check("NVFP4 swapped nibbles (negative control)", nvfp4, true, false, true);
-    check("FP8", fp8, false, false, false);
-    check("FP8 logits", fp8, false, true, false);
+    for interleaved in [false, true] {
+        check("NVFP4", nvfp4, true, false, false, interleaved);
+        check("FP8", fp8, false, false, false, interleaved);
+        check("FP8 logits", fp8, false, true, false, interleaved);
+    }
+    check("NVFP4 swapped nibbles (negative control)", nvfp4, true, false, true, false);
     if let Some(dir) = std::env::var_os("BARE_QWEN35_PROJECTIONS") {
         for (name, packed, logits) in [
             ("lower-mlp", true, false), ("upper-mlp", false, false), ("lm-head", false, true)
         ] {
             let bytes = std::fs::read(std::path::Path::new(&dir).join(format!("{name}.bin"))).unwrap();
-            check(name, &bytes, packed, logits, false);
+            for interleaved in [false, true] {
+                check(name, &bytes, packed, logits, false, interleaved);
+            }
         }
     }
 }

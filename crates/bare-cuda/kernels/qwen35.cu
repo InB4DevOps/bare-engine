@@ -61,7 +61,7 @@ extern "C" __global__ void qwen35_quant_nvfp4(
 // Each lane owns four matrix elements of a 16x8 output tile. Both native
 // instructions consume 32 packed bytes of each A/B row per K step (four
 // lane groups reading four bytes at a time in each 16-byte half).
-template<bool NVFP4>
+template<bool NVFP4, bool Interleaved = false>
 __device__ void projection(
     const uint32_t* aq, const uint32_t* w, const void* as, const void* ws,
     const float* input_global, const float* weight_global,
@@ -77,22 +77,27 @@ __device__ void projection(
     uint32_t words = k / (NVFP4 ? 8 : 4);
     const uint32_t* a0 = aq + (size_t)row0 * words + sub;
     const uint32_t* a1 = aq + (size_t)row1 * words + sub;
-    const uint32_t* b = w + (size_t)col * words + sub;
+    // Interleaved matrices contain successive 128-byte stripes of eight rows.
+    // Every lane reads one consecutive word; scales still use logical rows.
+    const uint32_t* b = Interleaved ? w + (size_t)n0 * words + lane
+                                    : w + (size_t)col * words + sub;
     float acc[4] = {};
     for (uint32_t j = 0; j < words; j += 8) {
+        constexpr unsigned stride_b = Interleaved ? 8 : 1;
+        uint32_t b0 = b[j * stride_b], b1 = b[(j + 4) * stride_b];
         uint32_t a[4] = {a0[j], a1[j], a0[j+4], a1[j+4]};
         if constexpr (NVFP4) {
             uint32_t ar = (sub & 1) ? row1 : row0;
             size_t stride = k / 64;  // four consecutive scale bytes per MMA
             uint32_t sa = static_cast<const uint32_t*>(as)[ar * stride + j / 8];
             uint32_t sb = static_cast<const uint32_t*>(ws)[col * stride + j / 8];
-            nq_mma_nvfp4(acc, a, b[j], b[j+4], sa, sb);
+            nq_mma_nvfp4(acc, a, b0, b1, sa, sb);
         } else {
             asm volatile(
                 "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                 : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[j]), "r"(b[j+4]));
+                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
         }
     }
     float alpha = 1.f;
@@ -129,6 +134,21 @@ extern "C" __global__ void qwen35_project_nvfp4(
     const float* input_global, const float* weight_global
 ) {
     projection<true>(aq, w, as, ws, input_global, weight_global, m, k, n, out, wide);
+}
+
+extern "C" __global__ void qwen35_project_fp8_interleaved(
+    const uint32_t* aq, const uint32_t* w, const float* as, const __nv_bfloat16* ws,
+    uint32_t m, uint32_t k, uint32_t n, void* out, int wide
+) {
+    projection<false, true>(aq, w, as, ws, nullptr, nullptr, m, k, n, out, wide);
+}
+
+extern "C" __global__ void qwen35_project_nvfp4_interleaved(
+    const uint32_t* aq, const uint32_t* w, const uint8_t* as, const uint8_t* ws,
+    uint32_t m, uint32_t k, uint32_t n, void* out, int wide,
+    const float* input_global, const float* weight_global
+) {
+    projection<true, true>(aq, w, as, ws, input_global, weight_global, m, k, n, out, wide);
 }
 
 __device__ __forceinline__ float warp_sum(float x) {

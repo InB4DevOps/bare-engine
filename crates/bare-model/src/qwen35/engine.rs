@@ -110,9 +110,11 @@ impl Qwen35Engine {
         ctx.set_current().map_err(cuda)?;
         let alloc = |n: u64| DeviceBuffer::alloc(n as usize).map_err(cuda);
         let arena = alloc(plan.weight_arena_bytes)?;
-        for entry in binding.tensors() {
-            copy_to_device_sync(arena.as_device_ptr() + entry.offset, entry.view.data)
-                .map_err(cuda)?;
+        {
+            let mut staging = Vec::new();
+            for entry in binding.tensors() {
+                entry.upload(arena.as_device_ptr(), &mut staging)?;
+            }
         }
         let weights = binding.into_weights();
         drop(archive);
@@ -431,7 +433,7 @@ impl<'a> Chunk<'a> {
         out: u64,
     ) -> Result<(), CudaError> {
         unsafe {
-            self.e.kernels.project(
+            self.e.kernels.project_interleaved(
                 &self.e.stream,
                 x,
                 w.device(self.e),
@@ -578,7 +580,7 @@ impl<'a> Chunk<'a> {
     fn logits_from(&self, hidden: u64, out: u64) -> Result<(), CudaError> {
         let e = self.e;
         unsafe {
-            e.kernels.project(
+            e.kernels.project_interleaved(
                 &e.stream,
                 hidden,
                 e.weights.lm_head.device(e),
