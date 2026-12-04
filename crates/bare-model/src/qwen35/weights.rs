@@ -53,20 +53,29 @@ fn interleave_tiles(
 }
 
 impl BoundTensor<'_> {
-    pub(super) fn upload(&self, base: u64, staging: &mut Vec<u8>) -> Result<(), String> {
+    fn staging_bytes(&self) -> usize {
+        self.upload_tile.map_or(0, |(tile_rows, _)| {
+            (tile_rows.max(256) * self.view.meta.shape[1]).min(self.view.data.len())
+        })
+    }
+
+    pub(super) fn upload(&self, base: u64, staging: &mut [u8]) -> Result<(), String> {
         let dst = base + self.offset;
         let copy = |dst, bytes: &[u8]| {
             bare_cuda::copy_to_device_sync(dst, bytes)
                 .map_err(|e| format!("uploading {}: {e}", self.view.meta.name))
         };
         let Some((tile_rows, stripe_bytes)) = self.upload_tile else {
-            return copy(dst, self.view.data);
+            const COPY_BYTES: usize = 4 << 20;
+            for (index, slab) in self.view.data.chunks(COPY_BYTES).enumerate() {
+                copy(dst + (index * COPY_BYTES) as u64, slab)?;
+            }
+            return Ok(());
         };
         let row_bytes = self.view.meta.shape[1];
         // Reuse a bounded host slab. Every matrix and slab ends at a tile
         // boundary, including the last (possibly shorter) slab.
-        let slab_bytes = (tile_rows.max(256) * row_bytes).min(self.view.data.len());
-        staging.resize(slab_bytes, 0);
+        let slab_bytes = self.staging_bytes();
         for (index, slab) in self.view.data.chunks(slab_bytes).enumerate() {
             let bytes = &mut staging[..slab.len()];
             interleave_tiles(slab, row_bytes, bytes, tile_rows, stripe_bytes);
@@ -159,7 +168,7 @@ fn projection_upload_respects_offset_and_final_short_slab() {
     let arena = DeviceBuffer::alloc(result.len()).unwrap();
     copy_to_device_sync(arena.as_device_ptr(), &result).unwrap();
     tensor
-        .upload(arena.as_device_ptr(), &mut Vec::new())
+        .upload(arena.as_device_ptr(), &mut vec![0; tensor.staging_bytes()])
         .unwrap();
     copy_from_device_sync(&mut result, arena.as_device_ptr()).unwrap();
     assert!(result[..256]
@@ -492,6 +501,13 @@ impl<'a> Qwen35Binding<'a> {
 
     pub fn tensors(&self) -> &[BoundTensor<'a>] {
         &self.tensors
+    }
+    pub(super) fn staging_bytes(&self) -> usize {
+        self.tensors
+            .iter()
+            .map(BoundTensor::staging_bytes)
+            .max()
+            .unwrap_or(0)
     }
     pub fn weights(&self) -> &Qwen35Weights {
         &self.weights

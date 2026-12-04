@@ -16,6 +16,7 @@ use crate::sampling::{logits_to_probs, sample_from_probs, Rng, SamplingParams};
 const CTX_PREFILL_BATCH: usize = 1024;
 const TOPK_CHUNKS: usize = 64;
 const TOP_K: usize = 16;
+pub(crate) const DFLASH_UPLOAD_SLAB_BYTES: usize = 4 << 20;
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawRopeParams {
@@ -81,6 +82,30 @@ pub struct DFlash2Config {
 }
 
 #[test]
+fn tensor_upload_reads_bounded_slabs_at_the_tensor_offset() {
+    let path = std::env::temp_dir().join(format!("dflash-upload-{}", std::process::id()));
+    let data: Vec<u8> = (0..35).collect();
+    std::fs::write(&path, &data).unwrap();
+    let file = File::open(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let mut copies = Vec::new();
+    upload_tensor_slabs(&file, 3, 25, &mut [0; 8], |offset, slab| {
+        copies.push((offset, slab.to_vec()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        copies,
+        vec![
+            (0, data[3..11].to_vec()),
+            (8, data[11..19].to_vec()),
+            (16, data[19..27].to_vec()),
+            (24, data[27..28].to_vec()),
+        ]
+    );
+}
+
+#[test]
 fn qwen_dflash_config_accepts_five_taps_without_softcap() {
     let raw: RawDflash2Config =
         serde_json::from_str(include_str!("qwen35/fixtures/dflash2-config.json")).unwrap();
@@ -114,6 +139,20 @@ fn qwen_dflash_rejects_unsupported_attention_semantics() {
 }
 
 impl DFlash2Config {
+    pub(crate) fn arena_bytes(
+        &self,
+        archive: &SafetensorsArchive,
+        capacity: usize,
+        valid_vocab_size: usize,
+    ) -> usize {
+        let kv_dim = self.num_key_value_heads * self.head_dim;
+        archive.file_size_bytes()
+            + self.num_hidden_layers * 2 * capacity * kv_dim * 2
+            + self.block_size * valid_vocab_size * 4
+            + (48 << 20)
+            + (archive.len() + 48) * DEFAULT_ARENA_ALIGN
+    }
+
     pub(crate) fn validate_qwen(&self, archive: &SafetensorsArchive) -> Result<(), String> {
         if !self.qwen_bias_free_swiglu {
             return Err("Qwen DFlash2 requires hidden_act=silu and attention_bias=false".into());
@@ -358,16 +397,19 @@ pub struct DFlash2Engine {
     tree_out_buf: DeviceBuffer,
 }
 
-fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> Result<(), String> {
-    let mut done = 0usize;
-    while done < buf.len() {
-        let n = file
-            .read_at(&mut buf[done..], offset + done as u64)
+fn upload_tensor_slabs(
+    file: &File,
+    file_offset: u64,
+    tensor_bytes: usize,
+    staging: &mut [u8],
+    mut copy: impl FnMut(usize, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    for offset in (0..tensor_bytes).step_by(staging.len()) {
+        let len = staging.len().min(tensor_bytes - offset);
+        let slab = &mut staging[..len];
+        file.read_exact_at(slab, file_offset + offset as u64)
             .map_err(|e| format!("read_at failed: {e}"))?;
-        if n == 0 {
-            return Err(String::from("unexpected EOF reading safetensors"));
-        }
-        done += n;
+        copy(offset, slab)?;
     }
     Ok(())
 }
@@ -505,22 +547,15 @@ impl DFlash2Engine {
             }
         };
 
-        let total_weight_bytes = archive.file_size_bytes();
-        let tensor_count = archive.len();
-        let kv_bytes = cfg.num_hidden_layers * 2 * max_seq_len * kv_dim * 2;
-        let logits_bytes = blk * valid_vocab_size * 4;
-        let scratch_bytes = 48 * 1024 * 1024;
-        let arena_bytes = total_weight_bytes
-            + kv_bytes
-            + logits_bytes
-            + scratch_bytes
-            + (tensor_count + 48) * DEFAULT_ARENA_ALIGN;
-
+        let arena_bytes = cfg.arena_bytes(&archive, max_seq_len, valid_vocab_size);
+        guard
+            .check_headroom(arena_bytes as u64 + DFLASH_UPLOAD_SLAB_BYTES as u64)
+            .map_err(|e| e.to_string())?;
         let mut arena =
             UnifiedArena::allocate_device(arena_bytes, guard).map_err(|e| e.to_string())?;
         let file = File::open(&model_path)
             .map_err(|e| format!("failed to open {}: {e}", model_path.display()))?;
-        let mut stage: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024);
+        let mut stage = vec![0; DFLASH_UPLOAD_SLAB_BYTES];
 
         let mut load_tensor = |name: &str| -> Result<u64, String> {
             let view: TensorView<'_> = archive.get(name)?;
@@ -528,9 +563,10 @@ impl DFlash2Engine {
                 .alloc_aligned(view.data.len(), DEFAULT_ARENA_ALIGN)
                 .map_err(|e| e.to_string())?;
             let off = archive.tensor_file_offset(&view);
-            stage.resize(view.data.len(), 0);
-            read_exact_at(&file, &mut stage, off)?;
-            bare_cuda::copy_to_device_sync(s.device_ptr, &stage).map_err(|e| e.to_string())?;
+            upload_tensor_slabs(&file, off, view.data.len(), &mut stage, |offset, slab| {
+                bare_cuda::copy_to_device_sync(s.device_ptr + offset as u64, slab)
+                    .map_err(|e| format!("uploading {name}: {e}"))
+            })?;
             Ok(s.device_ptr)
         };
 
@@ -588,6 +624,9 @@ impl DFlash2Engine {
             });
         }
 
+        // Staging is live alongside the BF16 arena, but not the managed control
+        // buffers, optional Inkling quantization arenas, or Qwen verifier state.
+        drop(stage);
         let mut fc = DenseMat {
             bf16: fc_bf16,
             fp8: None,

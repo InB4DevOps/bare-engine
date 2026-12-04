@@ -614,6 +614,11 @@ fn context_budget_and_guard_boundary() {
     assert_eq!(m.logits_bytes, 248320 * 4);
     assert_eq!(m.host_logits_bytes, 993_280);
     assert_eq!(m.total_bytes, 26_113_477_632);
+    // The widest tiled FP8 projection uses a single 512-row slab.
+    assert_eq!(
+        m.upload_peak_bytes,
+        m.weight_arena_bytes + (512 * INTERMEDIATE) as u64
+    );
     assert_eq!(m.alignment_bytes, 108_160);
     assert_eq!(
         m.total_bytes,
@@ -664,6 +669,16 @@ fn context_budget_and_guard_boundary() {
         err.contains(&m.total_bytes.to_string()) && err.contains(&(m.total_bytes - 1).to_string()),
         "{err}"
     );
+    // A peak above steady state must participate in the same one-byte guard boundary.
+    let mut upload_limited = m.clone();
+    upload_limited.upload_peak_bytes = m.total_bytes + 1;
+    info.mem_available_bytes = m.total_bytes + GIB;
+    let budget = guard
+        .compute_budget_from_info(&info, m.weights_bytes)
+        .unwrap();
+    assert!(upload_limited.check_budget(&budget).is_err());
+    upload_limited.upload_peak_bytes -= 1;
+    upload_limited.check_budget(&budget).unwrap();
     info.mem_available_bytes = 112 * GIB;
     for (cap, ceiling) in [(Some(64 * GIB), 56 * GIB), (None, 100 * GIB)] {
         let guard = MemoryGuard::new(MemoryGuardConfig {

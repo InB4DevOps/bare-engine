@@ -1,5 +1,5 @@
 use super::*;
-use crate::dflash2::{DFlash2Config, DFlash2Engine, DraftTarget};
+use crate::dflash2::{DFlash2Config, DFlash2Engine, DraftTarget, DFLASH_UPLOAD_SLAB_BYTES};
 use crate::SafetensorsArchive;
 use bare_cuda::kernels::InklingKernels;
 
@@ -31,20 +31,25 @@ impl Flash {
         plan: &mut MemoryEstimate,
         cap: usize,
         chunk: usize,
+        sampleable_vocab: usize,
     ) -> Result<(), String> {
         let archive = SafetensorsArchive::open(dir.join("model.safetensors"))?;
         let cfg = DFlash2Config::from_dir(dir)?;
         cfg.validate_qwen(&archive)?;
-        // The shared drafter arena includes weights, K/V planes, logits,
-        // context/block scratch and one alignment allowance per allocation.
-        let bytes = archive.file_size_bytes()
-            + 2 * cfg.num_hidden_layers * cap * 1024 * 2
-            + BLOCK * VOCAB * 4
-            + (48 << 20)
-            + (archive.len() + 48) * bare_runtime::arena::DEFAULT_ARENA_ALIGN
-            + chunk * cfg.target_layer_ids.len() * HIDDEN * 2
-            + 2 * BLOCK * VOCAB * 4;
-        plan.total_bytes += bytes as u64 + plan.recurrent_bytes + plan.conv_history_bytes;
+        let arena = cfg.arena_bytes(&archive, cap, sampleable_vocab) as u64;
+        let target_and_drafter = plan.total_bytes + arena;
+        plan.upload_peak_bytes = plan
+            .upload_peak_bytes
+            .max(target_and_drafter + DFLASH_UPLOAD_SLAB_BYTES as u64);
+
+        // After the upload slab drops, allocate the drafter's position, tree
+        // and token buffers, then the verifier's features, scores and snapshots.
+        let controls = aligned(4)? + aligned(24 * 4)? + aligned((BLOCK * 4) as u64)?;
+        plan.total_bytes = target_and_drafter
+            + controls
+            + (chunk * cfg.target_layer_ids.len() * HIDDEN * 2 + 2 * BLOCK * VOCAB * 4) as u64
+            + plan.recurrent_bytes
+            + plan.conv_history_bytes;
         Ok(())
     }
 
@@ -267,6 +272,42 @@ impl Qwen35Engine {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "requires pinned Qwen target and DFlash2 checkpoints"]
+    fn flash_upload_peak_includes_target_and_arena_but_precedes_verifier() {
+        let target = PathBuf::from(std::env::var_os("BARE_QWEN35_MODEL").unwrap());
+        let draft = PathBuf::from(std::env::var_os("BARE_QWEN35_DFLASH2").unwrap());
+        let archive = Qwen35Archive::open_dir(&target).unwrap();
+        let cfg = Qwen35Config::from_file(target.join("config.json")).unwrap();
+        let cap = 320;
+        let chunk = PREFILL_CHUNK;
+        let mut plan = Qwen35Binding::bind(&cfg, &archive)
+            .unwrap()
+            .estimate(cap, chunk)
+            .unwrap();
+        let target_bytes = plan.total_bytes;
+        Flash::budget(&draft, &mut plan, cap, chunk, 248_077).unwrap();
+        let archive = SafetensorsArchive::open(draft.join("model.safetensors")).unwrap();
+        let arena = archive.file_size_bytes()
+            + 5 * 2 * cap * 1024 * 2
+            + 8 * 248_077 * 4
+            + (48 << 20)
+            + (archive.len() + 48) * 256;
+        assert_eq!(
+            plan.upload_peak_bytes,
+            target_bytes + arena as u64 + (4 << 20)
+        );
+        assert_eq!(
+            plan.total_bytes,
+            target_bytes
+                + arena as u64
+                + 3 * 256
+                + (chunk * 5 * HIDDEN * 2 + 2 * BLOCK * VOCAB * 4) as u64
+                + plan.recurrent_bytes
+                + plan.conv_history_bytes
+        );
+    }
 
     pub(super) fn load(flash: bool) -> Qwen35Engine {
         let dir = PathBuf::from(std::env::var_os("BARE_QWEN35_MODEL").unwrap());

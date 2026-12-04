@@ -132,14 +132,14 @@ impl Qwen35Engine {
             binding.include_depth(&mut plan, max_seq_len, chunk, depth)?;
         }
         if let Some(dir) = drafter {
-            Flash::budget(dir, &mut plan, max_seq_len, chunk)?;
+            Flash::budget(dir, &mut plan, max_seq_len, chunk, sampleable_vocab)?;
         }
         plan.guarded_budget(guard)?;
         ctx.set_current().map_err(cuda)?;
         let alloc = |n: u64| DeviceBuffer::alloc(n as usize).map_err(cuda);
         let arena = alloc(plan.weight_arena_bytes)?;
         {
-            let mut staging = Vec::new();
+            let mut staging = vec![0; binding.staging_bytes()];
             for entry in binding.tensors() {
                 entry.upload(arena.as_device_ptr(), &mut staging)?;
             }
