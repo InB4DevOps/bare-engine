@@ -385,6 +385,26 @@ fn raw_shard(f: &Fixture, file: &str, header: &str, payload: &[u8]) {
 }
 
 #[test]
+fn selected_tensor_ranges_must_not_overlap_within_a_shard() {
+    let f = Fixture::new();
+    f.write_index(json!({EMBED:"model.safetensors", HEAD:"model.safetensors"}));
+    for (offsets, allowed) in [([2, 4], true), ([1, 3], false), ([0, 2], false)] {
+        let header = json!({
+            EMBED: {"dtype":"U8","shape":[2],"data_offsets":[0,2]},
+            HEAD: {"dtype":"U8","shape":[2],"data_offsets":offsets}
+        });
+        raw_shard(&f, "model.safetensors", &header.to_string(), &[1, 2, 3, 4]);
+        let result = Qwen35Archive::open_dir(&f.0);
+        if allowed {
+            assert!(result.is_ok());
+        } else {
+            let err = result.err().expect("overlap accepted");
+            assert!(err.contains(EMBED) && err.contains(HEAD) && err.contains("overlap"), "{err}");
+        }
+    }
+}
+
+#[test]
 fn repeated_text_key_in_one_raw_header_is_rejected() {
     let f = Fixture::new();
     let header = r#"{"lm_head.weight":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"lm_head.weight":{"dtype":"U8","shape":[2],"data_offsets":[2,4]}}"#;

@@ -75,14 +75,6 @@ impl MtpBinding {
             down: bind("layers.0.mlp.down_proj", &[HIDDEN, INTERMEDIATE])?,
             norm: bind("norm", &[HIDDEN])?,
         };
-        let mut spans = tensors
-            .iter()
-            .map(|(name, _)| archive.get(name).map(|view| view.meta.data_offsets))
-            .collect::<Result<Vec<_>, _>>()?;
-        spans.sort_unstable();
-        if spans.windows(2).any(|p| p[0].1 > p[1].0) {
-            return Err(format!("overlapping tensors in {MTP_FILE}"));
-        }
         let config_path = dir.join("config.json");
         let config: serde_json::Value = serde_json::from_slice(
             &std::fs::read(&config_path).map_err(|e| format!("{}: {e}", config_path.display()))?,
