@@ -2733,6 +2733,7 @@ impl InferenceBackend for BareBackend {
                     ssd_restored: pick.ssd_restored,
                     completion_tokens: generated.completion_tokens,
                     finish_reason: if generated.stopped { "stop" } else { "length" }.into(),
+                    stop_sequence: None,
                     ttft_ms,
                     decode_tok_s: Some(generated.decode_tok_s),
                     accept_rate_pct: (generated.examined > 0)
@@ -2902,6 +2903,7 @@ impl InferenceBackend for BareBackend {
             ssd_restored: pick.ssd_restored,
             completion_tokens,
             finish_reason,
+            stop_sequence: None,
             ttft_ms,
             decode_tok_s: Some(decode_tok_s),
             accept_rate_pct,

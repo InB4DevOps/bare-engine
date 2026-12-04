@@ -1820,6 +1820,7 @@ fn qwen4_stats(stats: Qwen4ServingStats) -> GenerateStats {
         ssd_restored: stats.ssd_restored,
         completion_tokens: stats.completion_tokens,
         finish_reason: stats.finish_reason.to_owned(),
+        stop_sequence: None,
         ttft_ms: stats.ttft_ms,
         decode_tok_s: stats.decode_tok_s,
         accept_rate_pct: stats.accept_rate_pct,

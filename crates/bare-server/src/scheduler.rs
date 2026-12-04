@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,46 @@ pub enum ServerChunk {
     /// Energy is `None` when the interval was shared, prefill-only, or unmeasured.
     Finished(usize, Result<GenerateStats, String>, Option<DecodeGpuEnergy>),
     Count(Result<usize, String>),
+}
+
+/// One pending queue entry, reserved before parsing and released on dequeue.
+/// Running jobs (including every lane of an active batch) no longer occupy it.
+pub(crate) struct QueueSlot(Arc<RequestQueue>);
+
+impl QueueSlot {
+    pub fn enqueue(self, job: BatchRequest) -> bool {
+        if let Err(mpsc::SendError((_, job))) = self.0.sender.clone().send((self, job)) {
+            job.reject();
+            return false;
+        }
+        true
+    }
+}
+
+impl Drop for QueueSlot {
+    fn drop(&mut self) {
+        self.0.available.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct RequestQueue {
+    available: AtomicUsize,
+    sender: mpsc::Sender<(QueueSlot, BatchRequest)>,
+}
+
+impl RequestQueue {
+    pub fn new(capacity: usize) -> (Arc<Self>, mpsc::Receiver<(QueueSlot, BatchRequest)>) {
+        let (sender, receiver) = mpsc::channel();
+        let queue = Self { available: AtomicUsize::new(capacity), sender };
+        (Arc::new(queue), receiver)
+    }
+
+    pub fn try_reserve(self: &Arc<Self>) -> Option<QueueSlot> {
+        self.available
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .ok()
+            .map(|_| QueueSlot(self.clone()))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -393,6 +433,7 @@ impl Drop for ConnectionEvents {
 }
 
 pub trait BatchInferenceBackend {
+    fn strict_text_api() -> bool where Self: Sized { false }
     fn model_id(&self) -> &str;
     fn listed_models(&self) -> Vec<crate::ServedModelInfo> {
         vec![crate::ServedModelInfo {
@@ -421,6 +462,15 @@ pub trait BatchInferenceBackend {
         false
     }
 
+    /// Connection-side validation, before SSE headers, refusal handling or GPU work.
+    fn request_validator(&self) -> crate::RequestValidator {
+        crate::text_prompt_validator()
+    }
+
+    fn count_tokens_validator(&self) -> Option<crate::RequestValidator> {
+        None
+    }
+
     fn validate_response_format(format: &ResponseFormat) -> Result<(), String>
     where
         Self: Sized,
@@ -436,6 +486,13 @@ pub trait BatchInferenceBackend {
 }
 
 impl<B: InferenceBackend> BatchInferenceBackend for B {
+    fn strict_text_api() -> bool { B::strict_text_api() }
+    fn request_validator(&self) -> crate::RequestValidator {
+        InferenceBackend::request_validator(self)
+    }
+    fn count_tokens_validator(&self) -> Option<crate::RequestValidator> {
+        InferenceBackend::count_tokens_validator(self)
+    }
     fn model_id(&self) -> &str {
         InferenceBackend::model_id(self)
     }
@@ -478,11 +535,19 @@ impl<B: InferenceBackend> BatchInferenceBackend for B {
                 if job.is_cancelled() {
                     break;
                 }
-                let result = self.generate_wire_stream(
-                    &job.choice_params(index),
-                    job.wire.as_ref(),
-                    &mut |event| job.event(index, event),
-                );
+                let result = if job.wire.is_some() {
+                    self.generate_wire_stream(
+                        &job.choice_params(index),
+                        job.wire.as_ref(),
+                        &mut |event| job.event(index, event),
+                    )
+                } else {
+                    self.generate_cancellable(
+                        &job.choice_params(index),
+                        &|| job.is_cancelled(),
+                        &mut |event| job.event(index, event),
+                    )
+                };
                 let failed = result.is_err();
                 let delivered = job.finish(index, result);
                 if !failed {
@@ -549,12 +614,12 @@ impl Pending {
 /// gets the waiting jobs in plain FIFO order whatever each one resolved to.
 fn next_batch(
     backend: &impl BatchInferenceBackend,
-    rx: &mpsc::Receiver<BatchRequest>,
+    rx: &mpsc::Receiver<(QueueSlot, BatchRequest)>,
     pending: &mut Pending,
 ) -> Option<Option<(String, Vec<BatchRequest>)>> {
     let head = match pending.jobs.pop_front() {
         Some(head) => Some(head),
-        None => admit(backend, rx.recv().ok()?),
+        None => admit(backend, rx.recv().ok()?.1),
     };
     let Some((model, head)) = head.filter(|(_, job)| !job.is_cancelled()) else {
         return Some(None);
@@ -582,12 +647,12 @@ fn next_batch(
                 break;
             };
             match rx.recv_timeout(rem) {
-                Ok(next) => offer(next, &mut jobs, pending),
+                Ok((_, next)) => offer(next, &mut jobs, pending),
                 Err(_) => break,
             }
         }
         while jobs.len() < capacity && pending.jobs.len() < capacity {
-            let Ok(next) = rx.try_recv() else { break };
+            let Ok((_, next)) = rx.try_recv() else { break };
             offer(next, &mut jobs, pending);
         }
     }
@@ -596,7 +661,7 @@ fn next_batch(
 
 pub(crate) fn run(
     mut backend: impl BatchInferenceBackend,
-    rx: mpsc::Receiver<BatchRequest>,
+    rx: mpsc::Receiver<(QueueSlot, BatchRequest)>,
     metrics: &ServerMetrics,
 ) {
     let _ = crate::affinity::pin_current_thread_to_p_cores();
@@ -812,6 +877,14 @@ mod tests {
     }
 
     impl BatchInferenceBackend for GateBackend {
+        fn request_validator(&self) -> crate::RequestValidator {
+            Arc::new(|params| {
+                if params.prompt == "overflow" {
+                    return Err("overflow reached validation".into());
+                }
+                Ok(())
+            })
+        }
         fn model_id(&self) -> &str {
             "batch"
         }
@@ -946,6 +1019,47 @@ mod tests {
     }
 
     struct Choices;
+
+    #[test]
+    fn validating_requests_reserve_queue_space_and_return_it_on_error() {
+        struct Validating {
+            entered: mpsc::Sender<()>,
+            release: Arc<std::sync::Mutex<mpsc::Receiver<()>>>,
+        }
+        impl InferenceBackend for Validating {
+            fn model_id(&self) -> &str { "fixture" }
+            fn request_validator(&self) -> crate::RequestValidator {
+                let entered = self.entered.clone();
+                let release = self.release.clone();
+                Arc::new(move |params| {
+                    if params.prompt == "validate" {
+                        entered.send(()).unwrap();
+                        release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                        return Err("validation failed".into());
+                    }
+                    Ok(())
+                })
+            }
+            fn generate_stream(&mut self, _: &GenerateParams, _: &mut dyn FnMut(StreamEvent) -> bool) -> Result<GenerateStats, String> {
+                Ok(GenerateStats::default())
+            }
+        }
+        let (entered, started) = mpsc::channel();
+        let (unblock, release) = mpsc::channel();
+        let addr = start(Validating { entered, release: Arc::new(std::sync::Mutex::new(release)) }, 4);
+        let mut first = http(addr, "POST", OPENAI, chat("validate"));
+        let mut second = http(addr, "POST", OPENAI, chat("validate"));
+        for _ in 0..2 {
+            started.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        let mut overflow = http(addr, "POST", "/v1/completions", json!({"prompt":"overflow"}));
+        assert!(headers(&mut overflow).starts_with("HTTP/1.1 429"));
+        for _ in 0..2 { unblock.send(()).unwrap(); }
+        assert!(headers(&mut first).starts_with("HTTP/1.1 400"));
+        assert!(headers(&mut second).starts_with("HTTP/1.1 400"));
+        let mut next = http(addr, "POST", OPENAI, chat("next"));
+        assert!(headers(&mut next).starts_with("HTTP/1.1 200"));
+    }
 
     #[test]
     fn telemetry_times_output_deltas_without_counting_them_as_tokens() {

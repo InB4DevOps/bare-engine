@@ -391,6 +391,8 @@ impl Transport {
             } => backend.generate_stream(
                 &GenerateParams {
                     requested_model: settings.model.clone(),
+                    prompt_ids: None,
+                    unsupported_options: Vec::new(),
                     prompt: history
                         .last()
                         .and_then(|m| m["content"].as_str())
@@ -3263,7 +3265,14 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
                     )
                     .unwrap();
-                    let body = b": comment\r\ndata: {\"choices\":\r\ndata: [{\"delta\":{\"content\":\"text\"}}]}\r\n\r\ndata: {\"usage\":{\"completion_tokens\":3,\"prompt_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":8},\"accept_rate_pct\":91.2}}\n\ndata: [DONE]\n\n";
+                    let body = concat!(
+                        ": comment\r\ndata: {\"choices\":\r\n",
+                        "data: [{\"delta\":{\"content\":\"text\"}}]}\r\n\r\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+                        "data: {\"choices\":[],\"usage\":{\"completion_tokens\":3,\"prompt_tokens\":9,",
+                        "\"prompt_tokens_details\":{\"cached_tokens\":8},\"accept_rate_pct\":91.2}}\n\n",
+                        "data: [DONE]\n\n",
+                    ).as_bytes();
                     for chunk in body.chunks(11) {
                         write!(stream, "{:x};ext=yes\r\n", chunk.len()).unwrap();
                         stream.write_all(chunk).unwrap();
@@ -3287,6 +3296,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(&events[..], [StreamEvent::Content(text)] if text == "text"));
+        assert_eq!(stats.finish_reason, "length");
         assert_eq!(
             (
                 stats.prompt_tokens,
