@@ -2518,6 +2518,17 @@ fn kbench_qwen35_projection() {
 #[test]
 #[ignore = "needs a GB10 GPU"]
 fn kbench_qwen35_full_attention() {
+    check_qwen35_full_attention(
+        include_bytes!("fixtures/qwen35/attention.bin"),
+        &[0, 3, 63, 131_068],
+        2,
+    );
+    if let Some(path) = std::env::var_os("BARE_QWEN35_ATTENTION_BOUNDARY") {
+        check_qwen35_full_attention(&std::fs::read(path).unwrap(), &[255], 255);
+    }
+}
+
+fn check_qwen35_full_attention(mut fixture: &[u8], bases: &[usize], prefix_rows: usize) {
     use bare_cuda::qwen35_kernels::{AttentionCache, AttentionNorm, Qwen35Kernels};
 
     const ROWS: usize = 4;
@@ -2527,7 +2538,6 @@ fn kbench_qwen35_full_attention() {
     let _ctx = CudaContext::primary(&dev).unwrap();
     let stream = CudaStream::new().unwrap();
     let kernels = Qwen35Kernels::load().unwrap();
-    let mut fixture = include_bytes!("fixtures/qwen35/attention.bin").as_slice();
     let mut take = |n: usize| fixture.split_off(..n).unwrap();
     let upload = |src: &[u8]| {
         let b = DeviceBuffer::alloc(src.len()).unwrap();
@@ -2546,7 +2556,7 @@ fn kbench_qwen35_full_attention() {
     let qg = upload(take(ROWS * 4 * Q));
     let k = upload(take(ROWS * 2 * KV));
     let v = upload(take(ROWS * 2 * KV));
-    let prefixes = [take(2 * KV), take(2 * KV)];
+    let prefixes = [take(prefix_rows * KV), take(prefix_rows * KV)];
     let widen = |s: &[u8]| {
         s.as_chunks::<2>()
             .0
@@ -2554,7 +2564,14 @@ fn kbench_qwen35_full_attention() {
             .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
             .collect::<Vec<_>>()
     };
-    for base in [0, 3, 63, 131_068] {
+    for &base in bases {
+        // The large-context fixture stores two runs. The boundary fixture
+        // stores every prefix row independently.
+        let prefix_index = |row: usize| match prefix_rows {
+            2 => usize::from(row >= base / 2),
+            n if n == base => row,
+            _ => panic!("prefix fixture has {prefix_rows} rows for base {base}"),
+        };
         let expected = [take(ROWS * KV), take(ROWS * KV)];
         let ideal = widen(take(ROWS * 2 * Q));
         let flash = widen(take(ROWS * 2 * Q));
@@ -2590,7 +2607,7 @@ fn kbench_qwen35_full_attention() {
                 let mut b = DeviceBuffer::alloc_managed(capacity * KV).unwrap();
                 let host = unsafe { b.as_host_slice_mut::<u8>() };
                 for (i, dst) in host[..base * KV].as_chunks_mut::<KV>().0.iter_mut().enumerate() {
-                    let start = usize::from(i >= base / 2) * KV;
+                    let start = prefix_index(i) * KV;
                     dst.copy_from_slice(&prefix[start..start + KV]);
                 }
                 host[base * KV..].fill(0x7f);
@@ -2645,7 +2662,7 @@ fn kbench_qwen35_full_attention() {
             for (b, prefix) in planes.iter().zip(prefixes) {
                 let host = unsafe { b.as_host_slice::<u8>() };
                 for (i, token) in host[..base * KV].as_chunks::<KV>().0.iter().enumerate() {
-                    let start = usize::from(i >= base / 2) * KV;
+                    let start = prefix_index(i) * KV;
                     assert_eq!(token, &prefix[start..start + KV]);
                 }
             }
@@ -2656,6 +2673,16 @@ fn kbench_qwen35_full_attention() {
                 let prefill_error = stats(&got, &flash);
                 let decode_error = stats(&got, &xqa);
                 println!("base={base}: max/mean vs dense {error:?}, FlashInfer {prefill_error:?}, XQA {decode_error:?}; ref envelope {budget:?}");
+                if prefix_rows == base {
+                    for row in 0..ROWS {
+                        let r = row * Q..(row + 1) * Q;
+                        let dense_error = stats(&got[r.clone()], &ideal[r.clone()]);
+                        let dense_limit = stats(&flash[r.clone()], &ideal[r.clone()]);
+                        println!("visible={} vs dense {:?}, vs XQA {:?}", base + row + 1,
+                            dense_error, stats(&got[r.clone()], &xqa[r]));
+                        assert!(dense_error.0 <= dense_limit.0 && dense_error.1 <= dense_limit.1);
+                    }
+                }
                 assert!(error.0 <= prefill_variation.0 && error.1 <= prefill_variation.1);
                 for (max, mean) in [prefill_error, decode_error] {
                     assert!(max <= budget.0 && mean <= budget.1);
