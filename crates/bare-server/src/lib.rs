@@ -215,6 +215,8 @@ pub struct GenerateStats {
     pub ssd_restored: bool,
     pub completion_tokens: usize,
     pub finish_reason: String,
+    /// Matched user delimiter, if reported by the backend. OpenAI still sees "stop".
+    pub stop_sequence: Option<String>,
     /// Request start to first streamed token (ms), when the backend measures it.
     pub ttft_ms: Option<f64>,
     pub decode_tok_s: Option<f64>,
@@ -280,8 +282,8 @@ struct CompletionReq {
     prompt: CompletionPrompt,
     #[serde(flatten)]
     extra: ExtraOptions,
-    #[serde(default = "default_max_tokens")]
-    max_tokens: usize,
+    #[serde(default, deserialize_with = "present_budget")]
+    max_tokens: Option<usize>,
     #[serde(default = "one_choice")]
     n: usize,
     #[serde(default)]
@@ -301,8 +303,8 @@ struct ChatCompletionReq {
     messages: Vec<Value>,
     #[serde(flatten)]
     extra: ExtraOptions,
-    #[serde(default = "default_max_tokens")]
-    max_tokens: usize,
+    #[serde(default, deserialize_with = "present_budget")]
+    max_tokens: Option<usize>,
     #[serde(default = "one_choice")]
     n: usize,
     #[serde(default)]
@@ -380,6 +382,7 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
         }
     }
     let stop = parse_stop_sequences(parsed.stop, B::strict_text_api())?;
+    let max_tokens = completion_budget(parsed.max_tokens, &mut parsed.extra, B::strict_text_api())?;
     if parsed.response_format.is_structured() {
         if !stop.is_empty() {
             return Err(
@@ -407,7 +410,7 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
             tools: parsed.tools,
             tool_choice: parsed.tool_choice,
             is_chat: true,
-            max_tokens: parsed.max_tokens,
+            max_tokens,
             temperature: parsed.temperature.unwrap_or(0.0),
             top_p: parsed.top_p.unwrap_or(1.0),
             seed: parsed.seed,
@@ -424,8 +427,27 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
     ))
 }
 
-fn default_max_tokens() -> usize {
-    512
+// Distinguish omission from an explicit value (including null, which is invalid).
+fn present_budget<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    usize::deserialize(d).map(Some)
+}
+
+fn completion_budget(primary: Option<usize>, extra: &mut ExtraOptions, strict: bool) -> Result<usize, String> {
+    const DEFAULT: usize = 512;
+    if !strict {
+        return Ok(primary.unwrap_or(DEFAULT));
+    }
+    let alias = extra.remove("max_completion_tokens")
+        .map(serde_json::from_value::<usize>).transpose()
+        .map_err(|_| "max_completion_tokens must be a positive integer")?;
+    if primary.zip(alias).is_some_and(|(a, b)| a != b) {
+        return Err("conflicting max_tokens and max_completion_tokens".into());
+    }
+    let budget = primary.or(alias).unwrap_or(DEFAULT);
+    if budget == 0 {
+        return Err("completion token budget must be a positive integer".into());
+    }
+    Ok(budget)
 }
 
 fn parse_stop_sequences(val: Option<Value>, strict: bool) -> Result<Vec<String>, String> {
@@ -923,7 +945,7 @@ fn handle_connection<B: BatchInferenceBackend>(
             write_json_response(&mut stream, "200 OK", &body);
         }
         ("POST", "/v1/completions") => {
-            let parsed: CompletionReq = match serde_json::from_slice(&req.body) {
+            let mut parsed: CompletionReq = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(e) => {
                     write_json_response(
@@ -949,6 +971,13 @@ fn handle_connection<B: BatchInferenceBackend>(
                     return;
                 }
             };
+            let max_tokens = match completion_budget(parsed.max_tokens, &mut parsed.extra, B::strict_text_api()) {
+                Ok(n) => n,
+                Err(e) => {
+                    write_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &e);
+                    return;
+                }
+            };
             let params = GenerateParams {
                 prompt,
                 prompt_ids,
@@ -957,7 +986,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 tools: None,
                 tool_choice: None,
                 is_chat: false,
-                max_tokens: parsed.max_tokens,
+                max_tokens,
                 temperature: parsed.temperature.unwrap_or(0.0),
                 top_p: parsed.top_p.unwrap_or(1.0),
                 seed: parsed.seed,
@@ -1495,7 +1524,7 @@ mod tests {
         }
 
         fn generate_stream(&mut self, params: &GenerateParams, event: &mut dyn FnMut(StreamEvent) -> bool) -> Result<GenerateStats, String> {
-            event(StreamEvent::Content(format!("effort={} stop={:?}", params.reasoning_effort, params.stop)));
+            event(StreamEvent::Content(format!("effort={} stop={:?} budget={}", params.reasoning_effort, params.stop, params.max_tokens)));
             Ok(GenerateStats { completion_tokens: 1, finish_reason: "stop".into(), ..Default::default() })
         }
     }
@@ -1525,14 +1554,14 @@ mod tests {
             let v: Value = serde_json::from_str(s.split_once("\r\n\r\n").unwrap().1).unwrap();
             v["choices"][0]["message"]["content"].as_str().unwrap().to_owned()
         };
-        assert_eq!(reply(wire_response(chat, body.clone(), Echo)), "effort=0.9 stop=[]");
-        assert_eq!(reply(wire_response(chat, body.clone(), StrictEcho)), "effort=0 stop=[]");
+        assert_eq!(reply(wire_response(chat, body.clone(), Echo)), "effort=0.9 stop=[] budget=512");
+        assert_eq!(reply(wire_response(chat, body.clone(), StrictEcho)), "effort=0 stop=[] budget=512");
         body["chat_template_kwargs"] = json!({"other":true});
-        assert_eq!(reply(wire_response(chat, body.clone(), Echo)), "effort=0.9 stop=[]");
+        assert_eq!(reply(wire_response(chat, body.clone(), Echo)), "effort=0.9 stop=[] budget=512");
         assert!(wire_response(chat, body.clone(), StrictEcho).starts_with("HTTP/1.1 400"));
         body.as_object_mut().unwrap().remove("chat_template_kwargs");
         body["stop"] = json!(["end",false,""]);
-        assert_eq!(reply(wire_response(chat, body.clone(), Echo)), "effort=0.9 stop=[\"end\"]");
+        assert_eq!(reply(wire_response(chat, body.clone(), Echo)), "effort=0.9 stop=[\"end\"] budget=512");
         assert!(wire_response(chat, body, StrictEcho).starts_with("HTTP/1.1 400"));
         let completion = json!({"prompt":"hello","stop":["end",false]});
         let legacy = wire_response("/v1/completions", completion.clone(), Echo);
@@ -1550,12 +1579,74 @@ mod tests {
             assert_eq!(frames.pop(), Some("[DONE]"));
             assert_eq!(frames.len(), expected_chunks, "{sse}");
             let first: Value = serde_json::from_str(frames[0]).unwrap();
-            assert_eq!(first["choices"][0]["text"], "effort=0 stop=[]");
+            assert_eq!(first["choices"][0]["text"], "effort=0 stop=[] budget=512");
             if expected_chunks == 2 {
                 let last: Value = serde_json::from_str(frames[1]).unwrap();
                 assert_eq!(last["choices"][0]["finish_reason"], "stop");
                 assert_eq!(last["usage"]["completion_tokens"], 1);
             }
+        }
+    }
+
+    #[test]
+    fn messages_json_and_sse_distinguish_matched_delimiters_from_eos() {
+        struct Terminated(Option<&'static str>);
+        impl InferenceBackend for Terminated {
+            fn model_id(&self) -> &str { "fixture" }
+            fn generate_stream(&mut self, _: &GenerateParams, _: &mut dyn FnMut(StreamEvent) -> bool) -> Result<GenerateStats, String> {
+                Ok(GenerateStats {
+                    finish_reason: "stop".into(),
+                    stop_sequence: self.0.map(str::to_owned),
+                    ..Default::default()
+                })
+            }
+        }
+        for (matched, reason) in [(Some("ars"), "stop_sequence"), (None, "end_turn")] {
+            for stream in [false, true] {
+                let body = json!({"model":"fixture","max_tokens":8,"stream":stream,
+                    "messages":[{"role":"user","content":"planet?"}],"stop_sequences":["unused","ars"]});
+                let reply = wire_response("/v1/messages", body, Terminated(matched));
+                assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+                let body = reply.split_once("\r\n\r\n").unwrap().1;
+                let end: Value = if stream {
+                    body.lines().filter_map(|s| s.strip_prefix("data: "))
+                        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+                        .find(|e| e["type"] == "message_delta").unwrap()["delta"].clone()
+                } else {
+                    serde_json::from_str(body).unwrap()
+                };
+                assert_eq!(end["stop_reason"], reason);
+                assert_eq!(end.get("stop_sequence"), Some(&json!(matched)));
+            }
+        }
+    }
+
+    #[test]
+    fn completion_budget_on_both_openai_routes() {
+        for (path, mut body) in [
+            ("/v1/chat/completions", json!({"messages":[{"role":"user","content":"Hi"}]})),
+            ("/v1/completions", json!({"prompt":"Hi"})),
+        ] {
+            body["max_completion_tokens"] = json!(1);
+            assert!(wire_response(path, body.clone(), Echo).contains("budget=512\""));
+            assert!(wire_response(path, body.clone(), StrictEcho).contains("budget=1\""));
+            body["max_tokens"] = json!(1);
+            assert!(wire_response(path, body.clone(), StrictEcho).contains("budget=1\""));
+            body["max_tokens"] = json!(2);
+            assert!(wire_response(path, body.clone(), Echo).contains("budget=2\""));
+            assert!(wire_response(path, body.clone(), StrictEcho).starts_with("HTTP/1.1 400"));
+            body.as_object_mut().unwrap().remove("max_tokens");
+            for bad in [json!(-1), json!(0), json!(1.5), json!("1"), Value::Null] {
+                body["max_completion_tokens"] = bad;
+                assert!(wire_response(path, body.clone(), Echo).contains("budget=512\""));
+                assert!(wire_response(path, body.clone(), StrictEcho).starts_with("HTTP/1.1 400"));
+            }
+            body.as_object_mut().unwrap().remove("max_completion_tokens");
+            body["max_tokens"] = json!(0);
+            assert!(wire_response(path, body.clone(), Echo).contains("budget=0\""));
+            assert!(wire_response(path, body.clone(), StrictEcho).starts_with("HTTP/1.1 400"));
+            body["max_tokens"] = Value::Null;
+            assert!(wire_response(path, body.clone(), Echo).starts_with("HTTP/1.1 400"));
         }
     }
 

@@ -187,19 +187,19 @@ fn request_ids<'a>(
 struct StopText(String);
 
 impl StopText {
-    fn push(&mut self, delta: String, stops: &[String]) -> (String, bool) {
+    fn push<'a>(&mut self, delta: String, stops: &'a [String]) -> (String, Option<&'a str>) {
         if stops.is_empty() {
-            return (delta, false);
+            return (delta, None);
         }
         self.0.push_str(&delta);
-        if let Some(cut) = stops
+        if let Some((cut, delimiter)) = stops
             .iter()
             .filter(|s| !s.is_empty())
-            .filter_map(|s| self.0.find(s))
-            .min()
+            .filter_map(|s| self.0.find(s).map(|pos| (pos, s.as_str())))
+            .min_by_key(|(pos, _)| *pos)
         {
             self.0.truncate(cut);
-            return (std::mem::take(&mut self.0), true);
+            return (std::mem::take(&mut self.0), Some(delimiter));
         }
         let max = stops.iter().map(String::len).max().unwrap_or(0);
         let cut = self
@@ -208,7 +208,7 @@ impl StopText {
             .filter(|(i, _)| self.0.len() - i < max)
             .find(|(i, _)| stops.iter().any(|s| s.starts_with(&self.0[*i..])))
             .map_or(self.0.len(), |(i, _)| i);
-        (self.0.drain(..cut).collect(), false)
+        (self.0.drain(..cut).collect(), None)
     }
 }
 
@@ -226,7 +226,7 @@ struct TextStream<'a> {
     after_think: bool,
     stops: &'a [String],
     pending: StopText,
-    stopped: bool,
+    matched_stop: Option<&'a str>,
     event: &'a mut dyn FnMut(StreamEvent) -> bool,
 }
 
@@ -245,7 +245,7 @@ impl<'a> TextStream<'a> {
             after_think: false,
             stops,
             pending: StopText::default(),
-            stopped: false,
+            matched_stop: None,
             event,
         })
     }
@@ -265,8 +265,8 @@ impl<'a> TextStream<'a> {
             self.after_think = text.is_empty();
         }
         let (ready, stop) = self.pending.push(text, self.stops);
-        self.stopped = stop;
-        self.emit(ready) && !stop
+        self.matched_stop = stop;
+        self.emit(ready) && stop.is_none()
     }
 
     fn finish_field(&mut self) -> bool {
@@ -281,7 +281,6 @@ impl<'a> TextStream<'a> {
     fn push(&mut self, id: u32) -> Result<bool, String> {
         if is_generation_eos(id) {
             self.finish_field();
-            self.stopped = true;
             return Ok(false);
         }
         if let Some((start, end)) = self.markers {
@@ -380,11 +379,21 @@ impl Backend {
             text.finish_field();
         }
         gen.prefill_ms += prefix_ms;
+        let eos = gen
+            .token_ids
+            .last()
+            .is_some_and(|&id| is_generation_eos(id));
         let stats = GenerateStats {
             prompt_tokens: ids.len(),
             completion_tokens: gen.token_ids.len(),
             ttft_ms,
-            finish_reason: if text.stopped { "stop" } else { "length" }.into(),
+            finish_reason: if eos || text.matched_stop.is_some() {
+                "stop"
+            } else {
+                "length"
+            }
+            .into(),
+            stop_sequence: text.matched_stop.map(str::to_owned),
             decode_tok_s: Some(gen.decode_tok_s),
             ..Default::default()
         };
@@ -577,8 +586,8 @@ mod tests {
             if ids.iter().all(|&id| stream.push(id).unwrap()) {
                 stream.finish_field(); // token limit
             }
-            let stopped = stream.stopped;
-            (reason, content, stopped)
+            let matched_stop = stream.matched_stop.map(str::to_owned);
+            (reason, content, matched_stop)
         };
         assert_eq!(tok.decode(&[5513, 28373], false).unwrap(), "� �");
         assert_eq!(tok.decode(&[9008, 104, 254], false).unwrap(), "🫠");
@@ -603,7 +612,7 @@ mod tests {
                 sequence.extend(eos);
                 assert_eq!(
                     render(&sequence, false, &[]),
-                    (String::new(), want.clone(), eos.is_some())
+                    (String::new(), want.clone(), None)
                 );
             }
         }
@@ -615,7 +624,7 @@ mod tests {
             let (first, second) = if thinking { (r, c) } else { (c, r) };
             assert_eq!(first, tok.decode(&before, false).unwrap());
             assert_eq!(second, tok.decode(&after, false).unwrap());
-            assert!(!stop);
+            assert_eq!(stop, None);
         }
         // The incomplete code point becomes U+FFFD on flush, completing a
         // withheld stop. Neither the delimiter nor any following field may leak.
@@ -626,7 +635,7 @@ mod tests {
             }
             assert_eq!(
                 render(&ids, true, &["M�".into()]),
-                ("�".into(), String::new(), true)
+                ("�".into(), String::new(), Some("M�".into()))
             );
         }
     }
@@ -635,11 +644,11 @@ mod tests {
     fn stop_text_holds_partial_matches_across_utf8_deltas() {
         let mut pending = StopText::default();
         let stops = ["é!".into(), "END".into()];
-        assert_eq!(pending.push("oneé".into(), &stops), ("one".into(), false));
-        assert_eq!(pending.push("x E".into(), &stops), ("éx ".into(), false));
+        assert_eq!(pending.push("oneé".into(), &stops), ("one".into(), None));
+        assert_eq!(pending.push("x E".into(), &stops), ("éx ".into(), None));
         assert_eq!(
-            pending.push("NDextra".into(), &stops),
-            (String::new(), true)
+            pending.push("NDextraé!".into(), &stops),
+            (String::new(), Some("END"))
         );
     }
 }

@@ -184,19 +184,20 @@ pub(crate) fn parse(body: &[u8], count_only: bool, strict_text: bool) -> Result<
     {
         return Err("metadata.user_id must be a string".into());
     }
+    let (medium, high) = if strict_text { (0.7, 0.9) } else { (0.5, 0.8) };
     let reasoning_effort = match req.thinking.as_ref() {
         None => 0.0,
         Some(thinking) => match field(thinking, "type")? {
             "disabled" => 0.0,
-            "adaptive" => 0.5,
+            "adaptive" => medium,
             "enabled" => match thinking["budget_tokens"]
                 .as_u64()
                 .filter(|&n| n > 0)
                 .ok_or("thinking.budget_tokens must be positive")?
             {
                 1..=2048 => 0.2,
-                2049..=8192 => 0.5,
-                _ => 0.8,
+                2049..=8192 => medium,
+                _ => high,
             },
             _ => return Err("unsupported thinking type".into()),
         },
@@ -313,6 +314,7 @@ fn send_event(stream: &mut TcpStream, name: &str, value: Value) -> bool {
 
 fn stop_reason(stats: &GenerateStats, tools: bool) -> &'static str {
     match stats.finish_reason.as_str() {
+        "stop" if stats.stop_sequence.is_some() => "stop_sequence",
         "tool_calls" => "tool_use",
         "length" => "max_tokens",
         "" if tools => "tool_use",
@@ -330,10 +332,11 @@ fn message(
     model: &str,
     content: Vec<Value>,
     reason: Option<&str>,
+    stop_sequence: Option<&str>,
     usage: Value,
 ) -> Value {
     json!({"id":id,"type":"message","role":"assistant","model":model,
-        "content":content,"stop_reason":reason,"stop_sequence":null,"usage":usage})
+        "content":content,"stop_reason":reason,"stop_sequence":stop_sequence,"usage":usage})
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -452,6 +455,7 @@ pub(crate) fn generate(
                     model,
                     blocks.iter().map(|b| b.content(true)).collect(),
                     Some(stop_reason(&stats, tools)),
+                    stats.stop_sequence.as_deref(),
                     usage(
                         stats.prompt_tokens,
                         stats.completion_tokens,
@@ -482,7 +486,7 @@ pub(crate) fn generate(
         send_event(
             s,
             "message_start",
-            json!({"type":"message_start","message":message(&id,model,vec![],None,usage(input,0,cached))}),
+            json!({"type":"message_start","message":message(&id,model,vec![],None,None,usage(input,0,cached))}),
         )
     };
     let mut started = false;
@@ -538,7 +542,7 @@ pub(crate) fn generate(
         stream,
         "message_delta",
         json!({"type":"message_delta","delta":{
-            "stop_reason":stop_reason(&stats,tools),"stop_sequence":null},"usage":{"output_tokens":stats.completion_tokens}
+            "stop_reason":stop_reason(&stats,tools),"stop_sequence":stats.stop_sequence},"usage":{"output_tokens":stats.completion_tokens}
         }),
     ) {
         send_event(stream, "message_stop", json!({"type":"message_stop"}));
@@ -553,6 +557,30 @@ mod tests {
     use std::net::TcpListener;
 
     struct Fixture;
+
+    #[test]
+    fn thinking_budgets_select_backend_efforts_on_both_routes() {
+        for (thinking, legacy, strict) in [
+            (json!({"type":"disabled"}), 0.0, 0.0),
+            (json!({"type":"enabled","budget_tokens":2048}), 0.2, 0.2),
+            (json!({"type":"enabled","budget_tokens":2049}), 0.5, 0.7),
+            (json!({"type":"enabled","budget_tokens":8192}), 0.5, 0.7),
+            (json!({"type":"enabled","budget_tokens":8193}), 0.8, 0.9),
+            (json!({"type":"adaptive"}), 0.5, 0.7),
+        ] {
+            for count_only in [false, true] {
+                let mut body = json!({"model":"fixture","thinking":thinking,
+                    "messages":[{"role":"user","content":"hello"}]});
+                if !count_only {
+                    body["max_tokens"] = json!(1);
+                }
+                for (strict_text, expected) in [(false, legacy), (true, strict)] {
+                    let parsed = parse(body.to_string().as_bytes(), count_only, strict_text).unwrap();
+                    assert_eq!(parsed.params.reasoning_effort, expected, "{body}");
+                }
+            }
+        }
+    }
 
     impl InferenceBackend for Fixture {
         fn model_id(&self) -> &str {

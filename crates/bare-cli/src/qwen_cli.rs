@@ -368,6 +368,7 @@ impl InferenceBackend for QwenBackend {
             ssd_restored: pick.ssd_restored,
             completion_tokens,
             finish_reason: finish_reason.to_string(),
+            stop_sequence: None,
             ttft_ms,
             decode_tok_s: Some(gen.decode_tok_s),
             accept_rate_pct: None,

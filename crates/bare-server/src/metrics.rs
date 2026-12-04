@@ -243,6 +243,7 @@ mod tests {
             ssd_restored: true,
             completion_tokens: 512,
             finish_reason: String::from("length"),
+            stop_sequence: None,
             ttft_ms: Some(5848.75),
             decode_tok_s: Some(73.74),
             accept_rate_pct: Some(86.1),
