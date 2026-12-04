@@ -524,13 +524,24 @@ extern "C" __global__ void qwen35_delta_norm(
     }
 }
 
+// Flatten launch coordinates in element units (not bytes).
+__host__ __device__ constexpr size_t row_offset(uint32_t row, uint32_t width) {
+    return size_t(row) * width;
+}
+
+// Check the public launchers' arithmetic without requiring large device buffers.
+static_assert(row_offset(419431, 5120) == 2147486720ULL);
+static_assert(row_offset(UINT32_MAX - 1, 5120) + 5119 == uint64_t(UINT32_MAX) * 5120 - 1);
+static_assert(row_offset(UINT32_MAX - 1, 48) + 47 == uint64_t(UINT32_MAX) * 48 - 1);
+static_assert(row_offset(UINT32_MAX / 256, 256) + 255 == UINT32_MAX);
+
 // Gemma-style add/RMS: the sum used for normalization stays in FP32;
 // only the saved residual and the affine output are rounded to BF16.
 extern "C" __global__ void qwen35_hidden_norm(__nv_bfloat16 *residual, const __nv_bfloat16 *branch,
                                               const __nv_bfloat16 *weight, float eps,
                                               __nv_bfloat16 *out) {
     constexpr int width = 5120;
-    int base = blockIdx.x * width;
+    size_t base = row_offset(blockIdx.x, width);
     // The pinned FP32 mean sums four independent strided vectors, then
     // halves the partials from the full block width down to one lane.
     float sums[4] = {};
@@ -561,7 +572,7 @@ extern "C" __global__ void qwen35_hidden_norm(__nv_bfloat16 *residual, const __n
 }
 
 extern "C" __global__ void qwen35_swiglu(__nv_bfloat16 *gate, const __nv_bfloat16 *up, unsigned n) {
-    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t i = row_offset(blockIdx.x, blockDim.x) + threadIdx.x;
     if (i < n) {
         float x = float(gate[i]);
         gate[i] = __float2bfloat16_rn(x / (1.f + expf(-x))) * up[i];
@@ -575,12 +586,12 @@ extern "C" __global__ void qwen35_delta_ab(const __nv_bfloat16 *x, const __nv_bf
                                            __nv_bfloat16 *b) {
     int channel = blockIdx.y * 8 + threadIdx.x / 32;
     int lane = threadIdx.x % 32;
-    const auto *w = (channel < 48 ? wa : wb) + (channel % 48) * 5120;
-    x += blockIdx.x * 5120;
+    const auto *w = (channel < 48 ? wa : wb) + row_offset(channel % 48, 5120);
+    x += row_offset(blockIdx.x, 5120);
     float acc = 0.f;
     for (int j = lane; j < 5120; j += 32)
         acc = fmaf(float(x[j]), float(w[j]), acc);
     for (int d = 16; d; d >>= 1)
         acc += __shfl_down_sync(0xffffffff, acc, d);
-    if (!lane) (channel < 48 ? a : b)[blockIdx.x * 48 + channel % 48] = __float2bfloat16_rn(acc);
+    if (!lane) (channel < 48 ? a : b)[row_offset(blockIdx.x, 48) + channel % 48] = __float2bfloat16_rn(acc);
 }
