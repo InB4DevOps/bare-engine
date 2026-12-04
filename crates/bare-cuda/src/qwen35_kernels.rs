@@ -121,6 +121,7 @@ pub struct Qwen35Kernels {
     paired: ProjectionFunctions,
     wide: ProjectionFunctions,
     wide_tiled_scales: ProjectionFunctions,
+    fp8_prefill: CUfunction,
     nvfp4_mlp: CUfunction,
     nvfp4_gate_up: CUfunction,
     quant_fp8_vector: CUfunction,
@@ -205,6 +206,7 @@ impl Qwen35Kernels {
                 nvfp4: get("qwen35_project_nvfp4_tiled_scales")?,
             },
             nvfp4_mlp: get("qwen35_project_nvfp4_mlp")?,
+            fp8_prefill: get("qwen35_project_fp8_prefill")?,
             nvfp4_gate_up: get("qwen35_nvfp4_gate_up")?,
             paired: ProjectionFunctions {
                 fp8: get("qwen35_project_fp8_paired")?,
@@ -628,10 +630,18 @@ impl Qwen35Kernels {
                         args![x, scratch, scales, k],
                     )?;
                 }
+                let (kernel, grid, threads) = if functions.fp8 == self.wide.fp8
+                    && rows == 512
+                    && scratch.is_multiple_of(16)
+                {
+                    (self.fp8_prefill, (rows / 64, n / 128), 256)
+                } else {
+                    (functions.fp8, grid, 128)
+                };
                 launch(
-                    functions.fp8,
+                    kernel,
                     grid,
-                    128,
+                    threads,
                     stream,
                     args![
                         scratch,

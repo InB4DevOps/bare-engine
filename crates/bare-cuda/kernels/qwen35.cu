@@ -254,6 +254,87 @@ extern "C" __global__ void qwen35_project_fp8_wide(const uint32_t *aq, const uin
         projection<false, true, true, 2>(aq, w, as, ws, nullptr, nullptr, m, k, n, out, wide);
 }
 
+// Two K=32 MMAs per 64-byte stripe. The B tile keeps the on-device
+// (channel/8, lane, fragment) layout; A is swizzled for ldmatrix.x4.
+struct Fp8PrefillStage {
+    uint4 a[64][4];
+    uint4 b[128 * 4];
+};
+
+__device__ __forceinline__ void fp8_copy16(uint4 *dst, const uint4 *src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"((unsigned)__cvta_generic_to_shared(dst)), "l"(src) : "memory");
+}
+
+__device__ __forceinline__ void fp8_stage(Fp8PrefillStage &stage, const uint4 *aq,
+                                          const uint4 *w, uint32_t row_stride, int stripe) {
+    int tid = threadIdx.x, row = tid / 4, segment = tid % 4;
+    fp8_copy16(&stage.a[row][segment ^ ((row / 2) % 4)], aq + row * row_stride + stripe * 4 + segment);
+    const uint4 *src = w + stripe * (512 * 4) + tid;
+    fp8_copy16(&stage.b[tid], src);
+    fp8_copy16(&stage.b[tid + 256], src + 256);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
+    const uint4 *__restrict__ aq, const uint4 *__restrict__ w, const float *__restrict__ as,
+    const __nv_bfloat16 *__restrict__ ws, uint32_t m, uint32_t k, uint32_t n, void *out, int wide) {
+    __shared__ Fp8PrefillStage stages[2];
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int warp_row = (warp / 4) * 32, warp_col = (warp % 4) * 32;
+    const uint32_t first_row = blockIdx.x * 64, first_col = blockIdx.y * 128;
+    aq += size_t(first_row) * (k / 16);
+    w += size_t(first_col / 512 * 512) * (k / 16) + (first_col % 512) * 4;
+    float acc[2][4][4] = {};
+    fp8_stage(stages[0], aq, w, k / 16, 0);
+    for (uint32_t stripe = 0; stripe < k / 64; ++stripe) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads(); // previous reads complete before reusing the opposite stage
+        if (stripe + 1 < k / 64)
+            fp8_stage(stages[(stripe + 1) % 2], aq, w, k / 16, stripe + 1);
+        const auto &s = stages[stripe % 2];
+        uint4 b[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) b[j] = s.b[(warp_col + j * 8) * 4 + lane];
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                int row = warp_row + i * 16 + (lane % 16);
+                int segment = (2 * half + lane / 16) ^ ((row / 2) % 4);
+                uint4 a;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w)
+                             : "r"((unsigned)__cvta_generic_to_shared(&s.a[row][segment])));
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float *c = acc[i][j];
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                                 : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w),
+                                   "r"(half ? b[j].z : b[j].x), "r"(half ? b[j].w : b[j].y));
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                uint32_t r = first_row + warp_row + i * 16 + lane / 4 + (d / 2) * 8;
+                uint32_t c = first_col + warp_col + j * 8 + (lane % 4) * 2 + d % 2;
+                __nv_bfloat16 v = __float2bfloat16_rn(acc[i][j][d] * __bfloat162float(ws[c]) * as[r]);
+                size_t index = size_t(r) * n + c;
+                if (wide) static_cast<float *>(out)[index] = __bfloat162float(v);
+                else static_cast<__nv_bfloat16 *>(out)[index] = v;
+            }
+        }
+    }
+}
+
 extern "C" __global__ void qwen35_project_nvfp4_wide(const uint32_t *aq, const uint32_t *w, const uint8_t *as,
                                                      const uint8_t *ws, uint32_t m, uint32_t k, uint32_t n,
                                                      void *out, int wide, const float *input_global,
