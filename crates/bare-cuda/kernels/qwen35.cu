@@ -580,45 +580,25 @@ __device__ void attention_short(const __nv_bfloat16* query, const __nv_fp8_e4m3*
     }
 }
 
-// Up to four contiguous KV partitions, each with its own normalization max.
-// Determine their boundaries from this query's visible prefix, not chunk end.
-// Eight warps cooperate on a tile. As in XQA/FlashInfer, QK accumulates
-// in FP32, then the exponentials round to BF16 for both rowsum and P*V.
-extern "C" __global__ void qwen35_attend(const __nv_bfloat16* query, const __nv_fp8x4_e4m3* keys,
-                                         const __nv_fp8x4_e4m3* values,
-                                         const __nv_bfloat16* k_scale, const __nv_bfloat16* v_scale,
-                                         uint32_t position, uint32_t splits, float* partials) {
-    int t = threadIdx.x, warp = t / 32, lane = t % 32;
-    int head = blockIdx.y / splits, split = blockIdx.y % splits;
-    size_t query_head = size_t(blockIdx.x) * 24 + head;
-    size_t visible = size_t(position) + blockIdx.x + 1;
-    if (visible <= 256) {
-        float* out = partials + (query_head * splits + split) * 258;
-        if (split != 0) {
-            out[t] = 0.f;
-            if (t == 0) {
-                out[256] = -INFINITY;
-                out[257] = 0.f;
-            }
-            return;
-        }
-        size_t index = (head / 6) * 256;
-        // XQA carries a shared KV scale and the Q:V ratio. The two FP32
-        // operations are observable at BF16 softmax rounding boundaries.
-        float vs = float(*v_scale);
-        float qk_scale = (__fdiv_rn(float(*k_scale), vs) * vs) / 16.f;
-        attention_short(
-            query + query_head * 256, reinterpret_cast<const __nv_fp8_e4m3*>(keys) + index,
-            reinterpret_cast<const __nv_fp8_e4m3*>(values) + index, visible, qk_scale, out);
-        return;
+// Group consecutive query heads from the same token and KV head; their
+// partition boundaries and causal masks coincide. Only KV fetch and unpack
+// are shared: every per-head dot, rowsum and numerator keeps its original order.
+template <int Heads>
+__device__ void attention_long(const __nv_bfloat16* query, const __nv_fp8x4_e4m3* keys,
+                               const __nv_fp8x4_e4m3* values, const __nv_bfloat16* k_scale,
+                               size_t visible, int head, int split, int splits, float* partials) {
+    const int t = threadIdx.x, warp = t / 32, lane = t % 32;
+    const size_t query_head = size_t(blockIdx.x) * 24 + head;
+    float qreg[Heads][8], acc[Heads][8] = {}, max_score[Heads], denom[Heads] = {};
+#pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+        const auto* q = query + (query_head + h) * 256 + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) qreg[h][i] = float(q[(i / 4) * 128 + i % 4]);
+        max_score[h] = -INFINITY;
     }
-    const __nv_bfloat16* q = query + query_head * 256 + lane * 4;
-    float qreg[8], acc[8] = {};
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) qreg[i] = float(q[(i / 4) * 128 + i % 4]);
-    float max_score = -INFINITY, denom = 0.f;
     float scale = float(*k_scale) * (1.f / 16.f); // 1/sqrt(head_dim)
-    __shared__ float scores[64], weights[64], numerators[8][256];
+    __shared__ float scores[Heads][64], weights[Heads][64], numerators[8][256];
     size_t tiles = (visible + 63) / 64;
     size_t tiles_per_split = (tiles + 3) / 4;
     size_t end = min(visible, (split + 1) * tiles_per_split * 64);
@@ -627,53 +607,66 @@ extern "C" __global__ void qwen35_attend(const __nv_bfloat16* query, const __nv_
         auto accumulate = [&](auto full) {
 #pragma unroll
             for (int i = warp; i < 64; i += 8) {
-                float score = -INFINITY;
-                if (decltype(full)::value || stripe + i < visible) {
+                bool valid = decltype(full)::value || stripe + i < visible;
+                float dot[Heads] = {};
+                if (valid) {
                     size_t idx = ((stripe + i) * 4 + head / 6) * 64 + lane;
-                    float dot = 0.f;
 #pragma unroll
                     for (int j = 0; j < 2; ++j) {
                         float4 k = float4(keys[idx + j * 32]);
-                        dot += qreg[j * 4] * k.x + qreg[j * 4 + 1] * k.y + qreg[j * 4 + 2] * k.z +
-                               qreg[j * 4 + 3] * k.w;
+#pragma unroll
+                        for (int h = 0; h < Heads; ++h)
+                            dot[h] += qreg[h][j * 4] * k.x + qreg[h][j * 4 + 1] * k.y +
+                                      qreg[h][j * 4 + 2] * k.z + qreg[h][j * 4 + 3] * k.w;
                     }
-                    score = warp_sum(dot) * scale;
                 }
-                if (lane == 0)
-                    scores[i] = score;
+#pragma unroll
+                for (int h = 0; h < Heads; ++h) {
+                    float score = valid ? warp_sum(dot[h]) * scale : -INFINITY;
+                    if (lane == 0) scores[h][i] = score;
+                }
             }
             __syncthreads();
-            float s0 = scores[lane], s1 = scores[lane + 32];
-            float m = fmaxf(max_score, fmaxf(s0, s1));
-            for (int d = 16; d; d >>= 1)
-                m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, d));
-            float old = __expf(max_score - m);
-            float p0 = float(__float2bfloat16_rn(__expf(s0 - m)));
-            float p1 = float(__float2bfloat16_rn(__expf(s1 - m)));
-            if (warp == 0) {
-                weights[lane] = p0;
-                weights[lane + 32] = p1;
+            float old[Heads];
+#pragma unroll
+            for (int h = 0; h < Heads; ++h) {
+                float s0 = scores[h][lane], s1 = scores[h][lane + 32];
+                float m = fmaxf(max_score[h], fmaxf(s0, s1));
+                for (int d = 16; d; d >>= 1)
+                    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, d));
+                old[h] = __expf(max_score[h] - m);
+                float p0 = float(__float2bfloat16_rn(__expf(s0 - m)));
+                float p1 = float(__float2bfloat16_rn(__expf(s1 - m)));
+                if (warp == 0) {
+                    weights[h][lane] = p0;
+                    weights[h][lane + 32] = p1;
+                }
+                denom[h] = denom[h] * old[h] + warp_sum(p0 + p1);
+                max_score[h] = m;
             }
-            denom = denom * old + warp_sum(p0 + p1);
-            max_score = m;
             __syncthreads();
-            float tile[8] = {};
+            float tile[Heads][8] = {};
 #pragma unroll
             for (int i = warp; i < 64 && (decltype(full)::value || stripe + i < visible); i += 8) {
                 size_t idx = ((stripe + i) * 4 + head / 6) * 64 + lane;
-                float weight = weights[i];
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     float4 v = float4(values[idx + j * 32]);
-                    tile[j * 4] += weight * v.x;
-                    tile[j * 4 + 1] += weight * v.y;
-                    tile[j * 4 + 2] += weight * v.z;
-                    tile[j * 4 + 3] += weight * v.w;
+#pragma unroll
+                    for (int h = 0; h < Heads; ++h) {
+                        float weight = weights[h][i];
+                        tile[h][j * 4] += weight * v.x;
+                        tile[h][j * 4 + 1] += weight * v.y;
+                        tile[h][j * 4 + 2] += weight * v.z;
+                        tile[h][j * 4 + 3] += weight * v.w;
+                    }
                 }
             }
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
-                acc[i] = acc[i] * old + tile[i];
+            for (int h = 0; h < Heads; ++h)
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    acc[h][i] = acc[h][i] * old[h] + tile[h][i];
         };
         if (stripe + 64 <= visible)
             accumulate(std::true_type{});
@@ -681,17 +674,60 @@ extern "C" __global__ void qwen35_attend(const __nv_bfloat16* query, const __nv_
             accumulate(std::false_type{});
     }
 #pragma unroll
-    for (int i = 0; i < 8; ++i)
-        numerators[warp][(i / 4) * 128 + lane * 4 + i % 4] = acc[i];
-    __syncthreads();
-    float* out = partials + (query_head * splits + split) * 258;
-    float num = 0.f;
-    for (int w = 0; w < 8; ++w) num += numerators[w][t];
-    out[t] = num;
-    if (t == 0) {
-        out[256] = max_score;
-        out[257] = denom;
+    for (int h = 0; h < Heads; ++h) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            numerators[warp][(i / 4) * 128 + lane * 4 + i % 4] = acc[h][i];
+        __syncthreads();
+        float* out = partials + ((query_head + h) * splits + split) * 258;
+        float num = 0.f;
+        for (int w = 0; w < 8; ++w) num += numerators[w][t];
+        out[t] = num;
+        if (t == 0) {
+            out[256] = max_score[h];
+            out[257] = denom[h];
+        }
+        __syncthreads();
     }
+}
+
+extern "C" __global__ void qwen35_attend(const __nv_bfloat16* query, const __nv_fp8x4_e4m3* keys,
+                                         const __nv_fp8x4_e4m3* values,
+                                         const __nv_bfloat16* k_scale, const __nv_bfloat16* v_scale,
+                                         uint32_t position, uint32_t splits, float* partials) {
+    int t = threadIdx.x;
+    int head = blockIdx.y / splits, split = blockIdx.y % splits;
+    size_t query_head = size_t(blockIdx.x) * 24 + head;
+    size_t visible = size_t(position) + blockIdx.x + 1;
+    if (visible > 256) {
+        attention_long<1>(query, keys, values, k_scale, visible, head, split, splits, partials);
+        return;
+    }
+    float* out = partials + (query_head * splits + split) * 258;
+    if (split != 0) {
+        out[t] = 0.f;
+        if (t == 0) {
+            out[256] = -INFINITY;
+            out[257] = 0.f;
+        }
+        return;
+    }
+    size_t index = (head / 6) * 256;
+    // XQA carries a shared KV scale and the Q:V ratio. The two FP32
+    // operations are observable at BF16 softmax rounding boundaries.
+    float vs = float(*v_scale);
+    float qk_scale = (__fdiv_rn(float(*k_scale), vs) * vs) / 16.f;
+    attention_short(
+        query + query_head * 256, reinterpret_cast<const __nv_fp8_e4m3*>(keys) + index,
+        reinterpret_cast<const __nv_fp8_e4m3*>(values) + index, visible, qk_scale, out);
+}
+
+extern "C" __global__ void qwen35_attend_grouped(
+    const __nv_bfloat16* query, const __nv_fp8x4_e4m3* keys, const __nv_fp8x4_e4m3* values,
+    const __nv_bfloat16* k_scale, uint32_t position, float* partials
+) {
+    attention_long<3>(query, keys, values, k_scale, size_t(position) + blockIdx.x + 1,
+                      (blockIdx.y / 4) * 3, blockIdx.y % 4, 4, partials);
 }
 
 extern "C" __global__ void qwen35_merge_gate(
