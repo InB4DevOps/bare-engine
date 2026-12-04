@@ -101,6 +101,9 @@ pub fn generate_stream(
     let t_pre = Instant::now();
     engine.prepare_generation(sampling.is_greedy());
     let g = engine.prefill(prompt)?;
+    // The KV cursor counts consumed inputs, while the callback sees the
+    // prediction one position ahead. Bound emitted IDs, including the first.
+    let max_new_tokens = max_new_tokens.min(engine.max_seq_len().saturating_sub(engine.pos()));
     let mut next = pick(engine, g, &mut rng);
     let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
 

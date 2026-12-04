@@ -315,3 +315,72 @@ impl Qwen35Engine {
         Ok(sampleable_argmax(&draft.host, self.sampleable_vocab))
     }
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires GB10 and pinned Qwen checkpoint"]
+fn native_draft_matches_reference() {
+    let dir = std::path::PathBuf::from(std::env::var("BARE_QWEN35_MODEL").unwrap());
+    let device = bare_cuda::CudaDevice::get(0).unwrap();
+    let mut engine = Qwen35Engine::load_with_mtp(
+        &dir,
+        CudaContext::primary(&device).unwrap(),
+        &MemoryGuard::new(Default::default()),
+        96,
+    )
+    .unwrap();
+    let capture: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(std::env::var("BARE_QWEN35_MTP_REFERENCE").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let cases = capture.as_array().unwrap();
+    assert_eq!(cases.len(), 2);
+    for (case, expected_prompt) in cases.iter().zip([
+        vec![42],
+        [42, 314, 26].into_iter().cycle().take(65).collect(),
+    ]) {
+        let ids: Vec<u32> = serde_json::from_value(case["prompt"].clone()).unwrap();
+        assert_eq!(ids, expected_prompt);
+        assert_eq!(case["steps"].as_array().unwrap().len(), 4);
+        engine.reset_caches().unwrap();
+        engine.prefill(&ids).unwrap();
+        for (i, pair) in case["steps"].as_array().unwrap().iter().enumerate() {
+            let token = pair[0].as_u64().unwrap() as u32;
+            assert_eq!(token, [198, 12, 42, 314][i]);
+            assert_eq!(
+                case["rows"][i]["position"].as_u64().unwrap() as usize,
+                engine.pos() - 1
+            );
+            let draft = engine.propose(token).unwrap();
+            assert_eq!(u64::from(draft), pair[1].as_u64().unwrap());
+            // vLLM prefills each forced prefix as a batch; BARE extends a serial
+            // trajectory. Compare directions as well as top-1 to catch a wrong
+            // hidden tap without assuming the two reductions are bit-identical.
+            let hidden = engine.draft.as_ref().unwrap().hidden.as_device_ptr();
+            for (name, ptr) in [
+                ("input_hidden", hidden),
+                ("draft_hidden", Chunk::new(&engine, 1).normed),
+            ] {
+                let mut bytes = [0u8; 32];
+                copy_from_device_sync(&mut bytes, ptr).unwrap();
+                let actual: Vec<_> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|p| {
+                        f32::from_bits(u32::from(u16::from_le_bytes([p[0], p[1]])) << 16) as f64
+                    })
+                    .collect();
+                let reference: Vec<f64> =
+                    serde_json::from_value(case["rows"][i][name].clone()).unwrap();
+                assert_eq!(reference.len(), 16);
+                let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+                let cosine = dot(&actual, &reference)
+                    / (dot(&actual, &actual) * dot(&reference, &reference)).sqrt();
+                eprintln!("prompt={} step={i} {name} cosine={cosine:.4}", ids.len());
+                assert!(cosine >= 0.95, "{name}: {cosine}");
+            }
+            engine.decode_step(token).unwrap();
+        }
+    }
+}

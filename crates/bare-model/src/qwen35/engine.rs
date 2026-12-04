@@ -269,6 +269,7 @@ impl BareModelEngine for Qwen35Engine {
     }
     fn reset_caches(&mut self) -> Result<(), String> {
         self.valid = false;
+        self.draft_active = self.draft.is_some();
         if let Some(d) = self.draft.as_mut() {
             d.pending = None;
             d.prepared = None;

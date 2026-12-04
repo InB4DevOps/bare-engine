@@ -5,15 +5,18 @@ Uses independent prefills to force the conditioning token, regardless of
 whether the preceding draft would have been accepted by the target.
 """
 import json
+import os
 import sys
 from pathlib import Path
 
 import torch
-from vllm import LLM, SamplingParams
 
 
 @torch.inference_mode()
 def main(snapshot, output):
+    os.environ.update(VLLM_ENABLE_V1_MULTIPROCESSING="0", VLLM_USE_V2_MODEL_RUNNER="0",
+                      VLLM_USE_FLASHINFER_SAMPLER="0")
+    from vllm import LLM, SamplingParams
     llm = LLM(model=snapshot, skip_tokenizer_init=True, enforce_eager=True,
               max_model_len=128, max_num_seqs=1, max_num_batched_tokens=128,
               gpu_memory_utilization=0.45, enable_prefix_caching=False,

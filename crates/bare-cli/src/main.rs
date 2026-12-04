@@ -212,7 +212,7 @@ fn index_shards(dir: &Path, text_only: bool) -> Option<Vec<String>> {
     Some(shards)
 }
 
-fn has_required_files(dir: &Path, need_spec: bool, mtp: bool) -> bool {
+fn has_required_files(dir: &Path, need_spec: bool) -> bool {
     let Ok(kind) = ModelKind::detect(dir) else { return false };
     if !dir.join("tokenizer.json").is_file()
         || (kind != ModelKind::Qwen35 && !dir.join("hf_quant_config.json").is_file())
@@ -223,7 +223,6 @@ fn has_required_files(dir: &Path, need_spec: bool, mtp: bool) -> bool {
         ModelKind::Qwen3Moe | ModelKind::Qwen35 => {
             let text_only = kind == ModelKind::Qwen35;
             (!text_only || dir.join("chat_template.jinja").is_file())
-                && (!text_only || !mtp || dir.join(bare_model::qwen35::MTP_FILE).is_file())
                 && index_shards(dir, text_only)
                     .is_some_and(|s| !s.is_empty() && s.iter().all(|f| dir.join(f).is_file()))
         }
@@ -267,9 +266,18 @@ fn resolve_model_dir(spec: &str, need_spec: bool, mtp: bool) -> Result<PathBuf, 
     }
 
     let slug = spec.replace('/', "--");
+    // Choose the same target revision with and without MTP. A head from
+    // another cached revision need not match this target's hidden states.
+    let selected = |dir: PathBuf| {
+        let head = dir.join(bare_model::qwen35::MTP_FILE);
+        if mtp && ModelKind::detect(&dir)? == ModelKind::Qwen35 && !head.is_file() {
+            return Err(format!("missing {} for the selected target revision", head.display()));
+        }
+        Ok(dir)
+    };
     let bare_dir = home_dir().join(".cache/bare/models").join(&slug);
-    if has_required_files(&bare_dir, need_spec, mtp) {
-        return Ok(bare_dir);
+    if has_required_files(&bare_dir, need_spec) {
+        return selected(bare_dir);
     }
 
     let hub = env::var_os("HF_HUB_CACHE").map(PathBuf::from).unwrap_or_else(|| {
@@ -280,15 +288,15 @@ fn resolve_model_dir(spec: &str, need_spec: bool, mtp: bool) -> Result<PathBuf, 
     let hf_snaps = repo.join("snapshots");
     if let Ok(revision) = fs::read_to_string(repo.join("refs/main")) {
         let snap = hf_snaps.join(revision.trim());
-        if has_required_files(&snap, need_spec, mtp) {
-            return Ok(snap);
+        if has_required_files(&snap, need_spec) {
+            return selected(snap);
         }
     }
     if let Ok(entries) = fs::read_dir(&hf_snaps) {
         for entry in entries.flatten() {
             let snap = entry.path();
-            if snap.is_dir() && has_required_files(&snap, need_spec, mtp) {
-                return Ok(snap);
+            if snap.is_dir() && has_required_files(&snap, need_spec) {
+                return selected(snap);
             }
         }
     }

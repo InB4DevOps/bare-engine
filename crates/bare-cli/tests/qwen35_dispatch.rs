@@ -86,5 +86,17 @@ fn qwen35_dispatches_local_directory_and_cached_repo() {
             "{error}"
         );
     }
+    fs::write(other.join("model_mtp.safetensors"), "").unwrap();
+    fs::write(refs.join("main"), "pinned\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_bare"))
+        .args(["inspect", "test/renamed", "--mtp"])
+        .env("HOME", &home)
+        .env_remove("HF_HUB_CACHE")
+        .env_remove("HF_HOME")
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains(snapshot.join("model_mtp.safetensors").to_str().unwrap()));
     fs::remove_dir_all(home).unwrap();
 }

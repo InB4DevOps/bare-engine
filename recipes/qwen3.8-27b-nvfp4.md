@@ -189,6 +189,12 @@ done
 
 Each JSON includes `proposed`, `accepted`, full `output_ids`, and separate prefill and decode times. Decode tok/s counts emitted tokens after the first. Compare all six ID arrays with the published hashes before computing `100 × (median_on / median_off − 1)`. Acceptance is pooled accepted/proposed; an accepted draft does not by itself establish a speedup.
 
+| Exact prompt | Median decode off / on (tok/s) | Change | Drafts accepted | Median prefill off / on (s) |
+|---|---:|---:|---:|---:|
+| Rust (21 IDs) | 5.877 / 10.081 | +71.5% | 93/93 | 0.180 / 0.180 |
+
+These six Rust runs emitted the same 63 IDs, including EOS. To reproduce the native head check in the pinned container, run `python3 scripts/qwen35_mtp_reference.py SNAPSHOT OUTPUT.json`; on the host set `BARE_QWEN35_MTP_REFERENCE` to that output. Run `cargo test --release -p bare-model --lib native_draft_matches_reference -- --ignored` under the GPU lock. It compares all eight conditioned proposals and the first 16 components of both the target and draft hidden rows against vLLM at the 1- and 65-token prompts.
+
 ### Reproduce the parity and integration checks
 
 Point `BARE_QWEN35_REFERENCE` at the captured manifest (keep its `.f32` siblings). To reproduce the additional kernel fixtures, run the following scripts in the same pinned container as the oracle: `qwen35_projection_reference.py OUT --snapshot SNAPSHOT`, `qwen35_delta_reference.py SNAPSHOT MANIFEST OUT`, and `qwen35_attention_reference.py boundary.bin --boundary`. Export their respective output paths as `BARE_QWEN35_PROJECTIONS`, `BARE_QWEN35_DELTA`, and `BARE_QWEN35_ATTENTION_BOUNDARY`.
