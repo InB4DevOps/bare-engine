@@ -140,7 +140,12 @@ extern "C" __global__ void qwen35_project_fp8_interleaved(
     const uint32_t* aq, const uint32_t* w, const float* as, const __nv_bfloat16* ws,
     uint32_t m, uint32_t k, uint32_t n, void* out, int wide
 ) {
-    projection<false, true>(aq, w, as, ws, nullptr, nullptr, m, k, n, out, wide);
+    // At decode all MMA input rows refer to the same token. A literal row
+    // count lets the compiler reuse its loads and simplify the output stores.
+    if (m == 1)
+        projection<false, true>(aq, w, as, ws, nullptr, nullptr, 1, k, n, out, wide);
+    else
+        projection<false, true>(aq, w, as, ws, nullptr, nullptr, m, k, n, out, wide);
 }
 
 extern "C" __global__ void qwen35_project_nvfp4_interleaved(
@@ -148,7 +153,10 @@ extern "C" __global__ void qwen35_project_nvfp4_interleaved(
     uint32_t m, uint32_t k, uint32_t n, void* out, int wide,
     const float* input_global, const float* weight_global
 ) {
-    projection<true, true>(aq, w, as, ws, input_global, weight_global, m, k, n, out, wide);
+    if (m == 1)
+        projection<true, true>(aq, w, as, ws, input_global, weight_global, 1, k, n, out, wide);
+    else
+        projection<true, true>(aq, w, as, ws, input_global, weight_global, m, k, n, out, wide);
 }
 
 __device__ __forceinline__ float warp_sum(float x) {
