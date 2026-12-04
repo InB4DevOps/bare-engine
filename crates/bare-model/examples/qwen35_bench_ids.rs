@@ -51,6 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cap = expected.checked_add(BUDGET).ok_or("capacity overflow")?;
     let device = CudaDevice::get(0)?;
     let ctx = CudaContext::primary(&device)?;
+    let load_start = std::time::Instant::now();
     let mut engine = Qwen35Engine::load_with_mtp_depth(
         Path::new(&args[0]),
         ctx,
@@ -58,6 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cap,
         depth,
     )?;
+    let load_ms = load_start.elapsed().as_secs_f64() * 1000.;
     let greedy = SamplingParams::default();
     generate_stream(
         &mut engine,
@@ -78,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "{}",
         json!({
-            "prompt": ids.len(), "cap": engine.max_seq_len(), "budget": BUDGET,
+            "prompt": ids.len(), "cap": engine.max_seq_len(), "budget": BUDGET, "load_ms":load_ms,
             "mtp":depth>0,"depth":depth,"verified_by_position":engine.mtp_counts_by_position(), "proposed":proposed,"accepted":accepted,
             "emitted": out.token_ids.len(), "timed": timed, "eos": eos,
             "prefill_ms": out.prefill_ms, "decode_ms": out.decode_ms,

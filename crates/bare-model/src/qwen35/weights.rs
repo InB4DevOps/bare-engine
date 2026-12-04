@@ -21,6 +21,152 @@ pub struct BoundTensor<'a> {
     pub shard: usize,
     /// Byte offset in a single packed device arena, aligned for GPU kernels.
     pub offset: u64,
+    /// (Output rows, stripe bytes) for matrices tiled during upload.
+    upload_tile: Option<(usize, usize)>,
+}
+
+fn interleave_tiles(
+    src: &[u8],
+    row_bytes: usize,
+    dst: &mut [u8],
+    tile_rows: usize,
+    stripe_bytes: usize,
+) {
+    let tile_bytes = tile_rows * row_bytes;
+    for (rows, tile) in src
+        .chunks_exact(tile_bytes)
+        .zip(dst.chunks_exact_mut(tile_bytes))
+    {
+        for (stripe, block) in tile.chunks_exact_mut(tile_rows * stripe_bytes).enumerate() {
+            for (row, fragment) in block.chunks_exact_mut(stripe_bytes).enumerate() {
+                let start = row * row_bytes + stripe * stripe_bytes;
+                // Four lanes per output row; consecutive 16-byte slices contribute one word to each lane.
+                for (lane, words) in fragment.chunks_exact_mut(stripe_bytes / 4).enumerate() {
+                    for (word, dest) in words.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let at = start + 16 * word + lane * 4;
+                        dest.copy_from_slice(&rows[at..at + 4]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl BoundTensor<'_> {
+    pub(super) fn upload(&self, base: u64, staging: &mut Vec<u8>) -> Result<(), String> {
+        let dst = base + self.offset;
+        let copy = |dst, bytes: &[u8]| {
+            bare_cuda::copy_to_device_sync(dst, bytes)
+                .map_err(|e| format!("uploading {}: {e}", self.view.meta.name))
+        };
+        let Some((tile_rows, stripe_bytes)) = self.upload_tile else {
+            return copy(dst, self.view.data);
+        };
+        let row_bytes = self.view.meta.shape[1];
+        // Reuse a bounded host slab. Every matrix and slab ends at a tile
+        // boundary, including the last (possibly shorter) slab.
+        let slab_bytes = (tile_rows.max(256) * row_bytes).min(self.view.data.len());
+        staging.resize(slab_bytes, 0);
+        for (index, slab) in self.view.data.chunks(slab_bytes).enumerate() {
+            let bytes = &mut staging[..slab.len()];
+            interleave_tiles(slab, row_bytes, bytes, tile_rows, stripe_bytes);
+            copy(dst + (index * slab_bytes) as u64, bytes)?;
+        }
+        Ok(())
+    }
+}
+#[test]
+fn projection_layout_preserves_fragment_bytes_across_tiles() {
+    let source: Vec<_> = (0..256 * 64).map(|i| (i % 251) as u8).collect();
+    let mut result = vec![0; source.len()];
+    interleave_tiles(&source, 64, &mut result, 128, 32);
+    check_interleaved(&result, &source);
+}
+
+#[test]
+fn wide_projection_layout_groups_consecutive_mma_words() {
+    for stripe in [64, 128] {
+        let row_bytes = 2 * stripe;
+        let source: Vec<u8> = (0..1024 * row_bytes).map(|i| (i % 251) as u8).collect();
+        let mut dest = vec![0; source.len()];
+        interleave_tiles(&source, row_bytes, &mut dest, 512, stripe);
+        for (index, byte) in source.iter().enumerate() {
+            let row = index / row_bytes;
+            let col = index % row_bytes;
+            let at = (row / 512 * 2 + col / stripe) * 512 * stripe
+                + row % 512 * stripe
+                + (col % 16 / 4) * (stripe / 4)
+                + (col % stripe / 16) * 4
+                + col % 4;
+            assert_eq!(dest[at], *byte);
+        }
+    }
+}
+
+#[test]
+fn nvfp4_gate_scales_group_sixteen_bytes_from_each_row() {
+    let rows = 1024;
+    let row_bytes = 320;
+    let source: Vec<u8> = (0..rows * row_bytes).map(|i| (i % 251) as u8).collect();
+    let mut result = vec![0; source.len()];
+    interleave_tiles(&source, row_bytes, &mut result, 512, 16);
+    // At upload, scales for each group of four MMAs must be a contiguous
+    // stripe of 512 row fragments, including stripes in the second tile.
+    for row in 0..rows {
+        for col in 0..row_bytes {
+            let at = (row / 512 * row_bytes + col / 16 * 16) * 512 + row % 512 * 16 + col % 16;
+            assert_eq!(result[at], source[row * row_bytes + col]);
+        }
+    }
+}
+
+#[cfg(test)]
+fn check_interleaved(bytes: &[u8], source: &[u8]) {
+    for row in 0..source.len() / 64 {
+        for col in 0..64 {
+            let pair = (row / 128 * 2 + col / 32) * 128 + row % 128;
+            let offset = pair * 32 + col % 16 / 4 * 8 + col % 32 / 16 * 4 + col % 4;
+            assert_eq!(bytes[offset], source[row * 64 + col]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA for the projection upload"]
+fn projection_upload_respects_offset_and_final_short_slab() {
+    use bare_cuda::{
+        copy_from_device_sync, copy_to_device_sync, CudaContext, CudaDevice, DeviceBuffer,
+    };
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let source: Vec<_> = (0..384 * 64).map(|i| (i % 251) as u8).collect();
+    let meta = crate::TensorMeta {
+        name: "projection".into(),
+        dtype: DType::F8E4M3,
+        shape: vec![384, 64],
+        data_offsets: (0, source.len()),
+    };
+    let tensor = BoundTensor {
+        view: TensorView {
+            meta: &meta,
+            data: &source,
+        },
+        shard: 0,
+        offset: 256,
+        upload_tile: Some((128, 32)),
+    };
+    // Allow room for a mistaken full second slab so its overwrite is detectable.
+    let mut result = vec![0xff; 256 + 512 * 64];
+    let arena = DeviceBuffer::alloc(result.len()).unwrap();
+    copy_to_device_sync(arena.as_device_ptr(), &result).unwrap();
+    tensor
+        .upload(arena.as_device_ptr(), &mut Vec::new())
+        .unwrap();
+    copy_from_device_sync(&mut result, arena.as_device_ptr()).unwrap();
+    assert!(result[..256]
+        .iter()
+        .chain(&result[256 + source.len()..])
+        .all(|&b| b == 0xff));
+    check_interleaved(&result[256..256 + source.len()], &source);
 }
 
 pub struct Fp8 {
@@ -39,6 +185,8 @@ pub struct Projections<P> {
     pub gate: P,
     pub up: P,
     pub down: P,
+    /// Both branches quantize the same input with identical calibration.
+    pub(super) reuse_gate_input: bool,
 }
 
 pub enum Mlp {
@@ -124,6 +272,7 @@ impl Binder<'_> {
             view,
             shard,
             offset: self.arena,
+            upload_tile: None,
         });
         self.payload = self
             .payload
@@ -156,19 +305,49 @@ impl Binder<'_> {
 
     fn fp8(&mut self, p: &str, rows: usize, cols: usize) -> Result<Fp8, String> {
         Ok(Fp8 {
-            weight: self.tensor(&format!("{p}.weight"), DType::F8E4M3, &[rows, cols])?,
+            weight: self.projection_matrix(&format!("{p}.weight"), DType::F8E4M3, rows, cols)?,
             channel_scale: self.tensor(&format!("{p}.weight_scale"), DType::BF16, &[rows, 1])?,
         })
     }
 
+    fn projection_matrix(
+        &mut self,
+        name: &str,
+        dtype: DType,
+        rows: usize,
+        row_bytes: usize,
+    ) -> Result<TensorId, String> {
+        if rows == 0 || !rows.is_multiple_of(128) || row_bytes == 0 || !row_bytes.is_multiple_of(32)
+        {
+            return Err(format!(
+                "{name}: invalid paired projection tile for {rows} rows of {row_bytes} bytes"
+            ));
+        }
+        let id = self.tensor(name, dtype, &[rows, row_bytes])?;
+        self.tensors[id.index].upload_tile = Some(bare_cuda::qwen35_kernels::target_weight_tile(
+            dtype == DType::F8E4M3,
+            rows,
+            row_bytes,
+        ));
+        Ok(id)
+    }
+
     fn packed(&mut self, p: &str, rows: usize, cols: usize) -> Result<Nvfp4, String> {
+        let packed =
+            self.projection_matrix(&format!("{p}.weight_packed"), DType::U8, rows, cols / 2)?;
+        let block_scale = self.tensor(
+            &format!("{p}.weight_scale"),
+            DType::F8E4M3,
+            &[rows, cols / 16],
+        )?;
+        // A 128-byte packed weight stripe has sixteen E4M3 block scales.
+        // Store those sixteen bytes together for each of the 512 output rows.
+        if self.tensors[packed.index].upload_tile == Some((512, 128)) {
+            self.tensors[block_scale.index].upload_tile = Some((512, 16));
+        }
         Ok(Nvfp4 {
-            packed: self.tensor(&format!("{p}.weight_packed"), DType::U8, &[rows, cols / 2])?,
-            block_scale: self.tensor(
-                &format!("{p}.weight_scale"),
-                DType::F8E4M3,
-                &[rows, cols / 16],
-            )?,
+            packed,
+            block_scale,
             input_global_scale: self.scalar(&format!("{p}.input_global_scale"), DType::F32)?,
             weight_global_scale: self.scalar(&format!("{p}.weight_global_scale"), DType::F32)?,
         })
@@ -180,6 +359,7 @@ impl Binder<'_> {
         projection: fn(&mut Self, &str, usize, usize) -> Result<P, String>,
     ) -> Result<Projections<P>, String> {
         Ok(Projections {
+            reuse_gate_input: true, // FP8 uses only the activation's dynamic scale.
             gate: projection(self, &format!("{p}.mlp.gate_proj"), INTERMEDIATE, HIDDEN)?,
             up: projection(self, &format!("{p}.mlp.up_proj"), INTERMEDIATE, HIDDEN)?,
             down: projection(self, &format!("{p}.mlp.down_proj"), HIDDEN, INTERMEDIATE)?,
@@ -276,7 +456,13 @@ impl<'a> Qwen35Binding<'a> {
                     LayerType::FullAttention => Attention::Full(b.full(&format!("{p}.self_attn"))?),
                 },
                 mlp: if i < FIRST_FP8_MLP {
-                    Mlp::Nvfp4(b.mlp(&p, Binder::packed)?)
+                    let mut projections = b.mlp(&p, Binder::packed)?;
+                    let gate = projections.gate.input_global_scale;
+                    let up = projections.up.input_global_scale;
+                    // Equal calibration bytes allow both branches to consume one quantized input.
+                    projections.reuse_gate_input =
+                        b.tensors[gate.index].view.data == b.tensors[up.index].view.data;
+                    Mlp::Nvfp4(projections)
                 } else {
                     Mlp::Fp8(b.mlp(&p, Binder::fp8)?)
                 },
