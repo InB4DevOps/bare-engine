@@ -35,5 +35,34 @@ fn qwen35_dispatches_local_directory_and_cached_repo() {
             "{stderr}"
         );
     }
+    // Both snapshots satisfy file discovery. Switch refs/main twice so a
+    // directory-order fallback cannot accidentally satisfy both checks.
+    let snapshots = snapshot.parent().unwrap();
+    let other = snapshots.join("other");
+    fs::create_dir(&other).unwrap();
+    for entry in fs::read_dir(&snapshot).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), other.join(entry.file_name())).unwrap();
+    }
+    let refs = snapshots.parent().unwrap().join("refs");
+    fs::create_dir(&refs).unwrap();
+    for revision in ["other", "pinned"] {
+        fs::write(refs.join("main"), format!("{revision}\n")).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_bare"))
+            .args(["run", "test/renamed", "--raw"])
+            .env("HOME", &home)
+            .env_remove("HF_HUB_CACHE")
+            .env_remove("HF_HOME")
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        // The empty fixture tokenizer reports the selected file before CUDA.
+        let selected = snapshots.join(revision).join("tokenizer.json");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(selected.to_str().unwrap()),
+            "{error}"
+        );
+    }
     fs::remove_dir_all(home).unwrap();
 }

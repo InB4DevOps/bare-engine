@@ -93,7 +93,7 @@ fn push_user(parts: &mut Vec<Value>, messages: &mut Vec<Value>) {
     }
 }
 
-fn translate_message(msg: &Value, messages: &mut Vec<Value>) -> Result<(), String> {
+fn translate_message(msg: &Value, messages: &mut Vec<Value>, strict_text: bool) -> Result<(), String> {
     let role = field(msg, "role")?;
     if !matches!(role, "user" | "assistant") {
         return Err("messages role must be user or assistant".into());
@@ -109,7 +109,11 @@ fn translate_message(msg: &Value, messages: &mut Vec<Value>) -> Result<(), Strin
     for block in array(&msg["content"])? {
         match field(block, "type")? {
             "thinking" if role == "assistant" => thinking.push_str(&text(block, "thinking")?),
-            "redacted_thinking" if role == "assistant" => {}
+            "redacted_thinking" if role == "assistant" => {
+                if strict_text {
+                    return Err("redacted_thinking cannot be rendered as text on this backend".into());
+                }
+            }
             "tool_use" if role == "assistant" => {
                 let input = block["input"]
                     .as_object()
@@ -157,7 +161,7 @@ fn translate_message(msg: &Value, messages: &mut Vec<Value>) -> Result<(), Strin
     Ok(())
 }
 
-pub(crate) fn parse(body: &[u8], count_only: bool) -> Result<Parsed, String> {
+pub(crate) fn parse(body: &[u8], count_only: bool, strict_text: bool) -> Result<Parsed, String> {
     let req: Request = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     if req.model.trim().is_empty() || req.messages.is_empty() {
         return Err("model and a nonempty messages array are required".into());
@@ -258,7 +262,7 @@ pub(crate) fn parse(body: &[u8], count_only: bool) -> Result<Parsed, String> {
         messages.push(json!({"role":"system","content":content}));
     }
     for msg in &req.messages {
-        translate_message(msg, &mut messages)?;
+        translate_message(msg, &mut messages, strict_text)?;
     }
     if !messages
         .iter()
@@ -648,7 +652,7 @@ mod tests {
             "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
             "tool_choice":{"type":"tool","name":"lookup"}
         });
-        let parsed = parse(body.to_string().as_bytes(), false).unwrap().params;
+        let parsed = parse(body.to_string().as_bytes(), false, false).unwrap().params;
         assert_eq!(parsed.reasoning_effort, 0.2);
         assert_eq!(parsed.tools.unwrap()[0]["function"]["name"], "lookup");
         assert_eq!(parsed.tool_choice.unwrap()["function"]["name"], "lookup");
@@ -745,7 +749,7 @@ mod tests {
             "thinking":{"type":"disabled"},
             "stop_sequences":["finished"]
         });
-        let params = parse(body.to_string().as_bytes(), false).unwrap().params;
+        let params = parse(body.to_string().as_bytes(), false, false).unwrap().params;
         assert_eq!(params.messages[1]["reasoning_content"], "I need the tool.");
         assert_eq!(params.messages[2]["role"], "tool");
         assert_eq!(params.messages[2]["tool_call_id"], "example");

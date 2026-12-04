@@ -94,6 +94,7 @@ impl Drop for ConnectionEvents {
 }
 
 pub trait BatchInferenceBackend {
+    fn strict_text_api() -> bool where Self: Sized { false }
     fn model_id(&self) -> &str;
     fn max_batch_size(&self) -> usize;
 
@@ -117,6 +118,7 @@ pub trait BatchInferenceBackend {
 }
 
 impl<B: InferenceBackend> BatchInferenceBackend for B {
+    fn strict_text_api() -> bool { B::strict_text_api() }
     fn request_validator(&self) -> crate::RequestValidator {
         InferenceBackend::request_validator(self)
     }

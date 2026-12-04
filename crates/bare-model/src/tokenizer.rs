@@ -60,10 +60,19 @@ impl BareTokenizer {
             .map_err(|e| format!("tokenizer decode error: {e}"))
     }
 
-    /// Emit only complete text, retaining partial byte-level UTF-8 between tokens.
+    /// Native tokenizer deltas. For exact ByteLevel field boundaries, including
+    /// a trailing replacement character, use `byte_level_decoder` and `finish`.
     pub fn incremental_decoder(&self) -> impl FnMut(u32) -> Result<Option<String>, String> + '_ {
         let mut stream = self.inner.decode_stream(false);
         move |id| stream.step(id).map_err(|e| format!("tokenizer decode error: {e}"))
+    }
+
+    /// Incremental ByteLevel decoding with an explicit end-of-field flush.
+    pub fn byte_level_decoder(&self) -> Result<ByteLevelDecoder<'_>, String> {
+        if !matches!(self.inner.get_decoder(), Some(tokenizers::decoders::DecoderWrapper::ByteLevel(_))) {
+            return Err("text streaming requires a ByteLevel tokenizer decoder".into());
+        }
+        Ok(ByteLevelDecoder { tokenizer: self, stream: ByteLevelStream::default() })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -473,7 +482,7 @@ struct ByteLevelStream {
 }
 
 impl ByteLevelStream {
-    fn push(&mut self, piece: &str) -> Option<String> {
+    fn append_piece(&mut self, piece: &str) {
         // ByteLevel falls back to the literal UTF-8 bytes of the *whole*
         // piece if it contains a character outside its byte alphabet.
         let start = self.bytes.len();
@@ -507,10 +516,36 @@ impl ByteLevelStream {
         }
         let consumed = self.bytes.len() - rest.len();
         self.bytes.drain(..consumed);
+    }
+
+    fn push(&mut self, piece: &str) -> Option<String> {
+        self.append_piece(piece);
         // Preserve the full-span parser's delta boundaries, including its
         // policy of holding a literal or malformed trailing replacement char.
         (self.bytes.is_empty() && !self.text.is_empty() && !self.text.ends_with('\u{FFFD}'))
             .then(|| std::mem::take(&mut self.text))
+    }
+}
+
+pub struct ByteLevelDecoder<'a> {
+    tokenizer: &'a BareTokenizer,
+    stream: ByteLevelStream,
+}
+
+impl ByteLevelDecoder<'_> {
+    /// A complete literal U+FFFD is text; only an incomplete UTF-8 suffix waits.
+    pub fn step(&mut self, id: u32) -> Result<String, String> {
+        let piece = self.tokenizer.inner.id_to_token(id)
+            .ok_or_else(|| format!("unknown ByteLevel token ID {id}"))?;
+        self.stream.append_piece(&piece);
+        Ok(std::mem::take(&mut self.stream.text))
+    }
+
+    /// Match ByteLevel's whole-sequence lossy UTF-8 decode, then start a fresh span.
+    pub fn finish(&mut self) -> String {
+        let tail = String::from_utf8_lossy(&self.stream.bytes).into_owned();
+        self.stream.bytes.clear();
+        tail
     }
 }
 

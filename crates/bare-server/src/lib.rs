@@ -229,6 +229,10 @@ pub struct GenerateStats {
 pub trait InferenceBackend {
     fn model_id(&self) -> &str;
 
+    /// Opt in to strict text request options, template thinking control, and
+    /// completion SSE finish/usage frames. Existing backends retain their wire format.
+    fn strict_text_api() -> bool where Self: Sized { false }
+
     fn request_validator(&self) -> RequestValidator {
         text_prompt_validator()
     }
@@ -289,7 +293,7 @@ struct CompletionReq {
     #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
-    stop: Option<StopSequences>,
+    stop: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -306,15 +310,13 @@ struct ChatCompletionReq {
     #[serde(default)]
     reasoning_effort: Option<Value>,
     #[serde(default)]
-    chat_template_kwargs: TemplateKwargs,
-    #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
     top_p: Option<f32>,
     #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
-    stop: Option<StopSequences>,
+    stop: Option<Value>,
     #[serde(default)]
     tools: Option<Vec<Value>>,
     #[serde(default)]
@@ -359,10 +361,17 @@ fn validate_choices(n: usize, stream: bool, temperature: f32) -> Result<(), Stri
 }
 
 fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(GenerateParams, bool), String> {
-    let parsed: ChatCompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let mut parsed: ChatCompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     validate_choices(parsed.n, parsed.stream, parsed.temperature.unwrap_or(0.0))?;
     let mut reasoning_effort = parse_effort(parsed.reasoning_effort.as_ref())?;
-    if let Some(enabled) = parsed.chat_template_kwargs.enable_thinking {
+    let kwargs = parsed.extra.remove("chat_template_kwargs");
+    let thinking = if B::strict_text_api() {
+        kwargs.map(serde_json::from_value::<TemplateKwargs>).transpose()
+            .map_err(|e| format!("invalid chat_template_kwargs: {e}"))?.and_then(|k| k.enable_thinking)
+    } else {
+        None
+    };
+    if let Some(enabled) = thinking {
         if parsed.reasoning_effort.is_some() && enabled != (reasoning_effort > 0.0) {
             return Err("conflicting enable_thinking and reasoning_effort".into());
         }
@@ -370,7 +379,7 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
             reasoning_effort = 0.0;
         }
     }
-    let stop = parse_stop_sequences(parsed.stop);
+    let stop = parse_stop_sequences(parsed.stop, B::strict_text_api())?;
     if parsed.response_format.is_structured() {
         if !stop.is_empty() {
             return Err(
@@ -419,19 +428,20 @@ fn default_max_tokens() -> usize {
     512
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged, expecting = "a stop string or an array of stop strings")]
-enum StopSequences {
-    One(String),
-    Many(Vec<String>),
-}
-
-fn parse_stop_sequences(val: Option<StopSequences>) -> Vec<String> {
-    match val {
-        Some(StopSequences::One(s)) if !s.is_empty() => vec![s],
-        Some(StopSequences::Many(strings)) => strings.into_iter().filter(|s| !s.is_empty()).collect(),
+fn parse_stop_sequences(val: Option<Value>, strict: bool) -> Result<Vec<String>, String> {
+    let error = "expected a stop string or an array of stop strings";
+    Ok(match val {
+        Some(Value::String(s)) => if s.is_empty() { Vec::new() } else { vec![s] },
+        Some(Value::Array(entries)) => {
+            if strict && entries.iter().any(|v| !v.is_string()) { return Err(error.into()); }
+            entries.into_iter().filter_map(|v| match v {
+                Value::String(s) if !s.is_empty() => Some(s),
+                _ => None,
+            }).collect()
+        }
+        Some(_) if strict => return Err(error.into()),
         _ => Vec::new(),
-    }
+    })
 }
 
 // Keep in sync with `parse_reasoning_effort_str` in crates/bare-model/src/tokenizer.rs (CLI
@@ -891,7 +901,7 @@ fn handle_connection<B: BatchInferenceBackend>(
             }
             return;
         }
-        deliver(stream, tx, metrics, model_id, params, protocol, streaming);
+        deliver::<B>(stream, tx, metrics, model_id, params, protocol, streaming);
     };
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
@@ -932,6 +942,13 @@ fn handle_connection<B: BatchInferenceBackend>(
                 CompletionPrompt::Text(text) => (text, None),
                 CompletionPrompt::TokenIds(ids) => (String::new(), Some(ids)),
             };
+            let stop = match parse_stop_sequences(parsed.stop, B::strict_text_api()) {
+                Ok(stop) => stop,
+                Err(e) => {
+                    write_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &e);
+                    return;
+                }
+            };
             let params = GenerateParams {
                 prompt,
                 prompt_ids,
@@ -944,7 +961,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 temperature: parsed.temperature.unwrap_or(0.0),
                 top_p: parsed.top_p.unwrap_or(1.0),
                 seed: parsed.seed,
-                stop: parse_stop_sequences(parsed.stop),
+                stop,
                 reasoning_effort: 0.0,
                 image_urls: Vec::new(),
                 response_format: ResponseFormat::Text,
@@ -971,7 +988,7 @@ fn handle_connection<B: BatchInferenceBackend>(
         }
         ("POST", "/v1/messages" | "/v1/messages/count_tokens") => {
             let count_only = req.path.ends_with("/count_tokens");
-            let parsed = match anthropic::parse(&req.body, count_only) {
+            let parsed = match anthropic::parse(&req.body, count_only, B::strict_text_api()) {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     write_json_response(
@@ -1007,7 +1024,7 @@ fn write_openai_error(stream: &mut TcpStream, status: &str, kind: &str, message:
     write_json_response(stream, status, &json!({"error":{"type":kind,"message":message}}).to_string());
 }
 
-fn deliver(
+fn deliver<B: BatchInferenceBackend>(
     stream: &mut TcpStream,
     tx: &mpsc::SyncSender<BatchRequest>,
     metrics: &Arc<ServerMetrics>,
@@ -1056,7 +1073,7 @@ fn deliver(
     let rx = &connection.receiver;
     match protocol {
         Protocol::Anthropic => anthropic::generate(stream, model_id, thinking, streaming, ResponseEvents { rx }),
-        Protocol::OpenAi => handle_generation(stream, model_id, is_chat, streaming, choices, rx),
+        Protocol::OpenAi => handle_generation(stream, model_id, is_chat, streaming, choices, rx, B::strict_text_api()),
         Protocol::CountTokens => {
             let Some(ServerChunk::Count(res)) = scheduler::receive(stream, rx) else { return };
             let (status, body) = match res {
@@ -1075,6 +1092,7 @@ fn handle_generation(
     streaming: bool,
     choices: usize,
     rx: &mpsc::Receiver<ServerChunk>,
+    completion_summary: bool,
 ) {
     static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let ordinal = NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1161,25 +1179,27 @@ fn handle_generation(
                     return;
                 }
             };
-            let mut usage = json!({
-                "prompt_tokens": prompt_toks,
-                "prompt_tokens_details": {"cached_tokens": cached_tokens},
-                "completion_tokens": comp_toks,
-                "total_tokens": prompt_toks + comp_toks
-            });
-            if let Some(dps) = decode_tok_s {
-                usage["decode_tok_s"] = json!(dps);
+            if is_chat || completion_summary {
+                let mut usage = json!({
+                    "prompt_tokens": prompt_toks,
+                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                    "completion_tokens": comp_toks,
+                    "total_tokens": prompt_toks + comp_toks
+                });
+                if let Some(dps) = decode_tok_s {
+                    usage["decode_tok_s"] = json!(dps);
+                }
+                if let Some(ttft) = ttft_ms {
+                    usage["ttft_ms"] = json!(ttft);
+                }
+                let (object, choice) = if is_chat {
+                    ("chat.completion.chunk", json!({"index":0,"delta":{},"finish_reason":finish}))
+                } else {
+                    ("text_completion", json!({"index":0,"text":"","finish_reason":finish}))
+                };
+                let end_payload = json!({"id":id,"object":object,"model":model_id,"choices":[choice],"usage":usage});
+                let _ = stream.write_all(format_sse_data(&end_payload.to_string()).as_bytes());
             }
-            if let Some(ttft) = ttft_ms {
-                usage["ttft_ms"] = json!(ttft);
-            }
-            let (object, choice) = if is_chat {
-                ("chat.completion.chunk", json!({"index":0,"delta":{},"finish_reason":finish}))
-            } else {
-                ("text_completion", json!({"index":0,"text":"","finish_reason":finish}))
-            };
-            let end_payload = json!({"id":id,"object":object,"model":model_id,"choices":[choice],"usage":usage});
-            let _ = stream.write_all(format_sse_data(&end_payload.to_string()).as_bytes());
             let done = format_sse_data("[DONE]");
             let _ = stream.write_all(done.as_bytes());
             let _ = stream.flush();
@@ -1445,6 +1465,10 @@ mod tests {
     }
 
     fn fixture_http_response(body: Value, fail: bool) -> String {
+        wire_response("/v1/chat/completions", body, StructuredFixture { fail })
+    }
+
+    fn wire_response(path: &str, body: Value, backend: impl InferenceBackend + Send + 'static) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client
@@ -1452,11 +1476,101 @@ mod tests {
             .unwrap();
         let (socket, _) = listener.accept().unwrap();
         let body = body.to_string();
-        write!(client, "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-        serve_connections([Ok(socket)], StructuredFixture { fail }, ServeConfig::default()).unwrap();
+        write!(client, "POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        serve_connections([Ok(socket)], backend, ServeConfig::default()).unwrap();
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         response
+    }
+
+    // Echo the parameters delivered to the worker, exercising the real HTTP parser
+    // and both wire encoders without requiring a checkpoint or GPU.
+    struct Echo;
+
+    impl InferenceBackend for Echo {
+        fn model_id(&self) -> &str { "echo" }
+
+        fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {
+            Ok(params.messages.len())
+        }
+
+        fn generate_stream(&mut self, params: &GenerateParams, event: &mut dyn FnMut(StreamEvent) -> bool) -> Result<GenerateStats, String> {
+            event(StreamEvent::Content(format!("effort={} stop={:?}", params.reasoning_effort, params.stop)));
+            Ok(GenerateStats { completion_tokens: 1, finish_reason: "stop".into(), ..Default::default() })
+        }
+    }
+
+    struct StrictEcho;
+
+    impl InferenceBackend for StrictEcho {
+        fn strict_text_api() -> bool { true }
+        fn model_id(&self) -> &str { "strict-echo" }
+
+        fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {
+            Echo.count_tokens(params)
+        }
+
+        fn generate_stream(&mut self, params: &GenerateParams, event: &mut dyn FnMut(StreamEvent) -> bool) -> Result<GenerateStats, String> {
+            Echo.generate_stream(params, event)
+        }
+    }
+
+    #[test]
+    fn template_kwargs_and_stop_compatibility_on_the_wire() {
+        let chat = "/v1/chat/completions";
+        let mut body = json!({"messages":[{"role":"user","content":"hello"}],
+            "chat_template_kwargs":{"enable_thinking":false}});
+        let reply = |s: String| -> String {
+            assert!(s.starts_with("HTTP/1.1 200"), "{s}");
+            let v: Value = serde_json::from_str(s.split_once("\r\n\r\n").unwrap().1).unwrap();
+            v["choices"][0]["message"]["content"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(reply(wire_response(chat, body.clone(), Echo)), "effort=0.9 stop=[]");
+        assert_eq!(reply(wire_response(chat, body.clone(), StrictEcho)), "effort=0 stop=[]");
+        body["chat_template_kwargs"] = json!({"other":true});
+        assert_eq!(reply(wire_response(chat, body.clone(), Echo)), "effort=0.9 stop=[]");
+        assert!(wire_response(chat, body.clone(), StrictEcho).starts_with("HTTP/1.1 400"));
+        body.as_object_mut().unwrap().remove("chat_template_kwargs");
+        body["stop"] = json!(["end",false,""]);
+        assert_eq!(reply(wire_response(chat, body.clone(), Echo)), "effort=0.9 stop=[\"end\"]");
+        assert!(wire_response(chat, body, StrictEcho).starts_with("HTTP/1.1 400"));
+        let completion = json!({"prompt":"hello","stop":["end",false]});
+        let legacy = wire_response("/v1/completions", completion.clone(), Echo);
+        assert!(legacy.starts_with("HTTP/1.1 200") && legacy.contains(r#"stop=[\"end\"]"#), "{legacy}");
+        assert!(wire_response("/v1/completions", completion, StrictEcho).starts_with("HTTP/1.1 400"));
+    }
+
+    #[test]
+    fn completion_final_events_on_the_wire() {
+        let body = json!({"prompt":"hello","stream":true});
+        let legacy = wire_response("/v1/completions", body.clone(), Echo);
+        let strict = wire_response("/v1/completions", body, StrictEcho);
+        for (sse, expected_chunks) in [(legacy, 1), (strict, 2)] {
+            let mut frames: Vec<_> = sse.lines().filter_map(|s| s.strip_prefix("data: ")).collect();
+            assert_eq!(frames.pop(), Some("[DONE]"));
+            assert_eq!(frames.len(), expected_chunks, "{sse}");
+            let first: Value = serde_json::from_str(frames[0]).unwrap();
+            assert_eq!(first["choices"][0]["text"], "effort=0 stop=[]");
+            if expected_chunks == 2 {
+                let last: Value = serde_json::from_str(frames[1]).unwrap();
+                assert_eq!(last["choices"][0]["finish_reason"], "stop");
+                assert_eq!(last["usage"]["completion_tokens"], 1);
+            }
+        }
+    }
+
+    #[test]
+    fn redacted_assistant_blocks_on_both_messages_routes() {
+        let body = json!({"model":"echo","max_tokens":2,"messages":[
+            {"role":"user","content":"hello"}, {"role":"assistant","content":[
+            {"type":"text","text":"visible"},{"type":"redacted_thinking","data":"opaque"}]}]});
+        let legacy = anthropic::parse(body.to_string().as_bytes(), false, false).unwrap();
+        assert_eq!(legacy.params.messages[1], json!({"role":"assistant","content":[{"type":"text","text":"visible"}]}));
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            assert!(wire_response(path, body.clone(), Echo).starts_with("HTTP/1.1 200"));
+            let error = wire_response(path, body.clone(), StrictEcho);
+            assert!(error.starts_with("HTTP/1.1 400") && error.contains("redacted_thinking"), "{error}");
+        }
     }
 
     #[test]

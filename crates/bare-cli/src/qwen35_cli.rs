@@ -7,7 +7,7 @@ use bare_model::{
     qwen35::{
         is_generation_eos, Qwen35Archive, Qwen35Binding, Qwen35Config, Qwen35Engine, PREFILL_CHUNK,
     },
-    tokenizer::Qwen35ChatTemplate,
+    tokenizer::{ByteLevelDecoder, Qwen35ChatTemplate},
     BareModelEngine, BareTokenizer, GenOutput, SamplingParams,
 };
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig};
@@ -127,6 +127,7 @@ impl Backend {
     fn load(dir: &Path, context: Option<usize>, mem: MemoryGuardConfig) -> Result<Self, String> {
         let start = Instant::now();
         let tokenizer = BareTokenizer::from_dir(dir)?;
+        tokenizer.byte_level_decoder()?;
         let template = Qwen35ChatTemplate::load(dir)?;
         let marker = |text| match tokenizer.encode(text, false)?.as_slice() {
             &[id] => Ok(id),
@@ -218,6 +219,86 @@ struct Output<'a> {
     max_tokens: usize,
 }
 
+struct TextStream<'a> {
+    decoder: ByteLevelDecoder<'a>,
+    markers: Option<(u32, u32)>,
+    thinking: bool,
+    after_think: bool,
+    stops: &'a [String],
+    pending: StopText,
+    stopped: bool,
+    event: &'a mut dyn FnMut(StreamEvent) -> bool,
+}
+
+impl<'a> TextStream<'a> {
+    fn new(
+        tokenizer: &'a BareTokenizer,
+        markers: Option<(u32, u32)>,
+        thinking: bool,
+        stops: &'a [String],
+        event: &'a mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            decoder: tokenizer.byte_level_decoder()?,
+            markers,
+            thinking,
+            after_think: false,
+            stops,
+            pending: StopText::default(),
+            stopped: false,
+            event,
+        })
+    }
+
+    fn emit(&mut self, text: String) -> bool {
+        text.is_empty()
+            || (self.event)(if self.thinking {
+                StreamEvent::Reasoning(text)
+            } else {
+                StreamEvent::Content(text)
+            })
+    }
+
+    fn delta(&mut self, mut text: String) -> bool {
+        if self.after_think {
+            text = text.trim_start_matches('\n').to_owned();
+            self.after_think = text.is_empty();
+        }
+        let (ready, stop) = self.pending.push(text, self.stops);
+        self.stopped = stop;
+        self.emit(ready) && !stop
+    }
+
+    fn finish_field(&mut self) -> bool {
+        let tail = self.decoder.finish();
+        if !self.delta(tail) {
+            return false;
+        }
+        let partial_stop = std::mem::take(&mut self.pending.0);
+        self.emit(partial_stop)
+    }
+
+    fn push(&mut self, id: u32) -> Result<bool, String> {
+        if is_generation_eos(id) {
+            self.finish_field();
+            self.stopped = true;
+            return Ok(false);
+        }
+        if let Some((start, end)) = self.markers {
+            if id == start || id == end {
+                if !self.finish_field() {
+                    return Ok(false);
+                }
+                self.thinking = id == start;
+                self.after_think = !self.thinking;
+                return Ok(true);
+            }
+        }
+        let delta = self.decoder.step(id)?;
+        Ok(self.delta(delta))
+    }
+}
+
 impl Backend {
     fn generate(
         &mut self,
@@ -255,21 +336,17 @@ impl Backend {
             return Err("request cancelled".into());
         }
         let prefix_ms = started.elapsed().as_secs_f64() * 1000.;
-        let mut decode = self.tokenizer.incremental_decoder();
+        let markers = output.chat.then_some((self.think_start, self.think_end));
+        let mut text = TextStream::new(
+            &self.tokenizer,
+            markers,
+            output.thinking,
+            &output.sampling.stop,
+            event,
+        )?;
         let mut error = None;
         let mut ttft_ms = None;
-        let mut thinking = output.thinking;
-        let mut after_think = false;
-        let mut stopped = false;
-        let mut pending = StopText::default();
-        let mut emit = |text: String, reasoning| {
-            text.is_empty()
-                || event(if reasoning {
-                    StreamEvent::Reasoning(text)
-                } else {
-                    StreamEvent::Content(text)
-                })
-        };
+        let mut running = true;
         let mut gen = generate_stream(
             &mut self.engine,
             tail,
@@ -281,34 +358,16 @@ impl Backend {
                         return false;
                     }
                     ttft_ms.get_or_insert_with(|| started.elapsed().as_secs_f64() * 1000.);
-                    if is_generation_eos(id) {
-                        stopped = true;
-                        return false;
-                    }
-                    if output.chat && (id == self.think_start || id == self.think_end) {
-                        if !emit(std::mem::take(&mut pending.0), thinking) {
+                    match text.push(id) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            running = false;
                             return false;
                         }
-                        thinking = id == self.think_start;
-                        after_think = !thinking;
-                        continue;
-                    }
-                    let mut delta = match decode(id) {
-                        Ok(Some(delta)) => delta,
-                        Ok(None) => continue,
                         Err(e) => {
                             error = Some(e);
                             return false;
                         }
-                    };
-                    if after_think {
-                        delta = delta.trim_start_matches('\n').to_owned();
-                        after_think = delta.is_empty();
-                    }
-                    let (text, stop) = pending.push(delta, &output.sampling.stop);
-                    stopped = stop;
-                    if !emit(text, thinking) || stop {
-                        return false;
                     }
                 }
                 true
@@ -317,15 +376,15 @@ impl Backend {
         if let Some(e) = error {
             return Err(e);
         }
-        if !cancelled() {
-            emit(pending.0, thinking);
+        if running && !cancelled() {
+            text.finish_field();
         }
         gen.prefill_ms += prefix_ms;
         let stats = GenerateStats {
             prompt_tokens: ids.len(),
             completion_tokens: gen.token_ids.len(),
             ttft_ms,
-            finish_reason: if stopped { "stop" } else { "length" }.into(),
+            finish_reason: if text.stopped { "stop" } else { "length" }.into(),
             decode_tok_s: Some(gen.decode_tok_s),
             ..Default::default()
         };
@@ -334,6 +393,10 @@ impl Backend {
 }
 
 impl InferenceBackend for Backend {
+    fn strict_text_api() -> bool {
+        true
+    }
+
     fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -494,6 +557,79 @@ pub(super) fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires pinned BARE_QWEN35_MODEL tokenizer (CPU only)"]
+    fn pinned_text_stream_flushes_utf8_and_stops_in_the_original_field() {
+        let tok = BareTokenizer::from_dir(std::env::var("BARE_QWEN35_MODEL").unwrap()).unwrap();
+        let render = |ids: &[u32], thinking, stops: &[String]| {
+            let (mut reason, mut content) = (String::new(), String::new());
+            let mut emit = |ev| {
+                match ev {
+                    StreamEvent::Reasoning(r) => reason.push_str(&r),
+                    StreamEvent::Content(c) => content.push_str(&c),
+                    _ => panic!("unexpected stream event"),
+                }
+                true
+            };
+            let mut stream =
+                TextStream::new(&tok, Some((248068, 248069)), thinking, stops, &mut emit).unwrap();
+            if ids.iter().all(|&id| stream.push(id).unwrap()) {
+                stream.finish_field(); // token limit
+            }
+            let stopped = stream.stopped;
+            (reason, content, stopped)
+        };
+        assert_eq!(tok.decode(&[5513, 28373], false).unwrap(), "� �");
+        assert_eq!(tok.decode(&[9008, 104, 254], false).unwrap(), "🫠");
+        let mut decoder = tok.byte_level_decoder().unwrap();
+        for _ in 0..1024 {
+            assert_eq!(decoder.step(5513).unwrap(), "�");
+            assert_eq!(decoder.step(28373).unwrap(), " �");
+        }
+        assert_eq!(decoder.step(9008).unwrap(), "");
+        assert_eq!(decoder.step(104).unwrap(), "");
+        assert_eq!(decoder.step(254).unwrap(), "🫠");
+        assert!(decoder.finish().is_empty());
+        for ids in [
+            &[5513, 28373][..],
+            &[9008, 104, 254],
+            &[44, 9008, 104],
+            &[187, 94],
+        ] {
+            let want = tok.decode(ids, false).unwrap();
+            for eos in [None, Some(248044), Some(248046)] {
+                let mut sequence = ids.to_vec();
+                sequence.extend(eos);
+                assert_eq!(
+                    render(&sequence, false, &[]),
+                    (String::new(), want.clone(), eos.is_some())
+                );
+            }
+        }
+        let before = [5513, 44, 9008, 104];
+        let after = [254, 28373];
+        for (marker, thinking) in [(248069, true), (248068, false)] {
+            let ids = [&before[..], &[marker], &after].concat();
+            let (r, c, stop) = render(&ids, thinking, &["M�!".into()]);
+            let (first, second) = if thinking { (r, c) } else { (c, r) };
+            assert_eq!(first, tok.decode(&before, false).unwrap());
+            assert_eq!(second, tok.decode(&after, false).unwrap());
+            assert!(!stop);
+        }
+        // The incomplete code point becomes U+FFFD on flush, completing a
+        // withheld stop. Neither the delimiter nor any following field may leak.
+        for end in [None, Some(248046), Some(248069)] {
+            let mut ids = vec![5513, 44, 9008];
+            if let Some(end) = end {
+                ids.extend([end, 28373]);
+            }
+            assert_eq!(
+                render(&ids, true, &["M�".into()]),
+                ("�".into(), String::new(), true)
+            );
+        }
+    }
 
     #[test]
     fn stop_text_holds_partial_matches_across_utf8_deltas() {
