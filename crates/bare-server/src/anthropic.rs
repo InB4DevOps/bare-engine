@@ -265,6 +265,9 @@ pub(crate) fn parse(body: &[u8], count_only: bool, strict_text: bool) -> Result<
     for msg in &req.messages {
         translate_message(msg, &mut messages, strict_text)?;
     }
+    if strict_text && messages.last().is_some_and(|m| m["role"] == "assistant") {
+        return Err("assistant prefill is unsupported on this backend; end with a user turn".into());
+    }
     if !messages
         .iter()
         .any(|m| matches!(m["role"].as_str(), Some("user" | "tool")))
@@ -557,6 +560,19 @@ mod tests {
     use std::net::TcpListener;
 
     struct Fixture;
+
+    #[test]
+    fn strict_messages_reject_an_assistant_prefill_on_both_routes() {
+        let body = json!({"model":"fixture","max_tokens":1,"messages":[
+            {"role":"user","content":"Name a planet."},
+            {"role":"assistant","content":"The planet is"}
+        ]}).to_string();
+        for count_only in [false, true] {
+            let err = parse(body.as_bytes(), count_only, true).err().expect("unsupported continuation accepted");
+            assert!(err.contains("assistant prefill"), "{err}");
+            assert!(parse(body.as_bytes(), count_only, false).is_ok());
+        }
+    }
 
     #[test]
     fn thinking_budgets_select_backend_efforts_on_both_routes() {
