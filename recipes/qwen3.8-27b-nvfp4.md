@@ -162,6 +162,39 @@ for shape in ("rust", "prose", "32768", "65536", "131072"):
         print(metric, statistics.median(values), (min(values), max(values)))
 ```
 
+### GB10 target-only weight layout
+
+The Qwen loader repacks FP8 and NVFP4 matrix bytes once at load time. Each
+128-byte fragment contains 16 bytes from each of eight output rows. Scale
+tensors remain in checkpoint order. This changes neither the checkpoint nor
+the number of device bytes used for weights. `qwen35_bench_ids` reports
+`load_ms` for engine construction separately from prefill and decode; it
+excludes device/context creation.
+
+On the weights-only prototype, three warmed batch-one target-only runs per
+prompt gave these median decode rates. All six prototype runs matched stock
+BARE's output IDs; the vLLM 0.34.0 eager Rust continuation also matched.
+
+| Raw prompt | Stock BARE tok/s | Weights-only prototype tok/s | vLLM 0.34.0 eager tok/s |
+|---|---:|---:|---:|
+| Rust (21 IDs) | 5.88 | 9.90 | 11.07 |
+| Prose (10 IDs) | 5.87 | 9.88 | 11.06 |
+
+Target-only prototype prefill through the first token, at fixed capacity
+65,537 with no prefix reuse, three reset trials per length:
+
+| Prompt IDs | Median seconds (min–max) | Prompt tok/s |
+|---:|---:|---:|
+| 128 | 0.295 (0.293–0.297) | 433 |
+| 512 | 1.166 (1.165–1.168) | 439 |
+| 1,024 | 2.358 (2.351–2.359) | 434 |
+| 2,048 | 4.845 (4.844–4.851) | 423 |
+| 4,096 | 10.302 (10.296–10.315) | 398 |
+| 8,192 | 23.295 (23.263–23.320) | 352 |
+| 16,384 | 56.669 (56.576–56.713) | 289 |
+| 32,768 | 152.396 (152.293–152.412) | 215 |
+| 65,536 | 516.954 (515.951–517.421) | 127 |
+
 ### Native MTP
 
 Pass `-mtp N` or `--mtp N` to `inspect`, `run`, `bench` or `serve`, where `N` is 1, 2, or 3. Standalone `--mtp` retains depth one. At depth three, greedy generation applies the native head recursively to propose three tokens, verifies up to four causal positions together, and consumes only the matching draft prefix before a correction. Sampled requests on an MTP-enabled server use ordinary target sampling. Without this option the engine does not allocate the drafter. At capacity 131,328, depth one adds **1,274,965,248 bytes** to the plan.
