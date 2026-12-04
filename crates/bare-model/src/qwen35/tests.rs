@@ -118,7 +118,12 @@ impl Fixture {
                 _ => 1,
             };
             if elements == 1 {
-                scalars.push((len, size));
+                let bits = t
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("fixture_f32_bits")
+                    .map_or(1f32.to_bits(), |v| v.as_u64().unwrap() as u32);
+                scalars.push((len, size, bits));
             }
             let end = len + elements * size;
             t["data_offsets"] = json!([len, end]);
@@ -131,12 +136,13 @@ impl Fixture {
         file.write_all(&header).unwrap();
         let start = 8 + header.len() as u64;
         file.set_len(start + len).unwrap();
-        for (off, size) in scalars {
+        for (off, size, bits) in scalars {
             file.seek(SeekFrom::Start(start + off)).unwrap();
             if size == 4 {
-                file.write_all(&1f32.to_le_bytes()).unwrap();
+                file.write_all(&bits.to_le_bytes()).unwrap();
             } else {
-                file.write_all(&0x3f80u16.to_le_bytes()).unwrap();
+                file.write_all(&((bits >> 16) as u16).to_le_bytes())
+                    .unwrap();
             }
         }
     }
@@ -199,6 +205,27 @@ fn malformed_configs_name_the_field() {
             .config(|c| *c.pointer_mut(pointer).unwrap() = value)
             .unwrap_err();
         assert!(error.contains(field), "{pointer}: {error}");
+    }
+}
+
+#[test]
+fn calibration_scalars_require_positive_finite_payloads() {
+    let f = Fixture::new();
+    let cfg = f.config(|_| {}).unwrap();
+    for name in [
+        "model.language_model.layers.3.self_attn.k_scale",
+        "model.language_model.layers.0.mlp.up_proj.weight_global_scale",
+    ] {
+        for value in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let st = f.archive(|h| h[name]["fixture_f32_bits"] = json!(value.to_bits()));
+            let error = Qwen35Binding::bind(&cfg, &st)
+                .err()
+                .expect("invalid scalar accepted");
+            assert!(
+                error.contains(name) && error.contains("positive finite"),
+                "{error}"
+            );
+        }
     }
 }
 

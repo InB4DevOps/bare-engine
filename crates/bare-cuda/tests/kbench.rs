@@ -2418,6 +2418,22 @@ fn kbench_qwen35_projection() {
         }
     }
 
+    // Keep the kernel address aligned; check both immediately adjacent guards
+    // after synchronization. Quantized rows and scales share one scratch extent.
+    const GUARD: usize = 256;
+    fn guarded(bytes: usize) -> DeviceBuffer {
+        let mut buf = DeviceBuffer::alloc_managed(GUARD + bytes + GUARD).unwrap();
+        unsafe { buf.as_host_slice_mut::<u8>() }.fill(0xa5);
+        buf
+    }
+    fn checked_payload<'a>(label: &str, buf: &'a DeviceBuffer) -> &'a [u8] {
+        let bytes = unsafe { buf.as_host_slice::<u8>() };
+        let end = bytes.len() - GUARD;
+        check_bytes(label, &bytes[..GUARD], &[0xa5; GUARD]);
+        check_bytes(label, &bytes[end..], &[0xa5; GUARD]);
+        &bytes[GUARD..end]
+    }
+
     let dev = CudaDevice::get(0).unwrap();
     let _ctx = CudaContext::primary(&dev).unwrap();
     let stream = CudaStream::new().unwrap();
@@ -2455,23 +2471,24 @@ fn kbench_qwen35_projection() {
         let single = data.split_off(..n * 2).unwrap();
         assert!(data.is_empty());
         for (rows, expected) in [(1, single), (m, batch)] {
-            let scratch = DeviceBuffer::alloc_managed(weights.scratch_bytes(rows as u32, k as u32)).unwrap();
-            let out = DeviceBuffer::alloc_managed(rows * n * if logits { 4 } else { 2 }).unwrap();
+            let scratch = guarded(weights.scratch_bytes(rows as u32, k as u32));
+            let out = guarded(rows * n * if logits { 4 } else { 2 });
+            let out_ptr = out.as_device_ptr() + GUARD as u64;
             let output = if logits {
-                ProjectionOutput::LogitsF32(out.as_device_ptr())
+                ProjectionOutput::LogitsF32(out_ptr)
             } else {
-                ProjectionOutput::Bf16(out.as_device_ptr())
+                ProjectionOutput::Bf16(out_ptr)
             };
             unsafe {
                 kernels.project(&stream, x.as_device_ptr(), weights, rows as u32, k as u32,
-                                n as u32, scratch.as_device_ptr(), output).unwrap();
+                                n as u32, scratch.as_device_ptr() + GUARD as u64, output).unwrap();
             }
             stream.synchronize().unwrap();
-            let scratch = unsafe { scratch.as_host_slice::<u8>() };
+            let scratch = checked_payload("projection scratch guard", &scratch);
             let (q, s) = scratch.split_at(rows * row_bytes);
             check_bytes(&format!("{label} m={rows} activation scales"), s, &a_scales[..rows * scale_bytes]);
             check_bytes(&format!("{label} m={rows} packed activations"), q, &aq[..q.len()]);
-            let got = unsafe { out.as_host_slice::<u8>() };
+            let got = checked_payload("projection output guard", &out);
             if logits {
                 let expected_f32: Vec<_> = expected.as_chunks::<2>().0.iter()
                     .flat_map(|b| [0, 0, b[0], b[1]]).collect();
@@ -2489,14 +2506,16 @@ fn kbench_qwen35_projection() {
         if label == "NVFP4" {
             let rows = 65_537;
             let x = upload(&input[..k * 2].repeat(rows));
-            let scratch = DeviceBuffer::alloc(weights.scratch_bytes(rows as u32, k as u32)).unwrap();
-            let out = DeviceBuffer::alloc_managed(2 * rows).unwrap();
+            let scratch = guarded(weights.scratch_bytes(rows as u32, k as u32));
+            let out = guarded(2 * rows);
             unsafe {
                 kernels.project(&stream, x.as_device_ptr(), weights, rows as u32, k as u32,
-                                1, scratch.as_device_ptr(), ProjectionOutput::Bf16(out.as_device_ptr())).unwrap();
+                                1, scratch.as_device_ptr() + GUARD as u64,
+                                ProjectionOutput::Bf16(out.as_device_ptr() + GUARD as u64)).unwrap();
             }
             stream.synchronize().unwrap();
-            check_bytes("tall partial NVFP4 tile", unsafe { out.as_host_slice() }, &single[..2].repeat(rows));
+            checked_payload("tall projection scratch guard", &scratch);
+            check_bytes("tall partial NVFP4 tile", checked_payload("tall projection output guard", &out), &single[..2].repeat(rows));
         }
     };
     let nvfp4 = include_bytes!("fixtures/qwen35/nvfp4.bin");
@@ -3009,26 +3028,33 @@ fn kbench_qwen35_delta() {
         let (mut matrix, mut history) = seeded();
         assert!(call(&matrix, &history, 0, 0).is_err());
         call(&matrix, &history, 0, 4).unwrap(); // A
-        let collect_b = |matrix: &DeviceBuffer, history: &DeviceBuffer| {
+        let collect_b = |matrix: &DeviceBuffer, history: &DeviceBuffer, poison: u16| {
+            // Distinct BF16 NaN sentinels detect skipped stores even if the same
+            // lanes are skipped on fresh and reset. Only overwrite B's five rows.
+            stream.synchronize().unwrap();
+            let b_start = out.as_device_ptr() + (4 * V * 2) as u64;
+            bare_cuda::copy_to_device_sync(b_start, &poison.to_le_bytes().repeat(5 * V)).unwrap();
             call(matrix, history, 4, 5).unwrap();
+            let b = download(&out, T * V * 2)[4 * V * 2..].to_vec();
+            assert!(b.as_chunks::<2>().0.iter().all(|w| *w != poison.to_le_bytes()), "unwritten B output");
             (
-                download(&out, T * V * 2)[4 * V * 2..].to_vec(),
+                b,
                 download(matrix, V * D * 4),
                 download(history, 3 * C * 2),
             )
         };
-        let continued = collect_b(&matrix, &history);
+        let continued = collect_b(&matrix, &history, 0x7fc1);
         let (mut fresh_m, mut fresh_h) = (
             DeviceBuffer::alloc(V * D * 4).unwrap(),
             DeviceBuffer::alloc(3 * C * 2).unwrap(),
         );
         fresh_m.memset_zero(&stream).unwrap();
         fresh_h.memset_zero(&stream).unwrap();
-        let fresh = collect_b(&fresh_m, &fresh_h);
+        let fresh = collect_b(&fresh_m, &fresh_h, 0x7fc2);
         assert!(continued.0 != fresh.0, "nonzero state must affect prompt B");
         matrix.memset_zero(&stream).unwrap();
         history.memset_zero(&stream).unwrap();
-        assert!(collect_b(&matrix, &history) == fresh, "reset vs fresh");
+        assert!(collect_b(&matrix, &history, 0x7fc3) == fresh, "reset vs fresh");
         for n in [1, rows] {
             let ms = time(&stream, 20, || call(&matrix, &history, 0, n).unwrap());
             println!("real={real}: {ms:.4} ms / {n}-row chunk");
