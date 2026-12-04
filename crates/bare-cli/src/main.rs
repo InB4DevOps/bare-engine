@@ -2123,8 +2123,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let kind = ModelKind::detect(&dir)?;
     if kind == ModelKind::Qwen35 {
         qwen35_flags.check()?;
-        if batch_lanes != 1 || prefix_slots.is_some_and(|n| n > 1) {
-            return Err("qwen3_5 supports one live sequence and no saved prefix slots".into());
+        if batch_lanes != 1 {
+            return Err("qwen3_5 supports one live sequence".into());
+        }
+        if prefix_slots.is_some_and(|n| n > 0) {
+            return Err("qwen3_5 cannot reuse a prefix; use --prefix-slots 0 or auto".into());
         }
         return qwen35_cli::serve(&dir, engine_options.max_seq_len, engine_options.mem_cfg,
             &bind_addr, model_spec.to_string_lossy().into_owned(), serve_config);

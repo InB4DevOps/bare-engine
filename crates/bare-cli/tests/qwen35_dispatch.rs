@@ -35,6 +35,17 @@ fn qwen35_dispatches_local_directory_and_cached_repo() {
             "{stderr}"
         );
     }
+    for slots in ["1", "2"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_bare"))
+            .args(["serve", snapshot.to_str().unwrap(), "--prefix-slots", slots])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains("--prefix-slots"),
+            "{error}"
+        );
+    }
     // Both snapshots satisfy file discovery. Switch refs/main twice so a
     // directory-order fallback cannot accidentally satisfy both checks.
     let snapshots = snapshot.parent().unwrap();

@@ -101,7 +101,7 @@ See turnkey model playbooks in [recipes/inkling-2-mini.md](recipes/inkling-2-min
 | `--fp8-dense` | off | Both | Quantize dense trunk projections (Inkling) or LM head (Qwen) to E4M3 FP8 at load |
 | `--batch-lanes <1..=8>` | `1` | `serve` (Inkling) | Enable multi-lane continuous batching backed by the shared `262K` paged KV pool |
 | `--max-seq-len <N>` | `auto` | Both | Max sequence context length (auto-sized by `MemoryGuard` when omitted) |
-| `--prefix-slots <auto\|0..N>` | `auto` (`2` on 128G, `1` on 64G) | `serve` | Retained L1 GPU prefix-cache conversations (`0` disables prefix reuse) |
+| `--prefix-slots <auto\|0..N>` | `auto` (`2` on 128G, `1` on 64G for cache-capable backends) | `serve` | Retained conversations, including the live one (`0` disables reuse). Qwen3.5 accepts only `auto` or `0`; both disable reuse. |
 | `--ssd-cache-dir <path>` | `BARE_SSD_CACHE_DIR` | `serve` | Directory for zero-copy `O_DIRECT` NVMe SSD prefix cache tier |
 | `--ssd-cache-gb <float>` | `32.0` | `serve` | Disk cap in GiB for LRU eviction in `--ssd-cache-dir` |
 | `--prefill-chunk <1..=4096>` | `4096` (128G) / `2048` (64G) | `run`, `bench` | Max tokens per batched prefill chunk (`1024` when `--exact-prefill` is set) |
@@ -129,18 +129,18 @@ See turnkey model playbooks in [recipes/inkling-2-mini.md](recipes/inkling-2-min
 
 ### Per-Request HTTP API Parameters
 
-Supported dynamically per request without restarting `bare serve`:
+Parameters vary by backend. **Qwen3.5 is text-only**: it supports neither tool calling nor structured output. It runs multiple sampled choices (`n > 1`, positive temperature, non-streaming) serially and resets the sequence before each choice; cached input tokens are always zero. Its chat template accepts `none`, `low`, `medium`, `high`, and `xhigh` effort levels (or their numeric equivalents), rather than arbitrary numeric efforts.
 
 | Parameter | Endpoints | Description |
 | :--- | :--- | :--- |
 | `messages`, `system` | `/v1/chat/completions`, `/v1/messages` | Conversation turns (text, base64 images, tool calls, tool results, prior reasoning) |
 | `stream` | All generation routes | `true` for Server-Sent Events (OpenAI chunks or Anthropic `message_start`..`message_stop`) |
-| `max_tokens` / `max_completion_tokens` | All generation routes | Maximum generated tokens |
+| `max_tokens` | All generation routes | Maximum generated tokens. Both Qwen3.5 OpenAI routes also accept `max_completion_tokens`. Use a positive integer; if both names are present their values must agree. |
 | `temperature`, `top_p`, `seed` | All generation routes | Greedy (`temperature: 0`) or exact sampled decoding |
-| `n` (`1..=8`) | `/v1/chat/completions`, `/v1/completions` | Parallel non-streaming completions reusing the prefilled prompt |
+| `n` (`1..=8`) | `/v1/chat/completions`, `/v1/completions` | Multiple non-streaming sampled completions; parallelism and prompt reuse depend on the backend |
 | `stop` / `stop_sequences` | All generation routes | Custom string stop sequences |
 | `reasoning_effort` | `/v1/chat/completions` | Default `0.9`. `"none"` (`0.0`, skips thinking completely), `"minimal"` (`0.1`), `"low"` (`0.2`), `"medium"` (`0.7`), `"high"` (`0.9`), `"xhigh"`/`"max"` (`0.99`), or a number `0.0..=0.99` |
-| `thinking` | `/v1/messages` | `{"type": "disabled"}` or `{"type": "enabled", "budget_tokens": N}` |
+| `thinking` | `/v1/messages`, `/v1/messages/count_tokens` | `disabled`, `adaptive`, or `enabled` with a positive `budget_tokens`. On Qwen3.5, enabled budgets select a template effort: low through 2,048, medium through 8,192, then high. Adaptive selects medium. These tiers do not impose a separate reasoning-token limit. |
 | `response_format` | `/v1/chat/completions` | `{"type": "text"}`, `{"type": "json_object"}`, or strict `{"type": "json_schema", ...}` |
 | `tools`, `tool_choice` | `/v1/chat/completions`, `/v1/messages` | Function/tool definitions (`auto`, `none`, `any`, or specific tool) |
 | `refusal_guard` | `/v1/chat/completions`, `/v1/messages` | Default `true` (3× nudge / 8× stop on repeated identical tool-permission denials); `false` disables |
