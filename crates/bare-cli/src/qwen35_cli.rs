@@ -55,7 +55,7 @@ pub(super) fn inspect(
     dir: &Path,
     context: Option<usize>,
     mem: MemoryGuardConfig,
-    mtp: bool,
+    mtp: usize,
 ) -> Result<(), String> {
     let cfg = Qwen35Config::from_file(dir.join("config.json"))?;
     let archive = Qwen35Archive::open_dir(dir)?;
@@ -63,11 +63,11 @@ pub(super) fn inspect(
     let context = context.unwrap_or(DEFAULT_CONTEXT);
     let chunk = PREFILL_CHUNK.min(context);
     let mut estimate = binding.estimate(context, chunk)?;
-    if mtp {
+    if mtp != 0 {
         let head = bare_model::qwen35::MtpBinding::open(dir)?;
         println!(
-            "Native one-token MTP: {} extra bytes",
-            head.include_in(&mut estimate, context, chunk)?
+            "Native MTP depth {mtp}: {} extra bytes",
+            head.include_depth(&mut estimate, context, chunk, mtp)?
         );
     }
     let budget = estimate.guarded_budget(&MemoryGuard::new(mem))?;
@@ -133,7 +133,7 @@ impl Backend {
         dir: &Path,
         context: Option<usize>,
         mem: MemoryGuardConfig,
-        mtp: bool,
+        mtp: usize,
     ) -> Result<Self, String> {
         let start = Instant::now();
         let tokenizer = BareTokenizer::from_dir(dir)?;
@@ -147,16 +147,12 @@ impl Backend {
         let think_end = marker("</think>")?;
         let dev = CudaDevice::get(0).map_err(|e| e.to_string())?;
         let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
-        let load = if mtp {
-            Qwen35Engine::load_with_mtp
-        } else {
-            Qwen35Engine::load
-        };
-        let engine = load(
+        let engine = Qwen35Engine::load_with_mtp_depth(
             dir,
             ctx,
             &MemoryGuard::new(mem),
             context.unwrap_or(DEFAULT_CONTEXT),
+            mtp,
         )?;
         println!(
             "Cold load: {:.1} ms (qwen3_5, context={}, chunk={})",
@@ -505,7 +501,7 @@ pub(super) fn run(
     prompt: Prompt,
     max_tokens: usize,
     sampling: &SamplingParams,
-    mtp: bool,
+    mtp: usize,
 ) -> Result<(), String> {
     let mut backend = Backend::load(dir, context, mem, mtp)?;
     let ids = prompt.encode(&backend)?;
@@ -551,7 +547,7 @@ pub(super) fn bench(
     mem: MemoryGuardConfig,
     prompt: Prompt,
     tokens: usize,
-    mtp: bool,
+    mtp: usize,
 ) -> Result<(), String> {
     let mut backend = Backend::load(dir, context, mem, mtp)?;
     let ids = prompt.encode(&backend)?;
@@ -563,7 +559,7 @@ pub(super) fn bench(
     engine.reset_caches()?;
     let gen = generate_stream(engine, &ids, tokens, &sampling, &mut |_| true)?;
     print_metrics(ids.len(), &gen);
-    if mtp {
+    if mtp != 0 {
         let (proposed, accepted) = engine.mtp_counts();
         println!("MTP drafts accepted: {accepted}/{proposed}");
     }
@@ -578,7 +574,7 @@ pub(super) fn serve(
     bind: &str,
     model_id: String,
     config: ServeConfig,
-    mtp: bool,
+    mtp: usize,
 ) -> Result<(), String> {
     let mut backend = Backend::load(dir, context, mem, mtp)?;
     backend.model_id = model_id;

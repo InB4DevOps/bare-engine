@@ -1,6 +1,7 @@
 use super::*;
 use crate::qwen35::mtp::MtpOffsets;
 use bare_cuda::kernels::InklingKernels;
+use std::collections::VecDeque;
 
 pub(super) const ROW: u64 = (HIDDEN * 2) as u64;
 const Q: usize = QUERY_HEADS * HEAD_DIM;
@@ -15,12 +16,17 @@ pub(super) struct Draft {
     pub(super) hidden: DeviceBuffer,
     scores: DeviceBuffer,
     host: Vec<f32>,
-    pub(super) matrices: DeviceBuffer,
-    pub(super) histories: DeviceBuffer,
-    pub(super) pending: Option<u32>,
+    pub(super) states: Vec<(DeviceBuffer, DeviceBuffer)>,
+    pub(super) pending: VecDeque<VerifiedRow>,
     pub(super) prepared: Option<(usize, u32)>,
-    pub(super) proposed: usize,
-    pub(super) accepted: usize,
+    pub(super) proposed: [usize; MAX_MTP_DEPTH],
+    pub(super) accepted: [usize; MAX_MTP_DEPTH],
+}
+
+pub(super) struct VerifiedRow {
+    input: u32,
+    row: usize,
+    state_slot: usize,
 }
 
 impl Draft {
@@ -29,6 +35,7 @@ impl Draft {
         plan: &MemoryEstimate,
         cap: usize,
         chunk: usize,
+        depth: usize,
     ) -> Result<Self, String> {
         let alloc = |bytes| DeviceBuffer::alloc(bytes).map_err(cuda);
         let arena = alloc(binding.arena_bytes() as usize)?;
@@ -48,14 +55,20 @@ impl Draft {
             kv: alloc(cap * KV * 2)?,
             scale,
             hidden: alloc((chunk + 2) * ROW as usize)?,
-            scores: alloc(VOCAB * 4)?,
+            scores: alloc(depth * VOCAB * 4)?,
             host: vec![0.; VOCAB],
-            matrices: alloc(plan.recurrent_bytes as usize)?,
-            histories: alloc(plan.conv_history_bytes as usize)?,
-            pending: None,
+            states: (0..depth)
+                .map(|_| {
+                    Ok::<_, String>((
+                        alloc(plan.recurrent_bytes as usize)?,
+                        alloc(plan.conv_history_bytes as usize)?,
+                    ))
+                })
+                .collect::<Result<_, _>>()?,
+            pending: VecDeque::with_capacity(depth),
             prepared: None,
-            proposed: 0,
-            accepted: 0,
+            proposed: [0; MAX_MTP_DEPTH],
+            accepted: [0; MAX_MTP_DEPTH],
         })
     }
 
@@ -170,7 +183,7 @@ impl Draft {
     }
 }
 
-fn read_scores(device: &DeviceBuffer, scores: &mut [f32]) -> Result<(), CudaError> {
+fn read_scores(device: u64, scores: &mut [f32]) -> Result<(), CudaError> {
     // All bit patterns are valid f32 and we overwrite the whole initialized row.
     let bytes = unsafe {
         std::slice::from_raw_parts_mut(
@@ -178,29 +191,44 @@ fn read_scores(device: &DeviceBuffer, scores: &mut [f32]) -> Result<(), CudaErro
             std::mem::size_of_val(scores),
         )
     };
-    copy_from_device_sync(bytes, device.as_device_ptr())
+    copy_from_device_sync(bytes, device)
 }
 
 impl Qwen35Engine {
     pub fn mtp_counts(&self) -> (usize, usize) {
-        self.draft
-            .as_ref()
-            .map_or((0, 0), |d| (d.proposed, d.accepted))
+        self.draft.as_ref().map_or((0, 0), |d| {
+            (d.proposed.iter().sum(), d.accepted.iter().sum())
+        })
+    }
+
+    pub fn mtp_counts_by_position(&self) -> Vec<(usize, usize)> {
+        self.draft.as_ref().map_or_else(Vec::new, |d| {
+            (0..d.states.len())
+                .map(|i| (d.proposed[i], d.accepted[i]))
+                .collect()
+        })
     }
 
     /// Return the verified first choice. If accepted, save the second row in
     /// shadow buffers: EOS/cancellation can stop after the first callback.
     pub fn verify_pair(&mut self, current: u32, draft_id: u32) -> Result<u32, String> {
+        self.verify_chain(current, &[draft_id])
+    }
+
+    fn verify_chain(&mut self, current: u32, drafts: &[u32]) -> Result<u32, String> {
+        let rows = drafts.len() + 1;
         if !self.valid
             || !self.draft_active
             || self.position == 0
-            || self.position == 255
-            || self.capacity - self.position < 2
-            || [current, draft_id]
-                .iter()
+            || drafts.is_empty()
+            || drafts.len() > self.draft.as_ref().unwrap().states.len()
+            || (self.position < 256 && self.position + rows > 256)
+            || self.capacity - self.position < rows
+            || std::iter::once(&current)
+                .chain(drafts)
                 .any(|&v| v as usize >= self.sampleable_vocab)
         {
-            return Err("MTP pair needs two valid positions within one attention split regime and valid token IDs".into());
+            return Err("invalid MTP chain length, token ID, or verification range".into());
         }
         self.ctx.set_current().map_err(cuda)?;
         self.valid = false;
@@ -217,35 +245,59 @@ impl Qwen35Engine {
             )
             .map_err(cuda)?;
         }
-        let chunk = Chunk::new(self, 2);
-        chunk.target(
-            &[current, draft_id],
-            self.position,
-            true,
-            &[],
-            &mut |_, _| Ok(()),
-        )?;
+        let inputs: Vec<_> = std::iter::once(current)
+            .chain(drafts.iter().copied())
+            .collect();
+        let chunk = Chunk::new(self, rows);
+        chunk.target(&inputs, self.position, true, &[], &mut |_, _| Ok(()))?;
         chunk
             .norm(self.weights.final_norm, Some(chunk.branch))
             .map_err(cuda)?;
         let hidden = d.hidden.as_device_ptr();
-        copy_device_async(hidden, chunk.normed, 2 * ROW as usize, &self.stream).map_err(cuda)?;
+        copy_device_async(hidden, chunk.normed, rows * ROW as usize, &self.stream).map_err(cuda)?;
         chunk
             .logits_from(hidden, self.scores.as_device_ptr())
             .map_err(cuda)?;
-        chunk
-            .logits_from(hidden + ROW, d.scores.as_device_ptr())
-            .map_err(cuda)?;
+        for i in 1..rows {
+            chunk
+                .logits_from(
+                    hidden + i as u64 * ROW,
+                    d.scores.as_device_ptr() + ((i - 1) * VOCAB * 4) as u64,
+                )
+                .map_err(cuda)?;
+        }
         self.stream.synchronize().map_err(cuda)?;
-        read_scores(&self.scores, &mut self.logits).map_err(cuda)?;
+        read_scores(self.scores.as_device_ptr(), &mut self.logits).map_err(cuda)?;
         let first = sampleable_argmax(&self.logits, self.sampleable_vocab);
         let d = self.draft.as_mut().unwrap();
-        std::mem::swap(&mut self.matrices, &mut d.matrices);
-        std::mem::swap(&mut self.histories, &mut d.histories);
-        d.pending = (first == draft_id).then_some(first);
+        // The live buffers now hold the final row; swap in the first
+        // checkpoint. Slot zero henceforth holds the final speculative state.
+        std::mem::swap(&mut self.matrices, &mut d.states[0].0);
+        std::mem::swap(&mut self.histories, &mut d.states[0].1);
+        d.pending.clear();
+        let mut winner = first;
+        for (i, &id) in drafts.iter().enumerate() {
+            d.proposed[i] += 1;
+            if id != winner {
+                break;
+            }
+            d.accepted[i] += 1;
+            let row = i + 1;
+            d.pending.push_back(VerifiedRow {
+                input: id,
+                row,
+                state_slot: if row == drafts.len() { 0 } else { row },
+            });
+            if row < drafts.len() {
+                read_scores(
+                    d.scores.as_device_ptr() + (i * VOCAB * 4) as u64,
+                    &mut d.host,
+                )
+                .map_err(cuda)?;
+                winner = sampleable_argmax(&d.host, self.sampleable_vocab);
+            }
+        }
         d.prepared = None;
-        d.proposed += 1;
-        d.accepted += usize::from(first == draft_id);
         self.position += 1;
         self.valid = true;
         Ok(first)
@@ -255,20 +307,39 @@ impl Qwen35Engine {
         if !self.valid {
             return Err("Qwen35 sequence invalid; reset required".into());
         }
-        if self.draft_active && self.draft.as_ref().unwrap().pending == Some(token) {
+        if self.draft_active
+            && self
+                .draft
+                .as_ref()
+                .unwrap()
+                .pending
+                .front()
+                .is_some_and(|p| p.input == token)
+        {
             self.ctx.set_current().map_err(cuda)?;
             self.valid = false;
             let d = self.draft.as_ref().unwrap();
             let hidden = d.hidden.as_device_ptr();
             d.forward(self, &[token], hidden, self.position - 1, false)
                 .map_err(cuda)?;
-            copy_device_async(hidden, hidden + ROW, ROW as usize, &self.stream).map_err(cuda)?;
+            let row = d.pending.front().unwrap().row;
+            copy_device_async(
+                hidden,
+                hidden + row as u64 * ROW,
+                ROW as usize,
+                &self.stream,
+            )
+            .map_err(cuda)?;
             self.stream.synchronize().map_err(cuda)?;
             let d = self.draft.as_mut().unwrap();
-            read_scores(&d.scores, &mut self.logits).map_err(cuda)?;
-            std::mem::swap(&mut self.matrices, &mut d.matrices);
-            std::mem::swap(&mut self.histories, &mut d.histories);
-            d.pending = None;
+            read_scores(
+                d.scores.as_device_ptr() + ((row - 1) * VOCAB * 4) as u64,
+                &mut self.logits,
+            )
+            .map_err(cuda)?;
+            let slot = d.pending.pop_front().unwrap().state_slot;
+            std::mem::swap(&mut self.matrices, &mut d.states[slot].0);
+            std::mem::swap(&mut self.histories, &mut d.states[slot].1);
             self.position += 1;
             self.valid = true;
             return Ok(sampleable_argmax(&self.logits, self.sampleable_vocab));
@@ -282,8 +353,42 @@ impl Qwen35Engine {
         {
             return self.decode_step(token);
         }
-        let proposal = self.propose(token)?;
-        self.verify_pair(token, proposal)
+        let boundary = if self.position < 256 {
+            256 - self.position
+        } else {
+            usize::MAX
+        };
+        let depth = self
+            .draft
+            .as_ref()
+            .unwrap()
+            .states
+            .len()
+            .min(remaining - 1)
+            .min(self.capacity - self.position - 1)
+            .min(boundary - 1);
+        let mut drafts = vec![self.propose(token)?];
+        for i in 1..depth {
+            self.valid = false;
+            let d = self.draft.as_ref().unwrap();
+            // Same MTP head recurs on its previous (normalized) output and
+            // the next proposed embedding. Committed target hiddens replace
+            // these speculative KV rows as the accepted prefix is consumed.
+            d.forward(
+                self,
+                &[drafts[i - 1]],
+                Chunk::new(self, 1).normed,
+                self.position - 1 + i,
+                true,
+            )
+            .map_err(cuda)?;
+            self.stream.synchronize().map_err(cuda)?;
+            let d = self.draft.as_mut().unwrap();
+            read_scores(d.scores.as_device_ptr(), &mut d.host).map_err(cuda)?;
+            drafts.push(sampleable_argmax(&d.host, self.sampleable_vocab));
+            self.valid = true;
+        }
+        self.verify_chain(token, &drafts)
     }
 
     pub fn propose(&mut self, current: u32) -> Result<u32, String> {
@@ -308,11 +413,65 @@ impl Qwen35Engine {
             .map_err(cuda)?;
         self.stream.synchronize().map_err(cuda)?;
         let draft = self.draft.as_mut().unwrap();
-        read_scores(&draft.scores, &mut draft.host).map_err(cuda)?;
+        read_scores(draft.scores.as_device_ptr(), &mut draft.host).map_err(cuda)?;
         draft.prepared = Some((self.position, current));
-        draft.pending = None;
+        draft.pending.clear();
         self.valid = true;
         Ok(sampleable_argmax(&draft.host, self.sampleable_vocab))
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires GB10 and pinned Qwen checkpoint"]
+fn three_drafts_commit_only_matching_prefix() {
+    let dir = std::path::PathBuf::from(std::env::var("BARE_QWEN35_MODEL").unwrap());
+    let dev = bare_cuda::CudaDevice::get(0).unwrap();
+    let load = |depth| {
+        Qwen35Engine::load_with_mtp_depth(
+            &dir,
+            CudaContext::primary(&dev).unwrap(),
+            &MemoryGuard::new(Default::default()),
+            96,
+            depth,
+        )
+        .unwrap()
+    };
+    let mut serial = load(0);
+    let mut speculative = load(3);
+    for accepted in 0..=3 {
+        serial.reset_caches().unwrap();
+        speculative.reset_caches().unwrap();
+        let current = serial.prefill(&[42, 314, 26]).unwrap();
+        assert_eq!(speculative.prefill(&[42, 314, 26]).unwrap(), current);
+        let mut choices = Vec::new();
+        let mut logits = Vec::new();
+        let mut next = current;
+        for _ in 0..5 {
+            next = serial.decode_step(next).unwrap();
+            choices.push(next);
+            logits.push(serial.logits().to_vec());
+        }
+        let mut drafts = choices[..3].to_vec();
+        if accepted < 3 {
+            drafts[accepted] = (drafts[accepted] + 1) % 248077;
+        }
+        let first = speculative.verify_chain(current, &drafts).unwrap();
+        assert_eq!(first, choices[0]);
+        assert_eq!(speculative.logits(), logits[0]);
+        for i in 0..accepted {
+            assert_eq!(
+                speculative.greedy_step(choices[i], 1).unwrap(),
+                choices[i + 1]
+            );
+            assert_eq!(speculative.logits(), logits[i + 1]);
+        }
+        assert_eq!(speculative.pos(), 4 + accepted);
+        assert_eq!(
+            speculative.decode_step(choices[accepted]).unwrap(),
+            choices[accepted + 1]
+        );
+        assert_eq!(speculative.logits(), logits[accepted + 1]);
     }
 }
 

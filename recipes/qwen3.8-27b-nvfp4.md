@@ -1,6 +1,6 @@
 # Unsloth Qwen3.8-27B NVFP4 on DGX Spark
 
-Run the dense text decoder in [`unsloth/Qwen3.8-27B-NVFP4`](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4/tree/f0b7c9e722f5565102fff8481c99e4d86ae099c7) with one sequence on a GB10. The checkpoint name says “3.8”; its config selects `qwen3_5` / `qwen3_5_text`. BARE reads the indexed text tensors and untied LM head directly. Native one-token MTP is opt-in. Visual weights are not used.
+Run the dense text decoder in [`unsloth/Qwen3.8-27B-NVFP4`](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4/tree/f0b7c9e722f5565102fff8481c99e4d86ae099c7) with one sequence on a GB10. The checkpoint name says “3.8”; its config selects `qwen3_5` / `qwen3_5_text`. BARE reads the indexed text tensors and untied LM head directly. Native MTP is opt-in. Visual weights are not used.
 
 ## Run and serve
 
@@ -162,13 +162,13 @@ for shape in ("rust", "prose", "32768", "65536", "131072"):
         print(metric, statistics.median(values), (min(values), max(values)))
 ```
 
-### Native one-token MTP
+### Native MTP
 
-Pass `--mtp` to `inspect`, `run`, `bench` or `serve`. Greedy generation drafts with `model_mtp.safetensors` and verifies two causal positions together. Sampled requests on an MTP-enabled server use ordinary target sampling. The default without `--mtp` does not allocate the drafter. At capacity 131,328, `inspect --mtp` adds **1,274,965,248 bytes** to the plan, bringing the total to **27,396,831,488 bytes**.
+Pass `-mtp N` or `--mtp N` to `inspect`, `run`, `bench` or `serve`, where `N` is 1, 2, or 3. Standalone `--mtp` retains depth one. At depth three, greedy generation applies the native head recursively to propose three tokens, verifies up to four causal positions together, and consumes only the matching draft prefix before a correction. Sampled requests on an MTP-enabled server use ordinary target sampling. Without this option the engine does not allocate the drafter. At capacity 131,328, depth one adds **1,274,965,248 bytes** to the plan.
 
 ```bash
 "$B" inspect "$M" --mtp --max-seq-len 131328 --max-mem-gb 64
-flock /tmp/bare-gpu.lock "$B" bench "$M" --mtp --prompt "$prompt" --tokens 256 --max-seq-len 277
+flock /tmp/bare-gpu.lock "$B" bench "$M" -mtp 3 --prompt "$prompt" --tokens 256 --max-seq-len 277
 ```
 
 For paired measurements use the exact-ID inputs and `BENCH` from the preceding section. Alternate run order with the same memory cap for every pair:
@@ -192,6 +192,10 @@ Each JSON includes `proposed`, `accepted`, full `output_ids`, and separate prefi
 | Exact prompt | Median decode off / on (tok/s) | Change | Drafts accepted | Median prefill off / on (s) |
 |---|---:|---:|---:|---:|
 | Rust (21 IDs) | 5.877 / 10.081 | +71.5% | 93/93 | 0.180 / 0.180 |
+| Prose (10 IDs) | 5.870 / 8.518 | +45.1% | 213/309 | 0.174 / 0.175 |
+| 32,768 IDs | 5.267 / 9.051 | +71.9% | 381/381 | 189.607 / 190.231 |
+
+These are depth-one results. That sweep stopped during 64k; only the rows above have three complete pairs. At higher depths `verified_by_position` in the exact-ID harness contains `[reached, accepted]` for each draft position. Drafts after a mismatch do not count as reached.
 
 These six Rust runs emitted the same 63 IDs, including EOS. To reproduce the native head check in the pinned container, run `python3 scripts/qwen35_mtp_reference.py SNAPSHOT OUTPUT.json`; on the host set `BARE_QWEN35_MTP_REFERENCE` to that output. Run `cargo test --release -p bare-model --lib native_draft_matches_reference -- --ignored` under the GPU lock. It compares all eight conditioned proposals and the first 16 components of both the target and draft hidden rows against vLLM at the 1- and 65-token prompts.
 

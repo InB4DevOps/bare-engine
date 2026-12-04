@@ -383,13 +383,17 @@ impl Qwen35Kernels {
         scratch: u64,
         out: u64,
     ) -> Result<(), CudaError> {
-        unsafe { self.delta_checkpoint(stream, inputs, weights, state, rows, scratch, out, None) }
+        unsafe {
+            self.delta_checkpoint(
+                stream, inputs, weights, state, rows, scratch, out, [None; 3],
+            )
+        }
     }
 
-    /// Like `delta`, also saves state immediately after row zero for pair verification.
+    /// Like `delta`, optionally saving the state after each of the first three rows.
     /// # Safety
-    /// Same requirements as `delta`. `first`, when present, must provide a
-    /// second disjoint matrix and convolution history of the same sizes.
+    /// Same requirements as `delta`. Every populated snapshot must provide
+    /// disjoint matrix and convolution history buffers of the same sizes.
     pub unsafe fn delta_checkpoint(
         &self,
         stream: &CudaStream,
@@ -399,7 +403,7 @@ impl Qwen35Kernels {
         rows: u32,
         scratch: u64,
         out: u64,
-        first: Option<DeltaState>,
+        snapshots: [Option<DeltaState>; 3],
     ) -> Result<(), CudaError> {
         if rows == 0 || rows > i32::MAX as u32 {
             return Err(CudaError {
@@ -418,12 +422,16 @@ impl Qwen35Kernels {
             eps,
         } = weights;
         let DeltaState { matrix, history } = state;
-        let first = first.unwrap_or(DeltaState {
-            matrix: 0,
-            history: 0,
+        let [first, second, third] = snapshots.map(|s| {
+            s.unwrap_or(DeltaState {
+                matrix: 0,
+                history: 0,
+            })
         });
         let first_history = first.history;
         let first_matrix = first.matrix;
+        let (second_history, third_history) = (second.history, third.history);
+        let (second_matrix, third_matrix) = (second.matrix, third.matrix);
         let qk = scratch + u64::from(rows) * 10240 * 2;
         let gates = qk + u64::from(rows) * 4096 * 4;
         launch(
@@ -431,7 +439,16 @@ impl Qwen35Kernels {
             (10240 / 128, 1),
             128,
             stream,
-            args![qkv, conv, history, rows, scratch, first_history],
+            args![
+                qkv,
+                conv,
+                history,
+                rows,
+                scratch,
+                first_history,
+                second_history,
+                third_history
+            ],
         )?;
         launch(
             self.delta_prepare,
@@ -445,7 +462,17 @@ impl Qwen35Kernels {
             (128 / 4, 48),
             128,
             stream,
-            args![scratch, qk, gates, matrix, rows, out, first_matrix],
+            args![
+                scratch,
+                qk,
+                gates,
+                matrix,
+                rows,
+                out,
+                first_matrix,
+                second_matrix,
+                third_matrix
+            ],
         )?;
         launch(
             self.delta_norm,

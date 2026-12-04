@@ -7,11 +7,22 @@ use std::{env, fs, path::Path};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<_> = env::args().skip(1).collect();
-    let mtp = args
-        .get(3..)
-        .and_then(|flags| flags.iter().position(|v| v == "--mtp"));
-    if let Some(i) = mtp {
-        args.remove(i + 3);
+    let mut depth = 0;
+    if let Some(i) = args
+        .iter()
+        .enumerate()
+        .skip(3)
+        .find_map(|(i, s)| matches!(s.as_str(), "--mtp" | "-mtp").then_some(i))
+    {
+        let flag = args.remove(i);
+        depth = if flag == "--mtp" && args.get(i).is_none_or(|s| s.starts_with("--")) {
+            1
+        } else {
+            let value = args.get(i).ok_or("missing MTP depth")?;
+            let depth = bare_model::qwen35::parse_mtp_depth(value)?;
+            args.remove(i);
+            depth
+        };
     }
     let mut mem = MemoryGuardConfig::default();
     match args.get(3..) {
@@ -40,12 +51,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cap = expected.checked_add(BUDGET).ok_or("capacity overflow")?;
     let device = CudaDevice::get(0)?;
     let ctx = CudaContext::primary(&device)?;
-    let load = if mtp.is_some() {
-        Qwen35Engine::load_with_mtp
-    } else {
-        Qwen35Engine::load
-    };
-    let mut engine = load(Path::new(&args[0]), ctx, &MemoryGuard::new(mem), cap)?;
+    let mut engine = Qwen35Engine::load_with_mtp_depth(
+        Path::new(&args[0]),
+        ctx,
+        &MemoryGuard::new(mem),
+        cap,
+        depth,
+    )?;
     let greedy = SamplingParams::default();
     generate_stream(
         &mut engine,
@@ -67,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{}",
         json!({
             "prompt": ids.len(), "cap": engine.max_seq_len(), "budget": BUDGET,
-            "mtp":mtp.is_some(), "proposed":proposed,"accepted":accepted,
+            "mtp":depth>0,"depth":depth,"verified_by_position":engine.mtp_counts_by_position(), "proposed":proposed,"accepted":accepted,
             "emitted": out.token_ids.len(), "timed": timed, "eos": eos,
             "prefill_ms": out.prefill_ms, "decode_ms": out.decode_ms,
             "decode_tok_s": out.decode_tok_s, "output_ids": out.token_ids

@@ -445,7 +445,7 @@ __device__ float4 normalized(const __nv_bfloat16* src, float scale) {
 // the FP32 sum in vLLM's Triton causal_conv1d_update kernel.
 extern "C" __global__ void qwen35_delta_conv(
     const __nv_bfloat16* qkv, const __nv_bfloat16* weight, __nv_bfloat16* history,
-    uint32_t rows, __nv_bfloat16* filtered, __nv_bfloat16* first
+    uint32_t rows, __nv_bfloat16* filtered, __nv_bfloat16* first, __nv_bfloat16* second, __nv_bfloat16* third
 ) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     __nv_bfloat16 x0 = history[c], x1 = history[conv_width+c], x2 = history[2*conv_width+c];
@@ -457,8 +457,9 @@ extern "C" __global__ void qwen35_delta_conv(
                   + float(__hmul(x2, w[2])) + float(__hmul(x3, w[3]));
         filtered[index] = __float2bfloat16_rn(delta_div(sum, 1.f + __expf(-sum)));
         x0 = x1; x1 = x2; x2 = x3;
-        if (first && t == 0) {
-            first[c] = x0; first[conv_width+c] = x1; first[2*conv_width+c] = x2;
+        auto* snapshot = t == 0 ? first : t == 1 ? second : t == 2 ? third : nullptr;
+        if (snapshot) {
+            snapshot[c] = x0; snapshot[conv_width+c] = x1; snapshot[2*conv_width+c] = x2;
         }
     }
     history[c] = x0; history[conv_width+c] = x1; history[2*conv_width+c] = x2;
@@ -489,7 +490,7 @@ extern "C" __global__ void qwen35_delta_prepare(
 // need an intermediate copy of the state.
 extern "C" __global__ void qwen35_delta_recur(
     const __nv_bfloat16* filtered, const float4* qk, const float2* gates,
-    float4* matrix, uint32_t rows, __nv_bfloat16* out, float4* first
+    float4* matrix, uint32_t rows, __nv_bfloat16* out, float4* first, float4* second, float4* third
 ) {
     int lane = threadIdx.x % 32, vh = blockIdx.y;
     int v = vh * head_width + blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
@@ -504,7 +505,8 @@ extern "C" __global__ void qwen35_delta_recur(
         float residual = (value - delta_dot(s, k)) * gate.y;
         s.x = fmaf(k.x, residual, s.x); s.y = fmaf(k.y, residual, s.y);
         s.z = fmaf(k.z, residual, s.z); s.w = fmaf(k.w, residual, s.w);
-        if (first && t == 0) first[v * 32 + lane] = s;
+        auto* snapshot = t == 0 ? first : t == 1 ? second : t == 2 ? third : nullptr;
+        if (snapshot) snapshot[v * 32 + lane] = s;
         float y = delta_dot(s, q);
         if (lane == 0) out[t * value_width + v] = __float2bfloat16_rn(y);
     }

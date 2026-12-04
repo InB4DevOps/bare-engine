@@ -177,6 +177,18 @@ fn parse_str_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<String
     Ok(next.clone())
 }
 
+/// Preserve the existing standalone --mtp form (including before MODEL).
+fn parse_mtp_flag(args: &[String], idx: &mut usize) -> Result<usize, String> {
+    let numeric = args.get(*idx + 1).is_some_and(|s| {
+        s.trim_start_matches(['-', '+']).starts_with(|c: char| c.is_ascii_digit())
+    });
+    if args[*idx] == "--mtp" && !numeric {
+        return Ok(1);
+    }
+    let value = parse_str_flag(args, idx, "-mtp")?;
+    bare_model::qwen35::parse_mtp_depth(&value)
+}
+
 fn parse_f32_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<f32, String> {
     let next = args
         .get(*idx + 1)
@@ -383,21 +395,21 @@ fn run_diag(args: &[String]) -> Result<(), String> {
 }
 
 fn run_inspect(args: &[String]) -> Result<(), String> {
-    let mut mtp = false;
+    let mut mtp = 0;
     let mut model_dir: Option<PathBuf> = None;
     let mut context = None;
     let mut mem_cfg = MemoryGuardConfig::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--mtp" => mtp = true,
+            "--mtp" | "-mtp" => mtp = parse_mtp_flag(args, &mut i)?,
             "--max-seq-len" => context = Some(parse_u64_flag(args, &mut i, "--max-seq-len")? as usize),
             "--max-mem-gb" => {
                 let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
                 mem_cfg.max_mem_bytes = Some(gb.saturating_mul(GIB));
             }
             "-h" | "--help" => {
-                println!("USAGE: bare inspect <model_dir> [--max-mem-gb <N>] [--max-seq-len <N> (qwen3_5)] [--mtp (qwen3_5)]");
+                println!("USAGE: bare inspect <model_dir> [--max-mem-gb <N>] [--max-seq-len <N> (qwen3_5)] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1]");
                 return Ok(());
             }
             other if !other.starts_with('-') && model_dir.is_none() => {
@@ -409,11 +421,11 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     }
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare inspect <model_dir_or_hf_repo>"))?;
-    let dir = resolve_model_dir(&model_spec.to_string_lossy(), true, mtp)?;
+    let dir = resolve_model_dir(&model_spec.to_string_lossy(), true, mtp != 0)?;
     if ModelKind::detect(&dir)? == ModelKind::Qwen35 {
         return qwen35_cli::inspect(&dir, context, mem_cfg, mtp);
     }
-    if mtp {
+    if mtp != 0 {
         return Err("--mtp requires qwen3_5".into());
     }
     if context.is_some() {
@@ -549,12 +561,12 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut mem_cfg = MemoryGuardConfig::default();
 
     let mut qwen35_flags = qwen35_cli::TargetOnlyFlags::default();
-    let mut mtp = false;
+    let mut mtp = 0;
     let mut i = 0;
     while i < args.len() {
         qwen35_flags.observe(&args[i]);
         match args[i].as_str() {
-            "--mtp" => mtp = true,
+            "--mtp" | "-mtp" => mtp = parse_mtp_flag(args, &mut i)?,
             "--prompt" => prompt = parse_str_flag(args, &mut i, "--prompt")?,
             "--image" => images.push(parse_str_flag(args, &mut i, "--image")?),
             "--max-tokens" => {
@@ -589,7 +601,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--spec] [--mtp (qwen3_5)]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--spec] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1]"
                 );
                 return Ok(());
             }
@@ -602,9 +614,9 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     }
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
-    let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec, mtp)?;
+    let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec, mtp != 0)?;
     let kind = ModelKind::detect(&dir)?;
-    if mtp && kind != ModelKind::Qwen35 {
+    if mtp != 0 && kind != ModelKind::Qwen35 {
         return Err("--mtp requires qwen3_5".into());
     }
     if kind == ModelKind::Qwen35 {
@@ -754,7 +766,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
 }
 
 fn run_bench(args: &[String]) -> Result<(), String> {
-    let mut mtp = false;
+    let mut mtp = 0;
     let mut model_dir: Option<PathBuf> = None;
     let mut tokens: usize = 64;
     let mut max_seq_len: Option<usize> = None;
@@ -775,7 +787,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         qwen35_flags.observe(&args[i]);
         match args[i].as_str() {
             "--tokens" => tokens = parse_u64_flag(args, &mut i, "--tokens")? as usize,
-            "--mtp" => mtp = true,
+            "--mtp" | "-mtp" => mtp = parse_mtp_flag(args, &mut i)?,
             "--max-seq-len" => {
                 max_seq_len = Some(parse_u64_flag(args, &mut i, "--max-seq-len")? as usize);
             }
@@ -802,7 +814,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>] [--chat [--reasoning-effort <level>]] [--mtp (qwen3_5)] [--spec | --drafter <name-or-path>] [--fp8-dense]"
+                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>] [--chat [--reasoning-effort <level>]] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <name-or-path>] [--fp8-dense]"
                 );
                 return Ok(());
             }
@@ -819,9 +831,9 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     }
     let reasoning_effort = reasoning_effort.unwrap_or(0.9);
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare bench <model_dir_or_hf_repo> ..."))?;
-    let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec, mtp)?;
+    let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec, mtp != 0)?;
     let kind = ModelKind::detect(&dir)?;
-    if mtp && kind != ModelKind::Qwen35 {
+    if mtp != 0 && kind != ModelKind::Qwen35 {
         return Err("--mtp requires qwen3_5".into());
     }
     if kind == ModelKind::Qwen35 {
@@ -2094,7 +2106,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut batch_lanes: usize = 1;
 
     let mut engine_options = EngineOptions::default();
-    let mut mtp = false;
+    let mut mtp = 0;
     let mut qwen35_flags = qwen35_cli::TargetOnlyFlags::default();
     let mut i = 0;
     while i < args.len() {
@@ -2105,7 +2117,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         }
         match args[i].as_str() {
             "--host" => host = parse_str_flag(args, &mut i, "--host")?,
-            "--mtp" => mtp = true,
+            "--mtp" | "-mtp" => mtp = parse_mtp_flag(args, &mut i)?,
             "--port" => port = parse_u64_flag(args, &mut i, "--port")?,
             "--prefix-slots" => {
                 prefix_slots = if args.get(i + 1).is_some_and(|value| value == "auto") {
@@ -2126,7 +2138,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 127.0.0.1] [--port 8080] [--mtp (qwen3_5)] [--spec | --drafter <name>] [--draft-steps auto|1..=7] [--batch-lanes 1..=8] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--cors-origin <origin>] [--max-queue 32]"
+                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 127.0.0.1] [--port 8080] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <name>] [--draft-steps auto|1..=7] [--batch-lanes 1..=8] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--cors-origin <origin>] [--max-queue 32]"
                 );
                 println!("--host defaults to BARE_HOST, else 127.0.0.1; --api-key to BARE_API_KEY; --cors-origin to BARE_CORS_ORIGIN (unset: no CORS headers).");
                 println!("SSD capacity defaults to 32.0 GiB. Flags override BARE_SSD_CACHE_DIR and BARE_SSD_CACHE_GB.");
@@ -2148,9 +2160,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     }
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
-    let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec, mtp)?;
+    let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec, mtp != 0)?;
     let kind = ModelKind::detect(&dir)?;
-    if mtp && kind != ModelKind::Qwen35 {
+    if mtp != 0 && kind != ModelKind::Qwen35 {
         return Err("--mtp requires qwen3_5".into());
     }
     if kind == ModelKind::Qwen35 {

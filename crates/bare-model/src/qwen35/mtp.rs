@@ -3,6 +3,15 @@ use crate::{DType, SafetensorsArchive};
 use std::path::Path;
 
 pub const MTP_FILE: &str = "model_mtp.safetensors";
+pub const MAX_MTP_DEPTH: usize = 3;
+
+pub fn parse_mtp_depth(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=MAX_MTP_DEPTH).contains(n))
+        .ok_or_else(|| format!("MTP draft depth must be 1..={MAX_MTP_DEPTH}, got {value:?}"))
+}
 const Q: usize = QUERY_HEADS * HEAD_DIM;
 const KV: usize = KV_HEADS * HEAD_DIM;
 
@@ -135,7 +144,22 @@ impl MtpBinding {
         capacity: usize,
         chunk: usize,
     ) -> Result<u64, String> {
-        let extra = self.extra_bytes(estimate, capacity, chunk)?;
+        self.include_depth(estimate, capacity, chunk, 1)
+    }
+
+    pub fn include_depth(
+        &self,
+        estimate: &mut MemoryEstimate,
+        capacity: usize,
+        chunk: usize,
+        depth: usize,
+    ) -> Result<u64, String> {
+        if !(1..=MAX_MTP_DEPTH).contains(&depth) {
+            return Err(format!("MTP draft depth must be 1..={MAX_MTP_DEPTH}"));
+        }
+        let per_depth =
+            estimate.recurrent_bytes + estimate.conv_history_bytes + estimate.logits_bytes;
+        let extra = self.extra_bytes(estimate, capacity, chunk)? + (depth - 1) as u64 * per_depth;
         estimate.total_bytes = estimate
             .total_bytes
             .checked_add(extra)

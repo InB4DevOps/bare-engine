@@ -1,5 +1,22 @@
 use std::{fs, process::Command};
 
+#[test]
+fn numeric_mtp_depth_parses_before_model_lookup() {
+    for cmd in ["run", "bench", "inspect", "serve"] {
+        for flag in ["-mtp", "--mtp"] {
+            let call = |depth: &str| {
+                let out = Command::new(env!("CARGO_BIN_EXE_bare"))
+                    .args([cmd, "/no/such/model", flag, depth])
+                    .output()
+                    .unwrap();
+                String::from_utf8(out.stderr).unwrap()
+            };
+            assert!(call("3").contains("model directory not found"));
+            assert!(call("4").contains("1..=3"));
+        }
+    }
+}
+
 // Neither the repository name nor an Inkling quantization file or MTP shard is required.
 #[test]
 fn qwen35_dispatches_local_directory_and_cached_repo() {

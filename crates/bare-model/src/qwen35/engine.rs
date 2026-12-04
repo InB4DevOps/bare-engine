@@ -72,7 +72,7 @@ impl Qwen35Engine {
         guard: &MemoryGuard,
         max_seq_len: usize,
     ) -> Result<Self, String> {
-        Self::load_mode(dir, ctx, guard, max_seq_len, false)
+        Self::load_with_mtp_depth(dir, ctx, guard, max_seq_len, 0)
     }
 
     pub fn load_with_mtp(
@@ -81,15 +81,15 @@ impl Qwen35Engine {
         guard: &MemoryGuard,
         max_seq_len: usize,
     ) -> Result<Self, String> {
-        Self::load_mode(dir, ctx, guard, max_seq_len, true)
+        Self::load_with_mtp_depth(dir, ctx, guard, max_seq_len, 1)
     }
 
-    fn load_mode(
+    pub fn load_with_mtp_depth(
         dir: &Path,
         ctx: CudaContext,
         guard: &MemoryGuard,
         max_seq_len: usize,
-        mtp: bool,
+        depth: usize,
     ) -> Result<Self, String> {
         let config = Qwen35Config::from_file(dir.join("config.json"))?;
         let sampleable_vocab =
@@ -102,9 +102,9 @@ impl Qwen35Engine {
         u32::try_from(max_seq_len).map_err(|_| "context exceeds CUDA position range")?;
         let chunk = PREFILL_CHUNK.min(max_seq_len);
         let mut plan = binding.estimate(max_seq_len, chunk)?;
-        let draft = mtp.then(|| MtpBinding::open(dir)).transpose()?;
+        let draft = (depth != 0).then(|| MtpBinding::open(dir)).transpose()?;
         if let Some(binding) = &draft {
-            binding.include_in(&mut plan, max_seq_len, chunk)?;
+            binding.include_depth(&mut plan, max_seq_len, chunk, depth)?;
         }
         plan.guarded_budget(guard)?;
         ctx.set_current().map_err(cuda)?;
@@ -133,9 +133,9 @@ impl Qwen35Engine {
             capacity: max_seq_len,
             valid: false,
             draft: draft
-                .map(|binding| Draft::load(binding, &plan, max_seq_len, chunk))
+                .map(|binding| Draft::load(binding, &plan, max_seq_len, chunk, depth))
                 .transpose()?,
-            draft_active: mtp,
+            draft_active: depth != 0,
             ctx,
         };
         engine.reset_caches()?;
@@ -178,7 +178,7 @@ impl Qwen35Engine {
         // resetting the entire hybrid state. Commit only after the logits transfer.
         self.valid = false;
         if let Some(d) = self.draft.as_mut() {
-            d.pending = None;
+            d.pending.clear();
             d.prepared = None;
         }
         let mut pos = self.position;
@@ -271,10 +271,10 @@ impl BareModelEngine for Qwen35Engine {
         self.valid = false;
         self.draft_active = self.draft.is_some();
         if let Some(d) = self.draft.as_mut() {
-            d.pending = None;
+            d.pending.clear();
             d.prepared = None;
-            d.proposed = 0;
-            d.accepted = 0;
+            d.proposed.fill(0);
+            d.accepted.fill(0);
         }
         self.ctx.set_current().map_err(cuda)?;
         self.histories.memset_zero(&self.stream).map_err(cuda)?;
@@ -490,14 +490,16 @@ impl<'a> Chunk<'a> {
                 self.rows,
                 self.scratch,
                 gated,
-                checkpoint.then(|| {
-                    let d = e.draft.as_ref().unwrap();
-                    DeltaState {
-                        matrix: d.matrices.as_device_ptr()
-                            + (state.matrix - e.matrices.as_device_ptr()),
-                        history: d.histories.as_device_ptr()
-                            + (state.history - e.histories.as_device_ptr()),
-                    }
+                std::array::from_fn(|i| {
+                    (checkpoint && i + 1 < self.rows as usize).then(|| {
+                        let d = e.draft.as_ref().unwrap();
+                        DeltaState {
+                            matrix: d.states[i].0.as_device_ptr()
+                                + (state.matrix - e.matrices.as_device_ptr()),
+                            history: d.states[i].1.as_device_ptr()
+                                + (state.history - e.histories.as_device_ptr()),
+                        }
+                    })
                 }),
             )?;
         }
