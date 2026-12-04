@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -29,6 +29,8 @@ use bare_server::{
 };
 
 mod chat_cli;
+mod model_cache;
+use model_cache::{hf_hub_dir, resolve_model_dir};
 mod qwen_cli;
 mod qwen35_cli;
 
@@ -226,159 +228,6 @@ fn parse_f32_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<f32, S
     *idx += 1;
     next.parse::<f32>()
         .map_err(|_| format!("invalid float for {flag}: {next}"))
-}
-
-fn home_dir() -> PathBuf {
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-/// Shard files listed in `model.safetensors.index.json`.
-fn index_shards(dir: &Path, text_only: bool) -> Option<Vec<String>> {
-    let text = fs::read_to_string(dir.join("model.safetensors.index.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let mut shards: Vec<String> = v
-        .get("weight_map")?
-        .as_object()?
-        .iter()
-        .filter(|(k, _)| !text_only || bare_model::qwen35::is_text_tensor(k))
-        .map(|(_, f)| {
-            let name = f.as_str()?;
-            bare_model::qwen35::is_relative_shard_path(name).then(|| name.to_owned())
-        })
-        .collect::<Option<_>>()?;
-    shards.sort();
-    shards.dedup();
-    Some(shards)
-}
-
-fn has_required_files(dir: &Path, need_spec: bool) -> bool {
-    let Ok(kind) = ModelKind::detect(dir) else { return false };
-    if !dir.join("tokenizer.json").is_file()
-        || (kind != ModelKind::Qwen35 && !dir.join("hf_quant_config.json").is_file())
-    {
-        return false;
-    }
-    match kind {
-        ModelKind::Qwen3Moe | ModelKind::Qwen35 => {
-            let text_only = kind == ModelKind::Qwen35;
-            (!text_only || dir.join("chat_template.jinja").is_file())
-                && index_shards(dir, text_only)
-                    .is_some_and(|s| !s.is_empty() && s.iter().all(|f| dir.join(f).is_file()))
-        }
-        ModelKind::Inkling => dir.join("model-00001-of-00001.safetensors").is_file() && (!need_spec || dir.join("mtp.safetensors").is_file()),
-    }
-}
-
-fn download_hf_file(spec: &str, dir: &Path, fname: &str) -> Result<(), String> {
-    let dst = dir.join(fname);
-    if dst.is_file() {
-        return Ok(());
-    }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
-    let part = dir.join(format!("{fname}.part"));
-    let url = format!("https://huggingface.co/{spec}/resolve/main/{fname}");
-    eprintln!("Downloading {spec}/{fname} -> {}", dst.display());
-    let mut cmd = Command::new("curl");
-    cmd.arg("-fL").arg("--progress-bar").arg("-C").arg("-").arg("-o").arg(&part);
-    if let Some(tok) = env::var("HF_TOKEN").ok().filter(|s| !s.is_empty()) {
-        cmd.arg("-H").arg(format!("Authorization: Bearer {tok}"));
-    }
-    cmd.arg(&url);
-    let status = cmd.status().map_err(|e| format!("failed to invoke curl for {url}: {e}"))?;
-    if !status.success() {
-        return Err(format!("curl download failed for {url} (exit {status})"));
-    }
-    fs::rename(&part, &dst).map_err(|e| format!("failed to finalize {}: {e}", dst.display()))
-}
-
-fn hf_hub_dir() -> PathBuf {
-    env::var_os("HF_HUB_CACHE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            env::var_os("HF_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home_dir().join(".cache/huggingface"))
-                .join("hub")
-        })
-}
-
-fn resolve_model_dir(spec: &str, need_spec: bool, mtp: bool) -> Result<PathBuf, String> {
-    let p = Path::new(spec);
-    if p.is_dir() {
-        return Ok(p.to_path_buf());
-    }
-    let looks_like_hf_repo =
-        !spec.starts_with('/') && !spec.starts_with('.') && spec.matches('/').count() == 1;
-    if !looks_like_hf_repo {
-        return Err(format!("model directory not found: {spec}"));
-    }
-
-    let slug = spec.replace('/', "--");
-    // Choose the same target revision with and without MTP. A head from
-    // another cached revision need not match this target's hidden states.
-    let selected = |dir: PathBuf| {
-        let head = dir.join(bare_model::qwen35::MTP_FILE);
-        if mtp && ModelKind::detect(&dir)? == ModelKind::Qwen35 && !head.is_file() {
-            return Err(format!("missing {} for the selected target revision", head.display()));
-        }
-        Ok(dir)
-    };
-    let bare_dir = home_dir().join(".cache/bare/models").join(&slug);
-    if has_required_files(&bare_dir, need_spec) {
-        return selected(bare_dir);
-    }
-
-    let hub = hf_hub_dir();
-    let repo = hub.join(format!("models--{slug}"));
-    let hf_snaps = repo.join("snapshots");
-    if let Ok(revision) = fs::read_to_string(repo.join("refs/main")) {
-        let snap = hf_snaps.join(revision.trim());
-        if has_required_files(&snap, need_spec) {
-            return selected(snap);
-        }
-    }
-    if let Ok(entries) = fs::read_dir(&hf_snaps) {
-        for entry in entries.flatten() {
-            let snap = entry.path();
-            if snap.is_dir() && has_required_files(&snap, need_spec) {
-                return selected(snap);
-            }
-        }
-    }
-
-    fs::create_dir_all(&bare_dir)
-        .map_err(|e| format!("failed to create {}: {e}", bare_dir.display()))?;
-    // config.json first: the model type decides which files the checkpoint has.
-    download_hf_file(spec, &bare_dir, "config.json")?;
-    let kind = ModelKind::detect(&bare_dir)?;
-    let mut files = vec![String::from("tokenizer.json")];
-    if kind != ModelKind::Qwen35 {
-        files.push("hf_quant_config.json".into());
-    }
-    match kind {
-        ModelKind::Qwen3Moe | ModelKind::Qwen35 => {
-            if kind == ModelKind::Qwen35 && mtp {
-                files.push(bare_model::qwen35::MTP_FILE.into());
-            }
-            files.push(if kind == ModelKind::Qwen35 { "chat_template.jinja" } else { "tokenizer_config.json" }.into());
-            download_hf_file(spec, &bare_dir, "model.safetensors.index.json")?;
-            files.extend(index_shards(&bare_dir, kind == ModelKind::Qwen35).filter(|s| !s.is_empty()).ok_or_else(|| String::from("model.safetensors.index.json has no valid shards"))?);
-        }
-        ModelKind::Inkling => {
-            files.push(String::from("model-00001-of-00001.safetensors"));
-            if need_spec {
-                files.push(String::from("mtp.safetensors"));
-            }
-        }
-    }
-    for f in &files {
-        download_hf_file(spec, &bare_dir, f)?;
-    }
-    Ok(bare_dir)
 }
 
 fn resolve_max_seq_len(
