@@ -634,7 +634,7 @@ impl Qwen35Kernels {
                     && rows == 512
                     && scratch.is_multiple_of(16)
                 {
-                    (self.fp8_prefill, (rows / 64, n / 128), 256)
+                    (self.fp8_prefill, (rows / 128, n / 128), 256)
                 } else {
                     (functions.fp8, grid, 128)
                 };

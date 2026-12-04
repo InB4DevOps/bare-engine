@@ -257,7 +257,7 @@ extern "C" __global__ void qwen35_project_fp8_wide(const uint32_t *aq, const uin
 // Two K=32 MMAs per 64-byte stripe. The B tile keeps the on-device
 // (channel/8, lane, fragment) layout; A is swizzled for ldmatrix.x4.
 struct Fp8PrefillStage {
-    uint4 a[64][4];
+    uint4 a[128][4];
     uint4 b[128 * 4];
 };
 
@@ -270,6 +270,7 @@ __device__ __forceinline__ void fp8_stage(Fp8PrefillStage &stage, const uint4 *a
                                           const uint4 *w, uint32_t row_stride, int stripe) {
     int tid = threadIdx.x, row = tid / 4, segment = tid % 4;
     fp8_copy16(&stage.a[row][segment ^ ((row / 2) % 4)], aq + row * row_stride + stripe * 4 + segment);
+    fp8_copy16(&stage.a[row + 64][segment ^ ((row / 2) % 4)], aq + (row + 64) * row_stride + stripe * 4 + segment);
     const uint4 *src = w + stripe * (512 * 4) + tid;
     fp8_copy16(&stage.b[tid], src);
     fp8_copy16(&stage.b[tid + 256], src + 256);
@@ -279,27 +280,30 @@ __device__ __forceinline__ void fp8_stage(Fp8PrefillStage &stage, const uint4 *a
 extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
     const uint4 *__restrict__ aq, const uint4 *__restrict__ w, const float *__restrict__ as,
     const __nv_bfloat16 *__restrict__ ws, uint32_t m, uint32_t k, uint32_t n, void *out, int wide) {
-    __shared__ Fp8PrefillStage stages[2];
+    __shared__ Fp8PrefillStage stages[3];
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    const int warp_row = (warp / 4) * 32, warp_col = (warp % 4) * 32;
-    const uint32_t first_row = blockIdx.x * 64, first_col = blockIdx.y * 128;
+    const int warp_row = (warp / 4) * 64, warp_col = (warp % 4) * 32;
+    const uint32_t first_row = blockIdx.x * 128, first_col = blockIdx.y * 128;
     aq += size_t(first_row) * (k / 16);
     w += size_t(first_col / 512 * 512) * (k / 16) + (first_col % 512) * 4;
-    float acc[2][4][4] = {};
+    float acc[4][4][4] = {};
     fp8_stage(stages[0], aq, w, k / 16, 0);
+    if (k >= 128) fp8_stage(stages[1], aq, w, k / 16, 1);
+    else asm volatile("cp.async.commit_group;" ::: "memory");
     for (uint32_t stripe = 0; stripe < k / 64; ++stripe) {
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
-        __syncthreads(); // previous reads complete before reusing the opposite stage
-        if (stripe + 1 < k / 64)
-            fp8_stage(stages[(stripe + 1) % 2], aq, w, k / 16, stripe + 1);
-        const auto &s = stages[stripe % 2];
+        asm volatile("cp.async.wait_group 1;" ::: "memory");
+        __syncthreads(); // finish reads before issuing copies into a recycled stage
+        if (stripe + 2 < k / 64)
+            fp8_stage(stages[(stripe + 2) % 3], aq, w, k / 16, stripe + 2);
+        else asm volatile("cp.async.commit_group;" ::: "memory");
+        const auto &s = stages[stripe % 3];
         uint4 b[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) b[j] = s.b[(warp_col + j * 8) * 4 + lane];
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
 #pragma unroll
-            for (int i = 0; i < 2; ++i) {
+            for (int i = 0; i < 4; ++i) {
                 int row = warp_row + i * 16 + (lane % 16);
                 int segment = (2 * half + lane / 16) ^ ((row / 2) % 4);
                 uint4 a;
@@ -319,7 +323,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
         }
     }
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 4; ++i) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
 #pragma unroll
