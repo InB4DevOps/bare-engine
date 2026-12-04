@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::num::NonZeroUsize;
@@ -39,7 +39,10 @@ mod bench_cli;
 mod chat_cli;
 mod monitor_cli;
 mod qwen4_cli;
+mod model_cache;
+use model_cache::{download_hf_file, hf_hub_dir, resolve_model_dir};
 mod qwen_cli;
+mod qwen35_cli;
 mod serve_cli;
 mod service_cli;
 mod theme;
@@ -62,6 +65,7 @@ USAGE
 
 Model and speed
     --spec  --drafter <dflash2|dspark|path>  --draft-steps <auto|1..=7>
+    -mtp <1..=3>  (qwen3_5; --mtp defaults to 1)
     --fp8-dense  --shortlist-len <N>  --no-shortlist  --exact-prefill
     --max-seq-len <N|512K|1M>  --batch-lanes <1..=16>  --prefix-slots <auto|N>
 
@@ -250,6 +254,36 @@ fn parse_bench_timing_flag(
     Ok(true)
 }
 
+fn qwen_accelerator(
+    choice: &DrafterChoice,
+    enabled: bool,
+    mtp: usize,
+) -> Result<qwen35_cli::Accelerator, String> {
+    use qwen35_cli::Accelerator;
+    if !enabled {
+        return Ok(if mtp == 0 {
+            Accelerator::Target
+        } else {
+            Accelerator::Mtp(mtp)
+        });
+    }
+    if mtp != 0 {
+        return Err("--drafter and --mtp cannot be combined".into());
+    }
+    let DrafterChoice::Dflash2(explicit) = choice else {
+        return Err(
+            "qwen3_5 speculation requires --drafter dflash2 or a Qwen DFlash2 checkpoint path"
+                .into(),
+        );
+    };
+    let path = explicit.clone().unwrap_or_else(|| {
+        hf_hub_dir().join(
+            "models--z-lab--Qwen3.8-27B-DFlash2/snapshots/50307d4c4cde6860d4eee73e2547cd786fe8e8a4",
+        )
+    });
+    resolve_dflash2_dir(Some(&path)).map(Accelerator::Dflash2)
+}
+
 fn resolve_dflash2_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
         if p.join("config.json").is_file() && p.join("model.safetensors").is_file() {
@@ -429,6 +463,18 @@ fn parse_str_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<String
     Ok(next.clone())
 }
 
+/// Preserve the existing standalone --mtp form (including before MODEL).
+fn parse_mtp_flag(args: &[String], idx: &mut usize) -> Result<usize, String> {
+    let numeric = args.get(*idx + 1).is_some_and(|s| {
+        s.trim_start_matches(['-', '+']).starts_with(|c: char| c.is_ascii_digit())
+    });
+    if args[*idx] == "--mtp" && !numeric {
+        return Ok(1);
+    }
+    let value = parse_str_flag(args, idx, "-mtp")?;
+    bare_model::qwen35::parse_mtp_depth(&value)
+}
+
 fn parse_f32_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<f32, String> {
     let next = args
         .get(*idx + 1)
@@ -436,149 +482,6 @@ fn parse_f32_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<f32, S
     *idx += 1;
     next.parse::<f32>()
         .map_err(|_| format!("invalid float for {flag}: {next}"))
-}
-
-fn home_dir() -> PathBuf {
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-/// Shard files listed in `model.safetensors.index.json`.
-fn index_shards(dir: &Path) -> Option<Vec<String>> {
-    let text = fs::read_to_string(dir.join("model.safetensors.index.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let mut shards: Vec<String> = v
-        .get("weight_map")?
-        .as_object()?
-        .values()
-        .filter_map(|f| f.as_str().map(String::from))
-        .collect();
-    shards.sort();
-    shards.dedup();
-    Some(shards)
-}
-
-fn has_required_files(dir: &Path, need_spec: bool) -> bool {
-    if !dir.join("config.json").is_file() || !dir.join("hf_quant_config.json").is_file() {
-        return false;
-    }
-    let has_tokenizer = dir.join("tokenizer.json").is_file()
-        || dir.join("tiktoken.model").is_file()
-        || dir.join("tokenizer-compat/tokenizer.json").is_file();
-    if !has_tokenizer {
-        return false;
-    }
-    match ModelKind::detect(dir) {
-        Ok(ModelKind::Qwen3Moe | ModelKind::Qwen4Moe) => index_shards(dir)
-            .is_some_and(|s| !s.is_empty() && s.iter().all(|f| dir.join(f).is_file())),
-        _ => {
-            dir.join("model-00001-of-00001.safetensors").is_file()
-                && (!need_spec || dir.join("mtp.safetensors").is_file())
-        }
-    }
-}
-
-fn download_hf_file(spec: &str, dir: &Path, fname: &str) -> Result<(), String> {
-    let dst = dir.join(fname);
-    if dst.is_file() {
-        return Ok(());
-    }
-    let part = dir.join(format!("{fname}.part"));
-    let url = format!("https://huggingface.co/{spec}/resolve/main/{fname}");
-    eprintln!("Downloading {spec}/{fname} -> {}", dst.display());
-    let mut cmd = Command::new("curl");
-    cmd.arg("-fL")
-        .arg("--progress-bar")
-        .arg("--retry")
-        .arg("5")
-        .arg("--retry-all-errors")
-        .arg("--retry-delay")
-        .arg("2")
-        .arg("-C")
-        .arg("-")
-        .arg("-o")
-        .arg(&part);
-    if let Some(tok) = env::var("HF_TOKEN").ok().filter(|s| !s.is_empty()) {
-        cmd.arg("-H").arg(format!("Authorization: Bearer {tok}"));
-    }
-    cmd.arg(&url);
-    let status = cmd
-        .status()
-        .map_err(|e| format!("failed to invoke curl for {url}: {e}"))?;
-    if !status.success() {
-        return Err(format!("curl download failed for {url} (exit {status})"));
-    }
-    fs::rename(&part, &dst).map_err(|e| format!("failed to finalize {}: {e}", dst.display()))
-}
-
-fn resolve_model_dir(spec: &str, need_spec: bool) -> Result<PathBuf, String> {
-    let p = Path::new(spec);
-    if p.is_dir() {
-        return Ok(p.to_path_buf());
-    }
-    let looks_like_hf_repo =
-        !spec.starts_with('/') && !spec.starts_with('.') && spec.matches('/').count() == 1;
-    if !looks_like_hf_repo {
-        return Err(format!("model directory not found: {spec}"));
-    }
-
-    let slug = spec.replace('/', "--");
-    let bare_dir = home_dir().join(".cache/bare/models").join(&slug);
-    if has_required_files(&bare_dir, need_spec) {
-        return Ok(bare_dir);
-    }
-
-    let hf_snaps = home_dir()
-        .join(".cache/huggingface/hub")
-        .join(format!("models--{slug}"))
-        .join("snapshots");
-    if let Ok(entries) = fs::read_dir(&hf_snaps) {
-        for entry in entries.flatten() {
-            let snap = entry.path();
-            if snap.is_dir() && has_required_files(&snap, need_spec) {
-                return Ok(snap);
-            }
-        }
-    }
-
-    fs::create_dir_all(&bare_dir)
-        .map_err(|e| format!("failed to create {}: {e}", bare_dir.display()))?;
-    // config.json first: the model type decides which files the checkpoint has.
-    download_hf_file(spec, &bare_dir, "config.json")?;
-    let kind = ModelKind::detect(&bare_dir)?;
-    let mut files: Vec<String> = vec![String::from("hf_quant_config.json")];
-    match kind {
-        ModelKind::Qwen4Moe => {
-            files.push(String::from("tiktoken.model"));
-            files.push(String::from("tokenizer_config.json"));
-            download_hf_file(spec, &bare_dir, "model.safetensors.index.json")?;
-            files.extend(
-                index_shards(&bare_dir)
-                    .ok_or_else(|| String::from("model.safetensors.index.json has no shards"))?,
-            );
-        }
-        ModelKind::Qwen3Moe => {
-            files.push(String::from("tokenizer.json"));
-            files.push(String::from("tokenizer_config.json"));
-            download_hf_file(spec, &bare_dir, "model.safetensors.index.json")?;
-            files.extend(
-                index_shards(&bare_dir)
-                    .ok_or_else(|| String::from("model.safetensors.index.json has no shards"))?,
-            );
-        }
-        ModelKind::Inkling => {
-            files.push(String::from("tokenizer.json"));
-            files.push(String::from("model-00001-of-00001.safetensors"));
-            if need_spec {
-                files.push(String::from("mtp.safetensors"));
-            }
-        }
-    }
-    for f in &files {
-        download_hf_file(spec, &bare_dir, f)?;
-    }
-    Ok(bare_dir)
 }
 
 fn resolve_max_seq_len(
@@ -636,7 +539,9 @@ fn run_diag(args: &[String]) -> Result<(), String> {
 }
 
 fn run_inspect(args: &[String]) -> Result<(), String> {
+    let mut mtp = 0;
     let mut model_dir: Option<PathBuf> = None;
+    let mut context = None;
     let mut mem_cfg = MemoryGuardConfig::default();
     let mut drafter: Option<PathBuf> = None;
     let mut fp8_dense = false;
@@ -648,6 +553,8 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
             continue;
         }
         match args[i].as_str() {
+            "--mtp" | "-mtp" => mtp = parse_mtp_flag(args, &mut i)?,
+            "--max-seq-len" => context = Some(parse_u64_flag(args, &mut i, "--max-seq-len")? as usize),
             "--max-mem-gb" => {
                 let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
                 mem_cfg.max_mem_bytes = Some(gb.saturating_mul(GIB));
@@ -658,7 +565,7 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
             "--fp8-dense" => fp8_dense = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare inspect <model_dir> [--drafter <dflash2_dir>] [--fp8-dense] [--max-mem-gb <N>] [--lora <[name=]path>] [--default-lora <name>] [--lora-scale <f32>] [--lora-merge]"
+                    "USAGE: bare inspect <model_dir> [--max-seq-len <N> (qwen3_5)] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--drafter <dflash2_dir>] [--fp8-dense] [--max-mem-gb <N>] [--lora <[name=]path>] [--default-lora <name>] [--lora-scale <f32>] [--lora-merge]"
                 );
                 return Ok(());
             }
@@ -670,9 +577,17 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let model_spec =
-        model_dir.ok_or_else(|| String::from("usage: bare inspect <model_dir_or_hf_repo>"))?;
-    let dir = resolve_model_dir(&model_spec.to_string_lossy(), true)?;
+    let model_spec = model_dir.ok_or_else(|| String::from("usage: bare inspect <model_dir_or_hf_repo>"))?;
+    let dir = resolve_model_dir(&model_spec.to_string_lossy(), true, mtp != 0)?;
+    if ModelKind::detect(&dir)? == ModelKind::Qwen35 {
+        return qwen35_cli::inspect(&dir, context, mem_cfg, mtp);
+    }
+    if mtp != 0 {
+        return Err("--mtp requires qwen3_5".into());
+    }
+    if context.is_some() {
+        return Err("inspect --max-seq-len requires qwen3_5".into());
+    }
     if !lora_flags.specs.is_empty() {
         print_lora_inspect(&lora_flags)?;
     }
@@ -1071,20 +986,24 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut use_spec = false;
     let mut drafter_choice = DrafterChoice::Dspark;
     let mut sampling = SamplingParams::default();
-    let mut reasoning_effort: f32 = 0.0;
+    let mut reasoning_effort = None;
     let mut mem_cfg = MemoryGuardConfig::default();
     let mut shortlist = ShortlistFlags::default();
     let mut lora_flags = qwen4_cli::LoraFlags::default();
     let mut system: Option<String> = None;
     let mut json_schema: Option<String> = None;
 
+    let mut qwen35_flags = qwen35_cli::TargetOnlyFlags::default();
+    let mut mtp = 0;
     let mut i = 0;
     while i < args.len() {
+        qwen35_flags.observe(&args[i]);
         if shortlist.parse_flag(args, &mut i)? || lora_flags.parse_flag(args, &mut i)? {
             i += 1;
             continue;
         }
         match args[i].as_str() {
+            "--mtp" | "-mtp" => mtp = parse_mtp_flag(args, &mut i)?,
             "--prompt" => prompt = parse_str_flag(args, &mut i, "--prompt")?,
             "--image" => images.push(parse_str_flag(args, &mut i, "--image")?),
             "--max-tokens" => {
@@ -1111,7 +1030,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--stop" => sampling.stop.push(parse_str_flag(args, &mut i, "--stop")?),
             "--reasoning-effort" => {
                 let s = parse_str_flag(args, &mut i, "--reasoning-effort")?;
-                reasoning_effort = parse_reasoning_effort_str(&s)?;
+                reasoning_effort = Some(parse_reasoning_effort_str(&s)?);
             }
             "--max-mem-gb" => {
                 let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
@@ -1128,7 +1047,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [--spec | --drafter <dflash2|dspark|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N>] [--no-shortlist]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N>] [--no-shortlist]"
                 );
                 return Ok(());
             }
@@ -1140,9 +1059,32 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let model_spec =
-        model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
-    let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
+    let model_spec = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
+    let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec, mtp != 0)?;
+    let kind = ModelKind::detect(&dir)?;
+    if mtp != 0 && kind != ModelKind::Qwen35 {
+        return Err("--mtp requires qwen3_5".into());
+    }
+    if kind == ModelKind::Qwen35 {
+        qwen35_flags.check()?;
+        let accelerator = qwen_accelerator(&drafter_choice, use_spec, mtp)?;
+        if raw_prompt && reasoning_effort.is_some() {
+            return Err("--reasoning-effort requires a chat prompt".into());
+        }
+        return qwen35_cli::run(
+            &dir,
+            max_seq_len,
+            mem_cfg,
+            qwen35_cli::Prompt {
+                text: &prompt,
+                effort: (!raw_prompt).then(|| reasoning_effort.unwrap_or(0.9)),
+            },
+            max_tokens,
+            &sampling,
+            &accelerator,
+        );
+    }
+    let reasoning_effort = reasoning_effort.unwrap_or(0.0);
     if is_qwen4_dir(&dir) {
         reject_multimodal_inputs(images.len(), 0)?;
         let mut opts = qwen4_cli_opts(
@@ -1169,7 +1111,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         };
         return qwen4_cli::run_qwen4(&dir, &opts, &req);
     }
-    if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
+    if kind == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
         let opts = qwen_cli::QwenOpts {
             max_seq_len,
@@ -1407,7 +1349,7 @@ USAGE
     bare bench <model_dir_or_hf_repo> [--tokens <N>] [--warmup <N>] [--iters <N>]
                [--max-seq-len <N>] [--draft-steps <auto|1..=7>]
                [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>]
-               [--chat [--reasoning-effort <level>]]
+               [--chat [--reasoning-effort <level>]] [--mtp <1..=3> (qwen3_5)]
                [--spec | --drafter <dflash2|dspark|path>] [--fp8-dense] [--mode <exact|fast>]
                [--shortlist-len <N>] [--no-shortlist] [--verify-baseline (Inkling)]
                [--json-schema <spec>] [--lora [name=]path] [--default-lora <name>]
@@ -1447,6 +1389,8 @@ fn is_local_engine_flag(flag: &str) -> bool {
         flag,
         "--fp8-dense"
             | "--mode"
+            | "--mtp"
+            | "-mtp"
             | "--spec"
             | "--drafter"
             | "--exact-prefill"
@@ -1482,6 +1426,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
 }
 
 fn bench_output(args: &[String]) -> Result<String, String> {
+    let mut mtp = 0;
     let mut model_dir: Option<PathBuf> = None;
     let mut tokens: usize = 64;
     let mut tokens_set = false;
@@ -1516,8 +1461,10 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let mut no_color = false;
     let mut local_only: Option<String> = None;
 
+    let mut qwen35_flags = qwen35_cli::TargetOnlyFlags::default();
     let mut i = 0;
     while i < args.len() {
+        qwen35_flags.observe(&args[i]);
         if is_local_engine_flag(args[i].as_str()) && local_only.is_none() {
             local_only = Some(args[i].clone());
         }
@@ -1572,6 +1519,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
                     "--ssd-cache-dir",
                 )?))
             }
+            "--mtp" | "-mtp" => mtp = parse_mtp_flag(args, &mut i)?,
             "--max-seq-len" => {
                 max_seq_len = Some(parse_context_tokens(args, &mut i)?);
             }
@@ -1703,7 +1651,26 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         .transpose()?
         .unwrap_or(0.9);
     let model_spec = model_dir.expect("model path is set");
-    let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
+    let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec, mtp != 0)?;
+    let kind = ModelKind::detect(&dir)?;
+    if mtp != 0 && kind != ModelKind::Qwen35 {
+        return Err("--mtp requires qwen3_5".into());
+    }
+    if kind == ModelKind::Qwen35 {
+        qwen35_flags.check()?;
+        let accelerator = qwen_accelerator(&drafter_choice, use_spec, mtp)?;
+        return qwen35_cli::bench(
+            &dir,
+            max_seq_len,
+            mem_cfg,
+            qwen35_cli::Prompt {
+                text: &prompt,
+                effort: chat.then_some(reasoning_effort),
+            },
+            tokens,
+            &accelerator,
+        ).map(|()| String::new());
+    }
     if is_qwen4_dir(&dir) {
         if verify_baseline {
             return Err("--verify-baseline is not supported for Qwen4; --drafter dflash2 exercises the verify path".into());
@@ -1734,7 +1701,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         };
         return qwen4_cli::bench_qwen4(&dir, &opts, &req, presentation);
     }
-    if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
+    if kind == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
         let opts = qwen_cli::QwenOpts {
             max_seq_len,
@@ -3421,8 +3388,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let mut batch_lanes: usize = 1;
 
     let mut engine_options = EngineOptions::default();
+    let mut mtp = 0;
+    let mut qwen35_flags = qwen35_cli::TargetOnlyFlags::default();
     let mut i = 0;
     while i < args.len() {
+        qwen35_flags.observe(&args[i]);
         if engine_options.parse_flag(args, &mut i)? {
             i += 1;
             continue;
@@ -3431,6 +3401,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--verbose" => verbose = true,
             "--no-color" => no_color = true,
             "--host" => host = parse_str_flag(args, &mut i, "--host")?,
+            "--mtp" | "-mtp" => mtp = parse_mtp_flag(args, &mut i)?,
             "--port" => port = parse_u64_flag(args, &mut i, "--port")?,
             "--prefix-slots" => {
                 prefix_slots = if args.get(i + 1).is_some_and(|value| value == "auto") {
@@ -3511,7 +3482,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     if preview {
         return ui.preview();
     }
-    let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec)?;
+    let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec, mtp != 0)?;
+    let kind = ModelKind::detect(&dir)?;
+    if mtp != 0 && kind != ModelKind::Qwen35 {
+        return Err("--mtp requires qwen3_5".into());
+    }
     let qwen4 = is_qwen4_dir(&dir);
     if !qwen4 {
         if batch_lanes > MAX_LANES {
@@ -3578,7 +3553,27 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         }
         return serve_http_with_config(&bind_addr, backend, serve_config);
     }
-    if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
+    if kind == ModelKind::Qwen35 {
+        qwen35_flags.check()?;
+        let accelerator =
+            qwen_accelerator(&engine_options.drafter_choice, engine_options.use_spec, mtp)?;
+        if batch_lanes != 1 {
+            return Err("qwen3_5 supports one live sequence".into());
+        }
+        if prefix_slots.is_some_and(|n| n > 0) {
+            return Err("qwen3_5 cannot reuse a prefix; use --prefix-slots 0 or auto".into());
+        }
+        return qwen35_cli::serve(
+            &dir,
+            engine_options.max_seq_len,
+            engine_options.mem_cfg,
+            &bind_addr,
+            model_spec.to_string_lossy().into_owned(),
+            serve_config,
+            &accelerator,
+        );
+    }
+    if kind == ModelKind::Qwen3Moe {
         ui.qwen3();
         warn_no_spec(engine_options.use_spec, engine_options.draft_steps);
         let opts = engine_options.qwen_options();

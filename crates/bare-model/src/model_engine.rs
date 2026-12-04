@@ -119,6 +119,7 @@ pub trait SpecTargetEngine: BareModelEngine {
 pub enum ModelKind {
     Inkling,
     Qwen3Moe,
+    Qwen35,
     Qwen4Moe,
 }
 
@@ -127,9 +128,10 @@ impl ModelKind {
         match model_type {
             "inkling2_loop" => Ok(Self::Inkling),
             "qwen3_moe" => Ok(Self::Qwen3Moe),
+            "qwen3_5" => Ok(Self::Qwen35),
             "qwen4_moe" | "qwen4_moe_text" => Ok(Self::Qwen4Moe),
             other => Err(format!(
-                "unsupported model_type {other:?} (supported: inkling2_loop, qwen3_moe, qwen4_moe, qwen4_moe_text)"
+                "unsupported model_type {other:?} (supported: inkling2_loop, qwen3_moe, qwen3_5, qwen4_moe, qwen4_moe_text)"
             )),
         }
     }

@@ -1,0 +1,121 @@
+use std::{fs, process::Command};
+
+#[test]
+fn numeric_mtp_depth_parses_before_model_lookup() {
+    for cmd in ["run", "bench", "inspect", "serve"] {
+        for flag in ["-mtp", "--mtp"] {
+            let call = |depth: &str| {
+                let out = Command::new(env!("CARGO_BIN_EXE_bare"))
+                    .args([cmd, "/no/such/model", flag, depth])
+                    .output()
+                    .unwrap();
+                String::from_utf8(out.stderr).unwrap()
+            };
+            assert!(call("3").contains("model directory not found"));
+            assert!(call("4").contains("1..=3"));
+        }
+    }
+}
+
+// Neither the repository name nor an Inkling quantization file or MTP shard is required.
+#[test]
+fn qwen35_dispatches_local_directory_and_cached_repo() {
+    let home = std::env::temp_dir().join(format!("bare-q35-dispatch-{}", std::process::id()));
+    let snapshot = home.join(".cache/huggingface/hub/models--test--renamed/snapshots/pinned");
+    fs::create_dir_all(&snapshot).unwrap();
+    fs::write(
+        snapshot.join("config.json"),
+        r#"{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        snapshot.join("model.safetensors.index.json"),
+        r#"{"weight_map":{"lm_head.weight":"text.safetensors","mtp.weight":"absent.safetensors"}}"#,
+    )
+    .unwrap();
+    for file in ["chat_template.jinja", "tokenizer.json", "text.safetensors"] {
+        fs::write(snapshot.join(file), "").unwrap();
+    }
+    for spec in [snapshot.to_str().unwrap(), "test/renamed"] {
+        for cmd in ["run", "bench", "serve"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_bare"))
+                .args([cmd, spec, "--drafter", "dflash2"])
+                .env("HOME", &home)
+                .env_remove("HF_HUB_CACHE")
+                .env_remove("HF_HOME")
+                .env("PATH", "")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success());
+            assert!(
+                stderr.contains("Qwen3.8-27B-DFlash2") && stderr.contains("model.safetensors"),
+                "{stderr}"
+            );
+        }
+    }
+    for slots in ["1", "2"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_bare"))
+            .args(["serve", snapshot.to_str().unwrap(), "--prefix-slots", slots])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains("--prefix-slots"),
+            "{error}"
+        );
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_bare"))
+        .args([
+            "run",
+            snapshot.to_str().unwrap(),
+            "--mtp",
+            "--draft-steps",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--draft-steps"));
+    // Both snapshots satisfy file discovery. Switch refs/main twice so a
+    // directory-order fallback cannot accidentally satisfy both checks.
+    let snapshots = snapshot.parent().unwrap();
+    let other = snapshots.join("other");
+    fs::create_dir(&other).unwrap();
+    for entry in fs::read_dir(&snapshot).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), other.join(entry.file_name())).unwrap();
+    }
+    let refs = snapshots.parent().unwrap().join("refs");
+    fs::create_dir(&refs).unwrap();
+    for revision in ["other", "pinned"] {
+        fs::write(refs.join("main"), format!("{revision}\n")).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_bare"))
+            .args(["run", "test/renamed", "--raw"])
+            .env("HOME", &home)
+            .env_remove("HF_HUB_CACHE")
+            .env_remove("HF_HOME")
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        // The empty fixture tokenizer reports the selected file before CUDA.
+        let selected = snapshots.join(revision).join("tokenizer.json");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(selected.to_str().unwrap()),
+            "{error}"
+        );
+    }
+    fs::write(other.join("model_mtp.safetensors"), "").unwrap();
+    fs::write(refs.join("main"), "pinned\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_bare"))
+        .args(["inspect", "test/renamed", "--mtp"])
+        .env("HOME", &home)
+        .env_remove("HF_HUB_CACHE")
+        .env_remove("HF_HOME")
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains(snapshot.join("model_mtp.safetensors").to_str().unwrap()));
+    fs::remove_dir_all(home).unwrap();
+}
