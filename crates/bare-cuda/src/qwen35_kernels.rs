@@ -340,7 +340,7 @@ impl Qwen35Kernels {
     ) -> Result<bool, CudaError> {
         let warps: u32 = match rows {
             64 => 4,
-            8 => 8,
+            8 => 1,
             _ => return Ok(false),
         };
         let (
@@ -361,6 +361,9 @@ impl Qwen35Kernels {
             return Ok(false);
         };
         if !reuse_input || !(scratch | g | gs | u | us).is_multiple_of(16) {
+            return Ok(false);
+        }
+        if rows == 8 && !(g | u).is_multiple_of(32) {
             return Ok(false);
         }
         let k = 5120u32;

@@ -232,6 +232,14 @@ Every run emitted the same 256 IDs and accepted all 223 proposals. Decode
 times the 255 tokens after the first. The small decode gain was measured on
 this high-acceptance workload; model loading is excluded from both phases.
 
+Fusing NVFP4 gate/up with SwiGLU, then transposing the eight-row verifier
+MMA to compute gate and up in one instruction, improved both phases further.
+In nine alternating 8k pairs against `0544cd7`, prefill was **18.678 s**
+(18.615–18.706) vs 19.760 s (19.728–19.776); decode was **48.32 tok/s**
+(48.03–48.59) vs 47.91 (47.71–48.05). Every pair improved in both phases
+and emitted the same IDs with 223/223 accepted. The initial untransposed
+fusion improved prefill but won only four of nine paired decode runs.
+
 With tiled NVFP4 gate/up block scales, a direct GB10 comparison gave the
 following median decode rates in tok/s (three runs per engine and prompt,
 rotating engine order, batch one, MTP off). Startup, prefill and the first

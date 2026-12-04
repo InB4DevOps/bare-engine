@@ -342,49 +342,80 @@ __device__ __forceinline__ uint32_t stripe_word(uint4 v, int j) {
     return j == 0 ? v.x : j == 1 ? v.y : j == 2 ? v.z : v.w;
 }
 
-// Each lane's two accumulators consume the same activation fragment and scale.
-// As in nvfp4_mlp_tile, a uint4 scale load covers four K=64 MMA steps.
-extern "C" __global__ void qwen35_nvfp4_gate_up(
+template<bool Streaming>
+__device__ __forceinline__ void load_gate_up_stripe(const uint4 *p, uint4 (&v)[2]) {
+    if constexpr (Streaming) {
+        // Verifier weights are consumed once; use a single aligned 32-byte load per lane.
+        asm("ld.global.L1::evict_first.L2::256B.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+            : "=r"(v[0].x), "=r"(v[0].y), "=r"(v[0].z), "=r"(v[0].w),
+              "=r"(v[1].x), "=r"(v[1].y), "=r"(v[1].z), "=r"(v[1].w) : "l"(p));
+    } else {
+        v[0] = p[0];
+        v[1] = p[1];
+    }
+}
+
+template<bool Verify, int Unroll>
+__device__ void gate_up_tile(
     const uint32_t *aq, const uint4 *activation_scales,
     const uint4 *gate, const uint4 *up, const uint4 *gate_scales, const uint4 *up_scales,
     const float *input_global, const float *gate_global, const float *up_global,
-    uint32_t rows, __nv_bfloat16 *out) {
+    __nv_bfloat16 *out) {
     constexpr int k = 5120, n = 17408;
     const int lane = threadIdx.x % 32, group = lane / 4, sub = lane % 4;
-    const int row = blockIdx.x * 16 + group, row1 = min(row + 8, int(rows) - 1);
+    const int row = blockIdx.x * 16 + group, row1 = row + 8;
     const int channel = (blockIdx.y * blockDim.x / 32 + threadIdx.x / 32) * 8;
     const int tile = channel / 512 * 512, within = channel % 512;
     const int weight_base = tile * (k / 32) + (within * 4 + lane) * 2;
     const int scale_base = tile * (k / 256) + within + group;
     float gate_acc[4] = {}, up_acc[4] = {};
-#pragma unroll 2
+#pragma unroll Unroll
     for (int stripe = 0; stripe < k / 256; ++stripe) {
         const int wi = weight_base + stripe * 4096, si = scale_base + stripe * 512;
-        const uint4 gate_words[2] = {gate[wi], gate[wi + 1]};
-        const uint4 up_words[2] = {up[wi], up[wi + 1]};
-        const uint4 gs = gate_scales[si], us = up_scales[si];
-        const uint4 as = activation_scales[((sub & 1) ? row1 : row) * (k / 256) + stripe];
+        uint4 gate_words[2], up_words[2];
+        load_gate_up_stripe<Verify>(gate + wi, gate_words);
+        load_gate_up_stripe<Verify>(up + wi, up_words);
+        const uint4 gs = ((Verify && (sub & 1)) ? up_scales : gate_scales)[si];
+        const uint4 us = Verify ? uint4{} : up_scales[si];
+        const int scale_row = (!Verify && (sub & 1)) ? row1 : row;
+        const uint4 as = activation_scales[scale_row * (k / 256) + stripe];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int word = stripe * 32 + j * 8 + sub;
-            const uint32_t a[4] = {aq[row * (k / 8) + word], aq[row1 * (k / 8) + word],
-                                   aq[row * (k / 8) + word + 4], aq[row1 * (k / 8) + word + 4]};
             const uint4 g = gate_words[j / 2], u = up_words[j / 2];
-            nq_mma_nvfp4(gate_acc, a, (j & 1) ? g.z : g.x, (j & 1) ? g.w : g.y,
-                         stripe_word(as, j), stripe_word(gs, j));
-            nq_mma_nvfp4(up_acc, a, (j & 1) ? u.z : u.x, (j & 1) ? u.w : u.y,
-                         stripe_word(as, j), stripe_word(us, j));
+            const uint32_t g0 = (j & 1) ? g.z : g.x, g1 = (j & 1) ? g.w : g.y;
+            const uint32_t u0 = (j & 1) ? u.z : u.x, u1 = (j & 1) ? u.w : u.y;
+            const uint32_t a0 = aq[row * (k / 8) + word], a1 = aq[row * (k / 8) + word + 4];
+            if constexpr (Verify) {
+                // Transposed tile: eight gate and eight up channels are the 16
+                // MMA rows, the eight tokens are columns. One MMA computes both.
+                const uint32_t weights[4] = {g0, u0, g1, u1};
+                nq_mma_nvfp4(gate_acc, weights, a0, a1, stripe_word(gs, j), stripe_word(as, j));
+            } else {
+                const uint32_t a[4] = {a0, aq[row1 * (k / 8) + word], a1, aq[row1 * (k / 8) + word + 4]};
+                nq_mma_nvfp4(gate_acc, a, g0, g1, stripe_word(as, j), stripe_word(gs, j));
+                nq_mma_nvfp4(up_acc, a, u0, u1, stripe_word(as, j), stripe_word(us, j));
+            }
         }
     }
     const float gate_alpha = (1.f / *input_global) * (1.f / *gate_global);
     const float up_alpha = (1.f / *input_global) * (1.f / *up_global);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int r = row + (j / 2) * 8;
-        if (r < rows) out[r * n + channel + sub * 2 + j % 2] =
-            swiglu_product(__float2bfloat16_rn(gate_acc[j] * gate_alpha),
-                           __float2bfloat16_rn(up_acc[j] * up_alpha));
+    for (int j = 0; j < (Verify ? 2 : 4); ++j) {
+        const int token = Verify ? sub * 2 + j : row + (j / 2) * 8;
+        const int col = channel + (Verify ? group : sub * 2 + j % 2);
+        const float u = Verify ? gate_acc[j + 2] : up_acc[j];
+        out[token * n + col] = swiglu_product(__float2bfloat16_rn(gate_acc[j] * gate_alpha),
+                                               __float2bfloat16_rn(u * up_alpha));
     }
+}
+
+extern "C" __global__ void qwen35_nvfp4_gate_up(
+    const uint32_t *aq, const uint4 *as, const uint4 *g, const uint4 *u,
+    const uint4 *gs, const uint4 *us, const float *ig, const float *gg, const float *ug,
+    uint32_t rows, __nv_bfloat16 *out) {
+    if (rows == 8) gate_up_tile<true, 4>(aq, as, g, u, gs, us, ig, gg, ug, out);
+    else gate_up_tile<false, 2>(aq, as, g, u, gs, us, ig, gg, ug, out);
 }
 
 __device__ __forceinline__ float warp_sum(float x) {
