@@ -6,7 +6,8 @@ use std::{
     path::Path,
 };
 
-fn is_text(name: &str) -> bool {
+/// Tensor ownership used by both Hub shard selection and archive binding.
+pub fn is_text_tensor(name: &str) -> bool {
     name.starts_with("model.language_model.") || name.starts_with("lm_head.")
 }
 
@@ -27,7 +28,7 @@ fn read_assignments<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, 
         fn visit_map<A: de::MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
             let mut owners = BTreeMap::new();
             while let Some((name, file)) = entries.next_entry::<String, String>()? {
-                if is_text(&name) && owners.contains_key(&name) {
+                    if is_text_tensor(&name) && owners.contains_key(&name) {
                     return Err(de::Error::custom(format!(
                         "duplicate index entry for {name}"
                     )));
@@ -53,7 +54,7 @@ impl Qwen35Archive {
         let mut files = BTreeSet::new();
         for (tensor, filename) in &weight_map {
             let path = dir.join(filename);
-            if !files.contains(&path) && (is_text(tensor) || path.is_file()) {
+            if !files.contains(&path) && (is_text_tensor(tensor) || path.is_file()) {
                 files.insert(path);
             }
         }
@@ -66,7 +67,7 @@ impl Qwen35Archive {
         }
         let mut archives = Vec::new();
         let select = |name: &str| {
-            let selected = is_text(name);
+            let selected = is_text_tensor(name);
             if selected && !weight_map.contains_key(name) {
                 return Err(format!("unindexed text tensor {name}"));
             }
@@ -92,7 +93,7 @@ impl Qwen35Archive {
                 }
             }
         }
-        for (name, declared) in weight_map.iter().filter(|(n, _)| is_text(n)) {
+        for (name, declared) in weight_map.iter().filter(|(n, _)| is_text_tensor(n)) {
             let &path = actual
                 .get(name.as_str())
                 .ok_or_else(|| format!("missing indexed text tensor {name} in {declared}"))?;

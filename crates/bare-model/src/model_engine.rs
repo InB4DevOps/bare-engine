@@ -1,7 +1,6 @@
 //! Model-agnostic engine interface and generation loop.
 //!
-//! `InklingEngine` (with or without DSpark speculation, which stays model-specific) and
-//! `Qwen3MoeEngine` both implement `BareModelEngine`; the CLI picks one from `config.json`.
+//! Inkling, Qwen3 MoE, Qwen3.5 text and Qwen4 implement `BareModelEngine`.
 //! `SpecTargetEngine` is the narrower surface a neural drafter (DFlash2) needs from the
 //! target it speculates for; `InklingEngine` implements it today and the Qwen4 engine
 //! implements the same trait.
@@ -21,10 +20,13 @@ pub trait BareModelEngine {
     /// `model_type` from config.json.
     fn model_type(&self) -> &'static str;
     fn eos_token_id(&self) -> u32;
+    fn is_stop_token(&self, token: u32) -> bool {
+        token == self.eos_token_id()
+    }
     /// Vocabulary entries that may be sampled (excludes padding rows).
     fn vocab_size(&self) -> usize;
     fn max_seq_len(&self) -> usize;
-    /// Tokens currently in the KV cache.
+    /// Number of successfully committed input tokens.
     fn pos(&self) -> usize;
     fn reset_caches(&mut self) -> Result<(), String>;
     /// Prompt tokens already resident that a request may skip (0 = reset required).
@@ -163,17 +165,16 @@ pub fn generate_stream(
             sample_from_probs(&probs, rng)
         }
     };
-    let eos = engine.eos_token_id();
     let t_pre = Instant::now();
     let g = engine.prefill(prompt)?;
     let mut next = pick(engine, g, &mut rng);
     let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
 
-    let mut generated = Vec::with_capacity(max_new_tokens);
+    let mut generated = Vec::with_capacity(max_new_tokens.min(engine.max_seq_len()));
     let t_dec = Instant::now();
     while generated.len() < max_new_tokens {
         generated.push(next);
-        if !on_tokens(&[next]) || next == eos || generated.len() == max_new_tokens {
+        if !on_tokens(&[next]) || engine.is_stop_token(next) || generated.len() == max_new_tokens {
             break;
         }
         if engine.pos() + 1 > engine.max_seq_len() {

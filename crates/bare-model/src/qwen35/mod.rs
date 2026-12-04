@@ -1,10 +1,17 @@
-//! CPU checkpoint validation and allocation plan for the dense hybrid text target.
+//! Direct checkpoint binding, memory planning and dense hybrid CUDA inference.
 mod archive;
 pub mod config;
+mod engine;
 mod weights;
-pub use archive::Qwen35Archive;
+pub use archive::{is_text_tensor, Qwen35Archive};
 pub use config::{LayerType, Qwen35Config};
+pub use engine::{Qwen35Engine, PREFILL_CHUNK};
 pub use weights::*;
+
+/// Both terminators in the checkpoint's generation_config.json.
+pub fn is_generation_eos(token: u32) -> bool {
+    matches!(token, 248_046 | 248_044)
+}
 
 use bare_runtime::mem_guard::{MemoryBudget, MemoryGuard, MemoryGuardError};
 use config::*;
@@ -18,15 +25,17 @@ pub struct MemoryEstimate {
     pub recurrent_bytes: u64,
     pub conv_history_bytes: u64,
     pub scratch_bytes: u64,
+    /// Full FP32 score row written by the device head.
     pub logits_bytes: u64,
+    /// Persistent CPU copy exposed by `logits()`, charged to the GB10 shared budget.
+    pub host_logits_bytes: u64,
     pub alignment_bytes: u64,
     pub total_bytes: u64,
 }
 
-/// Reusable chunk workspace: two hidden-width FP32 rows (residual + normalized
-/// input) and three intermediate-width FP32 rows (gate, up, product). Attention
-/// may alias those three slabs for Q/gate/K/V or QKV/Z/gates; projections can
-/// reuse dead rows for activation packing. LM head consumes only the last row.
+/// Four BF16 hidden slabs and three FP32-sized intermediate slabs. The engine
+/// overlays gate/up or attention operands on the first intermediate slab and
+/// uses the last two for projection packing or attention partials, in order.
 pub const SCRATCH_BYTES_PER_ROW: u64 = ((2 * HIDDEN + 3 * INTERMEDIATE) * 4) as u64;
 
 impl Qwen35Binding<'_> {
@@ -61,7 +70,11 @@ impl Qwen35Binding<'_> {
             linear * (LINEAR_VALUE_HEADS * LINEAR_KEY_DIM * LINEAR_VALUE_DIM * 4) as u64;
         let conv_history_bytes = linear * (CONV_CHANNELS * (CONV_TAPS - 1) * 2) as u64;
         let logits_bytes = (VOCAB * 4) as u64;
-        let mut total_bytes = self.weight_arena;
+        let host_logits_bytes = logits_bytes;
+        let mut total_bytes = self
+            .weight_arena
+            .checked_add(host_logits_bytes)
+            .ok_or("total memory size overflow")?;
         let mut alignment_bytes = self.weight_arena - self.weight_payload;
         for bytes in [
             kv_bytes,
@@ -85,6 +98,7 @@ impl Qwen35Binding<'_> {
             scratch_bytes,
             logits_bytes,
             alignment_bytes,
+            host_logits_bytes,
             total_bytes,
         })
     }

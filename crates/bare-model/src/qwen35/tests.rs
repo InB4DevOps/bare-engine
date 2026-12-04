@@ -9,6 +9,25 @@ use std::{
 
 struct Fixture(PathBuf);
 
+#[test]
+fn sampleable_ids_include_added_tokens_but_not_head_padding_or_holes() {
+    let f = Fixture::new();
+    let load = |last_base_id: u32, width| {
+        let value = json!({
+            "model":{"type":"WordLevel","vocab":{"[UNK]":0,"word":last_base_id},"unk_token":"[UNK]"},
+            "added_tokens":[{"id":2,"content":"<end>","single_word":false,
+                "lstrip":false,"rstrip":false,"normalized":false,"special":true}]
+        });
+        fs::write(f.0.join("tokenizer.json"), value.to_string()).unwrap();
+        crate::tokenizer::BareTokenizer::from_dir(&f.0)
+            .unwrap()
+            .contiguous_vocab_size(width)
+    };
+    assert_eq!(load(1, 4).unwrap(), 3);
+    assert!(load(1, 2).is_err());
+    assert!(load(7, 16).is_err());
+}
+
 impl Fixture {
     fn new() -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -99,7 +118,12 @@ impl Fixture {
                 _ => 1,
             };
             if elements == 1 {
-                scalars.push((len, size));
+                let bits = t
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("fixture_f32_bits")
+                    .map_or(1f32.to_bits(), |v| v.as_u64().unwrap() as u32);
+                scalars.push((len, size, bits));
             }
             let end = len + elements * size;
             t["data_offsets"] = json!([len, end]);
@@ -112,12 +136,13 @@ impl Fixture {
         file.write_all(&header).unwrap();
         let start = 8 + header.len() as u64;
         file.set_len(start + len).unwrap();
-        for (off, size) in scalars {
+        for (off, size, bits) in scalars {
             file.seek(SeekFrom::Start(start + off)).unwrap();
             if size == 4 {
-                file.write_all(&1f32.to_le_bytes()).unwrap();
+                file.write_all(&bits.to_le_bytes()).unwrap();
             } else {
-                file.write_all(&0x3f80u16.to_le_bytes()).unwrap();
+                file.write_all(&((bits >> 16) as u16).to_le_bytes())
+                    .unwrap();
             }
         }
     }
@@ -180,6 +205,27 @@ fn malformed_configs_name_the_field() {
             .config(|c| *c.pointer_mut(pointer).unwrap() = value)
             .unwrap_err();
         assert!(error.contains(field), "{pointer}: {error}");
+    }
+}
+
+#[test]
+fn calibration_scalars_require_positive_finite_payloads() {
+    let f = Fixture::new();
+    let cfg = f.config(|_| {}).unwrap();
+    for name in [
+        "model.language_model.layers.3.self_attn.k_scale",
+        "model.language_model.layers.0.mlp.up_proj.weight_global_scale",
+    ] {
+        for value in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let st = f.archive(|h| h[name]["fixture_f32_bits"] = json!(value.to_bits()));
+            let error = Qwen35Binding::bind(&cfg, &st)
+                .err()
+                .expect("invalid scalar accepted");
+            assert!(
+                error.contains(name) && error.contains("positive finite"),
+                "{error}"
+            );
+        }
     }
 }
 
@@ -487,6 +533,8 @@ fn context_budget_and_guard_boundary() {
     assert_eq!(m.conv_history_bytes, 48 * 10240 * 3 * 2);
     assert_eq!(m.scratch_bytes, b.estimate(64, 64).unwrap().scratch_bytes);
     assert_eq!(m.logits_bytes, 248320 * 4);
+    assert_eq!(m.host_logits_bytes, 993_280);
+    assert_eq!(m.total_bytes, 26_113_477_632);
     assert_eq!(m.alignment_bytes, 108_160);
     assert_eq!(
         m.total_bytes,
@@ -496,6 +544,7 @@ fn context_budget_and_guard_boundary() {
             + m.conv_history_bytes
             + m.scratch_bytes
             + m.logits_bytes
+            + m.host_logits_bytes
             + m.alignment_bytes
     );
     let err = b.estimate(usize::MAX, 1).unwrap_err();
@@ -604,7 +653,7 @@ fn pinned_text_binding() {
         21_646_480_768
     );
     let m = b.estimate(131072, 64).unwrap();
-    assert_eq!(m.total_bytes, 26_112_484_352);
+    assert_eq!(m.total_bytes, 26_113_477_632);
     let mut end = 0;
     for t in b.tensors() {
         assert!(
