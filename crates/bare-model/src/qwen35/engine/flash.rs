@@ -29,6 +29,11 @@ pub(super) struct Flash {
 }
 
 impl Flash {
+    pub(super) fn first_visible_context(&self, position: usize) -> usize {
+        let window = self.model.as_ref().unwrap().cfg.sliding_window;
+        if window == 0 { 0 } else { position.saturating_sub(window) }
+    }
+
     pub(super) fn budget(
         dir: &Path,
         plan: &mut MemoryEstimate,

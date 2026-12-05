@@ -281,6 +281,13 @@ impl Qwen35Engine {
         }
         let mut pos = self.position;
         let end = pos + tokens.len();
+        // Every DFlash2 layer reads context through a sliding window. There
+        // is no draft query until this entire append finishes, and subsequent
+        // queries move forward. Earlier target chunks still fill target KV
+        // and advance the recurrent state normally.
+        let first_draft_context = self.flash.as_ref()
+            .filter(|_| self.flash_active)
+            .map_or(end, |flash| flash.first_visible_context(end));
         for ids in tokens.chunks(PREFILL_CHUNK) {
             let chunk = Chunk::new(self, ids.len());
             chunk.target(
@@ -297,7 +304,7 @@ impl Qwen35Engine {
                 if pos + ids.len() == end { layers } else { &[] },
                 &mut observe,
             )?;
-            if self.flash_active {
+            if pos + ids.len() > first_draft_context {
                 self.commit_flash_context(pos, ids.len())?;
             }
             if self.draft_active {
