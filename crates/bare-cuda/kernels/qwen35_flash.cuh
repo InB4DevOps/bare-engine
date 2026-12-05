@@ -39,17 +39,17 @@ __device__ __forceinline__ uint2 flash_load(const uint4* p) {
     uint32_t addr = __cvta_generic_to_shared(p);
     if constexpr (Transpose)
         asm("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1},[%2];"
-            : "=r"(b.x), "=r"(b.y) : "r"(addr) : "memory");
+            : "=r"(b.x), "=r"(b.y) : "r"(addr));
     else
         asm("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1},[%2];"
-            : "=r"(b.x), "=r"(b.y) : "r"(addr) : "memory");
+            : "=r"(b.x), "=r"(b.y) : "r"(addr));
     return b;
 }
 }  // namespace
 
 extern "C" __global__ void qwen35_flash(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
-    uint32_t position, uint32_t rows, float* partials, const __nv_bfloat16* v_scale
+    uint32_t position, uint32_t rows, float* partials
 ) {
     const int t = threadIdx.x, warp = t / 32, lane = t % 32, group = lane / 4, sub = lane % 4;
     const unsigned kv = blockIdx.y / 4, split = blockIdx.y % 4;
@@ -69,64 +69,52 @@ extern "C" __global__ void qwen35_flash(
             q[d][r] = src[d * 8]; q[d][r + 2] = src[d * 8 + 4];
         }
     }
-    const size_t end = (base + 63) / 6 + 1;
-    const float vs = float(*v_scale);
-    const float scale = (__fdiv_rn(float(*k_scale), vs) * vs) / 16.f;
-    constexpr float log2e = 1.4426950408889634f;
+    // 256 tokens contain an integral number of 64-query tiles. Therefore
+    // the four partition spans coincide for every query in this CTA.
+    const size_t span = (base / 6 / 256 + 1) * 64;
+    const size_t end = min((split + 1) * span, (base + 63) / 6 + 1);
+    const float scale = float(*k_scale) * (1.f / 16.f);
+    const float scale_log2 = scale * 1.4426950408889634f;
     float maxima[2] = {-INFINITY, -INFINITY}, denom[4] = {}, output[32][4] = {};
-    float hints[4][2];
-    for (auto& hint : hints) hint[0] = hint[1] = -INFINITY;
-    __shared__ uint4 staged[64][32];
-    for (size_t block = split * 256; block < end; block += 4 * 256) {
-      for (int stripe = 0; stripe < 4 && block + stripe * 64 < end; ++stripe) {
-        const size_t start = block + stripe * 64;
+    __shared__ uint4 sk[32][32], sv[32][32];
+    for (size_t start = split * span; start < end; start += 32) {
 #pragma unroll
-        for (int i = t; i < 64 * 32; i += 128) {
+        for (int i = t; i < 32 * 32; i += 128) {
             int row = i / 32, chunk = i % 32;
             size_t pos = start + row;
             size_t offset = (pos * 4 + kv) * 32 + chunk;
             uint2 zero = make_uint2(0, 0);
-            staged[row][chunk ^ (row % 8)] = flash_unpack8(pos < size_t(position) + rows ? keys[offset] : zero);
+            sk[row][chunk ^ (row % 8)] = flash_unpack8(pos < size_t(position) + rows ? keys[offset] : zero);
+            sv[row][chunk ^ (row % 8)] = flash_unpack8(pos < size_t(position) + rows ? values[offset] : zero);
         }
         __syncthreads();
-        float scores[8][4] = {};
+        float scores[4][4] = {};
 #pragma unroll
         for (int d = 0; d < 16; ++d) {
 #pragma unroll
-            for (int n = 0; n < 8; ++n) {
-                uint2 k = flash_load<false>(&staged[n * 8 + lane % 8][(2 * d + lane / 8 % 2) ^ (lane % 8)]);
+            for (int n = 0; n < 4; ++n) {
+                uint2 k = flash_load<false>(&sk[n * 8 + lane % 8][(2 * d + lane / 8 % 2) ^ (lane % 8)]);
                 flash_mma(scores[n], q[d][0], q[d][1], q[d][2], q[d][3], k);
             }
         }
-        __syncthreads();
-        for (int i = t; i < 64 * 32; i += 128) {
-            int row = i / 32, chunk = i % 32;
-            size_t pos = start + row;
-            size_t offset = (pos * 4 + kv) * 32 + chunk;
-            staged[row][chunk ^ (row % 8)] = flash_unpack8(pos < size_t(position) + rows ? values[offset] : make_uint2(0, 0));
-        }
-        __syncthreads();
-        uint32_t probabilities[8][2];
-        float tile_scale[2];
+        uint32_t probabilities[4][2];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            float m = hints[stripe][r];
+            float m = maxima[r];
 #pragma unroll
-            for (int n = 0; n < 8; ++n) {
+            for (int n = 0; n < 4; ++n) {
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
-                    scores[n][r * 2 + j] = start + n * 8 + sub * 2 + j < visible[r]
-                        ? scores[n][r * 2 + j] * scale : -INFINITY;
+                    if (start + n * 8 + sub * 2 + j >= visible[r])
+                        scores[n][r * 2 + j] = -INFINITY;
                     m = fmaxf(m, scores[n][r * 2 + j]);
                 }
             }
             m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 2));
             m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 1));
-            const float m_scaled = fmaxf(m * log2e, -3.402823466e38f);
-            float updated = fmaxf(m, maxima[r]);
-            const float old = updated == maxima[r] ? 1.f : __expf(maxima[r] - updated);
-            tile_scale[r] = m == updated ? 1.f : __expf(m - updated);
-            hints[stripe][r] = maxima[r] = updated;
+            const float m_scaled = fmaxf(m * scale_log2, -3.402823466e38f);
+            const float old = m == maxima[r] ? 1.f : flash_exp2(fmaf(maxima[r], scale_log2, -m_scaled));
+            maxima[r] = m;
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 denom[r * 2 + j] *= old;
@@ -134,33 +122,23 @@ extern "C" __global__ void qwen35_flash(
                 for (int c = 0; c < 32; ++c) output[c][r * 2 + j] *= old;
             }
 #pragma unroll
-            for (int n = 0; n < 8; ++n) {
-                float a = flash_exp2(fmaf(scores[n][r * 2], log2e, -m_scaled));
-                float b = flash_exp2(fmaf(scores[n][r * 2 + 1], log2e, -m_scaled));
+            for (int n = 0; n < 4; ++n) {
+                float a = flash_exp2(fmaf(scores[n][r * 2], scale_log2, -m_scaled));
+                float b = flash_exp2(fmaf(scores[n][r * 2 + 1], scale_log2, -m_scaled));
                 probabilities[n][r] = flash_pair(a, b);
             }
         }
-        float mass[4] = {};
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < 2; ++k) {
             auto a = probabilities[2 * k], b = probabilities[2 * k + 1];
-            flash_mma(mass, a[0], a[1], b[0], b[1], make_uint2(0x3f803f80, 0x3f803f80));
-            for (int r = 0; r < 2; ++r) {
-                __nv_bfloat162 s = __float2bfloat162_rn(tile_scale[r]);
-                __nv_bfloat162 x = __hmul2(__halves2bfloat162(__ushort_as_bfloat16(a[r]), __ushort_as_bfloat16(a[r] >> 16)), s);
-                __nv_bfloat162 y = __hmul2(__halves2bfloat162(__ushort_as_bfloat16(b[r]), __ushort_as_bfloat16(b[r] >> 16)), s);
-                a[r] = __bfloat16_as_ushort(x.x) | (uint32_t(__bfloat16_as_ushort(x.y)) << 16);
-                b[r] = __bfloat16_as_ushort(y.x) | (uint32_t(__bfloat16_as_ushort(y.y)) << 16);
-            }
+            flash_mma(denom, a[0], a[1], b[0], b[1], make_uint2(0x3f803f80, 0x3f803f80));
 #pragma unroll
             for (int c = 0; c < 32; ++c) {
-                uint2 v = flash_load<true>(&staged[k * 16 + lane % 16][c ^ (lane % 8)]);
+                uint2 v = flash_load<true>(&sv[k * 16 + lane % 16][c ^ (lane % 8)]);
                 flash_mma(output[c], a[0], a[1], b[0], b[1], v);
             }
         }
-        for (int j = 0; j < 4; ++j) denom[j] += __fmul_rn(mass[j], tile_scale[j / 2]);
         __syncthreads();
-      }
     }
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
@@ -172,6 +150,6 @@ extern "C" __global__ void qwen35_flash(
             out[c * 8 + sub * 2] = output[c][r * 2];
             out[c * 8 + sub * 2 + 1] = output[c][r * 2 + 1];
         }
-        if (sub == 0) { out[256] = maxima[r]; out[257] = denom[r * 2]; }
+        if (sub == 0) { out[256] = maxima[r] * scale; out[257] = denom[r * 2]; }
     }
 }

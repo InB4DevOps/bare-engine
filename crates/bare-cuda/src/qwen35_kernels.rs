@@ -128,6 +128,7 @@ pub struct Qwen35Kernels {
     prepare_qkv: CUfunction,
     attend: CUfunction,
     flash: CUfunction,
+    flash_merge: CUfunction,
     merge_gate: CUfunction,
     delta_conv: CUfunction,
     delta_prepare: CUfunction,
@@ -215,6 +216,7 @@ impl Qwen35Kernels {
             prepare_qkv: get("qwen35_prepare_qkv")?,
             attend: get("qwen35_attend")?,
             flash: get("qwen35_flash")?,
+            flash_merge: get("qwen35_flash_merge")?,
             merge_gate: get("qwen35_merge_gate")?,
             delta_conv: get("qwen35_delta_conv")?,
             delta_prepare: get("qwen35_delta_prepare")?,
@@ -966,10 +968,10 @@ impl Qwen35Kernels {
             let tiles = ((u64::from(position) * 6 % 64 + u64::from(rows) * 6).div_ceil(64)) as u32;
             launch(
                 self.flash, (tiles, 16), 128, stream,
-                args![out, kc, vc, k_scale, position, rows, scratch, v_scale],
+                args![out, kc, vc, k_scale, position, rows, scratch],
             )?;
             launch(
-                self.merge_gate, (rows, 24), 256, stream,
+                self.flash_merge, (rows, 24), 256, stream,
                 args![scratch, splits, v_scale, q_gate, out],
             )?;
         }
