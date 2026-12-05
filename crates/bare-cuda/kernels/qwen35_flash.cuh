@@ -89,7 +89,7 @@ extern "C" __global__ void qwen35_flash_pack(const uint2* keys, const uint2* val
     }
 }
 
-template <bool Packed, bool PartitionValues = false>
+template <bool Packed, int ValueWarps = 1>
 __device__ __forceinline__ void flash_body(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
     uint32_t position, uint32_t rows, float* partials, unsigned kv
@@ -97,11 +97,11 @@ __device__ __forceinline__ void flash_body(
     const int t = threadIdx.x, warp = t / 32, lane = t % 32, group = lane / 4, sub = lane % 4;
     const unsigned split = blockIdx.y % 4;
     const size_t first = size_t(position) * 6;
-    constexpr int query_tile = PartitionValues ? 16 : 64;
+    constexpr int query_tile = 64 / ValueWarps;
     const size_t tile = first / query_tile * query_tile + size_t(blockIdx.x) * query_tile;
     const size_t base = tile / 64 * 64;
-    const size_t index = tile + (PartitionValues ? 0 : warp * 16) + group;
-    constexpr int channels = PartitionValues ? 8 : 32;
+    const size_t index = tile + (warp / ValueWarps) * 16 + group;
+    constexpr int channels = 32 / ValueWarps;
     uint32_t q[16][4];
     size_t visible[2];
 #pragma unroll
@@ -183,7 +183,7 @@ __device__ __forceinline__ void flash_body(
         }
 #pragma unroll
         for (int i = 0; i < channels; ++i) {
-            const int c = PartitionValues ? warp * channels + i : i;
+            const int c = (warp % ValueWarps) * channels + i;
             float tile[4] = {};
 #pragma unroll
             for (int k = 0; k < 2; ++k) {
@@ -215,11 +215,11 @@ __device__ __forceinline__ void flash_body(
         float* out = partials + (slot * 4 + split) * 258;
 #pragma unroll
         for (int i = 0; i < channels; ++i) {
-            const int c = PartitionValues ? warp * channels + i : i;
+            const int c = (warp % ValueWarps) * channels + i;
             out[c * 8 + sub * 2] = output[i][r * 2];
             out[c * 8 + sub * 2 + 1] = output[i][r * 2 + 1];
         }
-        if (sub == 0 && (!PartitionValues || warp == 0)) { out[256] = maxima[r] * scale; out[257] = denom[r]; }
+        if (sub == 0 && warp % ValueWarps == 0) { out[256] = maxima[r] * scale; out[257] = denom[r]; }
     }
 }
 
@@ -232,7 +232,7 @@ extern "C" __global__ void qwen35_flash(
 extern "C" __global__ void qwen35_flash_packed(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
     uint32_t position, uint32_t rows, float* partials, uint32_t kv) {
-    flash_body<true>(query, keys, values, k_scale, position, rows, partials, kv);
+    flash_body<true, 2>(query, keys, values, k_scale, position, rows, partials, kv);
 }
 
 // For small query batches, spend four warps on the value channels of a
@@ -240,5 +240,5 @@ extern "C" __global__ void qwen35_flash_packed(
 extern "C" __global__ void qwen35_flash_verify(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
     uint32_t position, uint32_t rows, float* partials) {
-    flash_body<false, true>(query, keys, values, k_scale, position, rows, partials, blockIdx.y / 4);
+    flash_body<false, 4>(query, keys, values, k_scale, position, rows, partials, blockIdx.y / 4);
 }
