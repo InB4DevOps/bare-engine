@@ -36,6 +36,7 @@ pub trait BareModelEngine {
 pub enum ModelKind {
     Inkling,
     Qwen3Moe,
+    Qwen4Moe,
 }
 
 impl ModelKind {
@@ -43,7 +44,8 @@ impl ModelKind {
         match model_type {
             "inkling2_loop" => Ok(Self::Inkling),
             "qwen3_moe" => Ok(Self::Qwen3Moe),
-            other => Err(format!("unsupported model_type {other:?} (supported: inkling2_loop, qwen3_moe)")),
+            "qwen4_moe" => Ok(Self::Qwen4Moe),
+            other => Err(format!("unsupported model_type {other:?} (supported: inkling2_loop, qwen3_moe, qwen4_moe)")),
         }
     }
 

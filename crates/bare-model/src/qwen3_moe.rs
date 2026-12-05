@@ -185,6 +185,7 @@ pub struct ShardedSafetensors {
 impl ShardedSafetensors {
     pub fn open_dir(dir: &Path) -> Result<Self, String> {
         let index = dir.join("model.safetensors.index.json");
+        let mut declared = None;
         let files: Vec<PathBuf> = if index.is_file() {
             #[derive(Deserialize)]
             struct Index {
@@ -192,9 +193,13 @@ impl ShardedSafetensors {
             }
             let text = std::fs::read_to_string(&index).map_err(|e| format!("failed to read {}: {e}", index.display()))?;
             let idx: Index = serde_json::from_str(&text).map_err(|e| format!("invalid {}: {e}", index.display()))?;
-            let mut names: Vec<String> = idx.weight_map.into_values().collect();
+            let mut names: Vec<String> = idx.weight_map.values().cloned().collect();
+            declared = Some(idx.weight_map);
             names.sort();
             names.dedup();
+            if names.iter().any(|n| Path::new(n).file_name().and_then(|s| s.to_str()) != Some(n)) {
+                return Err("invalid filename in safetensors index".into());
+            }
             names.into_iter().map(|f| dir.join(f)).collect()
         } else {
             vec![dir.join("model.safetensors")]
@@ -204,9 +209,19 @@ impl ShardedSafetensors {
         for (i, f) in files.iter().enumerate() {
             let a = SafetensorsArchive::open(f)?;
             for n in a.names() {
-                by_name.insert(n.to_string(), i);
+                if let Some(map) = &mut declared {
+                    if map.remove(n).as_deref() != f.file_name().and_then(|s| s.to_str()) {
+                        return Err(format!("tensor {n} in {} disagrees with safetensors index", f.display()));
+                    }
+                }
+                if by_name.insert(n.to_string(), i).is_some() {
+                    return Err(format!("duplicate tensor {n}"));
+                }
             }
             archives.push(a);
+        }
+        if let Some(missing) = declared.as_ref().and_then(|m| m.keys().next()) {
+            return Err(format!("indexed tensor {missing} missing from shard"));
         }
         Ok(Self { archives, by_name })
     }

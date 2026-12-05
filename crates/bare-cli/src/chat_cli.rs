@@ -171,6 +171,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         let dir = resolve_model_dir(model, engine.use_spec)?;
         let (backend, max_seq_len): (Box<dyn InferenceBackend>, _) = match ModelKind::detect(&dir)?
         {
+            ModelKind::Qwen4Moe => return Err(String::from("Qwen4 generation is not available in this build")),
             ModelKind::Inkling => {
                 let (backend, _) = load_inkling_backend(dir, engine, Some(1), 1, ssd)?;
                 let max_seq_len = backend.engine.max_seq_len;

@@ -195,18 +195,26 @@ fn home_dir() -> PathBuf {
 fn index_shards(dir: &Path) -> Option<Vec<String>> {
     let text = fs::read_to_string(dir.join("model.safetensors.index.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let mut shards: Vec<String> = v
-        .get("weight_map")?
-        .as_object()?
-        .values()
-        .filter_map(|f| f.as_str().map(String::from))
-        .collect();
+    let mut shards = Vec::new();
+    for value in v.get("weight_map")?.as_object()?.values() {
+        let name = value.as_str()?;
+        if Path::new(name).file_name()?.to_str()? != name || !name.ends_with(".safetensors") {
+            return None;
+        }
+        shards.push(name.to_owned());
+    }
     shards.sort();
     shards.dedup();
-    Some(shards)
+    (!shards.is_empty()).then_some(shards)
 }
 
+const QWEN4_FILES: &[&str] = &["hf_quant_config.json", "tokenizer_config.json", "generation_config.json", "tiktoken.model"];
+
 fn has_required_files(dir: &Path, need_spec: bool) -> bool {
+    if matches!(ModelKind::detect(dir), Ok(ModelKind::Qwen4Moe)) {
+        return QWEN4_FILES.iter().all(|f| dir.join(f).is_file())
+            && index_shards(dir).is_some_and(|s| s.iter().all(|f| dir.join(f).is_file()));
+    }
     let base = ["config.json", "hf_quant_config.json", "tokenizer.json"];
     if !base.iter().all(|f| dir.join(f).is_file()) {
         return false;
@@ -216,6 +224,27 @@ fn has_required_files(dir: &Path, need_spec: bool) -> bool {
             index_shards(dir).is_some_and(|s| !s.is_empty() && s.iter().all(|f| dir.join(f).is_file()))
         }
         _ => dir.join("model-00001-of-00001.safetensors").is_file() && (!need_spec || dir.join("mtp.safetensors").is_file()),
+    }
+}
+
+#[cfg(test)]
+mod qwen4_resolution_tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_snapshot_uses_tiktoken_and_all_indexed_shards() {
+        let dir = env::temp_dir().join(format!("bare-qwen4-resolve-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe"}"#).unwrap();
+        for file in ["tokenizer_config.json", "generation_config.json", "hf_quant_config.json", "tiktoken.model"] {
+            fs::write(dir.join(file), "").unwrap();
+        }
+        fs::write(dir.join("model.safetensors.index.json"), r#"{"weight_map":{"a":"first.safetensors","b":"second.safetensors"}}"#).unwrap();
+        fs::write(dir.join("first.safetensors"), "").unwrap();
+        assert!(!has_required_files(&dir, false));
+        fs::write(dir.join("second.safetensors"), "").unwrap();
+        assert!(has_required_files(&dir, false));
+        fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -272,11 +301,18 @@ fn resolve_model_dir(spec: &str, need_spec: bool) -> Result<PathBuf, String> {
 
     fs::create_dir_all(&bare_dir)
         .map_err(|e| format!("failed to create {}: {e}", bare_dir.display()))?;
+    let lock = fs::File::open(&bare_dir).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| format!("locking {}: {e}", bare_dir.display()))?;
     // config.json first: the model type decides which files the checkpoint has.
     download_hf_file(spec, &bare_dir, "config.json")?;
     let kind = ModelKind::detect(&bare_dir)?;
     let mut files: Vec<String> = ["hf_quant_config.json", "tokenizer.json"].iter().map(|s| s.to_string()).collect();
     match kind {
+        ModelKind::Qwen4Moe => {
+            files = QWEN4_FILES.iter().map(|f| f.to_string()).collect();
+            download_hf_file(spec, &bare_dir, "model.safetensors.index.json")?;
+            files.extend(index_shards(&bare_dir).ok_or("invalid Qwen4 shard index")?);
+        }
         ModelKind::Qwen3Moe => {
             files.push(String::from("tokenizer_config.json"));
             download_hf_file(spec, &bare_dir, "model.safetensors.index.json")?;
@@ -371,6 +407,9 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), true)?;
     let t0 = Instant::now();
 
+    if ModelKind::detect(&dir)? == ModelKind::Qwen4Moe {
+        return bare_model::qwen4::inspect(&dir, mem_cfg);
+    }
     let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
     let quant = QuantConfig::from_file(dir.join("hf_quant_config.json"))?;
 
@@ -549,6 +588,9 @@ fn run_inference(args: &[String]) -> Result<(), String> {
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
+    if ModelKind::detect(&dir)? == ModelKind::Qwen4Moe {
+        return Err("Qwen4 generation is not available in this build".into());
+    }
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
         let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
@@ -748,6 +790,9 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let reasoning_effort = reasoning_effort.unwrap_or(0.9);
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare bench <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
+    if ModelKind::detect(&dir)? == ModelKind::Qwen4Moe {
+        return Err("Qwen4 generation is not available in this build".into());
+    }
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
         let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
@@ -2062,6 +2107,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let ssd = engine_options.ssd_config()?;
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec)?;
+    if ModelKind::detect(&dir)? == ModelKind::Qwen4Moe {
+        return Err("Qwen4 generation is not available in this build".into());
+    }
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(engine_options.use_spec, engine_options.draft_steps);
         let opts = engine_options.qwen_options();
