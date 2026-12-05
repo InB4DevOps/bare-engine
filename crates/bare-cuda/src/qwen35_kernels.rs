@@ -381,7 +381,7 @@ impl Qwen35Kernels {
         out: u64,
     ) -> Result<bool, CudaError> {
         let warps: u32 = match rows {
-            64 | 512 | 2048 => 4,
+            64 | 512 | 2048 | 8192 => 4,
             8 => 1,
             _ => return Ok(false),
         };
@@ -682,7 +682,7 @@ impl Qwen35Kernels {
                     )?;
                 }
                 let (kernel, grid, threads) = if functions.fp8 == self.wide.fp8
-                    && matches!(rows, 512 | 2048)
+                    && matches!(rows, 512 | 2048 | 8192)
                     && scratch.is_multiple_of(16)
                 {
                     (self.fp8_prefill, (rows / 128, n / 128), 256)
@@ -739,7 +739,7 @@ impl Qwen35Kernels {
                     match (rows, k, n) {
                         (64, 5120, 17408) => (self.nvfp4_mlp, (2, n / 32), 128),
                         (64, 17408, 5120) => (self.nvfp4_mlp, (4, n / 64), 256),
-                        (512 | 2048, 17408, 5120) => (self.nvfp4_down_prefill, (rows / 64, n / 128), 128),
+                        (512 | 2048 | 8192, 17408, 5120) => (self.nvfp4_down_prefill, (rows / 64, n / 128), 128),
                         (8, 17408, 5120) => (self.nvfp4_mlp, (1, n / 32), 128),
                         _ => general,
                     }
