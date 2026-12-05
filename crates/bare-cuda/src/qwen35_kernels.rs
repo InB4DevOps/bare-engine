@@ -304,8 +304,14 @@ impl Qwen35Kernels {
         a: u64,
         b: u64,
     ) -> Result<(), CudaError> {
-        if rows >= 64 && rows.is_multiple_of(4) {
-            return launch(self.delta_ab_prefill, (rows / 4, 6), 128, stream, args![x, wa, wb, a, b]);
+        if rows >= 64 && rows.is_multiple_of(8) {
+            return launch(
+                self.delta_ab_prefill,
+                (rows / 8, 6),
+                128,
+                stream,
+                args![x, wa, wb, a, b],
+            );
         }
         launch(
             self.delta_ab,
