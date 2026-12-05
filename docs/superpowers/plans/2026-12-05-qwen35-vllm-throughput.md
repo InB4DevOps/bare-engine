@@ -194,3 +194,9 @@ Raw evidence: `swiglu-fp8-ab/`, `swiglu-fp8-probe.cu`.
 
 On `cc55dae`, workspace Clippy with warnings denied, all six DFlash tests
 and all six pinned Qwen parity tests passed (`cc55dae-*.log`).
+
+On the retained quantization baseline, three alternating pairs for `2f3cb15`
+confirmed only the 8k prefill gain: 3.262 → 3.249 s (2/3 faster), versus
+6.982 → 7.034 s at 16k (1/3 faster). All IDs and 223/223 counters matched.
+Reverted in `b576abe`, restoring the `fbfcea7` crate sources.
+Raw results: `integrated-2f3cb15-ab/`.
