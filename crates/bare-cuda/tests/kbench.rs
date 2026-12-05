@@ -7,6 +7,91 @@ use bare_cuda::kernels::{
 };
 use bare_cuda::{CudaContext, CudaDevice, CudaEvent, CudaStream, DeviceBuffer};
 
+#[test]
+#[ignore = "needs GB10"]
+fn qwen4_scaled_expert_dot() {
+    use bare_cuda::qwen4_kernels::Qwen4Kernels;
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let k = Qwen4Kernels::load().unwrap();
+    let mut x = DeviceBuffer::alloc_managed(64).unwrap();
+    let mut packed = DeviceBuffer::alloc_managed(8).unwrap();
+    let mut scale = DeviceBuffer::alloc_managed(1).unwrap();
+    let output = DeviceBuffer::alloc_managed(4).unwrap();
+    let q = DeviceBuffer::alloc_managed(64).unwrap();
+    unsafe {
+        x.as_host_slice_mut::<f32>().fill(3.0);
+        packed.as_host_slice_mut::<u8>().fill(0x24); // low=2, high=1
+        scale.as_host_slice_mut::<u8>()[0] = 0x40; // E4M3 2
+    }
+    k.quantize(&stream, 16, x.as_device_ptr(), 0.25, q.as_device_ptr()).unwrap();
+    k.expert(&stream, 1, 16, q.as_device_ptr(), packed.as_device_ptr(), scale.as_device_ptr(), 0.5, output.as_device_ptr()).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(unsafe { output.as_host_slice::<f32>()[0] }, 72.0);
+}
+
+#[test]
+#[ignore = "needs GB10"]
+fn qwen4_attention_recurrent_updates_same_state_twice() {
+    use bare_cuda::qwen4_kernels::Qwen4Kernels;
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let k = Qwen4Kernels::load().unwrap();
+    let stream = CudaStream::new().unwrap();
+    let mut inputs = DeviceBuffer::alloc_managed((8192+64)*4).unwrap();
+    let mut state = DeviceBuffer::alloc_managed(32*128*128*4).unwrap();
+    state.memset_zero(&stream).unwrap();
+    stream.synchronize().unwrap();
+    unsafe {
+        let x = inputs.as_host_slice_mut::<f32>();
+        x.fill(0.);
+        x[0] = 1.; x[2048] = 1.; x[4096] = 8.;
+        x[8192] = 0.5; x[8192+32] = 0.25;
+    }
+    let out = DeviceBuffer::alloc_managed(4096*4).unwrap();
+    for expected in [2., 2.75] {
+        k.recurrent(&stream, inputs.as_device_ptr(), state.as_device_ptr(), out.as_device_ptr()).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(unsafe {out.as_host_slice::<f32>()[0]}, expected);
+    }
+}
+
+#[test]
+#[ignore = "needs GB10"]
+fn qwen4_attention_uses_only_selected_kv_rows() {
+    use bare_cuda::qwen4_kernels::Qwen4Kernels;
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen4Kernels::load().unwrap();
+    let mut ids = DeviceBuffer::alloc_managed(8).unwrap();
+    let mut query = DeviceBuffer::alloc_managed(4096 * 4).unwrap();
+    let mut keys = DeviceBuffer::alloc_managed(3 * 512 * 2).unwrap();
+    let mut values = DeviceBuffer::alloc_managed(3 * 512 * 2).unwrap();
+    let scores = DeviceBuffer::alloc_managed(2 * 16 * 4).unwrap();
+    let output = DeviceBuffer::alloc_managed(4096 * 4).unwrap();
+    unsafe {
+        ids.as_host_slice_mut::<i32>().copy_from_slice(&[0, 2]);
+        query.as_host_slice_mut::<f32>().fill(0.0);
+        keys.as_host_slice_mut::<u16>().fill(0);
+        for (i, val) in values.as_host_slice_mut::<u16>().iter_mut().enumerate() {
+            let token = i / 512;
+            let kv_head = (i / 256) % 2;
+            let v = [2.0_f32, 90.0, 8.0][token] + kv_head as f32;
+            *val = (v.to_bits() >> 16) as u16;
+        }
+    }
+    kernels.attention(
+        &stream, 2, ids.as_device_ptr(), query.as_device_ptr(), keys.as_device_ptr(),
+        values.as_device_ptr(), scores.as_device_ptr(), output.as_device_ptr(),
+    ).unwrap();
+    stream.synchronize().unwrap();
+    for (i, &v) in unsafe { output.as_host_slice::<f32>() }.iter().enumerate() {
+        assert_eq!(v, if i < 2048 { 5.0 } else { 6.0 });
+    }
+}
+
 fn fill_bf16(buf: &mut DeviceBuffer, n: usize, seed: u32) {
     unsafe {
         let s = buf.as_host_slice_mut::<u16>();

@@ -7,6 +7,11 @@ use serde_json::{json, Value};
 mod weights;
 mod tokenizer;
 mod memory;
+mod attention;
+mod engine;
+mod layers;
+mod ops;
+pub use engine::Qwen4Engine;
 pub use memory::Qwen4MemoryPlan;
 pub use tokenizer::Qwen4Tokenizer;
 pub use weights::Qwen4Weights;
@@ -41,12 +46,15 @@ impl Qwen4Config {
             "indexer_n_heads":4, "indexer_head_dim":128, "indexer_kv_heads":1,
             "ngram_size":3, "heads_per_ngram":8, "ple_embed_dim":2048, "ple_layer_ids":[2],
             "ple_conv_kernel_size":4, "split_ngram_parts":128, "partial_rotary_factor":0.25,
-            "rms_norm_eps":1e-6, "eos_token_id":248044
+            "rms_norm_eps":1e-6, "eos_token_id":248044, "mamba_ssm_dtype":"float32"
         });
         for (k, v) in expected.as_object().unwrap() {
             if &text[k] != v {
                 return Err(format!("unsupported Qwen4 text_config.{k}: {}", text[k]));
             }
+        }
+        if text.get("norm_topk_prob").is_some_and(|v| v.as_bool() != Some(true)) {
+            return Err("unsupported Qwen4 router without top-k normalization".into());
         }
         if text["rope_parameters"]["rope_theta"].as_f64() != Some(10_000_000.0) {
             return Err("unsupported Qwen4 rope_theta".into());

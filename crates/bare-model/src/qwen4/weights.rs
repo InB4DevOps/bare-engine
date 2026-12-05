@@ -42,7 +42,7 @@ impl Qwen4Weights {
 
 /// Enumerate runtime bindings independently of the untrusted index. In
 /// particular `input_scale` is a scalar per projection, not per layer.
-fn visit_text_tensors(mut visit: impl FnMut(&str, DType, &[usize]) -> Result<(), String>) -> Result<(), String> {
+pub(super) fn visit_text_tensors(mut visit: impl FnMut(&str, DType, &[usize]) -> Result<(), String>) -> Result<(), String> {
     use DType::{BF16, F32, F8E4M3, I64, U8};
     let root = "model.language_model";
     visit("lm_head.weight", BF16, &[248320, 2048])?;

@@ -182,17 +182,44 @@ pub struct ShardedSafetensors {
     by_name: HashMap<String, usize>,
 }
 
+#[derive(Deserialize)]
+struct ShardIndex {
+    #[serde(deserialize_with = "unique_weight_map")]
+    weight_map: HashMap<String, String>,
+}
+
+fn unique_weight_map<'de, D: serde::Deserializer<'de>>(input: D) -> Result<HashMap<String, String>, D::Error> {
+    struct Bindings;
+    impl<'de> serde::de::Visitor<'de> for Bindings {
+        type Value = HashMap<String, String>;
+
+        fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+            out.write_str("a mapping of unique tensor names to shard filenames")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+            let mut bindings = HashMap::new();
+            while let Some((name, shard)) = entries.next_entry::<String, String>()? {
+                match bindings.entry(name) {
+                    std::collections::hash_map::Entry::Vacant(slot) => { slot.insert(shard); }
+                    std::collections::hash_map::Entry::Occupied(slot) => {
+                        return Err(serde::de::Error::custom(format!("duplicate indexed tensor {}", slot.key())));
+                    }
+                }
+            }
+            Ok(bindings)
+        }
+    }
+    input.deserialize_map(Bindings)
+}
+
 impl ShardedSafetensors {
     pub fn open_dir(dir: &Path) -> Result<Self, String> {
         let index = dir.join("model.safetensors.index.json");
         let mut declared = None;
         let files: Vec<PathBuf> = if index.is_file() {
-            #[derive(Deserialize)]
-            struct Index {
-                weight_map: HashMap<String, String>,
-            }
             let text = std::fs::read_to_string(&index).map_err(|e| format!("failed to read {}: {e}", index.display()))?;
-            let idx: Index = serde_json::from_str(&text).map_err(|e| format!("invalid {}: {e}", index.display()))?;
+            let idx: ShardIndex = serde_json::from_str(&text).map_err(|e| format!("invalid {}: {e}", index.display()))?;
             let mut names: Vec<String> = idx.weight_map.values().cloned().collect();
             declared = Some(idx.weight_map);
             names.sort();
