@@ -41,6 +41,7 @@ __global__ void rec_tiles(const __nv_bfloat16 *__restrict__ filtered, const floa
 #include "subwarp.cuh"
 #include "staged.cuh"
 #include "allstage.cuh"
+#include "multistage.cuh"
 void recur(){
     constexpr int n=512,s=48*128*128;
     auto x=allocate<__nv_bfloat16>(n*10240),o=allocate<__nv_bfloat16>(n*6144);
@@ -50,7 +51,10 @@ void recur(){
     auto baseline=[&]{qwen35_delta_recur<<<dim3(8,48),128>>>(x,qk,g,state,n,o,nullptr,nullptr,nullptr);};
     reset(); baseline();auto ref_o=host((uint16_t*)o,n*6144);auto ref_s=host((uint32_t*)state,s);timeit("baseline",baseline);
 #define REC(T,V,W) { auto fn=[&]{rec_tiles<T,V><<<dim3(128/(W*V),48),32*W>>>(x,qk,g,state,n,o);};reset();fn();if(host((uint16_t*)o,n*6144)!=ref_o||host((uint32_t*)state,s)!=ref_s){fprintf(stderr,"rec mismatch %d/%d/%d\n",T,V,W);exit(3);}timeit("REC t" #T " v" #V " w" #W,fn);}
-#ifdef ALL
+#ifdef MULTI
+#define MUL(L,T,W,V) { auto fn=[&]{rec_multi<L,T,W,V><<<dim3(128*L/(32*W*V),48),32*W>>>(x,qk,g,state,n,o);};reset();fn();if(host((uint16_t*)o,n*6144)!=ref_o||host((uint32_t*)state,s)!=ref_s){fprintf(stderr,"multi mismatch %d/%d/%d/%d\n",L,T,W,V);exit(3);}timeit("multi lanes" #L " tokens" #T " w" #W " v" #V,fn);}
+    MUL(4,8,2,2) MUL(4,8,4,2) MUL(4,8,8,2) MUL(8,8,4,2) MUL(8,8,8,2) MUL(8,8,4,4) MUL(16,8,4,2) MUL(16,8,4,4)
+#elif defined(ALL)
 #define AL(L,T,W) { auto fn=[&]{rec_all<L,T,W><<<dim3(128*L/(32*W),48),32*W>>>(x,qk,g,state,n,o);};reset();fn();if(host((uint16_t*)o,n*6144)!=ref_o||host((uint32_t*)state,s)!=ref_s){fprintf(stderr,"stage mismatch %d/%d/%d\n",L,T,W);exit(3);}timeit("all lanes" #L " tokens" #T " w" #W,fn);}
     AL(4,4,4) AL(4,8,4) AL(4,16,4) AL(4,4,8) AL(4,8,8) AL(4,16,8) AL(2,8,4) AL(2,8,8) AL(8,8,8)
 #elif defined(SHIP)
