@@ -27,6 +27,37 @@ extern "C" __global__ void q4_dense(int rows, int cols, const float *x,
     if (!lane) out[row] = rounded(sum);
 }
 
+// One warp computes the same projection row for up to four prompt tokens.
+// Each lane uses q4_dense's FMA order; only the weight load is shared.
+extern "C" __global__ void q4_gdn_projections(int tokens, const float *x,
+        const __nv_bfloat16 *qkv, const __nv_bfloat16 *a, const __nv_bfloat16 *b,
+        const __nv_bfloat16 *z, float *out) {
+    constexpr int width = 2048, stride = 8192 + 32 + 32 + 4096;
+    int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    int first_token = blockIdx.y * 4;
+    const __nv_bfloat16 *w;
+    if (row < 8192) w = qkv + row * width;
+    else if (row < 8224) w = a + (row - 8192) * width;
+    else if (row < 8256) w = b + (row - 8224) * width;
+    else w = z + (row - 8256) * width;
+    float sums[4] = {};
+    for (int i = lane; i < width; i += 32) {
+        float weight = __bfloat162float(w[i]);
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (first_token + t < tokens)
+                sums[t] = fmaf(weight, x[(first_token+t)*width+i], sums[t]);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        if (first_token + t < tokens) {
+            float sum = warp_sum(sums[t]);
+            if (!lane) out[(first_token+t)*stride+row] = rounded(sum);
+        }
+    }
+}
+
 static __device__ void quantize_row(int cols, const float *x, float global_scale, float *out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= cols) return;

@@ -63,6 +63,39 @@ pub(super) struct Ops {
 }
 
 pub(super) const PREFILL_TILE: usize = 16;
+pub(super) const GDN_ROW: usize = 8192 + 32 + 32 + 4096;
+const OUTPUT_CAPACITY: usize = 248320; // also holds the vocabulary logits
+const _: () = assert!(PREFILL_TILE * GDN_ROW <= OUTPUT_CAPACITY);
+#[cfg(test)]
+#[test]
+#[ignore = "requires GB10 and pinned RadixArk weights"]
+fn gdn_tile_projections_match_scalar_rows() {
+    use super::{Qwen4Config, Qwen4Weights};
+    use bare_cuda::{CudaContext, CudaDevice};
+    let dir = std::env::var("BARE_QWEN4_DIR").unwrap();
+    let path = std::path::Path::new(&dir);
+    let cfg = Qwen4Config::from_dir(path).unwrap();
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let ops = Ops::new(Qwen4Weights::open(path, &cfg).unwrap()).unwrap();
+    let p = "model.language_model.layers.0.linear_attn";
+    let rows: Vec<Vec<f32>> = (0..PREFILL_TILE)
+        .map(|t| {
+            (0..2048)
+                .map(|i| bf16(((1 + t * 7 + i) as f32).sin()))
+                .collect()
+        })
+        .collect();
+    let mut expected = Vec::new();
+    for row in &rows {
+        for proj in ["qkv", "a", "b", "z"] {
+            expected.extend(ops.linear(&format!("{p}.in_proj_{proj}"), row).unwrap());
+        }
+    }
+    for n in [2, 5, PREFILL_TILE] {
+        let actual = ops.gdn_projections(p, &rows[..n]).unwrap();
+        assert!(actual == expected[..n * (8192 + 32 + 32 + 4096)]);
+    }
+}
 const EXPERTS_PER_TILE: usize = PREFILL_TILE * 8;
 
 struct BatchWorkspace {
@@ -126,7 +159,7 @@ impl Ops {
             stream: CudaStream::new().map_err(|e| e.to_string())?,
             input: alloc((8192 + 64) * 4)?,
             quantized: alloc(2048 * 4)?,
-            output: alloc(248320 * 4)?,
+            output: alloc(OUTPUT_CAPACITY * 4)?,
             batch: BatchWorkspace {
                 silu: silu_table,
                 descriptors: alloc(EXPERTS_PER_TILE * 3 * size_of::<ExpertProjection>())?,
@@ -147,6 +180,23 @@ impl Ops {
             input_scale: self.scalar(&format!("{prefix}.input_scale"))?,
             weight_scale: self.scalar(&format!("{prefix}.weight_scale_2"))?,
         })
+    }
+
+    pub fn gdn_projections(&self, prefix: &str, rows: &[Vec<f32>]) -> Result<Vec<f32>, String> {
+        if !(1..=PREFILL_TILE).contains(&rows.len()) || rows.iter().any(|r| r.len() != 2048) {
+            return Err("invalid GDN input tile".into());
+        }
+        let src = self.batch.tokens.as_device_ptr();
+        let dst = self.output.as_device_ptr();
+        let input: Vec<f32> = rows.iter().flatten().copied().collect();
+        copy_to_device_sync(src, bytes(&input)).map_err(|e| e.to_string())?;
+        let weights = ["qkv", "a", "b", "z"]
+            .map(|name| self.offsets[&format!("{prefix}.in_proj_{name}.weight")]);
+        self.kernels
+            .gdn_projections(&self.stream, rows.len() as u32, src, weights, dst)
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        download(dst, rows.len() * GDN_ROW)
     }
 
     pub fn routed_batch(

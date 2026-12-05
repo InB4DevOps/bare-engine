@@ -79,8 +79,8 @@ impl Qwen4Engine {
             .collect();
         for (i, attention) in self.layers.iter_mut().enumerate() {
             let layer = format!("model.language_model.layers.{i}");
-            let mut rows = Vec::with_capacity(tokens.len());
-            let mut injections = Vec::with_capacity(tokens.len());
+            let mut attention_rows = Vec::with_capacity(tokens.len());
+            let mut attention_gates = Vec::with_capacity(tokens.len());
             for (offset, streams) in residuals.iter_mut().enumerate() {
                 let pos = start_pos + offset;
                 if i == 1 {
@@ -99,14 +99,29 @@ impl Qwen4Engine {
                 )?;
                 #[cfg(test)]
                 dump(i, "mixed", &mixed)?;
-                let result = match attention {
-                    Attention::Recurrent(gdn) => {
-                        gdn.forward(&self.ops, &format!("{layer}.linear_attn"), &mixed, pos)?
-                    }
-                    Attention::Sparse(qsa) => {
-                        qsa.forward(&self.ops, &format!("{layer}.self_attn"), &mixed, pos)?
-                    }
-                };
+                attention_rows.push(mixed);
+                attention_gates.push(gates);
+            }
+            let results = match attention {
+                Attention::Recurrent(gdn) => gdn.forward_tile(
+                    &self.ops,
+                    &format!("{layer}.linear_attn"),
+                    &attention_rows,
+                    start_pos,
+                )?,
+                Attention::Sparse(qsa) => {
+                    let p = format!("{layer}.self_attn");
+                    attention_rows
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, row)| qsa.forward(&self.ops, &p, row, start_pos + offset))
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+            };
+            let mut rows = Vec::with_capacity(tokens.len());
+            let mut injections = Vec::with_capacity(tokens.len());
+            for ((streams, gates), result) in residuals.iter_mut().zip(attention_gates).zip(results)
+            {
                 #[cfg(test)]
                 dump(i, "attention", &result)?;
                 inject(streams, &result, &gates);

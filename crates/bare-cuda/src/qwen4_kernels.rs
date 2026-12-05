@@ -29,6 +29,31 @@ pub struct ExpertProjection {
 const _: () = assert!(size_of::<ExpertProjection>() == 24);
 
 impl Qwen4Kernels {
+    pub fn gdn_projections(
+        &self,
+        stream: &CudaStream,
+        mut tokens: u32,
+        mut input: u64,
+        weights: [u64; 4],
+        mut output: u64,
+    ) -> Result<(), CudaError> {
+        let [mut qkv, mut a, mut b, mut z] = weights;
+        launch_grid!(
+            self,
+            "q4_gdn_projections",
+            stream,
+            ((8192 + 32 + 32 + 4096) / 8, tokens.div_ceil(4), 1),
+            256,
+            tokens,
+            input,
+            qkv,
+            a,
+            b,
+            z,
+            output
+        )
+    }
+
     /// Run eight selected expert MLPs per token. Gate/up outputs and their
     /// quantized SwiGLU product remain on the stream until the down projection.
     pub fn routed_batch(

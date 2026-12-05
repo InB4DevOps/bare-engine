@@ -1,5 +1,5 @@
 use super::layers::causal_conv;
-use super::ops::{bf16, bytes, download, norm, sigmoid, Ops};
+use super::ops::{bf16, bytes, download, norm, sigmoid, Ops, GDN_ROW};
 use bare_cuda::{copy_to_device_sync, DeviceBuffer};
 
 fn output_gate(state: f32, gate: f32) -> f32 {
@@ -32,16 +32,49 @@ impl Gdn {
             .map_err(|e| e.to_string())
     }
 
-    pub fn forward(
+    pub fn forward_tile(
         &mut self,
         ops: &Ops,
         p: &str,
-        x: &[f32],
+        rows: &[Vec<f32>],
+        start: usize,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if let [x] = rows {
+            let qkv = ops.linear(&format!("{p}.in_proj_qkv"), x)?;
+            let a = ops.linear(&format!("{p}.in_proj_a"), x)?;
+            let b = ops.linear(&format!("{p}.in_proj_b"), x)?;
+            let z = ops.linear(&format!("{p}.in_proj_z"), x)?;
+            return Ok(vec![self.advance(ops, p, start, &qkv, &a, &b, &z)?]);
+        }
+        let projected = ops.gdn_projections(p, rows)?;
+        projected
+            .as_chunks::<GDN_ROW>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let (qkv, rest) = row.split_at(8192);
+                let (a, rest) = rest.split_at(32);
+                let (b, z) = rest.split_at(32);
+                self.advance(ops, p, start + i, qkv, a, b, z)
+            })
+            .collect()
+    }
+
+    // Both projection paths supply the same four checkpoint tensors.
+    #[allow(clippy::too_many_arguments)]
+    fn advance(
+        &mut self,
+        ops: &Ops,
+        p: &str,
         pos: usize,
+        qkv: &[f32],
+        a: &[f32],
+        b: &[f32],
+        z: &[f32],
     ) -> Result<Vec<f32>, String> {
-        let qkv = ops.linear(&format!("{p}.in_proj_qkv"), x)?;
         let mut u = causal_conv(
-            &qkv,
+            qkv,
             &ops.vector(&format!("{p}.conv1d.weight"))?,
             &mut self.conv,
             pos,
@@ -54,7 +87,6 @@ impl Gdn {
                 *v *= scale;
             }
         }
-        let a = ops.linear(&format!("{p}.in_proj_a"), x)?;
         let bias = ops.vector(&format!("{p}.dt_bias"))?;
         let log = ops.vector(&format!("{p}.A_log"))?;
         for i in 0..32 {
@@ -62,11 +94,7 @@ impl Gdn {
             let softplus = t.max(0.) + (-t.abs()).exp().ln_1p();
             u.push((-log[i].exp() * softplus).exp());
         }
-        u.extend(
-            ops.linear(&format!("{p}.in_proj_b"), x)?
-                .into_iter()
-                .map(|b| bf16(sigmoid(b))),
-        );
+        u.extend(b.iter().map(|&b| bf16(sigmoid(b))));
         copy_to_device_sync(ops.input.as_device_ptr(), bytes(&u)).map_err(|e| e.to_string())?;
         ops.kernels
             .recurrent(
@@ -79,14 +107,13 @@ impl Gdn {
         ops.stream.synchronize().map_err(|e| e.to_string())?;
         let y = download(ops.output.as_device_ptr(), 4096)?;
         let weight = ops.vector(&format!("{p}.norm.weight"))?;
-        let z = ops.linear(&format!("{p}.in_proj_z"), x)?;
         let gated: Vec<_> = y
             .as_chunks::<128>()
             .0
             .iter()
             .flat_map(|h| norm(h, &weight, 0.0))
             .zip(z)
-            .map(|(a, b)| output_gate(a, b))
+            .map(|(a, &b)| output_gate(a, b))
             .collect();
         ops.linear(&format!("{p}.out_proj"), &gated)
     }
