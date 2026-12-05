@@ -2641,13 +2641,14 @@ extern "C" __global__ void softcap_mask_batch_f32(
 extern "C" __global__ void argmax_rows_f32(
     const float* __restrict__ logits,
     int vocab_size,
+    int row_stride,
     int* __restrict__ out_ids
 ) {
     __shared__ float smax[8];
     __shared__ int sidx[8];
 
     int row = blockIdx.x;
-    const float* r = logits + (size_t)row * vocab_size;
+    const float* r = logits + (size_t)row * row_stride;
     float best_v = -INFINITY;
     int best_i = 0;
 
@@ -2694,6 +2695,7 @@ extern "C" __global__ void argmax_rows_f32(
 extern "C" __global__ void argmax_rows_stage1_f32(
     const float* __restrict__ logits,
     int vocab_size,
+    int row_stride,
     float* __restrict__ part_vals,
     int* __restrict__ part_idxs,
     int num_parts
@@ -2703,7 +2705,7 @@ extern "C" __global__ void argmax_rows_stage1_f32(
 
     int part = blockIdx.x;
     int row = blockIdx.y;
-    const float* r = logits + (size_t)row * vocab_size;
+    const float* r = logits + (size_t)row * row_stride;
     int stride = gridDim.x * blockDim.x;
 
     float best_v = -INFINITY;

@@ -2845,11 +2845,19 @@ impl InklingKernels {
     }
 
     pub fn argmax_rows_f32(
+        &self, stream: &CudaStream, m_tokens: u32, logits: u64, vocab_size: i32, out_ids: u64,
+    ) -> Result<(), CudaError> {
+        self.argmax_rows_strided(stream, m_tokens, logits, vocab_size, vocab_size, out_ids)
+    }
+
+    /// Reduce only the sampleable prefix of each padded vocabulary row.
+    pub fn argmax_rows_strided(
         &self,
         stream: &CudaStream,
         m_tokens: u32,
         mut logits: u64,
         mut vocab_size: i32,
+        mut row_stride: i32,
         mut out_ids: u64,
     ) -> Result<(), CudaError> {
         if m_tokens <= 8 && vocab_size >= 16384 {
@@ -2859,6 +2867,7 @@ impl InklingKernels {
             let mut p1 = [
                 &mut logits as *mut _ as *mut c_void,
                 &mut vocab_size as *mut _ as *mut c_void,
+                &mut row_stride as *mut _ as *mut c_void,
                 &mut pvals as *mut _ as *mut c_void,
                 &mut pidxs as *mut _ as *mut c_void,
                 &mut num_parts as *mut _ as *mut c_void,
@@ -2887,6 +2896,7 @@ impl InklingKernels {
         let mut p = [
             &mut logits as *mut _ as *mut c_void,
             &mut vocab_size as *mut _ as *mut c_void,
+            &mut row_stride as *mut _ as *mut c_void,
             &mut out_ids as *mut _ as *mut c_void,
         ];
         launch_raw(self.argmax_rows_f32, (m_tokens, 1, 1), (256, 1, 1), stream, &mut p)

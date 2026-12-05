@@ -20,7 +20,6 @@ pub(super) struct Flash {
     matrices: DeviceBuffer,
     histories: DeviceBuffer,
     pub(super) scores: DeviceBuffer,
-    host_scores: Vec<f32>,
     block: Option<Verification>,
     proposed: usize,
     accepted: usize,
@@ -48,7 +47,7 @@ impl Flash {
         let controls = aligned(4)? + aligned(24 * 4)? + aligned((BLOCK * 4) as u64)?;
         plan.total_bytes = target_and_drafter
             + controls
-            + (chunk * cfg.target_layer_ids.len() * HIDDEN * 2 + 2 * BLOCK * VOCAB * 4) as u64
+            + (chunk * cfg.target_layer_ids.len() * HIDDEN * 2 + BLOCK * VOCAB * 4) as u64
             + plan.recurrent_bytes
             + plan.conv_history_bytes;
         Ok(())
@@ -65,6 +64,8 @@ impl Flash {
             DFlash2Engine::load_target(dir, DraftTarget::Qwen(e, &dense), guard, e.capacity)?;
         let taps = model.cfg.target_layer_ids.clone();
         let alloc = |n| DeviceBuffer::alloc(n).map_err(cuda);
+        let mut scores = DeviceBuffer::alloc_managed(BLOCK * VOCAB * 4).map_err(cuda)?;
+        scores.memset_zero(&e.stream).map_err(cuda)?;
         Ok(Self {
             features: alloc(chunk * taps.len() * HIDDEN * 2)?,
             taps,
@@ -72,8 +73,7 @@ impl Flash {
             dense,
             matrices: alloc(e.matrices.len_bytes())?,
             histories: alloc(e.histories.len_bytes())?,
-            scores: alloc(BLOCK * VOCAB * 4)?,
-            host_scores: vec![0.; BLOCK * VOCAB],
+            scores,
             block: None,
             proposed: 0,
             accepted: 0,
@@ -89,7 +89,11 @@ impl Flash {
     pub(super) fn logits_at(&self, position: usize) -> Option<&[f32]> {
         let block = self.block.as_ref()?;
         let index = position.checked_sub(block.start + 1)?;
-        (index < block.verified_rows).then(|| &self.host_scores[index * VOCAB..(index + 1) * VOCAB])
+        // A live block is published after all score writes finish. Subsequent
+        // drafts discard the block before reusing its score buffer.
+        (index < block.verified_rows).then(|| unsafe {
+            &self.scores.as_host_slice::<f32>()[index * VOCAB..(index + 1) * VOCAB]
+        })
     }
 }
 
@@ -241,19 +245,16 @@ impl Qwen35Engine {
             )
         }
         .map_err(cuda)?;
+        f.dense.argmax_rows_strided(
+            &self.stream, rows as u32, f.scores.as_device_ptr(), self.sampleable_vocab as i32,
+            VOCAB as i32, chunk.scratch,
+        ).map_err(cuda)?;
         self.stream.synchronize().map_err(cuda)?;
+        let mut ids = [[0u8; 4]; BLOCK];
+        copy_from_device_sync(ids[..rows].as_flattened_mut(), chunk.scratch).map_err(cuda)?;
+        let winners = ids.map(u32::from_ne_bytes);
+        let accepted = inputs[1..].iter().zip(&winners).take_while(|(a, b)| a == b).count();
         let f = self.flash.as_mut().unwrap();
-        draft::read_scores(f.scores.as_device_ptr(), &mut f.host_scores[..rows * VOCAB])
-            .map_err(cuda)?;
-        let mut winners = [0; BLOCK];
-        let mut accepted = 0;
-        for (row, scores) in f.host_scores[..rows * VOCAB].chunks_exact(VOCAB).enumerate() {
-            winners[row] = sampleable_argmax(scores, self.sampleable_vocab);
-            if inputs.get(row + 1) != Some(&winners[row]) {
-                break;
-            }
-            accepted += 1;
-        }
         f.proposed += rows - 1;
         f.accepted += accepted;
         f.block = Some(Verification {
@@ -305,7 +306,7 @@ mod tests {
             target_bytes
                 + arena as u64
                 + 3 * 256
-                + (chunk * 5 * HIDDEN * 2 + 2 * BLOCK * VOCAB * 4) as u64
+                + (chunk * 5 * HIDDEN * 2 + BLOCK * VOCAB * 4) as u64
                 + plan.recurrent_bytes
                 + plan.conv_history_bytes
         );
