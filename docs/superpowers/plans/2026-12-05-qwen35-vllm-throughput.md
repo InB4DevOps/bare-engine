@@ -276,3 +276,17 @@ kernel check matched every BF16 word, but the improvement was shape-specific:
 0.720 → 0.587 ms at 512 rows, **2.061 → 2.203 ms at the actual 2,048-row
 prompt shape**. Did not integrate; reverted in `c215d50`. Raw results:
 `down-row-warps-confirm/`, `down-rows-probe.cu`.
+
+### Native NVFP4 tensor-map projections
+
+On the `47fab08` baseline, `0f1e49e` changed how long prompt projections
+load their inputs and reused the quantized SwiGLU epilogue. At 2,048 rows
+the direct gate/up comparison was 3.487 → 2.632 ms; down was 2.090 → 1.426 ms.
+Packed values and scales and BF16 down outputs matched byte-for-byte at both
+512 and 2,048 rows (`/tmp/opencode/nvfp4-next.4hgUAe/quant-compare.log`).
+
+In the matched 16k profile, 448 calls to each kernel took 1.181942 s for
+gate/up and 0.658417 s for down (`integrated-16k-trace.sqlite` in the same
+directory). Combined time fell from 2.558 to 1.840 s, compared with 1.870 s
+for vLLM's corresponding GEMMs and SwiGLU/FP4. These are kernel intervals;
+the full-generation comparison on the sliding-window baseline uses `49942e0`.
