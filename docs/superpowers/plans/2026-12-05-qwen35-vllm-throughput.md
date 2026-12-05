@@ -245,3 +245,11 @@ and 6.882 → 6.931 s at 16k. Reverted in `aacebc3`.
 The retained sliding-window build with its regression test (`729dd44`)
 passed workspace Clippy with warnings denied, all seven DFlash tests, and
 all six pinned Qwen parity tests. Logs: `window-{clippy,flash,parity}.log`.
+
+The retained 8k profile (`profile-96d7d15-8k.sqlite`) measured 0.791 s
+in the fused NVFP4 gate/up projection and 0.484 s in the down projection.
+Grouping four down-projection channel tiles together (`a916aa5`) appeared
+to save 27/81 ms in an initial 8k/16k pair. Three alternating pairs did not
+reproduce the gain: median prefill was 3.228 → 3.241 s and 6.882 → 6.881 s,
+with only one faster candidate run per length. All IDs and counters matched.
+Reverted in `18c1628`. Raw results: `down-group4-ab/`, `down-group4-confirm/`.
