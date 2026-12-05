@@ -117,3 +117,11 @@ On the integrated final-row baseline, one pair at each length measured:
 Both experiments matched all 256 IDs and 223/223 acceptance. `47fab08`
 still needed 0.344 s / 0.736 s less prefill time to match vLLM. Raw pairs:
 `integrated-47fab08-ab/` and `register-quant-ab/`.
+
+Two further candidates preserved the reference IDs and acceptance but lost
+at both lengths in one pair each:
+
+| Candidate | Baseline | 8k prefill, s | 16k prefill, s | Revert |
+|---|---|---:|---:|---|
+| `6e8b786`, pair independent FP32 decay and update lanes | `f9d52c8` | 3.414 → 3.442 | 7.339 → 7.381 | `3500737` |
+| `da74bef`, pack and attend two KV heads per launch | `47fab08` | 3.317 → 3.450 | 7.099 → 7.566 | `c0db92e` |
