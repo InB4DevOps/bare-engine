@@ -680,20 +680,20 @@ __device__ __forceinline__ void nvfp4_prefill_tile(
                 }
             }
         }
-        return;
-    }
+    } else {
 #pragma unroll
-    for (int r = 0; r < rows / 16; ++r) {
+        for (int r = 0; r < rows / 16; ++r) {
 #pragma unroll
-        for (int c = 0; c < columns / 8; ++c) {
+            for (int c = 0; c < columns / 8; ++c) {
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int row = first + 16 * r + lane / 4 + (j / 2) * 8;
-                const int channel = col + c * 8 + lane % 4 * 2 + j % 2;
-                __nv_bfloat16 value = __float2bfloat16_rn(acc[r][Fused ? 2 * c : c][j] * alpha);
-                if constexpr (Fused)
-                    value = swiglu_product(value, __float2bfloat16_rn(acc[r][2 * c + 1][j] * up_alpha));
-                out[row * n + channel] = value;
+                for (int j = 0; j < 4; ++j) {
+                    const int row = first + 16 * r + lane / 4 + (j / 2) * 8;
+                    const int channel = col + c * 8 + lane % 4 * 2 + j % 2;
+                    __nv_bfloat16 value = __float2bfloat16_rn(acc[r][Fused ? 2 * c : c][j] * alpha);
+                    if constexpr (Fused)
+                        value = swiglu_product(value, __float2bfloat16_rn(acc[r][2 * c + 1][j] * up_alpha));
+                    out[row * n + channel] = value;
+                }
             }
         }
     }
