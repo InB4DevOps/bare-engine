@@ -241,6 +241,16 @@ fn fp8_activation_map(
     rows: u32,
     k: u32,
 ) -> Result<crate::ffi::CUtensorMap, CudaError> {
+    tensor_map(scratch, u64::from(k), u64::from(rows), [64, 128], crate::ffi::CU_TENSOR_MAP_SWIZZLE_64B)
+}
+
+fn tensor_map(
+    base: u64,
+    width: u64,
+    height: u64,
+    tile: [u32; 2],
+    swizzle: i32,
+) -> Result<crate::ffi::CUtensorMap, CudaError> {
     use crate::ffi;
     let mut map = ffi::CUtensorMap([0; 16]);
     check(
@@ -249,18 +259,18 @@ fn fp8_activation_map(
                 &mut map,
                 ffi::CU_TENSOR_MAP_DATA_TYPE_UINT8,
                 2,
-                scratch as *mut c_void,
-                [u64::from(k), u64::from(rows)].as_ptr(),
-                [u64::from(k)].as_ptr(),
-                [64, 128].as_ptr(),
+                base as *mut c_void,
+                [width, height].as_ptr(),
+                [width].as_ptr(),
+                tile.as_ptr(),
                 [1, 1].as_ptr(),
                 ffi::CU_TENSOR_MAP_INTERLEAVE_NONE,
-                ffi::CU_TENSOR_MAP_SWIZZLE_64B,
+                swizzle,
                 ffi::CU_TENSOR_MAP_L2_PROMOTION_NONE,
                 ffi::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
             )
         },
-        "encode FP8 prefill activation tensor map",
+        "encode Qwen prefill tensor map",
     )?;
     Ok(map)
 }
@@ -270,11 +280,55 @@ macro_rules! args {
     ($($arg:ident),*) => { &mut [$(std::ptr::from_ref(&$arg).cast_mut().cast::<c_void>()),*] };
 }
 
+const NVFP4_STAGE_BYTES: u32 = 128 * (128 + 16 + 128 + 16);
+
+struct TmaMatrix {
+    weights: u64,
+    scales: u64,
+    divisor: u64,
+}
+
+fn launch_nvfp4_tma(
+    func: CUfunction, stream: &CudaStream, rows: u32, base: u64, input_divisor: u64,
+    matrix: TmaMatrix, up: Option<TmaMatrix>, out: u64, down_global: Option<u64>,
+) -> Result<(), CudaError> {
+    use crate::ffi::{CUtensorMap, CU_TENSOR_MAP_SWIZZLE_128B as SWIZZLED, CU_TENSOR_MAP_SWIZZLE_NONE as LINEAR};
+    let (k, n, channels): (u32, u32, u32) = if up.is_some() {
+        (5120, 17408, 64)
+    } else {
+        (17408, 5120, 128)
+    };
+    let ascale = base + u64::from(rows) * u64::from(k / 2);
+    let stripes = u64::from(n) * u64::from(k / 256);
+    let weight_map = |p| tensor_map(p, 128, stripes, [128, channels], SWIZZLED);
+    let scale_map = |p| tensor_map(p, 16, stripes, [16, channels], LINEAR);
+    let (up_w, up_s, ug) = match up {
+        Some(m) => (weight_map(m.weights)?, scale_map(m.scales)?, m.divisor),
+        None => (CUtensorMap([0; 16]), CUtensorMap([0; 16]), 0),
+    };
+    let maps = [
+        tensor_map(base, u64::from(k / 2), u64::from(rows), [128, 128], SWIZZLED)?,
+        tensor_map(ascale, u64::from(k / 16), u64::from(rows), [16, 128], LINEAR)?,
+        weight_map(matrix.weights)?, scale_map(matrix.scales)?, up_w, up_s,
+    ];
+    let wg = matrix.divisor;
+    let dg = down_global.unwrap_or_default();
+    let args = args![maps, input_divisor, wg, ug, out, dg];
+    let argc = if down_global.is_some() { 6 } else { 5 };
+    launch_shared(func, (rows / 128, n / channels), 288, stream, &mut args[..argc], 2 * NVFP4_STAGE_BYTES)
+}
+
 impl Qwen35Kernels {
     pub fn load() -> Result<Self, CudaError> {
         let module = CudaModule::from_cubin(CUBIN)?;
         let get = |name| module.function(name).map(|f| f.raw());
         let fp8_prefill = get("qwen35_project_fp8_prefill")?;
+        let nvfp4_gate_up_prefill = get("qwen35_nvfp4_gate_up_tma")?;
+        let nvfp4_gate_up_quantized = get("qwen35_nvfp4_gate_up_quantized_tma")?;
+        let nvfp4_down_prefill = get("qwen35_nvfp4_down_tma")?;
+        for func in [nvfp4_gate_up_prefill, nvfp4_gate_up_quantized, nvfp4_down_prefill] {
+            crate::kernels::set_max_dyn_smem(func, 2 * NVFP4_STAGE_BYTES as usize, "NVFP4 prefill TMA stages")?;
+        }
         crate::kernels::set_max_dyn_smem(
             fp8_prefill,
             FP8_BARRIER_BYTES as usize,
@@ -304,9 +358,9 @@ impl Qwen35Kernels {
             fp8_prefill,
             fp8_decode: get("qwen35_project_fp8_decode")?,
             nvfp4_gate_up: get("qwen35_nvfp4_gate_up")?,
-            nvfp4_gate_up_prefill: get("qwen35_nvfp4_gate_up_prefill")?,
-            nvfp4_gate_up_quantized: get("qwen35_nvfp4_gate_up_quantized")?,
-            nvfp4_down_prefill: get("qwen35_nvfp4_down_prefill")?,
+            nvfp4_gate_up_prefill,
+            nvfp4_gate_up_quantized,
+            nvfp4_down_prefill,
             paired: ProjectionFunctions {
                 fp8: get("qwen35_project_fp8_paired")?,
                 nvfp4: get("qwen35_project_nvfp4_paired")?,
@@ -529,22 +583,20 @@ impl Qwen35Kernels {
                        args![residual, branch, weight, eps, scratch, scales, ig])?;
             }
         }
-        let out = match out {
-            GateUpOutput::Bf16(ptr) => ptr,
-            GateUpOutput::Nvfp4 { scratch: dst, input_global } => {
-                launch(self.nvfp4_gate_up_quantized, (rows / 64, 17408 / 64), 128, stream,
-                    args![scratch, scales, g, u, gs, us, ig, gg, ug, rows, dst, input_global])?;
-                return Ok(true);
-            }
-        };
-        let (kernel, grid) = if rows >= 512 {
-            (self.nvfp4_gate_up_prefill, (rows / 64, 17408 / 64))
-        } else {
-            (self.nvfp4_gate_up, (rows.div_ceil(16), 17408 / (8 * warps)))
-        };
+        if rows >= 512 {
+            let (func, dst, down_global) = match out {
+                GateUpOutput::Bf16(ptr) => (self.nvfp4_gate_up_prefill, ptr, None),
+                GateUpOutput::Nvfp4 { scratch, input_global } => (self.nvfp4_gate_up_quantized, scratch, Some(input_global)),
+            };
+            launch_nvfp4_tma(func, stream, rows, scratch, ig,
+                TmaMatrix { weights: g, scales: gs, divisor: gg },
+                Some(TmaMatrix { weights: u, scales: us, divisor: ug }), dst, down_global)?;
+            return Ok(true);
+        }
+        let GateUpOutput::Bf16(out) = out else { unreachable!() };
         launch(
-            kernel,
-            grid,
+            self.nvfp4_gate_up,
+            (rows.div_ceil(16), 17408 / (8 * warps)),
             32 * warps,
             stream,
             args![scratch, scales, g, u, gs, us, ig, gg, ug, rows, out],
@@ -862,7 +914,11 @@ impl Qwen35Kernels {
                     match (rows, k, n) {
                         (64, 5120, 17408) => (self.nvfp4_mlp, (2, n / 32), 128),
                         (64, 17408, 5120) => (self.nvfp4_mlp, (4, n / 64), 256),
-                        (512 | 2048, 17408, 5120) => (self.nvfp4_down_prefill, (rows / 64, n / 128), 128),
+                        (512 | 2048, 17408, 5120) if (packed | block_scale).is_multiple_of(16) =>
+                            return launch_nvfp4_tma(self.nvfp4_down_prefill, stream, rows,
+                                scratch, input_global_scale,
+                                TmaMatrix { weights: packed, scales: block_scale, divisor: weight_global_scale },
+                                None, out, None),
                         (8, 17408, 5120) => (self.nvfp4_mlp, (1, n / 32), 128),
                         _ => general,
                     }

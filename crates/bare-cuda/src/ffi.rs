@@ -25,7 +25,9 @@ pub struct CUtensorMap(pub [u64; 16]);
 
 pub const CU_TENSOR_MAP_DATA_TYPE_UINT8: c_int = 0;
 pub const CU_TENSOR_MAP_INTERLEAVE_NONE: c_int = 0;
+pub const CU_TENSOR_MAP_SWIZZLE_NONE: c_int = 0;
 pub const CU_TENSOR_MAP_SWIZZLE_64B: c_int = 2;
+pub const CU_TENSOR_MAP_SWIZZLE_128B: c_int = 3;
 pub const CU_TENSOR_MAP_L2_PROMOTION_NONE: c_int = 0;
 pub const CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE: c_int = 0;
 
