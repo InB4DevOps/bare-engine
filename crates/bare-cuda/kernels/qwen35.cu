@@ -325,7 +325,12 @@ __device__ __forceinline__ void fp8_stage(Fp8PrefillStage &stage, const uint4 *a
 extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
     const uint4 *__restrict__ aq, const uint4 *__restrict__ w, const float *__restrict__ as,
     const __nv_bfloat16 *__restrict__ ws, uint32_t m, uint32_t k, uint32_t n, void *out, int wide) {
-    __shared__ Fp8PrefillStage stages[3];
+    union TileStorage {
+        Fp8PrefillStage stages[3];
+        uint4 output[128][16];
+    };
+    __shared__ TileStorage storage;
+    auto &stages = storage.stages;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int warp_row = (warp / 4) * 64, warp_col = (warp % 4) * 32;
     const uint32_t first_row = blockIdx.x * 128, first_col = blockIdx.y * 128;
@@ -366,6 +371,37 @@ extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
                 }
             }
         }
+    }
+    // Recycle the operand buffers for coalesced stores of a full BF16 tile.
+    // XOR whole 16-byte vectors so simultaneous writes to eight different
+    // output rows do not all target the same shared-memory banks.
+    if (!wide && (reinterpret_cast<uintptr_t>(out) & 15) == 0) {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                int r = warp_row + i * 16 + lane / 4 + h * 8;
+                float token_scale = as[first_row + r];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int c = warp_col + j * 8 + (lane % 4) * 2;
+                    __nv_bfloat162 v = __floats2bfloat162_rn(
+                        acc[i][j][h * 2] * __bfloat162float(ws[first_col + c]) * token_scale,
+                        acc[i][j][h * 2 + 1] * __bfloat162float(ws[first_col + c + 1]) * token_scale);
+                    auto *dst = reinterpret_cast<__nv_bfloat162 *>(&storage.output[r][c / 8 ^ (r % 8)]);
+                    dst[lane % 4] = v;
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int r = threadIdx.x / 16; r < 128; r += 16) {
+            const int v = threadIdx.x % 16;
+            auto *dst = static_cast<uint4 *>(out) + (size_t(first_row + r) * n + first_col) / 8;
+            dst[v] = storage.output[r][v ^ (r % 8)];
+        }
+        return;
     }
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
