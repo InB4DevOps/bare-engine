@@ -75,7 +75,7 @@ extern "C" __global__ void qwen35_flash(
     const size_t end = min((split + 1) * span, (base + 63) / 6 + 1);
     const float scale = float(*k_scale) * (1.f / 16.f);
     const float scale_log2 = scale * 1.4426950408889634f;
-    float maxima[2] = {-INFINITY, -INFINITY}, denom[4] = {}, output[32][4] = {};
+    float maxima[2] = {-INFINITY, -INFINITY}, denom[2] = {}, output[32][4] = {};
     __shared__ uint4 sk[32][32], sv[32][32];
     for (size_t start = split * span; start < end; start += 32) {
 #pragma unroll
@@ -97,7 +97,8 @@ extern "C" __global__ void qwen35_flash(
                 flash_mma(scores[n], q[d][0], q[d][1], q[d][2], q[d][3], k);
             }
         }
-        uint32_t probabilities[4][2];
+        uint32_t probabilities[4][2], residual[4][2];
+        float old[2];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             float m = maxima[r];
@@ -113,30 +114,40 @@ extern "C" __global__ void qwen35_flash(
             m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 2));
             m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 1));
             const float m_scaled = fmaxf(m * scale_log2, -3.402823466e38f);
-            const float old = m == maxima[r] ? 1.f : flash_exp2(fmaf(maxima[r], scale_log2, -m_scaled));
+            old[r] = m == maxima[r] ? 1.f : flash_exp2(fmaf(maxima[r], scale_log2, -m_scaled));
             maxima[r] = m;
-#pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                denom[r * 2 + j] *= old;
-#pragma unroll
-                for (int c = 0; c < 32; ++c) output[c][r * 2 + j] *= old;
-            }
+            float sum = 0.f;
 #pragma unroll
             for (int n = 0; n < 4; ++n) {
                 float a = flash_exp2(fmaf(scores[n][r * 2], scale_log2, -m_scaled));
                 float b = flash_exp2(fmaf(scores[n][r * 2 + 1], scale_log2, -m_scaled));
                 probabilities[n][r] = flash_pair(a, b);
+                sum += a + b;
+                residual[n][r] = flash_pair(a - float(__float2bfloat16_rn(a)),
+                                            b - float(__float2bfloat16_rn(b)));
             }
+            sum += __shfl_xor_sync(0xffffffff, sum, 2);
+            sum += __shfl_xor_sync(0xffffffff, sum, 1);
+            denom[r] = fmaf(denom[r], old[r], sum);
         }
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            auto a = probabilities[2 * k], b = probabilities[2 * k + 1];
-            flash_mma(denom, a[0], a[1], b[0], b[1], make_uint2(0x3f803f80, 0x3f803f80));
+        for (int c = 0; c < 32; ++c) {
+            float tile[4] = {};
+            uint2 v[2];
 #pragma unroll
-            for (int c = 0; c < 32; ++c) {
-                uint2 v = flash_load<true>(&sv[k * 16 + lane % 16][c ^ (lane % 8)]);
-                flash_mma(output[c], a[0], a[1], b[0], b[1], v);
+            for (int k = 0; k < 2; ++k) {
+                v[k] = flash_load<true>(&sv[k * 16 + lane % 16][c ^ (lane % 8)]);
+                auto a = residual[2 * k], b = residual[2 * k + 1];
+                flash_mma(tile, a[0], a[1], b[0], b[1], v[k]);
             }
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                auto a = probabilities[2 * k], b = probabilities[2 * k + 1];
+                flash_mma(tile, a[0], a[1], b[0], b[1], v[k]);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                output[c][j] = fmaf(output[c][j], old[j / 2], tile[j]);
         }
         __syncthreads();
     }
@@ -150,6 +161,6 @@ extern "C" __global__ void qwen35_flash(
             out[c * 8 + sub * 2] = output[c][r * 2];
             out[c * 8 + sub * 2 + 1] = output[c][r * 2 + 1];
         }
-        if (sub == 0) { out[256] = maxima[r] * scale; out[257] = denom[r * 2]; }
+        if (sub == 0) { out[256] = maxima[r] * scale; out[257] = denom[r]; }
     }
 }
