@@ -343,8 +343,7 @@ impl Qwen35Kernels {
         out: u64,
     ) -> Result<bool, CudaError> {
         let warps: u32 = match rows {
-            512 => 8,
-            64 => 4,
+            64 | 512 => 4,
             8 => 1,
             _ => return Ok(false),
         };
@@ -381,7 +380,7 @@ impl Qwen35Kernels {
             args![x, scratch, scales, k, ig],
         )?;
         let (kernel, grid) = if rows == 512 {
-            (self.nvfp4_gate_up_prefill, (4, 17408 / 64))
+            (self.nvfp4_gate_up_prefill, (8, 17408 / 32))
         } else {
             (self.nvfp4_gate_up, (rows.div_ceil(16), 17408 / (8 * warps)))
         };
@@ -682,7 +681,7 @@ impl Qwen35Kernels {
                     match (rows, k, n) {
                         (64, 5120, 17408) => (self.nvfp4_mlp, (2, n / 32), 128),
                         (64, 17408, 5120) => (self.nvfp4_mlp, (4, n / 64), 256),
-                        (512, 17408, 5120) => (self.nvfp4_down_prefill, (4, n / 128), 256),
+                        (512, 17408, 5120) => (self.nvfp4_down_prefill, (8, n / 64), 128),
                         (8, 17408, 5120) => (self.nvfp4_mlp, (1, n / 32), 128),
                         _ => general,
                     }
