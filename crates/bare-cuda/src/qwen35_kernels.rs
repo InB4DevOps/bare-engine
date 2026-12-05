@@ -137,6 +137,7 @@ pub struct Qwen35Kernels {
     delta_conv_prefill: CUfunction,
     delta_prepare: CUfunction,
     delta_recur: CUfunction,
+    delta_recur_prefill: CUfunction,
     delta_norm: CUfunction,
     hidden_norm: CUfunction,
     hidden_norm_vector: CUfunction,
@@ -230,6 +231,7 @@ impl Qwen35Kernels {
             delta_conv_prefill: get("qwen35_delta_conv_prefill")?,
             delta_prepare: get("qwen35_delta_prepare")?,
             delta_recur: get("qwen35_delta_recur")?,
+            delta_recur_prefill: get("qwen35_delta_recur_prefill")?,
             delta_norm: get("qwen35_delta_norm")?,
             delta_ab: get("qwen35_delta_ab")?,
             delta_ab_prefill: get("qwen35_delta_ab_prefill")?,
@@ -849,23 +851,38 @@ impl Qwen35Kernels {
             stream,
             args![scratch, a, b, a_log, dt_bias, qk, gates],
         )?;
-        launch(
-            self.delta_recur,
-            (if rows >= 64 { 8 } else { 32 }, 48),
-            128,
-            stream,
-            args![
-                scratch,
-                qk,
-                gates,
-                matrix,
-                rows,
-                out,
-                first_matrix,
-                second_matrix,
-                third_matrix
-            ],
-        )?;
+        if rows >= 64
+            && rows.is_multiple_of(8)
+            && first_matrix == 0
+            && second_matrix == 0
+            && third_matrix == 0
+        {
+            launch(
+                self.delta_recur_prefill,
+                (4, 48),
+                128,
+                stream,
+                args![scratch, qk, gates, matrix, rows, out],
+            )?;
+        } else {
+            launch(
+                self.delta_recur,
+                (if rows >= 64 { 8 } else { 32 }, 48),
+                128,
+                stream,
+                args![
+                    scratch,
+                    qk,
+                    gates,
+                    matrix,
+                    rows,
+                    out,
+                    first_matrix,
+                    second_matrix,
+                    third_matrix
+                ],
+            )?;
+        }
         launch(
             self.delta_norm,
             (rows, 48),

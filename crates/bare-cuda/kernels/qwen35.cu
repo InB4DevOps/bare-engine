@@ -954,10 +954,14 @@ __device__ float delta_div(float x, float y) {
     return r;
 }
 
+__device__ float delta_dot_fragment(float4 x, float4 y) {
+    float sum = fmaf(x.x, y.x, x.y * y.y);
+    return fmaf(x.w, y.w, fmaf(x.z, y.z, sum));
+}
+
 __device__ float delta_dot(float4 x, float4 y) {
     // Reduction order of packed recurrent decode: four adjacent keys per lane.
-    float sum = fmaf(x.x, y.x, x.y * y.y);
-    return warp_sum(fmaf(x.w, y.w, fmaf(x.z, y.z, sum)));
+    return warp_sum(delta_dot_fragment(x, y));
 }
 
 __device__ float4 normalized(const __nv_bfloat16* src, float scale) {
@@ -1083,6 +1087,95 @@ extern "C" __global__ void qwen35_delta_recur(
         delta_recur_values<4>(filtered,qk,gates,matrix,rows,out,first,second,third);
     else
         delta_recur_values<1>(filtered,qk,gates,matrix,rows,out,first,second,third);
+}
+
+namespace {
+constexpr int recur_lanes = 4;
+constexpr int recur_fragments = 32 / recur_lanes;
+constexpr int recur_tokens = 8;
+using RecurTile = float4[recur_tokens][64];
+
+// Each subgroup owns one value row. Do the high-distance butterfly steps in
+// registers, then use the same low-distance shuffles as the full-warp dot.
+__device__ float recur_dot(const float4 (&state)[recur_fragments],
+                           const float4 (&vector)[recur_fragments]) {
+    float partial[recur_fragments];
+#pragma unroll
+    for (int j = 0; j < recur_fragments; ++j)
+        partial[j] = delta_dot_fragment(state[j], vector[j]);
+#pragma unroll
+    for (int distance = recur_fragments / 2; distance; distance /= 2) {
+#pragma unroll
+        for (int j = 0; j < distance; ++j) partial[j] += partial[j + distance];
+    }
+    float sum = partial[0];
+#pragma unroll
+    for (int distance = recur_lanes / 2; distance; distance /= 2)
+        sum += __shfl_xor_sync(0xffffffff, sum, distance);
+    return sum;
+}
+
+__device__ void stage_recur_inputs(RecurTile &dst, const float4 *qk, size_t token, int kh) {
+    for (int i = threadIdx.x; i < recur_tokens * 64; i += blockDim.x) {
+        int t = i / 64, fragment = i % 64;
+        const auto *head = qk + ((token + t) * 2 * key_heads + kh) * 32;
+        const auto *src = head + fragment % 32 + (fragment / 32) * (key_width / 4);
+        auto addr = static_cast<unsigned>(__cvta_generic_to_shared(&dst[t][fragment]));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+}  // namespace
+
+// Checkpoint-free prefill with a whole number of input stripes. One CTA
+// stages the next stripe's query/key vectors while consuming this stripe.
+extern "C" __global__ void qwen35_delta_recur_prefill(
+    const __nv_bfloat16 *__restrict__ filtered, const float4 *__restrict__ qk,
+    const float2 *__restrict__ gates, float4 *__restrict__ matrix, uint32_t rows,
+    __nv_bfloat16 *__restrict__ out) {
+    const int key = threadIdx.x % recur_lanes, vh = blockIdx.y;
+    const int v = vh * head_width + (blockIdx.x * blockDim.x + threadIdx.x) / recur_lanes;
+    const int kh = vh / (value_heads / key_heads);
+    __shared__ RecurTile cache[2];
+    stage_recur_inputs(cache[0], qk, 0, kh);
+    float4 state[recur_fragments];
+#pragma unroll
+    for (int j = 0; j < recur_fragments; ++j) state[j] = matrix[v * 32 + key + j * recur_lanes];
+    for (size_t t = 0; t < rows; t += recur_tokens) {
+        int tile = (t / recur_tokens) % 2;
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();  // Current tile is ready; previous tile is free for all writers.
+        if (t + recur_tokens < rows) stage_recur_inputs(cache[tile ^ 1], qk, t + recur_tokens, kh);
+        float2 gate[recur_tokens];
+        float value[recur_tokens];
+#pragma unroll
+        for (int u = 0; u < recur_tokens; ++u) {
+            gate[u] = gates[(t + u) * value_heads + vh];
+            value[u] = float(filtered[(t + u) * conv_width + 2 * key_width + v]);
+        }
+#pragma unroll
+        for (int u = 0; u < recur_tokens; ++u) {
+            float4 k[recur_fragments], q[recur_fragments];
+#pragma unroll
+            for (int j = 0; j < recur_fragments; ++j) {
+                q[j] = cache[tile][u][key + j * recur_lanes];
+                k[j] = cache[tile][u][32 + key + j * recur_lanes];
+                auto &s = state[j];
+                s.x *= gate[u].x; s.y *= gate[u].x; s.z *= gate[u].x; s.w *= gate[u].x;
+            }
+            float residual = (value[u] - recur_dot(state, k)) * gate[u].y;
+#pragma unroll
+            for (int j = 0; j < recur_fragments; ++j) {
+                auto &s = state[j];
+                s.x = fmaf(k[j].x, residual, s.x); s.y = fmaf(k[j].y, residual, s.y);
+                s.z = fmaf(k[j].z, residual, s.z); s.w = fmaf(k[j].w, residual, s.w);
+            }
+            float y = recur_dot(state, q);
+            if (!key) out[(t + u) * value_width + v] = __float2bfloat16_rn(y);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < recur_fragments; ++j) matrix[v * 32 + key + j * recur_lanes] = state[j];
 }
 
 extern "C" __global__ void qwen35_delta_norm(
