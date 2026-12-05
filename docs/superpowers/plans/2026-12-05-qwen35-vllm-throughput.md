@@ -200,3 +200,17 @@ confirmed only the 8k prefill gain: 3.262 → 3.249 s (2/3 faster), versus
 6.982 → 7.034 s at 16k (1/3 faster). All IDs and 223/223 counters matched.
 Reverted in `b576abe`, restoring the `fbfcea7` crate sources.
 Raw results: `integrated-2f3cb15-ab/`.
+
+### Drafter window and prompt batch size
+
+| Candidate | Baseline | 8k prefill, s | 16k prefill, s | Decision |
+|---|---|---:|---:|---|
+| `96d7d15`, skip draft KV projections for complete prompt chunks outside the sliding window | `fbfcea7` | 3.270 → 3.228 | 7.012 → 6.996 | Retain |
+| `0f2e4ea`, also skip feature captures for those chunks | `96d7d15` | 3.223 → 3.220 | 6.911 → 6.922 | Reverted (`590191e`) |
+| `b765a47`, 4,096-row projections with 512-row attention tiles | `96d7d15` | 3.219 → 3.594 | 6.970 → 7.621 | Reverted (`2e95b00`) |
+
+One matched pair per length and variant; every run matched the 256 IDs and
+223/223 counters. The `729dd44` regression compares a long append with
+incremental appends starting at a nonzero position; the anchor, entire draft
+path and candidate lists agree across an unaligned sliding-window boundary.
+Raw results: `draft-ctx-window-ab/`, `visible-draft-taps-ab/`, `tiled-4096-ab/`.
