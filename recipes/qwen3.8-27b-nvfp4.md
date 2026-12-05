@@ -1,0 +1,430 @@
+# Unsloth Qwen3.8-27B NVFP4 on DGX Spark
+
+Run the dense text decoder in [`unsloth/Qwen3.8-27B-NVFP4`](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4/tree/f0b7c9e722f5565102fff8481c99e4d86ae099c7) with one sequence on a GB10. The checkpoint name says “3.8”; its config selects `qwen3_5` / `qwen3_5_text`. BARE reads the indexed text tensors and untied LM head directly. Native MTP is opt-in. Visual weights are not used.
+
+## Run and serve
+
+From the repository root, in Bash:
+
+```bash
+REV=f0b7c9e722f5565102fff8481c99e4d86ae099c7
+export BARE_QWEN35_MODEL="$(hf download unsloth/Qwen3.8-27B-NVFP4 --revision "$REV" --quiet)"
+M="$BARE_QWEN35_MODEL"
+cargo build --locked --release -p bare-cli
+B="${CARGO_TARGET_DIR:-target}/release/bare"
+"$B" inspect "$M" --max-seq-len 131328 --max-mem-gb 64
+flock /tmp/bare-gpu.lock "$B" run "$M" --prompt 'Name one planet in the solar system.' \
+    --reasoning-effort none --max-tokens 8
+flock /tmp/bare-gpu.lock "$B" serve "$M" --max-seq-len 33024 --max-mem-gb 64 --port 8080
+```
+
+Default chat uses the shipped generation template with thinking enabled; `--reasoning-effort none` disables it. `run --raw` skips chat formatting. On the loopback listener, `/v1/completions` accepts plain text or one flat array of token IDs. Supplying `[198,198]` rather than its decoded text preserves both input positions. The adapter streams text and reasoning separately; `248046` and `248044` both stop generation and count as a completion token without emitting text. It resets KV position, recurrent matrices and convolution history between requests. Images, tools, structured output, prefix reuse and multi-lane inference are outside this backend.
+
+```bash
+curl -fsS localhost:8080/health
+curl -fsS localhost:8080/v1/completions -H 'Content-Type: application/json' \
+    -d '{"prompt":[42],"max_tokens":8,"temperature":0}'
+curl -fsS localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+    -d '{"messages":[{"role":"user","content":"Name one planet in the solar system."}],"chat_template_kwargs":{"enable_thinking":false},"max_tokens":8,"stream":true}'
+curl -fsS localhost:8080/v1/messages -H 'Content-Type: application/json' \
+    -d '{"model":"unsloth/Qwen3.8-27B-NVFP4","messages":[{"role":"user","content":"Name one planet in the solar system."}],"thinking":{"type":"disabled"},"temperature":0,"max_tokens":8}'
+```
+
+On the pinned model, raw `[42]` returned `ıbrıs Türk Elektrik Kurumu` (1 input, 8 output, zero cached). Chat and Anthropic JSON/SSE with thinking disabled returned `Mars` (20 input, 3 output including EOS); the Anthropic stream ended with `message_stop`. On a decode disconnect the server generated 2 of 1,024 budgeted tokens; replay after both decode and prefill disconnects matched the original response and usage.
+
+## DFlash2 greedy decode
+
+Download the native BF16 drafter once. `--drafter dflash2` resolves the pinned
+snapshot in the Hugging Face cache; `--drafter /path/to/checkpoint` selects a
+local directory containing `config.json` and `model.safetensors`.
+
+```bash
+hf download z-lab/Qwen3.8-27B-DFlash2 config.json model.safetensors \
+    --revision 50307d4c4cde6860d4eee73e2547cd786fe8e8a4
+flock /tmp/bare-gpu.lock "$B" run "$M" --drafter dflash2 --raw --prompt 'The capital of France is'
+flock /tmp/bare-gpu.lock "$B" bench "$M" --drafter dflash2 --prompt 'The capital of France is' --tokens 128
+flock /tmp/bare-gpu.lock "$B" serve "$M" --drafter dflash2 --max-seq-len 4352 --port 8080
+```
+
+The drafter consumes five target hidden layers and proposes seven continuation
+IDs per block. The target verifies a bounded prefix. `bench` reports accepted
+and proposed tokens; proposals beyond the remaining token budget are excluded.
+Use `temperature: 0` for greedy HTTP requests. Sampled requests use ordinary
+target sampling. MTP and DFlash2 are mutually exclusive. When neither is
+selected, no speculative weights or rollback buffers are allocated.
+
+On GB10, the integrated CLI comparison after the sliding-window correction matched `d0daada`'s entire
+greedy output in all 21 trials. The table gives median decode tokens/s from
+three fresh runs per mode, alternating execution order, with identical prompt
+IDs, a 256-token budget and MTP off. Loading, prefill and the first prediction
+are excluded. The two-prediction warmup does not capture the DFlash2 graph;
+its first capture is included in decode time. Counts are per trial.
+
+| Prompt | Target only | DFlash2 | Speed ratio | Accepted / proposed |
+|---|---:|---:|---:|---:|
+| Rust (21 IDs) | 11.32 | 38.92 | 3.44× | 53 / 63 |
+| Prose (10 IDs) | 11.25 | 10.15 | 0.90× | 103 / 497 |
+| 128 IDs | 11.25 | 50.09 | 4.45× | 223 / 223 |
+| 512 IDs | 11.29 | 50.04 | 4.43× | 223 / 223 |
+| 1,024 IDs | 11.28 | 49.77 | 4.41× | 223 / 223 |
+| 2,048 IDs | 11.22 | 49.29 | 4.39× | 223 / 223 |
+| 4,096 IDs | 11.14 | 48.73 | 4.38× | 223 / 223 |
+
+The five length-scaling prompts generate repetitive continuations: all 223
+proposals were accepted for each. The prose prompt illustrates the cost of
+rejections: only 20.7% were accepted, and decode was 9.7% slower.
+
+### Compiled vLLM comparison at 8k and 16k
+
+On GB10, BARE `49942e0` beat compiled vLLM 0.34.0 in both prefill and
+decode on the 8k and 16k repeated prompts. Each BARE result is the median
+(range) of three runs alternated with the previous build (`96d7d15`). The
+vLLM reference is one matched timed request per length with compilation and
+graphs enabled. Every candidate run cleared both thresholds for its length.
+
+| Prompt IDs | BARE prefill | vLLM prefill | BARE decode, tok/s (range) | vLLM decode, tok/s |
+|---:|---:|---:|---:|---:|
+| 8,192 | 2.864 s (2.858–2.869) | 2.954 s | 67.94 (67.94–67.97) | 65.49 |
+| 16,384 | 6.168 s (6.167–6.171) | 6.425 s | 65.13 (65.12–65.14) | 64.75 |
+
+Both engines used the same target, BF16 drafter, seven draft candidates,
+FP8 target KV, and no reusable prefix. All 256 emitted IDs matched at each
+length. BARE reported 223/223 accepted/proposed; vLLM reported 224/224.
+The benchmark times 255 tokens after the first. To reproduce the BARE side,
+include `8192` and `16384` in the exact-ID generator under **Reproduce the
+speed runs**, then use the pinned local drafter directory in `DFLASH`:
+
+```bash
+for n in 8192 16384; do
+    flock /tmp/bare-gpu.lock "$BENCH" "$M" "$D/$n.json" "$n" \
+        --max-mem-gb 64 --drafter "$DFLASH"
+done
+```
+
+The final change uses tensor-map loads in the native NVFP4 gate/up and
+down projections. It reduced median prefill from 3.229 to 2.864 s at 8k
+and from 6.914 to 6.168 s at 16k relative to the sliding-window baseline.
+The [experiment ledger](../docs/superpowers/plans/2026-12-05-qwen35-vllm-throughput.md)
+records individual A/B trials and raw result locations.
+
+### Fully warmed 32k comparison
+
+On GB10, with the same batch-one DFlash2 setup, `8baf9df` reduced median
+time to first token (TTFT) by 2.132 s and increased decode by 2.84 tok/s
+against the preceding Bare runtime. Each engine first ran a complete,
+untimed generation at 32,768 prompt IDs. Bare reset its caches; vLLM 0.34.0
+had prefix caching disabled. No timed vLLM run logged a JIT build.
+
+| 32,768 prompt IDs | TTFT, s (median and range) | Effective prefill, tok/s | Decode, tok/s (median and range) |
+|---|---:|---:|---:|
+| Bare before | 16.704 (16.623–16.719) | 1,962 | 59.79 (59.75–59.80) |
+| Bare `8baf9df` | 14.572 (14.565–14.598) | 2,249 | 62.63 (62.60–62.64) |
+| vLLM 0.34.0 | 14.964 (14.943–14.970) | 2,190 | 61.52 (61.50–61.54) |
+
+TTFT starts at in-process submission of the pre-tokenized prompt and ends at
+the first returned token. Effective prefill is prompt IDs divided by TTFT;
+decode times the next 255 tokens. All runs reproduced the same 256 IDs;
+accepted/proposed counts were 223/223 for Bare and 222/223 for vLLM.
+At 16k, Bare-before → Bare-after medians were 6.201 → 6.278 s TTFT and
+64.75 → 64.75 decode tok/s. Results are specific to this repeated prompt.
+
+To reproduce the Bare run, use the command above with `n=32768` and add
+`--full-warmup`. Use the same full-length warmup and three timed requests
+on the vLLM side. [Trial results](../docs/superpowers/plans/2026-12-05-qwen35-32k-attention.md)
+record the measured binaries and raw result locations.
+
+## Accuracy against the checkpoint
+
+The independent reference is vLLM 0.29.0, PyTorch 2.13.0+cu130, FlashInfer 0.6.18, compressed-tensors 0.17.0, Transformers 5.16.1 and tokenizers 0.23.2. The reference loads the same compressed-tensors weights: group-16 NVFP4 W4A4 MLPs at layers 0–55; dynamic per-token activation / per-channel weight FP8 projections in attention, the final eight MLPs and the LM head. The 16 full-attention layers use static E4M3 KV with the checkpoint's per-layer K/V scales. The 48 gated delta-rule layers use FP32 recurrent state and BF16 convolution history.
+
+From the repo root, print the [capture script](../scripts/qwen35_reference.py)'s Bash example with its line continuations rendered. This reads the docstring without importing the script or its GPU dependencies:
+
+```bash
+python3 -c 'import ast, pathlib; print(ast.get_docstring(ast.parse(pathlib.Path("scripts/qwen35_reference.py").read_text())))'
+```
+
+Run the printed block from `HUB=...` through `/out/new` on a GB10 host with NVIDIA CDI and the pinned image. Use a fresh `OUT` directory and the [shipped tuning JSONs](../scripts/qwen35-tuning); a fresh tuning search can select a different prefill reduction. The oracle uses eager execution, seed 123, no prefix cache, context 256, 2 GiB FP8 KV, and clears both recurrent state planes between independent trials. Verify the resulting `$OUT/new/manifest.json` SHA-256: `144a461e13d8541bbffed8f8a6e02780f9979506e8917d7f0159c0d8381d99e2`. It includes the source digests, rendered prompts, token IDs, per-case bounds and all array hashes. In particular:
+
+| File | SHA-256 |
+|---|---|
+| `model.safetensors` | `c473512c70eace07e2256fe9fd76596ac03e3295bee7d54cfb72676416afcc05` |
+| `tokenizer.json` | `06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523` |
+| `chat_template.jinja` | `12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce` |
+
+Eight teacher-forced predictions per prompt, over all 248,320 logits (248,077 IDs are sampleable). `single` is vLLM prompt prefill followed by one-token decode. NLL is in nats, on the **same fixed next IDs**; mean absolute Δ is computed per position before averaging. A separate self-fed run takes eight predictions even across EOS to check the full trajectory.
+
+| Prompt | Strict top-1 vs `single` | Mean NLL, `single` | Mean NLL, BARE | Mean absolute Δ |
+|---|---:|---:|---:|---:|
+| Rust (21 IDs) | 8/8 | 1.452402 | 1.484565 | 0.032492 |
+| Prose (10 IDs) | 8/8 | 1.716433 | 1.736573 | 0.102530 |
+| Raw `[42]` | 8/8 | 10.448479 | 10.448479 | 0 |
+| Planet, thinking on (60 IDs) | 6/8 | 1.336178 | 1.482176 | 0.330368 |
+| Planet, thinking off (20 IDs) | 8/8 | 1.191698 | 1.244541 | 0.189577 |
+
+The two thinking-on disagreements were also observed in vLLM's serial run (all prompt tokens consumed one by one). Its self-fed path first differs from `single` on prediction 3. Across the 13 fixture/chunk combinations (1, 7, 64 where applicable), BARE's full teacher and self-fed logit hashes match the frozen serial arrays. The comparison still uses the original `single` reference, its observed alternate trajectories and independently frozen precision bounds. The long benchmarks below measure capacity and speed; there is no whole-model 32k–128k oracle comparison.
+
+As a quick CLI check, `bare bench "$M" --prompt "$prompt" --tokens 8 --max-seq-len 128` produced FNV-1a `Output Hash` `0eb39a2976b58995` for Rust and `b0b5f1b4bceb2d21` for prose on two fresh runs each. With `--chat` and the planet prompt, default thinking emitted 8 (`6675b2295b6f0215`); `--reasoning-effort none` emitted 3 (`022af2cc3bf6ff51`). Both measured 5.84 decode tok/s in these short smoke runs.
+
+For the 512-token determinism check, run the public `bare bench` twice on the same raw Rust prompt with room for all 512 predictions:
+
+```bash
+prompt=$'fn sum_squares(xs: &[i32]) -> i32 {\n    xs.iter()'
+(
+  flock -x 9 || exit 1
+  for run in 1 2; do
+    "$B" bench "$M" --prompt "$prompt" --tokens 512 --max-seq-len 533 || exit 1
+  done
+) 9>/tmp/bare-gpu.lock
+```
+
+Both runs reached EOS after **63 emitted tokens** (62 timed decode steps) from 21 prompt tokens. The CLI's FNV-1a `Output Hash` was `5ad927f6d758b503` on run 1 and `5ad927f6d758b503` on run 2.
+
+## Capacity and phase timings
+
+To reproduce the measurements, build at `b8d93a0`: it adds the measured exact-ID benchmark harness to engine base `4a6937f` without changing the engine. Measurements used a release build on NVIDIA GB10, driver 580.178.04, CUDA toolkit 13.0.88, Rust 1.100.1. Set `--max-seq-len` to **prompt + generation budget**; a context of 131,072 alone cannot fit the 131,072-ID prompt plus 256 predictions. For these runs the fixed prefill chunk is 64.
+
+| Actual prompt IDs | Capacity | Planned bytes (`bare inspect`) |
+|---:|---:|---:|
+| 21 | 277 | 21,827,587,072 |
+| 10 | 266 | 21,827,226,624 |
+| 32,768 | 33,024 | 22,900,640,768 |
+| 65,536 | 65,792 | 23,974,382,592 |
+| 131,072 | 131,328 | 26,121,866,240 |
+
+At capacity 131,328 the plan totals **26,121,866,240 bytes (24.328 GiB; 26.122 GB)**: 21,646,480,768 bytes of text weights, 4,303,355,904 KV, 150,994,944 recurrent state, 2,949,120 history, 15,990,784 scratch, two 993,280-byte logits buffers, and 108,160 alignment. Scratch is bounded; KV grows by 32,768 bytes per position. The 64 GiB profile reserves 8 GiB (60,129,542,144-byte ceiling here); the normal GB10 profile reserves 12 GiB and uses live available memory (85,982,441,472-byte ceiling at inspection). These are allocation plans. During the first 128k prefill `nvidia-smi` attributed 25,084 MiB to the benchmark process; that is a process sample, not a peak.
+
+The [release benchmark](../crates/bare-model/examples/qwen35_bench_ids.rs) uses `Qwen35Engine::load` and the same `generate_stream` as `bare bench`. Each invocation reads a JSON ID file (the longest is over 700 KiB), checks its exact count and creates a fresh engine. Like `bare bench`, it warms up on at most 16 IDs for two predictions, then fully resets before timing. No tokenizer, model load, warmup, reset, HTTP or detokenization time is charged. Prefill wall time includes processing the **entire** prompt, final synchronization, logits readback and first greedy pick. Decode wall time includes subsequent synchronous steps and host bookkeeping; its numerator is **emitted − 1**, since prefill already generated the first prediction. EOS stays enabled.
+
+### Measured target-only generation
+
+Three fresh processes per shape: repeats 1 and 2 used `--max-mem-gb 64`, repeat 3 used the normal GB10 profile. All five shapes fit both profiles. The 131,072-ID prefill alone took about 38 minutes. Every long run generated the full 256-token budget; both short prompts stopped earlier, on the same EOS in each repeat. Counts include EOS, and hashes cover **all emitted IDs**.
+
+| Prompt (IDs) | Emitted / timed | Stop | Prefill s, median (min–max) | Decode tok/s, median (min–max) |
+|---|---:|---|---:|---:|
+| Rust (21) | 63 / 62 | EOS 248044 | 0.181 (0.181–0.182) | 5.823 (5.816–5.823) |
+| Prose (10) | 175 / 174 | EOS 248044 | 0.176 (0.175–0.177) | 5.822 (5.819–5.841) |
+| 32,768 | 256 / 255 | Length | 189.559 (188.777–189.573) | 5.252 (5.249–5.261) |
+| 65,536 | 256 / 255 | Length | 591.981 (591.534–592.432) | 4.796 (4.793–4.803) |
+| 131,072 | 256 / 255 | Length | 2,285.033 (2,283.927–2,286.008) | 4.077 (4.072–4.088) |
+
+| Prompt | Output SHA-256 (identical across all three runs) |
+|---|---|
+| Rust | `ec9b0a2df08d05b3ad4515370769ae5919f20d76348e674402dda1be93acb150` |
+| Prose | `c45efff5f812569a083d2addac67ec9b04f107f4cef2b39e823b2530e861868f` |
+| 32,768 | `1982761e5a0324e93133f52972baeee880eee68f673a44ac49f78ed731aef2ca` |
+| 65,536 | `86c46aeca263f6d590e2e12854d902547fef0b52900279904b6a358386365a3b` |
+| 131,072 | `2b440dc8483ee64bb909abed843f5ea081b15d0f83597d104d30a365727c9f7c` |
+
+### Reproduce the speed runs
+
+The short inputs are `fn sum_squares(xs: &[i32]) -> i32 {\n    xs.iter()` (one literal newline and four spaces) and `After the rain, the little garden behind the library`. Long inputs cycle the concatenated **prose then Rust IDs** and take the first *n* IDs. These repeated tokens exercise real model state, not language quality on long documents.
+
+```bash
+export D="$(mktemp -d)"
+python3 - <<'PY'
+import json, os
+from pathlib import Path
+d = Path(os.environ["D"])
+rust = [8556,2542,625,39507,51532,25,43112,72,18,17,2387,1411,585,18,17,313,198,262,11604,18879,363]
+prose = [5836,279,10849,11,279,2545,13159,4661,279,6522]
+cycle = prose + rust
+inputs = {"rust": rust, "prose": prose}
+for n in (32768, 65536, 131072):
+    inputs[str(n)] = (cycle * ((n + len(cycle) - 1) // len(cycle)))[:n]
+for shape, ids in inputs.items():
+    (d / (shape + ".json")).write_text(json.dumps(ids))
+PY
+cargo build --locked --release -p bare-model --example qwen35_bench_ids
+BENCH="${CARGO_TARGET_DIR:-target}/release/examples/qwen35_bench_ids"
+for repeat in 1 2 3; do
+  mem=(--max-mem-gb 64); if [[ $repeat == 3 ]]; then mem=(); fi
+  for shape in 131072 32768 65536 rust prose; do
+    case $shape in rust) n=21;; prose) n=10;; *) n=$shape;; esac
+    flock /tmp/bare-gpu.lock "$BENCH" "$M" "$D/$shape.json" "$n" "${mem[@]}" \
+      > "$D/$shape-$repeat.out" || exit 1
+  done
+done
+```
+
+Each `.out` contains the exact emitted IDs. Hash their unsigned 32-bit little-endian representation, not the output text or the JSON serialization:
+
+```python
+import hashlib, json, os, statistics, struct
+from pathlib import Path
+d = Path(os.environ["D"])
+for shape in ("rust", "prose", "32768", "65536", "131072"):
+    runs = [json.loads((d / f"{shape}-{i}.out").read_text()) for i in (1, 2, 3)]
+    ids = runs[0]["output_ids"]
+    assert all(r["output_ids"] == ids for r in runs)
+    print(shape, "emitted/timed", len(ids), len(ids)-1, "EOS", runs[0]["eos"],
+          hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids)).hexdigest())
+    for metric in ("prefill_ms", "decode_tok_s"):
+        values = [r[metric] for r in runs]
+        print(metric, statistics.median(values), (min(values), max(values)))
+```
+
+### GB10 target-only weight layout
+
+The Qwen loader repacks FP8 and NVFP4 matrix bytes once at load time.
+The base layout pairs words in 128-row tiles with 32-byte input stripes.
+Eligible FP8 matrices use 512-row tiles with 64-byte stripes; the NVFP4
+gate, up and down matrices use 512-row tiles with 128-byte stripes. At upload,
+their block scales are grouped into matching 16-byte stripes, so each
+projection can read four consecutive MMA scale words at once. All other
+scale tensors remain in checkpoint order. This changes neither the checkpoint nor
+the number of device bytes used for weights. `qwen35_bench_ids` reports
+`load_ms` for engine construction separately from prefill and decode; it
+excludes device/context creation.
+
+At **8,192 prompt IDs with DFlash2**, switching the down projection to this
+layout and specializing the NVFP4 kernels for full prompt chunks and verifier
+blocks gave the following GB10 release results. These are medians (min–max)
+of three alternating baseline/candidate pairs using the exact-ID harness,
+`--max-mem-gb 64`, and the repeated prose/code prompt described above.
+
+| Metric | Baseline `b990098` | NVFP4 update |
+|---|---:|---:|
+| Prefill through first token, s | 21.335 (21.289–21.353) | 19.756 (19.742–19.786) |
+| Decode, tok/s | 47.44 (47.41–47.46) | 47.94 (47.84–47.97) |
+
+Every run emitted the same 256 IDs and accepted all 223 proposals. Decode
+times the 255 tokens after the first. The small decode gain was measured on
+this high-acceptance workload; model loading is excluded from both phases.
+
+Fusing NVFP4 gate/up with SwiGLU, then transposing the eight-row verifier
+MMA to compute gate and up in one instruction, improved both phases further.
+In nine alternating 8k pairs against `0544cd7`, prefill was **18.678 s**
+(18.615–18.706) vs 19.760 s (19.728–19.776); decode was **48.32 tok/s**
+(48.03–48.59) vs 47.91 (47.71–48.05). Every pair improved in both phases
+and emitted the same IDs with 223/223 accepted. The initial untransposed
+fusion improved prefill but won only four of nine paired decode runs.
+
+With tiled NVFP4 gate/up block scales, a direct GB10 comparison gave the
+following median decode rates in tok/s (three runs per engine and prompt,
+rotating engine order, batch one, MTP off). Startup, prefill and the first
+prediction are excluded.
+
+| Prompt | BARE `17d938f` | BARE tiled scales | vLLM 0.34.0 eager |
+|---|---:|---:|---:|
+| Rust (21 tokens) | 11.014 | 11.264 | 10.985 |
+| Prose (10 tokens) | 10.984 | 11.238 | 10.980 |
+| 128 tokens | 10.981 | 11.228 | 10.976 |
+| 512 tokens | 11.023 | 11.270 | 10.965 |
+| 1,024 tokens | 10.998 | 11.249 | 10.960 |
+| 2,048 tokens | 10.953 | 11.204 | 10.938 |
+| 4,096 tokens | 10.862 | 11.114 | 10.912 |
+
+All 21 tiled-scale runs preserved the preceding BARE build's exact output
+IDs. Both engines emitted identical IDs except on prose, where their greedy
+continuations already differed. At 4k, all 256 IDs matched on each repeat.
+
+With decode graph replay, full-tile attention, vectorized quantization,
+activation reuse, wider weight loads and vectorized hidden normalization,
+the release build measured **10.876 tok/s at 4,096 tokens, 11.032 on Rust,
+and 11.002 on prose**. Paired medians for the preceding `f5843ef` build
+were 10.147, 10.374 and 10.363 tok/s, respectively. All nine pairs matched
+output IDs exactly (three trials per prompt, batch one, MTP off).
+
+The earlier paired-load release build measured **10.42 tok/s on Rust, 10.39 on prose
+and 10.18 at 4,096 prompt tokens** (three-run medians; MTP off). Every emitted
+ID matched the preceding BARE build. Separate vLLM 0.34.0 eager medians were
+10.98, 10.98 and 10.91 tok/s, respectively; the prose continuations differ
+between engines.
+
+On the earlier eight-row weights-only prototype, three warmed batch-one target-only runs per
+prompt gave these median decode rates. All six prototype runs matched stock
+BARE's output IDs; the vLLM 0.34.0 eager Rust continuation also matched.
+
+| Raw prompt | Stock BARE tok/s | Weights-only prototype tok/s | vLLM 0.34.0 eager tok/s |
+|---|---:|---:|---:|
+| Rust (21 IDs) | 5.88 | 9.90 | 11.07 |
+| Prose (10 IDs) | 5.87 | 9.88 | 11.06 |
+
+With the integrated layout, a fresh alternating-order comparison (three runs
+per engine per prompt) measured **9.90 vs 5.88 tok/s** on Rust and **9.86 vs
+5.86 tok/s** on prose (feature vs stock). All emitted IDs matched. Median
+`load_ms` for feature vs stock was 5.52 vs 42.87 s on Rust and 5.05 vs
+39.81 s on prose on this host; these are engine-construction times, not
+process-start or cold-disk measurements.
+
+For process-start latency at `6a8eab9`, time a fresh release `bare run "$M"
+--raw --prompt "$prompt" --max-tokens 1 --temperature 0` until the host
+reads the `Token IDs:` line from stdout. Acquire the GPU lock **before**
+starting the timer. With a local checkpoint, default context, no cache
+eviction and one prediction, three launches per prompt gave:
+
+| Raw prompt | Startup to first printed token ID, median (min–max) | ID |
+|---|---:|---:|
+| Rust | 6.460 s (6.445–6.495) | 198 |
+| Prose | 6.405 s (6.371–6.466) | 557 |
+
+This includes spawning the process, tokenizer and model loading, CUDA setup,
+prefill and CLI formatting. The one-token budget matters: `bare run` prints
+the token IDs after generation returns.
+
+Target-only prototype prefill through the first token, at fixed capacity
+65,537 with no prefix reuse, three reset trials per length:
+
+| Prompt IDs | Median seconds (min–max) | Prompt tok/s |
+|---:|---:|---:|
+| 128 | 0.295 (0.293–0.297) | 433 |
+| 512 | 1.166 (1.165–1.168) | 439 |
+| 1,024 | 2.358 (2.351–2.359) | 434 |
+| 2,048 | 4.845 (4.844–4.851) | 423 |
+| 4,096 | 10.302 (10.296–10.315) | 398 |
+| 8,192 | 23.295 (23.263–23.320) | 352 |
+| 16,384 | 56.669 (56.576–56.713) | 289 |
+| 32,768 | 152.396 (152.293–152.412) | 215 |
+| 65,536 | 516.954 (515.951–517.421) | 127 |
+
+### Native MTP
+
+Pass `-mtp N` or `--mtp N` to `inspect`, `run`, `bench` or `serve`, where `N` is 1, 2, or 3. Standalone `--mtp` retains depth one. At depth three, greedy generation applies the native head recursively to propose three tokens, verifies up to four causal positions together, and consumes only the matching draft prefix before a correction. Sampled requests on an MTP-enabled server use ordinary target sampling. Without this option the engine does not allocate the drafter. At capacity 131,328, depth one adds **1,274,965,248 bytes** to the plan.
+
+```bash
+"$B" inspect "$M" --mtp --max-seq-len 131328 --max-mem-gb 64
+flock /tmp/bare-gpu.lock "$B" bench "$M" -mtp 3 --prompt "$prompt" --tokens 256 --max-seq-len 277
+```
+
+For paired measurements use the exact-ID inputs and `BENCH` from the preceding section. Alternate run order with the same memory cap for every pair:
+
+```bash
+for shape in rust prose 32768 65536 131072; do
+  case $shape in rust) n=21;; prose) n=10;; *) n=$shape;; esac
+  for repeat in 1 2 3; do
+    order=(on off); if [[ $repeat == 2 ]]; then order=(off on); fi
+    for mode in "${order[@]}"; do
+      flags=(); if [[ $mode == on ]]; then flags=(--mtp); fi
+      flock /tmp/bare-gpu.lock "$BENCH" "$M" "$D/$shape.json" "$n" --max-mem-gb 64 "${flags[@]}" \
+        > "$D/$shape-$mode-$repeat.json" || exit 1
+    done
+  done
+done
+```
+
+Each JSON includes `proposed`, `accepted`, full `output_ids`, and separate prefill and decode times. Decode tok/s counts emitted tokens after the first. Compare all six ID arrays with the published hashes before computing `100 × (median_on / median_off − 1)`. Acceptance is pooled accepted/proposed; an accepted draft does not by itself establish a speedup.
+
+| Exact prompt | Median decode off / on (tok/s) | Change | Drafts accepted | Median prefill off / on (s) |
+|---|---:|---:|---:|---:|
+| Rust (21 IDs) | 5.877 / 10.081 | +71.5% | 93/93 | 0.180 / 0.180 |
+| Prose (10 IDs) | 5.870 / 8.518 | +45.1% | 213/309 | 0.174 / 0.175 |
+| 32,768 IDs | 5.267 / 9.051 | +71.9% | 381/381 | 189.607 / 190.231 |
+
+These are depth-one results. That sweep stopped during 64k; only the rows above have three complete pairs. At higher depths `verified_by_position` in the exact-ID harness contains `[reached, accepted]` for each draft position. Drafts after a mismatch do not count as reached.
+
+These six Rust runs emitted the same 63 IDs, including EOS. To reproduce the native head check in the pinned container, run `python3 scripts/qwen35_mtp_reference.py SNAPSHOT OUTPUT.json`; on the host set `BARE_QWEN35_MTP_REFERENCE` to that output. Run `cargo test --release -p bare-model --lib native_draft_matches_reference -- --ignored` under the GPU lock. It compares all eight conditioned proposals and the first 16 components of both the target and draft hidden rows against vLLM at the 1- and 65-token prompts.
+
+### Reproduce the parity and integration checks
+
+Point `BARE_QWEN35_REFERENCE` at the captured manifest (keep its `.f32` siblings). To reproduce the additional kernel fixtures, run the following scripts in the same pinned container as the oracle: `qwen35_projection_reference.py OUT --snapshot SNAPSHOT`, `qwen35_delta_reference.py SNAPSHOT MANIFEST OUT`, and `qwen35_attention_reference.py boundary.bin --boundary`. Export their respective output paths as `BARE_QWEN35_PROJECTIONS`, `BARE_QWEN35_DELTA`, and `BARE_QWEN35_ATTENTION_BOUNDARY`.
+
+```bash
+cargo clippy --workspace --all-targets --locked -- -D warnings
+flock /tmp/bare-gpu.lock cargo test --workspace --locked -- --test-threads=1
+cargo test --locked --release -p bare-model --lib pinned_text_binding -- --ignored
+cargo test --locked -p bare-model --test qwen35_chat -- --include-ignored
+flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-cuda --test kbench \
+    kbench_qwen35_ -- --ignored --nocapture --test-threads=1
+flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-model --test qwen35_parity \
+    -- --ignored --nocapture --test-threads=1
+```
