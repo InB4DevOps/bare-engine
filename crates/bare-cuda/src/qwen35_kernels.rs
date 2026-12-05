@@ -306,11 +306,11 @@ impl Qwen35Kernels {
         a: u64,
         b: u64,
     ) -> Result<(), CudaError> {
-        if rows >= 64 && rows.is_multiple_of(8) {
+        if rows >= 64 && rows.is_multiple_of(16) {
             return launch(
                 self.delta_ab_prefill,
-                (rows / 8, 6),
-                128,
+                (rows / 16, 12),
+                64,
                 stream,
                 args![x, wa, wb, a, b],
             );

@@ -1404,5 +1404,5 @@ __device__ void delta_ab_tile(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
 extern "C" __global__ void qwen35_delta_ab_prefill(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
                                                    const __nv_bfloat16 *wb, __nv_bfloat16 *a,
                                                    __nv_bfloat16 *b) {
-    delta_ab_tile<8, 4>(x, wa, wb, a, b);
+    delta_ab_tile<16, 4>(x, wa, wb, a, b);
 }
