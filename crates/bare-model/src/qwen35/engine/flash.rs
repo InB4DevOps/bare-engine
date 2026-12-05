@@ -150,6 +150,7 @@ impl Qwen35Engine {
                 &block.inputs[..count],
                 block.start,
                 false,
+                LastLayerRows::All,
                 &[],
                 &mut |_, _| Ok(()),
             )?;
@@ -232,7 +233,7 @@ impl Qwen35Engine {
         )
         .map_err(cuda)?;
         let chunk = Chunk::new(self, rows);
-        chunk.target(&inputs, self.position, false, &[], &mut |_, _| Ok(()))?;
+        chunk.target(&inputs, self.position, false, LastLayerRows::All, &[], &mut |_, _| Ok(()))?;
         chunk
             .norm(self.weights.final_norm, Some(chunk.branch))
             .map_err(cuda)?;

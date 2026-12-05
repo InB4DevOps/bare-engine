@@ -287,6 +287,13 @@ impl Qwen35Engine {
                 ids,
                 pos,
                 false,
+                if self.draft_active || !layers.is_empty() || ids.len() < 64 {
+                    LastLayerRows::All
+                } else if pos + ids.len() == end {
+                    LastLayerRows::Last
+                } else {
+                    LastLayerRows::CacheOnly
+                },
                 if pos + ids.len() == end { layers } else { &[] },
                 &mut observe,
             )?;
@@ -451,6 +458,13 @@ impl DeviceWeights for Nvfp4 {
 // Four BF16 hidden slabs and three FP32 intermediate slabs, exactly the
 // binding estimate. Projected operands share the first intermediate slab;
 // attention partials/quantized inputs share the remaining two in stream order.
+#[derive(Clone, Copy, PartialEq)]
+enum LastLayerRows {
+    All,
+    Last,
+    CacheOnly,
+}
+
 struct Chunk<'a> {
     e: &'a Qwen35Engine,
     rows: u32,
@@ -466,6 +480,7 @@ impl<'a> Chunk<'a> {
         ids: &[u32],
         pos: usize,
         checkpoint: bool,
+        last_layer_rows: LastLayerRows,
         layers: &[usize],
         observe: &mut impl FnMut(usize, &[f32]) -> Result<(), String>,
     ) -> Result<(), String> {
@@ -495,7 +510,31 @@ impl<'a> Chunk<'a> {
             // Full attention takes the current position by value: enqueue that part eagerly.
             if let Attention::Full(w) = &layer.attention {
                 self.norm(layer.input_norm, branch).map_err(cuda)?;
-                self.full(w, full, pos).map_err(cuda)?;
+                let prune = i + 1 == e.weights.layers.len()
+                    && last_layer_rows != LastLayerRows::All
+                    && !(e.flash_active && e.flash.as_ref().unwrap().taps.contains(&i));
+                self.full(w, full, pos, prune).map_err(cuda)?;
+                if prune {
+                    // Every layer's KV is now complete. Only the prompt's
+                    // final query can reach the LM head; earlier rows have
+                    // no remaining consumer in this target pass.
+                    if last_layer_rows == LastLayerRows::Last {
+                        let offset = u64::from(self.rows - 1) * draft::ROW;
+                        let last = Self {
+                            residual: self.residual + offset,
+                            normed: self.normed + offset,
+                            branch: self.branch + offset,
+                            rows: 1,
+                            ..*self
+                        };
+                        last.full(w, full, pos + self.rows as usize - 1, false).map_err(cuda)?;
+                        match &layer.mlp {
+                            Mlp::Fp8(w) => last.mlp(w, layer.post_attention_norm),
+                            Mlp::Nvfp4(w) => last.mlp(w, layer.post_attention_norm),
+                        }.map_err(cuda)?;
+                    }
+                    return Ok(());
+                }
                 full += 1;
             }
             let enqueue = || {
@@ -658,7 +697,7 @@ impl<'a> Chunk<'a> {
         }
         self.project((!quantized).then_some(gated), &w.out, LINEAR_VALUES, HIDDEN, self.branch)
     }
-    fn full(&self, w: &FullAttention, ordinal: usize, position: usize) -> Result<(), CudaError> {
+    fn full(&self, w: &FullAttention, ordinal: usize, position: usize, cache_only: bool) -> Result<(), CudaError> {
         const Q: usize = QUERY_HEADS * HEAD_DIM;
         const KV: usize = KV_HEADS * HEAD_DIM;
         let e = self.e;
@@ -666,8 +705,10 @@ impl<'a> Chunk<'a> {
         let key = q + self.bf16_bytes(2 * Q);
         let value = key + self.bf16_bytes(KV);
         let gated = value + self.bf16_bytes(KV);
-        self.project(Some(self.normed), &w.q, HIDDEN, 2 * Q, q)?;
-        self.project(None, &w.k, HIDDEN, KV, key)?;
+        if !cache_only {
+            self.project(Some(self.normed), &w.q, HIDDEN, 2 * Q, q)?;
+        }
+        self.project(cache_only.then_some(self.normed), &w.k, HIDDEN, KV, key)?;
         self.project(None, &w.v, HIDDEN, KV, value)?;
         let plane = (e.capacity * KV) as u64;
         let kc = e.kv.as_device_ptr() + 2 * ordinal as u64 * plane;
@@ -684,6 +725,11 @@ impl<'a> Chunk<'a> {
             eps: e.config.rms_norm_eps,
             rope_theta: e.config.rope_theta,
         };
+        if cache_only {
+            return unsafe {
+                e.kernels.append_kv(&e.stream, key, value, norm, cache, position as u32, self.rows)
+            };
+        }
         // Keep the softmax partials and KV packing working set smaller than
         // the batch used by the projection GEMMs. All tiles share the cache.
         for offset in (0..self.rows).step_by(512) {
