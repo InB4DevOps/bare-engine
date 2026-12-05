@@ -184,3 +184,13 @@ Pairing ordered FP32 dot fragments in recurrent prefill (`79794d3`) preserved
 3,145,728 BF16 outputs and 786,432 FP32 state elements bit-for-bit across
 mixed chunks. Against `cc55dae`, one pair measured 3.269 → 3.259 s at 8k but
 6.977 → 7.045 s at 16k. Reverted in `cac8091`; raw results: `paired-dots-ab/`.
+
+The FP8 MLP epilogue (`18dae1a`) writes SwiGLU products and row scales directly
+to down-projection scratch. In one pair against `cc55dae`, prefill measured
+3.274 → 3.259 s and 6.988 → 6.981 s; decode reached 67.98 / 65.24 tok/s
+with all IDs and counters matched. All 35,651,584 FP8 bytes and 2,048 FP32
+scales matched separate SwiGLU and quantization in a 2,048-row probe.
+Raw evidence: `swiglu-fp8-ab/`, `swiglu-fp8-probe.cu`.
+
+On `cc55dae`, workspace Clippy with warnings denied, all six DFlash tests
+and all six pinned Qwen parity tests passed (`cc55dae-*.log`).
