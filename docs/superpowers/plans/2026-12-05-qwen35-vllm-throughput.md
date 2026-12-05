@@ -39,3 +39,17 @@ Paired runner and results: `/tmp/opencode/nvfp4-8k-next.h0i2W6/`.
 
 These rows compare each experiment with its own baseline; their gains cannot
 be added. The target is a single integrated binary meeting all four thresholds.
+
+### Integrated measurement: `19b54b2`
+
+Three alternating pairs against `5406b42`. Every run emitted the same 256 IDs
+as both references, with 255 timed and 223/223 draft acceptance.
+
+| Prompt | Before prefill → after median (range), s | Before decode → after median (range), tok/s |
+|---:|---|---|
+| 8,192 | 4.394 → 3.649 (3.623–3.654) | 66.52 → 66.64 (66.51–67.15) |
+| 16,384 | 9.657 → 8.005 (7.968–8.007) | 62.67 → 63.72 (63.53–63.72) |
+
+8k decode cleared the vLLM reference in all three pairs. Prefill still needs
+0.695 s at 8k and 1.580 s at 16k; 16k decode needs another 1.03 tok/s.
+Raw results: `19b54b2-ab/` under the paired-runner directory above.
