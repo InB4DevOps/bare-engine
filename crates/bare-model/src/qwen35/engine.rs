@@ -745,8 +745,9 @@ impl<'a> Chunk<'a> {
         }
         // Keep the softmax partials and KV packing working set smaller than
         // the batch used by the projection GEMMs. All tiles share the cache.
-        for offset in (0..self.rows).step_by(512) {
-            let rows = (self.rows - offset).min(512);
+        let tile = if position >= 16384 { 1024 } else { 512 };
+        for offset in (0..self.rows).step_by(tile) {
+            let rows = (self.rows - offset).min(tile as u32);
             let bf16_offset = u64::from(offset) * 2;
             unsafe {
                 e.kernels.full_attention(
