@@ -125,3 +125,16 @@ at both lengths in one pair each:
 |---|---|---:|---:|---|
 | `6e8b786`, pair independent FP32 decay and update lanes | `f9d52c8` | 3.414 → 3.442 | 7.339 → 7.381 | `3500737` |
 | `da74bef`, pack and attend two KV heads per launch | `47fab08` | 3.317 → 3.450 | 7.099 → 7.566 | `c0db92e` |
+
+### Where the 16k prefill gap remains
+
+The `47fab08` Nsight trace spans 7.150 s from the first prompt norm through
+the vocabulary projection. At 16k, its 448 fused NVFP4 gate/up calls took
+1.583 s including SwiGLU and output quantization, and its 448 NVFP4 down
+calls took 0.975 s. In the corresponding compiled vLLM profile, the two
+block-scaled GEMMs took 1.012 s and 0.541 s, and separate SwiGLU/FP4
+quantization took 0.317 s. Comparing those groups gives **2.558 vs 1.870 s**
+(0.687 s difference), close to the unprofiled end-to-end gap of 0.736 s.
+This identifies the largest remaining opportunity; it is not an end-to-end
+prediction. Sources: `profile-47fab08-16k.sqlite` and
+`/tmp/opencode/qwen-review-bench/prefill-kernels-vllm-16384.json`.
