@@ -58,8 +58,20 @@ Raw results: `19b54b2-ab/` under the paired-runner directory above.
 |---|---|---|
 | `29406aa`, increase chunk from 2,048 to 8,192 rows | Prefill 3.651 → 5.644 s / 7.961 → 11.879 s | Reverted (`cda084e`) |
 | `41c2893`, decrease chunk from 2,048 to 1,024 rows | Prefill 3.668 → 3.689 s / 7.993 → 8.228 s | Reverted (`db30386`) |
-| `9cc9f87`, distribute verifier attention values across four warps | On the 8,192-row chunk build, decode 67.22 → 68.00 / 63.72 → 64.80 tok/s | Retain for confirmation with 2,048-row chunks |
+| `9cc9f87`, distribute verifier attention values across four warps | On the 8,192-row chunk build, decode 67.22 → 68.00 / 63.72 → 64.80 tok/s | Retain; confirmation below |
 | `6e0f376`, quantize SwiGLU in the NVFP4 gate/up epilogue | Prefill 3.677 → 3.541 s / 7.985 → 7.764 s; all packed values and scales matched the separate quantizer at 512 and 2,048 rows | Retain |
 
 Each follow-up above used one paired end-to-end run per length, with 256
 matching IDs and 223/223 draft acceptance.
+
+With the retained 2,048-row chunk, three alternating pairs against `19b54b2`
+confirmed both decode targets on `cda084e`:
+
+| Prompt | Before → after median decode (candidate range), tok/s | Candidate median prefill, s |
+|---:|---|---:|
+| 8,192 | 67.36 → 68.06 (67.85–68.14) | 3.650 |
+| 16,384 | 63.94 → 65.29 (65.28–65.35) | 7.970 |
+
+Every candidate run exceeded the compiled vLLM decode reference and matched
+all IDs and 223/223 acceptance. Neither prefill median reached vLLM.
+Raw results: `verify-values-2048-ab/`.
