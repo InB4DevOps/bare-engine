@@ -253,3 +253,11 @@ to save 27/81 ms in an initial 8k/16k pair. Three alternating pairs did not
 reproduce the gain: median prefill was 3.228 → 3.241 s and 6.882 → 6.881 s,
 with only one faster candidate run per length. All IDs and counters matched.
 Reverted in `18c1628`. Raw results: `down-group4-ab/`, `down-group4-confirm/`.
+
+Two additional independent NVFP4 trials against `96d7d15` regressed prefill
+in one pair at each length. All output IDs and 223/223 counters matched.
+
+| Candidate | 8k prefill, s | 16k prefill, s | Revert |
+|---|---:|---:|---|
+| `93951c5`, visit gate/up tiles in 512-channel groups | 3.217 → 3.236 | 6.885 → 6.971 | `d01af69` |
+| `5842f0c`, consume weight fragments across rows before advancing K | 3.225 → 3.271 | 7.083 → 7.105 | `e66531f` |
