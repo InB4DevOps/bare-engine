@@ -165,6 +165,7 @@ pub struct Qwen35Kernels {
     attend: CUfunction,
     flash: CUfunction,
     flash_verify: CUfunction,
+    flash_verify_long: CUfunction,
     flash_pack: CUfunction,
     flash_packed: CUfunction,
     flash_packed_merge: CUfunction,
@@ -370,6 +371,7 @@ impl Qwen35Kernels {
             attend: get("qwen35_attend")?,
             flash: get("qwen35_flash")?,
             flash_verify: get("qwen35_flash_verify")?,
+            flash_verify_long: get("qwen35_flash_verify_long")?,
             flash_pack: get("qwen35_flash_pack")?,
             flash_packed: get("qwen35_flash_packed")?,
             flash_packed_merge: get("qwen35_flash_packed_merge")?,
@@ -1259,13 +1261,18 @@ impl Qwen35Kernels {
                 }
                 return Ok(());
             }
-            let (kernel, tiles) = if rows <= 8 {
-                (self.flash_verify, ((u64::from(position) * 6 % 16 + u64::from(rows) * 6).div_ceil(16)) as u32)
+            let (kernel, tiles, threads) = if rows <= 8 {
+                let tiles = ((u64::from(position) * 6 % 16 + u64::from(rows) * 6).div_ceil(16)) as u32;
+                if position >= 32 * 1024 {
+                    (self.flash_verify_long, tiles, 256)
+                } else {
+                    (self.flash_verify, tiles, 128)
+                }
             } else {
-                (self.flash, tiles)
+                (self.flash, tiles, 128)
             };
             launch(
-                kernel, (tiles, 16), 128, stream,
+                kernel, (tiles, 16), threads, stream,
                 args![out, kc, vc, k_scale, position, rows, scratch],
             )?;
             launch(
