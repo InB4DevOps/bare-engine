@@ -267,3 +267,12 @@ in one pair at each length. All output IDs and 223/223 counters matched.
 With the four-block launch bounds, the compiler used 128 registers and a
 200-byte stack frame for each projection kernel, versus 164–167 registers
 and no stack frame in the retained kernels.
+
+`370963e` split the down-projection tile across two four-warp row groups,
+reducing register use from 164 to 114 without a stack frame. Three-pair
+prefill medians were 3.326 → 3.242 s and 6.914 → 6.902 s; two 8k baseline
+runs also had depressed decode rates (65.64 and 66.72 tok/s). The direct
+kernel check matched every BF16 word, but the improvement was shape-specific:
+0.720 → 0.587 ms at 512 rows, **2.061 → 2.203 ms at the actual 2,048-row
+prompt shape**. Did not integrate; reverted in `c215d50`. Raw results:
+`down-row-warps-confirm/`, `down-rows-probe.cu`.
