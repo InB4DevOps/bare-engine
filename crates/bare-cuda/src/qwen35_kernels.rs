@@ -128,6 +128,7 @@ pub struct Qwen35Kernels {
     prepare_qkv: CUfunction,
     attend: CUfunction,
     attend_grouped: CUfunction,
+    attend_wide: CUfunction,
     merge_gate: CUfunction,
     delta_conv: CUfunction,
     delta_prepare: CUfunction,
@@ -215,6 +216,7 @@ impl Qwen35Kernels {
             prepare_qkv: get("qwen35_prepare_qkv")?,
             attend: get("qwen35_attend")?,
             attend_grouped: get("qwen35_attend_grouped")?,
+            attend_wide: get("qwen35_attend_wide")?,
             merge_gate: get("qwen35_merge_gate")?,
             delta_conv: get("qwen35_delta_conv")?,
             delta_prepare: get("qwen35_delta_prepare")?,
@@ -941,7 +943,15 @@ impl Qwen35Kernels {
                 rope_theta, kc, vc, out
             ],
         )?;
-        if position >= 256 && rows >= 4 {
+        if position >= 256 && rows <= 16 {
+            launch(
+                self.attend_wide,
+                (rows, 24 * splits),
+                512,
+                stream,
+                args![out, kc, vc, k_scale, position, scratch],
+            )?;
+        } else if position >= 256 {
             launch(
                 self.attend_grouped,
                 (rows, 8 * splits),
