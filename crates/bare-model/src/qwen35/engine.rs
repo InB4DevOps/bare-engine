@@ -800,12 +800,6 @@ impl<'a> Chunk<'a> {
             INTERMEDIATE,
             up,
         )?;
-        if self.rows >= 64 && matches!(down, ProjectionWeights::Fp8 { .. }) {
-            unsafe {
-                self.e.kernels.swiglu_fp8(&self.e.stream, self.rows, gate, up, self.scratch)?;
-            }
-            return self.project(None, &w.down, INTERMEDIATE, HIDDEN, self.branch);
-        }
         unsafe {
             self.e
                 .kernels

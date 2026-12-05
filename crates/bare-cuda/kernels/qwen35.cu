@@ -1585,40 +1585,6 @@ extern "C" __global__ void qwen35_swiglu(__nv_bfloat16 *gate, const __nv_bfloat1
     if (i < n) gate[i] = swiglu_product(gate[i], up[i]);
 }
 
-// FP8 down projection consumes only the quantized product and one scale
-// per row. Preserve both SwiGLU BF16 rounding points before reducing.
-extern "C" __global__ void qwen35_swiglu_fp8(const __nv_bfloat162 *gate, const __nv_bfloat162 *up,
-                                            __nv_fp8x2_storage_t *out, float *scales) {
-    constexpr int width = 17408, threads = 512, stripes = width / (2 * threads);
-    const size_t base = size_t(blockIdx.x) * (width / 2) + threadIdx.x;
-    __nv_bfloat162 product[stripes];
-    float peak = 0.f;
-#pragma unroll
-    for (int i = 0; i < stripes; ++i) {
-        size_t index = base + i * threads;
-        auto g = gate[index], u = up[index];
-        product[i] = __halves2bfloat162(swiglu_product(g.x, u.x), swiglu_product(g.y, u.y));
-        float2 p = __bfloat1622float2(product[i]);
-        peak = fmaxf(peak, fmaxf(fabsf(p.x), fabsf(p.y)));
-    }
-    for (int d = 16; d; d >>= 1)
-        peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
-    __shared__ float maxima[threads / 32];
-    if (!(threadIdx.x % 32)) maxima[threadIdx.x / 32] = peak;
-    __syncthreads();
-    float row_max = 0.f;
-#pragma unroll
-    for (int i = 0; i < threads / 32; ++i) row_max = fmaxf(row_max, maxima[i]);
-    float scale = fmaxf(row_max / 448.f, 1.f / (448.f * 512.f));
-    if (!threadIdx.x) scales[blockIdx.x] = scale;
-#pragma unroll
-    for (int i = 0; i < stripes; ++i) {
-        float2 p = __bfloat1622float2(product[i]);
-        out[base + i * threads] = __nv_cvt_float2_to_fp8x2(make_float2(p.x / scale, p.y / scale),
-                                                            __NV_SATFINITE, __NV_E4M3);
-    }
-}
-
 // Two unquantized 48x5120 projections feed each recurrence. Use the same
 // ordered FP32 dot for every token irrespective of its surrounding chunk.
 extern "C" __global__ void qwen35_delta_ab(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
