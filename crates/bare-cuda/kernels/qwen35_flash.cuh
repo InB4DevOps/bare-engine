@@ -124,7 +124,7 @@ __device__ __forceinline__ void flash_body(
     const float scale_log2 = scale * 1.4426950408889634f;
     float maxima[2] = {-INFINITY, -INFINITY}, denom[2] = {}, output[channels][4] = {};
     __shared__ uint4 sk[32][32], sv[32][32];
-    __shared__ float4 score_tile[SharedScores ? 4 : 1][32];
+    __shared__ float4 score_tile[SharedScores && Packed ? 16 : SharedScores ? 4 : 1][32];
     for (size_t start = split * span; start < end; start += 32) {
 #pragma unroll
         for (int i = t; !Packed && i < 32 * 32; i += block_threads) {
@@ -137,7 +137,33 @@ __device__ __forceinline__ void flash_body(
         }
         if constexpr (!Packed) __syncthreads();
         float scores[4][4] = {};
-        if constexpr (SharedScores) {
+        if constexpr (SharedScores && Packed) {
+            // Ping-pong the score exchange so peers may finish the preceding
+            // stripe while this warp computes its two key fragments.
+            const int bank = ((start / 32) % 2) * 8 + (warp / 2) * 4;
+#pragma unroll
+            for (int d = 0; d < 16; ++d) {
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    int n = (warp % 2) * 2 + half;
+                    size_t off = ((start / 16 + n / 2) * 16 + d) * 32 + lane;
+                    uint4 v = reinterpret_cast<const uint4*>(keys)[off];
+                    flash_mma(scores[half], q[d][0], q[d][1], q[d][2], q[d][3],
+                              half ? make_uint2(v.z,v.w) : make_uint2(v.x,v.y));
+                }
+            }
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const auto& s = scores[half];
+                score_tile[bank + (warp % 2) * 2 + half][lane] = make_float4(s[0],s[1],s[2],s[3]);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const float4 s = score_tile[bank+n][lane];
+                scores[n][0]=s.x; scores[n][1]=s.y; scores[n][2]=s.z; scores[n][3]=s.w;
+            }
+        } else if constexpr (SharedScores) {
             if (warp < 4) {
                 float local[4] = {};
 #pragma unroll
@@ -260,6 +286,12 @@ extern "C" __global__ void qwen35_flash_packed_long(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
     uint32_t position, uint32_t rows, float* partials, uint32_t kv) {
     flash_body<true, 2>(query, keys, values, k_scale, position, rows, partials, kv);
+}
+
+extern "C" __global__ void qwen35_flash_packed_64k(
+    const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
+    uint32_t position, uint32_t rows, float* partials, uint32_t kv) {
+    flash_body<true, 2, true>(query, keys, values, k_scale, position, rows, partials, kv);
 }
 
 // For small query batches, spend four warps on the value channels of a

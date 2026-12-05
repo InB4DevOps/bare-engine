@@ -170,6 +170,7 @@ pub struct Qwen35Kernels {
     flash_pack: CUfunction,
     flash_packed: CUfunction,
     flash_packed_long: CUfunction,
+    flash_packed_64k: CUfunction,
     flash_packed_merge: CUfunction,
     merge_gate: CUfunction,
     delta_conv: CUfunction,
@@ -378,6 +379,7 @@ impl Qwen35Kernels {
             flash_pack: get("qwen35_flash_pack")?,
             flash_packed: get("qwen35_flash_packed")?,
             flash_packed_long: get("qwen35_flash_packed_long")?,
+            flash_packed_64k: get("qwen35_flash_packed_64k")?,
             flash_packed_merge: get("qwen35_flash_packed_merge")?,
             merge_gate: get("qwen35_merge_gate")?,
             delta_conv: get("qwen35_delta_conv")?,
@@ -1253,7 +1255,8 @@ impl Qwen35Kernels {
             let available = Self::attention_scratch_bytes(rows) as u64;
             if rows >= 64 && 16 + 2 * plane <= 3 * (available / 4) {
                 let (kernel, tiles) = if position >= 16 * 1024 {
-                    (self.flash_packed_long, ((u64::from(position) * 6 % 32 + u64::from(rows) * 6).div_ceil(32)) as u32)
+                    let kernel = if position >= 32 * 1024 { self.flash_packed_64k } else { self.flash_packed_long };
+                    (kernel, ((u64::from(position) * 6 % 32 + u64::from(rows) * 6).div_ceil(32)) as u32)
                 } else {
                     (self.flash_packed, tiles)
                 };
