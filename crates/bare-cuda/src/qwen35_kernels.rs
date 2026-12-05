@@ -1246,7 +1246,7 @@ impl Qwen35Kernels {
             let plane = padded * 256 * 2;
             let available = Self::attention_scratch_bytes(rows) as u64;
             if rows >= 64 && 16 + 2 * plane <= 3 * (available / 4) {
-                let tiles = ((u64::from(position) * 6 % 32 + u64::from(rows) * 6).div_ceil(32)) as u32;
+                let tiles = ((u64::from(position) * 6 % 16 + u64::from(rows) * 6).div_ceil(16)) as u32;
                 let pk = (scratch + available / 4).next_multiple_of(16);
                 let pv = pk + plane;
                 for kv in 0..4u32 {
