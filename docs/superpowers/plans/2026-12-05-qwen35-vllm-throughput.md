@@ -165,3 +165,17 @@ checkpoint parity tests passed on `871bc7e`.
 The isolated quantizer timing did not fully carry over to `47fab08`: in
 one pair, `871bc7e` measured 3.314 → 3.325 s at 8k and 7.097 → 7.082 s
 at 16k. Raw results: `integrated-871bc7e-ab/`.
+
+Three alternating pairs repeated that comparison with batched embeddings and
+paired gate channels. The single-pass quantizer won 3/3 prefill pairs at 8k
+but lost 2/3 at 16k, with a larger 16k median regression. Reverted as
+`fbfcea7`; the retained crate sources match the measured `32c5809` binary.
+
+| Prompt | Retained prefill median (range), s | Single-pass prefill median, s | Retained decode median (range), tok/s |
+|---:|---|---:|---|
+| 8,192 | 3.267 (3.263–3.269) | 3.257 | 68.19 (68.16–68.22) |
+| 16,384 | 6.967 (6.955–7.024) | 7.011 | 65.20 (65.17–65.26) |
+
+Both binaries matched 256 IDs and 223/223 counters on every run. The retained
+medians are 0.313 s and 0.542 s above the prefill targets. `quant-recheck-ab/`
+contains the retained build as `before` and `cc55dae` as `after`.
