@@ -101,3 +101,27 @@
 - [ ] Run `flock /tmp/bare-gpu.lock cargo test --workspace --locked` and `cargo clippy --workspace --all-targets --locked -- -D warnings`. Smoke-test actual CLI commands, local multi-turn chat and both serving protocols. Lock the server or benchmark process for its entire lifetime.
 - [ ] Benchmark single-stream 8K with fixed input IDs, prefix reuse and speculation disabled. Record time to first token, prefill/decode tok/s, host memory, context achieved, revision and flags on 128 GB and under `--max-mem-gb 64`; label a capped run as such. Match the Basalt GB10 workload at `cea5baa9`; label 93.45 tok/s as speculative, not a plain-decode target.
 - [ ] Publish recipe/README support only with verified same-weight quality and actual GB10 results. Commit integration and verified recipe; otherwise report exactly which validation remains open.
+
+## GB10 baseline measurements
+
+Single request, greedy decoding, no drafter or prefix reuse. The host had 121.7 GiB of physical unified memory, driver 580.178.04 and CUDA toolkit 13.0.88. Both memory profiles ran on that same host. The 64 GiB result is a BARE memory-budget cap, not a second machine.
+
+| `--max-mem-gb` | Prompt / generated tokens | Load | Prefill | Decode | Max process RSS | Output hash |
+|---:|---:|---:|---:|---:|---:|---|
+| 64 | 8192 / 128 | 10.48 s | 515.52 s (15.9 tok/s) | 14.03 tok/s | 21.51 GiB | `fcc25c5cc2b5c325` |
+| 128 | 8192 / 128 | 52.04 s | 508.59 s (16.1 tok/s) | 14.19 tok/s | 21.50 GiB | `fcc25c5cc2b5c325` |
+
+Process RSS is from `/usr/bin/time -v`; it does not measure total CUDA plus CPU allocations. The model binds 44,250,802,716 bytes of text weights including the mapped PLE table. The engine is tokenwise in both prefill and decode. The automatic 32,768-token allocation target is not a measured generation length.
+
+Reproduce the prompt and workload (`b10d895` CLI, `e7dc99e` native forward):
+
+```bash
+prompt=$(python3 -c 'print(" History"*8187 + " The capital of France is", end="")')
+flock /tmp/bare-gpu.lock /usr/bin/time -v target/release/bare bench \
+  RadixArk/Qwen4-35B-A3B-NVFP4 --prompt "$prompt" \
+  --tokens 128 --max-seq-len 8848 --max-mem-gb 64
+```
+
+The prompt is synthetic and fixed for repeatability. Basalt's published 93.45 tok/s uses its converted pack and DFlash2, so it is not a direct plain-decode comparison. The non-speculative, same-weight SGLang baseline is in `crates/bare-model/tests/fixtures/qwen4/sglang-gb10.json`, with the exact launch flags and per-token predictions.
+
+On this host, three device tests passed (scaled expert dot product, recurrent state update, and selected KV rows). On the full checkpoint, reset plus split prefill/decode reproduced every final logit from whole-prompt prefill. Local chat, raw completion, OpenAI and Anthropic streaming, and an unrelated completion after client disconnect also passed.
