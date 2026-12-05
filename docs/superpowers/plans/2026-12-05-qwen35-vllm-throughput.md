@@ -214,3 +214,14 @@ One matched pair per length and variant; every run matched the 256 IDs and
 incremental appends starting at a nonzero position; the anchor, entire draft
 path and candidate lists agree across an unaligned sliding-window boundary.
 Raw results: `draft-ctx-window-ab/`, `visible-draft-taps-ab/`, `tiled-4096-ab/`.
+
+Three alternating pairs confirmed `96d7d15` improved prefill in all six
+comparisons against `fbfcea7`:
+
+| Prompt | Before → after median prefill (candidate range), s | Candidate median decode (range), tok/s | Remaining prefill gap, s |
+|---:|---|---|---:|
+| 8,192 | 3.280 → 3.227 (3.209–3.231) | 67.86 (67.67–67.96) | 0.273 |
+| 16,384 | 7.036 → 6.944 (6.902–6.953) | 65.13 (65.11–65.16) | 0.519 |
+
+Both decode targets cleared on every candidate run. Both binaries matched
+all IDs and 223/223 counters throughout. Raw results: `window-confirmation-ab/`.
