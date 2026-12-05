@@ -130,6 +130,7 @@ pub struct Qwen35Kernels {
     attend: CUfunction,
     merge_gate: CUfunction,
     delta_conv: CUfunction,
+    delta_conv_prefill: CUfunction,
     delta_prepare: CUfunction,
     delta_recur: CUfunction,
     delta_norm: CUfunction,
@@ -217,6 +218,7 @@ impl Qwen35Kernels {
             attend: get("qwen35_attend")?,
             merge_gate: get("qwen35_merge_gate")?,
             delta_conv: get("qwen35_delta_conv")?,
+            delta_conv_prefill: get("qwen35_delta_conv_prefill")?,
             delta_prepare: get("qwen35_delta_prepare")?,
             delta_recur: get("qwen35_delta_recur")?,
             delta_norm: get("qwen35_delta_norm")?,
@@ -793,7 +795,13 @@ impl Qwen35Kernels {
         let (second_matrix, third_matrix) = (second.matrix, third.matrix);
         let qk = scratch + u64::from(rows) * 10240 * 2;
         let gates = qk + u64::from(rows) * 4096 * 4;
-        launch(
+        if (64..=65535 * 8).contains(&rows) && first_history == 0 && second_history == 0 && third_history == 0 {
+            launch(self.delta_conv_prefill, (10240 / 128, rows.div_ceil(8)), 128,
+                   stream, args![qkv, conv, history, rows, scratch])?;
+            crate::copy_device_async(history, qkv + u64::from(rows - 3) * 10240 * 2,
+                                     3 * 10240 * 2, stream)?;
+        } else {
+            launch(
             self.delta_conv,
             (10240 / 128, 1),
             128,
@@ -808,7 +816,8 @@ impl Qwen35Kernels {
                 second_history,
                 third_history
             ],
-        )?;
+            )?;
+        }
         launch(
             self.delta_prepare,
             (rows, 16),

@@ -851,6 +851,31 @@ extern "C" __global__ void qwen35_delta_conv(
     history[c] = x0; history[conv_width+c] = x1; history[2*conv_width+c] = x2;
 }
 
+// For long chunks each CTA can start its own token stripe directly from the
+// previous three input rows. The caller commits the final three rows only
+// after every CTA has finished reading the incoming history.
+extern "C" __global__ void qwen35_delta_conv_prefill(
+    const __nv_bfloat16 *qkv, const __nv_bfloat16 *weight, const __nv_bfloat16 *history,
+    uint32_t rows, __nv_bfloat16 *filtered) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr int stripe = 8;
+    const size_t start = size_t(blockIdx.y) * stripe;
+    const __nv_bfloat16 *prev = (start ? qkv + (start - 3) * conv_width : history) + c;
+    __nv_bfloat16 x0 = prev[0], x1 = prev[conv_width], x2 = prev[2 * conv_width];
+    const auto *w = weight + 4 * c;
+#pragma unroll
+    for (int i = 0; i < stripe; ++i) {
+        const size_t t = start + i;
+        if (t >= rows) break;
+        const size_t index = t * conv_width + c;
+        const auto x3 = qkv[index];
+        const float sum = float(__hmul(x0, w[0])) + float(__hmul(x1, w[1]))
+                        + float(__hmul(x2, w[2])) + float(__hmul(x3, w[3]));
+        filtered[index] = __float2bfloat16_rn(delta_div(sum, 1.f + __expf(-sum)));
+        x0 = x1; x1 = x2; x2 = x3;
+    }
+}
+
 extern "C" __global__ void qwen35_delta_prepare(
     const __nv_bfloat16* filtered, const __nv_bfloat16* a, const __nv_bfloat16* b,
     const __nv_bfloat16* a_log, const __nv_bfloat16* dt_bias, float4* qk, float2* gates
