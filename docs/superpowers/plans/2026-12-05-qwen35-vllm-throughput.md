@@ -236,3 +236,12 @@ Two attention variants were rejected against that baseline:
   prefill regressed 3.227 → 3.244 s and 6.905 → 7.030 s in one pair per length;
   16k decode fell from 64.99 to 64.55 tok/s. All IDs and counters matched.
   Reverted in `ee4c586`. Raw results: `causal-boundary-ab/`.
+
+Reducing the recurrent loop unroll factor from eight to two (`8ff95f4`)
+preserved all 3,145,728 recurrent outputs and 786,432 state elements across
+mixed chunks. One pair against `96d7d15` measured 3.229 → 3.214 s at 8k
+and 6.882 → 6.931 s at 16k. Reverted in `aacebc3`.
+
+The retained sliding-window build with its regression test (`729dd44`)
+passed workspace Clippy with warnings denied, all seven DFlash tests, and
+all six pinned Qwen parity tests. Logs: `window-{clippy,flash,parity}.log`.
