@@ -27,8 +27,15 @@ Paired runner and results: `/tmp/opencode/nvfp4-8k-next.h0i2W6/`.
 | `3aef0e9`, device argmax on unpadded vocabulary | 8k 61.20 → 62.20 tok/s, 16k 56.87 → 58.20 | Retain |
 | `eaf847b`, double-buffered FP8 prefill | 8k FP8 kernel time 6.460 → 1.452 s | Retain |
 | `062464e`, triple-buffered FP8 prefill | 8k FP8 kernel time 1.452 → 1.295 s; exact BF16/F32 probe across seven shapes | Retain |
+| `b07709a`, 64-row NVFP4 tiles | 3 pairs: gate/up and down together 4.540 → 1.417 s at 8k; total prefill 16.550 → 13.480 s / 40.536 → 34.356 s | Retain |
+| `d87c1d2`, graph replay for eight verifier rows | 62.30 → 63.03 tok/s at 8k, 58.32 → 58.99 at 16k | Retain |
+| `9a91697`, eight-row BF16 draft projections | 2 pairs: 62.17 → 64.32 tok/s at 8k, 57.85 → 59.38 at 16k | Retain |
+| `8961527`, `8ed9a19`, FP8 verifier loads and prefill stores | 3 pairs: 8k FP8 prefill 1.295 → 1.109 s; decode 59.77 → 60.31 / 56.19 → 56.80 tok/s | Retain |
+| `5edc51a`, vector NVFP4 quantization | 2 pairs: 7.101 → 7.079 s at 8k, no repeatable 16k gain | Reverted (`598272c`) |
+| `ca874c2`, fused post-attention norm and NVFP4 quantization | 2 pairs: 6.922 → 6.892 s / 19.341 → 19.275 s | Retain |
+| `86211e6`, tiled long attention with FP32 softmax | 2 integrated pairs: 8k 6.882 → 4.391 s; 16k 19.249 → 9.623 s | Retain |
+| `85d6c8a`, `2bba780`, GDN recurrence and gate projections | 1 pair: 7.146 → 6.552 s at 8k, 19.927 → 18.742 s at 16k. Mixed-chunk outputs and final FP32 state bit-identical | Retain |
+| `9fbd6d4`, FP16 value MMA with FP32 softmax | 0.340 s / 1.240 s isolated attention; exact IDs, acceptance and pinned model parity | Integrate for matched measurement |
 
-Remaining independent work: grouped causal attention at long context, tiled
-NVFP4 prompt GEMMs, smaller FP8 decode GEMMs, BF16 draft backbone, and GDN
-prefill kernels. Measure each through generation and remeasure the integrated
-build at both lengths before claiming that any target has been met.
+These rows compare each experiment with its own baseline; their gains cannot
+be added. The target is a single integrated binary meeting all four thresholds.
