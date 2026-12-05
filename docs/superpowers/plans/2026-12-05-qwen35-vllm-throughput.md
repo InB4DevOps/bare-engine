@@ -86,6 +86,7 @@ Raw results: `verify-values-2048-ab/`.
 | `9613046`, pack KV once across the 512-row tiles | `0cafaba` (isolated attention tiles) | 3.489 → 3.588 | 7.538 → 8.114 | Reverted (`4966f34`) |
 | `8f6df38`, normalize recurrent Q/K during causal convolution | `f9d52c8` | 3.433 → 3.427 | 7.378 → 7.422 | Reverted (`4e34e8a`) |
 | `d110ddf`, fill final-layer KV for all rows, evaluate only the last needed output | `f9d52c8` | 3.440 → 3.369 | 7.330 → 7.217 | Retain (`4524319`) |
+| `0cdc341`, reduce attention query tiles from 512 to 256 rows | `f9d52c8` | 3.451 → 3.482 | 7.343 → 7.494 | Reverted (`4205527`) |
 
 One matched pair per length and candidate. The integrated `f9d52c8` binary
 decoded at 67.83 and 65.05 tok/s. All runs preserved 256 IDs and 223/223
@@ -96,3 +97,12 @@ Final-layer pruning decoded at 68.02 / 65.11 tok/s, matching all IDs and
 the cache-only and last-row paths: its entire prompt logits vector and the
 logits after a continuation token matched the ordinary all-row path exactly
 (`82d2662`). Raw timings: `final-prompt-row-ab/`.
+
+On the earlier isolated `7b4af8c` baseline, staging FP8 activations with
+a tensor map and weights with a contiguous bulk copy reduced three-pair
+median prefill from 6.908 to 6.841 s at 8k and 19.337 to 19.245 s at 16k.
+All six candidate runs matched 256 IDs and 223/223 draft acceptance.
+The [FP8 measurement summary](/tmp/opencode/fp8-2048.J2Felb/summary.txt)
+also breaks out GPU time across the seven projection shapes. The integrated
+commits are `2f91f3b`, `ec7289c` and `47fab08`; the isolated times above do
+not include the subsequent attention or final-layer improvements.
