@@ -746,7 +746,10 @@ extern "C" __global__ void qwen35_attend_single(
                           blockIdx.y / 4, blockIdx.y % 4, 4, partials);
 }
 
-extern "C" __global__ void qwen35_merge_gate(
+#include "qwen35_flash.cuh"
+
+template <bool ScaleAfter>
+__device__ __forceinline__ void merge_gate(
     const float* partials, uint32_t splits, const __nv_bfloat16* v_scale,
     const __nv_bfloat16* q_gate, __nv_bfloat16* out
 ) {
@@ -760,10 +763,24 @@ extern "C" __global__ void qwen35_merge_gate(
         num += part[threadIdx.x] * f;
         denom += part[257] * f;
     }
-    __nv_bfloat16 attention = __float2bfloat16_rn(num * (__frcp_rn(denom) * float(*v_scale)));
+    __nv_bfloat16 attention;
+    if constexpr (ScaleAfter)
+        attention = __hmul(__float2bfloat16_rn(num * __frcp_rn(denom)), *v_scale);
+    else
+        attention = __float2bfloat16_rn(num * (__frcp_rn(denom) * float(*v_scale)));
     float gate = float(q_gate[head * 512 + 256 + threadIdx.x]);
     __nv_bfloat16 sigmoid = __float2bfloat16_rn(1.f / (1.f + expf(-gate)));
     out[head * 256 + threadIdx.x] = __hmul(attention, sigmoid);
+}
+
+extern "C" __global__ void qwen35_merge_gate(const float* partials, uint32_t splits,
+    const __nv_bfloat16* v_scale, const __nv_bfloat16* q_gate, __nv_bfloat16* out) {
+    merge_gate<false>(partials, splits, v_scale, q_gate, out);
+}
+
+extern "C" __global__ void qwen35_flash_merge(const float* partials, uint32_t splits,
+    const __nv_bfloat16* v_scale, const __nv_bfloat16* q_gate, __nv_bfloat16* out) {
+    merge_gate<true>(partials, splits, v_scale, q_gate, out);
 }
 
 // Qwen3.5 GDN uses contiguous [Q|K|V] and grouped (not interleaved)

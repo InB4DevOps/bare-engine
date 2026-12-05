@@ -127,8 +127,8 @@ pub struct Qwen35Kernels {
     quant_nvfp4: CUfunction,
     prepare_qkv: CUfunction,
     attend: CUfunction,
-    attend_grouped: CUfunction,
-    attend_single: CUfunction,
+    flash: CUfunction,
+    flash_merge: CUfunction,
     merge_gate: CUfunction,
     delta_conv: CUfunction,
     delta_prepare: CUfunction,
@@ -215,8 +215,8 @@ impl Qwen35Kernels {
             quant_nvfp4: get("qwen35_quant_nvfp4")?,
             prepare_qkv: get("qwen35_prepare_qkv")?,
             attend: get("qwen35_attend")?,
-            attend_grouped: get("qwen35_attend_grouped")?,
-            attend_single: get("qwen35_attend_single")?,
+            flash: get("qwen35_flash")?,
+            flash_merge: get("qwen35_flash_merge")?,
             merge_gate: get("qwen35_merge_gate")?,
             delta_conv: get("qwen35_delta_conv")?,
             delta_prepare: get("qwen35_delta_prepare")?,
@@ -943,37 +943,38 @@ impl Qwen35Kernels {
                 rope_theta, kc, vc, out
             ],
         )?;
-        if position >= 256 && rows == 1 {
-            launch(
-                self.attend_single,
-                (1, 24 * splits),
-                512,
-                stream,
-                args![out, kc, vc, k_scale, position, scratch],
-            )?;
-        } else if position >= 256 && rows >= 4 {
-            launch(
-                self.attend_grouped,
-                (rows, 8 * splits),
-                256,
-                stream,
-                args![out, kc, vc, k_scale, position, scratch],
-            )?;
-        } else {
+        let short = 256u32.saturating_sub(position).min(rows);
+        if short != 0 {
             launch(
                 self.attend,
-                (rows, 24 * splits),
+                (short, 24 * splits),
                 256,
                 stream,
                 args![out, kc, vc, k_scale, v_scale, position, splits, scratch],
             )?;
+            launch(
+                self.merge_gate,
+                (short, 24),
+                256,
+                stream,
+                args![scratch, splits, v_scale, q_gate, out],
+            )?;
         }
-        launch(
-            self.merge_gate,
-            (rows, 24),
-            256,
-            stream,
-            args![scratch, splits, v_scale, q_gate, out],
-        )
+        let rows = rows - short;
+        if rows != 0 {
+            let position = position + short;
+            let out = out + u64::from(short) * 24 * 256 * 2;
+            let q_gate = q_gate + u64::from(short) * 24 * 512 * 2;
+            let tiles = ((u64::from(position) * 6 % 64 + u64::from(rows) * 6).div_ceil(64)) as u32;
+            launch(
+                self.flash, (tiles, 16), 128, stream,
+                args![out, kc, vc, k_scale, position, rows, scratch],
+            )?;
+            launch(
+                self.flash_merge, (rows, 24), 256, stream,
+                args![scratch, splits, v_scale, q_gate, out],
+            )?;
+        }
+        Ok(())
     }
 }
