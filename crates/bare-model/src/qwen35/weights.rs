@@ -294,7 +294,7 @@ fn fused_gate_up_matches_separate_projections() {
             kernels
                 .try_nvfp4_gate_up(
                     &stream,
-                    x.as_device_ptr(),
+                    bare_cuda::qwen35_kernels::GateUpInput::Normalized(x.as_device_ptr()),
                     g,
                     u,
                     reuse,

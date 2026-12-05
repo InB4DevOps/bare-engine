@@ -1240,9 +1240,11 @@ extern "C" __global__ void qwen35_hidden_norm(__nv_bfloat16 *residual, const __n
     }
 }
 
-extern "C" __global__ void qwen35_hidden_norm_vector(__nv_bfloat16 *residual, const __nv_bfloat16 *branch,
+template<bool Quantize>
+__device__ void hidden_norm_vector(__nv_bfloat16 *residual, const __nv_bfloat16 *branch,
                                                      const __nv_bfloat16 *weight, float eps,
-                                                     __nv_bfloat16 *out) {
+                                                     __nv_bfloat16 *out, uint16_t *q = nullptr,
+                                                     uint8_t *scales = nullptr, const float *global = nullptr) {
     constexpr int width = 5120;
     size_t base = row_offset(blockIdx.x, width);
     // The pinned FP32 mean sums four independent strided vectors, then
@@ -1309,10 +1311,40 @@ extern "C" __global__ void qwen35_hidden_norm_vector(__nv_bfloat16 *residual, co
             return make_uint2(unsigned(a[0]) | (unsigned(a[1]) << 16),
                               unsigned(a[2]) | (unsigned(a[3]) << 16));
         };
-        *reinterpret_cast<uint2 *>(out + base + col) = packed(yy);
+        if constexpr (Quantize) {
+            float vals[4], peak = 0.f;
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                vals[v] = float(__ushort_as_bfloat16(yy[v]));
+                peak = fmaxf(peak, fabsf(vals[v]));
+            }
+            // Four consecutive lanes cover the same E2M1 scale group as
+            // qwen35_quant_nvfp4. The BF16 rounding above is intentional.
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 1));
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 2));
+            const float divisor = *global;
+            __nv_fp8_e4m3 sf(divisor * (peak * reciprocal_ftz(6.f)));
+            if (!(t & 3)) scales[(base + col) / 16] = sf.__x;
+            const float mul = sf.__x ? reciprocal_ftz(float(sf) * reciprocal_ftz(divisor)) : 0.f;
+            uint16_t lo = __nv_cvt_float2_to_fp4x2(make_float2(vals[0] * mul, vals[1] * mul), __NV_E2M1, cudaRoundNearest);
+            uint16_t hi = __nv_cvt_float2_to_fp4x2(make_float2(vals[2] * mul, vals[3] * mul), __NV_E2M1, cudaRoundNearest);
+            q[(base + col) / 4] = lo | (hi << 8);
+        } else {
+            *reinterpret_cast<uint2 *>(out + base + col) = packed(yy);
+        }
         if (branch)
             *reinterpret_cast<uint2 *>(residual + base + col) = packed(rr);
     }
+}
+
+extern "C" __global__ void qwen35_hidden_norm_vector(__nv_bfloat16 *residual, const __nv_bfloat16 *branch,
+    const __nv_bfloat16 *weight, float eps, __nv_bfloat16 *out) {
+    hidden_norm_vector<false>(residual, branch, weight, eps, out);
+}
+
+extern "C" __global__ void qwen35_hidden_norm_nvfp4(__nv_bfloat16 *residual, const __nv_bfloat16 *branch,
+    const __nv_bfloat16 *weight, float eps, uint16_t *q, uint8_t *scales, const float *divisor) {
+    hidden_norm_vector<true>(residual, branch, weight, eps, nullptr, q, scales, divisor);
 }
 
 extern "C" __global__ void qwen35_swiglu(__nv_bfloat16 *gate, const __nv_bfloat16 *up, unsigned n) {

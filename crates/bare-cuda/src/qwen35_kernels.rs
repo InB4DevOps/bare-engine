@@ -112,6 +112,12 @@ pub struct DeltaState {
     pub history: u64,
 }
 
+/// Either an already normalized MLP input, or the inputs to its residual add/RMS norm.
+pub enum GateUpInput {
+    Normalized(u64),
+    PostAttention { residual: u64, branch: u64, weight: u64, eps: f32 },
+}
+
 pub struct Qwen35Kernels {
     capture_feature: CUfunction,
     _module: CudaModule,
@@ -141,6 +147,7 @@ pub struct Qwen35Kernels {
     delta_norm: CUfunction,
     hidden_norm: CUfunction,
     hidden_norm_vector: CUfunction,
+    hidden_norm_nvfp4: CUfunction,
     delta_ab: CUfunction,
     swiglu: CUfunction,
 }
@@ -235,6 +242,7 @@ impl Qwen35Kernels {
             delta_ab: get("qwen35_delta_ab")?,
             hidden_norm: get("qwen35_hidden_norm")?,
             hidden_norm_vector: get("qwen35_hidden_norm_vector")?,
+            hidden_norm_nvfp4: get("qwen35_hidden_norm_nvfp4")?,
             swiglu: get("qwen35_swiglu")?,
             _module: module,
         })
@@ -335,7 +343,10 @@ impl Qwen35Kernels {
 
     /// Try the shared-input NVFP4 MLP. Returns false without launching if ineligible.
     /// # Safety
-    /// Input is BF16 `[rows,5120]`; output is BF16 `[rows,17408]`. For eligible
+    /// Input is BF16 `[rows,5120]`; output is BF16 `[rows,17408]`. Post-attention
+    /// input requires separate residual and branch arrays of that shape and 5120
+    /// BF16 norm weights. A successful launch also updates residual in place.
+    /// For eligible
     /// calls both matrices and scales must use the target gate/up tile layout.
     /// `reuse_input` requires equal positive input divisors, even if stored at
     /// different addresses. Scratch must hold `gate.scratch_bytes(rows,5120)`.
@@ -344,7 +355,7 @@ impl Qwen35Kernels {
     pub unsafe fn try_nvfp4_gate_up(
         &self,
         stream: &CudaStream,
-        x: u64,
+        input: GateUpInput,
         gate: ProjectionWeights,
         up: ProjectionWeights,
         reuse_input: bool,
@@ -382,13 +393,19 @@ impl Qwen35Kernels {
         }
         let k = 5120u32;
         let scales = scratch + u64::from(rows * (k / 2));
-        launch(
-            self.quant_nvfp4,
-            (rows, (k / 16).div_ceil(128)),
-            128,
-            stream,
-            args![x, scratch, scales, k, ig],
-        )?;
+        match input {
+            GateUpInput::Normalized(x) => launch(
+                self.quant_nvfp4, (rows, (k / 16).div_ceil(128)), 128,
+                stream, args![x, scratch, scales, k, ig],
+            )?,
+            GateUpInput::PostAttention { residual, branch, weight, eps } => {
+                if !(residual | branch | weight).is_multiple_of(8) {
+                    return Ok(false);
+                }
+                launch(self.hidden_norm_nvfp4, (rows, 1), 512, stream,
+                       args![residual, branch, weight, eps, scratch, scales, ig])?;
+            }
+        }
         let (kernel, grid) = if rows >= 512 {
             (self.nvfp4_gate_up_prefill, (rows / 64, 17408 / 64))
         } else {

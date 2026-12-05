@@ -503,10 +503,9 @@ impl<'a> Chunk<'a> {
                     self.norm(layer.input_norm, branch)?;
                     self.linear(w, linear, checkpoint)?;
                 }
-                self.norm(layer.post_attention_norm, Some(self.branch))?;
                 match &layer.mlp {
-                    Mlp::Fp8(w) => self.mlp(w),
-                    Mlp::Nvfp4(w) => self.mlp(w),
+                    Mlp::Fp8(w) => self.mlp(w, layer.post_attention_norm),
+                    Mlp::Nvfp4(w) => self.mlp(w, layer.post_attention_norm),
                 }
             };
             if let Some(graphs) = graphs {
@@ -700,12 +699,13 @@ impl<'a> Chunk<'a> {
         }
         self.project(Some(gated), &w.o, Q, HIDDEN, self.branch)
     }
-    fn mlp(&self, w: &Projections<impl DeviceWeights>) -> Result<(), CudaError> {
+    fn mlp(&self, w: &Projections<impl DeviceWeights>, norm: TensorId) -> Result<(), CudaError> {
         let gate = self.operands;
         let fused = unsafe {
             self.e.kernels.try_nvfp4_gate_up(
                 &self.e.stream,
-                self.normed,
+                GateUpInput::PostAttention { residual: self.residual, branch: self.branch,
+                    weight: self.e.ptr(norm), eps: self.e.config.rms_norm_eps },
                 w.gate.device(self.e),
                 w.up.device(self.e),
                 w.reuse_gate_input,
@@ -717,6 +717,7 @@ impl<'a> Chunk<'a> {
         if fused {
             return self.project(Some(gate), &w.down, INTERMEDIATE, HIDDEN, self.branch);
         }
+        self.norm(norm, Some(self.branch))?;
         let up = gate + self.bf16_bytes(INTERMEDIATE);
         self.project(Some(self.normed), &w.gate, HIDDEN, INTERMEDIATE, gate)?;
         self.project(
