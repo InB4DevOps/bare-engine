@@ -389,19 +389,31 @@ mod tests {
     #[test]
     #[ignore = "requires GB10 and pinned Qwen target and DFlash2 checkpoints"]
     fn flash_rejection_preserves_the_next_target_logits() {
-        let mut serial = load(false);
-        let mut spec = load(true);
-        let prompt = [42, 314, 26];
-        let anchor = serial.prefill(&prompt).unwrap();
+        check_rejection_logits(&[42, 314, 26], &[0, 3, 6, 7]);
+    }
+
+    #[test]
+    #[ignore = "requires GB10 and pinned Qwen target and DFlash2 checkpoints"]
+    fn long_flash_rejection_preserves_the_next_target_logits() {
+        let prompt = vec![42; 32 * 1024 + 1];
+        check_rejection_logits(&prompt, &[3]);
+    }
+
+    fn check_rejection_logits(prompt: &[u32], accept_counts: &[usize]) {
+        let capacity = prompt.len() + 16;
+        let mut serial = load_capacity(false, capacity);
+        let anchor = serial.prefill(prompt).unwrap();
         let mut ids = vec![anchor];
         let mut distributions = Vec::new();
         for _ in 0..9 {
             ids.push(serial.decode_step(*ids.last().unwrap()).unwrap());
             distributions.push(serial.logits().to_vec());
         }
-        for accepted in [0, 3, 6, 7] {
+        drop(serial);
+        let mut spec = load_capacity(true, capacity);
+        for &accepted in accept_counts {
             spec.reset_caches().unwrap();
-            assert_eq!(spec.prefill(&prompt).unwrap(), anchor);
+            assert_eq!(spec.prefill(prompt).unwrap(), anchor);
             let mut candidates = ids[..8].to_vec();
             if accepted < 7 {
                 candidates[1 + accepted] = (candidates[1 + accepted] + 1) % 248000;
