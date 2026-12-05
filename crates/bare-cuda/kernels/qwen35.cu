@@ -420,21 +420,52 @@ extern "C" __global__ void qwen35_nvfp4_gate_up(
     else gate_up_tile<false, 2>(aq, as, g, u, gs, us, ig, gg, ug, out);
 }
 
-// Materialize the MMA register order once, before the channel tiles fan out.
-// The original row-major quantized data remains available for scratch reuse.
-extern "C" __global__ void qwen35_nvfp4_pack_prefill(
-    const uint32_t *aq, const uint4 *as, uint4 *packed, uint4 *scales, uint32_t k) {
-    const int lane = threadIdx.x % 32, j = threadIdx.x / 32;
-    const int row = blockIdx.x * 16 + lane / 4, stripe = blockIdx.y;
-    const int word = row * (k / 8) + stripe * 32 + j * 8 + lane % 4;
-    const int second = k; // eight rows of packed 32-bit words
-    const int tile = blockIdx.x * (k / 256) + stripe;
-    packed[tile * 128 + threadIdx.x] = make_uint4(aq[word], aq[word + second], aq[word + 4], aq[word + second + 4]);
-    if (threadIdx.x < 16)
-        scales[tile * 16 + threadIdx.x] = as[(blockIdx.x * 16 + threadIdx.x) * (k / 256) + stripe];
+__device__ __forceinline__ void copy_nvfp4_vector(uint4 *dst, const uint4 *src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src) : "memory");
 }
 
-// Each warp holds a 64-token tile and consumes packed 128-byte input stripes.
+struct Nvfp4Stage {
+    uint4 activ[128][4];
+    uint4 weight[16][32];
+    uint2 activation_scale[128];
+    uint2 weight_scale[128];
+};
+
+template<bool Fused, int K>
+__device__ __forceinline__ void stage_nvfp4_stripe(
+    Nvfp4Stage &stage, int first, int col, int half, const uint4 *aq, const uint4 *w, const uint4 *up,
+    const uint4 *as, const uint4 *ws, const uint4 *us) {
+    const int tile = col / 512 * 512;
+#pragma unroll
+    for (int step = 0; step < 2; ++step) {
+        const int i = step * 256 + threadIdx.x;
+        const int r = i / 4, part = i % 4;
+        copy_nvfp4_vector(&stage.activ[r][part ^ (r % 4)], aq + (first + r) * (K / 32) + half * 4 + part);
+        const int c = i / 32;
+        const int within = col % 512 + (Fused ? c / 2 : c) * 8;
+        const int wi = tile * (K / 32) + half / 2 * 4096 + within * 8 + i % 32 * 2 + half % 2;
+        copy_nvfp4_vector(&stage.weight[c][i % 32], (Fused && c % 2 ? up : w) + wi);
+    }
+    const int row = threadIdx.x % 128;
+    uint2 *dst;
+    const uint2 *src;
+    if (threadIdx.x < 128) {
+        dst = &stage.activation_scale[row];
+        src = reinterpret_cast<const uint2 *>(as) + (first + row) * (K / 128) + half;
+    } else {
+        const int c = row / 8, within = col % 512 + (Fused ? c / 2 : c) * 8 + row % 8;
+        dst = &stage.weight_scale[row];
+        const int si = tile * (K / 256) + half / 2 * 512 + within;
+        src = reinterpret_cast<const uint2 *>((Fused && c % 2 ? us : ws) + si) + half % 2;
+    }
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;"
+                 :: "r"((uint32_t)__cvta_generic_to_shared(dst)), "l"(src) : "memory");
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+// A 512-token chunk fills every tile. A 2x4 warp array shares both
+// operands; the next stripe is copied while the current one is consumed.
 // In the fused kernel adjacent register tiles represent gate/up of the same
 // channels, so they also share the activation fragment and its block scales.
 template<bool Fused>
@@ -443,36 +474,48 @@ __device__ __forceinline__ void nvfp4_prefill_tile(
     const uint4 *up, const uint4 *us, const float *ig, const float *wg,
     const float *ug, __nv_bfloat16 *out) {
     constexpr int k = Fused ? 5120 : 17408, n = Fused ? 17408 : 5120;
-    constexpr int rows = 64, columns = Fused ? 16 : 32;
+    constexpr int rows = 128, columns = Fused ? 16 : 32;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int first = blockIdx.x * rows;
     const int block_col = blockIdx.y * 4 * columns;
-    const int col = block_col + warp * columns;
+    const int col = block_col + warp % 4 * columns;
+    const int first_warp_row = 64 * (warp / 4);
+    __shared__ Nvfp4Stage stages[2];
     float acc[4][4][4] = {};
+    stage_nvfp4_stripe<Fused, k>(stages[0], first, block_col, 0, aq, w, up, as, ws, us);
 #pragma unroll 1
-    for (int stripe = 0; stripe < k / 256; ++stripe) {
-        uint4 b[4][2], sb[4];
+    for (int stripe = 0; stripe < k / 128; ++stripe) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (stripe + 1 < k / 128)
+            stage_nvfp4_stripe<Fused, k>(stages[(stripe + 1) % 2], first, block_col, stripe + 1, aq, w, up, as, ws, us);
+        const auto &stage = stages[stripe % 2];
+        uint4 b[4];
+        uint2 sb[4];
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            const int tile = col / 512 * 512, within = col % 512 + (Fused ? c / 2 : c) * 8;
-            const int wi = tile * (k / 32) + stripe * 4096 + (within * 4 + lane) * 2;
-            const int si = tile * (k / 256) + stripe * 512 + within + lane / 4;
-            load_gate_up_stripe<false>((Fused && c % 2 ? up : w) + wi, b[c]);
-            sb[c] = (Fused && c % 2 ? us : ws)[si];
+            const int fragment = warp % 4 * 4 + c;
+            b[c] = stage.weight[fragment][lane];
+            sb[c] = stage.weight_scale[fragment * 8 + lane / 4];
         }
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
-            const int tile = (first / 16 + r) * (k / 256) + stripe;
-            const uint4 sa = as[tile * 16 + lane / 4 + (lane & 1) * 8];
+            const int sr = first_warp_row + 16 * r + lane / 4 + (lane & 1) * 8;
+            const uint2 sa = stage.activation_scale[sr];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint4 v = aq[tile * 128 + j * 32 + lane];
-                const uint32_t a[4] = {v.x, v.y, v.z, v.w};
+            for (int j = 0; j < 2; ++j) {
+                // Lanes 0..15 supply rows for the first 16 bytes; lanes
+                // 16..31 supply the second half of the same MMA fragment.
+                const int part = (2 * j + lane / 16) ^ (lane % 4);
+                const auto addr = (uint32_t)__cvta_generic_to_shared(&stage.activ[first_warp_row + 16 * r + lane % 16][part]);
+                uint32_t a[4];
+                asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr));
 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
-                    const uint4 pair = b[c][j / 2];
-                    nq_mma_nvfp4(acc[r][c], a, j % 2 ? pair.z : pair.x, j % 2 ? pair.w : pair.y,
-                                 stripe_word(sa, j), stripe_word(sb[c], j));
+                    const uint4 v = b[c];
+                    nq_mma_nvfp4(acc[r][c], a, j ? v.z : v.x, j ? v.w : v.y,
+                                 j ? sa.y : sa.x, j ? sb[c].y : sb[c].x);
                 }
             }
         }
@@ -485,7 +528,7 @@ __device__ __forceinline__ void nvfp4_prefill_tile(
         for (int c = 0; c < columns / 8; ++c) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const int row = first + 16 * r + lane / 4 + (j / 2) * 8;
+                const int row = first + first_warp_row + 16 * r + lane / 4 + (j / 2) * 8;
                 const int channel = col + c * 8 + lane % 4 * 2 + j % 2;
                 __nv_bfloat16 value = __float2bfloat16_rn(acc[r][Fused ? 2 * c : c][j] * alpha);
                 if constexpr (Fused)
@@ -496,14 +539,14 @@ __device__ __forceinline__ void nvfp4_prefill_tile(
     }
 }
 
-extern "C" __global__ __launch_bounds__(128) void qwen35_nvfp4_gate_up_prefill(
+extern "C" __global__ __launch_bounds__(256) void qwen35_nvfp4_gate_up_prefill(
     const uint4 *aq, const uint4 *as, const uint4 *g, const uint4 *u,
     const uint4 *gs, const uint4 *us, const float *ig, const float *gg, const float *ug,
     uint32_t rows, __nv_bfloat16 *out) {
     nvfp4_prefill_tile<true>(aq, as, g, gs, u, us, ig, gg, ug, out);
 }
 
-extern "C" __global__ __launch_bounds__(128) void qwen35_nvfp4_down_prefill(
+extern "C" __global__ __launch_bounds__(256) void qwen35_nvfp4_down_prefill(
     const uint4 *aq, const uint4 *w, const uint4 *as, const uint4 *ws,
     uint32_t rows, uint32_t k, uint32_t n, __nv_bfloat16 *out, int wide,
     const float *ig, const float *wg) {
