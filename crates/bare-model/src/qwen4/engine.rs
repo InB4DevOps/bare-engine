@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use super::attention::{Gdn, Qsa};
-use super::layers::{hyper_read, inject, moe, ple};
-use super::ops::{read_bf16, Ops};
+use super::layers::{hyper_read, inject, moe, moe_batch, ple};
+use super::ops::{read_bf16, Ops, PREFILL_TILE};
 use super::{Qwen4Config, Qwen4MemoryPlan, Qwen4Weights};
 use crate::BareModelEngine;
 use bare_cuda::{CudaContext, CudaDevice};
@@ -61,56 +61,89 @@ impl Qwen4Engine {
         })
     }
 
-    fn advance(&mut self, token: u32, need_logits: bool) -> Result<(), String> {
-        let pos = self.history.len();
-        self.history.push(token);
+    fn advance(&mut self, tokens: &[u32], need_logits: bool) -> Result<(), String> {
+        let start_pos = self.history.len();
+        self.history.extend_from_slice(tokens);
         let embed = self
             .ops
             .weights
             .archive
             .get("model.language_model.embed_tokens.weight")?
             .1;
-        let start = token as usize * 4096;
-        let mut streams = read_bf16(&embed.data[start..start + 4096]).repeat(4);
+        let mut residuals: Vec<_> = tokens
+            .iter()
+            .map(|&id| {
+                let start = id as usize * 4096;
+                read_bf16(&embed.data[start..start + 4096]).repeat(4)
+            })
+            .collect();
         for (i, attention) in self.layers.iter_mut().enumerate() {
             let layer = format!("model.language_model.layers.{i}");
-            if i == 1 {
-                ple(
+            let mut rows = Vec::with_capacity(tokens.len());
+            let mut injections = Vec::with_capacity(tokens.len());
+            for (offset, streams) in residuals.iter_mut().enumerate() {
+                let pos = start_pos + offset;
+                if i == 1 {
+                    ple(
+                        &self.ops,
+                        streams,
+                        &self.history[..=pos],
+                        &mut self.ple_history,
+                    )?;
+                }
+                let (mixed, gates) = hyper_read(
                     &self.ops,
-                    &mut streams,
-                    &self.history,
-                    &mut self.ple_history,
+                    &format!("{layer}.attn_hyper_connection"),
+                    streams,
+                    true,
                 )?;
+                #[cfg(test)]
+                dump(i, "mixed", &mixed)?;
+                let result = match attention {
+                    Attention::Recurrent(gdn) => {
+                        gdn.forward(&self.ops, &format!("{layer}.linear_attn"), &mixed, pos)?
+                    }
+                    Attention::Sparse(qsa) => {
+                        qsa.forward(&self.ops, &format!("{layer}.self_attn"), &mixed, pos)?
+                    }
+                };
+                #[cfg(test)]
+                dump(i, "attention", &result)?;
+                inject(streams, &result, &gates);
+                let (mixed, gates) = hyper_read(
+                    &self.ops,
+                    &format!("{layer}.mlp_hyper_connection"),
+                    streams,
+                    true,
+                )?;
+                #[cfg(test)]
+                dump(i, "ffn_input", &mixed)?;
+                rows.push(mixed);
+                injections.push(gates);
             }
-            let (mixed, gates) = hyper_read(
-                &self.ops,
-                &format!("{layer}.attn_hyper_connection"),
-                &streams,
-                true,
-            )?;
-            let result = match attention {
-                Attention::Recurrent(gdn) => {
-                    gdn.forward(&self.ops, &format!("{layer}.linear_attn"), &mixed, pos)?
-                }
-                Attention::Sparse(qsa) => {
-                    qsa.forward(&self.ops, &format!("{layer}.self_attn"), &mixed, pos)?
-                }
+            let prefix = format!("{layer}.mlp");
+            let outputs = if rows.len() == 1 {
+                moe(&self.ops, &prefix, &rows[0])?
+            } else {
+                moe_batch(&self.ops, &prefix, &rows)?
             };
-            inject(&mut streams, &result, &gates);
-            let (mixed, gates) = hyper_read(
-                &self.ops,
-                &format!("{layer}.mlp_hyper_connection"),
-                &streams,
-                true,
-            )?;
-            let result = moe(&self.ops, &format!("{layer}.mlp"), &mixed)?;
-            inject(&mut streams, &result, &gates);
+            for ((streams, gates), result) in residuals
+                .iter_mut()
+                .zip(injections)
+                .zip(outputs.as_chunks::<2048>().0)
+            {
+                #[cfg(test)]
+                dump(i, "moe", result)?;
+                inject(streams, result, &gates);
+                #[cfg(test)]
+                dump(i, "residual", streams)?;
+            }
         }
         if need_logits {
             let (mixed, _) = hyper_read(
                 &self.ops,
                 "model.language_model.hyper_connection_mixer",
-                &streams,
+                residuals.last().expect("nonempty prefill tile"),
                 false,
             )?;
             self.logits = self.ops.linear("lm_head", &mixed)?;
@@ -120,6 +153,50 @@ impl Qwen4Engine {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+fn dump(layer: usize, stage: &str, values: &[f32]) -> Result<(), String> {
+    use std::io::Write;
+    let Some(dir) = std::env::var_os("Q4_TRACE") else {
+        return Ok(());
+    };
+    let path = std::path::PathBuf::from(dir).join(format!("{layer:02}.{stage}"));
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(super::ops::bytes(values)))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "GB10 math-prompt differential trace"]
+fn q4_diagnostic_math() {
+    let out = std::env::var_os("Q4_TRACE").expect("set Q4_TRACE to an empty trace directory");
+    assert!(std::fs::read_dir(out).unwrap().next().is_none());
+    let p: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/qwen4/prompts.json")).unwrap();
+    let ids: Vec<u32> = serde_json::from_value(p[1]["input_ids"].clone()).unwrap();
+    let d = std::env::var("BARE_QWEN4_DIR").unwrap();
+    let mut engine = Qwen4Engine::load(
+        Path::new(&d),
+        &MemoryGuard::new(Default::default()),
+        Some(64),
+    )
+    .unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        engine
+            .advance(std::slice::from_ref(id), i + 1 == ids.len())
+            .unwrap();
+    }
+    println!("greedy={}", crate::engine::argmax_f32(engine.logits()));
+    println!(
+        "logit(4)={} logit(**)={}",
+        engine.logits()[19],
+        engine.logits()[332]
+    );
 }
 
 impl BareModelEngine for Qwen4Engine {
@@ -165,8 +242,9 @@ impl BareModelEngine for Qwen4Engine {
             return Err("empty, out-of-vocabulary or over-context Qwen4 input".into());
         }
         self.ctx.set_current().map_err(|e| e.to_string())?;
-        for (i, &id) in tokens.iter().enumerate() {
-            if let Err(e) = self.advance(id, i + 1 == tokens.len()) {
+        let mut tiles = tokens.chunks(PREFILL_TILE).peekable();
+        while let Some(tile) = tiles.next() {
+            if let Err(e) = self.advance(tile, tiles.peek().is_none()) {
                 self.reset_caches()?;
                 return Err(e);
             }
@@ -179,4 +257,32 @@ impl BareModelEngine for Qwen4Engine {
     fn logits(&self) -> &[f32] {
         &self.logits
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires GB10 and pinned RadixArk weights"]
+fn tiled_prefill_preserves_tokenwise_logits_and_next_state() {
+    let d = std::env::var("BARE_QWEN4_DIR").unwrap();
+    let mut engine = Qwen4Engine::load(
+        Path::new(&d),
+        &MemoryGuard::new(Default::default()),
+        Some(64),
+    )
+    .unwrap();
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/qwen4/prompts.json")).unwrap();
+    let ids: Vec<u32> = serde_json::from_value(fixture[1]["input_ids"].clone()).unwrap();
+    for (i, &id) in ids.iter().enumerate() {
+        engine.advance(&[id], i + 1 == ids.len()).unwrap();
+    }
+    let prompt_logits = engine.logits().to_vec();
+    engine.advance(&[760], true).unwrap();
+    let expected = engine.logits().to_vec();
+    engine.reset_caches().unwrap();
+    engine.prefill(&ids[..3]).unwrap();
+    engine.prefill(&ids[3..]).unwrap();
+    assert!(prompt_logits == engine.logits());
+    engine.decode_step(760).unwrap();
+    assert!(expected == engine.logits());
 }

@@ -10,6 +10,19 @@ from qwen4_reference import REVISION, capture, validate_trace
 
 
 class TeacherForcedTrace(unittest.TestCase):
+    def test_diagnostic_capture_keeps_disagreeing_reference_paths(self):
+        prediction = {"output_ids": [5], "meta_info": {
+            "output_token_ids_logprobs": [[[-1.2, 3, None]]],
+            "output_top_logprobs": [[[-0.4, 5, None]]],
+        }}
+        with patch("qwen4_reference.request", side_effect=[{"output_ids": [7]}, prediction]):
+            with self.assertRaisesRegex(ValueError, "independent"):
+                capture("http://reference", [1], [3])
+        with patch("qwen4_reference.request", side_effect=[{"output_ids": [7]}, prediction]):
+            trace = capture("http://reference", [1], [3], record_independent=True)
+        self.assertEqual(trace["independent_greedy_id"], 7)
+        self.assertEqual(trace["greedy_ids"], [5])
+
     def test_probe_conditions_on_forced_token_after_greedy_divergence(self):
         requests = []
         def oracle(_, data):

@@ -61,21 +61,20 @@ fn mlp(ops: &Ops, prefix: &str, x: &[f32]) -> Result<Vec<f32>, String> {
     ops.linear(&format!("{prefix}.down_proj"), &activated)
 }
 
-pub(super) fn moe(ops: &Ops, prefix: &str, x: &[f32]) -> Result<Vec<f32>, String> {
+fn route(ops: &Ops, prefix: &str, x: &[f32]) -> Result<Vec<(usize, f32)>, String> {
     let logits = ops.linear(&format!("{prefix}.gate"), x)?;
     let mut order: Vec<_> = (0..256).collect();
     order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
     let max = logits[order[0]];
     let top = &order[..8];
     let den: f32 = top.iter().map(|&i| (logits[i] - max).exp()).sum();
-    let mut routed = vec![0.0; H];
-    for &i in top {
-        let weight = bf16((logits[i] - max).exp() / den);
-        let expert = mlp(ops, &format!("{prefix}.experts.{i}"), x)?;
-        for (sum, y) in routed.iter_mut().zip(expert) {
-            *sum += weight * y;
-        }
-    }
+    Ok(top
+        .iter()
+        .map(|&i| (i, bf16((logits[i] - max).exp() / den)))
+        .collect())
+}
+
+fn add_shared(ops: &Ops, prefix: &str, x: &[f32], routed: &mut [f32]) -> Result<(), String> {
     let shared = mlp(ops, &format!("{prefix}.shared_expert"), x)?;
     let gate = bf16(sigmoid(
         ops.linear(&format!("{prefix}.shared_expert_gate"), x)?[0],
@@ -83,7 +82,37 @@ pub(super) fn moe(ops: &Ops, prefix: &str, x: &[f32]) -> Result<Vec<f32>, String
     for (y, s) in routed.iter_mut().zip(shared) {
         *y = bf16(bf16(*y) + bf16(gate * s));
     }
+    Ok(())
+}
+
+pub(super) fn moe(ops: &Ops, prefix: &str, x: &[f32]) -> Result<Vec<f32>, String> {
+    let mut routed = vec![0.0; H];
+    for (i, weight) in route(ops, prefix, x)? {
+        let expert = mlp(ops, &format!("{prefix}.experts.{i}"), x)?;
+        for (sum, y) in routed.iter_mut().zip(expert) {
+            *sum += weight * y;
+        }
+    }
+    add_shared(ops, prefix, x, &mut routed)?;
     Ok(routed)
+}
+
+pub(super) fn moe_batch(ops: &Ops, prefix: &str, rows: &[Vec<f32>]) -> Result<Vec<f32>, String> {
+    let mut projections = Vec::with_capacity(rows.len() * 8 * 3);
+    let mut weights = Vec::with_capacity(rows.len() * 8);
+    for x in rows {
+        for (i, weight) in route(ops, prefix, x)? {
+            for name in ["gate_proj", "up_proj", "down_proj"] {
+                projections.push(ops.projection(&format!("{prefix}.experts.{i}.{name}"))?);
+            }
+            weights.push(weight);
+        }
+    }
+    let mut result = ops.routed_batch(rows, &projections, &weights)?;
+    for (x, out) in rows.iter().zip(result.as_chunks_mut::<H>().0) {
+        add_shared(ops, prefix, x, out)?;
+    }
+    Ok(result)
 }
 
 pub(super) fn causal_conv(
@@ -231,6 +260,30 @@ pub(super) fn ple(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires GB10 and pinned RadixArk weights"]
+    fn batched_moe_matches_individual_tokens() {
+        use super::super::{Qwen4Config, Qwen4Weights};
+        use bare_cuda::{CudaContext, CudaDevice};
+        let d = std::env::var("BARE_QWEN4_DIR").unwrap();
+        let path = std::path::Path::new(&d);
+        let config = Qwen4Config::from_dir(path).unwrap();
+        let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+        let ops = Ops::new(Qwen4Weights::open(path, &config).unwrap()).unwrap();
+        let rows: Vec<Vec<f32>> = (0..5)
+            .map(|t| {
+                (0..H)
+                    .map(|i| bf16(((i * 3 + t * 11) as f32).sin()))
+                    .collect()
+            })
+            .collect();
+        let prefix = "model.language_model.layers.0.mlp";
+        let result = moe_batch(&ops, prefix, &rows).unwrap();
+        for (input, actual) in rows.iter().zip(result.as_chunks::<H>().0) {
+            assert!(moe(&ops, prefix, input).unwrap().as_slice() == actual);
+        }
+    }
 
     #[test]
     fn ple_hash_selects_bigram_and_trigram_across_shards() {

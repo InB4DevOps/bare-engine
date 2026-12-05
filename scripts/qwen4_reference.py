@@ -37,7 +37,7 @@ def request(url, data=None):
         return json.load(response)
 
 
-def capture(url, prompt, forced):
+def capture(url, prompt, forced, *, record_independent=False):
     def generate(ids, **options):
         return request(url + "/generate", dict(input_ids=ids, sampling_params={
             "temperature": 0, "max_new_tokens": 1}, **options))
@@ -60,7 +60,9 @@ def capture(url, prompt, forced):
         trace["top_logprobs"].append([[r[1], r[0]] for r in meta["output_top_logprobs"][0]])
         prefix.append(token)
     validate_trace(trace)
-    if independent != trace["greedy_ids"][0]:
+    if record_independent:
+        trace["independent_greedy_id"] = independent
+    elif independent != trace["greedy_ids"][0]:
         raise ValueError("first forced position disagrees with independent next-token prediction")
     return trace
 
@@ -70,7 +72,9 @@ if __name__ == "__main__":
     parser.add_argument("url")
     parser.add_argument("cases", type=argparse.FileType())
     parser.add_argument("--sparse-case", action="store_true",
-                        help="also force two positions beyond the 2048-token QSA budget")
+                         help="also force two positions beyond the 2048-token QSA budget")
+    parser.add_argument("--record-independent", action="store_true",
+                        help="record the independent prediction even if the scored path disagrees")
     args = parser.parse_args()
     url = args.url.rstrip("/")
     info = request(url + "/server_info")
@@ -81,6 +85,11 @@ if __name__ == "__main__":
         parser.error("server does not identify the pinned RadixArk snapshot")
     if info.get("speculative_algorithm") not in (None, "NONE"):
         parser.error("disable speculative decoding on the reference server")
+    if args.record_independent and not (
+        info.get("disable_radix_cache") is True
+        or "--disable-radix-cache" in (info.get("launch_command") or "").split()
+    ):
+        parser.error("--record-independent requires a reference server with --disable-radix-cache")
     fields = ("model_path", "revision", "version", "dtype", "tp_size", "launch_command",
               "mamba_ssm_dtype", "qsa_indexer_dtype", "kv_cache_dtype", "speculative_algorithm")
     cases = json.load(args.cases)
@@ -91,7 +100,8 @@ if __name__ == "__main__":
         cases.append({"input_ids": ids, "forced_ids": [11751, 13]})
     traces = []
     for case in cases:
-        trace = capture(url, case["input_ids"], case["forced_ids"])
+        trace = capture(url, case["input_ids"], case["forced_ids"],
+                        record_independent=args.record_independent)
         trace["input_ids_sha256_le_u32"] = hashlib.sha256(
             b"".join(struct.pack("<I", i) for i in trace["input_ids"])).hexdigest()
         traces.append(trace)

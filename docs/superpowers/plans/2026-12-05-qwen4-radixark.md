@@ -10,6 +10,8 @@
 
 **Spec:** [Approved Qwen4 design](../specs/2026-12-05-qwen4-radixark-design.md)
 
+**Follow-up results:** [Layer trace, SGLang precision controls, and tiled 8K prefill](2026-12-05-qwen4-prefill.md).
+
 ## Global constraints
 
 - Validate revision `7d83fac3c8f038eebf69d6373e332853fb5001a7`; do not convert the checkpoint.

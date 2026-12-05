@@ -1,10 +1,10 @@
-//! Device-resident dense and routed projections. The baseline works one token
-//! at a time; vectors crossing the host boundary contain BF16-rounded values.
+//! Device-resident projections. Prefill batches routed experts across a tile;
+//! decode keeps the single-token path.
 use std::collections::HashMap;
 
 use super::weights::{visit_text_tensors, Qwen4Weights};
 use crate::DType;
-use bare_cuda::qwen4_kernels::Qwen4Kernels;
+use bare_cuda::qwen4_kernels::{ExpertProjection, Qwen4Kernels};
 use bare_cuda::{copy_from_device_sync, copy_to_device_sync, CudaStream, DeviceBuffer};
 
 pub(super) fn bf16(x: f32) -> f32 {
@@ -38,7 +38,8 @@ pub(super) fn read_bf16(data: &[u8]) -> Vec<f32> {
 }
 
 pub(super) fn bytes<T: Copy>(values: &[T]) -> &[u8] {
-    // Only called with initialized numeric primitives.
+    // Callers pass initialized numeric primitives or the padding-free
+    // repr(C) ExpertProjection (whose size is checked in bare-cuda).
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
 }
 
@@ -58,6 +59,21 @@ pub(super) struct Ops {
     pub input: DeviceBuffer,
     quantized: DeviceBuffer,
     pub output: DeviceBuffer,
+    batch: BatchWorkspace,
+}
+
+pub(super) const PREFILL_TILE: usize = 16;
+const EXPERTS_PER_TILE: usize = PREFILL_TILE * 8;
+
+struct BatchWorkspace {
+    silu: DeviceBuffer,
+    descriptors: DeviceBuffer,
+    routing_weights: DeviceBuffer,
+    tokens: DeviceBuffer,
+    quantized: DeviceBuffer,
+    gate_up: DeviceBuffer,
+    activated: DeviceBuffer,
+    output: DeviceBuffer,
 }
 
 impl Ops {
@@ -94,6 +110,14 @@ impl Ops {
         for offset in offsets.values_mut() {
             *offset += storage.as_device_ptr();
         }
+        // All gate projections return BF16. Tabulating the tokenwise SiLU
+        // avoids a host/device exp implementation difference near a BF16 tie.
+        let activations: Vec<_> = (0..=u16::MAX)
+            .map(|bits| silu(f32::from_bits(u32::from(bits) << 16)))
+            .collect();
+        let silu_table = alloc(activations.len() * 4)?;
+        copy_to_device_sync(silu_table.as_device_ptr(), bytes(&activations))
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             weights,
             _storage: storage,
@@ -103,7 +127,64 @@ impl Ops {
             input: alloc((8192 + 64) * 4)?,
             quantized: alloc(2048 * 4)?,
             output: alloc(248320 * 4)?,
+            batch: BatchWorkspace {
+                silu: silu_table,
+                descriptors: alloc(EXPERTS_PER_TILE * 3 * size_of::<ExpertProjection>())?,
+                routing_weights: alloc(EXPERTS_PER_TILE * 4)?,
+                tokens: alloc(PREFILL_TILE * 2048 * 4)?,
+                quantized: alloc(EXPERTS_PER_TILE * 2 * 2048 * 4)?,
+                gate_up: alloc(EXPERTS_PER_TILE * 2 * 512 * 4)?,
+                activated: alloc(EXPERTS_PER_TILE * 512 * 4)?,
+                output: alloc(EXPERTS_PER_TILE * 2048 * 4)?,
+            },
         })
+    }
+
+    pub fn projection(&self, prefix: &str) -> Result<ExpertProjection, String> {
+        Ok(ExpertProjection {
+            weight: self.offsets[&format!("{prefix}.weight")],
+            scales: self.offsets[&format!("{prefix}.weight_scale")],
+            input_scale: self.scalar(&format!("{prefix}.input_scale"))?,
+            weight_scale: self.scalar(&format!("{prefix}.weight_scale_2"))?,
+        })
+    }
+
+    pub fn routed_batch(
+        &self,
+        rows: &[Vec<f32>],
+        projections: &[ExpertProjection],
+        weights: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        if !(1..=PREFILL_TILE).contains(&rows.len())
+            || rows.iter().any(|r| r.len() != 2048)
+            || projections.len() != rows.len() * 8 * 3
+            || weights.len() != rows.len() * 8
+        {
+            return Err("invalid Qwen4 routed projection tile".into());
+        }
+        let b = &self.batch;
+        let input: Vec<f32> = rows.iter().flatten().copied().collect();
+        copy_to_device_sync(b.tokens.as_device_ptr(), bytes(&input)).map_err(|e| e.to_string())?;
+        copy_to_device_sync(b.descriptors.as_device_ptr(), bytes(projections))
+            .map_err(|e| e.to_string())?;
+        copy_to_device_sync(b.routing_weights.as_device_ptr(), bytes(weights))
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .routed_batch(
+                &self.stream,
+                rows.len() as u32,
+                b.descriptors.as_device_ptr(),
+                b.tokens.as_device_ptr(),
+                b.quantized.as_device_ptr(),
+                b.gate_up.as_device_ptr(),
+                b.silu.as_device_ptr(),
+                b.activated.as_device_ptr(),
+                b.output.as_device_ptr(),
+                b.routing_weights.as_device_ptr(),
+            )
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        download(b.tokens.as_device_ptr(), rows.len() * 2048)
     }
 
     pub fn vector(&self, name: &str) -> Result<Vec<f32>, String> {

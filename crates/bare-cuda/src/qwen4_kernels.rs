@@ -7,13 +7,97 @@ pub struct Qwen4Kernels(CudaModule);
 // copy these scalar parameters before the driver call returns.
 macro_rules! launch {
     ($self:ident, $name:literal, $stream:ident, $grid:expr, $block:expr, $($arg:ident),+) => {{
+        launch_grid!($self, $name, $stream, ($grid, 1, 1), $block, $($arg),+)
+    }};
+}
+macro_rules! launch_grid {
+    ($self:ident, $name:literal, $stream:ident, $grid:expr, $block:expr, $($arg:ident),+) => {{
         let mut args = [$(std::ptr::addr_of_mut!($arg).cast::<c_void>()),+];
         let function = $self.0.function($name)?;
-        unsafe { function.launch(($grid, 1, 1), ($block, 1, 1), 0, $stream, &mut args) }
+        unsafe { function.launch($grid, ($block, 1, 1), 0, $stream, &mut args) }
     }};
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExpertProjection {
+    pub weight: u64,
+    pub scales: u64,
+    pub input_scale: f32,
+    pub weight_scale: f32,
+}
+const _: () = assert!(size_of::<ExpertProjection>() == 24);
+
 impl Qwen4Kernels {
+    /// Run eight selected expert MLPs per token. Gate/up outputs and their
+    /// quantized SwiGLU product remain on the stream until the down projection.
+    pub fn routed_batch(
+        &self,
+        stream: &CudaStream,
+        tokens: u32,
+        mut projections: u64,
+        mut tokens_in_out: u64,
+        mut quantized: u64,
+        mut gate_up: u64,
+        mut silu: u64,
+        mut activated: u64,
+        mut expert_outputs: u64,
+        mut routing_weights: u64,
+    ) -> Result<(), CudaError> {
+        let experts = 8 * tokens;
+        for mut down in [0u32, 1] {
+            let (cols, rows, jobs, mut src, mut dst) = if down == 0 {
+                (2048, 512, experts * 2, tokens_in_out, gate_up)
+            } else {
+                (512, 2048, experts, activated, expert_outputs)
+            };
+            launch_grid!(
+                self,
+                "q4_batch_quantize",
+                stream,
+                (cols / 256, jobs, 1),
+                256,
+                down,
+                projections,
+                src,
+                quantized
+            )?;
+            launch_grid!(
+                self,
+                "q4_batch_expert",
+                stream,
+                (rows / 8, jobs, 1),
+                256,
+                down,
+                projections,
+                quantized,
+                dst
+            )?;
+            if down == 0 {
+                launch_grid!(
+                    self,
+                    "q4_batch_swiglu",
+                    stream,
+                    (2, experts, 1),
+                    256,
+                    gate_up,
+                    silu,
+                    activated
+                )?;
+            }
+        }
+        launch_grid!(
+            self,
+            "q4_batch_reduce",
+            stream,
+            (8, tokens, 1),
+            256,
+            expert_outputs,
+            routing_weights,
+            tokens_in_out
+        )
+    }
+
     pub fn recurrent(
         &self,
         stream: &CudaStream,

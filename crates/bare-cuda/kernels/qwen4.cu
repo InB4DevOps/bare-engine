@@ -27,7 +27,7 @@ extern "C" __global__ void q4_dense(int rows, int cols, const float *x,
     if (!lane) out[row] = rounded(sum);
 }
 
-extern "C" __global__ void q4_quantize(int cols, const float *x, float global_scale, float *out) {
+static __device__ void quantize_row(int cols, const float *x, float global_scale, float *out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= cols) return;
     float mx = fabsf(x[i]);
@@ -37,8 +37,12 @@ extern "C" __global__ void q4_quantize(int cols, const float *x, float global_sc
     out[i] = scale == 0 ? 0 : scale * fp4(__nv_cvt_float_to_fp4(x[i] / scale, __NV_E2M1, cudaRoundNearest));
 }
 
-extern "C" __global__ void q4_expert(int rows, int cols, const float *x, const unsigned char *w,
-                                      const unsigned char *scales, float global_scale, float *out) {
+extern "C" __global__ void q4_quantize(int cols, const float *x, float global_scale, float *out) {
+    quantize_row(cols, x, global_scale, out);
+}
+
+static __device__ void expert_dot(int rows, int cols, const float *x, const unsigned char *w,
+                                   const unsigned char *scales, float global_scale, float *out) {
     int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (row >= rows) return;
     float sum = 0;
@@ -49,6 +53,53 @@ extern "C" __global__ void q4_expert(int rows, int cols, const float *x, const u
     }
     sum = warp_sum(sum);
     if (!lane) out[row] = rounded(sum * global_scale);
+}
+
+extern "C" __global__ void q4_expert(int rows, int cols, const float *x, const unsigned char *w,
+                                      const unsigned char *scales, float global_scale, float *out) {
+    expert_dot(rows, cols, x, w, scales, global_scale, out);
+}
+
+// Three descriptors per selected expert, in gate, up, down order. A prefill
+// tile carries eight selected experts per token; projections retain separate
+// activation scales even where gate and up consume the same token vector.
+struct Projection {
+    const unsigned char *weight, *scales;
+    float input_scale, weight_scale;
+};
+static_assert(sizeof(Projection) == 24);
+
+extern "C" __global__ void q4_batch_quantize(int down, const Projection *projections,
+                                              const float *x, float *out) {
+    int job = blockIdx.y;
+    int cols = down ? 512 : 2048;
+    int index = down ? 3*job + 2 : 3*(job/2) + job%2;
+    int src = down ? job : job/16;
+    quantize_row(cols, x + src*cols, projections[index].input_scale, out + job*cols);
+}
+
+extern "C" __global__ void q4_batch_expert(int down, const Projection *projections,
+                                            const float *x, float *out) {
+    int job = blockIdx.y;
+    int rows = down ? 2048 : 512, cols = down ? 512 : 2048;
+    int index = down ? 3*job + 2 : 3*(job/2) + job%2;
+    Projection p = projections[index];
+    expert_dot(rows, cols, x + job*cols, p.weight, p.scales, p.weight_scale, out + job*rows);
+}
+
+extern "C" __global__ void q4_batch_swiglu(const float *gate_up, const float *silu, float *activated) {
+    int job = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
+    float g = gate_up[job*1024+d], u = gate_up[job*1024+512+d];
+    activated[job*512+d] = rounded(silu[__float_as_uint(g) >> 16] * u);
+}
+
+extern "C" __global__ void q4_batch_reduce(const float *experts, const float *weights, float *out) {
+    int token = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
+    float sum = 0;
+    // Keep both roundings and the scalar router's slot order.
+    for (int i = token * 8; i < (token + 1) * 8; ++i)
+        sum = __fadd_rn(sum, __fmul_rn(weights[i], experts[i*2048+d]));
+    out[token*2048+d] = sum;
 }
 
 // Each warp maintains one value channel of a 128-wide Gated DeltaNet state.
