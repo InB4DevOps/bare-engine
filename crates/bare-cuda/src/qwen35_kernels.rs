@@ -183,6 +183,7 @@ pub struct Qwen35Kernels {
     delta_ab: CUfunction,
     delta_ab_prefill: CUfunction,
     swiglu: CUfunction,
+    swiglu_fp8: CUfunction,
 }
 
 struct ProjectionFunctions {
@@ -334,6 +335,7 @@ impl Qwen35Kernels {
             embed_prompt: get("qwen35_embed_prompt")?,
             hidden_norm_nvfp4: get("qwen35_hidden_norm_nvfp4")?,
             swiglu: get("qwen35_swiglu")?,
+            swiglu_fp8: get("qwen35_swiglu_fp8")?,
             _module: module,
         })
     }
@@ -457,6 +459,18 @@ impl Qwen35Kernels {
             stream,
             args![gate, up, n],
         )
+    }
+
+    /// Quantize SwiGLU output for the FP8 down projection.
+    /// # Safety
+    /// Inputs are 4-byte aligned BF16 `[rows,17408]` arrays. Scratch must have
+    /// `rows * (17408 + 4)` bytes, be 4-byte aligned and disjoint from the inputs.
+    /// Order all accesses on the supplied stream until completion.
+    pub unsafe fn swiglu_fp8(
+        &self, stream: &CudaStream, rows: u32, gate: u64, up: u64, scratch: u64,
+    ) -> Result<(), CudaError> {
+        let scales = scratch + u64::from(rows) * 17408;
+        launch(self.swiglu_fp8, (rows, 1), 512, stream, args![gate, up, scratch, scales])
     }
 
     /// Try the shared-input NVFP4 MLP. Returns false without launching if ineligible.
