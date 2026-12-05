@@ -118,6 +118,18 @@ pub enum GateUpInput {
     PostAttention { residual: u64, branch: u64, weight: u64, eps: f32 },
 }
 
+pub enum GateUpOutput {
+    Bf16(u64),
+    /// Packed E2M1 data followed by one E4M3 scale per 16 elements.
+    Nvfp4 { scratch: u64, input_global: u64 },
+}
+
+impl From<u64> for GateUpOutput {
+    fn from(out: u64) -> Self {
+        Self::Bf16(out)
+    }
+}
+
 pub struct Qwen35Kernels {
     capture_feature: CUfunction,
     _module: CudaModule,
@@ -132,6 +144,7 @@ pub struct Qwen35Kernels {
     nvfp4_mlp: CUfunction,
     nvfp4_gate_up: CUfunction,
     nvfp4_gate_up_prefill: CUfunction,
+    nvfp4_gate_up_quantized: CUfunction,
     nvfp4_down_prefill: CUfunction,
     quant_fp8_vector: CUfunction,
     quant_nvfp4: CUfunction,
@@ -227,6 +240,7 @@ impl Qwen35Kernels {
             fp8_decode: get("qwen35_project_fp8_decode")?,
             nvfp4_gate_up: get("qwen35_nvfp4_gate_up")?,
             nvfp4_gate_up_prefill: get("qwen35_nvfp4_gate_up_prefill")?,
+            nvfp4_gate_up_quantized: get("qwen35_nvfp4_gate_up_quantized")?,
             nvfp4_down_prefill: get("qwen35_nvfp4_down_prefill")?,
             paired: ProjectionFunctions {
                 fp8: get("qwen35_project_fp8_paired")?,
@@ -360,11 +374,12 @@ impl Qwen35Kernels {
 
     /// Try the shared-input NVFP4 MLP. Returns false without launching if ineligible.
     /// # Safety
-    /// Input is BF16 `[rows,5120]`; output is BF16 `[rows,17408]`. Post-attention
+    /// Input is BF16 `[rows,5120]`. Output is either BF16 `[rows,17408]` or
+    /// `rows * 17408 * 9 / 16` bytes of NVFP4 scratch with a live positive
+    /// F32 input divisor for the downstream projection. Post-attention
     /// input requires separate residual and branch arrays of that shape and 5120
     /// BF16 norm weights. A successful launch also updates residual in place.
-    /// For eligible
-    /// calls both matrices and scales must use the target gate/up tile layout.
+    /// For eligible calls both matrices and scales must use the target gate/up tile layout.
     /// `reuse_input` requires equal positive input divisors, even if stored at
     /// different addresses. Scratch must hold `gate.scratch_bytes(rows,5120)`.
     /// Writable regions must be disjoint from all others; order and retain all
@@ -378,7 +393,7 @@ impl Qwen35Kernels {
         reuse_input: bool,
         rows: u32,
         scratch: u64,
-        out: u64,
+        out: impl Into<GateUpOutput>,
     ) -> Result<bool, CudaError> {
         let warps: u32 = match rows {
             64 | 512 | 2048 => 4,
@@ -408,6 +423,10 @@ impl Qwen35Kernels {
         if rows == 8 && !(g | u).is_multiple_of(32) {
             return Ok(false);
         }
+        let out = out.into();
+        if matches!(out, GateUpOutput::Nvfp4 { .. }) && rows < 512 {
+            return Ok(false);
+        }
         let k = 5120u32;
         let scales = scratch + u64::from(rows * (k / 2));
         match input {
@@ -423,6 +442,14 @@ impl Qwen35Kernels {
                        args![residual, branch, weight, eps, scratch, scales, ig])?;
             }
         }
+        let out = match out {
+            GateUpOutput::Bf16(ptr) => ptr,
+            GateUpOutput::Nvfp4 { scratch: dst, input_global } => {
+                launch(self.nvfp4_gate_up_quantized, (rows / 64, 17408 / 64), 128, stream,
+                    args![scratch, scales, g, u, gs, us, ig, gg, ug, rows, dst, input_global])?;
+                return Ok(true);
+            }
+        };
         let (kernel, grid) = if rows >= 512 {
             (self.nvfp4_gate_up_prefill, (rows / 64, 17408 / 64))
         } else {
