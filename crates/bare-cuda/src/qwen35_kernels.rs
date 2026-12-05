@@ -734,12 +734,20 @@ impl Qwen35Kernels {
                         args![x, scratch, scales, k],
                     )?;
                 }
-                let (kernel, grid, threads) = if functions.fp8 == self.wide.fp8
+                if functions.fp8 == self.wide.fp8
                     && matches!(rows, 512 | 2048)
                     && scratch.is_multiple_of(16)
                 {
-                    (self.fp8_prefill, (rows / 128, n / 128), 256)
-                } else if functions.fp8 == self.wide.fp8
+                    // U8 storage, no interleave, 64-byte shared-memory swizzle.
+                    let mut map = crate::ffi::CUtensorMap([0; 16]);
+                    check(unsafe { crate::ffi::cuTensorMapEncodeTiled(
+                        &mut map, 0, 2, scratch as *mut c_void, [u64::from(k), u64::from(rows)].as_ptr(),
+                        [u64::from(k)].as_ptr(), [64,128].as_ptr(), [1,1].as_ptr(), 0, 2, 0, 0,
+                    ) }, "encode FP8 prefill activation tensor map")?;
+                    return launch_shared(self.fp8_prefill, (rows / 128, n / 128), 256, stream,
+                        args![map, weight, scales, channel_scale, rows, k, n, out, wide], 24);
+                }
+                let (kernel, grid, threads) = if functions.fp8 == self.wide.fp8
                     && matches!(rows, 7 | 8)
                     && k.is_multiple_of(512)
                 {
@@ -748,7 +756,7 @@ impl Qwen35Kernels {
                 } else {
                     (functions.fp8, grid, 128)
                 };
-                launch_shared(
+                launch(
                     kernel,
                     grid,
                     threads,
@@ -764,7 +772,6 @@ impl Qwen35Kernels {
                         out,
                         wide
                     ],
-                    if kernel == self.fp8_prefill { 24 } else { 0 },
                 )
             }
             ProjectionWeights::Nvfp4 {

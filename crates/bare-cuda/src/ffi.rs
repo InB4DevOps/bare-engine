@@ -20,6 +20,9 @@ pub type CUgraph = *mut c_void;
 pub type CUgraphExec = *mut c_void;
 pub type CUdeviceptr = u64;
 
+#[repr(C, align(64))]
+pub struct CUtensorMap(pub [u64; 16]);
+
 pub const CUDA_SUCCESS: CUresult = 0;
 
 pub const CU_MEM_ATTACH_GLOBAL: c_uint = 1;
@@ -43,6 +46,11 @@ pub const CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY: c_int = 83;
 pub const CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS: c_int = 89;
 
 extern "C" {
+    pub fn cuTensorMapEncodeTiled(
+        map: *mut CUtensorMap, datatype: c_int, rank: c_uint, address: *mut c_void,
+        dims: *const u64, strides: *const u64, box_dims: *const u32, elem_strides: *const u32,
+        interleave: c_int, swizzle: c_int, l2_promotion: c_int, oob_fill: c_int,
+    ) -> CUresult;
     pub fn cuInit(flags: c_uint) -> CUresult;
     pub fn cuDriverGetVersion(driverVersion: *mut c_int) -> CUresult;
     pub fn cuDeviceGetCount(count: *mut c_int) -> CUresult;

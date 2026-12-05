@@ -1,4 +1,5 @@
 #include <type_traits>
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
@@ -306,34 +307,28 @@ struct Fp8PrefillStage {
     uint4 b[128 * 4];
 };
 
-__device__ __forceinline__ void fp8_copy16(uint4 *dst, const uint4 *src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-                 :: "r"((unsigned)__cvta_generic_to_shared(dst)), "l"(src) : "memory");
-}
-
-__device__ __forceinline__ void fp8_stage(Fp8PrefillStage &stage, const uint4 *aq,
-                                          const uint4 *w, uint32_t row_stride, int stripe, uint64_t *barrier) {
-    int tid = threadIdx.x, row = tid / 4, segment = tid % 4;
-    fp8_copy16(&stage.a[row][segment ^ ((row / 2) % 4)], aq + row * row_stride + stripe * 4 + segment);
-    fp8_copy16(&stage.a[row + 64][segment ^ ((row / 2) % 4)], aq + (row + 64) * row_stride + stripe * 4 + segment);
-    if (tid == 0) {
+__device__ __forceinline__ void fp8_stage(Fp8PrefillStage &stage, const CUtensorMap *map,
+                                          const uint4 *w, uint32_t first_row, int stripe, uint64_t *barrier) {
+    if (threadIdx.x == 0) {
         const unsigned bar = __cvta_generic_to_shared(barrier);
-        const unsigned dst = __cvta_generic_to_shared(stage.b);
-        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 8192;"
-                     "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%1], [%2], 8192, [%0];"
-                     :: "r"(bar), "r"(dst), "l"(w + stripe * (512 * 4)) : "memory");
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 16384;"
+                     "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
+                     "[%1], [%2, {%3,%4}], [%0];"
+                     "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%5], [%6], 8192, [%0];"
+                     :: "r"(bar), "r"((unsigned)__cvta_generic_to_shared(stage.a)), "l"(map),
+                        "r"(stripe * 64), "r"(first_row), "r"((unsigned)__cvta_generic_to_shared(stage.b)),
+                        "l"(w + stripe * (512 * 4)) : "memory");
     }
-    asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
 extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
-    const uint4 *__restrict__ aq, const uint4 *__restrict__ w, const float *__restrict__ as,
+    const __grid_constant__ CUtensorMap aq, const uint4 *__restrict__ w, const float *__restrict__ as,
     const __nv_bfloat16 *__restrict__ ws, uint32_t m, uint32_t k, uint32_t n, void *out, int wide) {
     union TileStorage {
         Fp8PrefillStage stages[3];
         uint4 output[128][16];
     };
-    __shared__ TileStorage storage;
+    __shared__ __align__(512) TileStorage storage;
     extern __shared__ uint64_t barriers[];
     if (threadIdx.x == 0) {
 #pragma unroll
@@ -346,14 +341,11 @@ extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int warp_row = (warp / 4) * 64, warp_col = (warp % 4) * 32;
     const uint32_t first_row = blockIdx.x * 128, first_col = blockIdx.y * 128;
-    aq += size_t(first_row) * (k / 16);
     w += size_t(first_col / 512 * 512) * (k / 16) + (first_col % 512) * 4;
     float acc[4][4][4] = {};
-    fp8_stage(stages[0], aq, w, k / 16, 0, barriers);
-    if (k >= 128) fp8_stage(stages[1], aq, w, k / 16, 1, barriers + 1);
-    else asm volatile("cp.async.commit_group;" ::: "memory");
+    fp8_stage(stages[0], &aq, w, first_row, 0, barriers);
+    if (k >= 128) fp8_stage(stages[1], &aq, w, first_row, 1, barriers + 1);
     for (uint32_t stripe = 0; stripe < k / 64; ++stripe) {
-        asm volatile("cp.async.wait_group 1;" ::: "memory");
         if (threadIdx.x == 0) {
             unsigned bar = __cvta_generic_to_shared(barriers + stripe % 3);
             asm volatile("{ .reg .pred done; WAIT_FP8: mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1;"
@@ -361,8 +353,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
         }
         __syncthreads(); // finish reads before issuing copies into a recycled stage
         if (stripe + 2 < k / 64)
-            fp8_stage(stages[(stripe + 2) % 3], aq, w, k / 16, stripe + 2, barriers + (stripe + 2) % 3);
-        else asm volatile("cp.async.commit_group;" ::: "memory");
+            fp8_stage(stages[(stripe + 2) % 3], &aq, w, first_row, stripe + 2, barriers + (stripe + 2) % 3);
         const auto &s = stages[stripe % 3];
         uint4 b[4];
 #pragma unroll
@@ -376,7 +367,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
                 uint4 a;
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                              : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w)
-                             : "r"((unsigned)__cvta_generic_to_shared(&s.a[row][segment])));
+                             : "r"((unsigned)__cvta_generic_to_shared(&s.a[row][segment])) : "memory");
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     float *c = acc[i][j];
