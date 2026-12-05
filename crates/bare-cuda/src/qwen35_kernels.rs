@@ -127,7 +127,6 @@ pub struct Qwen35Kernels {
     quant_nvfp4: CUfunction,
     prepare_qkv: CUfunction,
     attend: CUfunction,
-    attend_gqa: CUfunction,
     merge_gate: CUfunction,
     delta_conv: CUfunction,
     delta_prepare: CUfunction,
@@ -214,7 +213,6 @@ impl Qwen35Kernels {
             quant_nvfp4: get("qwen35_quant_nvfp4")?,
             prepare_qkv: get("qwen35_prepare_qkv")?,
             attend: get("qwen35_attend")?,
-            attend_gqa: get("qwen35_attend_gqa")?,
             merge_gate: get("qwen35_merge_gate")?,
             delta_conv: get("qwen35_delta_conv")?,
             delta_prepare: get("qwen35_delta_prepare")?,
@@ -941,23 +939,13 @@ impl Qwen35Kernels {
                 rope_theta, kc, vc, out
             ],
         )?;
-        if position >= 256 && rows >= 4 {
-            launch(
-                self.attend_gqa,
-                (rows, 4 * splits),
-                256,
-                stream,
-                args![out, kc, vc, k_scale, position, scratch],
-            )?;
-        } else {
-            launch(
-                self.attend,
-                (rows, 24 * splits),
-                256,
-                stream,
-                args![out, kc, vc, k_scale, v_scale, position, splits, scratch],
-            )?;
-        }
+        launch(
+            self.attend,
+            (rows, 24 * splits),
+            256,
+            stream,
+            args![out, kc, vc, k_scale, v_scale, position, splits, scratch],
+        )?;
         launch(
             self.merge_gate,
             (rows, 24),
