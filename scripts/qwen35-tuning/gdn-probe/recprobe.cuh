@@ -1,0 +1,53 @@
+// All calls without snapshots. Preload a stripe of independent inputs before
+// entering the dependent state updates.
+template<int Tokens, int Values>
+__global__ void rec_tiles(const __nv_bfloat16 *__restrict__ filtered, const float4 *__restrict__ qk,
+                          const float2 *__restrict__ gates, float4 *__restrict__ matrix,
+                          uint32_t rows, __nv_bfloat16 *__restrict__ out) {
+    const int lane = threadIdx.x % 32, vh = blockIdx.y, kh = vh / 3;
+    const int v = vh * 128 + (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * Values;
+    float4 state[Values];
+#pragma unroll
+    for (int i=0;i<Values;++i) state[i]=matrix[(v+i)*32+lane];
+    for (int t=0;t<rows;t+=Tokens) {
+        float4 qs[Tokens],ks[Tokens];
+        float2 gs[Tokens];
+        __nv_bfloat16 vs[Tokens][Values];
+#pragma unroll
+        for (int u=0;u<Tokens;++u) {
+            const float4 *h = qk + ((t+u)*32+kh)*32+lane;
+            qs[u]=h[0];ks[u]=h[512];gs[u]=gates[(t+u)*48+vh];
+            memcpy(vs[u], filtered+(t+u)*10240+4096+v, Values*2);
+        }
+#pragma unroll
+        for (int u=0;u<Tokens;++u) {
+            auto k=ks[u],q=qs[u]; auto g=gs[u];
+            __nv_bfloat16 ys[Values];
+#pragma unroll
+            for (int i=0;i<Values;++i) {
+                auto &s=state[i];
+                s.x*=g.x;s.y*=g.x;s.z*=g.x;s.w*=g.x;
+                float residual=(float(vs[u][i])-delta_dot(s,k))*g.y;
+                s.x=fmaf(k.x,residual,s.x);s.y=fmaf(k.y,residual,s.y);
+                s.z=fmaf(k.z,residual,s.z);s.w=fmaf(k.w,residual,s.w);
+                ys[i]=__float2bfloat16_rn(delta_dot(s,q));
+            }
+            if (!lane) memcpy(out+(t+u)*6144+v,ys,Values*2);
+        }
+    }
+#pragma unroll
+    for(int i=0;i<Values;++i) matrix[(v+i)*32+lane]=state[i];
+}
+void recur(){
+    constexpr int n=512,s=48*128*128;
+    auto x=allocate<__nv_bfloat16>(n*10240),o=allocate<__nv_bfloat16>(n*6144);
+    auto qk=allocate<float4>(n*1024),state=allocate<float4>(s/4),start=allocate<float4>(s/4);auto g=allocate<float2>(n*48);
+    fill(x,n*10240,97); fill((float*)qk,n*4096,23,0.07f);fill((float*)g,n*96,45,0.25f,0.70f);fill((float*)start,s,81);
+    auto reset=[&]{OK(cudaMemcpy(state,start,s*4,cudaMemcpyDeviceToDevice));};
+    auto baseline=[&]{qwen35_delta_recur<<<dim3(8,48),128>>>(x,qk,g,state,n,o,nullptr,nullptr,nullptr);};
+    reset(); baseline();auto ref_o=host((uint16_t*)o,n*6144);auto ref_s=host((uint32_t*)state,s);timeit("baseline",baseline);
+#define REC(T,V,W) { auto fn=[&]{rec_tiles<T,V><<<dim3(128/(W*V),48),32*W>>>(x,qk,g,state,n,o);};reset();fn();if(host((uint16_t*)o,n*6144)!=ref_o||host((uint32_t*)state,s)!=ref_s){fprintf(stderr,"rec mismatch %d/%d/%d\n",T,V,W);exit(3);}timeit("REC t" #T " v" #V " w" #W,fn);}
+
+    REC(1,4,4) REC(2,4,4) REC(4,4,4) REC(8,4,4) REC(4,2,4) REC(4,8,4) REC(4,4,1) REC(4,4,8) REC(4,4,2) REC(8,2,4) REC(2,8,4)
+
+}
