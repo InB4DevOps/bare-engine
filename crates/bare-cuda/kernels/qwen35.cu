@@ -700,6 +700,39 @@ __device__ __forceinline__ uint32_t attention_key_pair(__nv_fp8x2_e4m3 x) {
     return __bfloat16_as_ushort(b.x) | (uint32_t(__bfloat16_as_ushort(b.y)) << 16);
 }
 
+__device__ __forceinline__ void qk_fragment(float (&sum)[4], uint32_t a, uint32_t b,
+                                             uint32_t c, uint32_t d, uint32_t x, uint32_t y) {
+    float f[4];
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{0f00000000,0f00000000,0f00000000,0f00000000};"
+        : "=f"(f[0]), "=f"(f[1]), "=f"(f[2]), "=f"(f[3])
+        : "r"(a), "r"(b), "r"(c), "r"(d), "r"(x), "r"(y));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sum[j] += f[j];
+}
+
+// Each lane owns one score. Cooperate on the small set needing the original
+// FP32 evaluation, rather than evaluating all 64 scores a second time.
+__device__ __forceinline__ void refine_scores(bool needed, const float (&q)[8],
+                                               const __nv_fp8x4_e4m3* keys, float scale,
+                                               float& score) {
+    const int lane = threadIdx.x % 32;
+    unsigned mask = __ballot_sync(0xffffffff, needed);
+    while (mask) {
+        int owner = __ffs(mask) - 1;
+        const auto* key = keys + owner * 4 * 64 + lane;
+        float dot = 0.f;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float4 k = float4(key[j * 32]);
+            dot += q[j * 4] * k.x + q[j * 4 + 1] * k.y + q[j * 4 + 2] * k.z + q[j * 4 + 3] * k.w;
+        }
+        float exact = warp_sum(dot) * scale;
+        if (lane == owner) score = exact;
+        mask &= mask - 1;
+    }
+}
+
 // All six query heads of this token have the same causal bounds and share
 // one FP8 KV head. QK uses a short (16-product) tensor-core dot followed by
 // FP32 sums. The weighted value sum retains the eight independent running
@@ -725,36 +758,64 @@ extern "C" __global__ void qwen35_attend_gqa(
         qreg[d][0] = q[d * 8];
         qreg[d][1] = q[d * 8 + 4];
     }
-    __shared__ float scores[2][8][64], weights[6][64], rescale[6];
+    __shared__ float scores[2][8][64], magnitudes[2][8][64], weights[6][64], rescale[6];
     __shared__ float numerators[8][256];
     float max_score = -INFINITY, denom = 0.f, acc[6][8] = {};
+    float query_lane[8];
+    const auto* source = reinterpret_cast<const __nv_bfloat16*>(query)
+                       + (query_head + min(warp, 5)) * 256 + lane * 4;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) query_lane[j] = float(source[j / 4 * 128 + j % 4]);
     for (size_t stripe = split * span; stripe < end; stripe += 64) {
         const int row = warp % 4 * 16 + group;
         const auto* k0 = keys + (min(stripe + row, visible - 1) * 4 + kv) * 128 + half * 64 + sub;
         const auto* k1 = keys + (min(stripe + row + 8, visible - 1) * 4 + kv) * 128 + half * 64 + sub;
-        float dot[4] = {};
+        float dot[4] = {}, magnitude[4] = {};
 #pragma unroll
         for (int d = 0; d < 8; ++d) {
-            float c[4];
-            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{0f00000000,0f00000000,0f00000000,0f00000000};"
-                : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3])
-                : "r"(attention_key_pair(k0[d * 8])), "r"(attention_key_pair(k1[d * 8])),
-                  "r"(attention_key_pair(k0[d * 8 + 4])), "r"(attention_key_pair(k1[d * 8 + 4])),
-                  "r"(qreg[d][0]), "r"(qreg[d][1]));
-#pragma unroll
-            for (int j = 0; j < 4; ++j) dot[j] += c[j];
+            uint32_t a = attention_key_pair(k0[d * 8]), b = attention_key_pair(k1[d * 8]);
+            uint32_t c = attention_key_pair(k0[d * 8 + 4]), e = attention_key_pair(k1[d * 8 + 4]);
+            uint32_t x = qreg[d][0], y = qreg[d][1];
+            qk_fragment(dot, a, b, c, e, x, y);
+            constexpr uint32_t abs_pair = 0x7fff7fff;
+            qk_fragment(magnitude, a & abs_pair, b & abs_pair, c & abs_pair, e & abs_pair,
+                        x & abs_pair, y & abs_pair);
         }
 #pragma unroll
-        for (int j = 0; j < 4; ++j) scores[half][sub * 2 + j % 2][row + j / 2 * 8] = dot[j];
+        for (int j = 0; j < 4; ++j) {
+            scores[half][sub * 2 + j % 2][row + j / 2 * 8] = dot[j];
+            magnitudes[half][sub * 2 + j % 2][row + j / 2 * 8] = magnitude[j];
+        }
         __syncthreads();
         if (warp < 6) {
             float s0 = stripe + lane < visible
                 ? (scores[0][warp][lane] + scores[1][warp][lane]) * scale : -INFINITY;
             float s1 = stripe + lane + 32 < visible
                 ? (scores[0][warp][lane + 32] + scores[1][warp][lane + 32]) * scale : -INFINITY;
+            const auto* km = reinterpret_cast<const __nv_fp8x4_e4m3*>(keys) + (stripe * 4 + kv) * 64;
+            // Products are exact in FP32 for BF16 x E4M3. Bound roundoff by
+            // sum(abs(products)), including tensor alignment in a 16-term
+            // fragment, scalar fragment accumulation and the SIMT reduction.
+            const float factor = fabsf(scale) * 0x1p-17f;
+            float e0 = (magnitudes[0][warp][lane] + magnitudes[1][warp][lane]) * factor;
+            float e1 = (magnitudes[0][warp][lane+32] + magnitudes[1][warp][lane+32]) * factor;
+            float lower = fmaxf(max_score, fmaxf(s0 - e0, s1 - e1));
+            for (int d = 16; d; d >>= 1) lower = fmaxf(lower, __shfl_xor_sync(0xffffffff, lower, d));
+            bool a = stripe + lane < visible && (!isfinite(e0) || s0 + e0 >= lower);
+            bool b = stripe + lane + 32 < visible && (!isfinite(e1) || s1 + e1 >= lower);
+            refine_scores(a, query_lane, km, scale, s0);
+            refine_scores(b, query_lane, km + 32 * 4 * 64, scale, s1);
             float m = fmaxf(max_score, fmaxf(s0, s1));
             for (int d = 16; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, d));
+            auto ambiguous = [&](float score, float error) {
+                auto lo = __float2bfloat16_rn(__expf((score - error) - m));
+                auto hi = __float2bfloat16_rn(__expf((score + error) - m));
+                return __bfloat16_as_ushort(lo) != __bfloat16_as_ushort(hi);
+            };
+            refine_scores(!a && stripe + lane < visible && ambiguous(s0, e0),
+                          query_lane, km, scale, s0);
+            refine_scores(!b && stripe + lane + 32 < visible && ambiguous(s1, e1),
+                          query_lane, km + 32 * 4 * 64, scale, s1);
             float old = __expf(max_score - m);
             float p0 = float(__float2bfloat16_rn(__expf(s0 - m)));
             float p1 = float(__float2bfloat16_rn(__expf(s1 - m)));

@@ -941,21 +941,29 @@ impl Qwen35Kernels {
                 rope_theta, kc, vc, out
             ],
         )?;
-        if position >= 256 && rows >= 4 {
-            launch(
-                self.attend_gqa,
-                (rows, 4 * splits),
-                256,
-                stream,
-                args![out, kc, vc, k_scale, position, scratch],
-            )?;
-        } else {
+        // Select the arithmetic from each query's visible prefix. In
+        // particular a batch straddling 256 must agree with serial appends.
+        let short_rows = (256u32.saturating_sub(position)).min(rows);
+        if short_rows > 0 {
             launch(
                 self.attend,
-                (rows, 24 * splits),
+                (short_rows, 24 * splits),
                 256,
                 stream,
                 args![out, kc, vc, k_scale, v_scale, position, splits, scratch],
+            )?;
+        }
+        let long_rows = rows - short_rows;
+        if long_rows > 0 {
+            let query = out + u64::from(short_rows) * 24 * 256 * 2;
+            let partials = scratch + Self::attention_scratch_bytes(short_rows) as u64;
+            let position = position + short_rows;
+            launch(
+                self.attend_gqa,
+                (long_rows, 4 * splits),
+                256,
+                stream,
+                args![query, kc, vc, k_scale, position, partials],
             )?;
         }
         launch(
