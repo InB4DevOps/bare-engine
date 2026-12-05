@@ -583,13 +583,17 @@ __device__ void attention_short(const __nv_bfloat16* query, const __nv_fp8_e4m3*
 // Group consecutive query heads from the same token and KV head; their
 // partition boundaries and causal masks coincide. Only KV fetch and unpack
 // are shared: every per-head dot, rowsum and numerator keeps its original order.
-template <int Heads>
+template <int Heads, int Warps = 8>
 __device__ void attention_long(const __nv_bfloat16* query, const __nv_fp8x4_e4m3* keys,
                                const __nv_fp8x4_e4m3* values, const __nv_bfloat16* k_scale,
                                size_t visible, int head, int split, int splits, float* partials) {
     const int t = threadIdx.x, warp = t / 32, lane = t % 32;
     const size_t query_head = size_t(blockIdx.x) * 24 + head;
-    float qreg[Heads][8], acc[Heads][8] = {};
+    static_assert(Warps == 8 || Warps == 16);
+    constexpr int channels = 64 / Warps;
+    const int value_half = Warps == 8 ? 0 : warp / 8;
+    const int value_warp = Warps == 8 ? warp : warp % 8;
+    float qreg[Heads][8], acc[Heads][channels] = {};
     float max_score = -INFINITY, denom = 0.f;
 #pragma unroll
     for (int h = 0; h < Heads; ++h) {
@@ -606,7 +610,7 @@ __device__ void attention_long(const __nv_bfloat16* query, const __nv_fp8x4_e4m3
         // Only the final incomplete stripe needs bounds checks inside the unrolled loops.
         auto accumulate = [&](auto full) {
 #pragma unroll
-            for (int i = warp; i < 64; i += 8) {
+            for (int i = warp; i < 64; i += Warps) {
                 bool valid = decltype(full)::value || stripe + i < visible;
                 float dot[Heads] = {};
                 if (valid) {
@@ -644,12 +648,12 @@ __device__ void attention_long(const __nv_bfloat16* query, const __nv_fp8x4_e4m3
                 max_score = m;
             }
             __syncthreads();
-            float tile[Heads][8] = {};
+            float tile[Heads][channels] = {};
 #pragma unroll
-            for (int i = warp; i < 64 && (decltype(full)::value || stripe + i < visible); i += 8) {
-                size_t idx = ((stripe + i) * 4 + head / 6) * 64 + lane;
+            for (int i = value_warp; i < 64 && (decltype(full)::value || stripe + i < visible); i += 8) {
+                size_t idx = ((stripe + i) * 4 + head / 6) * 64 + lane + value_half * 32;
 #pragma unroll
-                for (int j = 0; j < 2; ++j) {
+                for (int j = 0; j < channels / 4; ++j) {
                     float4 v = float4(values[idx + j * 32]);
 #pragma unroll
                     for (int h = 0; h < Heads; ++h) {
@@ -664,7 +668,7 @@ __device__ void attention_long(const __nv_bfloat16* query, const __nv_fp8x4_e4m3
 #pragma unroll
             for (int h = 0; h < Heads; ++h)
 #pragma unroll
-                for (int i = 0; i < 8; ++i)
+                for (int i = 0; i < channels; ++i)
                     acc[h][i] = acc[h][i] * old_scale[h] + tile[h][i];
         };
         if (stripe + 64 <= visible)
@@ -680,13 +684,15 @@ __device__ void attention_long(const __nv_bfloat16* query, const __nv_fp8x4_e4m3
 #pragma unroll
     for (int h = 0; h < Heads; ++h) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i)
-            numerators[warp][(i / 4) * 128 + lane * 4 + i % 4] = acc[h][i];
+        for (int i = 0; i < channels; ++i)
+            numerators[value_warp][(i / 4 + value_half) * 128 + lane * 4 + i % 4] = acc[h][i];
         __syncthreads();
         float* out = partials + ((query_head + h) * splits + split) * 258;
-        float num = 0.f;
-        for (int w = 0; w < 8; ++w) num += numerators[w][t];
-        out[t] = num;
+        if (Warps == 8 || t < 256) {
+            float num = 0.f;
+            for (int w = 0; w < 8; ++w) num += numerators[w][t];
+            out[t] = num;
+        }
         __syncthreads();
     }
 }
@@ -728,6 +734,16 @@ extern "C" __global__ void qwen35_attend_grouped(
 ) {
     attention_long<3>(query, keys, values, k_scale, size_t(position) + blockIdx.x + 1,
                       (blockIdx.y / 4) * 3, blockIdx.y % 4, 4, partials);
+}
+
+// A single query row has only 96 partitions. Give each partition more
+// warps for QK and split each value warp over two 128-channel halves.
+extern "C" __global__ void qwen35_attend_single(
+    const __nv_bfloat16* query, const __nv_fp8x4_e4m3* keys, const __nv_fp8x4_e4m3* values,
+    const __nv_bfloat16* k_scale, uint32_t position, float* partials
+) {
+    attention_long<1, 16>(query, keys, values, k_scale, size_t(position) + 1,
+                          blockIdx.y / 4, blockIdx.y % 4, 4, partials);
 }
 
 extern "C" __global__ void qwen35_merge_gate(
