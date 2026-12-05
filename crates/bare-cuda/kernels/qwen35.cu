@@ -254,6 +254,51 @@ extern "C" __global__ void qwen35_project_fp8_wide(const uint32_t *aq, const uin
         projection<false, true, true, 2>(aq, w, as, ws, nullptr, nullptr, m, k, n, out, wide);
 }
 
+// One warp streams eight output channels. With at most eight tokens only
+// the upper pair of the MMA's accumulator registers is written to memory.
+// Duplicate the activation row in the unused half rather than loading it.
+extern "C" __global__ void qwen35_project_fp8_decode(
+    const uint32_t *__restrict__ aq, const uint4 *__restrict__ w, const float *__restrict__ as,
+    const __nv_bfloat16 *__restrict__ ws, uint32_t m, uint32_t k, uint32_t n, void *out, int wide) {
+    const int lane = threadIdx.x % 32, group = lane / 4, sub = lane % 4;
+    const uint32_t channel = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 8;
+    aq += size_t(min(uint32_t(group), m - 1)) * (k / 4) + sub;
+    w += size_t(channel / 512 * 512) * (k / 16) + channel % 512 * 4 + lane;
+    float c[4] = {};
+    for (uint32_t first = 0; first < k / 64; first += 8) {
+        uint4 weights[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint4 &b = weights[i];
+            asm volatile("ld.global.L1::no_allocate.v4.b32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(b.x), "=r"(b.y), "=r"(b.z), "=r"(b.w)
+                         : "l"(w + size_t(first + i) * 2048));
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint4 b = weights[i];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                uint32_t word = (first + i) * 16 + j * 8;
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                             "{%0,%1,%2,%3}, {%4,%4,%5,%5}, {%6,%7}, {%0,%1,%2,%3};"
+                             : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                             : "r"(aq[word]), "r"(aq[word + 4]), "r"(j ? b.z : b.x), "r"(j ? b.w : b.y));
+            }
+        }
+    }
+    if (group < m) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            uint32_t col = channel + sub * 2 + i;
+            auto value = __float2bfloat16_rn(c[i] * __bfloat162float(ws[col]) * as[group]);
+            size_t index = size_t(group) * n + col;
+            if (wide) static_cast<float *>(out)[index] = __bfloat162float(value);
+            else static_cast<__nv_bfloat16 *>(out)[index] = value;
+        }
+    }
+}
+
 // Two K=32 MMAs per 64-byte stripe. The B tile keeps the on-device
 // (channel/8, lane, fragment) layout; A is swizzled for ldmatrix.x4.
 struct Fp8PrefillStage {

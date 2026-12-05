@@ -122,6 +122,7 @@ pub struct Qwen35Kernels {
     wide: ProjectionFunctions,
     wide_tiled_scales: ProjectionFunctions,
     fp8_prefill: CUfunction,
+    fp8_decode: CUfunction,
     nvfp4_mlp: CUfunction,
     nvfp4_gate_up: CUfunction,
     nvfp4_gate_up_prefill: CUfunction,
@@ -212,6 +213,7 @@ impl Qwen35Kernels {
             },
             nvfp4_mlp: get("qwen35_project_nvfp4_mlp")?,
             fp8_prefill: get("qwen35_project_fp8_prefill")?,
+            fp8_decode: get("qwen35_project_fp8_decode")?,
             nvfp4_gate_up: get("qwen35_nvfp4_gate_up")?,
             nvfp4_gate_up_prefill: get("qwen35_nvfp4_gate_up_prefill")?,
             nvfp4_down_prefill: get("qwen35_nvfp4_down_prefill")?,
@@ -650,6 +652,12 @@ impl Qwen35Kernels {
                     && scratch.is_multiple_of(16)
                 {
                     (self.fp8_prefill, (rows / 128, n / 128), 256)
+                } else if functions.fp8 == self.wide.fp8
+                    && matches!(rows, 7 | 8)
+                    && k.is_multiple_of(512)
+                {
+                    let warps = if n <= 6144 { 1 } else { 4 };
+                    (self.fp8_decode, (n / (warps * 8), 1), 32 * warps)
                 } else {
                     (functions.fp8, grid, 128)
                 };
