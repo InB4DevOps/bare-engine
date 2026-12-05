@@ -297,3 +297,18 @@ from 3.327 to 2.967 s and 16k from 7.107 to 6.396 s. Candidate decode was
 and had 223/223 counters. The candidate missed vLLM by 13 ms on 8k prefill
 and beat it by 29 ms on 16k prefill. Evidence: `integrated-pairs.log` next
 to the matched trace. This pair predates the sliding-window integration.
+
+### Confirmed result on the integrated runtime
+
+`49942e0` combines DFlash2 window pruning with the native NVFP4 tensor-map
+projections. Three alternating pairs against `96d7d15` under the GPU lock
+used one candidate executable (SHA-256 `2558265a0f96021ef8cf4f016cce7a732588f89a9ff6bbeafa6020cbb5781128`).
+
+| Prompt | Before → after median prefill, s | vLLM prefill, s | Before → after median decode, tok/s | vLLM decode, tok/s |
+|---:|---:|---:|---:|---:|
+| 8,192 | 3.229326 → 2.863671 | 2.953719 | 67.9904 → 67.9433 | 65.4916 |
+| 16,384 | 6.914445 → 6.167918 | 6.425034 | 65.1314 → 65.1303 | 64.7525 |
+
+Every candidate run beat its matched vLLM reference on both metrics. All
+twelve runs reproduced all 256 reference IDs and 223/223 accepted/proposed.
+Raw generation results: `integrated-49942e0-ab/`.

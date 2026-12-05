@@ -76,15 +76,16 @@ rejections: only 20.7% were accepted, and decode was 9.7% slower.
 
 ### Compiled vLLM comparison at 8k and 16k
 
-On GB10, BARE `cda084e` beat compiled vLLM 0.34.0 in decode on both
-repeated prompts. Prefill was still slower. The BARE numbers are medians
-of three alternating release A/B pairs against `19b54b2`; the vLLM numbers
-are one matched timed request per length with compilation and graphs enabled.
+On GB10, BARE `49942e0` beat compiled vLLM 0.34.0 in both prefill and
+decode on the 8k and 16k repeated prompts. Each BARE result is the median
+(range) of three runs alternated with the previous build (`96d7d15`). The
+vLLM reference is one matched timed request per length with compilation and
+graphs enabled. Every candidate run cleared both thresholds for its length.
 
 | Prompt IDs | BARE prefill | vLLM prefill | BARE decode, tok/s (range) | vLLM decode, tok/s |
 |---:|---:|---:|---:|---:|
-| 8,192 | 3.650 s | 2.954 s | 68.06 (67.85–68.14) | 65.49 |
-| 16,384 | 7.970 s | 6.425 s | 65.29 (65.28–65.35) | 64.75 |
+| 8,192 | 2.864 s (2.858–2.869) | 2.954 s | 67.94 (67.94–67.97) | 65.49 |
+| 16,384 | 6.168 s (6.167–6.171) | 6.425 s | 65.13 (65.12–65.14) | 64.75 |
 
 Both engines used the same target, BF16 drafter, seven draft candidates,
 FP8 target KV, and no reusable prefix. All 256 emitted IDs matched at each
@@ -100,18 +101,10 @@ for n in 8192 16384; do
 done
 ```
 
-Subsequent optimizations reduced BARE prefill further. At `96d7d15`, BARE
-skips draft KV projections for prompt chunks already outside DFlash2's
-sliding window:
-
-| Prompt IDs | BARE prefill, s (median and range) | BARE decode, tok/s (median and range) |
-|---:|---:|---:|
-| 8,192 | 3.227 (3.209–3.231) | 67.86 (67.67–67.96) |
-| 16,384 | 6.944 (6.902–6.953) | 65.13 (65.11–65.16) |
-
-These are three alternating pairs against `fbfcea7` under the same protocol.
-All outputs and acceptance counts matched; prefill remained 0.273 s and
-0.519 s behind compiled vLLM. The [experiment ledger](../docs/superpowers/plans/2026-12-05-qwen35-vllm-throughput.md)
+The final change uses tensor-map loads in the native NVFP4 gate/up and
+down projections. It reduced median prefill from 3.229 to 2.864 s at 8k
+and from 6.914 to 6.168 s at 16k relative to the sliding-window baseline.
+The [experiment ledger](../docs/superpowers/plans/2026-12-05-qwen35-vllm-throughput.md)
 records individual A/B trials and raw result locations.
 
 ## Accuracy against the checkpoint
