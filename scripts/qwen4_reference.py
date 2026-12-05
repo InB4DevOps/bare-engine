@@ -5,8 +5,10 @@ The cases file is an array of {input_ids, forced_ids} objects. Stdout is JSON.
 Point the reference server at the pinned Hub snapshot (not a renamed copy).
 """
 import argparse
+import hashlib
 import json
 import math
+import struct
 import urllib.request
 
 MODEL = "RadixArk/Qwen4-35B-A3B-NVFP4"
@@ -60,17 +62,30 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url")
     parser.add_argument("cases", type=argparse.FileType())
+    parser.add_argument("--sparse-case", action="store_true",
+                        help="also force two positions beyond the 2048-token QSA budget")
     args = parser.parse_args()
     url = args.url.rstrip("/")
-    info = request(url + "/get_server_info")
-    path = info.get("model_path", "")
+    info = request(url + "/server_info")
+    path = request(url + "/model_info")["model_path"]
+    info["model_path"] = path
     if not (path == MODEL and info.get("revision") == REVISION or
             path.endswith(f"models--RadixArk--Qwen4-35B-A3B-NVFP4/snapshots/{REVISION}")):
         parser.error("server does not identify the pinned RadixArk snapshot")
     if info.get("speculative_algorithm") not in (None, "NONE"):
         parser.error("disable speculative decoding on the reference server")
-    fields = ("model_path", "revision", "version", "dtype", "tp_size",
-              "mamba_ssm_dtype", "qsa_indexer_dtype", "speculative_algorithm")
-    print(json.dumps({"server": {k: info.get(k) for k in fields},
-                      "cases": [capture(url, c["input_ids"], c["forced_ids"])
-                                for c in json.load(args.cases)]}, indent=2))
+    fields = ("model_path", "revision", "version", "dtype", "tp_size", "launch_command",
+              "mamba_ssm_dtype", "qsa_indexer_dtype", "kv_cache_dtype", "speculative_algorithm")
+    cases = json.load(args.cases)
+    if args.sparse_case:
+        # 513 complete groups plus one tail token. The cycle includes EOS to
+        # exercise PLE history resets without ending teacher-forced generation.
+        ids = ([760, 6511, 314, 9338, 369, 11751, 13, 248044] * 257)[:2053]
+        cases.append({"input_ids": ids, "forced_ids": [11751, 13]})
+    traces = []
+    for case in cases:
+        trace = capture(url, case["input_ids"], case["forced_ids"])
+        trace["input_ids_sha256_le_u32"] = hashlib.sha256(
+            b"".join(struct.pack("<I", i) for i in trace["input_ids"])).hexdigest()
+        traces.append(trace)
+    print(json.dumps({"server": {k: info.get(k) for k in fields}, "cases": traces}, indent=2))

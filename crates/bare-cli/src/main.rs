@@ -30,6 +30,7 @@ use bare_server::{
 
 mod chat_cli;
 mod qwen_cli;
+mod qwen4_cli;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -588,10 +589,16 @@ fn run_inference(args: &[String]) -> Result<(), String> {
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
-    if ModelKind::detect(&dir)? == ModelKind::Qwen4Moe {
-        return Err("Qwen4 generation is not available in this build".into());
+    let kind = ModelKind::detect(&dir)?;
+    if kind == ModelKind::Qwen4Moe {
+        if use_spec || fp8_dense || !images.is_empty() || prefill_chunk.is_some() {
+            return Err("Qwen4 runs text only, without speculation, --fp8-dense or --prefill-chunk".into());
+        }
+        return qwen4_cli::run(
+            &dir, mem_cfg, max_seq_len, &prompt, !raw_prompt, reasoning_effort, max_tokens, &sampling, false,
+        );
     }
-    if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
+    if kind == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
         let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
         return qwen_cli::run_inference(&dir, opts, &prompt, raw_prompt, max_tokens, &sampling, reasoning_effort);
@@ -790,10 +797,16 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let reasoning_effort = reasoning_effort.unwrap_or(0.9);
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare bench <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
-    if ModelKind::detect(&dir)? == ModelKind::Qwen4Moe {
-        return Err("Qwen4 generation is not available in this build".into());
+    let kind = ModelKind::detect(&dir)?;
+    if kind == ModelKind::Qwen4Moe {
+        if use_spec || fp8_dense || prefill_chunk.is_some() {
+            return Err("Qwen4 does not support speculation, --fp8-dense or --prefill-chunk".into());
+        }
+        return qwen4_cli::run(
+            &dir, mem_cfg, max_seq_len, &prompt, chat, reasoning_effort, tokens, &SamplingParams::default(), true,
+        );
     }
-    if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
+    if kind == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
         let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
         let prompt = if chat {
@@ -2107,10 +2120,19 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let ssd = engine_options.ssd_config()?;
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec)?;
-    if ModelKind::detect(&dir)? == ModelKind::Qwen4Moe {
-        return Err("Qwen4 generation is not available in this build".into());
+    let kind = ModelKind::detect(&dir)?;
+    if kind == ModelKind::Qwen4Moe {
+        if engine_options.use_spec || engine_options.fp8_dense || ssd.is_some()
+            || batch_lanes != 1 || prefix_slots.unwrap_or(0) != 0 {
+            return Err("Qwen4 requires one lane, no speculation, native weights and no prefix slots or SSD cache".into());
+        }
+        let backend = qwen4_cli::Backend::load(
+            &dir, model_spec.to_string_lossy().into_owned(), engine_options.mem_cfg, engine_options.max_seq_len,
+        )?;
+        eprintln!("bare serve listening on http://{bind_addr} (Qwen4, one lane, no speculation)");
+        return serve_http_with_config(&bind_addr, backend, serve_config);
     }
-    if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
+    if kind == ModelKind::Qwen3Moe {
         warn_no_spec(engine_options.use_spec, engine_options.draft_steps);
         let opts = engine_options.qwen_options();
         let model_id = model_spec.to_string_lossy().trim_end_matches('/').to_string();
