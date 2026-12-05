@@ -107,6 +107,32 @@ and from 6.914 to 6.168 s at 16k relative to the sliding-window baseline.
 The [experiment ledger](../docs/superpowers/plans/2026-12-05-qwen35-vllm-throughput.md)
 records individual A/B trials and raw result locations.
 
+### Fully warmed 32k comparison
+
+On GB10, with the same batch-one DFlash2 setup, `8baf9df` reduced median
+time to first token (TTFT) by 2.132 s and increased decode by 2.84 tok/s
+against the preceding Bare runtime. Each engine first ran a complete,
+untimed generation at 32,768 prompt IDs. Bare reset its caches; vLLM 0.34.0
+had prefix caching disabled. No timed vLLM run logged a JIT build.
+
+| 32,768 prompt IDs | TTFT, s (median and range) | Effective prefill, tok/s | Decode, tok/s (median and range) |
+|---|---:|---:|---:|
+| Bare before | 16.704 (16.623–16.719) | 1,962 | 59.79 (59.75–59.80) |
+| Bare `8baf9df` | 14.572 (14.565–14.598) | 2,249 | 62.63 (62.60–62.64) |
+| vLLM 0.34.0 | 14.964 (14.943–14.970) | 2,190 | 61.52 (61.50–61.54) |
+
+TTFT starts at in-process submission of the pre-tokenized prompt and ends at
+the first returned token. Effective prefill is prompt IDs divided by TTFT;
+decode times the next 255 tokens. All runs reproduced the same 256 IDs;
+accepted/proposed counts were 223/223 for Bare and 222/223 for vLLM.
+At 16k, Bare-before → Bare-after medians were 6.201 → 6.278 s TTFT and
+64.75 → 64.75 decode tok/s. Results are specific to this repeated prompt.
+
+To reproduce the Bare run, use the command above with `n=32768` and add
+`--full-warmup`. Use the same full-length warmup and three timed requests
+on the vLLM side. [Trial results](../docs/superpowers/plans/2026-12-05-qwen35-32k-attention.md)
+record the measured binaries and raw result locations.
+
 ## Accuracy against the checkpoint
 
 The independent reference is vLLM 0.29.0, PyTorch 2.13.0+cu130, FlashInfer 0.6.18, compressed-tensors 0.17.0, Transformers 5.16.1 and tokenizers 0.23.2. The reference loads the same compressed-tensors weights: group-16 NVFP4 W4A4 MLPs at layers 0–55; dynamic per-token activation / per-channel weight FP8 projections in attention, the final eight MLPs and the LM head. The 16 full-attention layers use static E4M3 KV with the checkpoint's per-layer K/V scales. The 48 gated delta-rule layers use FP32 recurrent state and BF16 convolution history.

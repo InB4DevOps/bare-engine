@@ -37,3 +37,26 @@ Unaligned starts must retain absolute causal bounds; incomplete tiles must not w
 
 - [ ] Run three alternating before/after pairs at 32k and a 16k regression comparison. Reject output/counter drift. Check workspace Clippy, pinned Qwen parity and DFlash tests under the GPU lock.
 - [ ] Rerun vLLM on the same 32k prompt with `vllm_full_warm.py` from `/tmp/opencode/qwen-fresh-16k-32k.9uDGCg/`; verify there is no timed JIT build. Compare three fully warmed timed runs per engine, verify all output IDs, and report median TTFT, effective prefill tok/s, and decode tok/s with ranges and raw results.
+
+## Measured results
+
+Raw generation records, microprobe and immutable binaries: `/tmp/opencode/qwen32k-native.jPmCrZ/`. All times below are full-warmup runs on GB10. Each trial compares only with its immediate baseline.
+
+| Optimization | 32k A/B finding | Decision |
+|---|---|---|
+| `d5fe93e` paired packed attention warps | 16.559 → 15.429 s TTFT | Retain for long prefixes |
+| `c5e7fcb` four packed attention warps | 15.524 → 20.991 s | Revert `cff9a9e` |
+| `b7a7b0e` eight verifier warps | 59.87 → 62.68 decode tok/s | Retain from position 32,768 |
+| `bf25325` pack once per 1,024 long-prefix prompt rows | 15.448 → 14.854 s | Retain change in direction |
+| `92f52c0` pack once per full projection chunk | 14.926 → 14.711 s | Retain |
+| `8baf9df` use original packed geometry below position 16,384 | 14.626 → 14.593 s; 16k 6.309 → 6.245 s | Retain |
+
+See the [32k comparison](../../../recipes/qwen3.8-27b-nvfp4.md#fully-warmed-32k-comparison)
+for three-pair medians and ranges. `confirmation-*.json` contains the Bare
+data, `selected-final/steady-vllm-*.json` the fresh vLLM runs, and
+`selected-final/summary.json` the medians and ranges. SHA-256 for the
+final Bare executable: `e6077b867134a41cc67307ec45b9dca50d5b78ce3d2b194a75dfdbe409d2d6a2`.
+Direct CUDA checks matched the baseline's partials and merged outputs on full,
+partial, and unaligned tiles with sentinel guards. Workspace Clippy and tests,
+eight DFlash GPU tests (including 32k forced rejection) and six pinned Qwen
+parity tests passed.
