@@ -205,8 +205,12 @@ fn launch(
 }
 
 fn launch_shared(
-    func: CUfunction, grid: (u32, u32), threads: u32, stream: &CudaStream,
-    args: &mut [*mut c_void], shared_bytes: u32,
+    func: CUfunction,
+    grid: (u32, u32),
+    threads: u32,
+    stream: &CudaStream,
+    args: &mut [*mut c_void],
+    shared_bytes: u32,
 ) -> Result<(), CudaError> {
     check(
         unsafe {
@@ -228,6 +232,38 @@ fn launch_shared(
     )
 }
 
+// Three one-producer transaction barriers sit just beyond the 48 KiB operand tile.
+const FP8_BARRIER_BYTES: u32 = 3 * size_of::<u64>() as u32;
+
+fn fp8_activation_map(
+    scratch: u64,
+    rows: u32,
+    k: u32,
+) -> Result<crate::ffi::CUtensorMap, CudaError> {
+    use crate::ffi;
+    let mut map = ffi::CUtensorMap([0; 16]);
+    check(
+        unsafe {
+            ffi::cuTensorMapEncodeTiled(
+                &mut map,
+                ffi::CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                2,
+                scratch as *mut c_void,
+                [u64::from(k), u64::from(rows)].as_ptr(),
+                [u64::from(k)].as_ptr(),
+                [64, 128].as_ptr(),
+                [1, 1].as_ptr(),
+                ffi::CU_TENSOR_MAP_INTERLEAVE_NONE,
+                ffi::CU_TENSOR_MAP_SWIZZLE_64B,
+                ffi::CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                ffi::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+            )
+        },
+        "encode FP8 prefill activation tensor map",
+    )?;
+    Ok(map)
+}
+
 // Driver copies scalar/pointer arguments during cuLaunchKernel.
 macro_rules! args {
     ($($arg:ident),*) => { &mut [$(std::ptr::from_ref(&$arg).cast_mut().cast::<c_void>()),*] };
@@ -238,7 +274,11 @@ impl Qwen35Kernels {
         let module = CudaModule::from_cubin(CUBIN)?;
         let get = |name| module.function(name).map(|f| f.raw());
         let fp8_prefill = get("qwen35_project_fp8_prefill")?;
-        crate::kernels::set_max_dyn_smem(fp8_prefill, 24, "fp8 prefill TMA barriers")?;
+        crate::kernels::set_max_dyn_smem(
+            fp8_prefill,
+            FP8_BARRIER_BYTES as usize,
+            "fp8 prefill TMA barriers",
+        )?;
         Ok(Self {
             capture_feature: get("qwen35_capture_feature")?,
             quant_fp8: get("qwen35_quant_fp8")?,
@@ -738,14 +778,15 @@ impl Qwen35Kernels {
                     && matches!(rows, 512 | 2048)
                     && scratch.is_multiple_of(16)
                 {
-                    // U8 storage, no interleave, 64-byte shared-memory swizzle.
-                    let mut map = crate::ffi::CUtensorMap([0; 16]);
-                    check(unsafe { crate::ffi::cuTensorMapEncodeTiled(
-                        &mut map, 0, 2, scratch as *mut c_void, [u64::from(k), u64::from(rows)].as_ptr(),
-                        [u64::from(k)].as_ptr(), [64,128].as_ptr(), [1,1].as_ptr(), 0, 2, 0, 0,
-                    ) }, "encode FP8 prefill activation tensor map")?;
-                    return launch_shared(self.fp8_prefill, (rows / 128, n / 128), 256, stream,
-                        args![map, weight, scales, channel_scale, rows, k, n, out, wide], 24);
+                    let map = fp8_activation_map(scratch, rows, k)?;
+                    return launch_shared(
+                        self.fp8_prefill,
+                        (rows / 128, n / 128),
+                        256,
+                        stream,
+                        args![map, weight, scales, channel_scale, rows, k, n, out, wide],
+                        FP8_BARRIER_BYTES,
+                    );
                 }
                 let (kernel, grid, threads) = if functions.fp8 == self.wide.fp8
                     && matches!(rows, 7 | 8)

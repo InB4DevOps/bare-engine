@@ -311,6 +311,9 @@ __device__ __forceinline__ void fp8_stage(Fp8PrefillStage &stage, const CUtensor
                                           const uint4 *w, uint32_t first_row, int stripe, uint64_t *barrier) {
     if (threadIdx.x == 0) {
         const unsigned bar = __cvta_generic_to_shared(barrier);
+        // A tensor-map load swizzles the activation tile for ldmatrix; the
+        // packed weights already form one contiguous 8 KiB tile. Both issue
+        // against the same 16 KiB transaction barrier.
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 16384;"
                      "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
                      "[%1], [%2, {%3,%4}], [%0];"
@@ -332,8 +335,10 @@ extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
     extern __shared__ uint64_t barriers[];
     if (threadIdx.x == 0) {
 #pragma unroll
-        for (int i = 0; i < 3; ++i)
-            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"((unsigned)__cvta_generic_to_shared(barriers+i)) : "memory");
+        for (int i = 0; i < 3; ++i) {
+            unsigned bar = __cvta_generic_to_shared(barriers + i);
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(bar) : "memory");
+        }
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     }
     __syncthreads();
@@ -348,6 +353,8 @@ extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
     for (uint32_t stripe = 0; stripe < k / 64; ++stripe) {
         if (threadIdx.x == 0) {
             unsigned bar = __cvta_generic_to_shared(barriers + stripe % 3);
+            // Each reuse of a stage flips its barrier phase. The following
+            // CTA synchronization makes the completed tile visible to all readers.
             asm volatile("{ .reg .pred done; WAIT_FP8: mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1;"
                          "@!done bra WAIT_FP8; }" :: "r"(bar), "r"((stripe / 3) & 1) : "memory");
         }

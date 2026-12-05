@@ -23,6 +23,12 @@ pub type CUdeviceptr = u64;
 #[repr(C, align(64))]
 pub struct CUtensorMap(pub [u64; 16]);
 
+pub const CU_TENSOR_MAP_DATA_TYPE_UINT8: c_int = 0;
+pub const CU_TENSOR_MAP_INTERLEAVE_NONE: c_int = 0;
+pub const CU_TENSOR_MAP_SWIZZLE_64B: c_int = 2;
+pub const CU_TENSOR_MAP_L2_PROMOTION_NONE: c_int = 0;
+pub const CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE: c_int = 0;
+
 pub const CUDA_SUCCESS: CUresult = 0;
 
 pub const CU_MEM_ATTACH_GLOBAL: c_uint = 1;
@@ -47,9 +53,18 @@ pub const CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS: c_int = 89;
 
 extern "C" {
     pub fn cuTensorMapEncodeTiled(
-        map: *mut CUtensorMap, datatype: c_int, rank: c_uint, address: *mut c_void,
-        dims: *const u64, strides: *const u64, box_dims: *const u32, elem_strides: *const u32,
-        interleave: c_int, swizzle: c_int, l2_promotion: c_int, oob_fill: c_int,
+        map: *mut CUtensorMap,
+        datatype: c_int,
+        rank: c_uint,
+        address: *mut c_void,
+        dims: *const u64,
+        strides: *const u64,
+        box_dims: *const u32,
+        elem_strides: *const u32,
+        interleave: c_int,
+        swizzle: c_int,
+        l2_promotion: c_int,
+        oob_fill: c_int,
     ) -> CUresult;
     pub fn cuInit(flags: c_uint) -> CUresult;
     pub fn cuDriverGetVersion(driverVersion: *mut c_int) -> CUresult;
