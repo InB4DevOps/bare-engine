@@ -34,7 +34,11 @@ void ab() {
     auto baseline=[&]{qwen35_delta_ab<<<dim3(n,12),256>>>(x,w,w+48*5120,o,o+n*48);};
     baseline(); auto ref=host((uint16_t*)o,96*n);timeit("baseline",baseline);
 #define AB(T,C,W) { auto fn=[&]{testab<T,C><<<dim3(n/T,96/(C*W)),32*W>>>(x,w,w+48*5120,o,o+n*48);}; fn(); if(host((uint16_t*)o,96*n)!=ref){fprintf(stderr,"AB mismatch\n");exit(2);} timeit("AB " #T "x" #C " W" #W,fn);}
+#ifdef ABWIDE
+    AB(8,4,4) AB(8,8,2) AB(8,8,4) AB(16,4,2) AB(16,4,4) AB(16,8,2) AB(16,8,4) AB(8,6,4) AB(16,6,4) AB(8,12,2) AB(8,16,2)
+#else
     AB(2,2,4) AB(4,4,4) AB(8,4,4) AB(4,8,2) AB(8,2,4) AB(2,8,4) AB(4,2,4) AB(4,4,1) AB(8,4,1)
+#endif
 }
 #ifdef RECUR
 #include "recprobe.cuh"
