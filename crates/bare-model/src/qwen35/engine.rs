@@ -684,19 +684,25 @@ impl<'a> Chunk<'a> {
             eps: e.config.rms_norm_eps,
             rope_theta: e.config.rope_theta,
         };
-        unsafe {
-            e.kernels.full_attention(
-                &e.stream,
-                q,
-                key,
-                value,
-                norm,
-                cache,
-                position as u32,
-                self.rows,
-                self.scratch,
-                gated,
-            )?;
+        // Keep the softmax partials and KV packing working set smaller than
+        // the batch used by the projection GEMMs. All tiles share the cache.
+        for offset in (0..self.rows).step_by(512) {
+            let rows = (self.rows - offset).min(512);
+            let bf16_offset = u64::from(offset) * 2;
+            unsafe {
+                e.kernels.full_attention(
+                    &e.stream,
+                    q + bf16_offset * (2 * Q) as u64,
+                    key + bf16_offset * KV as u64,
+                    value + bf16_offset * KV as u64,
+                    norm,
+                    cache,
+                    position as u32 + offset,
+                    rows,
+                    self.scratch,
+                    gated + bf16_offset * Q as u64,
+                )?;
+            }
         }
         self.project(Some(gated), &w.o, Q, HIDDEN, self.branch)
     }
