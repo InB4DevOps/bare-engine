@@ -53,3 +53,13 @@ as both references, with 255 timed and 223/223 draft acceptance.
 8k decode cleared the vLLM reference in all three pairs. Prefill still needs
 0.695 s at 8k and 1.580 s at 16k; 16k decode needs another 1.03 tok/s.
 Raw results: `19b54b2-ab/` under the paired-runner directory above.
+
+| Follow-up | A/B result (8k / 16k) | Decision |
+|---|---|---|
+| `29406aa`, increase chunk from 2,048 to 8,192 rows | Prefill 3.651 → 5.644 s / 7.961 → 11.879 s | Reverted (`cda084e`) |
+| `41c2893`, decrease chunk from 2,048 to 1,024 rows | Prefill 3.668 → 3.689 s / 7.993 → 8.228 s | Reverted (`db30386`) |
+| `9cc9f87`, distribute verifier attention values across four warps | On the 8,192-row chunk build, decode 67.22 → 68.00 / 63.72 → 64.80 tok/s | Retain for confirmation with 2,048-row chunks |
+| `6e0f376`, quantize SwiGLU in the NVFP4 gate/up epilogue | Prefill 3.677 → 3.541 s / 7.985 → 7.764 s; all packed values and scales matched the separate quantizer at 512 and 2,048 rows | Retain |
+
+Each follow-up above used one paired end-to-end run per length, with 256
+matching IDs and 223/223 draft acceptance.
