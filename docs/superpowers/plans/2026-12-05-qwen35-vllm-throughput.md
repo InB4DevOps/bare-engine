@@ -84,7 +84,15 @@ Raw results: `verify-values-2048-ab/`.
 | `f9d52c8`, process full attention in 512-row tiles inside 2,048-row projection batches | `1e9840e` | 3.526 → 3.438 | 7.735 → 7.391 | Retain |
 | `4fd74d2`, visit all recurrent gate channels before advancing the activation tile | `1e9840e` | 3.536 → 3.570 | 7.709 → 7.686 | Reverted (`1bb1224`) |
 | `9613046`, pack KV once across the 512-row tiles | `0cafaba` (isolated attention tiles) | 3.489 → 3.588 | 7.538 → 8.114 | Reverted (`4966f34`) |
+| `8f6df38`, normalize recurrent Q/K during causal convolution | `f9d52c8` | 3.433 → 3.427 | 7.378 → 7.422 | Reverted (`4e34e8a`) |
+| `d110ddf`, fill final-layer KV for all rows, evaluate only the last needed output | `f9d52c8` | 3.440 → 3.369 | 7.330 → 7.217 | Retain (`4524319`) |
 
 One matched pair per length and candidate. The integrated `f9d52c8` binary
 decoded at 67.83 and 65.05 tok/s. All runs preserved 256 IDs and 223/223
 acceptance. Its remaining prefill gaps were 0.484 s and 0.966 s.
+
+Final-layer pruning decoded at 68.02 / 65.11 tok/s, matching all IDs and
+223/223 acceptance. A separate 2,176-token nonrepeating input exercised both
+the cache-only and last-row paths: its entire prompt logits vector and the
+logits after a continuation token matched the ordinary all-row path exactly
+(`82d2662`). Raw timings: `final-prompt-row-ab/`.
