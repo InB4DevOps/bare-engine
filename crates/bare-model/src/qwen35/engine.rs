@@ -487,14 +487,20 @@ impl<'a> Chunk<'a> {
         let e = self.e;
         let mut linear = 0;
         let mut full = 0;
-        for (row, &id) in ids.iter().enumerate() {
-            copy_device_async(
-                self.residual + row as u64 * draft::ROW,
-                e.ptr(e.weights.embed) + u64::from(id) * draft::ROW,
-                HIDDEN * 2,
-                &e.stream,
-            )
-            .map_err(cuda)?;
+        if ids.len() >= 64 {
+            unsafe {
+                e.kernels.embed_prompt(&e.stream, e.ptr(e.weights.embed), self.residual, ids)
+            }.map_err(cuda)?;
+        } else {
+            for (row, &id) in ids.iter().enumerate() {
+                copy_device_async(
+                    self.residual + row as u64 * draft::ROW,
+                    e.ptr(e.weights.embed) + u64::from(id) * draft::ROW,
+                    HIDDEN * 2,
+                    &e.stream,
+                )
+                .map_err(cuda)?;
+            }
         }
         let graphs = if checkpoint || !layers.is_empty() || e.draft.is_some() {
             None

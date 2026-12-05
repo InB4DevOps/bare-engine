@@ -179,6 +179,7 @@ pub struct Qwen35Kernels {
     delta_norm_quant: CUfunction,
     hidden_norm: CUfunction,
     hidden_norm_vector: CUfunction,
+    embed_prompt: CUfunction,
     hidden_norm_nvfp4: CUfunction,
     delta_ab: CUfunction,
     delta_ab_prefill: CUfunction,
@@ -332,6 +333,7 @@ impl Qwen35Kernels {
             delta_ab_prefill: get("qwen35_delta_ab_prefill")?,
             hidden_norm: get("qwen35_hidden_norm")?,
             hidden_norm_vector: get("qwen35_hidden_norm_vector")?,
+            embed_prompt: get("qwen35_embed_prompt")?,
             hidden_norm_nvfp4: get("qwen35_hidden_norm_nvfp4")?,
             swiglu: get("qwen35_swiglu")?,
             _module: module,
@@ -358,6 +360,25 @@ impl Qwen35Kernels {
             stream,
             args![residual, branch, feature, row_stride],
         )
+    }
+
+    /// Gather a batch of BF16 embedding rows. cuLaunchKernel copies the IDs
+    /// into its parameter block before returning.
+    /// # Safety
+    /// All ids index valid 5120-wide rows of `table`. `out` has room for
+    /// `ids.len()` rows. Both addresses are 16-byte aligned, disjoint, and live
+    /// until the stream completes.
+    pub unsafe fn embed_prompt(
+        &self, stream: &CudaStream, table: u64, out: u64, ids: &[u32],
+    ) -> Result<(), CudaError> {
+        let mut batch = [0u32; 512];
+        let mut dest = out;
+        for chunk in ids.chunks(batch.len()) {
+            batch[..chunk.len()].copy_from_slice(chunk);
+            launch(self.embed_prompt, (chunk.len() as u32, 1), 256, stream, args![table, dest, batch])?;
+            dest += chunk.len() as u64 * 5120 * 2;
+        }
+        Ok(())
     }
 
     /// Normalize `[rows,5120]` and optionally add a branch to the residual.

@@ -5,6 +5,15 @@
 #include <cuda_fp8.h>
 #include "nvfp4_mma.cuh"
 
+struct PromptIds { uint32_t ids[512]; };
+extern "C" __global__ void qwen35_embed_prompt(const uint4 *table, uint4 *out,
+                                               const __grid_constant__ PromptIds prompt) {
+    constexpr int stride = 5120 * 2 / sizeof(uint4);
+    auto src = table + size_t(prompt.ids[blockIdx.x]) * stride;
+    auto dst = out + size_t(blockIdx.x) * stride;
+    for (int i = threadIdx.x; i < stride; i += blockDim.x) dst[i] = src[i];
+}
+
 // BF16 -> E4M3. Unlike the weight-only FP8 path this is dynamic token
 // quantization, including vLLM's minimum scale for tiny (and zero) rows.
 extern "C" __global__ void qwen35_quant_fp8(
