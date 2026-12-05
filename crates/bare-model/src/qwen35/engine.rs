@@ -481,7 +481,15 @@ impl<'a> Chunk<'a> {
             )
             .map_err(cuda)?;
         }
-        let replay = self.rows == 1 && !checkpoint && layers.is_empty() && e.draft.is_none();
+        let graphs = if checkpoint || !layers.is_empty() || e.draft.is_some() {
+            None
+        } else if self.rows == 1 {
+            Some(&e.decode_graphs)
+        } else if self.rows == 8 && e.flash_active {
+            e.flash.as_ref().map(|f| &f.verify_graphs)
+        } else {
+            None
+        };
         for (i, layer) in e.weights.layers.iter().enumerate() {
             let branch = (i != 0).then_some(self.branch);
             // Full attention takes the current position by value: enqueue that part eagerly.
@@ -501,8 +509,8 @@ impl<'a> Chunk<'a> {
                     Mlp::Nvfp4(w) => self.mlp(w),
                 }
             };
-            if replay {
-                let slot = &e.decode_graphs[i];
+            if let Some(graphs) = graphs {
+                let slot = &graphs[i];
                 if slot.get().is_none() {
                     let graph =
                         bare_cuda::CudaGraphExec::capture(&e.stream, enqueue).map_err(cuda)?;

@@ -13,6 +13,9 @@ struct Verification {
 }
 
 pub(super) struct Flash {
+    // Per-layer executables capture the eight-row workspace, not a cursor or
+    // token. Position-dependent full attention is enqueued outside each graph.
+    pub(super) verify_graphs: Vec<std::sync::OnceLock<bare_cuda::CudaGraphExec>>,
     model: Option<DFlash2Engine>,
     dense: InklingKernels,
     pub(super) features: DeviceBuffer,
@@ -67,6 +70,7 @@ impl Flash {
         let mut scores = DeviceBuffer::alloc_managed(BLOCK * VOCAB * 4).map_err(cuda)?;
         scores.memset_zero(&e.stream).map_err(cuda)?;
         Ok(Self {
+            verify_graphs: (0..LAYERS).map(|_| Default::default()).collect(),
             features: alloc(chunk * taps.len() * HIDDEN * 2)?,
             taps,
             model: Some(model),
