@@ -343,6 +343,7 @@ pub struct InklingKernels {
     sconv_static_prefill: *mut c_void,
     sconv_dynamic_prefill: *mut c_void,
     linear_bf16_mma_prefill: *mut c_void,
+    linear_bf16_mma_eight: *mut c_void,
     linear_f32_mma_prefill: *mut c_void,
     moe_group_experts_mma: *mut c_void,
     moe_nvfp4_w13_mma: *mut c_void,
@@ -680,6 +681,7 @@ impl InklingKernels {
             sconv_static_prefill: get("sconv_static_prefill_bf16")?,
             sconv_dynamic_prefill: get("sconv_dynamic_prefill_bf16")?,
             linear_bf16_mma_prefill: get_mma("linear_bf16_mma_prefill_bf16")?,
+            linear_bf16_mma_eight: get_mma("linear_bf16_mma_eight")?,
             linear_f32_mma_prefill: get_mma("linear_bf16_mma_prefill_f32")?,
             moe_group_experts_mma: get_mma("moe_group_experts_mma")?,
             moe_nvfp4_w13_mma: get_mma("moe_nvfp4_w13_mma")?,
@@ -1841,6 +1843,27 @@ impl InklingKernels {
         } else {
             launch_raw(self.linear_bf16_batched_tiled, (tiles, grid, 1), (256, 1, 1), stream, &mut p)
         }
+    }
+
+    /// Full eight-token DFlash2 block, with complete 16-channel and 512-K tiles.
+    pub fn linear_bf16_mma_eight(
+        &self,
+        stream: &CudaStream,
+        mut x: u64,
+        mut w: u64,
+        mut k: i32,
+        mut n: i32,
+        mut out: u64,
+    ) -> Result<(), CudaError> {
+        debug_assert!(k > 0 && k % 512 == 0 && n > 0 && n % 16 == 0);
+        let mut p = [
+            &mut x as *mut _ as *mut c_void,
+            &mut w as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut n as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.linear_bf16_mma_eight, (n as u32 / 16, 1, 1), (256, 1, 1), stream, &mut p)
     }
 
     pub fn linear_f32_batched(

@@ -463,6 +463,11 @@ fn linear_bf16_or_fp8(
     if let (Some((w_fp8, scales)), Some(fk)) = (mat.fp8, engine.fp8_kernels()) {
         fk.linear_fp8_batched_bf16(stream, x, w_fp8, scales, m, k, n, out)
             .map_err(|e| e.to_string())
+    } else if matches!(engine, DraftTarget::Qwen(..)) && m == 8 && k % 512 == 0 && n % 16 == 0 {
+        engine
+            .inkling_kernels()
+            .linear_bf16_mma_eight(stream, x, mat.bf16, k, n, out)
+            .map_err(|e| e.to_string())
     } else {
         engine
             .inkling_kernels()

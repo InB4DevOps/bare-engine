@@ -302,6 +302,70 @@ __device__ __forceinline__ void p2_cp_async_wait() {
 __device__ __forceinline__ int p2_off64(int r, int c) { return r * 64 + ((c ^ (r & 7)) << 3); }
 __device__ __forceinline__ int p2_off32(int r, int c) { return r * 32 + ((c ^ ((r >> 1) & 3)) << 3); }
 
+// Eight token rows, 16 output channels per CTA. Split K across the eight
+// warps so even a narrow projection has many weight loads in flight. Each
+// warp streams 128 contiguous bytes per weight row, double buffered.
+extern "C" __global__ void linear_bf16_mma_eight(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+    int k, int n, uint16_t* __restrict__ out
+) {
+    constexpr int warps = 8, tile_k = 64;
+    __shared__ union {
+        __align__(16) uint16_t tiles[warps][2][24 * tile_k];
+        float4 partial[warps][32];
+    } scratch;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int channel = blockIdx.x * 16;
+    const int row = lane >> 3, chunk = lane & 7;
+    auto issue = [&](int stage, int kk) {
+        uint16_t* tile = scratch.tiles[warp][stage];
+        #pragma unroll
+        for (int r = 0; r < 24; r += 4) {
+            int i = r + row;
+            const uint16_t* src = i < 16 ? w + (size_t)(channel + i) * k : x + (size_t)(i - 16) * k;
+            pm_cp_async16(tile + p2_off64(i, chunk), src + kk + chunk * 8, 16);
+        }
+    };
+    float acc[4] = {};
+    int stage = 0;
+    issue(stage, warp * tile_k);
+    pm_cp_async_commit();
+    for (int kk = warp * tile_k; kk < k; kk += warps * tile_k) {
+        if (kk + warps * tile_k < k) issue(stage ^ 1, kk + warps * tile_k);
+        pm_cp_async_commit();
+        pm_cp_async_wait<1>();
+        __syncwarp();
+        uint16_t* tile = scratch.tiles[warp][stage];
+        #pragma unroll
+        for (int j = 0; j < tile_k / 16; ++j) {
+            uint32_t a[4], b[2];
+            p2_ldsm_x4(a, p2_smem_addr(tile + p2_off64(lane & 15, 2 * j + (lane >> 4))));
+            uint32_t addr = p2_smem_addr(tile + p2_off64(16 + (lane & 7), 2 * j + ((lane >> 3) & 1)));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+                         : "=r"(b[0]), "=r"(b[1]) : "r"(addr));
+            pm_mma_16816(acc, a, b);
+        }
+        __syncwarp();
+        stage ^= 1;
+    }
+    __syncthreads();
+    scratch.partial[warp][lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    __syncthreads();
+    if (warp == 0) {
+        float4 sum = scratch.partial[0][lane];
+        #pragma unroll
+        for (int widx = 1; widx < warps; ++widx) {
+            float4 v = scratch.partial[widx][lane];
+            sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
+        }
+        int token = 2 * (lane & 3), col = channel + (lane >> 2);
+        out[token * n + col] = f32_to_bf16(sum.x);
+        out[(token + 1) * n + col] = f32_to_bf16(sum.y);
+        out[token * n + col + 8] = f32_to_bf16(sum.z);
+        out[(token + 1) * n + col + 8] = f32_to_bf16(sum.w);
+    }
+}
+
 // e4m3 block scale -> f32, identical to fp8_e4m3_to_f32 (NaN encodings decode to 0).
 __device__ __forceinline__ float p2_e4m3_scale(uint32_t b) {
     if ((b & 0x7Fu) == 0x7Fu) return 0.0f;
