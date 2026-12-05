@@ -319,3 +319,5 @@ separately with ignored tests enabled and all passed. `5e03ed5` extends
 the projection comparisons through all 2,048 rows, including BF16 outputs
 and packed SwiGLU scale bytes. All six projection tests passed on GB10,
 and the release benchmark executable remained byte-identical.
+All six pinned Qwen model-parity tests also passed with none ignored
+(`tma-window-parity.log`).
