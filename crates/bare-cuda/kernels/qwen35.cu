@@ -1038,9 +1038,8 @@ extern "C" __global__ void qwen35_delta_prepare(
     }
 }
 
-// One warp owns a complete [key_dim] row of the persistent matrix. Keep it
-// in registers throughout the chunk; neither other warps nor adjacent chunks
-// need an intermediate copy of the state.
+// Each warp keeps complete key-dimension rows in registers. During prefill
+// it reuses the query, key and gate across four independent value rows.
 template<int Values>
 __device__ void delta_recur_values(
     const __nv_bfloat16* filtered, const float4* qk, const float2* gates,
@@ -1059,16 +1058,16 @@ __device__ void delta_recur_values(
         auto* snapshot = t == 0 ? first : t == 1 ? second : t == 2 ? third : nullptr;
 #pragma unroll
         for (int i = 0; i < Values; ++i) {
-        float4& s = states[i];
-        int v = v0 + i;
-        s.x *= gate.x; s.y *= gate.x; s.z *= gate.x; s.w *= gate.x;
-        float value = float(filtered[t * conv_width + 2 * key_width + v]);
-        float residual = (value - delta_dot(s, k)) * gate.y;
-        s.x = fmaf(k.x, residual, s.x); s.y = fmaf(k.y, residual, s.y);
-        s.z = fmaf(k.z, residual, s.z); s.w = fmaf(k.w, residual, s.w);
-        if (snapshot) snapshot[v * 32 + lane] = s;
-        float y = delta_dot(s, q);
-        if (lane == 0) out[t * value_width + v] = __float2bfloat16_rn(y);
+            float4& s = states[i];
+            int v = v0 + i;
+            s.x *= gate.x; s.y *= gate.x; s.z *= gate.x; s.w *= gate.x;
+            float value = float(filtered[t * conv_width + 2 * key_width + v]);
+            float residual = (value - delta_dot(s, k)) * gate.y;
+            s.x = fmaf(k.x, residual, s.x); s.y = fmaf(k.y, residual, s.y);
+            s.z = fmaf(k.z, residual, s.z); s.w = fmaf(k.w, residual, s.w);
+            if (snapshot) snapshot[v * 32 + lane] = s;
+            float y = delta_dot(s, q);
+            if (lane == 0) out[t * value_width + v] = __float2bfloat16_rn(y);
         }
     }
 #pragma unroll
@@ -1080,9 +1079,9 @@ extern "C" __global__ void qwen35_delta_recur(
     float4* matrix, uint32_t rows, __nv_bfloat16* out, float4* first, float4* second, float4* third
 ) {
     if (rows >= 64)
-        delta_recur_values<4>(filtered,qk,gates,matrix,rows,out,first,second,third);
+        delta_recur_values<4>(filtered, qk, gates, matrix, rows, out, first, second, third);
     else
-        delta_recur_values<1>(filtered,qk,gates,matrix,rows,out,first,second,third);
+        delta_recur_values<1>(filtered, qk, gates, matrix, rows, out, first, second, third);
 }
 
 extern "C" __global__ void qwen35_delta_norm(
