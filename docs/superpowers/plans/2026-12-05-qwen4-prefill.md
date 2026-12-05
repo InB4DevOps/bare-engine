@@ -111,6 +111,12 @@ together taking 28.7% of GPU kernel time (41.1 ms). The 3,213 dense
 projections took 70.0% (100.1 ms). These fractions exclude transfers, host
 orchestration and waits; they are not percentages of end-to-end prefill time.
 
+On the same five tokens the tiled path launched 80 expert and 80 quantization
+kernels, plus 40 SwiGLU and 40 reduction kernels. Prefill under the profiler
+fell from 373.6 to 219.9 ms with identical hash `8000fe9bf84adcd9`. Dense
+projections still launched 3,213 times and took 84.5% of tiled GPU kernel
+time (93.8 ms), making them the next batching candidate on this workload.
+
 ## GB10 results
 
 Same synthetic prompt, 8,192 input tokens, 128 generated tokens, one request,
