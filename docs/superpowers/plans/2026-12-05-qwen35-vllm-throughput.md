@@ -75,3 +75,16 @@ confirmed both decode targets on `cda084e`:
 Every candidate run exceeded the compiled vLLM decode reference and matched
 all IDs and 223/223 acceptance. Neither prefill median reached vLLM.
 Raw results: `verify-values-2048-ab/`.
+
+### Subsequent prefill trials
+
+| Candidate | Immediate baseline | 8k prefill, s | 16k prefill, s | Decision |
+|---|---|---:|---:|---|
+| `1e9840e`, quantize the normalized recurrent output | `f94fd3e` | 3.557 → 3.525 | 7.780 → 7.706 | Retain |
+| `f9d52c8`, process full attention in 512-row tiles inside 2,048-row projection batches | `1e9840e` | 3.526 → 3.438 | 7.735 → 7.391 | Retain |
+| `4fd74d2`, visit all recurrent gate channels before advancing the activation tile | `1e9840e` | 3.536 → 3.570 | 7.709 → 7.686 | Reverted (`1bb1224`) |
+| `9613046`, pack KV once across the 512-row tiles | `0cafaba` (isolated attention tiles) | 3.489 → 3.588 | 7.538 → 8.114 | Reverted (`4966f34`) |
+
+One matched pair per length and candidate. The integrated `f9d52c8` binary
+decoded at 67.83 and 65.05 tok/s. All runs preserved 256 IDs and 223/223
+acceptance. Its remaining prefill gaps were 0.484 s and 0.966 s.
