@@ -465,8 +465,8 @@ __device__ __forceinline__ void nvfp4_prefill_tile(
                 const int part = (2 * j + lane / 16) ^ (lane % 8);
                 const auto addr = (uint32_t)__cvta_generic_to_shared(&activ[16 * r + lane % 16][part]);
                 uint32_t a[4];
-                asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                    : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr));
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr) : "memory");
 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
                     const uint4 v = b[c][j / 2];
