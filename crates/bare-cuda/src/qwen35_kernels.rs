@@ -859,7 +859,7 @@ impl Qwen35Kernels {
         {
             launch(
                 self.delta_recur_prefill,
-                (4, 48),
+                (2, 48),
                 128,
                 stream,
                 args![scratch, qk, gates, matrix, rows, out],
