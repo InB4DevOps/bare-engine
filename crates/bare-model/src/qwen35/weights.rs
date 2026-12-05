@@ -174,14 +174,14 @@ fn nvfp4_mlp_tiles_match_row_major() {
         let tiled_weight = upload(&tiled);
         interleave_tiles(&scales, k / 16, &mut tiled[..scales.len()], 512, 16);
         let tiled_scale = upload(&tiled[..scales.len()]);
-        let input: Vec<u8> = (0..512 * k)
+        let input: Vec<u8> = (0..2048 * k)
             .flat_map(|i| {
                 let value = ((i * 13 + i / k) % 97) as f32 - 48.;
                 ((value.to_bits() >> 16) as u16).to_le_bytes()
             })
             .collect();
         let x = upload(&input);
-        for rows in [7, 8, 63, 64, 512] {
+        for rows in [7, 8, 63, 64, 512, 2048] {
             let run = |matrix: &DeviceBuffer, block_scale: &DeviceBuffer, target: bool| {
                 let weights = ProjectionWeights::Nvfp4 {
                     packed: matrix.as_device_ptr(),
@@ -253,7 +253,7 @@ fn fused_gate_up_matches_separate_projections() {
     let stream = CudaStream::new().unwrap();
     let kernels = Qwen35Kernels::load().unwrap();
     let x = upload(
-        &(0..512 * K)
+        &(0..2048 * K)
             .flat_map(|i| {
                 let value = ((i * 17 + i / K) % 97) as f32 - 48.;
                 ((value.to_bits() >> 16) as u16).to_le_bytes()
@@ -287,8 +287,8 @@ fn fused_gate_up_matches_separate_projections() {
     let down = descriptor(&gate, &down_input);
     let gate = descriptor(&gate, &input_global);
     let up = descriptor(&up, &input_global);
-    let scratch = DeviceBuffer::alloc(gate.scratch_bytes(512, K)).unwrap();
-    for rows in [7, 8, 63, 64, 512] {
+    let scratch = DeviceBuffer::alloc(gate.scratch_bytes(2048, K)).unwrap();
+    for rows in [7, 8, 63, 64, 512, 2048] {
         let len = (rows * N * 2) as usize;
         let reference = DeviceBuffer::alloc(len).unwrap();
         let product = DeviceBuffer::alloc(len).unwrap();
@@ -320,7 +320,7 @@ fn fused_gate_up_matches_separate_projections() {
             assert!(matches!(rows, 7 | 63));
             continue;
         }
-        assert!(matches!(rows, 8 | 64 | 512));
+        assert!(matches!(rows, 8 | 64 | 512 | 2048));
         unsafe {
             for (w, out) in [(gate, &reference), (up, &product)] {
                 kernels
@@ -355,7 +355,7 @@ fn fused_gate_up_matches_separate_projections() {
             None,
             "{rows} rows"
         );
-        if rows == 512 {
+        if matches!(rows, 512 | 2048) {
             use bare_cuda::qwen35_kernels::{GateUpInput, GateUpOutput};
             // Separate down_proj writes its quantized BF16 input and group scales
             // to product. Compare those bytes directly with the fused epilogue.
