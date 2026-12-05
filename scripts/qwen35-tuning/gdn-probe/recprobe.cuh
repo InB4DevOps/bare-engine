@@ -38,6 +38,7 @@ __global__ void rec_tiles(const __nv_bfloat16 *__restrict__ filtered, const floa
 #pragma unroll
     for(int i=0;i<Values;++i) matrix[(v+i)*32+lane]=state[i];
 }
+#include "subwarp.cuh"
 void recur(){
     constexpr int n=512,s=48*128*128;
     auto x=allocate<__nv_bfloat16>(n*10240),o=allocate<__nv_bfloat16>(n*6144);
@@ -47,7 +48,10 @@ void recur(){
     auto baseline=[&]{qwen35_delta_recur<<<dim3(8,48),128>>>(x,qk,g,state,n,o,nullptr,nullptr,nullptr);};
     reset(); baseline();auto ref_o=host((uint16_t*)o,n*6144);auto ref_s=host((uint32_t*)state,s);timeit("baseline",baseline);
 #define REC(T,V,W) { auto fn=[&]{rec_tiles<T,V><<<dim3(128/(W*V),48),32*W>>>(x,qk,g,state,n,o);};reset();fn();if(host((uint16_t*)o,n*6144)!=ref_o||host((uint32_t*)state,s)!=ref_s){fprintf(stderr,"rec mismatch %d/%d/%d\n",T,V,W);exit(3);}timeit("REC t" #T " v" #V " w" #W,fn);}
-
+#ifndef SUB
     REC(1,4,4) REC(2,4,4) REC(4,4,4) REC(8,4,4) REC(4,2,4) REC(4,8,4) REC(4,4,1) REC(4,4,8) REC(4,4,2) REC(8,2,4) REC(2,8,4)
-
+#else
+#define SUBCASE(L,T,W) { auto fn=[&]{rec_sub<L,T><<<dim3(128*L/(32*W),48),32*W>>>(x,qk,g,state,n,o);};reset();fn();if(host((uint16_t*)o,n*6144)!=ref_o||host((uint32_t*)state,s)!=ref_s){fprintf(stderr,"sub mismatch %d/%d/%d\n",L,T,W);exit(3);}timeit("sub lanes" #L " tokens" #T " w" #W,fn);}
+    SUBCASE(16,1,4) SUBCASE(16,2,4) SUBCASE(16,4,4) SUBCASE(8,1,4) SUBCASE(8,2,4) SUBCASE(8,4,4) SUBCASE(4,1,4) SUBCASE(4,2,4) SUBCASE(4,4,4) SUBCASE(8,2,2) SUBCASE(8,2,8)
+#endif
 }
