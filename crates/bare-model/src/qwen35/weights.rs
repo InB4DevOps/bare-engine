@@ -276,14 +276,17 @@ fn fused_gate_up_matches_separate_projections() {
     };
     let gate = matrix(83, 2.25);
     let up = matrix(171, 1.75);
-    let descriptor = |w: &(DeviceBuffer, DeviceBuffer, DeviceBuffer)| ProjectionWeights::Nvfp4 {
+    let descriptor = |w: &(DeviceBuffer, DeviceBuffer, DeviceBuffer), input: &DeviceBuffer| ProjectionWeights::Nvfp4 {
         packed: w.0.as_device_ptr(),
         block_scale: w.1.as_device_ptr(),
-        input_global_scale: input_global.as_device_ptr(),
+        input_global_scale: input.as_device_ptr(),
         weight_global_scale: w.2.as_device_ptr(),
     };
-    let gate = descriptor(&gate);
-    let up = descriptor(&up);
+    // Transposing the dimensions for down_proj keeps the same packed byte length.
+    let down_input = upload(&3.25f32.to_le_bytes());
+    let down = descriptor(&gate, &down_input);
+    let gate = descriptor(&gate, &input_global);
+    let up = descriptor(&up, &input_global);
     let scratch = DeviceBuffer::alloc(gate.scratch_bytes(512, K)).unwrap();
     for rows in [7, 8, 63, 64, 512] {
         let len = (rows * N * 2) as usize;
@@ -352,6 +355,30 @@ fn fused_gate_up_matches_separate_projections() {
             None,
             "{rows} rows"
         );
+        if rows == 512 {
+            use bare_cuda::qwen35_kernels::{GateUpInput, GateUpOutput};
+            // Separate down_proj writes its quantized BF16 input and group scales
+            // to product. Compare those bytes directly with the fused epilogue.
+            unsafe {
+                kernels.project_target_tiled_scales(
+                    &stream, Some(reference.as_device_ptr()), down, rows, N, K,
+                    product.as_device_ptr(), ProjectionOutput::Bf16(result.as_device_ptr()),
+                ).unwrap();
+                assert!(kernels.try_nvfp4_gate_up(
+                    &stream, GateUpInput::Normalized(x.as_device_ptr()), gate, up, true, rows,
+                    scratch.as_device_ptr(), GateUpOutput::Nvfp4 {
+                        scratch: reference.as_device_ptr(), input_global: down_input.as_device_ptr(),
+                    },
+                ).unwrap());
+            }
+            stream.synchronize().unwrap();
+            let packed_bytes = (rows * N / 16 * 9) as usize;
+            let mut expected = vec![0; packed_bytes];
+            let mut actual = vec![0; packed_bytes];
+            copy_from_device_sync(&mut expected, product.as_device_ptr()).unwrap();
+            copy_from_device_sync(&mut actual, reference.as_device_ptr()).unwrap();
+            assert_eq!(expected.iter().zip(actual).position(|(a,b)| *a != b), None);
+        }
     }
 }
 
