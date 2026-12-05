@@ -312,13 +312,17 @@ __device__ __forceinline__ void fp8_copy16(uint4 *dst, const uint4 *src) {
 }
 
 __device__ __forceinline__ void fp8_stage(Fp8PrefillStage &stage, const uint4 *aq,
-                                          const uint4 *w, uint32_t row_stride, int stripe) {
+                                          const uint4 *w, uint32_t row_stride, int stripe, uint64_t *barrier) {
     int tid = threadIdx.x, row = tid / 4, segment = tid % 4;
     fp8_copy16(&stage.a[row][segment ^ ((row / 2) % 4)], aq + row * row_stride + stripe * 4 + segment);
     fp8_copy16(&stage.a[row + 64][segment ^ ((row / 2) % 4)], aq + (row + 64) * row_stride + stripe * 4 + segment);
-    const uint4 *src = w + stripe * (512 * 4) + tid;
-    fp8_copy16(&stage.b[tid], src);
-    fp8_copy16(&stage.b[tid + 256], src + 256);
+    if (tid == 0) {
+        const unsigned bar = __cvta_generic_to_shared(barrier);
+        const unsigned dst = __cvta_generic_to_shared(stage.b);
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 8192;"
+                     "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%1], [%2], 8192, [%0];"
+                     :: "r"(bar), "r"(dst), "l"(w + stripe * (512 * 4)) : "memory");
+    }
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
@@ -330,6 +334,14 @@ extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
         uint4 output[128][16];
     };
     __shared__ TileStorage storage;
+    extern __shared__ uint64_t barriers[];
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i)
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"((unsigned)__cvta_generic_to_shared(barriers+i)) : "memory");
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    }
+    __syncthreads();
     auto &stages = storage.stages;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int warp_row = (warp / 4) * 64, warp_col = (warp % 4) * 32;
@@ -337,14 +349,19 @@ extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
     aq += size_t(first_row) * (k / 16);
     w += size_t(first_col / 512 * 512) * (k / 16) + (first_col % 512) * 4;
     float acc[4][4][4] = {};
-    fp8_stage(stages[0], aq, w, k / 16, 0);
-    if (k >= 128) fp8_stage(stages[1], aq, w, k / 16, 1);
+    fp8_stage(stages[0], aq, w, k / 16, 0, barriers);
+    if (k >= 128) fp8_stage(stages[1], aq, w, k / 16, 1, barriers + 1);
     else asm volatile("cp.async.commit_group;" ::: "memory");
     for (uint32_t stripe = 0; stripe < k / 64; ++stripe) {
         asm volatile("cp.async.wait_group 1;" ::: "memory");
+        if (threadIdx.x == 0) {
+            unsigned bar = __cvta_generic_to_shared(barriers + stripe % 3);
+            asm volatile("{ .reg .pred done; WAIT_FP8: mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1;"
+                         "@!done bra WAIT_FP8; }" :: "r"(bar), "r"((stripe / 3) & 1) : "memory");
+        }
         __syncthreads(); // finish reads before issuing copies into a recycled stage
         if (stripe + 2 < k / 64)
-            fp8_stage(stages[(stripe + 2) % 3], aq, w, k / 16, stripe + 2);
+            fp8_stage(stages[(stripe + 2) % 3], aq, w, k / 16, stripe + 2, barriers + (stripe + 2) % 3);
         else asm volatile("cp.async.commit_group;" ::: "memory");
         const auto &s = stages[stripe % 3];
         uint4 b[4];

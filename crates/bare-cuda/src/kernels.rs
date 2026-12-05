@@ -460,7 +460,7 @@ fn current_sm_count() -> Result<u32, CudaError> {
 }
 
 /// Opts `func` in to `bytes` of dynamic shared memory (needed above 48 KiB).
-fn set_max_dyn_smem(func: *mut c_void, bytes: usize, op: &'static str) -> Result<(), CudaError> {
+pub(crate) fn set_max_dyn_smem(func: *mut c_void, bytes: usize, op: &'static str) -> Result<(), CudaError> {
     let code = unsafe { cuFuncSetAttribute(func, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as std::ffi::c_int) };
     if code == crate::ffi::CUDA_SUCCESS {
         Ok(())

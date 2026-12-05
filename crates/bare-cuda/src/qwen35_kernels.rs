@@ -201,6 +201,13 @@ fn launch(
     stream: &CudaStream,
     args: &mut [*mut c_void],
 ) -> Result<(), CudaError> {
+    launch_shared(func, grid, threads, stream, args, 0)
+}
+
+fn launch_shared(
+    func: CUfunction, grid: (u32, u32), threads: u32, stream: &CudaStream,
+    args: &mut [*mut c_void], shared_bytes: u32,
+) -> Result<(), CudaError> {
     check(
         unsafe {
             cuLaunchKernel(
@@ -211,7 +218,7 @@ fn launch(
                 threads,
                 1,
                 1,
-                0,
+                shared_bytes,
                 stream.raw(),
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
@@ -230,6 +237,8 @@ impl Qwen35Kernels {
     pub fn load() -> Result<Self, CudaError> {
         let module = CudaModule::from_cubin(CUBIN)?;
         let get = |name| module.function(name).map(|f| f.raw());
+        let fp8_prefill = get("qwen35_project_fp8_prefill")?;
+        crate::kernels::set_max_dyn_smem(fp8_prefill, 24, "fp8 prefill TMA barriers")?;
         Ok(Self {
             capture_feature: get("qwen35_capture_feature")?,
             quant_fp8: get("qwen35_quant_fp8")?,
@@ -251,7 +260,7 @@ impl Qwen35Kernels {
                 nvfp4: get("qwen35_project_nvfp4_tiled_scales")?,
             },
             nvfp4_mlp: get("qwen35_project_nvfp4_mlp")?,
-            fp8_prefill: get("qwen35_project_fp8_prefill")?,
+            fp8_prefill,
             fp8_decode: get("qwen35_project_fp8_decode")?,
             nvfp4_gate_up: get("qwen35_nvfp4_gate_up")?,
             nvfp4_gate_up_prefill: get("qwen35_nvfp4_gate_up_prefill")?,
@@ -739,7 +748,7 @@ impl Qwen35Kernels {
                 } else {
                     (functions.fp8, grid, 128)
                 };
-                launch(
+                launch_shared(
                     kernel,
                     grid,
                     threads,
@@ -755,6 +764,7 @@ impl Qwen35Kernels {
                         out,
                         wide
                     ],
+                    if kernel == self.fp8_prefill { 24 } else { 0 },
                 )
             }
             ProjectionWeights::Nvfp4 {
