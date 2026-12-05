@@ -25,6 +25,19 @@ __device__ __forceinline__ uint4 flash_unpack8(uint2 x) {
                       flash_unpack2(x.y), flash_unpack2(x.y >> 16));
 }
 
+// E4M3 values are exactly representable in FP16. Using FP16 here lets a
+// single value MMA retain ten fraction bits in P while softmax stays FP32.
+__device__ __forceinline__ uint32_t flash_values2(uint16_t bits) {
+    uint32_t pair;
+    asm("cvt.rn.f16x2.e4m3x2 %0,%1;" : "=r"(pair) : "h"(bits));
+    return pair;
+}
+
+__device__ __forceinline__ uint4 flash_values8(uint2 x) {
+    return make_uint4(flash_values2(x.x), flash_values2(x.x >> 16),
+                      flash_values2(x.y), flash_values2(x.y >> 16));
+}
+
 __device__ __forceinline__ void flash_mma(float (&c)[4], uint32_t a0, uint32_t a1,
                                          uint32_t a2, uint32_t a3, uint2 b) {
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
@@ -60,7 +73,7 @@ extern "C" __global__ void qwen35_flash_pack(const uint2* keys, const uint2* val
         size_t pos = size_t(blockIdx.x) * 16 + r, offset = (pos * 4 + kv) * 32 + chunk;
         uint2 zero = make_uint2(0, 0);
         sk[r][chunk ^ (r % 8)] = flash_unpack8(pos < visible ? keys[offset] : zero);
-        sv[r][chunk ^ (r % 8)] = flash_unpack8(pos < visible ? values[offset] : zero);
+        sv[r][chunk ^ (r % 8)] = flash_values8(pos < visible ? values[offset] : zero);
     }
     __syncthreads();
 #pragma unroll
@@ -115,7 +128,7 @@ __device__ __forceinline__ void flash_body(
             size_t offset = (pos * 4 + kv) * 32 + chunk;
             uint2 zero = make_uint2(0, 0);
             sk[row][chunk ^ (row % 8)] = flash_unpack8(pos < size_t(position) + rows ? keys[offset] : zero);
-            sv[row][chunk ^ (row % 8)] = flash_unpack8(pos < size_t(position) + rows ? values[offset] : zero);
+            sv[row][chunk ^ (row % 8)] = flash_values8(pos < size_t(position) + rows ? values[offset] : zero);
         }
         if constexpr (!Packed) __syncthreads();
         float scores[4][4] = {};
@@ -134,7 +147,7 @@ __device__ __forceinline__ void flash_body(
                 flash_mma(scores[n], q[d][0], q[d][1], q[d][2], q[d][3], k);
             }
         }
-        uint32_t probabilities[4][2], residual[4][2];
+        uint32_t probabilities[4][2];
         float old[2];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -158,10 +171,8 @@ __device__ __forceinline__ void flash_body(
             for (int n = 0; n < 4; ++n) {
                 float a = flash_exp2(fmaf(scores[n][r * 2], scale_log2, -m_scaled));
                 float b = flash_exp2(fmaf(scores[n][r * 2 + 1], scale_log2, -m_scaled));
-                probabilities[n][r] = flash_pair(a, b);
+                asm("cvt.rn.f16x2.f32 %0,%1,%2;" : "=r"(probabilities[n][r]) : "f"(b), "f"(a));
                 sum += a + b;
-                residual[n][r] = flash_pair(a - float(__float2bfloat16_rn(a)),
-                                            b - float(__float2bfloat16_rn(b)));
             }
             sum += __shfl_xor_sync(0xffffffff, sum, 2);
             sum += __shfl_xor_sync(0xffffffff, sum, 1);
@@ -170,23 +181,21 @@ __device__ __forceinline__ void flash_body(
 #pragma unroll
         for (int c = 0; c < 32; ++c) {
             float tile[4] = {};
-            uint2 v[2];
 #pragma unroll
             for (int k = 0; k < 2; ++k) {
+                uint2 v;
                 if constexpr (Packed) {
                     size_t off = ((start / 16 + k) * 16 + c / 2) * 32 + lane;
                     uint4 x = reinterpret_cast<const uint4*>(values)[off];
-                    v[k] = c % 2 ? make_uint2(x.z, x.w) : make_uint2(x.x, x.y);
+                    v = c % 2 ? make_uint2(x.z, x.w) : make_uint2(x.x, x.y);
                 } else {
-                    v[k] = flash_load<true>(&sv[k * 16 + lane % 16][c ^ (lane % 8)]);
+                    v = flash_load<true>(&sv[k * 16 + lane % 16][c ^ (lane % 8)]);
                 }
-                auto a = residual[2 * k], b = residual[2 * k + 1];
-                flash_mma(tile, a[0], a[1], b[0], b[1], v[k]);
-            }
-#pragma unroll
-            for (int k = 0; k < 2; ++k) {
                 auto a = probabilities[2 * k], b = probabilities[2 * k + 1];
-                flash_mma(tile, a[0], a[1], b[0], b[1], v[k]);
+                asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                    : "+f"(tile[0]), "+f"(tile[1]), "+f"(tile[2]), "+f"(tile[3])
+                    : "r"(a[0]), "r"(a[1]), "r"(b[0]), "r"(b[1]), "r"(v.x), "r"(v.y));
             }
 #pragma unroll
             for (int j = 0; j < 4; ++j)
