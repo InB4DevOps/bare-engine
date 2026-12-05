@@ -1349,6 +1349,49 @@ extern "C" __global__ void qwen35_delta_norm(
 }
 
 // Flatten launch coordinates in element units (not bytes).
+// A warp reduces one 128-channel head in the native order. Sixteen warps
+// cover the 48 heads of a token in three passes, then agree on its FP8 scale.
+extern "C" __global__ void qwen35_delta_norm_quant(
+    const __nv_bfloat16* z, const __nv_bfloat16* weight, float eps,
+    const __nv_bfloat16* recurrent, uint32_t* q, float* scales
+) {
+    const int t = threadIdx.x, lane = t % 32, warp = t / 32;
+    const size_t base = size_t(blockIdx.x) * value_width;
+    float values[3][4], amax = 0.f;
+#pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        const size_t start = base + (h * 16 + warp) * head_width + lane * 4;
+        const float4 x = make_float4(float(recurrent[start]), float(recurrent[start + 1]),
+                                     float(recurrent[start + 2]), float(recurrent[start + 3]));
+        const float inv = rsqrtf(delta_dot(x, x) / head_width + eps);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float g = float(z[start + j]);
+            const float swish = g * delta_div(1.f, 1.f + __expf(-g));
+            const float value = float(__float2bfloat16_rn(float(recurrent[start+j]) * inv * float(weight[lane*4+j]) * swish));
+            values[h][j] = value;
+            amax = fmaxf(amax, fabsf(value));
+        }
+    }
+#pragma unroll
+    for (int d = 16; d; d >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, d));
+    __shared__ float maxima[16];
+    if (lane == 0) maxima[warp] = amax;
+    __syncthreads();
+    amax = maxima[lane % 16];
+#pragma unroll
+    for (int d = 8; d; d >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, d));
+    const float scale = fmaxf(amax / 448.f, 1.f / (448.f * 512.f));
+    if (t == 0) scales[blockIdx.x] = scale;
+#pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        const float *v = values[h];
+        const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(v[0] / scale, v[1] / scale), __NV_SATFINITE, __NV_E4M3);
+        const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(v[2] / scale, v[3] / scale), __NV_SATFINITE, __NV_E4M3);
+        q[base / 4 + h * 512 + t] = lo | (hi << 16);
+    }
+}
+
 extern "C" __global__ void qwen35_capture_feature(const __nv_bfloat16 *residual,
                                                   const __nv_bfloat16 *branch,
                                                   __nv_bfloat16 *feature, uint32_t row_stride) {

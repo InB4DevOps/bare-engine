@@ -633,6 +633,7 @@ impl<'a> Chunk<'a> {
             norm: e.ptr(w.norm),
             eps: e.config.rms_norm_eps,
         };
+        let quantized = self.rows >= 64;
         unsafe {
             e.kernels.delta_checkpoint(
                 &e.stream,
@@ -641,7 +642,7 @@ impl<'a> Chunk<'a> {
                 state,
                 self.rows,
                 self.scratch,
-                gated,
+                if quantized { DeltaOutput::Fp8InScratch { recurrent: gated } } else { DeltaOutput::Bf16(gated) },
                 std::array::from_fn(|i| {
                     (checkpoint && i + 1 < self.rows as usize).then(|| {
                         let d = e.draft.as_ref().unwrap();
@@ -655,7 +656,7 @@ impl<'a> Chunk<'a> {
                 }),
             )?;
         }
-        self.project(Some(gated), &w.out, LINEAR_VALUES, HIDDEN, self.branch)
+        self.project((!quantized).then_some(gated), &w.out, LINEAR_VALUES, HIDDEN, self.branch)
     }
     fn full(&self, w: &FullAttention, ordinal: usize, position: usize) -> Result<(), CudaError> {
         const Q: usize = QUERY_HEADS * HEAD_DIM;

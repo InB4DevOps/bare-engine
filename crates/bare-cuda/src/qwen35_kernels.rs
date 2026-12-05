@@ -130,6 +130,19 @@ impl From<u64> for GateUpOutput {
     }
 }
 
+/// Store normalized BF16 output in the supplied slab, or use it for the
+/// recurrent output and place normalized FP8 data and scales in delta scratch.
+pub enum DeltaOutput {
+    Bf16(u64),
+    Fp8InScratch { recurrent: u64 },
+}
+
+impl From<u64> for DeltaOutput {
+    fn from(out: u64) -> Self {
+        Self::Bf16(out)
+    }
+}
+
 pub struct Qwen35Kernels {
     capture_feature: CUfunction,
     _module: CudaModule,
@@ -162,6 +175,7 @@ pub struct Qwen35Kernels {
     delta_recur: CUfunction,
     delta_recur_prefill: CUfunction,
     delta_norm: CUfunction,
+    delta_norm_quant: CUfunction,
     hidden_norm: CUfunction,
     hidden_norm_vector: CUfunction,
     hidden_norm_nvfp4: CUfunction,
@@ -262,6 +276,7 @@ impl Qwen35Kernels {
             delta_recur: get("qwen35_delta_recur")?,
             delta_recur_prefill: get("qwen35_delta_recur_prefill")?,
             delta_norm: get("qwen35_delta_norm")?,
+            delta_norm_quant: get("qwen35_delta_norm_quant")?,
             delta_ab: get("qwen35_delta_ab")?,
             delta_ab_prefill: get("qwen35_delta_ab_prefill")?,
             hidden_norm: get("qwen35_hidden_norm")?,
@@ -847,7 +862,7 @@ impl Qwen35Kernels {
         state: DeltaState,
         rows: u32,
         scratch: u64,
-        out: u64,
+        output: impl Into<DeltaOutput>,
         snapshots: [Option<DeltaState>; 3],
     ) -> Result<(), CudaError> {
         if rows == 0 || rows > i32::MAX as u32 {
@@ -859,6 +874,10 @@ impl Qwen35Kernels {
             });
         }
         let DeltaInputs { qkv, z, a, b } = inputs;
+        let output = output.into();
+        let out = match output {
+            DeltaOutput::Bf16(ptr) | DeltaOutput::Fp8InScratch { recurrent: ptr } => ptr,
+        };
         let DeltaWeights {
             conv,
             a_log,
@@ -940,6 +959,11 @@ impl Qwen35Kernels {
                     third_matrix
                 ],
             )?;
+        }
+        if matches!(output, DeltaOutput::Fp8InScratch { .. }) {
+            let scales = scratch + u64::from(rows) * 6144;
+            return launch(self.delta_norm_quant, (rows, 1), 512, stream,
+                          args![z, norm, eps, out, scratch, scales]);
         }
         launch(
             self.delta_norm,
