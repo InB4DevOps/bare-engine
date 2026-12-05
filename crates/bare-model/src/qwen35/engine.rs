@@ -701,6 +701,11 @@ impl<'a> Chunk<'a> {
     }
     fn mlp(&self, w: &Projections<impl DeviceWeights>, norm: TensorId) -> Result<(), CudaError> {
         let gate = self.operands;
+        let down = w.down.device(self.e);
+        let down_input = match down {
+            ProjectionWeights::Nvfp4 { input_global_scale, .. } if self.rows >= 512 => Some(input_global_scale),
+            _ => None,
+        };
         let fused = unsafe {
             self.e.kernels.try_nvfp4_gate_up(
                 &self.e.stream,
@@ -711,10 +716,19 @@ impl<'a> Chunk<'a> {
                 w.reuse_gate_input,
                 self.rows,
                 self.scratch,
-                gate,
+                down_input.map_or(GateUpOutput::Bf16(gate), |input_global|
+                    GateUpOutput::Nvfp4 { scratch: gate, input_global }),
             )?
         };
         if fused {
+            if down_input.is_some() {
+                return unsafe {
+                    self.e.kernels.project_target_tiled_scales(
+                        &self.e.stream, None, down, self.rows, INTERMEDIATE as u32, HIDDEN as u32,
+                        gate, ProjectionOutput::Bf16(self.branch),
+                    )
+                };
+            }
             return self.project(Some(gate), &w.down, INTERMEDIATE, HIDDEN, self.branch);
         }
         self.norm(norm, Some(self.branch))?;
