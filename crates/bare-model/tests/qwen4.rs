@@ -88,7 +88,7 @@ fn qwen4_multimodal_config_selects_its_own_text_backend() {
 /// Run against the JSON written by scripts/qwen4_reference.py. Always feed the
 /// fixture's next token, even after a greedy divergence.
 #[test]
-#[ignore = "requires GB10, BARE_QWEN4_DIR and a SGLang BARE_QWEN4_TRACE"]
+#[ignore = "requires GB10 and BARE_QWEN4_DIR; optionally override BARE_QWEN4_TRACE"]
 fn qwen4_teacher_forced_parity() {
     use bare_model::{qwen4::Qwen4Engine, BareModelEngine};
     use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig};
@@ -104,8 +104,10 @@ fn qwen4_teacher_forced_parity() {
     struct Capture {
         cases: Vec<Trace>,
     }
-    let path = std::env::var("BARE_QWEN4_TRACE").unwrap();
-    let fixture: Capture = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let data = std::env::var_os("BARE_QWEN4_TRACE")
+        .map(|path| std::fs::read(path).unwrap())
+        .unwrap_or_else(|| include_bytes!("fixtures/qwen4/sglang-gb10.json").to_vec());
+    let fixture: Capture = serde_json::from_slice(&data).unwrap();
     let context = fixture
         .cases
         .iter()

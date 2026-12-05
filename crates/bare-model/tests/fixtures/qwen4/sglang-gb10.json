@@ -1,0 +1,177 @@
+{
+  "hardware": "NVIDIA GB10, sm_121, driver 580.178.04, Linux arm64",
+  "container": "docker.io/lmsysorg/sglang@sha256:ee7b5f2e97a68a122f172f26bbb6bc76f7f3e505999f302059364fd4d44eefaf",
+  "server": {
+    "model_path": "/weights/models--RadixArk--Qwen4-35B-A3B-NVFP4/snapshots/7d83fac3c8f038eebf69d6373e332853fb5001a7",
+    "revision": null,
+    "version": "0.5.24.dev1+gcd1dc28",
+    "dtype": "auto",
+    "tp_size": 1,
+    "launch_command": "--model-path /weights/models--RadixArk--Qwen4-35B-A3B-NVFP4/snapshots/7d83fac3c8f038eebf69d6373e332853fb5001a7 --trust-remote-code --tp 1 --no-ple-offload-embedding --mem-fraction-static 0.65 --qsa-indexer-dtype fp8_e4m3 --linear-attn-prefill-backend flashinfer --linear-attn-decode-backend flashinfer --mamba-ssm-dtype bfloat16 --context-length 4096 --max-running-requests 1 --host 127.0.0.1 --port 39847",
+    "mamba_ssm_dtype": "bfloat16",
+    "qsa_indexer_dtype": "fp8_e4m3",
+    "kv_cache_dtype": "fp4_e4m3_block16",
+    "speculative_algorithm": null
+  },
+  "cases": [
+    {
+      "revision": "7d83fac3c8f038eebf69d6373e332853fb5001a7",
+      "input_ids": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        1496,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        7734,
+        264,
+        12654,
+        709,
+        310,
+        10562,
+        1330,
+        10300,
+        10278,
+        11140,
+        13,
+        361,
+        26003,
+        29,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068
+      ],
+      "forced_ids": [
+        760,
+        4087,
+        369,
+        2943,
+        13
+      ],
+      "greedy_ids": [
+        760,
+        1156,
+        1220,
+        29350,
+        13
+      ],
+      "logprobs": [
+        -0.0001429217227268964,
+        -19.687503814697266,
+        -2.8117451667785645,
+        -12.933195114135742,
+        -1.284779667854309
+      ],
+      "input_ids_sha256_le_u32": "9a558d970d0fcd288dd127f9c318d77a97da7e26f0da37a74ab73fbfa723c9bd"
+    },
+    {
+      "revision": "7d83fac3c8f038eebf69d6373e332853fb5001a7",
+      "input_ids": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        974,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        12675,
+        10838,
+        234,
+        232,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        248069,
+        9419,
+        0,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        17,
+        478,
+        220,
+        17,
+        30,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        248069
+      ],
+      "forced_ids": [
+        760,
+        4087,
+        369,
+        2943,
+        13
+      ],
+      "greedy_ids": [
+        332,
+        4087,
+        369,
+        2972,
+        13
+      ],
+      "logprobs": [
+        -6.871510028839111,
+        -0.38484421372413635,
+        -0.537470817565918,
+        -5.79660177230835,
+        -0.30151742696762085
+      ],
+      "input_ids_sha256_le_u32": "abb169d218e74e55f00c37f56b6304cd7b77ecd7e04069008fb0e87c160be3f3"
+    },
+    {
+      "revision": "7d83fac3c8f038eebf69d6373e332853fb5001a7",
+      "input_ids": [
+        760,
+        6511,
+        314,
+        9338,
+        369
+      ],
+      "forced_ids": [
+        11751,
+        13
+      ],
+      "greedy_ids": [
+        11751,
+        13
+      ],
+      "logprobs": [
+        -0.9698015451431274,
+        -0.5701040625572205
+      ],
+      "input_ids_sha256_le_u32": "fa7bdc58b8d16bb0db3dd7cd461fbccc9484ea7115884605ae249040d9f7bf29"
+    }
+  ]
+}
