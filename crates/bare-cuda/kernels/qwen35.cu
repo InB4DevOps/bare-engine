@@ -254,6 +254,91 @@ extern "C" __global__ void qwen35_project_fp8_wide(const uint32_t *aq, const uin
         projection<false, true, true, 2>(aq, w, as, ws, nullptr, nullptr, m, k, n, out, wide);
 }
 
+// Two K=32 MMAs per 64-byte stripe. The B tile keeps the on-device
+// (channel/8, lane, fragment) layout; A is swizzled for ldmatrix.x4.
+struct Fp8PrefillStage {
+    uint4 a[128][4];
+    uint4 b[128 * 4];
+};
+
+__device__ __forceinline__ void fp8_copy16(uint4 *dst, const uint4 *src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"((unsigned)__cvta_generic_to_shared(dst)), "l"(src) : "memory");
+}
+
+__device__ __forceinline__ void fp8_stage(Fp8PrefillStage &stage, const uint4 *aq,
+                                          const uint4 *w, uint32_t row_stride, int stripe) {
+    int tid = threadIdx.x, row = tid / 4, segment = tid % 4;
+    fp8_copy16(&stage.a[row][segment ^ ((row / 2) % 4)], aq + row * row_stride + stripe * 4 + segment);
+    fp8_copy16(&stage.a[row + 64][segment ^ ((row / 2) % 4)], aq + (row + 64) * row_stride + stripe * 4 + segment);
+    const uint4 *src = w + stripe * (512 * 4) + tid;
+    fp8_copy16(&stage.b[tid], src);
+    fp8_copy16(&stage.b[tid + 256], src + 256);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
+    const uint4 *__restrict__ aq, const uint4 *__restrict__ w, const float *__restrict__ as,
+    const __nv_bfloat16 *__restrict__ ws, uint32_t m, uint32_t k, uint32_t n, void *out, int wide) {
+    __shared__ Fp8PrefillStage stages[3];
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int warp_row = (warp / 4) * 64, warp_col = (warp % 4) * 32;
+    const uint32_t first_row = blockIdx.x * 128, first_col = blockIdx.y * 128;
+    aq += size_t(first_row) * (k / 16);
+    w += size_t(first_col / 512 * 512) * (k / 16) + (first_col % 512) * 4;
+    float acc[4][4][4] = {};
+    fp8_stage(stages[0], aq, w, k / 16, 0);
+    if (k >= 128) fp8_stage(stages[1], aq, w, k / 16, 1);
+    else asm volatile("cp.async.commit_group;" ::: "memory");
+    for (uint32_t stripe = 0; stripe < k / 64; ++stripe) {
+        asm volatile("cp.async.wait_group 1;" ::: "memory");
+        __syncthreads(); // finish reads before issuing copies into a recycled stage
+        if (stripe + 2 < k / 64)
+            fp8_stage(stages[(stripe + 2) % 3], aq, w, k / 16, stripe + 2);
+        else asm volatile("cp.async.commit_group;" ::: "memory");
+        const auto &s = stages[stripe % 3];
+        uint4 b[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) b[j] = s.b[(warp_col + j * 8) * 4 + lane];
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int row = warp_row + i * 16 + (lane % 16);
+                int segment = (2 * half + lane / 16) ^ ((row / 2) % 4);
+                uint4 a;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w)
+                             : "r"((unsigned)__cvta_generic_to_shared(&s.a[row][segment])));
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float *c = acc[i][j];
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                                 : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w),
+                                   "r"(half ? b[j].z : b[j].x), "r"(half ? b[j].w : b[j].y));
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                uint32_t r = first_row + warp_row + i * 16 + lane / 4 + (d / 2) * 8;
+                uint32_t c = first_col + warp_col + j * 8 + (lane % 4) * 2 + d % 2;
+                __nv_bfloat16 v = __float2bfloat16_rn(acc[i][j][d] * __bfloat162float(ws[c]) * as[r]);
+                size_t index = size_t(r) * n + c;
+                if (wide) static_cast<float *>(out)[index] = __bfloat162float(v);
+                else static_cast<__nv_bfloat16 *>(out)[index] = v;
+            }
+        }
+    }
+}
+
 extern "C" __global__ void qwen35_project_nvfp4_wide(const uint32_t *aq, const uint32_t *w, const uint8_t *as,
                                                      const uint8_t *ws, uint32_t m, uint32_t k, uint32_t n,
                                                      void *out, int wide, const float *input_global,
@@ -271,6 +356,243 @@ extern "C" __global__ void qwen35_project_nvfp4_tiled_scales(
         projection<true, true, true, 4, true>(aq, w, as, ws, input_global, weight_global, 1, k, n, out, wide);
     else
         projection<true, true, true, 4, true>(aq, w, as, ws, input_global, weight_global, m, k, n, out, wide);
+}
+
+// Native SM121 block-scaled MMA. A packed 128-byte stripe holds four
+// successive K=64 fragments, with all four scale words in one aligned load.
+// In the gate/up prefill variant, two token tiles share each weight fragment.
+template<int K, int N, int Rows, int TokenTiles, int Warps, int Unroll>
+__device__ void nvfp4_mlp_tile(
+    const uint32_t *__restrict__ aq, const uint32_t *__restrict__ packed,
+    const uint32_t *__restrict__ activation_scales, const uint32_t *__restrict__ weight_scales,
+    __nv_bfloat16 *out, const float *input_global, const float *weight_global) {
+    constexpr int words = K / 8, scale_words = K / 64;
+    const int lane = threadIdx.x % 32, group = lane / 4, sub = lane % 4;
+    const int first_row = blockIdx.x * (16 * TokenTiles);
+    const int channel = (blockIdx.y * Warps + threadIdx.x / 32) * 8;
+    const int tile = channel / 512 * 512, within = channel % 512;
+    const auto *weights = reinterpret_cast<const uint4 *>(packed + tile * words) + (within * 4 + lane) * 2;
+    const auto *scales = reinterpret_cast<const uint4 *>(weight_scales + tile * scale_words) + within + group;
+    float acc[TokenTiles][4] = {};
+#pragma unroll Unroll
+    for (int stripe = 0; stripe < scale_words / 4; ++stripe) {
+        const uint4 b[2] = {weights[stripe * (512 * 8)], weights[stripe * (512 * 8) + 1]};
+        const uint4 sb = scales[stripe * 512];
+#pragma unroll
+        for (int t = 0; t < TokenTiles; ++t) {
+            const int row = first_row + 16 * t + group, row1 = min(row + 8, Rows - 1);
+            const auto *sa_row = activation_scales + ((sub & 1) ? row1 : row) * scale_words;
+            const uint4 sa = reinterpret_cast<const uint4 *>(sa_row)[stripe];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int word = stripe * 32 + j * 8 + sub;
+                const uint32_t a[4] = {aq[row * words + word], aq[row1 * words + word],
+                                       aq[row * words + word + 4], aq[row1 * words + word + 4]};
+                const uint4 pair = b[j / 2];
+                nq_mma_nvfp4(acc[t], a, (j & 1) ? pair.z : pair.x, (j & 1) ? pair.w : pair.y,
+                             j == 0 ? sa.x : j == 1 ? sa.y : j == 2 ? sa.z : sa.w,
+                             j == 0 ? sb.x : j == 1 ? sb.y : j == 2 ? sb.z : sb.w);
+            }
+        }
+    }
+    const float alpha = (1.f / *input_global) * (1.f / *weight_global);
+#pragma unroll
+    for (int t = 0; t < TokenTiles; ++t) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = first_row + t * 16 + group + (i / 2) * 8;
+            if (r < Rows) out[r * N + channel + sub * 2 + i % 2] = __float2bfloat16_rn(acc[t][i] * alpha);
+        }
+    }
+}
+
+extern "C" __global__ void qwen35_project_nvfp4_mlp(
+    const uint32_t *aq, const uint32_t *w, const uint32_t *as, const uint32_t *ws,
+    uint32_t rows, uint32_t k, uint32_t n, __nv_bfloat16 *out, int wide,
+    const float *input_global, const float *weight_global) {
+    if (k == 5120)
+        nvfp4_mlp_tile<5120, 17408, 64, 2, 4, 2>(aq, w, as, ws, out, input_global, weight_global);
+    else if (rows == 512)
+        nvfp4_mlp_tile<17408, 5120, 512, 1, 8, 4>(aq, w, as, ws, out, input_global, weight_global);
+    else if (rows == 64)
+        nvfp4_mlp_tile<17408, 5120, 64, 1, 8, 4>(aq, w, as, ws, out, input_global, weight_global);
+    else
+        nvfp4_mlp_tile<17408, 5120, 8, 1, 4, 4>(aq, w, as, ws, out, input_global, weight_global);
+}
+
+__device__ __forceinline__ __nv_bfloat16 swiglu_product(__nv_bfloat16 gate, __nv_bfloat16 up) {
+    float x = float(gate);
+    return __float2bfloat16_rn(x / (1.f + expf(-x))) * up;
+}
+
+__device__ __forceinline__ uint32_t stripe_word(uint4 v, int j) {
+    return j == 0 ? v.x : j == 1 ? v.y : j == 2 ? v.z : v.w;
+}
+
+template<bool Streaming>
+__device__ __forceinline__ void load_gate_up_stripe(const uint4 *p, uint4 (&v)[2]) {
+    if constexpr (Streaming) {
+        // Verifier weights are consumed once; use a single aligned 32-byte load per lane.
+        asm("ld.global.L1::evict_first.L2::256B.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+            : "=r"(v[0].x), "=r"(v[0].y), "=r"(v[0].z), "=r"(v[0].w),
+              "=r"(v[1].x), "=r"(v[1].y), "=r"(v[1].z), "=r"(v[1].w) : "l"(p));
+    } else {
+        v[0] = p[0];
+        v[1] = p[1];
+    }
+}
+
+template<bool Verify, int Unroll>
+__device__ void gate_up_tile(
+    const uint32_t *aq, const uint4 *activation_scales,
+    const uint4 *gate, const uint4 *up, const uint4 *gate_scales, const uint4 *up_scales,
+    const float *input_global, const float *gate_global, const float *up_global,
+    __nv_bfloat16 *out) {
+    constexpr int k = 5120, n = 17408;
+    const int lane = threadIdx.x % 32, group = lane / 4, sub = lane % 4;
+    const int row = blockIdx.x * 16 + group, row1 = row + 8;
+    const int channel = (blockIdx.y * blockDim.x / 32 + threadIdx.x / 32) * 8;
+    const int tile = channel / 512 * 512, within = channel % 512;
+    const int weight_base = tile * (k / 32) + (within * 4 + lane) * 2;
+    const int scale_base = tile * (k / 256) + within + group;
+    float gate_acc[4] = {}, up_acc[4] = {};
+#pragma unroll Unroll
+    for (int stripe = 0; stripe < k / 256; ++stripe) {
+        const int wi = weight_base + stripe * 4096, si = scale_base + stripe * 512;
+        uint4 gate_words[2], up_words[2];
+        load_gate_up_stripe<Verify>(gate + wi, gate_words);
+        load_gate_up_stripe<Verify>(up + wi, up_words);
+        const uint4 gs = ((Verify && (sub & 1)) ? up_scales : gate_scales)[si];
+        const uint4 us = Verify ? uint4{} : up_scales[si];
+        const int scale_row = (!Verify && (sub & 1)) ? row1 : row;
+        const uint4 as = activation_scales[scale_row * (k / 256) + stripe];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int word = stripe * 32 + j * 8 + sub;
+            const uint4 g = gate_words[j / 2], u = up_words[j / 2];
+            const uint32_t g0 = (j & 1) ? g.z : g.x, g1 = (j & 1) ? g.w : g.y;
+            const uint32_t u0 = (j & 1) ? u.z : u.x, u1 = (j & 1) ? u.w : u.y;
+            const uint32_t a0 = aq[row * (k / 8) + word], a1 = aq[row * (k / 8) + word + 4];
+            if constexpr (Verify) {
+                // Transposed tile: eight gate and eight up channels are the 16
+                // MMA rows, the eight tokens are columns. One MMA computes both.
+                const uint32_t weights[4] = {g0, u0, g1, u1};
+                nq_mma_nvfp4(gate_acc, weights, a0, a1, stripe_word(gs, j), stripe_word(as, j));
+            } else {
+                const uint32_t a[4] = {a0, aq[row1 * (k / 8) + word], a1, aq[row1 * (k / 8) + word + 4]};
+                nq_mma_nvfp4(gate_acc, a, g0, g1, stripe_word(as, j), stripe_word(gs, j));
+                nq_mma_nvfp4(up_acc, a, u0, u1, stripe_word(as, j), stripe_word(us, j));
+            }
+        }
+    }
+    const float gate_alpha = (1.f / *input_global) * (1.f / *gate_global);
+    const float up_alpha = (1.f / *input_global) * (1.f / *up_global);
+#pragma unroll
+    for (int j = 0; j < (Verify ? 2 : 4); ++j) {
+        const int token = Verify ? sub * 2 + j : row + (j / 2) * 8;
+        const int col = channel + (Verify ? group : sub * 2 + j % 2);
+        const float u = Verify ? gate_acc[j + 2] : up_acc[j];
+        out[token * n + col] = swiglu_product(__float2bfloat16_rn(gate_acc[j] * gate_alpha),
+                                               __float2bfloat16_rn(u * up_alpha));
+    }
+}
+
+extern "C" __global__ void qwen35_nvfp4_gate_up(
+    const uint32_t *aq, const uint4 *as, const uint4 *g, const uint4 *u,
+    const uint4 *gs, const uint4 *us, const float *ig, const float *gg, const float *ug,
+    uint32_t rows, __nv_bfloat16 *out) {
+    if (rows == 8) gate_up_tile<true, 4>(aq, as, g, u, gs, us, ig, gg, ug, out);
+    else gate_up_tile<false, 2>(aq, as, g, u, gs, us, ig, gg, ug, out);
+}
+
+// A 512-token chunk fills every tile. Four warps share a swizzled 64 x
+// 256 activation stripe; each holds its weights across four token fragments.
+// In the fused kernel adjacent register tiles represent gate/up of the same
+// channels, so they also share the activation fragment and its block scales.
+template<bool Fused>
+__device__ __forceinline__ void nvfp4_prefill_tile(
+    const uint4 *aq, const uint4 *as, const uint4 *w, const uint4 *ws,
+    const uint4 *up, const uint4 *us, const float *ig, const float *wg,
+    const float *ug, __nv_bfloat16 *out) {
+    constexpr int k = Fused ? 5120 : 17408, n = Fused ? 17408 : 5120;
+    constexpr int rows = 64, columns = Fused ? 16 : 32;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int first = blockIdx.x * rows;
+    const int col = (blockIdx.y * 4 + warp) * columns;
+    const int tile = col / 512 * 512;
+    __shared__ uint4 activ[rows][8];
+    float acc[rows / 16][4][4] = {};
+    for (int stripe = 0; stripe < k / 256; ++stripe) {
+#pragma unroll
+        for (int i = threadIdx.x; i < rows * 8; i += 128) {
+            const int r = i / 8, part = i % 8;
+            activ[r][part ^ (r % 8)] = aq[(first + r) * (k / 32) + stripe * 8 + part];
+        }
+        uint4 b[4][2], sb[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const bool upper = Fused && c % 2;
+            const int within = col % 512 + (Fused ? c / 2 : c) * 8;
+            const int wi = tile * (k / 32) + stripe * 4096 + (within * 4 + lane) * 2;
+            const int si = tile * (k / 256) + stripe * 512 + within + lane / 4;
+            load_gate_up_stripe<false>((upper ? up : w) + wi, b[c]);
+            sb[c] = (upper ? us : ws)[si];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < rows / 16; ++r) {
+            const int sr = first + 16 * r + lane / 4 + (lane & 1) * 8;
+            const uint4 sa = as[sr * (k / 256) + stripe];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                // Lanes 0..15 supply rows for the first 16 bytes; lanes
+                // 16..31 supply the second half of the same MMA fragment.
+                const int part = (2 * j + lane / 16) ^ (lane % 8);
+                const auto addr = (uint32_t)__cvta_generic_to_shared(&activ[16 * r + lane % 16][part]);
+                uint32_t a[4];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr) : "memory");
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const uint4 v = b[c][j / 2];
+                    nq_mma_nvfp4(acc[r][c], a, j % 2 ? v.z : v.x, j % 2 ? v.w : v.y,
+                                 stripe_word(sa, j), stripe_word(sb[c], j));
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const float alpha = (1.f / *ig) * (1.f / *wg);
+    const float up_alpha = Fused ? (1.f / *ig) * (1.f / *ug) : 0.f;
+#pragma unroll
+    for (int r = 0; r < rows / 16; ++r) {
+#pragma unroll
+        for (int c = 0; c < columns / 8; ++c) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int row = first + 16 * r + lane / 4 + (j / 2) * 8;
+                const int channel = col + c * 8 + lane % 4 * 2 + j % 2;
+                __nv_bfloat16 value = __float2bfloat16_rn(acc[r][Fused ? 2 * c : c][j] * alpha);
+                if constexpr (Fused)
+                    value = swiglu_product(value, __float2bfloat16_rn(acc[r][2 * c + 1][j] * up_alpha));
+                out[row * n + channel] = value;
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void qwen35_nvfp4_gate_up_prefill(
+    const uint4 *aq, const uint4 *as, const uint4 *g, const uint4 *u,
+    const uint4 *gs, const uint4 *us, const float *ig, const float *gg, const float *ug,
+    uint32_t rows, __nv_bfloat16 *out) {
+    nvfp4_prefill_tile<true>(aq, as, g, gs, u, us, ig, gg, ug, out);
+}
+
+extern "C" __global__ __launch_bounds__(128) void qwen35_nvfp4_down_prefill(
+    const uint4 *aq, const uint4 *w, const uint4 *as, const uint4 *ws,
+    uint32_t rows, uint32_t k, uint32_t n, __nv_bfloat16 *out, int wide,
+    const float *ig, const float *wg) {
+    nvfp4_prefill_tile<false>(aq, as, w, ws, nullptr, nullptr, ig, wg, nullptr, out);
 }
 
 __device__ __forceinline__ float warp_sum(float x) {
@@ -433,45 +755,29 @@ __device__ void attention_short(const __nv_bfloat16* query, const __nv_fp8_e4m3*
     }
 }
 
-// Up to four contiguous KV partitions, each with its own normalization max.
-// Determine their boundaries from this query's visible prefix, not chunk end.
-// Eight warps cooperate on a tile. As in XQA/FlashInfer, QK accumulates
-// in FP32, then the exponentials round to BF16 for both rowsum and P*V.
-extern "C" __global__ void qwen35_attend(const __nv_bfloat16* query, const __nv_fp8x4_e4m3* keys,
-                                         const __nv_fp8x4_e4m3* values,
-                                         const __nv_bfloat16* k_scale, const __nv_bfloat16* v_scale,
-                                         uint32_t position, uint32_t splits, float* partials) {
-    int t = threadIdx.x, warp = t / 32, lane = t % 32;
-    int head = blockIdx.y / splits, split = blockIdx.y % splits;
-    size_t query_head = size_t(blockIdx.x) * 24 + head;
-    size_t visible = size_t(position) + blockIdx.x + 1;
-    if (visible <= 256) {
-        float* out = partials + (query_head * splits + split) * 258;
-        if (split != 0) {
-            out[t] = 0.f;
-            if (t == 0) {
-                out[256] = -INFINITY;
-                out[257] = 0.f;
-            }
-            return;
-        }
-        size_t index = (head / 6) * 256;
-        // XQA carries a shared KV scale and the Q:V ratio. The two FP32
-        // operations are observable at BF16 softmax rounding boundaries.
-        float vs = float(*v_scale);
-        float qk_scale = (__fdiv_rn(float(*k_scale), vs) * vs) / 16.f;
-        attention_short(
-            query + query_head * 256, reinterpret_cast<const __nv_fp8_e4m3*>(keys) + index,
-            reinterpret_cast<const __nv_fp8_e4m3*>(values) + index, visible, qk_scale, out);
-        return;
-    }
-    const __nv_bfloat16* q = query + query_head * 256 + lane * 4;
-    float qreg[8], acc[8] = {};
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) qreg[i] = float(q[(i / 4) * 128 + i % 4]);
+// Group consecutive query heads from the same token and KV head; their
+// partition boundaries and causal masks coincide. Only KV fetch and unpack
+// are shared: every per-head dot, rowsum and numerator keeps its original order.
+template <int Heads, int Warps = 8>
+__device__ void attention_long(const __nv_bfloat16* query, const __nv_fp8x4_e4m3* keys,
+                               const __nv_fp8x4_e4m3* values, const __nv_bfloat16* k_scale,
+                               size_t visible, int head, int split, int splits, float* partials) {
+    const int t = threadIdx.x, warp = t / 32, lane = t % 32;
+    const size_t query_head = size_t(blockIdx.x) * 24 + head;
+    static_assert(Warps == 8 || Warps == 16);
+    constexpr int channels = 64 / Warps;
+    const int value_half = Warps == 8 ? 0 : warp / 8;
+    const int value_warp = Warps == 8 ? warp : warp % 8;
+    float qreg[Heads][8], acc[Heads][channels] = {};
     float max_score = -INFINITY, denom = 0.f;
+#pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+        const auto* q = query + (query_head + h) * 256 + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) qreg[h][i] = float(q[(i / 4) * 128 + i % 4]);
+    }
     float scale = float(*k_scale) * (1.f / 16.f); // 1/sqrt(head_dim)
-    __shared__ float scores[64], weights[64], numerators[8][256];
+    __shared__ float scores[Heads][64], weights[Heads][64], old_scale[Heads], numerators[8][256];
     size_t tiles = (visible + 63) / 64;
     size_t tiles_per_split = (tiles + 3) / 4;
     size_t end = min(visible, (split + 1) * tiles_per_split * 64);
@@ -479,72 +785,140 @@ extern "C" __global__ void qwen35_attend(const __nv_bfloat16* query, const __nv_
         // Only the final incomplete stripe needs bounds checks inside the unrolled loops.
         auto accumulate = [&](auto full) {
 #pragma unroll
-            for (int i = warp; i < 64; i += 8) {
-                float score = -INFINITY;
-                if (decltype(full)::value || stripe + i < visible) {
+            for (int i = warp; i < 64; i += Warps) {
+                bool valid = decltype(full)::value || stripe + i < visible;
+                float dot[Heads] = {};
+                if (valid) {
                     size_t idx = ((stripe + i) * 4 + head / 6) * 64 + lane;
-                    float dot = 0.f;
 #pragma unroll
                     for (int j = 0; j < 2; ++j) {
                         float4 k = float4(keys[idx + j * 32]);
-                        dot += qreg[j * 4] * k.x + qreg[j * 4 + 1] * k.y + qreg[j * 4 + 2] * k.z +
-                               qreg[j * 4 + 3] * k.w;
+#pragma unroll
+                        for (int h = 0; h < Heads; ++h)
+                            dot[h] += qreg[h][j * 4] * k.x + qreg[h][j * 4 + 1] * k.y +
+                                      qreg[h][j * 4 + 2] * k.z + qreg[h][j * 4 + 3] * k.w;
                     }
-                    score = warp_sum(dot) * scale;
                 }
-                if (lane == 0)
-                    scores[i] = score;
+#pragma unroll
+                for (int h = 0; h < Heads; ++h) {
+                    float score = valid ? warp_sum(dot[h]) * scale : -INFINITY;
+                    if (lane == 0) scores[h][i] = score;
+                }
             }
             __syncthreads();
-            float s0 = scores[lane], s1 = scores[lane + 32];
-            float m = fmaxf(max_score, fmaxf(s0, s1));
-            for (int d = 16; d; d >>= 1)
-                m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, d));
-            float old = __expf(max_score - m);
-            float p0 = float(__float2bfloat16_rn(__expf(s0 - m)));
-            float p1 = float(__float2bfloat16_rn(__expf(s1 - m)));
-            if (warp == 0) {
-                weights[lane] = p0;
-                weights[lane + 32] = p1;
+            // Each warp normalizes one whole query head. All value warps
+            // consume those same rounded weights and the same rescale.
+            if (warp < Heads) {
+                float s0 = scores[warp][lane], s1 = scores[warp][lane + 32];
+                float m = fmaxf(max_score, fmaxf(s0, s1));
+                for (int d = 16; d; d >>= 1)
+                    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, d));
+                float old = __expf(max_score - m);
+                float p0 = float(__float2bfloat16_rn(__expf(s0 - m)));
+                float p1 = float(__float2bfloat16_rn(__expf(s1 - m)));
+                weights[warp][lane] = p0;
+                weights[warp][lane + 32] = p1;
+                if (lane == 0) old_scale[warp] = old;
+                denom = denom * old + warp_sum(p0 + p1);
+                max_score = m;
             }
-            denom = denom * old + warp_sum(p0 + p1);
-            max_score = m;
             __syncthreads();
-            float tile[8] = {};
+            float tile[Heads][channels] = {};
 #pragma unroll
-            for (int i = warp; i < 64 && (decltype(full)::value || stripe + i < visible); i += 8) {
-                size_t idx = ((stripe + i) * 4 + head / 6) * 64 + lane;
-                float weight = weights[i];
+            for (int i = value_warp; i < 64 && (decltype(full)::value || stripe + i < visible); i += 8) {
+                size_t idx = ((stripe + i) * 4 + head / 6) * 64 + lane + value_half * 32;
 #pragma unroll
-                for (int j = 0; j < 2; ++j) {
+                for (int j = 0; j < channels / 4; ++j) {
                     float4 v = float4(values[idx + j * 32]);
-                    tile[j * 4] += weight * v.x;
-                    tile[j * 4 + 1] += weight * v.y;
-                    tile[j * 4 + 2] += weight * v.z;
-                    tile[j * 4 + 3] += weight * v.w;
+#pragma unroll
+                    for (int h = 0; h < Heads; ++h) {
+                        float weight = weights[h][i];
+                        tile[h][j * 4] += weight * v.x;
+                        tile[h][j * 4 + 1] += weight * v.y;
+                        tile[h][j * 4 + 2] += weight * v.z;
+                        tile[h][j * 4 + 3] += weight * v.w;
+                    }
                 }
             }
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
-                acc[i] = acc[i] * old + tile[i];
+            for (int h = 0; h < Heads; ++h)
+#pragma unroll
+                for (int i = 0; i < channels; ++i)
+                    acc[h][i] = acc[h][i] * old_scale[h] + tile[h][i];
         };
         if (stripe + 64 <= visible)
             accumulate(std::true_type{});
         else
             accumulate(std::false_type{});
     }
-#pragma unroll
-    for (int i = 0; i < 8; ++i)
-        numerators[warp][(i / 4) * 128 + lane * 4 + i % 4] = acc[i];
-    __syncthreads();
-    float* out = partials + (query_head * splits + split) * 258;
-    float num = 0.f;
-    for (int w = 0; w < 8; ++w) num += numerators[w][t];
-    out[t] = num;
-    if (t == 0) {
+    if (warp < Heads && lane == 0) {
+        float* out = partials + ((query_head + warp) * splits + split) * 258;
         out[256] = max_score;
         out[257] = denom;
     }
+#pragma unroll
+    for (int h = 0; h < Heads; ++h) {
+#pragma unroll
+        for (int i = 0; i < channels; ++i)
+            numerators[value_warp][(i / 4 + value_half) * 128 + lane * 4 + i % 4] = acc[h][i];
+        __syncthreads();
+        float* out = partials + ((query_head + h) * splits + split) * 258;
+        if (Warps == 8 || t < 256) {
+            float num = 0.f;
+            for (int w = 0; w < 8; ++w) num += numerators[w][t];
+            out[t] = num;
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void qwen35_attend(const __nv_bfloat16* query, const __nv_fp8x4_e4m3* keys,
+                                         const __nv_fp8x4_e4m3* values,
+                                         const __nv_bfloat16* k_scale, const __nv_bfloat16* v_scale,
+                                         uint32_t position, uint32_t splits, float* partials) {
+    int t = threadIdx.x;
+    int head = blockIdx.y / splits, split = blockIdx.y % splits;
+    size_t query_head = size_t(blockIdx.x) * 24 + head;
+    size_t visible = size_t(position) + blockIdx.x + 1;
+    if (visible > 256) {
+        attention_long<1>(query, keys, values, k_scale, visible, head, split, splits, partials);
+        return;
+    }
+    float* out = partials + (query_head * splits + split) * 258;
+    if (split != 0) {
+        out[t] = 0.f;
+        if (t == 0) {
+            out[256] = -INFINITY;
+            out[257] = 0.f;
+        }
+        return;
+    }
+    size_t index = (head / 6) * 256;
+    // XQA carries a shared KV scale and the Q:V ratio. The two FP32
+    // operations are observable at BF16 softmax rounding boundaries.
+    float vs = float(*v_scale);
+    float qk_scale = (__fdiv_rn(float(*k_scale), vs) * vs) / 16.f;
+    attention_short(
+        query + query_head * 256, reinterpret_cast<const __nv_fp8_e4m3*>(keys) + index,
+        reinterpret_cast<const __nv_fp8_e4m3*>(values) + index, visible, qk_scale, out);
+}
+
+extern "C" __global__ void qwen35_attend_grouped(
+    const __nv_bfloat16* query, const __nv_fp8x4_e4m3* keys, const __nv_fp8x4_e4m3* values,
+    const __nv_bfloat16* k_scale, uint32_t position, float* partials
+) {
+    attention_long<3>(query, keys, values, k_scale, size_t(position) + blockIdx.x + 1,
+                      (blockIdx.y / 4) * 3, blockIdx.y % 4, 4, partials);
+}
+
+// A single query row has only 96 partitions. Give each partition more
+// warps for QK and split each value warp over two 128-channel halves.
+extern "C" __global__ void qwen35_attend_single(
+    const __nv_bfloat16* query, const __nv_fp8x4_e4m3* keys, const __nv_fp8x4_e4m3* values,
+    const __nv_bfloat16* k_scale, uint32_t position, float* partials
+) {
+    attention_long<1, 16>(query, keys, values, k_scale, size_t(position) + 1,
+                          blockIdx.y / 4, blockIdx.y % 4, 4, partials);
 }
 
 extern "C" __global__ void qwen35_merge_gate(
@@ -619,6 +993,31 @@ extern "C" __global__ void qwen35_delta_conv(
     history[c] = x0; history[conv_width+c] = x1; history[2*conv_width+c] = x2;
 }
 
+// For long chunks each CTA can start its own token stripe directly from the
+// previous three input rows. The caller commits the final three rows only
+// after every CTA has finished reading the incoming history.
+extern "C" __global__ void qwen35_delta_conv_prefill(
+    const __nv_bfloat16 *qkv, const __nv_bfloat16 *weight, const __nv_bfloat16 *history,
+    uint32_t rows, __nv_bfloat16 *filtered) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr int stripe = 8;
+    const size_t start = size_t(blockIdx.y) * stripe;
+    const __nv_bfloat16 *prev = (start ? qkv + (start - 3) * conv_width : history) + c;
+    __nv_bfloat16 x0 = prev[0], x1 = prev[conv_width], x2 = prev[2 * conv_width];
+    const auto *w = weight + 4 * c;
+#pragma unroll
+    for (int i = 0; i < stripe; ++i) {
+        const size_t t = start + i;
+        if (t >= rows) break;
+        const size_t index = t * conv_width + c;
+        const auto x3 = qkv[index];
+        const float sum = float(__hmul(x0, w[0])) + float(__hmul(x1, w[1]))
+                        + float(__hmul(x2, w[2])) + float(__hmul(x3, w[3]));
+        filtered[index] = __float2bfloat16_rn(delta_div(sum, 1.f + __expf(-sum)));
+        x0 = x1; x1 = x2; x2 = x3;
+    }
+}
+
 extern "C" __global__ void qwen35_delta_prepare(
     const __nv_bfloat16* filtered, const __nv_bfloat16* a, const __nv_bfloat16* b,
     const __nv_bfloat16* a_log, const __nv_bfloat16* dt_bias, float4* qk, float2* gates
@@ -642,29 +1041,48 @@ extern "C" __global__ void qwen35_delta_prepare(
 // One warp owns a complete [key_dim] row of the persistent matrix. Keep it
 // in registers throughout the chunk; neither other warps nor adjacent chunks
 // need an intermediate copy of the state.
-extern "C" __global__ void qwen35_delta_recur(
+template<int Values>
+__device__ void delta_recur_values(
     const __nv_bfloat16* filtered, const float4* qk, const float2* gates,
     float4* matrix, uint32_t rows, __nv_bfloat16* out, float4* first, float4* second, float4* third
 ) {
     int lane = threadIdx.x % 32, vh = blockIdx.y;
-    int v = vh * head_width + blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    int v0 = vh * head_width + (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * Values;
     int kh = vh / (value_heads / key_heads);
-    float4 s = matrix[v * 32 + lane];
+    float4 states[Values];
+#pragma unroll
+    for (int i = 0; i < Values; ++i) states[i] = matrix[(v0 + i) * 32 + lane];
     for (size_t t = 0; t < rows; ++t) {
         const float4* head = qk + (t * 2 * key_heads + kh) * 32 + lane;
         float4 q = head[0], k = head[key_width/4];
         float2 gate = gates[t * value_heads + vh];
+        auto* snapshot = t == 0 ? first : t == 1 ? second : t == 2 ? third : nullptr;
+#pragma unroll
+        for (int i = 0; i < Values; ++i) {
+        float4& s = states[i];
+        int v = v0 + i;
         s.x *= gate.x; s.y *= gate.x; s.z *= gate.x; s.w *= gate.x;
         float value = float(filtered[t * conv_width + 2 * key_width + v]);
         float residual = (value - delta_dot(s, k)) * gate.y;
         s.x = fmaf(k.x, residual, s.x); s.y = fmaf(k.y, residual, s.y);
         s.z = fmaf(k.z, residual, s.z); s.w = fmaf(k.w, residual, s.w);
-        auto* snapshot = t == 0 ? first : t == 1 ? second : t == 2 ? third : nullptr;
         if (snapshot) snapshot[v * 32 + lane] = s;
         float y = delta_dot(s, q);
         if (lane == 0) out[t * value_width + v] = __float2bfloat16_rn(y);
+        }
     }
-    matrix[v * 32 + lane] = s;
+#pragma unroll
+    for (int i = 0; i < Values; ++i) matrix[(v0 + i) * 32 + lane] = states[i];
+}
+
+extern "C" __global__ void qwen35_delta_recur(
+    const __nv_bfloat16* filtered, const float4* qk, const float2* gates,
+    float4* matrix, uint32_t rows, __nv_bfloat16* out, float4* first, float4* second, float4* third
+) {
+    if (rows >= 64)
+        delta_recur_values<4>(filtered,qk,gates,matrix,rows,out,first,second,third);
+    else
+        delta_recur_values<1>(filtered,qk,gates,matrix,rows,out,first,second,third);
 }
 
 extern "C" __global__ void qwen35_delta_norm(
@@ -819,10 +1237,7 @@ extern "C" __global__ void qwen35_hidden_norm_vector(__nv_bfloat16 *residual, co
 
 extern "C" __global__ void qwen35_swiglu(__nv_bfloat16 *gate, const __nv_bfloat16 *up, unsigned n) {
     size_t i = row_offset(blockIdx.x, blockDim.x) + threadIdx.x;
-    if (i < n) {
-        float x = float(gate[i]);
-        gate[i] = __float2bfloat16_rn(x / (1.f + expf(-x))) * up[i];
-    }
+    if (i < n) gate[i] = swiglu_product(gate[i], up[i]);
 }
 
 // Two unquantized 48x5120 projections feed each recurrence. Use the same

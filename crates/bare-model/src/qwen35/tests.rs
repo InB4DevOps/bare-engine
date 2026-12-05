@@ -252,6 +252,25 @@ fn malformed_configs_name_the_field() {
 }
 
 #[test]
+fn gate_up_reuse_depends_on_checkpoint_input_divisors() {
+    let f = Fixture::new();
+    let cfg = f.config(|_| {}).unwrap();
+    let archive = f.archive(|h| {
+        h["model.language_model.layers.0.mlp.up_proj.input_global_scale"]["fixture_f32_bits"] =
+            json!(1.5f32.to_bits());
+        h["model.language_model.layers.1.mlp.up_proj.weight_global_scale"]["fixture_f32_bits"] =
+            json!(2.5f32.to_bits());
+    });
+    let binding = Qwen35Binding::bind(&cfg, &archive).unwrap();
+    for (layer, reuse) in [(0, false), (1, true)] {
+        let Mlp::Nvfp4(mlp) = &binding.weights().layers[layer].mlp else {
+            panic!("expected an NVFP4 MLP at layer {layer}");
+        };
+        assert_eq!(mlp.reuse_gate_input, reuse);
+    }
+}
+
+#[test]
 fn calibration_scalars_require_positive_finite_payloads() {
     let f = Fixture::new();
     let cfg = f.config(|_| {}).unwrap();

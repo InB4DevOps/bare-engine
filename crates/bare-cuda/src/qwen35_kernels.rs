@@ -30,7 +30,7 @@ pub enum ProjectionWeights {
 pub fn target_weight_tile(fp8: bool, rows: usize, row_bytes: usize) -> (usize, usize) {
     if fp8 && rows.is_multiple_of(512) && row_bytes.is_multiple_of(64) {
         (512, 64)
-    } else if !fp8 && rows == 17408 && row_bytes == 2560 {
+    } else if !fp8 && matches!((rows, row_bytes), (17408, 2560) | (5120, 8704)) {
         (512, 128)
     } else {
         (128, 32)
@@ -121,12 +121,20 @@ pub struct Qwen35Kernels {
     paired: ProjectionFunctions,
     wide: ProjectionFunctions,
     wide_tiled_scales: ProjectionFunctions,
+    fp8_prefill: CUfunction,
+    nvfp4_mlp: CUfunction,
+    nvfp4_gate_up: CUfunction,
+    nvfp4_gate_up_prefill: CUfunction,
+    nvfp4_down_prefill: CUfunction,
     quant_fp8_vector: CUfunction,
     quant_nvfp4: CUfunction,
     prepare_qkv: CUfunction,
     attend: CUfunction,
+    attend_grouped: CUfunction,
+    attend_single: CUfunction,
     merge_gate: CUfunction,
     delta_conv: CUfunction,
+    delta_conv_prefill: CUfunction,
     delta_prepare: CUfunction,
     delta_recur: CUfunction,
     delta_norm: CUfunction,
@@ -202,6 +210,11 @@ impl Qwen35Kernels {
                 fp8: get("qwen35_project_fp8_wide")?,
                 nvfp4: get("qwen35_project_nvfp4_tiled_scales")?,
             },
+            nvfp4_mlp: get("qwen35_project_nvfp4_mlp")?,
+            fp8_prefill: get("qwen35_project_fp8_prefill")?,
+            nvfp4_gate_up: get("qwen35_nvfp4_gate_up")?,
+            nvfp4_gate_up_prefill: get("qwen35_nvfp4_gate_up_prefill")?,
+            nvfp4_down_prefill: get("qwen35_nvfp4_down_prefill")?,
             paired: ProjectionFunctions {
                 fp8: get("qwen35_project_fp8_paired")?,
                 nvfp4: get("qwen35_project_nvfp4_paired")?,
@@ -209,8 +222,11 @@ impl Qwen35Kernels {
             quant_nvfp4: get("qwen35_quant_nvfp4")?,
             prepare_qkv: get("qwen35_prepare_qkv")?,
             attend: get("qwen35_attend")?,
+            attend_grouped: get("qwen35_attend_grouped")?,
+            attend_single: get("qwen35_attend_single")?,
             merge_gate: get("qwen35_merge_gate")?,
             delta_conv: get("qwen35_delta_conv")?,
+            delta_conv_prefill: get("qwen35_delta_conv_prefill")?,
             delta_prepare: get("qwen35_delta_prepare")?,
             delta_recur: get("qwen35_delta_recur")?,
             delta_norm: get("qwen35_delta_norm")?,
@@ -313,6 +329,77 @@ impl Qwen35Kernels {
             stream,
             args![gate, up, n],
         )
+    }
+
+    /// Try the shared-input NVFP4 MLP. Returns false without launching if ineligible.
+    /// # Safety
+    /// Input is BF16 `[rows,5120]`; output is BF16 `[rows,17408]`. For eligible
+    /// calls both matrices and scales must use the target gate/up tile layout.
+    /// `reuse_input` requires equal positive input divisors, even if stored at
+    /// different addresses. Scratch must hold `gate.scratch_bytes(rows,5120)`.
+    /// Writable regions must be disjoint from all others; order and retain all
+    /// regions on `stream` until completion.
+    pub unsafe fn try_nvfp4_gate_up(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        gate: ProjectionWeights,
+        up: ProjectionWeights,
+        reuse_input: bool,
+        rows: u32,
+        scratch: u64,
+        out: u64,
+    ) -> Result<bool, CudaError> {
+        let warps: u32 = match rows {
+            64 | 512 => 4,
+            8 => 1,
+            _ => return Ok(false),
+        };
+        let (
+            ProjectionWeights::Nvfp4 {
+                packed: g,
+                block_scale: gs,
+                input_global_scale: ig,
+                weight_global_scale: gg,
+            },
+            ProjectionWeights::Nvfp4 {
+                packed: u,
+                block_scale: us,
+                weight_global_scale: ug,
+                ..
+            },
+        ) = (gate, up)
+        else {
+            return Ok(false);
+        };
+        if !reuse_input || !(scratch | g | gs | u | us).is_multiple_of(16) {
+            return Ok(false);
+        }
+        if rows == 8 && !(g | u).is_multiple_of(32) {
+            return Ok(false);
+        }
+        let k = 5120u32;
+        let scales = scratch + u64::from(rows * (k / 2));
+        launch(
+            self.quant_nvfp4,
+            (rows, (k / 16).div_ceil(128)),
+            128,
+            stream,
+            args![x, scratch, scales, k, ig],
+        )?;
+        let (kernel, grid) = if rows == 512 {
+            (self.nvfp4_gate_up_prefill, (8, 17408 / 64))
+        } else {
+            (self.nvfp4_gate_up, (rows.div_ceil(16), 17408 / (8 * warps)))
+        };
+        launch(
+            kernel,
+            grid,
+            32 * warps,
+            stream,
+            args![scratch, scales, g, u, gs, us, ig, gg, ug, rows, out],
+        )?;
+        Ok(true)
     }
 
     /// Quantize BF16 `[rows,k]` then project to `[rows,n]`. Asynchronous,
@@ -448,7 +535,7 @@ impl Qwen35Kernels {
         }
     }
 
-    /// Project using the engine's tiled weights and NVFP4 gate/up scale layout.
+    /// Project using the engine's tiled weights and NVFP4 MLP scale layout.
     /// # Safety
     /// As for `project_target`, except that for a `(512,128)` NVFP4 weight tile
     /// the associated block scales must be 16-byte aligned, in `(512,16)` tiles
@@ -558,10 +645,18 @@ impl Qwen35Kernels {
                         args![x, scratch, scales, k],
                     )?;
                 }
+                let (kernel, grid, threads) = if functions.fp8 == self.wide.fp8
+                    && rows == 512
+                    && scratch.is_multiple_of(16)
+                {
+                    (self.fp8_prefill, (rows / 128, n / 128), 256)
+                } else {
+                    (functions.fp8, grid, 128)
+                };
                 launch(
-                    functions.fp8,
+                    kernel,
                     grid,
-                    128,
+                    threads,
                     stream,
                     args![
                         scratch,
@@ -592,10 +687,27 @@ impl Qwen35Kernels {
                         args![x, scratch, scales, k, input_global_scale],
                     )?;
                 }
+                // Only the tiled-scale layout can use the full-stripe MLP kernel.
+                // Tails, wider outputs and 4-byte-only scratch retain the general path.
+                let general = (functions.nvfp4, grid, 128);
+                let (kernel, grid, threads) = if std::ptr::eq(functions, &self.wide_tiled_scales)
+                    && wide == 0
+                    && scales.is_multiple_of(16)
+                {
+                    match (rows, k, n) {
+                        (64, 5120, 17408) => (self.nvfp4_mlp, (2, n / 32), 128),
+                        (64, 17408, 5120) => (self.nvfp4_mlp, (4, n / 64), 256),
+                        (512, 17408, 5120) => (self.nvfp4_down_prefill, (8, n / 128), 128),
+                        (8, 17408, 5120) => (self.nvfp4_mlp, (1, n / 32), 128),
+                        _ => general,
+                    }
+                } else {
+                    general
+                };
                 launch(
-                    functions.nvfp4,
+                    kernel,
                     grid,
-                    128,
+                    threads,
                     stream,
                     args![
                         scratch,
@@ -696,7 +808,13 @@ impl Qwen35Kernels {
         let (second_matrix, third_matrix) = (second.matrix, third.matrix);
         let qk = scratch + u64::from(rows) * 10240 * 2;
         let gates = qk + u64::from(rows) * 4096 * 4;
-        launch(
+        if (64..=65535 * 8).contains(&rows) && first_history == 0 && second_history == 0 && third_history == 0 {
+            launch(self.delta_conv_prefill, (10240 / 128, rows.div_ceil(8)), 128,
+                   stream, args![qkv, conv, history, rows, scratch])?;
+            crate::copy_device_async(history, qkv + u64::from(rows - 3) * 10240 * 2,
+                                     3 * 10240 * 2, stream)?;
+        } else {
+            launch(
             self.delta_conv,
             (10240 / 128, 1),
             128,
@@ -711,7 +829,8 @@ impl Qwen35Kernels {
                 second_history,
                 third_history
             ],
-        )?;
+            )?;
+        }
         launch(
             self.delta_prepare,
             (rows, 16),
@@ -721,7 +840,7 @@ impl Qwen35Kernels {
         )?;
         launch(
             self.delta_recur,
-            (128 / 4, 48),
+            (if rows >= 64 { 8 } else { 32 }, 48),
             128,
             stream,
             args![
@@ -852,13 +971,31 @@ impl Qwen35Kernels {
                 rope_theta, kc, vc, out
             ],
         )?;
-        launch(
-            self.attend,
-            (rows, 24 * splits),
-            256,
-            stream,
-            args![out, kc, vc, k_scale, v_scale, position, splits, scratch],
-        )?;
+        if position >= 256 && rows == 1 {
+            launch(
+                self.attend_single,
+                (1, 24 * splits),
+                512,
+                stream,
+                args![out, kc, vc, k_scale, position, scratch],
+            )?;
+        } else if position >= 256 && rows >= 4 {
+            launch(
+                self.attend_grouped,
+                (rows, 8 * splits),
+                256,
+                stream,
+                args![out, kc, vc, k_scale, position, scratch],
+            )?;
+        } else {
+            launch(
+                self.attend,
+                (rows, 24 * splits),
+                256,
+                stream,
+                args![out, kc, vc, k_scale, v_scale, position, splits, scratch],
+            )?;
+        }
         launch(
             self.merge_gate,
             (rows, 24),

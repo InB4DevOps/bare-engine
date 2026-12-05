@@ -9,17 +9,20 @@ struct Verification {
     start: usize,
     inputs: Vec<u32>,
     verified_rows: usize,
+    winners: [u32; BLOCK],
 }
 
 pub(super) struct Flash {
+    // Per-layer executables capture the eight-row workspace, not a cursor or
+    // token. Position-dependent full attention is enqueued outside each graph.
+    pub(super) verify_graphs: Vec<std::sync::OnceLock<bare_cuda::CudaGraphExec>>,
     model: Option<DFlash2Engine>,
     dense: InklingKernels,
     pub(super) features: DeviceBuffer,
     pub(super) taps: Vec<usize>,
     matrices: DeviceBuffer,
     histories: DeviceBuffer,
-    scores: DeviceBuffer,
-    host_scores: Vec<f32>,
+    pub(super) scores: DeviceBuffer,
     block: Option<Verification>,
     proposed: usize,
     accepted: usize,
@@ -47,7 +50,7 @@ impl Flash {
         let controls = aligned(4)? + aligned(24 * 4)? + aligned((BLOCK * 4) as u64)?;
         plan.total_bytes = target_and_drafter
             + controls
-            + (chunk * cfg.target_layer_ids.len() * HIDDEN * 2 + 2 * BLOCK * VOCAB * 4) as u64
+            + (chunk * cfg.target_layer_ids.len() * HIDDEN * 2 + BLOCK * VOCAB * 4) as u64
             + plan.recurrent_bytes
             + plan.conv_history_bytes;
         Ok(())
@@ -64,15 +67,17 @@ impl Flash {
             DFlash2Engine::load_target(dir, DraftTarget::Qwen(e, &dense), guard, e.capacity)?;
         let taps = model.cfg.target_layer_ids.clone();
         let alloc = |n| DeviceBuffer::alloc(n).map_err(cuda);
+        let mut scores = DeviceBuffer::alloc_managed(BLOCK * VOCAB * 4).map_err(cuda)?;
+        scores.memset_zero(&e.stream).map_err(cuda)?;
         Ok(Self {
+            verify_graphs: (0..LAYERS).map(|_| Default::default()).collect(),
             features: alloc(chunk * taps.len() * HIDDEN * 2)?,
             taps,
             model: Some(model),
             dense,
             matrices: alloc(e.matrices.len_bytes())?,
             histories: alloc(e.histories.len_bytes())?,
-            scores: alloc(BLOCK * VOCAB * 4)?,
-            host_scores: vec![0.; BLOCK * VOCAB],
+            scores,
             block: None,
             proposed: 0,
             accepted: 0,
@@ -83,6 +88,16 @@ impl Flash {
         self.block = None;
         self.proposed = 0;
         self.accepted = 0;
+    }
+
+    pub(super) fn logits_at(&self, position: usize) -> Option<&[f32]> {
+        let block = self.block.as_ref()?;
+        let index = position.checked_sub(block.start + 1)?;
+        // A live block is published after all score writes finish. Subsequent
+        // drafts discard the block before reusing its score buffer.
+        (index < block.verified_rows).then(|| unsafe {
+            &self.scores.as_host_slice::<f32>()[index * VOCAB..(index + 1) * VOCAB]
+        })
     }
 }
 
@@ -153,11 +168,8 @@ impl Qwen35Engine {
         if let Some(block) = &self.flash.as_ref().unwrap().block {
             let row = self.position - block.start;
             if row < block.verified_rows && block.inputs[row] == token {
-                self.logits.copy_from_slice(
-                    &self.flash.as_ref().unwrap().host_scores[row * VOCAB..(row + 1) * VOCAB],
-                );
                 self.position += 1;
-                return Ok(sampleable_argmax(&self.logits, self.sampleable_vocab));
+                return Ok(block.winners[row]);
             }
         }
         // Never verify across the attention kernel's change in split count.
@@ -237,34 +249,29 @@ impl Qwen35Engine {
             )
         }
         .map_err(cuda)?;
+        f.dense.argmax_rows_strided(
+            &self.stream, rows as u32, f.scores.as_device_ptr(), self.sampleable_vocab as i32,
+            VOCAB as i32, chunk.scratch,
+        ).map_err(cuda)?;
         self.stream.synchronize().map_err(cuda)?;
+        let mut ids = [[0u8; 4]; BLOCK];
+        copy_from_device_sync(ids[..rows].as_flattened_mut(), chunk.scratch).map_err(cuda)?;
+        let winners = ids.map(u32::from_ne_bytes);
+        let accepted = inputs[1..].iter().zip(&winners).take_while(|(a, b)| a == b).count();
         let f = self.flash.as_mut().unwrap();
-        draft::read_scores(f.scores.as_device_ptr(), &mut f.host_scores[..rows * VOCAB])
-            .map_err(cuda)?;
-        let accepted = inputs[1..]
-            .iter()
-            .zip(
-                f.host_scores
-                    .as_chunks::<VOCAB>()
-                    .0
-                    .iter()
-                    .map(|row| row.as_slice()),
-            )
-            .take_while(|(id, scores)| **id == sampleable_argmax(scores, self.sampleable_vocab))
-            .count();
         f.proposed += rows - 1;
         f.accepted += accepted;
         f.block = Some(Verification {
             start: self.position,
             inputs,
             verified_rows: 1 + accepted,
+            winners,
         });
-        self.logits.copy_from_slice(&f.host_scores[..VOCAB]);
         self.commit_flash_context(self.position, 1 + accepted)?;
         self.stream.synchronize().map_err(cuda)?;
         self.position += 1;
         self.valid = true;
-        Ok(sampleable_argmax(&self.logits, self.sampleable_vocab))
+        Ok(winners[0])
     }
 }
 
@@ -281,7 +288,7 @@ mod tests {
         let archive = Qwen35Archive::open_dir(&target).unwrap();
         let cfg = Qwen35Config::from_file(target.join("config.json")).unwrap();
         let cap = 320;
-        let chunk = PREFILL_CHUNK;
+        let chunk = PREFILL_CHUNK.min(cap);
         let mut plan = Qwen35Binding::bind(&cfg, &archive)
             .unwrap()
             .estimate(cap, chunk)
@@ -303,7 +310,7 @@ mod tests {
             target_bytes
                 + arena as u64
                 + 3 * 256
-                + (chunk * 5 * HIDDEN * 2 + 2 * BLOCK * VOCAB * 4) as u64
+                + (chunk * 5 * HIDDEN * 2 + BLOCK * VOCAB * 4) as u64
                 + plan.recurrent_bytes
                 + plan.conv_history_bytes
         );
@@ -311,6 +318,7 @@ mod tests {
 
     pub(super) fn load(flash: bool) -> Qwen35Engine {
         let dir = PathBuf::from(std::env::var_os("BARE_QWEN35_MODEL").unwrap());
+        let capacity = 320.max(PREFILL_CHUNK + 1);
         let ctx = CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
         let guard = MemoryGuard::new(Default::default());
         if flash {
@@ -318,12 +326,12 @@ mod tests {
                 &dir,
                 ctx,
                 &guard,
-                320,
+                capacity,
                 &PathBuf::from(std::env::var_os("BARE_QWEN35_DFLASH2").unwrap()),
             )
             .unwrap()
         } else {
-            Qwen35Engine::load(&dir, ctx, &guard, 320).unwrap()
+            Qwen35Engine::load(&dir, ctx, &guard, capacity).unwrap()
         }
     }
 

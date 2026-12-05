@@ -8,7 +8,7 @@ use bare_cuda::{
 use bare_runtime::mem_guard::MemoryGuard;
 use std::path::Path;
 
-pub const PREFILL_CHUNK: usize = 64;
+pub const PREFILL_CHUNK: usize = 512;
 mod draft;
 mod flash;
 use draft::Draft;
@@ -194,6 +194,32 @@ impl Qwen35Engine {
         rows: usize,
         out: u64,
     ) -> Result<(), String> {
+        // The verifier reads its logits back before drafting the next block.
+        // Use the idle padded score buffer to project all draft rows in one
+        // pass over the shared vocabulary matrix, then compact the rows.
+        if let Some(flash) = &self.flash {
+            let bytes = VOCAB * size_of::<f32>();
+            if rows > flash.scores.len_bytes() / bytes {
+                return Err("draft head exceeds verifier score capacity".into());
+            }
+            unsafe {
+                self.kernels.project_target(
+                    &self.stream, Some(hidden), self.weights.lm_head.device(self), rows as u32,
+                    HIDDEN as u32, VOCAB as u32, self.workspace.as_device_ptr(),
+                    ProjectionOutput::LogitsF32(flash.scores.as_device_ptr()),
+                )
+            }
+            .map_err(cuda)?;
+            for row in 0..rows {
+                copy_device_async(
+                    out + (row * self.sampleable_vocab * 4) as u64,
+                    flash.scores.as_device_ptr() + (row * bytes) as u64,
+                    self.sampleable_vocab * 4, &self.stream,
+                )
+                .map_err(cuda)?;
+            }
+            return Ok(());
+        }
         let chunk = Chunk::new(self, 1);
         for row in 0..rows {
             chunk
@@ -393,7 +419,7 @@ impl BareModelEngine for Qwen35Engine {
     }
     fn logits(&self) -> &[f32] {
         if self.valid && self.position > 0 {
-            &self.logits
+            self.flash.as_ref().and_then(|f| f.logits_at(self.position)).unwrap_or(&self.logits)
         } else {
             &[]
         }
@@ -455,7 +481,15 @@ impl<'a> Chunk<'a> {
             )
             .map_err(cuda)?;
         }
-        let replay = self.rows == 1 && !checkpoint && layers.is_empty() && e.draft.is_none();
+        let graphs = if checkpoint || !layers.is_empty() || e.draft.is_some() {
+            None
+        } else if self.rows == 1 {
+            Some(&e.decode_graphs)
+        } else if self.rows == 8 && e.flash_active {
+            e.flash.as_ref().map(|f| &f.verify_graphs)
+        } else {
+            None
+        };
         for (i, layer) in e.weights.layers.iter().enumerate() {
             let branch = (i != 0).then_some(self.branch);
             // Full attention takes the current position by value: enqueue that part eagerly.
@@ -475,8 +509,8 @@ impl<'a> Chunk<'a> {
                     Mlp::Nvfp4(w) => self.mlp(w),
                 }
             };
-            if replay {
-                let slot = &e.decode_graphs[i];
+            if let Some(graphs) = graphs {
+                let slot = &graphs[i];
                 if slot.get().is_none() {
                     let graph =
                         bare_cuda::CudaGraphExec::capture(&e.stream, enqueue).map_err(cuda)?;
@@ -668,6 +702,21 @@ impl<'a> Chunk<'a> {
     }
     fn mlp(&self, w: &Projections<impl DeviceWeights>) -> Result<(), CudaError> {
         let gate = self.operands;
+        let fused = unsafe {
+            self.e.kernels.try_nvfp4_gate_up(
+                &self.e.stream,
+                self.normed,
+                w.gate.device(self.e),
+                w.up.device(self.e),
+                w.reuse_gate_input,
+                self.rows,
+                self.scratch,
+                gate,
+            )?
+        };
+        if fused {
+            return self.project(Some(gate), &w.down, INTERMEDIATE, HIDDEN, self.branch);
+        }
         let up = gate + self.bf16_bytes(INTERMEDIATE);
         self.project(Some(self.normed), &w.gate, HIDDEN, INTERMEDIATE, gate)?;
         self.project(
