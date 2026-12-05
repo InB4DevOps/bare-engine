@@ -1356,7 +1356,7 @@ template<int Tokens, int Channels>
 __device__ void delta_ab_tile(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
                               const __nv_bfloat16 *wb, __nv_bfloat16 *a, __nv_bfloat16 *b) {
     const int lane = threadIdx.x % 32;
-    const int row = blockIdx.x * Tokens;
+    const uint32_t row = blockIdx.x * Tokens;
     const int channel = (blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32) * Channels;
     x += row_offset(row, 5120);
     const auto *w = (channel < 48 ? wa : wb) + row_offset(channel % 48, 5120);
