@@ -1004,13 +1004,14 @@ extern "C" __global__ void qwen35_attend_single(
 
 #include "qwen35_flash.cuh"
 
-template <bool ScaleAfter>
+template <bool Packed>
 __device__ __forceinline__ void merge_gate(
     const float* partials, uint32_t splits, const __nv_bfloat16* v_scale,
-    const __nv_bfloat16* q_gate, __nv_bfloat16* out
+    const __nv_bfloat16* q_gate, __nv_bfloat16* out, unsigned kv = 0
 ) {
-    size_t head = size_t(blockIdx.x) * 24 + blockIdx.y;
-    const float* part = partials + head * splits * 258;
+    size_t head = size_t(blockIdx.x) * 24 + blockIdx.y + kv * 6;
+    size_t slot = Packed ? size_t(blockIdx.x) * 6 + blockIdx.y : head;
+    const float* part = partials + slot * splits * 258;
     float m = -INFINITY;
     for (int s = 0; s < splits; ++s) m = fmaxf(m, part[s * 258 + 256]);
     float num = 0.f, denom = 0.f;
@@ -1019,11 +1020,7 @@ __device__ __forceinline__ void merge_gate(
         num += part[threadIdx.x] * f;
         denom += part[257] * f;
     }
-    __nv_bfloat16 attention;
-    if constexpr (ScaleAfter)
-        attention = __hmul(__float2bfloat16_rn(num * __frcp_rn(denom)), *v_scale);
-    else
-        attention = __float2bfloat16_rn(num * (__frcp_rn(denom) * float(*v_scale)));
+    __nv_bfloat16 attention = __float2bfloat16_rn(num * (__frcp_rn(denom) * float(*v_scale)));
     float gate = float(q_gate[head * 512 + 256 + threadIdx.x]);
     __nv_bfloat16 sigmoid = __float2bfloat16_rn(1.f / (1.f + expf(-gate)));
     out[head * 256 + threadIdx.x] = __hmul(attention, sigmoid);
@@ -1034,9 +1031,9 @@ extern "C" __global__ void qwen35_merge_gate(const float* partials, uint32_t spl
     merge_gate<false>(partials, splits, v_scale, q_gate, out);
 }
 
-extern "C" __global__ void qwen35_flash_merge(const float* partials, uint32_t splits,
-    const __nv_bfloat16* v_scale, const __nv_bfloat16* q_gate, __nv_bfloat16* out) {
-    merge_gate<true>(partials, splits, v_scale, q_gate, out);
+extern "C" __global__ void qwen35_flash_packed_merge(const float* partials, uint32_t splits,
+    const __nv_bfloat16* v_scale, const __nv_bfloat16* q_gate, __nv_bfloat16* out, uint32_t kv) {
+    merge_gate<true>(partials, splits, v_scale, q_gate, out, kv);
 }
 
 // Qwen3.5 GDN uses contiguous [Q|K|V] and grouped (not interleaved)
