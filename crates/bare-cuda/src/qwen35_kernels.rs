@@ -169,6 +169,7 @@ pub struct Qwen35Kernels {
     flash_pack: CUfunction,
     flash_packed: CUfunction,
     flash_packed_long: CUfunction,
+    flash_packed_64k: CUfunction,
     flash_packed_merge: CUfunction,
     merge_gate: CUfunction,
     delta_conv: CUfunction,
@@ -376,6 +377,7 @@ impl Qwen35Kernels {
             flash_pack: get("qwen35_flash_pack")?,
             flash_packed: get("qwen35_flash_packed")?,
             flash_packed_long: get("qwen35_flash_packed_long")?,
+            flash_packed_64k: get("qwen35_flash_packed_64k")?,
             flash_packed_merge: get("qwen35_flash_packed_merge")?,
             merge_gate: get("qwen35_merge_gate")?,
             delta_conv: get("qwen35_delta_conv")?,
@@ -1250,17 +1252,19 @@ impl Qwen35Kernels {
             let plane = padded * 256 * 2;
             let available = Self::attention_scratch_bytes(rows) as u64;
             if rows >= 64 && 16 + 2 * plane <= 3 * (available / 4) {
-                let (kernel, tiles) = if position >= 16 * 1024 {
-                    (self.flash_packed_long, ((u64::from(position) * 6 % 32 + u64::from(rows) * 6).div_ceil(32)) as u32)
+                let (kernel, tiles, threads) = if position >= 32 * 1024 {
+                    (self.flash_packed_64k, tiles, 256)
+                } else if position >= 16 * 1024 {
+                    (self.flash_packed_long, ((u64::from(position) * 6 % 32 + u64::from(rows) * 6).div_ceil(32)) as u32, 128)
                 } else {
-                    (self.flash_packed, tiles)
+                    (self.flash_packed, tiles, 128)
                 };
                 let pk = (scratch + available / 4).next_multiple_of(16);
                 let pv = pk + plane;
                 for kv in 0..4u32 {
                     launch(self.flash_pack, ((padded / 16) as u32, 1), 128, stream,
                            args![kc, vc, visible, kv, pk, pv])?;
-                    launch(kernel, (tiles, 4), 128, stream,
+                    launch(kernel, (tiles, 4), threads, stream,
                            args![out, pk, pv, k_scale, position, rows, scratch, kv])?;
                     launch(self.flash_packed_merge, (rows, 6), 256, stream,
                            args![scratch, splits, v_scale, q_gate, out, kv])?;
