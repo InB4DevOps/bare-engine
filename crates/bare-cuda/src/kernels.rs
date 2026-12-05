@@ -4059,6 +4059,25 @@ mod tests {
             assert_eq!(ids[0], 317);
             assert_eq!(ids[1], 499);
         }
+        // The small and two-stage reductions must both honor row padding
+        // and choose the first sampleable ID at a tie.
+        for width in [511i32, 16401] {
+            let stride = width + 1;
+            let mut padded = DeviceBuffer::alloc_managed(2 * stride as usize * 4).unwrap();
+            unsafe {
+                let values = padded.as_host_slice_mut::<f32>();
+                values.fill(-1.);
+                values[18] = 2.;
+                values[19] = 2.;
+                values[width as usize] = 20.;
+                values[(2 * stride - 2) as usize] = 3.;
+                values[(2 * stride - 1) as usize] = 30.;
+            }
+            kernels.argmax_rows_strided(&stream, 2, padded.as_device_ptr(), width, stride,
+                                        out_ids.as_device_ptr()).unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(unsafe { out_ids.as_host_slice::<i32>() }, &[18, width - 1]);
+        }
     }
 
     #[test]
