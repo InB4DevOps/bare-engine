@@ -89,7 +89,7 @@ extern "C" __global__ void qwen35_flash_pack(const uint2* keys, const uint2* val
     }
 }
 
-template <bool Packed, int ValueWarps = 1>
+template <bool Packed, int ValueWarps = 1, bool SharedScores = false>
 __device__ __forceinline__ void flash_body(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
     uint32_t position, uint32_t rows, float* partials, unsigned kv
@@ -124,6 +124,7 @@ __device__ __forceinline__ void flash_body(
     const float scale_log2 = scale * 1.4426950408889634f;
     float maxima[2] = {-INFINITY, -INFINITY}, denom[2] = {}, output[channels][4] = {};
     __shared__ uint4 sk[32][32], sv[32][32];
+    __shared__ float4 score_tile[SharedScores ? 4 : 1][32];
     for (size_t start = split * span; start < end; start += 32) {
 #pragma unroll
         for (int i = t; !Packed && i < 32 * 32; i += block_threads) {
@@ -136,6 +137,24 @@ __device__ __forceinline__ void flash_body(
         }
         if constexpr (!Packed) __syncthreads();
         float scores[4][4] = {};
+        if constexpr (SharedScores) {
+            if (warp < 4) {
+                float local[4] = {};
+#pragma unroll
+                for (int d = 0; d < 16; ++d) {
+                    uint2 k = flash_load<false>(&sk[warp * 8 + lane % 8][(2 * d + lane / 8 % 2) ^ (lane % 8)]);
+                    flash_mma(local, q[d][0], q[d][1], q[d][2], q[d][3], k);
+                }
+                score_tile[warp][lane] = make_float4(local[0], local[1], local[2], local[3]);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const float4 s = score_tile[n][lane];
+                scores[n][0] = s.x; scores[n][1] = s.y;
+                scores[n][2] = s.z; scores[n][3] = s.w;
+            }
+        } else {
 #pragma unroll
         for (int d = 0; d < 16; ++d) {
 #pragma unroll
@@ -150,6 +169,7 @@ __device__ __forceinline__ void flash_body(
                 }
                 flash_mma(scores[n], q[d][0], q[d][1], q[d][2], q[d][3], k);
             }
+        }
         }
         uint32_t probabilities[4][2];
         float old[2];
@@ -254,4 +274,10 @@ extern "C" __global__ void qwen35_flash_verify_long(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
     uint32_t position, uint32_t rows, float* partials) {
     flash_body<false, 8>(query, keys, values, k_scale, position, rows, partials, blockIdx.y / 4);
+}
+
+extern "C" __global__ void qwen35_flash_verify_64k(
+    const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
+    uint32_t position, uint32_t rows, float* partials) {
+    flash_body<false, 8, true>(query, keys, values, k_scale, position, rows, partials, blockIdx.y / 4);
 }
