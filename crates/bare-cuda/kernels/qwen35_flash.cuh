@@ -89,7 +89,7 @@ extern "C" __global__ void qwen35_flash_pack(const uint2* keys, const uint2* val
     }
 }
 
-template <bool Packed, int ValueWarps = 1, int BlockThreads = (ValueWarps == 8 ? 256 : 128)>
+template <bool Packed, int ValueWarps = 1>
 __device__ __forceinline__ void flash_body(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
     uint32_t position, uint32_t rows, float* partials, unsigned kv
@@ -97,7 +97,7 @@ __device__ __forceinline__ void flash_body(
     const int t = threadIdx.x, warp = t / 32, lane = t % 32, group = lane / 4, sub = lane % 4;
     const unsigned split = blockIdx.y % 4;
     const size_t first = size_t(position) * 6;
-    constexpr int block_threads = BlockThreads;
+    constexpr int block_threads = ValueWarps == 8 ? 256 : 128;
     constexpr int query_tile = (block_threads / 32 / ValueWarps) * 16;
     const size_t tile = first / query_tile * query_tile + size_t(blockIdx.x) * query_tile;
     const size_t base = tile / 64 * 64;
@@ -240,12 +240,6 @@ extern "C" __global__ void qwen35_flash_packed_long(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
     uint32_t position, uint32_t rows, float* partials, uint32_t kv) {
     flash_body<true, 2>(query, keys, values, k_scale, position, rows, partials, kv);
-}
-
-extern "C" __global__ void qwen35_flash_packed_64k(
-    const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
-    uint32_t position, uint32_t rows, float* partials, uint32_t kv) {
-    flash_body<true, 2, 256>(query, keys, values, k_scale, position, rows, partials, kv);
 }
 
 // For small query batches, spend four warps on the value channels of a
