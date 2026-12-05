@@ -72,41 +72,19 @@ extern "C" __global__ void qwen35_quant_nvfp4(
     if (group >= k / 16) return;
     size_t idx = (size_t)blockIdx.x * (k / 16) + group;
     float vals[16], amax = 0;
-    // Engine BF16 slabs are aligned; fetch each 16-value group in two
-    // transactions per lane. The public launcher also accepts scalar inputs.
-    uint4 words[2];
-    bool vector = (reinterpret_cast<uintptr_t>(x) & 15) == 0;
-    if (vector) {
-        const auto *src = reinterpret_cast<const uint4 *>(x) + idx * 2;
-        words[0] = src[0]; words[1] = src[1];
-    }
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
-        if (vector) {
-            const uint4 v = words[i / 8];
-            unsigned pair = i % 8 < 2 ? v.x : i % 8 < 4 ? v.y : i % 8 < 6 ? v.z : v.w;
-            vals[i] = float(__ushort_as_bfloat16(static_cast<unsigned short>(pair >> (16 * (i % 2)))));
-        } else {
-            vals[i] = __bfloat162float(x[idx * 16 + i]);
-        }
+        vals[i] = __bfloat162float(x[idx * 16 + i]);
         amax = fmaxf(amax, fabsf(vals[i]));
     }
     float global = *input_global;
     __nv_fp8_e4m3 sf(global * (amax * reciprocal_ftz(6.f)));
     scales[idx] = sf.__x;
     float mul = sf.__x ? reciprocal_ftz(float(sf) * reciprocal_ftz(global)) : 0.f;
-    uint8_t bytes[8];
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         float2 pair = make_float2(vals[2*i] * mul, vals[2*i+1] * mul);
-        bytes[i] = __nv_cvt_float2_to_fp4x2(pair, __NV_E2M1, cudaRoundNearest);
-    }
-    // Scratch guarantees four-byte alignment, including external callers.
-    #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const auto *p = bytes + 4 * j;
-        reinterpret_cast<uint32_t *>(q)[2 * idx + j] =
-            uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+        q[idx * 8 + i] = __nv_cvt_float2_to_fp4x2(pair, __NV_E2M1, cudaRoundNearest);
     }
 }
 
