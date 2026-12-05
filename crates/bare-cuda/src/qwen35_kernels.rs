@@ -128,6 +128,9 @@ pub struct Qwen35Kernels {
     prepare_qkv: CUfunction,
     attend: CUfunction,
     flash: CUfunction,
+    flash_pack: CUfunction,
+    flash_packed: CUfunction,
+    flash_packed_merge: CUfunction,
     merge_gate: CUfunction,
     delta_conv: CUfunction,
     delta_prepare: CUfunction,
@@ -215,6 +218,9 @@ impl Qwen35Kernels {
             prepare_qkv: get("qwen35_prepare_qkv")?,
             attend: get("qwen35_attend")?,
             flash: get("qwen35_flash")?,
+            flash_pack: get("qwen35_flash_pack")?,
+            flash_packed: get("qwen35_flash_packed")?,
+            flash_packed_merge: get("qwen35_flash_packed_merge")?,
             merge_gate: get("qwen35_merge_gate")?,
             delta_conv: get("qwen35_delta_conv")?,
             delta_prepare: get("qwen35_delta_prepare")?,
@@ -964,6 +970,25 @@ impl Qwen35Kernels {
             let out = out + u64::from(short) * 24 * 256 * 2;
             let q_gate = q_gate + u64::from(short) * 24 * 512 * 2;
             let tiles = ((u64::from(position) * 6 % 64 + u64::from(rows) * 6).div_ceil(64)) as u32;
+            let visible = position + rows;
+            // Pad to the end of the last absolute 64-query tile, then to the
+            // 32-key MMA stripe. Reuse the other three KV heads' partials.
+            let padded = (u64::from(visible) + 10).next_multiple_of(32);
+            let plane = padded * 256 * 2;
+            let available = Self::attention_scratch_bytes(rows) as u64;
+            if rows >= 64 && 16 + 2 * plane <= 3 * (available / 4) {
+                let pk = (scratch + available / 4).next_multiple_of(16);
+                let pv = pk + plane;
+                for kv in 0..4u32 {
+                    launch(self.flash_pack, ((padded / 16) as u32, 1), 128, stream,
+                           args![kc, vc, visible, kv, pk, pv])?;
+                    launch(self.flash_packed, (tiles, 4), 128, stream,
+                           args![out, pk, pv, k_scale, position, rows, scratch, kv])?;
+                    launch(self.flash_packed_merge, (rows, 6), 256, stream,
+                           args![scratch, splits, v_scale, q_gate, out, kv])?;
+                }
+                return Ok(());
+            }
             launch(
                 self.flash, (tiles, 16), 128, stream,
                 args![out, kc, vc, k_scale, position, rows, scratch],
