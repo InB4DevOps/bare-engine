@@ -106,3 +106,14 @@ The [FP8 measurement summary](/tmp/opencode/fp8-2048.J2Felb/summary.txt)
 also breaks out GPU time across the seven projection shapes. The integrated
 commits are `2f91f3b`, `ec7289c` and `47fab08`; the isolated times above do
 not include the subsequent attention or final-layer improvements.
+
+On the integrated final-row baseline, one pair at each length measured:
+
+| Candidate | 8k prefill, s | 16k prefill, s | Candidate decode (8k / 16k), tok/s |
+|---|---:|---:|---:|
+| `47fab08`, FP8 tensor-map staging | 3.392 → 3.298 | 7.262 → 7.161 | 68.01 / 65.04 |
+| `4944a80`, keep FP8 quantizer inputs in registers (independent of tensor-map staging) | 3.393 → 3.380 | 7.249 → 7.179 | 67.67 / 65.09 |
+
+Both experiments matched all 256 IDs and 223/223 acceptance. `47fab08`
+still needed 0.344 s / 0.736 s less prefill time to match vLLM. Raw pairs:
+`integrated-47fab08-ab/` and `register-quant-ab/`.
