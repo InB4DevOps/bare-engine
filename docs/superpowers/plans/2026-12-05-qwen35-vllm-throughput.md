@@ -154,3 +154,14 @@ prediction. Sources: `profile-47fab08-16k.sqlite` and
 Every paired run matched all IDs and 223/223 acceptance. Timings above use
 different baselines. Raw evidence: `embedding-gather-ab/`,
 `integrated-a77f16e-ab/`, and `gates-2048.log`.
+
+The embedding probe compared every BF16 word with a host lookup for 64,
+511, 512, 513 and 2,048 rows, including the first and last vocabulary IDs.
+All rows matched. The `871bc7e` FP8 quantizer matched 23,068,672 activation
+bytes and 4,096 FP32 scales across widths 5,120 and 6,144, including zeros,
+subnormals, infinities and NaNs. Workspace Clippy and all six pinned
+checkpoint parity tests passed on `871bc7e`.
+
+The isolated quantizer timing did not fully carry over to `47fab08`: in
+one pair, `871bc7e` measured 3.314 → 3.325 s at 8k and 7.097 → 7.082 s
+at 16k. Raw results: `integrated-871bc7e-ab/`.
