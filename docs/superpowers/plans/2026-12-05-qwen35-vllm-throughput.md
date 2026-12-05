@@ -225,3 +225,14 @@ comparisons against `fbfcea7`:
 
 Both decode targets cleared on every candidate run. Both binaries matched
 all IDs and 223/223 counters throughout. Raw results: `window-confirmation-ab/`.
+
+Two attention variants were rejected against that baseline:
+
+* `5ad47b4`, paired FP32 rescaling of the attention numerator: baseline and
+  candidate release binaries were byte-identical. Directly compiling each
+  CUDA source independently also produced identical cubins; no timing
+  difference is attributable to this change. Reverted in `de64010`.
+* `370ee8b`, skip per-query causal predicates for fully visible key stripes:
+  prefill regressed 3.227 → 3.244 s and 6.905 → 7.030 s in one pair per length;
+  16k decode fell from 64.99 to 64.55 tok/s. All IDs and counters matched.
+  Reverted in `ee4c586`. Raw results: `causal-boundary-ab/`.
