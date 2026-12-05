@@ -89,7 +89,7 @@ extern "C" __global__ void qwen35_flash_pack(const uint2* keys, const uint2* val
     }
 }
 
-template <bool Packed, int ValueWarps = 1>
+template <bool Packed, int ValueWarps = 1, int ValueBlocks = 1>
 __device__ __forceinline__ void flash_body(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
     uint32_t position, uint32_t rows, float* partials, unsigned kv
@@ -102,7 +102,8 @@ __device__ __forceinline__ void flash_body(
     const size_t tile = first / query_tile * query_tile + size_t(blockIdx.x) * query_tile;
     const size_t base = tile / 64 * 64;
     const size_t index = tile + (warp / ValueWarps) * 16 + group;
-    constexpr int channels = 32 / ValueWarps;
+    constexpr int channels = 32 / (ValueWarps * ValueBlocks);
+    const unsigned channel_base = ValueBlocks == 1 ? 0 : (blockIdx.y / 16) * (32 / ValueBlocks);
     uint32_t q[16][4];
     size_t visible[2];
 #pragma unroll
@@ -132,7 +133,8 @@ __device__ __forceinline__ void flash_body(
             size_t offset = (pos * 4 + kv) * 32 + chunk;
             uint2 zero = make_uint2(0, 0);
             sk[row][chunk ^ (row % 8)] = flash_unpack8(pos < size_t(position) + rows ? keys[offset] : zero);
-            sv[row][chunk ^ (row % 8)] = flash_values8(pos < size_t(position) + rows ? values[offset] : zero);
+            if (ValueBlocks == 1 || unsigned(chunk) / (32 / ValueBlocks) == blockIdx.y / 16)
+                sv[row][chunk ^ (row % 8)] = flash_values8(pos < size_t(position) + rows ? values[offset] : zero);
         }
         if constexpr (!Packed) __syncthreads();
         float scores[4][4] = {};
@@ -184,7 +186,7 @@ __device__ __forceinline__ void flash_body(
         }
 #pragma unroll
         for (int i = 0; i < channels; ++i) {
-            const int c = (warp % ValueWarps) * channels + i;
+            const int c = channel_base + (warp % ValueWarps) * channels + i;
             float tile[4] = {};
 #pragma unroll
             for (int k = 0; k < 2; ++k) {
@@ -216,11 +218,11 @@ __device__ __forceinline__ void flash_body(
         float* out = partials + (slot * 4 + split) * 258;
 #pragma unroll
         for (int i = 0; i < channels; ++i) {
-            const int c = (warp % ValueWarps) * channels + i;
+            const int c = channel_base + (warp % ValueWarps) * channels + i;
             out[c * 8 + sub * 2] = output[i][r * 2];
             out[c * 8 + sub * 2 + 1] = output[i][r * 2 + 1];
         }
-        if (sub == 0 && warp % ValueWarps == 0) { out[256] = maxima[r] * scale; out[257] = denom[r]; }
+        if (sub == 0 && warp % ValueWarps == 0 && channel_base == 0) { out[256] = maxima[r] * scale; out[257] = denom[r]; }
     }
 }
 
@@ -254,4 +256,10 @@ extern "C" __global__ void qwen35_flash_verify_long(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
     uint32_t position, uint32_t rows, float* partials) {
     flash_body<false, 8>(query, keys, values, k_scale, position, rows, partials, blockIdx.y / 4);
+}
+
+extern "C" __global__ void qwen35_flash_verify_64k(
+    const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
+    uint32_t position, uint32_t rows, float* partials) {
+    flash_body<false, 8, 2>(query, keys, values, k_scale, position, rows, partials, blockIdx.y / 4 % 4);
 }
