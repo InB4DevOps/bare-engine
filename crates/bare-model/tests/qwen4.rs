@@ -2,6 +2,17 @@ use bare_model::ModelKind;
 use bare_model::qwen4::Qwen4Tokenizer;
 
 #[test]
+fn qwen4_context_respects_complete_state_budget() {
+    use bare_model::qwen4::Qwen4MemoryPlan;
+    let exact = Qwen4MemoryPlan::new(1_048_576, u64::MAX, Some(8193)).unwrap();
+    assert!(Qwen4MemoryPlan::new(1_048_576, exact.runtime_bytes() - 1, Some(8193)).is_err());
+    assert!(Qwen4MemoryPlan::new(1_048_576, exact.runtime_bytes(), Some(8193)).is_ok());
+    for bad in [0, usize::MAX] {
+        assert!(Qwen4MemoryPlan::new(1_048_576, u64::MAX, Some(bad)).is_err());
+    }
+}
+
+#[test]
 #[ignore = "requires pinned Qwen4 tokenizer files; set BARE_QWEN4_DIR"]
 fn qwen4_matches_reference_prompt_ids() {
     let dir = std::env::var("BARE_QWEN4_DIR").unwrap();

@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 
 mod weights;
 mod tokenizer;
+mod memory;
+pub use memory::Qwen4MemoryPlan;
 pub use tokenizer::Qwen4Tokenizer;
 pub use weights::Qwen4Weights;
 
@@ -65,8 +67,10 @@ pub fn inspect(dir: &Path, cfg: MemoryGuardConfig) -> Result<(), String> {
     let config = Qwen4Config::from_dir(dir)?;
     let weights = Qwen4Weights::open(dir, &config)?;
     let budget = MemoryGuard::new(cfg).compute_budget(weights.bytes).map_err(|e| e.to_string())?;
+    let plan = Qwen4MemoryPlan::new(config.max_position_embeddings, budget.kv_arena_bytes, None)?;
     println!("qwen4_moe: 30 Gated DeltaNet + 10 QSA layers; 256 experts, top 8");
     println!("Text weights: {} bytes; {:.2} GiB available for state and scratch",
              weights.bytes, budget.kv_arena_bytes as f64 / GIB as f64);
+    println!("Planned context: {} tokens; runtime allowance: {} bytes", plan.context, plan.runtime_bytes());
     Ok(())
 }
