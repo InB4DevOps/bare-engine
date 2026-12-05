@@ -43,15 +43,22 @@ def capture(url, prompt, forced):
             "temperature": 0, "max_new_tokens": 1}, **options))
 
     independent = generate(prompt)["output_ids"][0]
-    meta = generate(prompt + forced, return_logprob=True, top_logprobs_num=1,
-                    logprob_start_len=len(prompt) - 1)["meta_info"]
-    # SGLang includes the start position with no preceding logprob.
-    rows = meta["input_token_logprobs"][-len(forced):]
-    tops = meta["input_top_logprobs"][-len(forced):]
-    if [r[1] for r in rows] != forced:
-        raise ValueError("SGLang input logprobs are not aligned to the forced continuation")
     trace = dict(revision=REVISION, input_ids=prompt, forced_ids=forced,
-                 greedy_ids=[r[0][1] for r in tops], logprobs=[r[0] for r in rows])
+                 greedy_ids=[], logprobs=[], top_logprobs=[])
+    prefix = list(prompt)
+    for token in forced:
+        # A separate prefix at each position avoids mixing prompt-logprob
+        # and generation kernels: both measurements use the same last row.
+        prediction = generate(prefix, return_logprob=True, top_logprobs_num=3,
+                              token_ids_logprob=[token])
+        meta = prediction["meta_info"]
+        row, = meta["output_token_ids_logprobs"][0]
+        if row[1] != token:
+            raise ValueError("SGLang returned a different requested token")
+        trace["logprobs"].append(row[0])
+        trace["greedy_ids"].append(prediction["output_ids"][0])
+        trace["top_logprobs"].append([[r[1], r[0]] for r in meta["output_top_logprobs"][0]])
+        prefix.append(token)
     validate_trace(trace)
     if independent != trace["greedy_ids"][0]:
         raise ValueError("first forced position disagrees with independent next-token prediction")

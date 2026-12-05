@@ -4,11 +4,29 @@ import json
 from pathlib import Path
 import struct
 import unittest
+from unittest.mock import patch
 
-from qwen4_reference import REVISION, validate_trace
+from qwen4_reference import REVISION, capture, validate_trace
 
 
 class TeacherForcedTrace(unittest.TestCase):
+    def test_probe_conditions_on_forced_token_after_greedy_divergence(self):
+        requests = []
+        def oracle(_, data):
+            requests.append(list(data["input_ids"]))
+            if not data.get("return_logprob"):
+                return {"output_ids": [5]}
+            target, = data["token_ids_logprob"]
+            return {"output_ids": [5], "meta_info": {
+                "output_token_ids_logprobs": [[[-1.2, target, None]]],
+                "output_top_logprobs": [[[-0.4, 5, None]]],
+            }}
+        with patch("qwen4_reference.request", side_effect=oracle):
+            result = capture("http://reference", [1, 2], [3, 4])
+        self.assertEqual(requests, [[1, 2], [1, 2], [1, 2, 3]])
+        self.assertEqual(result["logprobs"], [-1.2, -1.2])
+        self.assertEqual(result["greedy_ids"], [5, 5])
+
     def test_pinned_oracle_covers_prompt_fixtures(self):
         root = Path(__file__).resolve().parents[1] / "crates/bare-model/tests/fixtures/qwen4"
         capture = json.loads((root / "sglang-gb10.json").read_text())
