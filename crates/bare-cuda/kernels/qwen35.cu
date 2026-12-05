@@ -610,6 +610,48 @@ extern "C" __global__ void qwen35_nvfp4_gate_up(
     else gate_up_tile<false, 2>(aq, as, g, u, gs, us, ig, gg, ug, out);
 }
 
+template<int Fragments>
+__device__ __forceinline__ void store_quantized_gate_up(
+    const float (&acc)[Fragments][4][4], float alpha, float up_alpha,
+    __nv_bfloat16 *out, const float *down_global, int total_rows, int first, int col) {
+    constexpr int n = 17408;
+    const int lane = threadIdx.x % 32;
+    // A warp owns all 16 output channels for this NVFP4 scale group.
+    // Preserve the two projection roundings and BF16 SwiGLU rounding.
+    auto *packed = reinterpret_cast<uint8_t *>(out);
+    auto *scales = packed + size_t(total_rows) * (n / 2);
+    const float global = *down_global;
+#pragma unroll
+    for (int r = 0; r < Fragments; ++r) {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            float vals[2][2], peak = 0.f;
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    auto g = __float2bfloat16_rn(acc[r][2 * c][half * 2 + j] * alpha);
+                    auto u = __float2bfloat16_rn(acc[r][2 * c + 1][half * 2 + j] * up_alpha);
+                    vals[c][j] = float(swiglu_product(g, u));
+                    peak = fmaxf(peak, fabsf(vals[c][j]));
+                }
+            }
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 1));
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 2));
+            const __nv_fp8_e4m3 sf(global * (peak * reciprocal_ftz(6.f)));
+            const float mul = sf.__x ? reciprocal_ftz(float(sf) * reciprocal_ftz(global)) : 0.f;
+            const int row = first + 16 * r + lane / 4 + half * 8;
+            const size_t base = size_t(row) * n + col;
+            if (lane % 4 == 0) scales[base / 16] = sf.__x;
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                packed[base / 2 + c * 4 + lane % 4] = __nv_cvt_float2_to_fp4x2(
+                    make_float2(vals[c][0] * mul, vals[c][1] * mul), __NV_E2M1, cudaRoundNearest);
+            }
+        }
+    }
+}
+
 // A 512-token chunk fills every tile. Four warps share a swizzled 64 x
 // 256 activation stripe; each holds its weights across four token fragments.
 // In the fused kernel adjacent register tiles represent gate/up of the same
@@ -670,40 +712,7 @@ __device__ __forceinline__ void nvfp4_prefill_tile(
     const float alpha = (1.f / *ig) * (1.f / *wg);
     const float up_alpha = Fused ? (1.f / *ig) * (1.f / *ug) : 0.f;
     if constexpr (Quantize) {
-        // A warp owns all 16 output channels for this NVFP4 scale group.
-        // Preserve the two projection roundings and BF16 SwiGLU rounding.
-        auto *packed = reinterpret_cast<uint8_t *>(out);
-        auto *scales = packed + size_t(gridDim.x) * rows * (n / 2);
-        const float global = *down_global;
-#pragma unroll
-        for (int r = 0; r < rows / 16; ++r) {
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                float vals[2][2], peak = 0.f;
-#pragma unroll
-                for (int c = 0; c < 2; ++c) {
-#pragma unroll
-                    for (int j = 0; j < 2; ++j) {
-                        auto g = __float2bfloat16_rn(acc[r][2 * c][half * 2 + j] * alpha);
-                        auto u = __float2bfloat16_rn(acc[r][2 * c + 1][half * 2 + j] * up_alpha);
-                        vals[c][j] = float(swiglu_product(g, u));
-                        peak = fmaxf(peak, fabsf(vals[c][j]));
-                    }
-                }
-                peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 1));
-                peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 2));
-                const __nv_fp8_e4m3 sf(global * (peak * reciprocal_ftz(6.f)));
-                const float mul = sf.__x ? reciprocal_ftz(float(sf) * reciprocal_ftz(global)) : 0.f;
-                const int row = first + 16 * r + lane / 4 + half * 8;
-                const size_t base = size_t(row) * n + col;
-                if (lane % 4 == 0) scales[base / 16] = sf.__x;
-#pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    packed[base / 2 + c * 4 + lane % 4] = __nv_cvt_float2_to_fp4x2(
-                        make_float2(vals[c][0] * mul, vals[c][1] * mul), __NV_E2M1, cudaRoundNearest);
-                }
-            }
-        }
+        store_quantized_gate_up(acc, alpha, up_alpha, out, down_global, gridDim.x * rows, first, col);
     } else {
 #pragma unroll
         for (int r = 0; r < rows / 16; ++r) {
@@ -743,6 +752,8 @@ extern "C" __global__ __launch_bounds__(128) void qwen35_nvfp4_gate_up_quantized
     uint32_t rows, __nv_bfloat16 *out, const float *down_global) {
     nvfp4_prefill_tile<true, true>(aq, as, g, gs, u, us, ig, gg, ug, out, down_global);
 }
+
+#include "qwen35_nvfp4_tma.cuh"
 
 __device__ __forceinline__ float warp_sum(float x) {
     for (int d = 16; d; d >>= 1) x += __shfl_xor_sync(0xffffffff, x, d);
