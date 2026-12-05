@@ -743,9 +743,9 @@ impl<'a> Chunk<'a> {
                 e.kernels.append_kv(&e.stream, key, value, norm, cache, position as u32, self.rows)
             };
         }
-        // Keep the softmax partials and KV packing working set smaller than
-        // the batch used by the projection GEMMs. All tiles share the cache.
-        let tile = if position >= 16384 { 2048 } else { 512 };
+        // Smaller tiles limit the working set at short prefixes. For long
+        // prefixes, amortize KV packing over the entire projection chunk.
+        let tile = if position >= 16 * 1024 { PREFILL_CHUNK } else { 512 };
         for offset in (0..self.rows).step_by(tile) {
             let rows = (self.rows - offset).min(tile as u32);
             let bf16_offset = u64::from(offset) * 2;

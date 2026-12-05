@@ -233,6 +233,12 @@ extern "C" __global__ void qwen35_flash(
 extern "C" __global__ void qwen35_flash_packed(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
     uint32_t position, uint32_t rows, float* partials, uint32_t kv) {
+    flash_body<true>(query, keys, values, k_scale, position, rows, partials, kv);
+}
+
+extern "C" __global__ void qwen35_flash_packed_long(
+    const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
+    uint32_t position, uint32_t rows, float* partials, uint32_t kv) {
     flash_body<true, 2>(query, keys, values, k_scale, position, rows, partials, kv);
 }
 
