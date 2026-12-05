@@ -74,6 +74,35 @@ The five length-scaling prompts generate repetitive continuations: all 223
 proposals were accepted for each. The prose prompt illustrates the cost of
 rejections: only 20.7% were accepted, and decode was 9.7% slower.
 
+### Compiled vLLM comparison at 8k and 16k
+
+On GB10, BARE `cda084e` beat compiled vLLM 0.34.0 in decode on both
+repeated prompts. Prefill was still slower. The BARE numbers are medians
+of three alternating release A/B pairs against `19b54b2`; the vLLM numbers
+are one matched timed request per length with compilation and graphs enabled.
+
+| Prompt IDs | BARE prefill | vLLM prefill | BARE decode, tok/s (range) | vLLM decode, tok/s |
+|---:|---:|---:|---:|---:|
+| 8,192 | 3.650 s | 2.954 s | 68.06 (67.85–68.14) | 65.49 |
+| 16,384 | 7.970 s | 6.425 s | 65.29 (65.28–65.35) | 64.75 |
+
+Both engines used the same target, BF16 drafter, seven draft candidates,
+FP8 target KV, and no reusable prefix. All 256 emitted IDs matched at each
+length. BARE reported 223/223 accepted/proposed; vLLM reported 224/224.
+The benchmark times 255 tokens after the first. To reproduce the BARE side,
+include `8192` and `16384` in the exact-ID generator under **Reproduce the
+speed runs**, then use the pinned local drafter directory in `DFLASH`:
+
+```bash
+for n in 8192 16384; do
+    flock /tmp/bare-gpu.lock "$BENCH" "$M" "$D/$n.json" "$n" \
+        --max-mem-gb 64 --drafter "$DFLASH"
+done
+```
+
+The [experiment ledger](../docs/superpowers/plans/2026-12-05-qwen35-vllm-throughput.md)
+records subsequent prefill A/B trials separately.
+
 ## Accuracy against the checkpoint
 
 The independent reference is vLLM 0.29.0, PyTorch 2.13.0+cu130, FlashInfer 0.6.18, compressed-tensors 0.17.0, Transformers 5.16.1 and tokenizers 0.23.2. The reference loads the same compressed-tensors weights: group-16 NVFP4 W4A4 MLPs at layers 0–55; dynamic per-token activation / per-channel weight FP8 projections in attention, the final eight MLPs and the LM head. The 16 full-attention layers use static E4M3 KV with the checkpoint's per-layer K/V scales. The 48 gated delta-rule layers use FP32 recurrent state and BF16 convolution history.
