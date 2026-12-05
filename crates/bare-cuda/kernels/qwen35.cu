@@ -589,16 +589,16 @@ __device__ void attention_long(const __nv_bfloat16* query, const __nv_fp8x4_e4m3
                                size_t visible, int head, int split, int splits, float* partials) {
     const int t = threadIdx.x, warp = t / 32, lane = t % 32;
     const size_t query_head = size_t(blockIdx.x) * 24 + head;
-    float qreg[Heads][8], acc[Heads][8] = {}, max_score[Heads], denom[Heads] = {};
+    float qreg[Heads][8], acc[Heads][8] = {};
+    float max_score = -INFINITY, denom = 0.f;
 #pragma unroll
     for (int h = 0; h < Heads; ++h) {
         const auto* q = query + (query_head + h) * 256 + lane * 4;
 #pragma unroll
         for (int i = 0; i < 8; ++i) qreg[h][i] = float(q[(i / 4) * 128 + i % 4]);
-        max_score[h] = -INFINITY;
     }
     float scale = float(*k_scale) * (1.f / 16.f); // 1/sqrt(head_dim)
-    __shared__ float scores[Heads][64], weights[Heads][64], numerators[8][256];
+    __shared__ float scores[Heads][64], weights[Heads][64], old_scale[Heads], numerators[8][256];
     size_t tiles = (visible + 63) / 64;
     size_t tiles_per_split = (tiles + 3) / 4;
     size_t end = min(visible, (split + 1) * tiles_per_split * 64);
@@ -627,22 +627,21 @@ __device__ void attention_long(const __nv_bfloat16* query, const __nv_fp8x4_e4m3
                 }
             }
             __syncthreads();
-            float old[Heads];
-#pragma unroll
-            for (int h = 0; h < Heads; ++h) {
-                float s0 = scores[h][lane], s1 = scores[h][lane + 32];
-                float m = fmaxf(max_score[h], fmaxf(s0, s1));
+            // Each warp normalizes one whole query head. All value warps
+            // consume those same rounded weights and the same rescale.
+            if (warp < Heads) {
+                float s0 = scores[warp][lane], s1 = scores[warp][lane + 32];
+                float m = fmaxf(max_score, fmaxf(s0, s1));
                 for (int d = 16; d; d >>= 1)
                     m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, d));
-                old[h] = __expf(max_score[h] - m);
+                float old = __expf(max_score - m);
                 float p0 = float(__float2bfloat16_rn(__expf(s0 - m)));
                 float p1 = float(__float2bfloat16_rn(__expf(s1 - m)));
-                if (warp == 0) {
-                    weights[h][lane] = p0;
-                    weights[h][lane + 32] = p1;
-                }
-                denom[h] = denom[h] * old[h] + warp_sum(p0 + p1);
-                max_score[h] = m;
+                weights[warp][lane] = p0;
+                weights[warp][lane + 32] = p1;
+                if (lane == 0) old_scale[warp] = old;
+                denom = denom * old + warp_sum(p0 + p1);
+                max_score = m;
             }
             __syncthreads();
             float tile[Heads][8] = {};
@@ -666,12 +665,17 @@ __device__ void attention_long(const __nv_bfloat16* query, const __nv_fp8x4_e4m3
             for (int h = 0; h < Heads; ++h)
 #pragma unroll
                 for (int i = 0; i < 8; ++i)
-                    acc[h][i] = acc[h][i] * old[h] + tile[h][i];
+                    acc[h][i] = acc[h][i] * old_scale[h] + tile[h][i];
         };
         if (stripe + 64 <= visible)
             accumulate(std::true_type{});
         else
             accumulate(std::false_type{});
+    }
+    if (warp < Heads && lane == 0) {
+        float* out = partials + ((query_head + warp) * splits + split) * 258;
+        out[256] = max_score;
+        out[257] = denom;
     }
 #pragma unroll
     for (int h = 0; h < Heads; ++h) {
@@ -683,10 +687,6 @@ __device__ void attention_long(const __nv_bfloat16* query, const __nv_fp8x4_e4m3
         float num = 0.f;
         for (int w = 0; w < 8; ++w) num += numerators[w][t];
         out[t] = num;
-        if (t == 0) {
-            out[256] = max_score[h];
-            out[257] = denom[h];
-        }
         __syncthreads();
     }
 }
