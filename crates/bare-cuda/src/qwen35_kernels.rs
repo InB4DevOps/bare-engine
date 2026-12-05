@@ -160,7 +160,6 @@ pub struct Qwen35Kernels {
     nvfp4_gate_up_quantized: CUfunction,
     nvfp4_down_prefill: CUfunction,
     quant_fp8_vector: CUfunction,
-    quant_fp8_prefill: CUfunction,
     quant_nvfp4: CUfunction,
     prepare_qkv: CUfunction,
     attend: CUfunction,
@@ -293,7 +292,6 @@ impl Qwen35Kernels {
                 nvfp4: get("qwen35_project_nvfp4_interleaved")?,
             },
             quant_fp8_vector: get("qwen35_quant_fp8_vector")?,
-            quant_fp8_prefill: get("qwen35_quant_fp8_prefill")?,
             wide: ProjectionFunctions {
                 fp8: get("qwen35_project_fp8_wide")?,
                 nvfp4: get("qwen35_project_nvfp4_wide")?,
@@ -784,10 +782,7 @@ impl Qwen35Kernels {
             } => {
                 let scales = scratch + u64::from(rows) * u64::from(k);
                 if let Some(x) = x {
-                    let (kernel, threads) = if rows >= 64 && matches!(k, 5120 | 6144)
-                        && x.is_multiple_of(8) && scratch.is_multiple_of(4) {
-                        (self.quant_fp8_prefill, 256)
-                    } else if x.is_multiple_of(4) {
+                    let (kernel, threads) = if x.is_multiple_of(4) {
                         (self.quant_fp8_vector, 256)
                     } else {
                         (self.quant_fp8, 128)
