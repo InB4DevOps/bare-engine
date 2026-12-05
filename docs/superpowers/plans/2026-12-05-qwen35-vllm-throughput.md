@@ -290,3 +290,10 @@ gate/up and 0.658417 s for down (`integrated-16k-trace.sqlite` in the same
 directory). Combined time fell from 2.558 to 1.840 s, compared with 1.870 s
 for vLLM's corresponding GEMMs and SwiGLU/FP4. These are kernel intervals;
 the full-generation comparison on the sliding-window baseline uses `49942e0`.
+
+In one unprofiled release pair against `47fab08`, `0f1e49e` cut 8k prefill
+from 3.327 to 2.967 s and 16k from 7.107 to 6.396 s. Candidate decode was
+67.895 and 65.067 tok/s. All four outputs matched both 256-ID references
+and had 223/223 counters. The candidate missed vLLM by 13 ms on 8k prefill
+and beat it by 29 ms on 16k prefill. Evidence: `integrated-pairs.log` next
+to the matched trace. This pair predates the sliding-window integration.
