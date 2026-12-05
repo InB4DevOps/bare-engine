@@ -1256,3 +1256,45 @@ extern "C" __global__ void qwen35_delta_ab(const __nv_bfloat16 *x, const __nv_bf
         acc += __shfl_down_sync(0xffffffff, acc, d);
     if (!lane) (channel < 48 ? a : b)[row_offset(blockIdx.x, 48) + channel % 48] = __float2bfloat16_rn(acc);
 }
+
+// Each lane still accumulates keys lane, lane+32, ... in sequence. Reuse
+// the same operands for several independent row/channel pairs in registers.
+template<int Tokens, int Channels>
+__device__ void delta_ab_tile(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
+                              const __nv_bfloat16 *wb, __nv_bfloat16 *a, __nv_bfloat16 *b) {
+    const int lane = threadIdx.x % 32;
+    const int row = blockIdx.x * Tokens;
+    const int channel = (blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32) * Channels;
+    x += row_offset(row, 5120);
+    const auto *w = (channel < 48 ? wa : wb) + row_offset(channel % 48, 5120);
+    float acc[Tokens][Channels] = {};
+#pragma unroll 4
+    for (int j = lane; j < 5120; j += 32) {
+        float weight[Channels];
+#pragma unroll
+        for (int c = 0; c < Channels; ++c) weight[c] = float(w[c * 5120 + j]);
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const float activation = float(x[t * 5120 + j]);
+#pragma unroll
+            for (int c = 0; c < Channels; ++c)
+                acc[t][c] = fmaf(activation, weight[c], acc[t][c]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+#pragma unroll
+        for (int c = 0; c < Channels; ++c) {
+            float sum = acc[t][c];
+            for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
+            if (!lane) (channel < 48 ? a : b)[row_offset(row + t, 48) + channel % 48 + c] =
+                __float2bfloat16_rn(sum);
+        }
+    }
+}
+
+extern "C" __global__ void qwen35_delta_ab_prefill(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
+                                                   const __nv_bfloat16 *wb, __nv_bfloat16 *a,
+                                                   __nv_bfloat16 *b) {
+    delta_ab_tile<4, 4>(x, wa, wb, a, b);
+}

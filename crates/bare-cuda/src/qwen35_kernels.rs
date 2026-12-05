@@ -141,6 +141,7 @@ pub struct Qwen35Kernels {
     hidden_norm: CUfunction,
     hidden_norm_vector: CUfunction,
     delta_ab: CUfunction,
+    delta_ab_prefill: CUfunction,
     swiglu: CUfunction,
 }
 
@@ -231,6 +232,7 @@ impl Qwen35Kernels {
             delta_recur: get("qwen35_delta_recur")?,
             delta_norm: get("qwen35_delta_norm")?,
             delta_ab: get("qwen35_delta_ab")?,
+            delta_ab_prefill: get("qwen35_delta_ab_prefill")?,
             hidden_norm: get("qwen35_hidden_norm")?,
             hidden_norm_vector: get("qwen35_hidden_norm_vector")?,
             swiglu: get("qwen35_swiglu")?,
@@ -302,6 +304,9 @@ impl Qwen35Kernels {
         a: u64,
         b: u64,
     ) -> Result<(), CudaError> {
+        if rows >= 64 && rows.is_multiple_of(4) {
+            return launch(self.delta_ab_prefill, (rows / 4, 6), 128, stream, args![x, wa, wb, a, b]);
+        }
         launch(
             self.delta_ab,
             (rows, 12),
