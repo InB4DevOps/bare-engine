@@ -138,3 +138,19 @@ quantization took 0.317 s. Comparing those groups gives **2.558 vs 1.870 s**
 This identifies the largest remaining opportunity; it is not an end-to-end
 prediction. Sources: `profile-47fab08-16k.sqlite` and
 `/tmp/opencode/qwen-review-bench/prefill-kernels-vllm-16384.json`.
+
+### Embedding and gate projection trials
+
+* `0ebcf74` gathers prompt embeddings in batches instead of issuing a device
+  copy per ID. Against `871bc7e`, one pair measured 3.303 → 3.269 s at 8k and
+  7.109 → 6.977 s at 16k; candidate decode was 68.01 / 65.14 tok/s.
+* `a77f16e` pairs FP32 instructions across independent GDN gate channels.
+  Three alternating pairs against `47fab08` measured median prefill
+  3.312 → 3.294 s at 8k (3/3 faster) and 7.086 → 7.043 s at 16k (2/3 faster).
+  Candidate median decode was 68.01 / 65.23 tok/s. All 196,608 BF16 gate
+  outputs were bit-identical in the 2,048-row probe, which measured
+  0.430 → 0.302 ms. Integrated after the embedding change as `cc55dae`.
+
+Every paired run matched all IDs and 223/223 acceptance. Timings above use
+different baselines. Raw evidence: `embedding-gather-ab/`,
+`integrated-a77f16e-ab/`, and `gates-2048.log`.
