@@ -100,8 +100,18 @@ for n in 8192 16384; do
 done
 ```
 
-The [experiment ledger](../docs/superpowers/plans/2026-12-05-qwen35-vllm-throughput.md)
-records subsequent prefill A/B trials separately.
+Subsequent optimizations reduced BARE prefill further. The retained build
+at `fbfcea7` has the same crate sources as the measured `32c5809` binary:
+
+| Prompt IDs | BARE prefill, s (median and range) | BARE decode, tok/s (median and range) |
+|---:|---:|---:|
+| 8,192 | 3.267 (3.263–3.269) | 68.19 (68.16–68.22) |
+| 16,384 | 6.967 (6.955–7.024) | 65.20 (65.17–65.26) |
+
+These are three alternating pairs against `cc55dae` under the same protocol.
+All outputs and acceptance counts matched; prefill remained 0.313 s and
+0.542 s behind compiled vLLM. The [experiment ledger](../docs/superpowers/plans/2026-12-05-qwen35-vllm-throughput.md)
+records individual A/B trials and raw result locations.
 
 ## Accuracy against the checkpoint
 

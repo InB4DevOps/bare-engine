@@ -179,3 +179,8 @@ but lost 2/3 at 16k, with a larger 16k median regression. Reverted as
 Both binaries matched 256 IDs and 223/223 counters on every run. The retained
 medians are 0.313 s and 0.542 s above the prefill targets. `quant-recheck-ab/`
 contains the retained build as `before` and `cc55dae` as `after`.
+
+Pairing ordered FP32 dot fragments in recurrent prefill (`79794d3`) preserved
+3,145,728 BF16 outputs and 786,432 FP32 state elements bit-for-bit across
+mixed chunks. Against `cc55dae`, one pair measured 3.269 → 3.259 s at 8k but
+6.977 → 7.045 s at 16k. Reverted in `cac8091`; raw results: `paired-dots-ab/`.
