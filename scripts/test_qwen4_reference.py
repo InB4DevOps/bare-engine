@@ -29,16 +29,21 @@ class TeacherForcedTrace(unittest.TestCase):
 
     def test_pinned_oracle_covers_prompt_fixtures(self):
         root = Path(__file__).resolve().parents[1] / "crates/bare-model/tests/fixtures/qwen4"
-        capture = json.loads((root / "sglang-gb10.json").read_text())
         prompts = json.loads((root / "prompts.json").read_text())
-        self.assertEqual(len(prompts), len(capture["cases"]))
-        self.assertIsNone(capture["server"]["speculative_algorithm"])
-        for prompt, trace in zip(prompts, capture["cases"]):
-            validate_trace(trace)
-            self.assertEqual(prompt["input_ids"], trace["input_ids"])
-            self.assertEqual(prompt["forced_ids"], trace["forced_ids"])
-            data = b"".join(struct.pack("<I", i) for i in trace["input_ids"])
-            self.assertEqual(hashlib.sha256(data).hexdigest(), trace["input_ids_sha256_le_u32"])
+        for name in ("sglang-gb10", "sglang-gb10-bf16"):
+            capture = json.loads((root / f"{name}.json").read_text())
+            expected = list(prompts)
+            if name.endswith("bf16"):
+                expected.append({"input_ids": ([760, 6511, 314, 9338, 369, 11751, 13, 248044] * 257)[:2053],
+                                 "forced_ids": [11751, 13]})
+            self.assertEqual(len(expected), len(capture["cases"]))
+            self.assertIsNone(capture["server"]["speculative_algorithm"])
+            for prompt, trace in zip(expected, capture["cases"]):
+                validate_trace(trace)
+                self.assertEqual(prompt["input_ids"], trace["input_ids"])
+                self.assertEqual(prompt["forced_ids"], trace["forced_ids"])
+                data = b"".join(struct.pack("<I", i) for i in trace["input_ids"])
+                self.assertEqual(hashlib.sha256(data).hexdigest(), trace["input_ids_sha256_le_u32"])
 
     def test_rejects_unusable_reference(self):
         trace = dict(revision=REVISION, input_ids=[12, 14], forced_ids=[91, 4],

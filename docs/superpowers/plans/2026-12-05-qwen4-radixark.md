@@ -127,3 +127,12 @@ The prompt is synthetic and fixed for repeatability. Basalt's published 93.45 to
 On this host, three device tests passed (scaled expert dot product, recurrent state update, and selected KV rows). On the full checkpoint, reset plus split prefill/decode reproduced every final logit from whole-prompt prefill. Local chat, raw completion, OpenAI and Anthropic streaming, and an unrelated completion after client disconnect also passed.
 
 The default GB10 SGLang recipe matched BARE's greedy ID at 11/12 forced positions. The first difference was case 1 offset 0: BARE `19` (`4`), SGLang `332` (`**`). On the same supplied continuations the mean NLL was 3.851703 (BARE) versus 4.345768 (SGLang). This small fixture is a regression probe, not a population quality estimate. The reference selected FP4 KV, an FP8 indexer and BF16 recurrent state; BARE used BF16 KV/indexer and FP32 recurrent state.
+
+With BF16 KV and indexer in both engines, BARE matched 13/14 greedy IDs, including both predictions after the 2053-token prompt. Mean forced-token NLL was 3.301473 (BARE) versus 3.458286 (SGLang). The mismatch remained at the same math turn. Changing these cache dtypes did not eliminate it; the cause has not been isolated. Exact parity remains an open release gate. To reproduce the comparison:
+
+```bash
+export BARE_QWEN4_DIR="$HOME/.cache/huggingface/hub/models--RadixArk--Qwen4-35B-A3B-NVFP4/snapshots/7d83fac3c8f038eebf69d6373e332853fb5001a7"
+export BARE_QWEN4_TRACE="$PWD/crates/bare-model/tests/fixtures/qwen4/sglang-gb10-bf16.json"
+flock /tmp/bare-gpu.lock cargo test --release --locked -p bare-model --test qwen4 \
+  qwen4_teacher_forced_parity -- --ignored --nocapture
+```
