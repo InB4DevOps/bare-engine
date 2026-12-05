@@ -312,3 +312,10 @@ used one candidate executable (SHA-256 `2558265a0f96021ef8cf4f016cce7a732588f89a
 Every candidate run beat its matched vLLM reference on both metrics. All
 twelve runs reproduced all 256 reference IDs and 223/223 accepted/proposed.
 Raw generation results: `integrated-49942e0-ab/`.
+
+The release workspace suite passed (147 passed, 56 ignored by default).
+Workspace Clippy passed with warnings denied. The seven DFlash tests ran
+separately with ignored tests enabled and all passed. `5e03ed5` extends
+the projection comparisons through all 2,048 rows, including BF16 outputs
+and packed SwiGLU scale bytes. All six projection tests passed on GB10,
+and the release benchmark executable remained byte-identical.
