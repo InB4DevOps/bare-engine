@@ -124,6 +124,8 @@ pub struct Qwen35Kernels {
     fp8_prefill: CUfunction,
     nvfp4_mlp: CUfunction,
     nvfp4_gate_up: CUfunction,
+    nvfp4_gate_up_prefill: CUfunction,
+    nvfp4_down_prefill: CUfunction,
     quant_fp8_vector: CUfunction,
     quant_nvfp4: CUfunction,
     prepare_qkv: CUfunction,
@@ -209,6 +211,8 @@ impl Qwen35Kernels {
             nvfp4_mlp: get("qwen35_project_nvfp4_mlp")?,
             fp8_prefill: get("qwen35_project_fp8_prefill")?,
             nvfp4_gate_up: get("qwen35_nvfp4_gate_up")?,
+            nvfp4_gate_up_prefill: get("qwen35_nvfp4_gate_up_prefill")?,
+            nvfp4_down_prefill: get("qwen35_nvfp4_down_prefill")?,
             paired: ProjectionFunctions {
                 fp8: get("qwen35_project_fp8_paired")?,
                 nvfp4: get("qwen35_project_nvfp4_paired")?,
@@ -379,9 +383,14 @@ impl Qwen35Kernels {
             stream,
             args![x, scratch, scales, k, ig],
         )?;
+        let (kernel, grid) = if rows == 512 {
+            (self.nvfp4_gate_up_prefill, (8, 17408 / 64))
+        } else {
+            (self.nvfp4_gate_up, (rows.div_ceil(16), 17408 / (8 * warps)))
+        };
         launch(
-            self.nvfp4_gate_up,
-            (rows.div_ceil(16), 17408 / (8 * warps)),
+            kernel,
+            grid,
             32 * warps,
             stream,
             args![scratch, scales, g, u, gs, us, ig, gg, ug, rows, out],
@@ -684,7 +693,7 @@ impl Qwen35Kernels {
                     match (rows, k, n) {
                         (64, 5120, 17408) => (self.nvfp4_mlp, (2, n / 32), 128),
                         (64, 17408, 5120) => (self.nvfp4_mlp, (4, n / 64), 256),
-                        (512, 17408, 5120) => (self.nvfp4_mlp, (32, n / 64), 256),
+                        (512, 17408, 5120) => (self.nvfp4_down_prefill, (8, n / 128), 128),
                         (8, 17408, 5120) => (self.nvfp4_mlp, (1, n / 32), 128),
                         _ => general,
                     }
