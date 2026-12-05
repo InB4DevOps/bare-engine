@@ -818,7 +818,7 @@ impl Qwen35Kernels {
         )?;
         launch(
             self.delta_recur,
-            (128 / 4, 48),
+            (if rows >= 64 { 8 } else { 32 }, 48),
             128,
             stream,
             args![

@@ -874,29 +874,48 @@ extern "C" __global__ void qwen35_delta_prepare(
 // One warp owns a complete [key_dim] row of the persistent matrix. Keep it
 // in registers throughout the chunk; neither other warps nor adjacent chunks
 // need an intermediate copy of the state.
-extern "C" __global__ void qwen35_delta_recur(
+template<int Values>
+__device__ void delta_recur_values(
     const __nv_bfloat16* filtered, const float4* qk, const float2* gates,
     float4* matrix, uint32_t rows, __nv_bfloat16* out, float4* first, float4* second, float4* third
 ) {
     int lane = threadIdx.x % 32, vh = blockIdx.y;
-    int v = vh * head_width + blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    int v0 = vh * head_width + (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * Values;
     int kh = vh / (value_heads / key_heads);
-    float4 s = matrix[v * 32 + lane];
+    float4 states[Values];
+#pragma unroll
+    for (int i = 0; i < Values; ++i) states[i] = matrix[(v0 + i) * 32 + lane];
     for (size_t t = 0; t < rows; ++t) {
         const float4* head = qk + (t * 2 * key_heads + kh) * 32 + lane;
         float4 q = head[0], k = head[key_width/4];
         float2 gate = gates[t * value_heads + vh];
+        auto* snapshot = t == 0 ? first : t == 1 ? second : t == 2 ? third : nullptr;
+#pragma unroll
+        for (int i = 0; i < Values; ++i) {
+        float4& s = states[i];
+        int v = v0 + i;
         s.x *= gate.x; s.y *= gate.x; s.z *= gate.x; s.w *= gate.x;
         float value = float(filtered[t * conv_width + 2 * key_width + v]);
         float residual = (value - delta_dot(s, k)) * gate.y;
         s.x = fmaf(k.x, residual, s.x); s.y = fmaf(k.y, residual, s.y);
         s.z = fmaf(k.z, residual, s.z); s.w = fmaf(k.w, residual, s.w);
-        auto* snapshot = t == 0 ? first : t == 1 ? second : t == 2 ? third : nullptr;
         if (snapshot) snapshot[v * 32 + lane] = s;
         float y = delta_dot(s, q);
         if (lane == 0) out[t * value_width + v] = __float2bfloat16_rn(y);
+        }
     }
-    matrix[v * 32 + lane] = s;
+#pragma unroll
+    for (int i = 0; i < Values; ++i) matrix[(v0 + i) * 32 + lane] = states[i];
+}
+
+extern "C" __global__ void qwen35_delta_recur(
+    const __nv_bfloat16* filtered, const float4* qk, const float2* gates,
+    float4* matrix, uint32_t rows, __nv_bfloat16* out, float4* first, float4* second, float4* third
+) {
+    if (rows >= 64)
+        delta_recur_values<4>(filtered,qk,gates,matrix,rows,out,first,second,third);
+    else
+        delta_recur_values<1>(filtered,qk,gates,matrix,rows,out,first,second,third);
 }
 
 extern "C" __global__ void qwen35_delta_norm(
