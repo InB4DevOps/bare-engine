@@ -8,7 +8,7 @@ use bare_cuda::{
 use bare_runtime::mem_guard::MemoryGuard;
 use std::path::Path;
 
-pub const PREFILL_CHUNK: usize = 512;
+pub const PREFILL_CHUNK: usize = 2048;
 mod draft;
 mod flash;
 use draft::Draft;
@@ -281,16 +281,30 @@ impl Qwen35Engine {
         }
         let mut pos = self.position;
         let end = pos + tokens.len();
+        // Every DFlash2 layer reads context through a sliding window. There
+        // is no draft query until this entire append finishes, and subsequent
+        // queries move forward. Earlier target chunks still fill target KV
+        // and advance the recurrent state normally.
+        let first_draft_context = self.flash.as_ref()
+            .filter(|_| self.flash_active)
+            .map_or(end, |flash| flash.first_visible_context(end));
         for ids in tokens.chunks(PREFILL_CHUNK) {
             let chunk = Chunk::new(self, ids.len());
             chunk.target(
                 ids,
                 pos,
                 false,
+                if self.draft_active || !layers.is_empty() || ids.len() < 64 {
+                    LastLayerRows::All
+                } else if pos + ids.len() == end {
+                    LastLayerRows::Last
+                } else {
+                    LastLayerRows::CacheOnly
+                },
                 if pos + ids.len() == end { layers } else { &[] },
                 &mut observe,
             )?;
-            if self.flash_active {
+            if pos + ids.len() > first_draft_context {
                 self.commit_flash_context(pos, ids.len())?;
             }
             if self.draft_active {
@@ -451,6 +465,13 @@ impl DeviceWeights for Nvfp4 {
 // Four BF16 hidden slabs and three FP32 intermediate slabs, exactly the
 // binding estimate. Projected operands share the first intermediate slab;
 // attention partials/quantized inputs share the remaining two in stream order.
+#[derive(Clone, Copy, PartialEq)]
+enum LastLayerRows {
+    All,
+    Last,
+    CacheOnly,
+}
+
 struct Chunk<'a> {
     e: &'a Qwen35Engine,
     rows: u32,
@@ -466,20 +487,27 @@ impl<'a> Chunk<'a> {
         ids: &[u32],
         pos: usize,
         checkpoint: bool,
+        last_layer_rows: LastLayerRows,
         layers: &[usize],
         observe: &mut impl FnMut(usize, &[f32]) -> Result<(), String>,
     ) -> Result<(), String> {
         let e = self.e;
         let mut linear = 0;
         let mut full = 0;
-        for (row, &id) in ids.iter().enumerate() {
-            copy_device_async(
-                self.residual + row as u64 * draft::ROW,
-                e.ptr(e.weights.embed) + u64::from(id) * draft::ROW,
-                HIDDEN * 2,
-                &e.stream,
-            )
-            .map_err(cuda)?;
+        if ids.len() >= 64 {
+            unsafe {
+                e.kernels.embed_prompt(&e.stream, e.ptr(e.weights.embed), self.residual, ids)
+            }.map_err(cuda)?;
+        } else {
+            for (row, &id) in ids.iter().enumerate() {
+                copy_device_async(
+                    self.residual + row as u64 * draft::ROW,
+                    e.ptr(e.weights.embed) + u64::from(id) * draft::ROW,
+                    HIDDEN * 2,
+                    &e.stream,
+                )
+                .map_err(cuda)?;
+            }
         }
         let graphs = if checkpoint || !layers.is_empty() || e.draft.is_some() {
             None
@@ -495,7 +523,31 @@ impl<'a> Chunk<'a> {
             // Full attention takes the current position by value: enqueue that part eagerly.
             if let Attention::Full(w) = &layer.attention {
                 self.norm(layer.input_norm, branch).map_err(cuda)?;
-                self.full(w, full, pos).map_err(cuda)?;
+                let prune = i + 1 == e.weights.layers.len()
+                    && last_layer_rows != LastLayerRows::All
+                    && !(e.flash_active && e.flash.as_ref().unwrap().taps.contains(&i));
+                self.full(w, full, pos, prune).map_err(cuda)?;
+                if prune {
+                    // Every layer's KV is now complete. Only the prompt's
+                    // final query can reach the LM head; earlier rows have
+                    // no remaining consumer in this target pass.
+                    if last_layer_rows == LastLayerRows::Last {
+                        let offset = u64::from(self.rows - 1) * draft::ROW;
+                        let last = Self {
+                            residual: self.residual + offset,
+                            normed: self.normed + offset,
+                            branch: self.branch + offset,
+                            rows: 1,
+                            ..*self
+                        };
+                        last.full(w, full, pos + self.rows as usize - 1, false).map_err(cuda)?;
+                        match &layer.mlp {
+                            Mlp::Fp8(w) => last.mlp(w, layer.post_attention_norm),
+                            Mlp::Nvfp4(w) => last.mlp(w, layer.post_attention_norm),
+                        }.map_err(cuda)?;
+                    }
+                    return Ok(());
+                }
                 full += 1;
             }
             let enqueue = || {
@@ -503,10 +555,9 @@ impl<'a> Chunk<'a> {
                     self.norm(layer.input_norm, branch)?;
                     self.linear(w, linear, checkpoint)?;
                 }
-                self.norm(layer.post_attention_norm, Some(self.branch))?;
                 match &layer.mlp {
-                    Mlp::Fp8(w) => self.mlp(w),
-                    Mlp::Nvfp4(w) => self.mlp(w),
+                    Mlp::Fp8(w) => self.mlp(w, layer.post_attention_norm),
+                    Mlp::Nvfp4(w) => self.mlp(w, layer.post_attention_norm),
                 }
             };
             if let Some(graphs) = graphs {
@@ -634,6 +685,7 @@ impl<'a> Chunk<'a> {
             norm: e.ptr(w.norm),
             eps: e.config.rms_norm_eps,
         };
+        let quantized = self.rows >= 64;
         unsafe {
             e.kernels.delta_checkpoint(
                 &e.stream,
@@ -642,7 +694,7 @@ impl<'a> Chunk<'a> {
                 state,
                 self.rows,
                 self.scratch,
-                gated,
+                if quantized { DeltaOutput::Fp8InScratch { recurrent: gated } } else { DeltaOutput::Bf16(gated) },
                 std::array::from_fn(|i| {
                     (checkpoint && i + 1 < self.rows as usize).then(|| {
                         let d = e.draft.as_ref().unwrap();
@@ -656,9 +708,9 @@ impl<'a> Chunk<'a> {
                 }),
             )?;
         }
-        self.project(Some(gated), &w.out, LINEAR_VALUES, HIDDEN, self.branch)
+        self.project((!quantized).then_some(gated), &w.out, LINEAR_VALUES, HIDDEN, self.branch)
     }
-    fn full(&self, w: &FullAttention, ordinal: usize, position: usize) -> Result<(), CudaError> {
+    fn full(&self, w: &FullAttention, ordinal: usize, position: usize, cache_only: bool) -> Result<(), CudaError> {
         const Q: usize = QUERY_HEADS * HEAD_DIM;
         const KV: usize = KV_HEADS * HEAD_DIM;
         let e = self.e;
@@ -666,8 +718,10 @@ impl<'a> Chunk<'a> {
         let key = q + self.bf16_bytes(2 * Q);
         let value = key + self.bf16_bytes(KV);
         let gated = value + self.bf16_bytes(KV);
-        self.project(Some(self.normed), &w.q, HIDDEN, 2 * Q, q)?;
-        self.project(None, &w.k, HIDDEN, KV, key)?;
+        if !cache_only {
+            self.project(Some(self.normed), &w.q, HIDDEN, 2 * Q, q)?;
+        }
+        self.project(cache_only.then_some(self.normed), &w.k, HIDDEN, KV, key)?;
         self.project(None, &w.v, HIDDEN, KV, value)?;
         let plane = (e.capacity * KV) as u64;
         let kc = e.kv.as_device_ptr() + 2 * ordinal as u64 * plane;
@@ -684,39 +738,67 @@ impl<'a> Chunk<'a> {
             eps: e.config.rms_norm_eps,
             rope_theta: e.config.rope_theta,
         };
-        unsafe {
-            e.kernels.full_attention(
-                &e.stream,
-                q,
-                key,
-                value,
-                norm,
-                cache,
-                position as u32,
-                self.rows,
-                self.scratch,
-                gated,
-            )?;
+        if cache_only {
+            return unsafe {
+                e.kernels.append_kv(&e.stream, key, value, norm, cache, position as u32, self.rows)
+            };
+        }
+        // Smaller tiles limit the working set at short prefixes. For long
+        // prefixes, amortize KV packing over the entire projection chunk.
+        let tile = if position >= 16 * 1024 { PREFILL_CHUNK } else { 512 };
+        for offset in (0..self.rows).step_by(tile) {
+            let rows = (self.rows - offset).min(tile as u32);
+            let bf16_offset = u64::from(offset) * 2;
+            unsafe {
+                e.kernels.full_attention(
+                    &e.stream,
+                    q + bf16_offset * (2 * Q) as u64,
+                    key + bf16_offset * KV as u64,
+                    value + bf16_offset * KV as u64,
+                    norm,
+                    cache,
+                    position as u32 + offset,
+                    rows,
+                    self.scratch,
+                    gated + bf16_offset * Q as u64,
+                )?;
+            }
         }
         self.project(Some(gated), &w.o, Q, HIDDEN, self.branch)
     }
-    fn mlp(&self, w: &Projections<impl DeviceWeights>) -> Result<(), CudaError> {
+    fn mlp(&self, w: &Projections<impl DeviceWeights>, norm: TensorId) -> Result<(), CudaError> {
         let gate = self.operands;
+        let down = w.down.device(self.e);
+        let down_input = match down {
+            ProjectionWeights::Nvfp4 { input_global_scale, .. } if self.rows >= 512 => Some(input_global_scale),
+            _ => None,
+        };
         let fused = unsafe {
             self.e.kernels.try_nvfp4_gate_up(
                 &self.e.stream,
-                self.normed,
+                GateUpInput::PostAttention { residual: self.residual, branch: self.branch,
+                    weight: self.e.ptr(norm), eps: self.e.config.rms_norm_eps },
                 w.gate.device(self.e),
                 w.up.device(self.e),
                 w.reuse_gate_input,
                 self.rows,
                 self.scratch,
-                gate,
+                down_input.map_or(GateUpOutput::Bf16(gate), |input_global|
+                    GateUpOutput::Nvfp4 { scratch: gate, input_global }),
             )?
         };
         if fused {
+            if down_input.is_some() {
+                return unsafe {
+                    self.e.kernels.project_target_tiled_scales(
+                        &self.e.stream, None, down, self.rows, INTERMEDIATE as u32, HIDDEN as u32,
+                        gate, ProjectionOutput::Bf16(self.branch),
+                    )
+                };
+            }
             return self.project(Some(gate), &w.down, INTERMEDIATE, HIDDEN, self.branch);
         }
+        self.norm(norm, Some(self.branch))?;
         let up = gate + self.bf16_bytes(INTERMEDIATE);
         self.project(Some(self.normed), &w.gate, HIDDEN, INTERMEDIATE, gate)?;
         self.project(

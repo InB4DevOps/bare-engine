@@ -112,6 +112,37 @@ pub struct DeltaState {
     pub history: u64,
 }
 
+/// Either an already normalized MLP input, or the inputs to its residual add/RMS norm.
+pub enum GateUpInput {
+    Normalized(u64),
+    PostAttention { residual: u64, branch: u64, weight: u64, eps: f32 },
+}
+
+pub enum GateUpOutput {
+    Bf16(u64),
+    /// Packed E2M1 data followed by one E4M3 scale per 16 elements.
+    Nvfp4 { scratch: u64, input_global: u64 },
+}
+
+impl From<u64> for GateUpOutput {
+    fn from(out: u64) -> Self {
+        Self::Bf16(out)
+    }
+}
+
+/// Store normalized BF16 output in the supplied slab, or use it for the
+/// recurrent output and place normalized FP8 data and scales in delta scratch.
+pub enum DeltaOutput {
+    Bf16(u64),
+    Fp8InScratch { recurrent: u64 },
+}
+
+impl From<u64> for DeltaOutput {
+    fn from(out: u64) -> Self {
+        Self::Bf16(out)
+    }
+}
+
 pub struct Qwen35Kernels {
     capture_feature: CUfunction,
     _module: CudaModule,
@@ -122,25 +153,38 @@ pub struct Qwen35Kernels {
     wide: ProjectionFunctions,
     wide_tiled_scales: ProjectionFunctions,
     fp8_prefill: CUfunction,
+    fp8_decode: CUfunction,
     nvfp4_mlp: CUfunction,
     nvfp4_gate_up: CUfunction,
     nvfp4_gate_up_prefill: CUfunction,
+    nvfp4_gate_up_quantized: CUfunction,
     nvfp4_down_prefill: CUfunction,
     quant_fp8_vector: CUfunction,
     quant_nvfp4: CUfunction,
     prepare_qkv: CUfunction,
     attend: CUfunction,
-    attend_grouped: CUfunction,
-    attend_single: CUfunction,
+    flash: CUfunction,
+    flash_verify: CUfunction,
+    flash_verify_long: CUfunction,
+    flash_verify_64k: CUfunction,
+    flash_pack: CUfunction,
+    flash_packed: CUfunction,
+    flash_packed_long: CUfunction,
+    flash_packed_merge: CUfunction,
     merge_gate: CUfunction,
     delta_conv: CUfunction,
     delta_conv_prefill: CUfunction,
     delta_prepare: CUfunction,
     delta_recur: CUfunction,
+    delta_recur_prefill: CUfunction,
     delta_norm: CUfunction,
+    delta_norm_quant: CUfunction,
     hidden_norm: CUfunction,
     hidden_norm_vector: CUfunction,
+    embed_prompt: CUfunction,
+    hidden_norm_nvfp4: CUfunction,
     delta_ab: CUfunction,
+    delta_ab_prefill: CUfunction,
     swiglu: CUfunction,
 }
 
@@ -161,6 +205,17 @@ fn launch(
     stream: &CudaStream,
     args: &mut [*mut c_void],
 ) -> Result<(), CudaError> {
+    launch_shared(func, grid, threads, stream, args, 0)
+}
+
+fn launch_shared(
+    func: CUfunction,
+    grid: (u32, u32),
+    threads: u32,
+    stream: &CudaStream,
+    args: &mut [*mut c_void],
+    shared_bytes: u32,
+) -> Result<(), CudaError> {
     check(
         unsafe {
             cuLaunchKernel(
@@ -171,7 +226,7 @@ fn launch(
                 threads,
                 1,
                 1,
-                0,
+                shared_bytes,
                 stream.raw(),
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
@@ -181,15 +236,107 @@ fn launch(
     )
 }
 
+// Three one-producer transaction barriers sit just beyond the 48 KiB operand tile.
+const FP8_BARRIER_BYTES: u32 = 3 * size_of::<u64>() as u32;
+
+fn fp8_activation_map(
+    scratch: u64,
+    rows: u32,
+    k: u32,
+) -> Result<crate::ffi::CUtensorMap, CudaError> {
+    tensor_map(scratch, u64::from(k), u64::from(rows), [64, 128], crate::ffi::CU_TENSOR_MAP_SWIZZLE_64B)
+}
+
+fn tensor_map(
+    base: u64,
+    width: u64,
+    height: u64,
+    tile: [u32; 2],
+    swizzle: i32,
+) -> Result<crate::ffi::CUtensorMap, CudaError> {
+    use crate::ffi;
+    let mut map = ffi::CUtensorMap([0; 16]);
+    check(
+        unsafe {
+            ffi::cuTensorMapEncodeTiled(
+                &mut map,
+                ffi::CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                2,
+                base as *mut c_void,
+                [width, height].as_ptr(),
+                [width].as_ptr(),
+                tile.as_ptr(),
+                [1, 1].as_ptr(),
+                ffi::CU_TENSOR_MAP_INTERLEAVE_NONE,
+                swizzle,
+                ffi::CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                ffi::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+            )
+        },
+        "encode Qwen prefill tensor map",
+    )?;
+    Ok(map)
+}
+
 // Driver copies scalar/pointer arguments during cuLaunchKernel.
 macro_rules! args {
     ($($arg:ident),*) => { &mut [$(std::ptr::from_ref(&$arg).cast_mut().cast::<c_void>()),*] };
+}
+
+const NVFP4_STAGE_BYTES: u32 = 128 * (128 + 16 + 128 + 16);
+
+struct TmaMatrix {
+    weights: u64,
+    scales: u64,
+    divisor: u64,
+}
+
+fn launch_nvfp4_tma(
+    func: CUfunction, stream: &CudaStream, rows: u32, base: u64, input_divisor: u64,
+    matrix: TmaMatrix, up: Option<TmaMatrix>, out: u64, down_global: Option<u64>,
+) -> Result<(), CudaError> {
+    use crate::ffi::{CUtensorMap, CU_TENSOR_MAP_SWIZZLE_128B as SWIZZLED, CU_TENSOR_MAP_SWIZZLE_NONE as LINEAR};
+    let (k, n, channels): (u32, u32, u32) = if up.is_some() {
+        (5120, 17408, 64)
+    } else {
+        (17408, 5120, 128)
+    };
+    let ascale = base + u64::from(rows) * u64::from(k / 2);
+    let stripes = u64::from(n) * u64::from(k / 256);
+    let weight_map = |p| tensor_map(p, 128, stripes, [128, channels], SWIZZLED);
+    let scale_map = |p| tensor_map(p, 16, stripes, [16, channels], LINEAR);
+    let (up_w, up_s, ug) = match up {
+        Some(m) => (weight_map(m.weights)?, scale_map(m.scales)?, m.divisor),
+        None => (CUtensorMap([0; 16]), CUtensorMap([0; 16]), 0),
+    };
+    let maps = [
+        tensor_map(base, u64::from(k / 2), u64::from(rows), [128, 128], SWIZZLED)?,
+        tensor_map(ascale, u64::from(k / 16), u64::from(rows), [16, 128], LINEAR)?,
+        weight_map(matrix.weights)?, scale_map(matrix.scales)?, up_w, up_s,
+    ];
+    let wg = matrix.divisor;
+    let dg = down_global.unwrap_or_default();
+    let args = args![maps, input_divisor, wg, ug, out, dg];
+    let argc = if down_global.is_some() { 6 } else { 5 };
+    launch_shared(func, (rows / 128, n / channels), 288, stream, &mut args[..argc], 2 * NVFP4_STAGE_BYTES)
 }
 
 impl Qwen35Kernels {
     pub fn load() -> Result<Self, CudaError> {
         let module = CudaModule::from_cubin(CUBIN)?;
         let get = |name| module.function(name).map(|f| f.raw());
+        let fp8_prefill = get("qwen35_project_fp8_prefill")?;
+        let nvfp4_gate_up_prefill = get("qwen35_nvfp4_gate_up_tma")?;
+        let nvfp4_gate_up_quantized = get("qwen35_nvfp4_gate_up_quantized_tma")?;
+        let nvfp4_down_prefill = get("qwen35_nvfp4_down_tma")?;
+        for func in [nvfp4_gate_up_prefill, nvfp4_gate_up_quantized, nvfp4_down_prefill] {
+            crate::kernels::set_max_dyn_smem(func, 2 * NVFP4_STAGE_BYTES as usize, "NVFP4 prefill TMA stages")?;
+        }
+        crate::kernels::set_max_dyn_smem(
+            fp8_prefill,
+            FP8_BARRIER_BYTES as usize,
+            "fp8 prefill TMA barriers",
+        )?;
         Ok(Self {
             capture_feature: get("qwen35_capture_feature")?,
             quant_fp8: get("qwen35_quant_fp8")?,
@@ -211,10 +358,12 @@ impl Qwen35Kernels {
                 nvfp4: get("qwen35_project_nvfp4_tiled_scales")?,
             },
             nvfp4_mlp: get("qwen35_project_nvfp4_mlp")?,
-            fp8_prefill: get("qwen35_project_fp8_prefill")?,
+            fp8_prefill,
+            fp8_decode: get("qwen35_project_fp8_decode")?,
             nvfp4_gate_up: get("qwen35_nvfp4_gate_up")?,
-            nvfp4_gate_up_prefill: get("qwen35_nvfp4_gate_up_prefill")?,
-            nvfp4_down_prefill: get("qwen35_nvfp4_down_prefill")?,
+            nvfp4_gate_up_prefill,
+            nvfp4_gate_up_quantized,
+            nvfp4_down_prefill,
             paired: ProjectionFunctions {
                 fp8: get("qwen35_project_fp8_paired")?,
                 nvfp4: get("qwen35_project_nvfp4_paired")?,
@@ -222,17 +371,28 @@ impl Qwen35Kernels {
             quant_nvfp4: get("qwen35_quant_nvfp4")?,
             prepare_qkv: get("qwen35_prepare_qkv")?,
             attend: get("qwen35_attend")?,
-            attend_grouped: get("qwen35_attend_grouped")?,
-            attend_single: get("qwen35_attend_single")?,
+            flash: get("qwen35_flash")?,
+            flash_verify: get("qwen35_flash_verify")?,
+            flash_verify_long: get("qwen35_flash_verify_long")?,
+            flash_verify_64k: get("qwen35_flash_verify_64k")?,
+            flash_pack: get("qwen35_flash_pack")?,
+            flash_packed: get("qwen35_flash_packed")?,
+            flash_packed_long: get("qwen35_flash_packed_long")?,
+            flash_packed_merge: get("qwen35_flash_packed_merge")?,
             merge_gate: get("qwen35_merge_gate")?,
             delta_conv: get("qwen35_delta_conv")?,
             delta_conv_prefill: get("qwen35_delta_conv_prefill")?,
             delta_prepare: get("qwen35_delta_prepare")?,
             delta_recur: get("qwen35_delta_recur")?,
+            delta_recur_prefill: get("qwen35_delta_recur_prefill")?,
             delta_norm: get("qwen35_delta_norm")?,
+            delta_norm_quant: get("qwen35_delta_norm_quant")?,
             delta_ab: get("qwen35_delta_ab")?,
+            delta_ab_prefill: get("qwen35_delta_ab_prefill")?,
             hidden_norm: get("qwen35_hidden_norm")?,
             hidden_norm_vector: get("qwen35_hidden_norm_vector")?,
+            embed_prompt: get("qwen35_embed_prompt")?,
+            hidden_norm_nvfp4: get("qwen35_hidden_norm_nvfp4")?,
             swiglu: get("qwen35_swiglu")?,
             _module: module,
         })
@@ -258,6 +418,25 @@ impl Qwen35Kernels {
             stream,
             args![residual, branch, feature, row_stride],
         )
+    }
+
+    /// Gather a batch of BF16 embedding rows. cuLaunchKernel copies the IDs
+    /// into its parameter block before returning.
+    /// # Safety
+    /// All ids index valid 5120-wide rows of `table`. `out` has room for
+    /// `ids.len()` rows. Both addresses are 16-byte aligned, disjoint, and live
+    /// until the stream completes.
+    pub unsafe fn embed_prompt(
+        &self, stream: &CudaStream, table: u64, out: u64, ids: &[u32],
+    ) -> Result<(), CudaError> {
+        let mut batch = [0u32; 512];
+        let mut dest = out;
+        for chunk in ids.chunks(batch.len()) {
+            batch[..chunk.len()].copy_from_slice(chunk);
+            launch(self.embed_prompt, (chunk.len() as u32, 1), 256, stream, args![table, dest, batch])?;
+            dest += chunk.len() as u64 * 5120 * 2;
+        }
+        Ok(())
     }
 
     /// Normalize `[rows,5120]` and optionally add a branch to the residual.
@@ -302,6 +481,15 @@ impl Qwen35Kernels {
         a: u64,
         b: u64,
     ) -> Result<(), CudaError> {
+        if rows >= 64 && rows.is_multiple_of(16) {
+            return launch(
+                self.delta_ab_prefill,
+                (rows / 16, 12),
+                64,
+                stream,
+                args![x, wa, wb, a, b],
+            );
+        }
         launch(
             self.delta_ab,
             (rows, 12),
@@ -333,8 +521,12 @@ impl Qwen35Kernels {
 
     /// Try the shared-input NVFP4 MLP. Returns false without launching if ineligible.
     /// # Safety
-    /// Input is BF16 `[rows,5120]`; output is BF16 `[rows,17408]`. For eligible
-    /// calls both matrices and scales must use the target gate/up tile layout.
+    /// Input is BF16 `[rows,5120]`. Output is either BF16 `[rows,17408]` or
+    /// `rows * 17408 * 9 / 16` bytes of NVFP4 scratch with a live positive
+    /// F32 input divisor for the downstream projection. Post-attention
+    /// input requires separate residual and branch arrays of that shape and 5120
+    /// BF16 norm weights. A successful launch also updates residual in place.
+    /// For eligible calls both matrices and scales must use the target gate/up tile layout.
     /// `reuse_input` requires equal positive input divisors, even if stored at
     /// different addresses. Scratch must hold `gate.scratch_bytes(rows,5120)`.
     /// Writable regions must be disjoint from all others; order and retain all
@@ -342,16 +534,16 @@ impl Qwen35Kernels {
     pub unsafe fn try_nvfp4_gate_up(
         &self,
         stream: &CudaStream,
-        x: u64,
+        input: GateUpInput,
         gate: ProjectionWeights,
         up: ProjectionWeights,
         reuse_input: bool,
         rows: u32,
         scratch: u64,
-        out: u64,
+        out: impl Into<GateUpOutput>,
     ) -> Result<bool, CudaError> {
         let warps: u32 = match rows {
-            64 | 512 => 4,
+            64 | 512 | 2048 => 4,
             8 => 1,
             _ => return Ok(false),
         };
@@ -378,23 +570,39 @@ impl Qwen35Kernels {
         if rows == 8 && !(g | u).is_multiple_of(32) {
             return Ok(false);
         }
+        let out = out.into();
+        if matches!(out, GateUpOutput::Nvfp4 { .. }) && rows < 512 {
+            return Ok(false);
+        }
         let k = 5120u32;
         let scales = scratch + u64::from(rows * (k / 2));
+        match input {
+            GateUpInput::Normalized(x) => launch(
+                self.quant_nvfp4, (rows, (k / 16).div_ceil(128)), 128,
+                stream, args![x, scratch, scales, k, ig],
+            )?,
+            GateUpInput::PostAttention { residual, branch, weight, eps } => {
+                if !(residual | branch | weight).is_multiple_of(8) {
+                    return Ok(false);
+                }
+                launch(self.hidden_norm_nvfp4, (rows, 1), 512, stream,
+                       args![residual, branch, weight, eps, scratch, scales, ig])?;
+            }
+        }
+        if rows >= 512 {
+            let (func, dst, down_global) = match out {
+                GateUpOutput::Bf16(ptr) => (self.nvfp4_gate_up_prefill, ptr, None),
+                GateUpOutput::Nvfp4 { scratch, input_global } => (self.nvfp4_gate_up_quantized, scratch, Some(input_global)),
+            };
+            launch_nvfp4_tma(func, stream, rows, scratch, ig,
+                TmaMatrix { weights: g, scales: gs, divisor: gg },
+                Some(TmaMatrix { weights: u, scales: us, divisor: ug }), dst, down_global)?;
+            return Ok(true);
+        }
+        let GateUpOutput::Bf16(out) = out else { unreachable!() };
         launch(
-            self.quant_nvfp4,
-            (rows, (k / 16).div_ceil(128)),
-            128,
-            stream,
-            args![x, scratch, scales, k, ig],
-        )?;
-        let (kernel, grid) = if rows == 512 {
-            (self.nvfp4_gate_up_prefill, (8, 17408 / 64))
-        } else {
-            (self.nvfp4_gate_up, (rows.div_ceil(16), 17408 / (8 * warps)))
-        };
-        launch(
-            kernel,
-            grid,
+            self.nvfp4_gate_up,
+            (rows.div_ceil(16), 17408 / (8 * warps)),
             32 * warps,
             stream,
             args![scratch, scales, g, u, gs, us, ig, gg, ug, rows, out],
@@ -645,11 +853,26 @@ impl Qwen35Kernels {
                         args![x, scratch, scales, k],
                     )?;
                 }
-                let (kernel, grid, threads) = if functions.fp8 == self.wide.fp8
-                    && rows == 512
+                if functions.fp8 == self.wide.fp8
+                    && matches!(rows, 512 | 2048)
                     && scratch.is_multiple_of(16)
                 {
-                    (self.fp8_prefill, (rows / 128, n / 128), 256)
+                    let map = fp8_activation_map(scratch, rows, k)?;
+                    return launch_shared(
+                        self.fp8_prefill,
+                        (rows / 128, n / 128),
+                        256,
+                        stream,
+                        args![map, weight, scales, channel_scale, rows, k, n, out, wide],
+                        FP8_BARRIER_BYTES,
+                    );
+                }
+                let (kernel, grid, threads) = if functions.fp8 == self.wide.fp8
+                    && matches!(rows, 7 | 8)
+                    && k.is_multiple_of(512)
+                {
+                    let warps = if n <= 6144 { 1 } else { 4 };
+                    (self.fp8_decode, (n / (warps * 8), 1), 32 * warps)
                 } else {
                     (functions.fp8, grid, 128)
                 };
@@ -697,7 +920,11 @@ impl Qwen35Kernels {
                     match (rows, k, n) {
                         (64, 5120, 17408) => (self.nvfp4_mlp, (2, n / 32), 128),
                         (64, 17408, 5120) => (self.nvfp4_mlp, (4, n / 64), 256),
-                        (512, 17408, 5120) => (self.nvfp4_down_prefill, (8, n / 128), 128),
+                        (512 | 2048, 17408, 5120) if (packed | block_scale).is_multiple_of(16) =>
+                            return launch_nvfp4_tma(self.nvfp4_down_prefill, stream, rows,
+                                scratch, input_global_scale,
+                                TmaMatrix { weights: packed, scales: block_scale, divisor: weight_global_scale },
+                                None, out, None),
                         (8, 17408, 5120) => (self.nvfp4_mlp, (1, n / 32), 128),
                         _ => general,
                     }
@@ -776,7 +1003,7 @@ impl Qwen35Kernels {
         state: DeltaState,
         rows: u32,
         scratch: u64,
-        out: u64,
+        output: impl Into<DeltaOutput>,
         snapshots: [Option<DeltaState>; 3],
     ) -> Result<(), CudaError> {
         if rows == 0 || rows > i32::MAX as u32 {
@@ -788,6 +1015,10 @@ impl Qwen35Kernels {
             });
         }
         let DeltaInputs { qkv, z, a, b } = inputs;
+        let output = output.into();
+        let out = match output {
+            DeltaOutput::Bf16(ptr) | DeltaOutput::Fp8InScratch { recurrent: ptr } => ptr,
+        };
         let DeltaWeights {
             conv,
             a_log,
@@ -838,23 +1069,43 @@ impl Qwen35Kernels {
             stream,
             args![scratch, a, b, a_log, dt_bias, qk, gates],
         )?;
-        launch(
-            self.delta_recur,
-            (if rows >= 64 { 8 } else { 32 }, 48),
-            128,
-            stream,
-            args![
-                scratch,
-                qk,
-                gates,
-                matrix,
-                rows,
-                out,
-                first_matrix,
-                second_matrix,
-                third_matrix
-            ],
-        )?;
+        if rows >= 64
+            && rows.is_multiple_of(8)
+            && first_matrix == 0
+            && second_matrix == 0
+            && third_matrix == 0
+        {
+            launch(
+                self.delta_recur_prefill,
+                (2, 48),
+                128,
+                stream,
+                args![scratch, qk, gates, matrix, rows, out],
+            )?;
+        } else {
+            launch(
+                self.delta_recur,
+                (if rows >= 64 { 8 } else { 32 }, 48),
+                128,
+                stream,
+                args![
+                    scratch,
+                    qk,
+                    gates,
+                    matrix,
+                    rows,
+                    out,
+                    first_matrix,
+                    second_matrix,
+                    third_matrix
+                ],
+            )?;
+        }
+        if matches!(output, DeltaOutput::Fp8InScratch { .. }) {
+            let scales = scratch + u64::from(rows) * 6144;
+            return launch(self.delta_norm_quant, (rows, 1), 512, stream,
+                          args![z, norm, eps, out, scratch, scales]);
+        }
         launch(
             self.delta_norm,
             (rows, 48),
@@ -971,37 +1222,74 @@ impl Qwen35Kernels {
                 rope_theta, kc, vc, out
             ],
         )?;
-        if position >= 256 && rows == 1 {
-            launch(
-                self.attend_single,
-                (1, 24 * splits),
-                512,
-                stream,
-                args![out, kc, vc, k_scale, position, scratch],
-            )?;
-        } else if position >= 256 && rows >= 4 {
-            launch(
-                self.attend_grouped,
-                (rows, 8 * splits),
-                256,
-                stream,
-                args![out, kc, vc, k_scale, position, scratch],
-            )?;
-        } else {
+        let short = 256u32.saturating_sub(position).min(rows);
+        if short != 0 {
             launch(
                 self.attend,
-                (rows, 24 * splits),
+                (short, 24 * splits),
                 256,
                 stream,
                 args![out, kc, vc, k_scale, v_scale, position, splits, scratch],
             )?;
+            launch(
+                self.merge_gate,
+                (short, 24),
+                256,
+                stream,
+                args![scratch, splits, v_scale, q_gate, out],
+            )?;
         }
-        launch(
-            self.merge_gate,
-            (rows, 24),
-            256,
-            stream,
-            args![scratch, splits, v_scale, q_gate, out],
-        )
+        let rows = rows - short;
+        if rows != 0 {
+            let position = position + short;
+            let out = out + u64::from(short) * 24 * 256 * 2;
+            let q_gate = q_gate + u64::from(short) * 24 * 512 * 2;
+            let tiles = ((u64::from(position) * 6 % 64 + u64::from(rows) * 6).div_ceil(64)) as u32;
+            let visible = position + rows;
+            // Pad to the end of the last absolute 64-query tile, then to the
+            // 32-key MMA stripe. Reuse the other three KV heads' partials.
+            let padded = (u64::from(visible) + 10).next_multiple_of(32);
+            let plane = padded * 256 * 2;
+            let available = Self::attention_scratch_bytes(rows) as u64;
+            if rows >= 64 && 16 + 2 * plane <= 3 * (available / 4) {
+                let (kernel, tiles) = if position >= 16 * 1024 {
+                    (self.flash_packed_long, ((u64::from(position) * 6 % 32 + u64::from(rows) * 6).div_ceil(32)) as u32)
+                } else {
+                    (self.flash_packed, tiles)
+                };
+                let pk = (scratch + available / 4).next_multiple_of(16);
+                let pv = pk + plane;
+                for kv in 0..4u32 {
+                    launch(self.flash_pack, ((padded / 16) as u32, 1), 128, stream,
+                           args![kc, vc, visible, kv, pk, pv])?;
+                    launch(kernel, (tiles, 4), 128, stream,
+                           args![out, pk, pv, k_scale, position, rows, scratch, kv])?;
+                    launch(self.flash_packed_merge, (rows, 6), 256, stream,
+                           args![scratch, splits, v_scale, q_gate, out, kv])?;
+                }
+                return Ok(());
+            }
+            let (kernel, tiles, threads) = if rows <= 8 {
+                let tiles = ((u64::from(position) * 6 % 16 + u64::from(rows) * 6).div_ceil(16)) as u32;
+                if position >= 64 * 1024 {
+                    (self.flash_verify_64k, tiles, 256)
+                } else if position >= 32 * 1024 {
+                    (self.flash_verify_long, tiles, 256)
+                } else {
+                    (self.flash_verify, tiles, 128)
+                }
+            } else {
+                (self.flash, tiles, 128)
+            };
+            launch(
+                kernel, (tiles, 16), threads, stream,
+                args![out, kc, vc, k_scale, position, rows, scratch],
+            )?;
+            launch(
+                self.merge_gate, (rows, 24), 256, stream,
+                args![scratch, splits, v_scale, q_gate, out],
+            )?;
+        }
+        Ok(())
     }
 }

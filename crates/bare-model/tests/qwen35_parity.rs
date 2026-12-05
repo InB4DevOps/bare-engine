@@ -250,6 +250,23 @@ fn load_engine(limit: usize) -> Qwen35Engine {
 
 #[test]
 #[ignore = "requires GB10 and pinned checkpoint"]
+fn final_prompt_row_matches_all_rows_and_preserves_kv() {
+    let prompt: Vec<u32> = (0..2176).map(|i| (i * 197 + 31) % 7001).collect();
+    let mut engine = load_engine(prompt.len() + 1);
+    // Requesting a layer observation uses the ordinary all-row target pass.
+    engine.prefill_observed(&prompt, &[63], |_, _| Ok(())).unwrap();
+    let prompt_logits = engine.logits().to_vec();
+    engine.decode_step(418).unwrap();
+    let next_logits = engine.logits().to_vec();
+    engine.reset_caches().unwrap();
+    engine.prefill(&prompt).unwrap();
+    assert!(prompt_logits == engine.logits(), "last prompt logits differ");
+    engine.decode_step(418).unwrap();
+    assert!(next_logits == engine.logits(), "continuation logits differ");
+}
+
+#[test]
+#[ignore = "requires GB10 and pinned checkpoint"]
 fn generation_stops_at_both_qwen35_terminators() {
     let path = std::env::var("BARE_QWEN35_REFERENCE").unwrap();
     check_sha256(Path::new(&path), FROZEN_MANIFEST);

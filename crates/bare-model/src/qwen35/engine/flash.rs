@@ -29,6 +29,11 @@ pub(super) struct Flash {
 }
 
 impl Flash {
+    pub(super) fn first_visible_context(&self, position: usize) -> usize {
+        let window = self.model.as_ref().unwrap().cfg.sliding_window;
+        if window == 0 { 0 } else { position.saturating_sub(window) }
+    }
+
     pub(super) fn budget(
         dir: &Path,
         plan: &mut MemoryEstimate,
@@ -150,6 +155,7 @@ impl Qwen35Engine {
                 &block.inputs[..count],
                 block.start,
                 false,
+                LastLayerRows::All,
                 &[],
                 &mut |_, _| Ok(()),
             )?;
@@ -232,7 +238,7 @@ impl Qwen35Engine {
         )
         .map_err(cuda)?;
         let chunk = Chunk::new(self, rows);
-        chunk.target(&inputs, self.position, false, &[], &mut |_, _| Ok(()))?;
+        chunk.target(&inputs, self.position, false, LastLayerRows::All, &[], &mut |_, _| Ok(()))?;
         chunk
             .norm(self.weights.final_norm, Some(chunk.branch))
             .map_err(cuda)?;
@@ -317,8 +323,11 @@ mod tests {
     }
 
     pub(super) fn load(flash: bool) -> Qwen35Engine {
+        load_capacity(flash, 320.max(PREFILL_CHUNK + 1))
+    }
+
+    fn load_capacity(flash: bool, capacity: usize) -> Qwen35Engine {
         let dir = PathBuf::from(std::env::var_os("BARE_QWEN35_MODEL").unwrap());
-        let capacity = 320.max(PREFILL_CHUNK + 1);
         let ctx = CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
         let guard = MemoryGuard::new(Default::default());
         if flash {
@@ -353,20 +362,58 @@ mod tests {
 
     #[test]
     #[ignore = "requires GB10 and pinned Qwen target and DFlash2 checkpoints"]
+    fn long_append_matches_incremental_draft_candidates_at_window_edge() {
+        let rows = 2 * PREFILL_CHUNK + 128;
+        let prompt: Vec<u32> = (0..rows).map(|i| (31 + i as u32 * 197) % 7001).collect();
+        let mut engine = load_capacity(true, rows + 64 + BLOCK);
+        let mut run = |batch| {
+            engine.reset_caches().unwrap();
+            let mut anchor = engine.prefill(&[42; 64]).unwrap();
+            for ids in prompt.chunks(batch) {
+                anchor = engine.prefill(ids).unwrap();
+            }
+            let position = engine.position;
+            let mut model = engine.flash.as_mut().unwrap().model.take().unwrap();
+            let flash = engine.flash.as_ref().unwrap();
+            let path = model.draft_target_block(DraftTarget::Qwen(&engine, &flash.dense),
+                                                anchor, position, BLOCK - 1).unwrap();
+            let candidates = model.test_candidates();
+            engine.flash.as_mut().unwrap().model = Some(model);
+            (anchor, path, candidates)
+        };
+        // Run the pruned case first, before any omitted KV can have been
+        // populated by a previous pass. Incremental appends commit all chunks.
+        assert_eq!(run(rows), run(PREFILL_CHUNK));
+    }
+
+    #[test]
+    #[ignore = "requires GB10 and pinned Qwen target and DFlash2 checkpoints"]
     fn flash_rejection_preserves_the_next_target_logits() {
-        let mut serial = load(false);
-        let mut spec = load(true);
-        let prompt = [42, 314, 26];
-        let anchor = serial.prefill(&prompt).unwrap();
+        check_rejection_logits(&[42, 314, 26], &[0, 3, 6, 7]);
+    }
+
+    #[test]
+    #[ignore = "requires GB10 and pinned Qwen target and DFlash2 checkpoints"]
+    fn long_flash_rejection_preserves_the_next_target_logits() {
+        let prompt = vec![42; 32 * 1024 + 1];
+        check_rejection_logits(&prompt, &[3]);
+    }
+
+    fn check_rejection_logits(prompt: &[u32], accept_counts: &[usize]) {
+        let capacity = prompt.len() + 16;
+        let mut serial = load_capacity(false, capacity);
+        let anchor = serial.prefill(prompt).unwrap();
         let mut ids = vec![anchor];
         let mut distributions = Vec::new();
         for _ in 0..9 {
             ids.push(serial.decode_step(*ids.last().unwrap()).unwrap());
             distributions.push(serial.logits().to_vec());
         }
-        for accepted in [0, 3, 6, 7] {
+        drop(serial);
+        let mut spec = load_capacity(true, capacity);
+        for &accepted in accept_counts {
             spec.reset_caches().unwrap();
-            assert_eq!(spec.prefill(&prompt).unwrap(), anchor);
+            assert_eq!(spec.prefill(prompt).unwrap(), anchor);
             let mut candidates = ids[..8].to_vec();
             if accepted < 7 {
                 candidates[1 + accepted] = (candidates[1 + accepted] + 1) % 248000;

@@ -1,8 +1,18 @@
 #include <type_traits>
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include "nvfp4_mma.cuh"
+
+struct PromptIds { uint32_t ids[512]; };
+extern "C" __global__ void qwen35_embed_prompt(const uint4 *table, uint4 *out,
+                                               const __grid_constant__ PromptIds prompt) {
+    constexpr int stride = 5120 * 2 / sizeof(uint4);
+    auto src = table + size_t(prompt.ids[blockIdx.x]) * stride;
+    auto dst = out + size_t(blockIdx.x) * stride;
+    for (int i = threadIdx.x; i < stride; i += blockDim.x) dst[i] = src[i];
+}
 
 // BF16 -> E4M3. Unlike the weight-only FP8 path this is dynamic token
 // quantization, including vLLM's minimum scale for tiny (and zero) rows.
@@ -254,6 +264,51 @@ extern "C" __global__ void qwen35_project_fp8_wide(const uint32_t *aq, const uin
         projection<false, true, true, 2>(aq, w, as, ws, nullptr, nullptr, m, k, n, out, wide);
 }
 
+// One warp streams eight output channels. With at most eight tokens only
+// the upper pair of the MMA's accumulator registers is written to memory.
+// Duplicate the activation row in the unused half rather than loading it.
+extern "C" __global__ void qwen35_project_fp8_decode(
+    const uint32_t *__restrict__ aq, const uint4 *__restrict__ w, const float *__restrict__ as,
+    const __nv_bfloat16 *__restrict__ ws, uint32_t m, uint32_t k, uint32_t n, void *out, int wide) {
+    const int lane = threadIdx.x % 32, group = lane / 4, sub = lane % 4;
+    const uint32_t channel = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 8;
+    aq += size_t(min(uint32_t(group), m - 1)) * (k / 4) + sub;
+    w += size_t(channel / 512 * 512) * (k / 16) + channel % 512 * 4 + lane;
+    float c[4] = {};
+    for (uint32_t first = 0; first < k / 64; first += 8) {
+        uint4 weights[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint4 &b = weights[i];
+            asm volatile("ld.global.L1::no_allocate.v4.b32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(b.x), "=r"(b.y), "=r"(b.z), "=r"(b.w)
+                         : "l"(w + size_t(first + i) * 2048));
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint4 b = weights[i];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                uint32_t word = (first + i) * 16 + j * 8;
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                             "{%0,%1,%2,%3}, {%4,%4,%5,%5}, {%6,%7}, {%0,%1,%2,%3};"
+                             : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                             : "r"(aq[word]), "r"(aq[word + 4]), "r"(j ? b.z : b.x), "r"(j ? b.w : b.y));
+            }
+        }
+    }
+    if (group < m) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            uint32_t col = channel + sub * 2 + i;
+            auto value = __float2bfloat16_rn(c[i] * __bfloat162float(ws[col]) * as[group]);
+            size_t index = size_t(group) * n + col;
+            if (wide) static_cast<float *>(out)[index] = __bfloat162float(value);
+            else static_cast<__nv_bfloat16 *>(out)[index] = value;
+        }
+    }
+}
+
 // Two K=32 MMAs per 64-byte stripe. The B tile keeps the on-device
 // (channel/8, lane, fragment) layout; A is swizzled for ldmatrix.x4.
 struct Fp8PrefillStage {
@@ -261,41 +316,60 @@ struct Fp8PrefillStage {
     uint4 b[128 * 4];
 };
 
-__device__ __forceinline__ void fp8_copy16(uint4 *dst, const uint4 *src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-                 :: "r"((unsigned)__cvta_generic_to_shared(dst)), "l"(src) : "memory");
-}
-
-__device__ __forceinline__ void fp8_stage(Fp8PrefillStage &stage, const uint4 *aq,
-                                          const uint4 *w, uint32_t row_stride, int stripe) {
-    int tid = threadIdx.x, row = tid / 4, segment = tid % 4;
-    fp8_copy16(&stage.a[row][segment ^ ((row / 2) % 4)], aq + row * row_stride + stripe * 4 + segment);
-    fp8_copy16(&stage.a[row + 64][segment ^ ((row / 2) % 4)], aq + (row + 64) * row_stride + stripe * 4 + segment);
-    const uint4 *src = w + stripe * (512 * 4) + tid;
-    fp8_copy16(&stage.b[tid], src);
-    fp8_copy16(&stage.b[tid + 256], src + 256);
-    asm volatile("cp.async.commit_group;" ::: "memory");
+__device__ __forceinline__ void fp8_stage(Fp8PrefillStage &stage, const CUtensorMap *map,
+                                          const uint4 *w, uint32_t first_row, int stripe, uint64_t *barrier) {
+    if (threadIdx.x == 0) {
+        const unsigned bar = __cvta_generic_to_shared(barrier);
+        // A tensor-map load swizzles the activation tile for ldmatrix; the
+        // packed weights already form one contiguous 8 KiB tile. Both issue
+        // against the same 16 KiB transaction barrier.
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 16384;"
+                     "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
+                     "[%1], [%2, {%3,%4}], [%0];"
+                     "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%5], [%6], 8192, [%0];"
+                     :: "r"(bar), "r"((unsigned)__cvta_generic_to_shared(stage.a)), "l"(map),
+                        "r"(stripe * 64), "r"(first_row), "r"((unsigned)__cvta_generic_to_shared(stage.b)),
+                        "l"(w + stripe * (512 * 4)) : "memory");
+    }
 }
 
 extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
-    const uint4 *__restrict__ aq, const uint4 *__restrict__ w, const float *__restrict__ as,
+    const __grid_constant__ CUtensorMap aq, const uint4 *__restrict__ w, const float *__restrict__ as,
     const __nv_bfloat16 *__restrict__ ws, uint32_t m, uint32_t k, uint32_t n, void *out, int wide) {
-    __shared__ Fp8PrefillStage stages[3];
+    union TileStorage {
+        Fp8PrefillStage stages[3];
+        uint4 output[128][16];
+    };
+    __shared__ __align__(512) TileStorage storage;
+    extern __shared__ uint64_t barriers[];
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            unsigned bar = __cvta_generic_to_shared(barriers + i);
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(bar) : "memory");
+        }
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    }
+    __syncthreads();
+    auto &stages = storage.stages;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int warp_row = (warp / 4) * 64, warp_col = (warp % 4) * 32;
     const uint32_t first_row = blockIdx.x * 128, first_col = blockIdx.y * 128;
-    aq += size_t(first_row) * (k / 16);
     w += size_t(first_col / 512 * 512) * (k / 16) + (first_col % 512) * 4;
     float acc[4][4][4] = {};
-    fp8_stage(stages[0], aq, w, k / 16, 0);
-    if (k >= 128) fp8_stage(stages[1], aq, w, k / 16, 1);
-    else asm volatile("cp.async.commit_group;" ::: "memory");
+    fp8_stage(stages[0], &aq, w, first_row, 0, barriers);
+    if (k >= 128) fp8_stage(stages[1], &aq, w, first_row, 1, barriers + 1);
     for (uint32_t stripe = 0; stripe < k / 64; ++stripe) {
-        asm volatile("cp.async.wait_group 1;" ::: "memory");
+        if (threadIdx.x == 0) {
+            unsigned bar = __cvta_generic_to_shared(barriers + stripe % 3);
+            // Each reuse of a stage flips its barrier phase. The following
+            // CTA synchronization makes the completed tile visible to all readers.
+            asm volatile("{ .reg .pred done; WAIT_FP8: mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1;"
+                         "@!done bra WAIT_FP8; }" :: "r"(bar), "r"((stripe / 3) & 1) : "memory");
+        }
         __syncthreads(); // finish reads before issuing copies into a recycled stage
         if (stripe + 2 < k / 64)
-            fp8_stage(stages[(stripe + 2) % 3], aq, w, k / 16, stripe + 2);
-        else asm volatile("cp.async.commit_group;" ::: "memory");
+            fp8_stage(stages[(stripe + 2) % 3], &aq, w, first_row, stripe + 2, barriers + (stripe + 2) % 3);
         const auto &s = stages[stripe % 3];
         uint4 b[4];
 #pragma unroll
@@ -309,7 +383,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
                 uint4 a;
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                              : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w)
-                             : "r"((unsigned)__cvta_generic_to_shared(&s.a[row][segment])));
+                             : "r"((unsigned)__cvta_generic_to_shared(&s.a[row][segment])) : "memory");
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     float *c = acc[i][j];
@@ -321,6 +395,37 @@ extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
                 }
             }
         }
+    }
+    // Recycle the operand buffers for coalesced stores of a full BF16 tile.
+    // XOR whole 16-byte vectors so simultaneous writes to eight different
+    // output rows do not all target the same shared-memory banks.
+    if (!wide && (reinterpret_cast<uintptr_t>(out) & 15) == 0) {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                int r = warp_row + i * 16 + lane / 4 + h * 8;
+                float token_scale = as[first_row + r];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int c = warp_col + j * 8 + (lane % 4) * 2;
+                    __nv_bfloat162 v = __floats2bfloat162_rn(
+                        acc[i][j][h * 2] * __bfloat162float(ws[first_col + c]) * token_scale,
+                        acc[i][j][h * 2 + 1] * __bfloat162float(ws[first_col + c + 1]) * token_scale);
+                    auto *dst = reinterpret_cast<__nv_bfloat162 *>(&storage.output[r][c / 8 ^ (r % 8)]);
+                    dst[lane % 4] = v;
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int r = threadIdx.x / 16; r < 128; r += 16) {
+            const int v = threadIdx.x % 16;
+            auto *dst = static_cast<uint4 *>(out) + (size_t(first_row + r) * n + first_col) / 8;
+            dst[v] = storage.output[r][v ^ (r % 8)];
+        }
+        return;
     }
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -505,15 +610,57 @@ extern "C" __global__ void qwen35_nvfp4_gate_up(
     else gate_up_tile<false, 2>(aq, as, g, u, gs, us, ig, gg, ug, out);
 }
 
+template<int Fragments>
+__device__ __forceinline__ void store_quantized_gate_up(
+    const float (&acc)[Fragments][4][4], float alpha, float up_alpha,
+    __nv_bfloat16 *out, const float *down_global, int total_rows, int first, int col) {
+    constexpr int n = 17408;
+    const int lane = threadIdx.x % 32;
+    // A warp owns all 16 output channels for this NVFP4 scale group.
+    // Preserve the two projection roundings and BF16 SwiGLU rounding.
+    auto *packed = reinterpret_cast<uint8_t *>(out);
+    auto *scales = packed + size_t(total_rows) * (n / 2);
+    const float global = *down_global;
+#pragma unroll
+    for (int r = 0; r < Fragments; ++r) {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            float vals[2][2], peak = 0.f;
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    auto g = __float2bfloat16_rn(acc[r][2 * c][half * 2 + j] * alpha);
+                    auto u = __float2bfloat16_rn(acc[r][2 * c + 1][half * 2 + j] * up_alpha);
+                    vals[c][j] = float(swiglu_product(g, u));
+                    peak = fmaxf(peak, fabsf(vals[c][j]));
+                }
+            }
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 1));
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 2));
+            const __nv_fp8_e4m3 sf(global * (peak * reciprocal_ftz(6.f)));
+            const float mul = sf.__x ? reciprocal_ftz(float(sf) * reciprocal_ftz(global)) : 0.f;
+            const int row = first + 16 * r + lane / 4 + half * 8;
+            const size_t base = size_t(row) * n + col;
+            if (lane % 4 == 0) scales[base / 16] = sf.__x;
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                packed[base / 2 + c * 4 + lane % 4] = __nv_cvt_float2_to_fp4x2(
+                    make_float2(vals[c][0] * mul, vals[c][1] * mul), __NV_E2M1, cudaRoundNearest);
+            }
+        }
+    }
+}
+
 // A 512-token chunk fills every tile. Four warps share a swizzled 64 x
 // 256 activation stripe; each holds its weights across four token fragments.
 // In the fused kernel adjacent register tiles represent gate/up of the same
 // channels, so they also share the activation fragment and its block scales.
-template<bool Fused>
+template<bool Fused, bool Quantize = false>
 __device__ __forceinline__ void nvfp4_prefill_tile(
     const uint4 *aq, const uint4 *as, const uint4 *w, const uint4 *ws,
     const uint4 *up, const uint4 *us, const float *ig, const float *wg,
-    const float *ug, __nv_bfloat16 *out) {
+    const float *ug, __nv_bfloat16 *out, const float *down_global = nullptr) {
     constexpr int k = Fused ? 5120 : 17408, n = Fused ? 17408 : 5120;
     constexpr int rows = 64, columns = Fused ? 16 : 32;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
@@ -564,18 +711,22 @@ __device__ __forceinline__ void nvfp4_prefill_tile(
     }
     const float alpha = (1.f / *ig) * (1.f / *wg);
     const float up_alpha = Fused ? (1.f / *ig) * (1.f / *ug) : 0.f;
+    if constexpr (Quantize) {
+        store_quantized_gate_up(acc, alpha, up_alpha, out, down_global, gridDim.x * rows, first, col);
+    } else {
 #pragma unroll
-    for (int r = 0; r < rows / 16; ++r) {
+        for (int r = 0; r < rows / 16; ++r) {
 #pragma unroll
-        for (int c = 0; c < columns / 8; ++c) {
+            for (int c = 0; c < columns / 8; ++c) {
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int row = first + 16 * r + lane / 4 + (j / 2) * 8;
-                const int channel = col + c * 8 + lane % 4 * 2 + j % 2;
-                __nv_bfloat16 value = __float2bfloat16_rn(acc[r][Fused ? 2 * c : c][j] * alpha);
-                if constexpr (Fused)
-                    value = swiglu_product(value, __float2bfloat16_rn(acc[r][2 * c + 1][j] * up_alpha));
-                out[row * n + channel] = value;
+                for (int j = 0; j < 4; ++j) {
+                    const int row = first + 16 * r + lane / 4 + (j / 2) * 8;
+                    const int channel = col + c * 8 + lane % 4 * 2 + j % 2;
+                    __nv_bfloat16 value = __float2bfloat16_rn(acc[r][Fused ? 2 * c : c][j] * alpha);
+                    if constexpr (Fused)
+                        value = swiglu_product(value, __float2bfloat16_rn(acc[r][2 * c + 1][j] * up_alpha));
+                    out[row * n + channel] = value;
+                }
             }
         }
     }
@@ -594,6 +745,15 @@ extern "C" __global__ __launch_bounds__(128) void qwen35_nvfp4_down_prefill(
     const float *ig, const float *wg) {
     nvfp4_prefill_tile<false>(aq, as, w, ws, nullptr, nullptr, ig, wg, nullptr, out);
 }
+
+extern "C" __global__ __launch_bounds__(128) void qwen35_nvfp4_gate_up_quantized(
+    const uint4 *aq, const uint4 *as, const uint4 *g, const uint4 *u,
+    const uint4 *gs, const uint4 *us, const float *ig, const float *gg, const float *ug,
+    uint32_t rows, __nv_bfloat16 *out, const float *down_global) {
+    nvfp4_prefill_tile<true, true>(aq, as, g, gs, u, us, ig, gg, ug, out, down_global);
+}
+
+#include "qwen35_nvfp4_tma.cuh"
 
 __device__ __forceinline__ float warp_sum(float x) {
     for (int d = 16; d; d >>= 1) x += __shfl_xor_sync(0xffffffff, x, d);
@@ -921,12 +1081,16 @@ extern "C" __global__ void qwen35_attend_single(
                           blockIdx.y / 4, blockIdx.y % 4, 4, partials);
 }
 
-extern "C" __global__ void qwen35_merge_gate(
+#include "qwen35_flash.cuh"
+
+template <bool Packed>
+__device__ __forceinline__ void merge_gate(
     const float* partials, uint32_t splits, const __nv_bfloat16* v_scale,
-    const __nv_bfloat16* q_gate, __nv_bfloat16* out
+    const __nv_bfloat16* q_gate, __nv_bfloat16* out, unsigned kv = 0
 ) {
-    size_t head = size_t(blockIdx.x) * 24 + blockIdx.y;
-    const float* part = partials + head * splits * 258;
+    size_t head = size_t(blockIdx.x) * 24 + blockIdx.y + kv * 6;
+    size_t slot = Packed ? size_t(blockIdx.x) * 6 + blockIdx.y : head;
+    const float* part = partials + slot * splits * 258;
     float m = -INFINITY;
     for (int s = 0; s < splits; ++s) m = fmaxf(m, part[s * 258 + 256]);
     float num = 0.f, denom = 0.f;
@@ -939,6 +1103,16 @@ extern "C" __global__ void qwen35_merge_gate(
     float gate = float(q_gate[head * 512 + 256 + threadIdx.x]);
     __nv_bfloat16 sigmoid = __float2bfloat16_rn(1.f / (1.f + expf(-gate)));
     out[head * 256 + threadIdx.x] = __hmul(attention, sigmoid);
+}
+
+extern "C" __global__ void qwen35_merge_gate(const float* partials, uint32_t splits,
+    const __nv_bfloat16* v_scale, const __nv_bfloat16* q_gate, __nv_bfloat16* out) {
+    merge_gate<false>(partials, splits, v_scale, q_gate, out);
+}
+
+extern "C" __global__ void qwen35_flash_packed_merge(const float* partials, uint32_t splits,
+    const __nv_bfloat16* v_scale, const __nv_bfloat16* q_gate, __nv_bfloat16* out, uint32_t kv) {
+    merge_gate<true>(partials, splits, v_scale, q_gate, out, kv);
 }
 
 // Qwen3.5 GDN uses contiguous [Q|K|V] and grouped (not interleaved)
@@ -954,10 +1128,14 @@ __device__ float delta_div(float x, float y) {
     return r;
 }
 
+__device__ float delta_dot_fragment(float4 x, float4 y) {
+    float sum = fmaf(x.x, y.x, x.y * y.y);
+    return fmaf(x.w, y.w, fmaf(x.z, y.z, sum));
+}
+
 __device__ float delta_dot(float4 x, float4 y) {
     // Reduction order of packed recurrent decode: four adjacent keys per lane.
-    float sum = fmaf(x.x, y.x, x.y * y.y);
-    return warp_sum(fmaf(x.w, y.w, fmaf(x.z, y.z, sum)));
+    return warp_sum(delta_dot_fragment(x, y));
 }
 
 __device__ float4 normalized(const __nv_bfloat16* src, float scale) {
@@ -1038,9 +1216,8 @@ extern "C" __global__ void qwen35_delta_prepare(
     }
 }
 
-// One warp owns a complete [key_dim] row of the persistent matrix. Keep it
-// in registers throughout the chunk; neither other warps nor adjacent chunks
-// need an intermediate copy of the state.
+// Each warp keeps complete key-dimension rows in registers. During prefill
+// it reuses the query, key and gate across four independent value rows.
 template<int Values>
 __device__ void delta_recur_values(
     const __nv_bfloat16* filtered, const float4* qk, const float2* gates,
@@ -1059,16 +1236,16 @@ __device__ void delta_recur_values(
         auto* snapshot = t == 0 ? first : t == 1 ? second : t == 2 ? third : nullptr;
 #pragma unroll
         for (int i = 0; i < Values; ++i) {
-        float4& s = states[i];
-        int v = v0 + i;
-        s.x *= gate.x; s.y *= gate.x; s.z *= gate.x; s.w *= gate.x;
-        float value = float(filtered[t * conv_width + 2 * key_width + v]);
-        float residual = (value - delta_dot(s, k)) * gate.y;
-        s.x = fmaf(k.x, residual, s.x); s.y = fmaf(k.y, residual, s.y);
-        s.z = fmaf(k.z, residual, s.z); s.w = fmaf(k.w, residual, s.w);
-        if (snapshot) snapshot[v * 32 + lane] = s;
-        float y = delta_dot(s, q);
-        if (lane == 0) out[t * value_width + v] = __float2bfloat16_rn(y);
+            float4& s = states[i];
+            int v = v0 + i;
+            s.x *= gate.x; s.y *= gate.x; s.z *= gate.x; s.w *= gate.x;
+            float value = float(filtered[t * conv_width + 2 * key_width + v]);
+            float residual = (value - delta_dot(s, k)) * gate.y;
+            s.x = fmaf(k.x, residual, s.x); s.y = fmaf(k.y, residual, s.y);
+            s.z = fmaf(k.z, residual, s.z); s.w = fmaf(k.w, residual, s.w);
+            if (snapshot) snapshot[v * 32 + lane] = s;
+            float y = delta_dot(s, q);
+            if (lane == 0) out[t * value_width + v] = __float2bfloat16_rn(y);
         }
     }
 #pragma unroll
@@ -1080,9 +1257,113 @@ extern "C" __global__ void qwen35_delta_recur(
     float4* matrix, uint32_t rows, __nv_bfloat16* out, float4* first, float4* second, float4* third
 ) {
     if (rows >= 64)
-        delta_recur_values<4>(filtered,qk,gates,matrix,rows,out,first,second,third);
+        delta_recur_values<4>(filtered, qk, gates, matrix, rows, out, first, second, third);
     else
-        delta_recur_values<1>(filtered,qk,gates,matrix,rows,out,first,second,third);
+        delta_recur_values<1>(filtered, qk, gates, matrix, rows, out, first, second, third);
+}
+
+namespace {
+constexpr int recur_lanes = 2;
+constexpr int recur_fragments = 32 / recur_lanes;
+constexpr int recur_tokens = 8;
+constexpr int recur_values = 128 / recur_lanes;  // 128 threads per CTA
+struct RecurTile {
+    float4 qk[recur_tokens][64];
+    float2 gate[recur_tokens];
+    alignas(16) __nv_bfloat16 value[recur_tokens][recur_values];
+};
+
+// Each subgroup owns one value row. Do the high-distance butterfly steps in
+// registers, then use the same low-distance shuffles as the full-warp dot.
+__device__ float recur_dot(const float4 (&state)[recur_fragments],
+                           const float4 (&vector)[recur_fragments]) {
+    float partial[recur_fragments];
+#pragma unroll
+    for (int j = 0; j < recur_fragments; ++j)
+        partial[j] = delta_dot_fragment(state[j], vector[j]);
+#pragma unroll
+    for (int distance = recur_fragments / 2; distance; distance /= 2) {
+#pragma unroll
+        for (int j = 0; j < distance; ++j) partial[j] += partial[j + distance];
+    }
+    float sum = partial[0];
+#pragma unroll
+    for (int distance = recur_lanes / 2; distance; distance /= 2)
+        sum += __shfl_xor_sync(0xffffffff, sum, distance);
+    return sum;
+}
+
+__device__ void stage_recur_inputs(RecurTile &dst, const float4 *qk, const float2 *gates,
+                                   const __nv_bfloat16 *filtered, size_t token, int vh, int v0) {
+    for (int i = threadIdx.x; i < recur_tokens * recur_values / 8; i += blockDim.x) {
+        int t = i / (recur_values / 8), v = i % (recur_values / 8) * 8;
+        const auto *src = filtered + (token + t) * conv_width + 2 * key_width + v0 + v;
+        auto addr = static_cast<unsigned>(__cvta_generic_to_shared(&dst.value[t][v]));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src) : "memory");
+    }
+    if (threadIdx.x < recur_tokens) {
+        const auto *src = gates + (token + threadIdx.x) * value_heads + vh;
+        auto addr = static_cast<unsigned>(__cvta_generic_to_shared(&dst.gate[threadIdx.x]));
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(addr), "l"(src) : "memory");
+    }
+    const int kh = vh / (value_heads / key_heads);
+    for (int i = threadIdx.x; i < recur_tokens * 64; i += blockDim.x) {
+        int t = i / 64, fragment = i % 64;
+        const auto *head = qk + ((token + t) * 2 * key_heads + kh) * 32;
+        const auto *src = head + fragment % 32 + (fragment / 32) * (key_width / 4);
+        auto addr = static_cast<unsigned>(__cvta_generic_to_shared(&dst.qk[t][fragment]));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+}  // namespace
+
+// Checkpoint-free prefill with a whole number of input stripes. One CTA
+// stages the next stripe's inputs while consuming this stripe.
+extern "C" __global__ void qwen35_delta_recur_prefill(
+    const __nv_bfloat16 *__restrict__ filtered, const float4 *__restrict__ qk,
+    const float2 *__restrict__ gates, float4 *__restrict__ matrix, uint32_t rows,
+    __nv_bfloat16 *__restrict__ out) {
+    const int key = threadIdx.x % recur_lanes, vh = blockIdx.y;
+    const int v0 = vh * head_width + blockIdx.x * recur_values;
+    const int value_lane = threadIdx.x / recur_lanes;
+    const int v = v0 + value_lane;
+    __shared__ RecurTile cache[2];
+    stage_recur_inputs(cache[0], qk, gates, filtered, 0, vh, v0);
+    float4 state[recur_fragments];
+#pragma unroll
+    for (int j = 0; j < recur_fragments; ++j) state[j] = matrix[v * 32 + key + j * recur_lanes];
+    for (size_t t = 0; t < rows; t += recur_tokens) {
+        int tile = (t / recur_tokens) % 2;
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();  // Current tile is ready; previous tile is free for all writers.
+        if (t + recur_tokens < rows)
+            stage_recur_inputs(cache[tile ^ 1], qk, gates, filtered, t + recur_tokens, vh, v0);
+#pragma unroll
+        for (int u = 0; u < recur_tokens; ++u) {
+            float4 k[recur_fragments], q[recur_fragments];
+            const float2 gate = cache[tile].gate[u];
+#pragma unroll
+            for (int j = 0; j < recur_fragments; ++j) {
+                q[j] = cache[tile].qk[u][key + j * recur_lanes];
+                k[j] = cache[tile].qk[u][32 + key + j * recur_lanes];
+                auto &s = state[j];
+                s.x *= gate.x; s.y *= gate.x; s.z *= gate.x; s.w *= gate.x;
+            }
+            float value = float(cache[tile].value[u][value_lane]);
+            float residual = (value - recur_dot(state, k)) * gate.y;
+#pragma unroll
+            for (int j = 0; j < recur_fragments; ++j) {
+                auto &s = state[j];
+                s.x = fmaf(k[j].x, residual, s.x); s.y = fmaf(k[j].y, residual, s.y);
+                s.z = fmaf(k[j].z, residual, s.z); s.w = fmaf(k[j].w, residual, s.w);
+            }
+            float y = recur_dot(state, q);
+            if (!key) out[(t + u) * value_width + v] = __float2bfloat16_rn(y);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < recur_fragments; ++j) matrix[v * 32 + key + j * recur_lanes] = state[j];
 }
 
 extern "C" __global__ void qwen35_delta_norm(
@@ -1103,6 +1384,49 @@ extern "C" __global__ void qwen35_delta_norm(
 }
 
 // Flatten launch coordinates in element units (not bytes).
+// A warp reduces one 128-channel head in the native order. Sixteen warps
+// cover the 48 heads of a token in three passes, then agree on its FP8 scale.
+extern "C" __global__ void qwen35_delta_norm_quant(
+    const __nv_bfloat16* z, const __nv_bfloat16* weight, float eps,
+    const __nv_bfloat16* recurrent, uint32_t* q, float* scales
+) {
+    const int t = threadIdx.x, lane = t % 32, warp = t / 32;
+    const size_t base = size_t(blockIdx.x) * value_width;
+    float values[3][4], amax = 0.f;
+#pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        const size_t start = base + (h * 16 + warp) * head_width + lane * 4;
+        const float4 x = make_float4(float(recurrent[start]), float(recurrent[start + 1]),
+                                     float(recurrent[start + 2]), float(recurrent[start + 3]));
+        const float inv = rsqrtf(delta_dot(x, x) / head_width + eps);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float g = float(z[start + j]);
+            const float swish = g * delta_div(1.f, 1.f + __expf(-g));
+            const float value = float(__float2bfloat16_rn(float(recurrent[start+j]) * inv * float(weight[lane*4+j]) * swish));
+            values[h][j] = value;
+            amax = fmaxf(amax, fabsf(value));
+        }
+    }
+#pragma unroll
+    for (int d = 16; d; d >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, d));
+    __shared__ float maxima[16];
+    if (lane == 0) maxima[warp] = amax;
+    __syncthreads();
+    amax = maxima[lane % 16];
+#pragma unroll
+    for (int d = 8; d; d >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, d));
+    const float scale = fmaxf(amax / 448.f, 1.f / (448.f * 512.f));
+    if (t == 0) scales[blockIdx.x] = scale;
+#pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        const float *v = values[h];
+        const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(v[0] / scale, v[1] / scale), __NV_SATFINITE, __NV_E4M3);
+        const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(v[2] / scale, v[3] / scale), __NV_SATFINITE, __NV_E4M3);
+        q[base / 4 + h * 512 + t] = lo | (hi << 16);
+    }
+}
+
 extern "C" __global__ void qwen35_capture_feature(const __nv_bfloat16 *residual,
                                                   const __nv_bfloat16 *branch,
                                                   __nv_bfloat16 *feature, uint32_t row_stride) {
@@ -1160,9 +1484,11 @@ extern "C" __global__ void qwen35_hidden_norm(__nv_bfloat16 *residual, const __n
     }
 }
 
-extern "C" __global__ void qwen35_hidden_norm_vector(__nv_bfloat16 *residual, const __nv_bfloat16 *branch,
+template<bool Quantize>
+__device__ void hidden_norm_vector(__nv_bfloat16 *residual, const __nv_bfloat16 *branch,
                                                      const __nv_bfloat16 *weight, float eps,
-                                                     __nv_bfloat16 *out) {
+                                                     __nv_bfloat16 *out, uint16_t *q = nullptr,
+                                                     uint8_t *scales = nullptr, const float *global = nullptr) {
     constexpr int width = 5120;
     size_t base = row_offset(blockIdx.x, width);
     // The pinned FP32 mean sums four independent strided vectors, then
@@ -1229,10 +1555,40 @@ extern "C" __global__ void qwen35_hidden_norm_vector(__nv_bfloat16 *residual, co
             return make_uint2(unsigned(a[0]) | (unsigned(a[1]) << 16),
                               unsigned(a[2]) | (unsigned(a[3]) << 16));
         };
-        *reinterpret_cast<uint2 *>(out + base + col) = packed(yy);
+        if constexpr (Quantize) {
+            float vals[4], peak = 0.f;
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                vals[v] = float(__ushort_as_bfloat16(yy[v]));
+                peak = fmaxf(peak, fabsf(vals[v]));
+            }
+            // Four consecutive lanes cover the same E2M1 scale group as
+            // qwen35_quant_nvfp4. The BF16 rounding above is intentional.
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 1));
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 2));
+            const float divisor = *global;
+            __nv_fp8_e4m3 sf(divisor * (peak * reciprocal_ftz(6.f)));
+            if (!(t & 3)) scales[(base + col) / 16] = sf.__x;
+            const float mul = sf.__x ? reciprocal_ftz(float(sf) * reciprocal_ftz(divisor)) : 0.f;
+            uint16_t lo = __nv_cvt_float2_to_fp4x2(make_float2(vals[0] * mul, vals[1] * mul), __NV_E2M1, cudaRoundNearest);
+            uint16_t hi = __nv_cvt_float2_to_fp4x2(make_float2(vals[2] * mul, vals[3] * mul), __NV_E2M1, cudaRoundNearest);
+            q[(base + col) / 4] = lo | (hi << 8);
+        } else {
+            *reinterpret_cast<uint2 *>(out + base + col) = packed(yy);
+        }
         if (branch)
             *reinterpret_cast<uint2 *>(residual + base + col) = packed(rr);
     }
+}
+
+extern "C" __global__ void qwen35_hidden_norm_vector(__nv_bfloat16 *residual, const __nv_bfloat16 *branch,
+    const __nv_bfloat16 *weight, float eps, __nv_bfloat16 *out) {
+    hidden_norm_vector<false>(residual, branch, weight, eps, out);
+}
+
+extern "C" __global__ void qwen35_hidden_norm_nvfp4(__nv_bfloat16 *residual, const __nv_bfloat16 *branch,
+    const __nv_bfloat16 *weight, float eps, uint16_t *q, uint8_t *scales, const float *divisor) {
+    hidden_norm_vector<true>(residual, branch, weight, eps, nullptr, q, scales, divisor);
 }
 
 extern "C" __global__ void qwen35_swiglu(__nv_bfloat16 *gate, const __nv_bfloat16 *up, unsigned n) {
@@ -1255,4 +1611,48 @@ extern "C" __global__ void qwen35_delta_ab(const __nv_bfloat16 *x, const __nv_bf
     for (int d = 16; d; d >>= 1)
         acc += __shfl_down_sync(0xffffffff, acc, d);
     if (!lane) (channel < 48 ? a : b)[row_offset(blockIdx.x, 48) + channel % 48] = __float2bfloat16_rn(acc);
+}
+
+// Each lane still accumulates keys lane, lane+32, ... in sequence. Reuse
+// the same operands for several independent row/channel pairs in registers.
+template<int Tokens, int Channels>
+__device__ void delta_ab_tile(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
+                              const __nv_bfloat16 *wb, __nv_bfloat16 *a, __nv_bfloat16 *b) {
+    const int lane = threadIdx.x % 32;
+    const uint32_t row = blockIdx.x * Tokens;
+    const int channel = (blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32) * Channels;
+    x += row_offset(row, 5120);
+    const auto *w = (channel < 48 ? wa : wb) + row_offset(channel % 48, 5120);
+    static_assert(Channels % 2 == 0);
+    float2 acc[Tokens][Channels / 2] = {};
+#pragma unroll 4
+    for (int j = lane; j < 5120; j += 32) {
+        float2 weight[Channels / 2];
+#pragma unroll
+        for (int c = 0; c < Channels; c += 2)
+            weight[c / 2] = make_float2(float(w[c * 5120 + j]), float(w[(c + 1) * 5120 + j]));
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const float activation = float(x[t * 5120 + j]);
+#pragma unroll
+            for (int c = 0; c < Channels / 2; ++c)
+                acc[t][c] = __ffma2_rn(make_float2(activation, activation), weight[c], acc[t][c]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Tokens; ++t) {
+#pragma unroll
+        for (int c = 0; c < Channels; ++c) {
+            float sum = c % 2 ? acc[t][c / 2].y : acc[t][c / 2].x;
+            for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffff, sum, d);
+            if (!lane) (channel < 48 ? a : b)[row_offset(row + t, 48) + channel % 48 + c] =
+                __float2bfloat16_rn(sum);
+        }
+    }
+}
+
+extern "C" __global__ void qwen35_delta_ab_prefill(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
+                                                   const __nv_bfloat16 *wb, __nv_bfloat16 *a,
+                                                   __nv_bfloat16 *b) {
+    delta_ab_tile<16, 4>(x, wa, wb, a, b);
 }
