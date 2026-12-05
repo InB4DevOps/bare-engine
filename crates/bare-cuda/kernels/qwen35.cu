@@ -589,16 +589,12 @@ __device__ void attention_long(const __nv_bfloat16* query, const __nv_fp8x4_e4m3
                                size_t visible, int head, int split, int splits, float* partials) {
     const int t = threadIdx.x, warp = t / 32, lane = t % 32;
     const size_t query_head = size_t(blockIdx.x) * 24 + head;
-    const int sublane = lane % 8;
-    float qreg[Heads][4][8], acc[Heads][8] = {}, max_score[Heads], denom[Heads] = {};
+    float qreg[Heads][8], acc[Heads][8] = {}, max_score[Heads], denom[Heads] = {};
 #pragma unroll
     for (int h = 0; h < Heads; ++h) {
+        const auto* q = query + (query_head + h) * 256 + lane * 4;
 #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const auto* q = query + (query_head + h) * 256 + (sublane + 8 * p) * 4;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) qreg[h][p][i] = float(q[(i / 4) * 128 + i % 4]);
-        }
+        for (int i = 0; i < 8; ++i) qreg[h][i] = float(q[(i / 4) * 128 + i % 4]);
         max_score[h] = -INFINITY;
     }
     float scale = float(*k_scale) * (1.f / 16.f); // 1/sqrt(head_dim)
@@ -610,32 +606,24 @@ __device__ void attention_long(const __nv_bfloat16* query, const __nv_fp8x4_e4m3
         // Only the final incomplete stripe needs bounds checks inside the unrolled loops.
         auto accumulate = [&](auto full) {
 #pragma unroll
-            for (int i = warp * 4 + lane / 8; i < 64; i += 32) {
+            for (int i = warp; i < 64; i += 8) {
                 bool valid = decltype(full)::value || stripe + i < visible;
-                float dot[Heads][4] = {};
+                float dot[Heads] = {};
                 if (valid) {
-                    size_t idx = ((stripe + i) * 4 + head / 6) * 64 + sublane;
+                    size_t idx = ((stripe + i) * 4 + head / 6) * 64 + lane;
 #pragma unroll
-                    for (int p = 0; p < 4; ++p) {
+                    for (int j = 0; j < 2; ++j) {
+                        float4 k = float4(keys[idx + j * 32]);
 #pragma unroll
-                        for (int j = 0; j < 2; ++j) {
-                            float4 k = float4(keys[idx + p * 8 + j * 32]);
-#pragma unroll
-                            for (int h = 0; h < Heads; ++h)
-                                dot[h][p] += qreg[h][p][j * 4] * k.x + qreg[h][p][j * 4 + 1] * k.y +
-                                             qreg[h][p][j * 4 + 2] * k.z + qreg[h][p][j * 4 + 3] * k.w;
-                        }
+                        for (int h = 0; h < Heads; ++h)
+                            dot[h] += qreg[h][j * 4] * k.x + qreg[h][j * 4 + 1] * k.y +
+                                      qreg[h][j * 4 + 2] * k.z + qreg[h][j * 4 + 3] * k.w;
                     }
                 }
 #pragma unroll
                 for (int h = 0; h < Heads; ++h) {
-                    // The original 32-lane XOR tree pairs lanes 16 apart,
-                    // then 8 apart. Both partners are now in the same lane.
-                    float sum = (dot[h][0] + dot[h][2]) + (dot[h][1] + dot[h][3]);
-#pragma unroll
-                    for (int d = 4; d; d >>= 1)
-                        sum += __shfl_xor_sync(0xffffffff, sum, d, 8);
-                    if (sublane == 0) scores[h][i] = valid ? sum * scale : -INFINITY;
+                    float score = valid ? warp_sum(dot[h]) * scale : -INFINITY;
+                    if (lane == 0) scores[h][i] = score;
                 }
             }
             __syncthreads();
