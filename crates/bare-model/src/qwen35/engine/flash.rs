@@ -323,8 +323,11 @@ mod tests {
     }
 
     pub(super) fn load(flash: bool) -> Qwen35Engine {
+        load_capacity(flash, 320.max(PREFILL_CHUNK + 1))
+    }
+
+    fn load_capacity(flash: bool, capacity: usize) -> Qwen35Engine {
         let dir = PathBuf::from(std::env::var_os("BARE_QWEN35_MODEL").unwrap());
-        let capacity = 320.max(PREFILL_CHUNK + 1);
         let ctx = CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
         let guard = MemoryGuard::new(Default::default());
         if flash {
@@ -355,6 +358,32 @@ mod tests {
         .err()
         .unwrap();
         assert!(err.contains("capacity"), "{err}");
+    }
+
+    #[test]
+    #[ignore = "requires GB10 and pinned Qwen target and DFlash2 checkpoints"]
+    fn long_append_matches_incremental_draft_candidates_at_window_edge() {
+        let rows = 2 * PREFILL_CHUNK + 128;
+        let prompt: Vec<u32> = (0..rows).map(|i| (31 + i as u32 * 197) % 7001).collect();
+        let mut engine = load_capacity(true, rows + 64 + BLOCK);
+        let mut run = |batch| {
+            engine.reset_caches().unwrap();
+            let mut anchor = engine.prefill(&[42; 64]).unwrap();
+            for ids in prompt.chunks(batch) {
+                anchor = engine.prefill(ids).unwrap();
+            }
+            let position = engine.position;
+            let mut model = engine.flash.as_mut().unwrap().model.take().unwrap();
+            let flash = engine.flash.as_ref().unwrap();
+            let path = model.draft_target_block(DraftTarget::Qwen(&engine, &flash.dense),
+                                                anchor, position, BLOCK - 1).unwrap();
+            let candidates = model.test_candidates();
+            engine.flash.as_mut().unwrap().model = Some(model);
+            (anchor, path, candidates)
+        };
+        // Run the pruned case first, before any omitted KV can have been
+        // populated by a previous pass. Incremental appends commit all chunks.
+        assert_eq!(run(rows), run(PREFILL_CHUNK));
     }
 
     #[test]
