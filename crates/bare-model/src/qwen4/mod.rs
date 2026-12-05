@@ -5,6 +5,8 @@ use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB};
 use serde_json::{json, Value};
 
 mod weights;
+mod tokenizer;
+pub use tokenizer::Qwen4Tokenizer;
 pub use weights::Qwen4Weights;
 
 pub(super) fn read_json(dir: &Path, file: &str) -> Result<Value, String> {

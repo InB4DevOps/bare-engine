@@ -14,6 +14,9 @@ pub trait BareModelEngine {
     /// `model_type` from config.json.
     fn model_type(&self) -> &'static str;
     fn eos_token_id(&self) -> u32;
+    fn is_eos(&self, token: u32) -> bool {
+        token == self.eos_token_id()
+    }
     /// Vocabulary entries that may be sampled (excludes padding rows).
     fn vocab_size(&self) -> usize;
     fn max_seq_len(&self) -> usize;
@@ -90,7 +93,6 @@ pub fn generate_stream(
             sample_from_probs(&probs, rng)
         }
     };
-    let eos = engine.eos_token_id();
     let t_pre = Instant::now();
     let g = engine.prefill(prompt)?;
     let mut next = pick(engine, g, &mut rng);
@@ -100,7 +102,7 @@ pub fn generate_stream(
     let t_dec = Instant::now();
     while generated.len() < max_new_tokens {
         generated.push(next);
-        if !on_tokens(&[next]) || next == eos || generated.len() == max_new_tokens {
+        if !on_tokens(&[next]) || engine.is_eos(next) || generated.len() == max_new_tokens {
             break;
         }
         if engine.pos() + 1 > engine.max_seq_len() {
