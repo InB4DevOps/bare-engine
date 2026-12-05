@@ -57,6 +57,45 @@ extern "C" __global__ void qwen35_quant_fp8_vector(const __nv_bfloat16 *x, uint8
     }
 }
 
+// The 5120- and 6144-wide prompt activations fit in five or six uint2s
+// per lane. Keep them through the row reduction instead of reading twice.
+extern "C" __global__ void qwen35_quant_fp8_prefill(const uint2 *x, uint32_t *q,
+                                                    float *scales, uint32_t k) {
+    size_t base = size_t(blockIdx.x) * (k / 4) + threadIdx.x;
+    uint2 words[6];
+    float peak = 0.f;
+#pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        if (i * 1024 >= k) break;
+        uint2 v = x[base + i * 256];
+        words[i] = v;
+        auto pair_peak = [](unsigned w) {
+            return fmaxf(fabsf(__uint_as_float(w << 16)), fabsf(__uint_as_float(w & 0xffff0000)));
+        };
+        peak = fmaxf(peak, fmaxf(pair_peak(v.x), pair_peak(v.y)));
+    }
+    for (int d = 16; d; d >>= 1)
+        peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
+    __shared__ float maxima[8];
+    if (!(threadIdx.x % 32)) maxima[threadIdx.x / 32] = peak;
+    __syncthreads();
+    float row_max = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) row_max = fmaxf(row_max, maxima[i]);
+    float scale = fmaxf(row_max / 448.f, 1.f / (448.f * 512.f));
+    if (!threadIdx.x) scales[blockIdx.x] = scale;
+    auto quant = [scale](unsigned word) {
+        float2 v = make_float2(__uint_as_float(word << 16), __uint_as_float(word & 0xffff0000));
+        return unsigned(__nv_cvt_float2_to_fp8x2(make_float2(v.x / scale, v.y / scale),
+                                                  __NV_SATFINITE, __NV_E4M3));
+    };
+#pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        if (i * 1024 >= k) break;
+        q[base + i * 256] = quant(words[i].x) | (quant(words[i].y) << 16);
+    }
+}
+
 __device__ __forceinline__ float reciprocal_ftz(float x) {
     float r;
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
