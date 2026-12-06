@@ -55,6 +55,14 @@ fn gdn_conv_tile(
     packed
 }
 
+pub(super) enum ReplayLayer {
+    Gdn {
+        projected: Vec<f32>,
+        prepared: Vec<f32>,
+    },
+    Qsa(Vec<QsaCheckpoint>),
+}
+
 impl Gdn {
     pub fn new(ops: &Ops) -> Result<Self, String> {
         let mut matrix = alloc(32 * 128 * 128 * 4)?;
@@ -72,6 +80,7 @@ impl Gdn {
             .map_err(|e| e.to_string())
     }
 
+    #[cfg(test)]
     pub fn forward_tile(
         &mut self,
         ops: &Ops,
@@ -79,15 +88,54 @@ impl Gdn {
         rows: &[Vec<f32>],
         start: usize,
     ) -> Result<Vec<Vec<f32>>, String> {
+        self.forward_capturing(ops, p, rows, start, None)
+    }
+
+    pub fn forward_capturing(
+        &mut self,
+        ops: &Ops,
+        p: &str,
+        rows: &[Vec<f32>],
+        start: usize,
+        captured: Option<&mut Vec<ReplayLayer>>,
+    ) -> Result<Vec<Vec<f32>>, String> {
         let weights = &ops.gdn_weights[p];
         let projected = ops.gdn_projections(p, rows)?;
-        let projected = projected.as_chunks::<GDN_INPUT>().0;
-        let mut input = gdn_conv_tile(projected, &weights.conv, &mut self.conv, start);
-        for (dst, row) in input.as_chunks_mut::<GDN_INPUT>().0.iter_mut().zip(projected) {
+        let data = projected.as_chunks::<GDN_INPUT>().0;
+        let mut input = gdn_conv_tile(data, &weights.conv, &mut self.conv, start);
+        for (dst, row) in input.as_chunks_mut::<GDN_INPUT>().0.iter_mut().zip(data) {
             let (a, b) = row[8192..GDN_INPUT].split_at(32);
             Self::prepare_input(dst, weights, a, b);
         }
-        ops.gdn_finish_tile(p, &input, self.matrix.as_device_ptr())
+        let out = ops.gdn_finish_tile(p, &input, self.matrix.as_device_ptr())?;
+        if let Some(log) = captured {
+            log.push(ReplayLayer::Gdn {
+                projected,
+                prepared: input,
+            });
+        }
+        Ok(out)
+    }
+
+    pub(super) fn replay_prefix(
+        &mut self,
+        ops: &Ops,
+        start: usize,
+        n: usize,
+        projected: &[f32],
+        prepared: &[f32],
+    ) -> Result<(), String> {
+        for (i, row) in projected
+            .as_chunks::<GDN_INPUT>()
+            .0
+            .iter()
+            .take(n)
+            .enumerate()
+        {
+            let slot = (start + i) % 4 * 8192;
+            self.conv[slot..slot + 8192].copy_from_slice(&row[..8192]);
+        }
+        ops.gdn_replay_state(&prepared[..n * GDN_INPUT], self.matrix.as_device_ptr())
     }
 
     fn prepare_input(u: &mut [f32], weights: &GdnWeights, a: &[f32], b: &[f32]) {
@@ -535,12 +583,24 @@ impl Qsa {
         ops.linear(&format!("{p}.o_proj"), &out)
     }
 
+    #[cfg(test)]
     pub fn forward_tile(
         &mut self,
         ops: &Ops,
         p: &str,
         rows: &[Vec<f32>],
         start: usize,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        self.forward_capturing(ops, p, rows, start, None)
+    }
+
+    pub fn forward_capturing(
+        &mut self,
+        ops: &Ops,
+        p: &str,
+        rows: &[Vec<f32>],
+        start: usize,
+        captured: Option<&mut Vec<ReplayLayer>>,
     ) -> Result<Vec<Vec<f32>>, String> {
         let n = rows.len();
         if !(1..=super::ops::PREFILL_TILE).contains(&n) || rows.iter().any(|r| r.len() != 2048) {
@@ -567,6 +627,7 @@ impl Qsa {
         let mut ks = Vec::with_capacity(n * 512);
         let mut vs = Vec::with_capacity(n * 512);
         let mut index_queries = Vec::new();
+        let mut checkpoints = Vec::new();
         for (t, row) in projected.as_chunks::<QSA_ROW>().0.iter().enumerate() {
             let pos = start + t;
             queries.extend(qsa_norm_heads(&row[..8192], 512, &q_norm, pos));
@@ -578,9 +639,15 @@ impl Qsa {
             if pos % 4 == 3 {
                 self.finish_group(&index_k_norm, pos)?;
             }
+            if captured.is_some() {
+                checkpoints.push(self.checkpoint());
+            }
             if (pos + 1) / 4 > 512 {
                 index_queries.extend(qsa_norm_heads(&qk[..512], 128, &index_q_norm, pos));
             }
+        }
+        if let Some(log) = captured {
+            log.push(ReplayLayer::Qsa(checkpoints));
         }
         for (cache, data) in [(&self.keys, &ks), (&self.values, &vs)] {
             copy_to_device_sync(cache.as_device_ptr() + (start * 1024) as u64, bytes(data))

@@ -119,7 +119,7 @@ impl Qwen4Kernels {
         &self, stream: &CudaStream, mut tokens: u32,
         mut input: u64, mut weight: u64, mut output: u64,
     ) -> Result<(), CudaError> {
-        launch!(self, "q4_hyper_norm", stream, tokens, 128, tokens, input, weight, output)
+        launch!(self, "q4_hyper_norm", stream, tokens * 4, 256, tokens, input, weight, output)
     }
     pub fn hyper_down(
         &self, stream: &CudaStream, mut tokens: u32,
@@ -135,6 +135,12 @@ impl Qwen4Kernels {
         &self, stream: &CudaStream, mut tokens: u32,
         mut input: u64, mut weight: u64, mut output: u64,
     ) -> Result<(), CudaError> {
+        if tokens != 0 && tokens.is_multiple_of(8) {
+            return launch_grid!(
+                self, "q4_hyper_mix8", stream, (8192 / 16, tokens / 8, 1),
+                128, input, weight, output
+            );
+        }
         launch_grid!(self, "q4_hyper_mix", stream, (1024, tokens.div_ceil(4), 1), 256,
                      tokens, input, weight, output)
     }

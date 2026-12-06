@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::attention::{Gdn, Qsa, QsaCheckpoint};
+use super::attention::{Gdn, Qsa, QsaCheckpoint, ReplayLayer};
 use super::layers::{hyper_read, inject, moe, moe_batch, ple};
 use super::ops::{read_bf16, Ops, ResidualTile, MAX_VERIFY_ROWS, PREFILL_TILE};
 use super::{Qwen4Config, Qwen4MemoryPlan, Qwen4Weights};
@@ -161,8 +161,18 @@ impl Qwen4Engine {
     fn forward_rows(
         &mut self,
         tokens: &[u32],
+        taps: Option<&mut [u16]>,
+        output: OutputRows,
+    ) -> Result<Vec<f32>, String> {
+        self.forward_rows_capturing(tokens, taps, output, None)
+    }
+
+    fn forward_rows_capturing(
+        &mut self,
+        tokens: &[u32],
         mut taps: Option<&mut [u16]>,
         output: OutputRows,
+        mut captured: Option<&mut Vec<ReplayLayer>>,
     ) -> Result<Vec<f32>, String> {
         let start_pos = self.history.len();
         self.history.extend_from_slice(tokens);
@@ -214,17 +224,19 @@ impl Qwen4Engine {
                 dump(i, "mixed", row)?;
             }
             let results = match attention {
-                Attention::Recurrent(gdn) => gdn.forward_tile(
+                Attention::Recurrent(gdn) => gdn.forward_capturing(
                     &self.ops,
                     &format!("{layer}.linear_attn"),
                     &attention_rows,
                     start_pos,
+                    captured.as_deref_mut(),
                 )?,
-                Attention::Sparse(qsa) => qsa.forward_tile(
+                Attention::Sparse(qsa) => qsa.forward_capturing(
                     &self.ops,
                     &format!("{layer}.self_attn"),
                     &attention_rows,
                     start_pos,
+                    captured.as_deref_mut(),
                 )?,
             };
             let mut results = results;
@@ -408,20 +420,61 @@ impl Qwen4Engine {
         self.validate_input(block)?;
         self.transaction(|engine, saved| {
             let mut taps = vec![0; block.len() * TAP_WIDTH];
+            let mut captured = Vec::new();
+            // Sliding PLE state has ten rows. Longer blocks keep the baseline replay.
+            let capture = block.len() <= engine.ple_history.len() / 8192;
             let (accepted, next_token) = if block.len() == 1 {
                 let row = engine.forward_rows(block, Some(&mut taps), OutputRows::Last)?;
                 engine.project_logits(&row)?;
                 (0, crate::engine::argmax_f32(&engine.logits) as u32)
             } else {
-                engine.forward_rows(block, Some(&mut taps), OutputRows::None)?;
+                engine.forward_rows_capturing(
+                    block,
+                    Some(&mut taps),
+                    OutputRows::None,
+                    capture.then_some(&mut captured),
+                )?;
                 let (accepted, next, logits) = engine.ops.verify_head(block)?;
                 engine.logits = logits;
                 (accepted, next)
             };
             let committed = accepted + 1;
             if committed < block.len() {
-                engine.rewind(saved, true)?;
-                engine.forward_rows(&block[..committed], None, OutputRows::None)?;
+                if capture {
+                    let final_ple = engine.ple_history.clone();
+                    engine.rewind(saved, true)?;
+                    for pos in saved.pos..saved.pos + committed {
+                        let offset = pos % (final_ple.len() / 8192) * 8192;
+                        engine.ple_history[offset..offset + 8192]
+                            .copy_from_slice(&final_ple[offset..offset + 8192]);
+                    }
+                    engine.history.extend_from_slice(&block[..committed]);
+                    assert_eq!(captured.len(), engine.layers.len());
+                    for (attn, layer) in engine.layers.iter_mut().zip(captured) {
+                        match (attn, layer) {
+                            (
+                                Attention::Recurrent(gdn),
+                                ReplayLayer::Gdn {
+                                    projected,
+                                    prepared,
+                                },
+                            ) => gdn.replay_prefix(
+                                &engine.ops,
+                                saved.pos,
+                                committed,
+                                &projected,
+                                &prepared,
+                            )?,
+                            (Attention::Sparse(qsa), ReplayLayer::Qsa(rows)) => {
+                                qsa.restore(&rows[committed - 1])
+                            }
+                            _ => return Err("replay layer type mismatch".into()),
+                        }
+                    }
+                } else {
+                    engine.rewind(saved, true)?;
+                    engine.forward_rows(&block[..committed], None, OutputRows::None)?;
+                }
                 // A replay can finish with an asynchronous final injection.
                 engine.ops.stream.synchronize().map_err(|e| e.to_string())?;
                 taps.truncate(committed * TAP_WIDTH);

@@ -144,31 +144,32 @@ extern "C" __global__ void q4_attention_out_proj8(const float *x,
 // The tile keeps normalization, mixing, gating and injection on the stream.
 // Dot products preserve q4_dense's FP32 lane ordering and BF16 boundaries.
 // Normalization reproduces the scalar fold of separately rounded squares, so
-// products are staged and folded strictly in index order on one lane.
+// each block stages one residual stream and folds its squares in index order.
 static constexpr int H = 2048;
 extern "C" __global__ void q4_hyper_norm(int tokens, const float *x,
         const __nv_bfloat16 *w, float *out) {
-    __shared__ float products[4 * H];
-    int token = blockIdx.x;
-    if (token >= tokens) return;
-    int t = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const float *src = x + token * 4 * H + t * H;
-    for (int i = lane; i < H; i += 32) {
+    __shared__ float products[H];
+    __shared__ float inv;
+    int stream = blockIdx.x;
+    if (stream >= tokens * 4) return;
+    const float *src = x + stream * H;
+    w += (stream % 4) * H;
+    out += stream * H;
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
         float v = src[i];
-        products[t * H + i] = __fmul_rn(v, v);
+        products[i] = __fmul_rn(v, v);
     }
-    __syncwarp();
-    float sum = 0;
-    if (!lane)
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float sum = 0;
+        #pragma unroll 32
         for (int i = 0; i < H; ++i)
-            sum = __fadd_rn(sum, products[t * H + i]);
-    sum = __shfl_sync(0xffffffff, sum, 0);
-    float inv = 1.f / sqrtf(1e-6f + sum / H);
-    for (int i = lane; i < H; i += 32) {
-        float v = src[i];
-        out[token * 4 * H + t * H + i] =
-            rounded(v * inv * (1.f + __bfloat162float(w[t * H + i])));
+            sum = __fadd_rn(sum, products[i]);
+        inv = 1.f / sqrtf(1e-6f + sum / H);
     }
+    __syncthreads();
+    for (int i = threadIdx.x; i < H; i += blockDim.x)
+        out[i] = rounded(src[i] * inv * (1.f + __bfloat162float(w[i])));
 }
 
 // Share the down/up projection's weight row across four tokens. Each sum has
@@ -262,6 +263,12 @@ extern "C" __global__ void q4_verify_ids(const __nv_bfloat16 *logits, unsigned *
         __syncthreads();
     }
     if (!lane) ids[t] = indices[0];
+}
+
+extern "C" __global__ void q4_hyper_mix8(const float *low,
+        const __nv_bfloat16 *w, float *mix) {
+    int row = (blockIdx.x * 4 + threadIdx.x / 32) * 4;
+    dense_panel<256,8>(low, w + row * 256, mix + row, 4 * H);
 }
 
 extern "C" __global__ void q4_hyper_mix(int tokens, const float *low,

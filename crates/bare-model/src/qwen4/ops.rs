@@ -527,6 +527,22 @@ impl Ops {
         download(dst, rows.len() * GDN_INPUT)
     }
 
+    // Rebuild only the matrix state; the verifier already computed the outputs.
+    pub fn gdn_replay_state(&self, x: &[f32], state: u64) -> Result<(), String> {
+        let src = self.output.as_device_ptr();
+        copy_to_device_sync(src, bytes(x)).map_err(|e| e.to_string())?;
+        self.kernels
+            .recurrent_tile(
+                &self.stream,
+                (x.len() / GDN_INPUT) as u32,
+                src,
+                state,
+                self.batch.activated.as_device_ptr(),
+            )
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())
+    }
+
     // The preceding gdn_projections leaves the z plane immediately after the
     // host-visible projection rows. Overwrite just those rows with prepared
     // inputs. The recurrent heads fit the otherwise idle routed activations
