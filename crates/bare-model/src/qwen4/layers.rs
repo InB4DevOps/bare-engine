@@ -64,14 +64,16 @@ fn mlp(ops: &Ops, prefix: &str, x: &[f32]) -> Result<Vec<f32>, String> {
 
 pub(super) fn route(logits: &[f32; 256]) -> [(usize, f32); 8] {
     let mut order: [usize; 256] = std::array::from_fn(|i| i);
-    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
-    let max = logits[order[0]];
-    let top = &order[..8];
-    let den: f32 = top.iter().map(|&i| (logits[i] - max).exp()).sum();
-    std::array::from_fn(|slot| {
-        let i = top[slot];
-        (i, bf16((logits[i] - max).exp() / den))
-    })
+    // Make the stable reference tie-break explicit before partitioning: the
+    // lower expert ID wins equal logits, including ties at the cutoff.
+    let compare = |&a: &usize, &b: &usize| logits[b].total_cmp(&logits[a]).then(a.cmp(&b));
+    order.select_nth_unstable_by(7, compare);
+    let top = &mut order[..8];
+    top.sort_unstable_by(compare);
+    let max = logits[top[0]];
+    let weights: [f32; 8] = std::array::from_fn(|j| (logits[top[j]] - max).exp());
+    let den: f32 = weights.iter().copied().sum();
+    std::array::from_fn(|j| (top[j], bf16(weights[j] / den)))
 }
 
 #[cfg(test)]

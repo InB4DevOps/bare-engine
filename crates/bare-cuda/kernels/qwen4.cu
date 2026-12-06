@@ -564,6 +564,15 @@ extern "C" __global__ void q4_recurrent_tile(int tokens, const float *x,
 
 // One block normalizes a complete value head. The 128 separately rounded
 // squares must be folded in index order (not a tree), just like ops::norm.
+// Each QSA head stores its 256 gates immediately after its query.
+extern "C" __global__ void q4_qsa_gate(float *values, const float *projections,
+                                        const float *sigmoid) {
+    int token = blockIdx.y, head = blockIdx.x, d = threadIdx.x;
+    int i = token * 4096 + head * 256 + d;
+    float g = projections[token * 9856 + head * 512 + 256 + d];
+    values[i] = rounded(__fmul_rn(values[i], rounded(sigmoid[__float_as_uint(g) >> 16])));
+}
+
 extern "C" __global__ void q4_gdn_gate(float *y, const float *z,
                                         const __nv_bfloat16 *w, const float *sigmoid) {
     __shared__ float squares[128], inv;
@@ -898,4 +907,95 @@ extern "C" __global__ void q4_qsa_values(int stride, const int *ids, const float
         qsa_gather_values<8, int>(n, d, head / 8, ids, scores, values, out);
     else
         qsa_gather_values<16, size_t>(n, d, head / 8, ids, scores, values, out);
+}
+
+// Adjacent query heads share one KV head. Both packed FP32 lanes accumulate
+// every selected position in its original order, then round independently.
+extern "C" __global__ void q4_qsa_paired_values(int start,int stride,const int *ids,const float *scores,
+                          const __nv_bfloat16 *values,float *out) {
+    constexpr int batch = 16;
+    int token=blockIdx.y,pos=start+token,n=qsa_visible(pos);
+    ids=qsa_row_ids(pos,ids);
+    int chunks=256/blockDim.x, head=2*(blockIdx.x/chunks);
+    int channel=(blockIdx.x%chunks)*blockDim.x+threadIdx.x;
+    values+=head/8*256+channel;
+    scores+=token*16*stride+head*n;
+    float2 sum={};
+    int i=0;
+    for(;i+batch<=n;i+=batch) {
+        float gathered[batch];
+        #pragma unroll
+        for(int j=0;j<batch;++j) gathered[j]=__bfloat162float(values[(ids?ids[i+j]:i+j)*512]);
+        #pragma unroll
+        for(int j=0;j<batch;++j) {
+            float2 w=make_float2(scores[i+j],scores[n+i+j]);
+            sum=__ffma2_rn(w,make_float2(gathered[j],gathered[j]),sum);
+        }
+    }
+    for(;i<n;++i) {
+        float v=__bfloat162float(values[(ids?ids[i]:i)*512]);
+        sum=__ffma2_rn(make_float2(scores[i],scores[n+i]),make_float2(v,v),sum);
+    }
+    out+=token*4096+head*256+channel;
+    out[0]=rounded(sum.x);out[256]=rounded(sum.y);
+}
+// One warp computes R output channels for the same set of routed slots.
+// Retain the scalar kernel's K positions, operation order and output rounding.
+template<int R, int N, int K, int M, bool Down>
+__device__ void expert_rows(const Projection *desc, const ExpertPanel<4> &panel,
+                            const float *input, float *out) {
+    const int proj = Down ? 2 : blockIdx.z;
+    const Projection p = desc[3 * panel.expert + proj];
+    const int row = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * R;
+    const int lane = threadIdx.x % 32;
+    int jobs[N];
+    float sums[R][N] = {};
+    #pragma unroll
+    for (int t = 0; t < N; ++t)
+        jobs[t] = Down ? panel.slots[t] : panel.slots[t] * 2 + proj;
+    #pragma unroll 2
+    for (int i = lane; i < K / 2; i += 32) {
+        float2 a[N];
+        #pragma unroll
+        for (int t = 0; t < N; ++t)
+            a[t] = reinterpret_cast<const float2 *>(input + jobs[t] * K)[i];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            unsigned char byte = p.weight[(row + r) * (K / 2) + i];
+            float2 w = __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2(byte, __NV_E2M1)));
+            float scale = fp8(p.scales[(row + r) * (K / 16) + i / 8]);
+            #pragma unroll
+            for (int t = 0; t < N; ++t) {
+                float dot = fmaf(a[t].x, w.x, __fmul_rn(a[t].y, w.y));
+                sums[r][t] = fmaf(scale, dot, sums[r][t]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        #pragma unroll
+        for (int t = 0; t < N; ++t) {
+            float v = warp_sum(sums[r][t]);
+            if (!lane) out[jobs[t] * M + row + r] = rounded(v * p.weight_scale);
+        }
+    }
+}
+
+template<int R, int K, int M, bool Down>
+static __device__ void expert_rows_kernel(const Projection *desc, const ExpertPanel<4> *panels,
+                                   const float *input, float *out) {
+    const auto &panel = panels[blockIdx.y];
+    switch (panel.count) {
+        case 1: expert_rows<R,1,K,M,Down>(desc,panel,input,out); break;
+        case 2: expert_rows<R,2,K,M,Down>(desc,panel,input,out); break;
+        case 3: expert_rows<R,3,K,M,Down>(desc,panel,input,out); break;
+        case 4: expert_rows<R,4,K,M,Down>(desc,panel,input,out); break;
+    }
+}
+
+extern "C" __global__ void q4_expert_prefill_gate_up(const Projection *desc, const ExpertPanel<4> *panels, const float *input, float *out) {
+    expert_rows_kernel<4,2048,512,false>(desc,panels,input,out);
+}
+extern "C" __global__ void q4_expert_prefill_down(const Projection *desc, const ExpertPanel<4> *panels, const float *input, float *out) {
+    expert_rows_kernel<4,512,2048,true>(desc,panels,input,out);
 }

@@ -137,7 +137,15 @@ pub(super) const PREFILL_TILE: usize = 64;
 pub(super) const MAX_VERIFY_ROWS: usize = 16;
 pub(super) const GDN_INPUT: usize = 8192 + 32 + 32;
 
+// Store each convolution tap contiguously for the channel-wise prefill loop.
+pub(super) fn gdn_taps(weights: &[f32]) -> Vec<f32> {
+    let channels = weights.as_chunks::<4>().0;
+    (0..4).flat_map(|tap| channels.iter().map(move |w| w[tap])).collect()
+}
+
 pub(super) struct GdnWeights {
+    pub conv_by_tap: Vec<f32>,
+    #[cfg(test)]
     pub conv: Vec<f32>,
     pub bias: Vec<f32>,
     pub neg_exp_log: Vec<f32>,
@@ -296,10 +304,13 @@ impl Ops {
                     let (_, tensor) = weights.archive.get(&format!("{prefix}.{suffix}"))?;
                     Ok(read_bf16(tensor.data))
                 };
+                let conv = vector("conv1d.weight")?;
                 gdn_weights.insert(
                     prefix.to_owned(),
                     GdnWeights {
-                        conv: vector("conv1d.weight")?,
+                        conv_by_tap: gdn_taps(&conv),
+                        #[cfg(test)]
+                        conv,
                         bias: vector("dt_bias")?,
                         neg_exp_log: vector("A_log")?.into_iter().map(|x| -x.exp()).collect(),
                     },
@@ -528,6 +539,17 @@ impl Ops {
     }
 
     // Rebuild only the matrix state; the verifier already computed the outputs.
+    pub fn qsa_query_scratch(&self) -> u64 {
+        // Queries and attended values coexist with the original projected gates.
+        const _: () = assert!(PREFILL_TILE * 2 * 4096 * 4 <= ROUTED_QUANT_BYTES);
+        self.batch.quantized.as_device_ptr()
+    }
+
+    pub fn qsa_gate(&self, tokens: usize, values: u64, projections: u64) -> Result<(), String> {
+        self.kernels.qsa_gate(&self.stream, tokens as u32, values, projections,
+                              self.hyper.sigmoid.as_device_ptr()).map_err(|e| e.to_string())
+    }
+
     pub fn gdn_replay_state(&self, x: &[f32], state: u64) -> Result<(), String> {
         let src = self.output.as_device_ptr();
         copy_to_device_sync(src, bytes(x)).map_err(|e| e.to_string())?;

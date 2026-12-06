@@ -11,7 +11,7 @@ macro_rules! launch {
     }};
 }
 macro_rules! launch_grid {
-    ($self:ident, $name:literal, $stream:ident, $grid:expr, $block:expr, $($arg:ident),+) => {{
+    ($self:ident, $name:expr, $stream:ident, $grid:expr, $block:expr, $($arg:ident),+) => {{
         let mut args = [$(std::ptr::addr_of_mut!($arg).cast::<c_void>()),+];
         let function = $self.0.function($name)?;
         unsafe { function.launch($grid, ($block, 1, 1), 0, $stream, &mut args) }
@@ -280,6 +280,10 @@ impl Qwen4Kernels {
                     self, "q4_batch_expert2", stream, (rows / 8, count, matrices), 256,
                     down, projections, ptr, quantized, dst
                 ),
+                ExpertSchedule::Quads { mut ptr, count } if tokens >= 16 => {
+                    let name = if down == 0 { "q4_expert_prefill_gate_up" } else { "q4_expert_prefill_down" };
+                    launch_grid!(self, name, stream, (rows / 16, count, matrices), 128, projections, ptr, quantized, dst)
+                }
                 ExpertSchedule::Quads { mut ptr, count } => launch_grid!(
                     self, "q4_batch_expert4", stream, (rows / 8, count, matrices), 256,
                     down, projections, ptr, quantized, dst
@@ -330,6 +334,11 @@ impl Qwen4Kernels {
         mut out: u64,
     ) -> Result<(), CudaError> {
         launch!(self, "q4_recurrent_tile", stream, 512, 256, tokens, x, state, out)
+    }
+
+    pub fn qsa_gate(&self, stream: &CudaStream, tokens: u32, mut values: u64,
+                    mut projections: u64, mut sigmoid: u64) -> Result<(), CudaError> {
+        launch_grid!(self, "q4_qsa_gate", stream, (16, tokens, 1), 256, values, projections, sigmoid)
     }
 
     pub fn gdn_gate(
@@ -436,6 +445,10 @@ impl Qwen4Kernels {
         }
         launch_grid!(self, "q4_softmax", stream, (16, tokens, 1), 256, n, scores, start)?;
         if start >= 0 {
+            if tokens >= 16 && (start as u64 + u64::from(tokens)) <= (1 << 20) {
+                return launch_grid!(self, "q4_qsa_paired_values", stream, (8 * 4, tokens, 1), 64,
+                                    start, n, ids, scores, values, out);
+            }
             let width = if tokens <= 4 { 32 } else { 64 };
             return launch_grid!(
                 self, "q4_qsa_values", stream, (16 * 256 / width, tokens, 1), width,

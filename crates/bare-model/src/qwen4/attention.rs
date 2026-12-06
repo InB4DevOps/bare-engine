@@ -31,18 +31,32 @@ fn gdn_conv_tile(
     start: usize,
 ) -> Vec<f32> {
     let mut packed = vec![-0.; rows.len() * GDN_INPUT];
-    let taps = weights.as_chunks::<4>().0;
+    let taps = weights.as_chunks::<8192>().0;
     for (i, dst) in packed.as_chunks_mut::<GDN_INPUT>().0.iter_mut().enumerate() {
         let pos = start + i;
-        let y = &mut dst[..8192];
-        for lag in (0..=pos.min(3)).rev() {
-            let src = if let Some(t) = i.checked_sub(lag) {
+        let source = |lag| -> &[f32] {
+            if let Some(t) = i.checked_sub(lag) {
                 &rows[t][..8192]
             } else {
                 &history[((pos - lag) % 4) * 8192..][..8192]
-            };
-            for ((sum, tap), x) in y.iter_mut().zip(taps).zip(src) {
-                *sum += tap[3 - lag] * x;
+            }
+        };
+        let y = &mut dst[..8192];
+        if pos < 3 {
+            for lag in (0..=pos).rev() {
+                for ((sum, &w), &x) in y.iter_mut().zip(&taps[3 - lag]).zip(source(lag)) {
+                    *sum += w * x;
+                }
+            }
+        } else {
+            let (a, b, c, d) = (source(3), source(2), source(1), source(0));
+            for j in 0..8192 {
+                let mut sum = -0.0;
+                sum += taps[0][j] * a[j];
+                sum += taps[1][j] * b[j];
+                sum += taps[2][j] * c[j];
+                sum += taps[3][j] * d[j];
+                y[j] = sum;
             }
         }
         for v in y {
@@ -102,7 +116,7 @@ impl Gdn {
         let weights = &ops.gdn_weights[p];
         let projected = ops.gdn_projections(p, rows)?;
         let data = projected.as_chunks::<GDN_INPUT>().0;
-        let mut input = gdn_conv_tile(data, &weights.conv, &mut self.conv, start);
+        let mut input = gdn_conv_tile(data, &weights.conv_by_tap, &mut self.conv, start);
         for (dst, row) in input.as_chunks_mut::<GDN_INPUT>().0.iter_mut().zip(data) {
             let (a, b) = row[8192..GDN_INPUT].split_at(32);
             Self::prepare_input(dst, weights, a, b);
@@ -218,7 +232,7 @@ fn gdn_tile_convolution_matches_scalar_taps_and_history_bits() {
                 })
             })
             .collect();
-        let packed = gdn_conv_tile(&rows, &weights, &mut tiled, pos);
+        let packed = gdn_conv_tile(&rows, &super::ops::gdn_taps(&weights), &mut tiled, pos);
         assert_eq!(packed.len(), n * GDN_INPUT);
         for (i, row) in rows.iter().enumerate() {
             let expected = causal_conv(&row[..8192], &weights, &mut scalar, pos + i, 1);
@@ -402,12 +416,36 @@ fn norm_rope(x: &[f32], weight: &[f32], pos: usize) -> Vec<f32> {
 const QSA_ROW: usize = 8192 + 512 + 512 + 640;
 const QSA_ID_STRIDE: usize = 2052; // each sparse ID row starts at an int4 boundary
 
+#[cfg(test)]
 fn qsa_norm_heads(x: &[f32], stride: usize, weight: &[f32], pos: usize) -> Vec<f32> {
     x.chunks_exact(stride)
         .flat_map(|h| norm_rope(&h[..weight.len()], weight, pos))
         .collect()
 }
 
+// The query heads, KV heads and sparse index queries rotate at the same
+// position. Generate the same rounded coefficients just once for this row.
+fn rotary_coefficients(pos: usize) -> [(f32, f32); 32] {
+    std::array::from_fn(|d| {
+        let phase = pos as f32 * 10_000_000f32.powf(-(d as f32) / 32.);
+        let (s, c) = phase.sin_cos();
+        (bf16(s), bf16(c))
+    })
+}
+
+fn append_normalized_heads(x: &[f32], stride: usize, weight: &[f32], coefficients: &[(f32, f32); 32], dst: &mut Vec<f32>) {
+    for head in x.chunks_exact(stride) {
+        let mut out = norm(&head[..weight.len()], weight, 1.);
+        for (d, &(s, c)) in coefficients.iter().enumerate() {
+            let (a, b) = (out[d], out[d + 32]);
+            out[d] = bf16(bf16(a * c) - bf16(b * s));
+            out[d + 32] = bf16(bf16(b * c) + bf16(a * s));
+        }
+        dst.extend_from_slice(&out);
+    }
+}
+
+#[cfg(test)]
 fn qsa_gate(out: &mut [f32], qgate: &[f32]) {
     for (v, g) in out
         .iter_mut()
@@ -630,8 +668,10 @@ impl Qsa {
         let mut checkpoints = Vec::new();
         for (t, row) in projected.as_chunks::<QSA_ROW>().0.iter().enumerate() {
             let pos = start + t;
-            queries.extend(qsa_norm_heads(&row[..8192], 512, &q_norm, pos));
-            let k = qsa_norm_heads(&row[8192..8704], 256, &k_norm, pos);
+            let coefficients = rotary_coefficients(pos);
+            append_normalized_heads(&row[..8192], 512, &q_norm, &coefficients, &mut queries);
+            let mut k = Vec::with_capacity(512);
+            append_normalized_heads(&row[8192..8704], 256, &k_norm, &coefficients, &mut k);
             ks.extend(k.iter().map(|v| (v.to_bits() >> 16) as u16));
             vs.extend(row[8704..9216].iter().map(|v| (v.to_bits() >> 16) as u16));
             let qk = &row[9216..];
@@ -643,7 +683,7 @@ impl Qsa {
                 checkpoints.push(self.checkpoint());
             }
             if (pos + 1) / 4 > 512 {
-                index_queries.extend(qsa_norm_heads(&qk[..512], 128, &index_q_norm, pos));
+                append_normalized_heads(&qk[..512], 128, &index_q_norm, &coefficients, &mut index_queries);
             }
         }
         if let Some(log) = captured {
@@ -653,6 +693,7 @@ impl Qsa {
             copy_to_device_sync(cache.as_device_ptr() + (start * 1024) as u64, bytes(data))
                 .map_err(|e| e.to_string())?;
         }
+        let workspace = ops.qsa_query_scratch();
         copy_to_device_sync(workspace, bytes(&queries)).map_err(|e| e.to_string())?;
         let sparse = index_queries.len() / 512;
         if sparse > 0 {
@@ -694,27 +735,19 @@ impl Qsa {
                 out_ptr,
             )
             .map_err(|e| e.to_string())?;
-        ops.stream.synchronize().map_err(|e| e.to_string())?;
-        let mut out = download(out_ptr, n * 4096)?;
-        for (row, projections) in out
-            .as_chunks_mut::<4096>().0.iter_mut()
-            .zip(projected.as_chunks::<QSA_ROW>().0)
-        {
-            qsa_gate(row, &projections[..8192]);
-        }
-        copy_to_device_sync(workspace, bytes(&out)).map_err(|e| e.to_string())?;
+        ops.qsa_gate(n, out_ptr, projected_ptr)?;
         // GDN and QSA both project 4096 -> 2048 with the same dense BF16 order.
         ops.kernels
             .gdn_out_proj(
                 &ops.stream,
                 n as u32,
-                workspace,
-                ops.weight_ptr(&format!("{p}.o_proj.weight")),
                 out_ptr,
+                ops.weight_ptr(&format!("{p}.o_proj.weight")),
+                workspace,
             )
             .map_err(|e| e.to_string())?;
         ops.stream.synchronize().map_err(|e| e.to_string())?;
-        Ok(download(out_ptr, n * 2048)?
+        Ok(download(workspace, n * 2048)?
             .as_chunks::<2048>().0.iter()
             .map(|row| row.to_vec())
             .collect())
