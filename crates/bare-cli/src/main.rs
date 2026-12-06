@@ -88,6 +88,64 @@ fn parse_prefill_chunk_flag(args: &[String], idx: &mut usize) -> Result<usize, S
     Ok(n)
 }
 
+fn parse_memory_guard_args(
+    args: &[String],
+    idx: &mut usize,
+    config: &mut MemoryGuardConfig,
+) -> Result<bool, String> {
+    match args[*idx].as_str() {
+        "--max-mem-gb" => {
+            let mut flag = *idx;
+            config.max_mem_bytes =
+                Some(parse_u64_flag(args, &mut flag, "--max-mem-gb")?.saturating_mul(GIB));
+            *idx = flag;
+        }
+        "--os-reserve-gb" => {
+            let mut flag = *idx;
+            config.os_reserve_bytes =
+                Some(parse_u64_flag(args, &mut flag, "--os-reserve-gb")?.saturating_mul(GIB));
+            *idx = flag;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod memory_guard_arg_tests {
+    use super::*;
+
+    #[test]
+    fn memory_guard_args_accept_os_reserve_override() {
+        let args = [
+            "--max-mem-gb".to_string(),
+            "128".to_string(),
+            "--os-reserve-gb".to_string(),
+            "2".to_string(),
+        ];
+        let mut config = MemoryGuardConfig::default();
+        let mut i = 0;
+        // Mirror the run_bench loop: the parser leaves `i` at the value, and the
+        // loop body's trailing `i += 1` advances past it.
+        while i < args.len() {
+            assert!(parse_memory_guard_args(&args, &mut i, &mut config).unwrap());
+            i += 1;
+        }
+        assert_eq!(config.max_mem_bytes, Some(128 * GIB));
+        assert_eq!(config.os_reserve_bytes, Some(2 * GIB));
+    }
+
+    #[test]
+    fn memory_guard_args_leave_unrelated_argument_untouched() {
+        let args = ["--tokens".to_string()];
+        let mut config = MemoryGuardConfig::default();
+        let mut i = 0;
+        assert!(!parse_memory_guard_args(&args, &mut i, &mut config).unwrap());
+        assert_eq!(i, 0);
+        assert_eq!(config.os_reserve_bytes, None);
+    }
+}
+
 /// Qwen3-MoE has no DSpark draft model: speculative flags are ignored.
 #[derive(Clone, Debug)]
 enum DrafterChoice {
@@ -773,13 +831,12 @@ fn run_bench(args: &[String]) -> Result<(), String> {
                 reasoning_effort = Some(parse_reasoning_effort_str(&value)?);
             }
             "--spec" => use_spec = true,
-            "--max-mem-gb" => {
-                let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
-                mem_cfg.max_mem_bytes = Some(gb.saturating_mul(GIB));
+            "--max-mem-gb" | "--os-reserve-gb" => {
+                parse_memory_guard_args(args, &mut i, &mut mem_cfg)?;
             }
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>] [--chat [--reasoning-effort <level>]] [--spec | --drafter <name-or-path>] [--fp8-dense]"
+                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>] [--chat [--reasoning-effort <level>]] [--spec | --drafter <name-or-path>] [--fp8-dense] [--max-mem-gb <N>] [--os-reserve-gb <N>]"
                 );
                 return Ok(());
             }
