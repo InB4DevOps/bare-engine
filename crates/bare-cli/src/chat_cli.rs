@@ -172,11 +172,12 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         let (backend, max_seq_len): (Box<dyn InferenceBackend>, _) = match ModelKind::detect(&dir)?
         {
             ModelKind::Qwen4Moe => {
-                if engine.use_spec || engine.fp8_dense || ssd.is_some() {
-                    return Err("Qwen4 requires native weights and no speculation or SSD cache".into());
+                if engine.fp8_dense || ssd.is_some() {
+                    return Err("Qwen4 requires native weights and no SSD cache".into());
                 }
                 let backend = crate::qwen4_cli::Backend::load(
                     &dir, model.to_owned(), engine.mem_cfg.clone(), engine.max_seq_len,
+                    crate::qwen4_cli::DraftOptions::resolve(engine.use_spec, &engine.drafter_choice, engine.draft_steps)?,
                 )?;
                 let context = bare_model::BareModelEngine::max_seq_len(&backend.engine);
                 (Box::new(backend), context)

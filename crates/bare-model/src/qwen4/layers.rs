@@ -50,6 +50,7 @@ pub(super) fn inject(streams: &mut [f32], out: &[f32], gates: &[f32]) {
     }
 }
 
+#[cfg(test)]
 fn mlp(ops: &Ops, prefix: &str, x: &[f32]) -> Result<Vec<f32>, String> {
     let gate = ops.linear(&format!("{prefix}.gate_proj"), x)?;
     let up = ops.linear(&format!("{prefix}.up_proj"), x)?;
@@ -61,19 +62,19 @@ fn mlp(ops: &Ops, prefix: &str, x: &[f32]) -> Result<Vec<f32>, String> {
     ops.linear(&format!("{prefix}.down_proj"), &activated)
 }
 
-fn route(ops: &Ops, prefix: &str, x: &[f32]) -> Result<Vec<(usize, f32)>, String> {
-    let logits = ops.linear(&format!("{prefix}.gate"), x)?;
-    let mut order: Vec<_> = (0..256).collect();
+pub(super) fn route(logits: &[f32; 256]) -> [(usize, f32); 8] {
+    let mut order: [usize; 256] = std::array::from_fn(|i| i);
     order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
     let max = logits[order[0]];
     let top = &order[..8];
     let den: f32 = top.iter().map(|&i| (logits[i] - max).exp()).sum();
-    Ok(top
-        .iter()
-        .map(|&i| (i, bf16((logits[i] - max).exp() / den)))
-        .collect())
+    std::array::from_fn(|slot| {
+        let i = top[slot];
+        (i, bf16((logits[i] - max).exp() / den))
+    })
 }
 
+#[cfg(test)]
 fn add_shared(ops: &Ops, prefix: &str, x: &[f32], routed: &mut [f32]) -> Result<(), String> {
     let shared = mlp(ops, &format!("{prefix}.shared_expert"), x)?;
     let gate = bf16(sigmoid(
@@ -85,9 +86,11 @@ fn add_shared(ops: &Ops, prefix: &str, x: &[f32], routed: &mut [f32]) -> Result<
     Ok(())
 }
 
-pub(super) fn moe(ops: &Ops, prefix: &str, x: &[f32]) -> Result<Vec<f32>, String> {
+#[cfg(test)]
+fn moe_scalar(ops: &Ops, prefix: &str, x: &[f32]) -> Result<Vec<f32>, String> {
     let mut routed = vec![0.0; H];
-    for (i, weight) in route(ops, prefix, x)? {
+    let logits = ops.linear(&format!("{prefix}.gate"), x)?;
+    for (i, weight) in route(logits.as_slice().try_into().unwrap()) {
         let expert = mlp(ops, &format!("{prefix}.experts.{i}"), x)?;
         for (sum, y) in routed.iter_mut().zip(expert) {
             *sum += weight * y;
@@ -97,22 +100,17 @@ pub(super) fn moe(ops: &Ops, prefix: &str, x: &[f32]) -> Result<Vec<f32>, String
     Ok(routed)
 }
 
-pub(super) fn moe_batch(ops: &Ops, prefix: &str, rows: &[Vec<f32>]) -> Result<Vec<f32>, String> {
-    let mut projections = Vec::with_capacity(rows.len() * 8 * 3);
-    let mut weights = Vec::with_capacity(rows.len() * 8);
-    for x in rows {
-        for (i, weight) in route(ops, prefix, x)? {
-            for name in ["gate_proj", "up_proj", "down_proj"] {
-                projections.push(ops.projection(&format!("{prefix}.experts.{i}.{name}"))?);
-            }
-            weights.push(weight);
-        }
-    }
-    let mut result = ops.routed_batch(rows, &projections, &weights)?;
-    for (x, out) in rows.iter().zip(result.as_chunks_mut::<H>().0) {
-        add_shared(ops, prefix, x, out)?;
-    }
-    Ok(result)
+pub(super) fn moe(ops: &Ops, prefix: &str, x: &[f32]) -> Result<Vec<f32>, String> {
+    moe_batch(ops, prefix, &[x])
+}
+
+pub(super) fn moe_batch(
+    ops: &Ops,
+    prefix: &str,
+    rows: &[impl AsRef<[f32]>],
+) -> Result<Vec<f32>, String> {
+    let logits = ops.moe_shared(prefix, rows)?;
+    ops.routed_batch(prefix, &logits)
 }
 
 pub(super) fn causal_conv(
@@ -208,51 +206,48 @@ pub(super) fn ple(
             .map(|b| i64::from_le_bytes(*b))
             .collect())
     };
-    let indices = ple_rows(
-        ids,
-        &ints("layer_multipliers")?,
-        &ints("ngram_heads_vocab_sizes")?,
-        &ints("ngram_heads_offsets")?,
-    )?;
+    let tokens = streams.len() / (4 * H);
+    if tokens == 0 || tokens > ids.len() || streams.len() != tokens * 4 * H {
+        return Err("invalid PLE residual tile".into());
+    }
+    let start = ids.len() - tokens;
+    let multipliers = ints("layer_multipliers")?;
+    let sizes = ints("ngram_heads_vocab_sizes")?;
+    let offsets = ints("ngram_heads_offsets")?;
     let scale = ops.scalar(&format!("{table}.weight_scale"))?;
-    let mut rows = Vec::with_capacity(H);
-    for row in indices {
-        let shard = row / 1_250_028;
-        let start = (row % 1_250_028) * 128;
-        let data = ops
-            .weights
-            .archive
-            .get(&format!("{table}.shard_{shard}.weight"))?
-            .1
-            .data;
-        rows.extend(
-            data[start..start + 128]
-                .iter()
-                .map(|&b| bf16(fp8_e4m3(b) * scale)),
-        );
+    let decode: [f32; 256] = std::array::from_fn(|b| bf16(fp8_e4m3(b as u8) * scale));
+    let mut rows = Vec::with_capacity(tokens * H);
+    for pos in start..ids.len() {
+        for row in ple_rows(&ids[..=pos], &multipliers, &sizes, &offsets)? {
+            let shard = row / 1_250_028;
+            let offset = (row % 1_250_028) * 128;
+            let data = ops.weights.archive.get(&format!("{table}.shard_{shard}.weight"))?.1.data;
+            rows.extend(data[offset..offset + 128].iter().map(|&b| decode[b as usize]));
+        }
     }
-    let key = grouped_norm(
-        &ops.linear(&format!("{p}.key_proj"), &rows)?,
-        &ops.vector(&format!("{p}.norm_key.weight"))?,
-    );
-    let query = grouped_norm(streams, &ops.vector(&format!("{p}.norm_query.weight"))?);
-    let value = ops.linear(&format!("{p}.value_proj"), &rows)?;
-    let mut gated = Vec::with_capacity(4 * H);
-    for (k, q) in key.as_chunks::<H>().0.iter().zip(query.as_chunks::<H>().0) {
-        let dot = bf16(k.iter().zip(q).map(|(a, b)| bf16(a * b)).sum::<f32>()) / (H as f32).sqrt();
-        let gate = bf16(sigmoid(dot.signum() * dot.abs().max(1e-6).sqrt()));
-        gated.extend(value.iter().map(|v| bf16(v * gate)));
-    }
-    let n = grouped_norm(&gated, &ops.vector(&format!("{p}.norm_conv.weight"))?);
-    let convolved = causal_conv(
-        &n,
-        &ops.vector(&format!("{p}.conv1d.weight"))?,
-        history,
-        ids.len() - 1,
-        3,
-    );
-    for ((x, g), c) in streams.iter_mut().zip(gated).zip(convolved) {
-        *x = bf16(*x + bf16(g + c));
+    let projected = ops.ple_projections(p, &rows)?;
+    let norm_key = ops.vector(&format!("{p}.norm_key.weight"))?;
+    let norm_query = ops.vector(&format!("{p}.norm_query.weight"))?;
+    let norm_conv = ops.vector(&format!("{p}.norm_conv.weight"))?;
+    let conv = ops.vector(&format!("{p}.conv1d.weight"))?;
+    // Projections are independent; consume rows in causal order for the history.
+    for (i, (projection, streams)) in projected.as_chunks::<{ 5 * H }>().0.iter()
+        .zip(streams.as_chunks_mut::<{ 4 * H }>().0).enumerate()
+    {
+        let (key, value) = projection.split_at(4 * H);
+        let key = grouped_norm(key, &norm_key);
+        let query = grouped_norm(streams, &norm_query);
+        let mut gated = Vec::with_capacity(4 * H);
+        for (k, q) in key.as_chunks::<H>().0.iter().zip(query.as_chunks::<H>().0) {
+            let dot = bf16(k.iter().zip(q).map(|(a, b)| bf16(a * b)).sum::<f32>()) / (H as f32).sqrt();
+            let gate = bf16(sigmoid(dot.signum() * dot.abs().max(1e-6).sqrt()));
+            gated.extend(value.iter().map(|v| bf16(v * gate)));
+        }
+        let normalized = grouped_norm(&gated, &norm_conv);
+        let convolved = causal_conv(&normalized, &conv, history, start + i, 3);
+        for ((x, g), c) in streams.iter_mut().zip(gated).zip(convolved) {
+            *x = bf16(*x + bf16(g + c));
+        }
     }
     Ok(())
 }
@@ -299,6 +294,69 @@ mod tests {
     }
 
     #[test]
+    fn moe_route_keeps_index_order_for_ties_and_distinguishes_signed_zero() {
+        let mut logits = [-0.0; 256];
+        logits[255] = 0.0;
+        let top = route(&logits);
+        assert_eq!(top.map(|(i, _)| i), [255, 0, 1, 2, 3, 4, 5, 6]);
+        assert!(top.iter().all(|&(_, weight)| weight.to_bits() == 0.125f32.to_bits()));
+    }
+
+    #[test]
+    #[ignore = "requires GB10 and pinned RadixArk weights"]
+    fn resident_moe_block_matches_staged_mix_experts_and_injection() {
+        use super::super::ops::ResidualTile;
+        use super::super::{Qwen4Config, Qwen4Weights};
+        use bare_cuda::{CudaContext, CudaDevice};
+        let d = std::env::var("BARE_QWEN4_DIR").unwrap();
+        let path = std::path::Path::new(&d);
+        let config = Qwen4Config::from_dir(path).unwrap();
+        let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+        let ops = Ops::new(Qwen4Weights::open(path, &config).unwrap()).unwrap();
+        let prefix = "model.language_model.layers.0.mlp";
+        let hyper = "model.language_model.layers.0.mlp_hyper_connection";
+        for n in [2, 5, 16] {
+            let rows: Vec<_> = (0..n * 4 * H)
+                .map(|i| match i / (4 * H) {
+                    0 => -0.0,
+                    1 => bf16(1e-23 * (i as f32).sin()),
+                    _ => bf16(((i * 13 + 19) as f32).cos()),
+                })
+                .collect();
+            let mut tile = ResidualTile::new(&ops, &rows).unwrap();
+            let mut expected = Vec::new();
+            let mut timings = [Vec::new(), Vec::new()];
+            for rep in 0..22 {
+                for pass in 0..2 {
+                    let resident = (pass + rep) % 2;
+                    tile.upload(&rows).unwrap();
+                    let start = std::time::Instant::now();
+                    if resident == 1 {
+                        tile.apply_moe(hyper, prefix).unwrap();
+                    } else {
+                        let mixed = tile.read(hyper).unwrap();
+                        tile.inject(&moe_batch(&ops, prefix, &mixed).unwrap()).unwrap();
+                    }
+                    ops.stream.synchronize().unwrap();
+                    if rep != 0 {
+                        timings[resident].push(start.elapsed());
+                    } else if resident == 0 {
+                        expected = tile.download().unwrap();
+                    } else {
+                        for (i, (a, b)) in tile.download().unwrap().iter().zip(&expected).enumerate() {
+                            assert_eq!(a.to_bits(), b.to_bits(), "tile {n}, residual {i}");
+                        }
+                    }
+                }
+            }
+            for times in &mut timings {
+                times.sort_unstable();
+            }
+            eprintln!("MoE block {n}: staged {:?}, resident {:?}", timings[0][10], timings[1][10]);
+        }
+    }
+
+    #[test]
     #[ignore = "requires GB10 and pinned RadixArk weights"]
     fn batched_moe_matches_individual_tokens() {
         use super::super::{Qwen4Config, Qwen4Weights};
@@ -308,17 +366,79 @@ mod tests {
         let config = Qwen4Config::from_dir(path).unwrap();
         let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
         let ops = Ops::new(Qwen4Weights::open(path, &config).unwrap()).unwrap();
-        let rows: Vec<Vec<f32>> = (0..5)
+        let rows: Vec<Vec<f32>> = (0..16)
             .map(|t| {
                 (0..H)
-                    .map(|i| bf16(((i * 3 + t * 11) as f32).sin()))
+                    .map(|i| match t {
+                        1 if i % 2 == 0 => -0.0,
+                        1 => 0.0,
+                        2 => bf16(1e-20 * ((i * 3 + t * 11) as f32).sin()),
+                        _ => bf16(((i * 3 + t * 11) as f32).sin()),
+                    })
                     .collect()
             })
             .collect();
         let prefix = "model.language_model.layers.0.mlp";
-        let result = moe_batch(&ops, prefix, &rows).unwrap();
-        for (input, actual) in rows.iter().zip(result.as_chunks::<H>().0) {
-            assert!(moe(&ops, prefix, input).unwrap().as_slice() == actual);
+        let expected: Vec<_> = rows
+            .iter()
+            .flat_map(|x| moe_scalar(&ops, prefix, x).unwrap())
+            .collect();
+        for n in [1, 5, 16] {
+            let logits = ops.moe_shared(prefix, &rows[..n]).unwrap();
+            let shared = super::super::ops::download(ops.output.as_device_ptr(), n * H).unwrap();
+            if n > 2 {
+                assert!(shared[2 * H..3 * H].iter().any(|v| v.to_bits() == (-0.0f32).to_bits()));
+            }
+            for (t, x) in rows[..n].iter().enumerate() {
+                let router = ops.linear(&format!("{prefix}.gate"), x).unwrap();
+                for (i, &v) in router.iter().enumerate() {
+                    assert_eq!(logits[t * 256 + i].to_bits(), v.to_bits(), "router {t}/{i}");
+                }
+                let gate = ops.linear(&format!("{prefix}.shared_expert_gate"), x).unwrap()[0];
+                let gate = bf16(sigmoid(gate));
+                let expert = mlp(&ops, &format!("{prefix}.shared_expert"), x).unwrap();
+                for (i, &v) in expert.iter().enumerate() {
+                    assert_eq!(
+                        shared[t * H + i].to_bits(),
+                        bf16(gate * v).to_bits(),
+                        "shared {t}/{i}"
+                    );
+                }
+            }
+            let result = moe_batch(&ops, prefix, &rows[..n]).unwrap();
+            assert_eq!(result.len(), n * H);
+            for (i, (&a, &b)) in result.iter().zip(&expected).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "tile {n}, index {i}");
+            }
+            let elapsed = median(|| moe_batch(&ops, prefix, &rows[..n]).unwrap());
+            eprintln!("MoE tile {n}, median {elapsed:?}");
+        }
+        let elapsed = median(|| moe_scalar(&ops, prefix, &rows[0]).unwrap());
+        eprintln!("MoE scalar, median {elapsed:?}");
+        // Exercise the far end of the persistent descriptor table as well.
+        let last = "model.language_model.layers.39.mlp";
+        let expected = moe_scalar(&ops, last, &rows[0]).unwrap();
+        let actual = moe(&ops, last, &rows[0]).unwrap();
+        for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "layer 39 output {i}");
+        }
+        // All tokens select the same eight experts, filling four-slot panels.
+        let repeated = vec![rows[0].as_slice(); 16];
+        let grouped = moe_batch(&ops, last, &repeated).unwrap();
+        for token in grouped.as_chunks::<H>().0 {
+            for (a, b) in token.iter().zip(&expected) {
+                assert_eq!(a.to_bits(), b.to_bits(), "grouped layer 39");
+            }
+        }
+
+        fn median<F: Fn() -> Vec<f32>>(f: F) -> std::time::Duration {
+            let mut times = std::array::from_fn::<_, 21, _>(|_| {
+                let start = std::time::Instant::now();
+                std::hint::black_box(f());
+                start.elapsed()
+            });
+            times.sort_unstable();
+            times[10]
         }
     }
 

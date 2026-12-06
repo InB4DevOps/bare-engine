@@ -149,6 +149,7 @@ mod memory_guard_arg_tests {
 /// Qwen3-MoE has no DSpark draft model: speculative flags are ignored.
 #[derive(Clone, Debug)]
 enum DrafterChoice {
+    Auto,
     Dspark,
     Dflash2(Option<PathBuf>),
 }
@@ -198,7 +199,7 @@ fn load_drafter(
     max_seq_len: usize,
 ) -> Result<SpecDrafter, String> {
     match choice {
-        DrafterChoice::Dspark => {
+        DrafterChoice::Auto | DrafterChoice::Dspark => {
             let mtp_st = SafetensorsArchive::open(target_dir.join("mtp.safetensors"))?;
             let dspark_w =
                 DsparkWeights::bind(&mtp_st, &cfg.mtp_config, cfg.text_config.vocab_size)?;
@@ -591,7 +592,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut exact_prefill = false;
     let mut fp8_dense = false;
     let mut use_spec = false;
-    let mut drafter_choice = DrafterChoice::Dspark;
+    let mut drafter_choice = DrafterChoice::Auto;
     let mut sampling = SamplingParams::default();
     let mut reasoning_effort: f32 = 0.0;
     let mut mem_cfg = MemoryGuardConfig::default();
@@ -649,11 +650,12 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     let kind = ModelKind::detect(&dir)?;
     if kind == ModelKind::Qwen4Moe {
-        if use_spec || fp8_dense || !images.is_empty() || prefill_chunk.is_some() {
-            return Err("Qwen4 runs text only, without speculation, --fp8-dense or --prefill-chunk".into());
+        if fp8_dense || !images.is_empty() || prefill_chunk.is_some() {
+            return Err("Qwen4 runs text only, without --fp8-dense or --prefill-chunk".into());
         }
         return qwen4_cli::run(
             &dir, mem_cfg, max_seq_len, &prompt, !raw_prompt, reasoning_effort, max_tokens, &sampling, false,
+            qwen4_cli::DraftOptions::resolve(use_spec, &drafter_choice, draft_steps)?,
         );
     }
     if kind == ModelKind::Qwen3Moe {
@@ -804,7 +806,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let mut exact_prefill = false;
     let mut fp8_dense = false;
     let mut use_spec = false;
-    let mut drafter_choice = DrafterChoice::Dspark;
+    let mut drafter_choice = DrafterChoice::Auto;
     let mut mem_cfg = MemoryGuardConfig::default();
 
     let mut i = 0;
@@ -856,11 +858,12 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     let kind = ModelKind::detect(&dir)?;
     if kind == ModelKind::Qwen4Moe {
-        if use_spec || fp8_dense || prefill_chunk.is_some() {
-            return Err("Qwen4 does not support speculation, --fp8-dense or --prefill-chunk".into());
+        if fp8_dense || prefill_chunk.is_some() {
+            return Err("Qwen4 does not support --fp8-dense or --prefill-chunk".into());
         }
         return qwen4_cli::run(
             &dir, mem_cfg, max_seq_len, &prompt, chat, reasoning_effort, tokens, &SamplingParams::default(), true,
+            qwen4_cli::DraftOptions::resolve(use_spec, &drafter_choice, draft_steps)?,
         );
     }
     if kind == ModelKind::Qwen3Moe {
@@ -1571,6 +1574,7 @@ impl InferenceBackend for BareBackend {
                     completion_tokens: generated.completion_tokens,
                     finish_reason: if generated.stopped { "stop" } else { "length" }.into(),
                     ttft_ms,
+                    prefill_ms: None,
                     decode_tok_s: Some(generated.decode_tok_s),
                     accept_rate_pct: (generated.examined > 0).then(|| 100.0 * generated.accepted as f64 / generated.examined as f64),
                     mean_k: (generated.steps > 0).then(|| generated.drafted as f64 / generated.steps as f64),
@@ -1726,6 +1730,7 @@ impl InferenceBackend for BareBackend {
             finish_reason,
             ttft_ms,
             decode_tok_s: Some(decode_tok_s),
+            prefill_ms: None,
             accept_rate_pct,
             mean_k,
             prefix_cache_hit: Some(reuse > 0),
@@ -1980,7 +1985,7 @@ impl Default for EngineOptions {
             fp8_dense: false,
             draft_steps: DRAFT_STEPS_AUTO,
             use_spec: false,
-            drafter_choice: DrafterChoice::Dspark,
+            drafter_choice: DrafterChoice::Auto,
             mem_cfg: MemoryGuardConfig::default(),
         }
     }
@@ -2179,14 +2184,15 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec)?;
     let kind = ModelKind::detect(&dir)?;
     if kind == ModelKind::Qwen4Moe {
-        if engine_options.use_spec || engine_options.fp8_dense || ssd.is_some()
+        if engine_options.fp8_dense || ssd.is_some()
             || batch_lanes != 1 || prefix_slots.unwrap_or(0) != 0 {
-            return Err("Qwen4 requires one lane, no speculation, native weights and no prefix slots or SSD cache".into());
+            return Err("Qwen4 requires one lane, native weights and no prefix slots or SSD cache".into());
         }
         let backend = qwen4_cli::Backend::load(
             &dir, model_spec.to_string_lossy().into_owned(), engine_options.mem_cfg, engine_options.max_seq_len,
+            qwen4_cli::DraftOptions::resolve(engine_options.use_spec, &engine_options.drafter_choice, engine_options.draft_steps)?,
         )?;
-        eprintln!("bare serve listening on http://{bind_addr} (Qwen4, one lane, no speculation)");
+        eprintln!("bare serve listening on http://{bind_addr} (Qwen4, one lane, spec={})", engine_options.use_spec);
         return serve_http_with_config(&bind_addr, backend, serve_config);
     }
     if kind == ModelKind::Qwen3Moe {

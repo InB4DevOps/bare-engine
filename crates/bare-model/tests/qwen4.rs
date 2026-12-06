@@ -51,6 +51,11 @@ fn qwen4_reset_and_chunked_prefill_agree() {
 fn qwen4_context_respects_complete_state_budget() {
     use bare_model::qwen4::Qwen4MemoryPlan;
     let exact = Qwen4MemoryPlan::new(1_048_576, u64::MAX, Some(8193)).unwrap();
+    // Each of the ten sparse layers owns its BF16 KV, compressed keys,
+    // 16-head score panel, selected positions and four-head index queries.
+    let per_layer = 8193 * 2 * 512 * 2 + 2048 * 128 * 2
+        + 64 * (2051 * 16 + 2052 + 512) * 4;
+    assert!(exact.context_bytes >= 10 * per_layer);
     assert!(Qwen4MemoryPlan::new(1_048_576, exact.runtime_bytes() - 1, Some(8193)).is_err());
     assert!(Qwen4MemoryPlan::new(1_048_576, exact.runtime_bytes(), Some(8193)).is_ok());
     for bad in [0, usize::MAX] {

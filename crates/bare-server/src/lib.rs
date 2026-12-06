@@ -201,8 +201,10 @@ pub struct GenerateStats {
     pub finish_reason: String,
     /// Request start to first streamed token (ms), when the backend measures it.
     pub ttft_ms: Option<f64>,
+    /// Time spent prefilling the prompt, excluding time to stream the first text.
+    pub prefill_ms: Option<f64>,
     pub decode_tok_s: Option<f64>,
-    /// DSpark draft acceptance (%), speculative backends only.
+    /// Draft acceptance (%), speculative backends only.
     pub accept_rate_pct: Option<f64>,
     /// Mean speculative draft length K, speculative backends only.
     pub mean_k: Option<f64>,

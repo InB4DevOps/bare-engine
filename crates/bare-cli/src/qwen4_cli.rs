@@ -8,8 +8,12 @@ use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig};
 use bare_server::{GenerateParams, GenerateStats, InferenceBackend, StreamEvent};
 use serde_json::{json, Value};
 
+mod draft;
+pub(crate) use draft::DraftOptions;
+
 pub struct Backend {
     pub engine: Qwen4Engine,
+    draft: Option<draft::Draft>,
     tokenizer: Qwen4Tokenizer,
     id: String,
 }
@@ -65,11 +69,15 @@ impl Backend {
         id: String,
         mem: MemoryGuardConfig,
         context: Option<usize>,
+        draft: Option<DraftOptions>,
     ) -> Result<Self, String> {
         let tokenizer = Qwen4Tokenizer::from_dir(dir)?;
-        let engine = Qwen4Engine::load(dir, &MemoryGuard::new(mem), context)?;
+        let guard = MemoryGuard::new(mem);
+        let engine = Qwen4Engine::load(dir, &guard, context)?;
+        let draft = draft.map(|options| options.load(&engine, &guard)).transpose()?;
         Ok(Self {
             engine,
+            draft,
             tokenizer,
             id,
         })
@@ -103,6 +111,9 @@ impl Backend {
         emit: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<(GenOutput, bool), String> {
         self.engine.reset_caches()?;
+        if let Some(draft) = &mut self.draft {
+            draft.stats = Default::default();
+        }
         let max = max.min(
             self.engine
                 .max_seq_len()
@@ -122,7 +133,7 @@ impl Backend {
                     StreamEvent::Content(text)
                 })
         };
-        let output = generate_stream(&mut self.engine, ids, max, sampling, &mut |tokens| {
+        let mut on_tokens = |tokens: &[u32]| {
             for &id in tokens {
                 let eos = matches!(id, 248044 | 248046);
                 let control = chat && matches!(id, 248068 | 248069);
@@ -147,7 +158,13 @@ impl Backend {
                 }
             }
             true
-        })?;
+        };
+        let output = match self.draft.as_mut() {
+            Some(draft) if sampling.is_greedy() && max > 1 => {
+                draft.generate(&mut self.engine, ids, max, &mut on_tokens)?
+            }
+            _ => generate_stream(&mut self.engine, ids, max, sampling, &mut on_tokens)?,
+        };
         if let Some(e) = decode_error {
             return Err(e);
         }
@@ -221,6 +238,10 @@ impl InferenceBackend for Backend {
         stats.completion_tokens = output.token_ids.len();
         stats.finish_reason = if stopped { "stop" } else { "length" }.into();
         stats.decode_tok_s = Some(output.decode_tok_s);
+        stats.prefill_ms = Some(output.prefill_ms);
+        if let Some(draft) = &self.draft {
+            draft.stats.record(&mut stats);
+        }
         Ok(stats)
     }
 }
@@ -236,9 +257,10 @@ pub fn run(
     max: usize,
     sampling: &SamplingParams,
     bench: bool,
+    draft: Option<DraftOptions>,
 ) -> Result<(), String> {
     let time = Instant::now();
-    let mut backend = Backend::load(dir, dir.display().to_string(), mem, context)?;
+    let mut backend = Backend::load(dir, dir.display().to_string(), mem, context, draft)?;
     let load_ms = time.elapsed().as_secs_f64() * 1000.;
     let ids = backend.prompt_ids(prompt, chat, &[], effort)?;
     println!("Cold Load: {load_ms:.1} ms\nPrompt Toks: {}", ids.len());
@@ -252,6 +274,13 @@ pub fn run(
     println!("Prefill: {:.1} ms\nDecode: {} tokens ({:.2} tok/s)",
              output.prefill_ms,output.token_ids.len(),output.decode_tok_s);
     if bench {
+        if let Some(draft) = &backend.draft {
+            let stats = &draft.stats;
+            println!(
+                "DFlash2: {} blocks, {} accepted / {} proposed",
+                stats.blocks, stats.accepted, stats.proposed
+            );
+        }
         println!(
             "Output Hash: {:016x}",
             super::fnv1a_tokens(&output.token_ids)
@@ -265,6 +294,34 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires GB10 and the pinned target and Qwen4 DFlash2 checkpoints"]
+    fn speculative_stream_reuses_backend_across_stops_and_output_limits() {
+        let target = std::env::var("BARE_QWEN4_DIR").unwrap();
+        let draft_dir = std::env::var_os("BARE_QWEN4_DFLASH2_DIR").unwrap();
+        let options = DraftOptions::resolve(
+            true, &crate::DrafterChoice::Dflash2(Some(draft_dir.into())), 4,
+        ).unwrap();
+        let mut backend = Backend::load(Path::new(&target), target.clone(), Default::default(), Some(96), options).unwrap();
+        let ids = backend.prompt_ids(" The capital of France is", false, &[], 0.).unwrap();
+        let sampling = SamplingParams::default();
+        let draft = backend.draft.take();
+        let native = backend.generate(&ids, false, 0., 12, &sampling, &mut |_| true).unwrap().0;
+        backend.draft = draft;
+        for limit in [2, 4, 12] {
+            let result = backend.generate(&ids, false, 0., limit, &sampling, &mut |_| true).unwrap().0;
+            assert_eq!(result.token_ids, native.token_ids[..limit.min(native.token_ids.len())]);
+        }
+        let mut emitted = 0;
+        backend.generate(&ids, false, 0., 12, &sampling, &mut |_| {
+            emitted += 1;
+            false
+        }).unwrap();
+        assert_eq!(emitted, 1);
+        let result = backend.generate(&ids, false, 0., 12, &sampling, &mut |_| true).unwrap().0;
+        assert_eq!(result.token_ids, native.token_ids);
+    }
+
     #[test]
     fn holds_partial_utf8_and_cross_token_stop() {
         let stops = vec!["END".into()];

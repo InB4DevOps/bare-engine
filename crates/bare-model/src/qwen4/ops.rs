@@ -1,10 +1,10 @@
-//! Device-resident projections. Prefill batches routed experts across a tile;
-//! decode keeps the single-token path.
+//! Device-resident projections, including shared and routed experts for tiles
+//! of up to 64 tokens.
 use std::collections::HashMap;
 
 use super::weights::{visit_text_tensors, Qwen4Weights};
 use crate::DType;
-use bare_cuda::qwen4_kernels::{ExpertProjection, Qwen4Kernels};
+use bare_cuda::qwen4_kernels::{ExpertProjection, ExpertSchedule, Qwen4Kernels};
 use bare_cuda::{copy_from_device_sync, copy_to_device_sync, CudaStream, DeviceBuffer};
 
 pub(super) fn bf16(x: f32) -> f32 {
@@ -38,8 +38,8 @@ pub(super) fn read_bf16(data: &[u8]) -> Vec<f32> {
 }
 
 pub(super) fn bytes<T: Copy>(values: &[T]) -> &[u8] {
-    // Callers pass initialized numeric primitives or the padding-free
-    // repr(C) ExpertProjection (whose size is checked in bare-cuda).
+    // Callers pass initialized numeric primitives or the padding-free expert
+    // descriptors and slot panels (their C ABI sizes are checked).
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
 }
 
@@ -50,10 +50,14 @@ pub(super) fn download(ptr: u64, size: usize) -> Result<Vec<f32>, String> {
     Ok(dst)
 }
 
+#[path = "verify_head.rs"]
+mod verify_head;
+
 pub(super) struct Ops {
     pub weights: Qwen4Weights,
     _storage: DeviceBuffer,
     offsets: HashMap<String, u64>,
+    pub gdn_weights: HashMap<String, GdnWeights>,
     pub kernels: Qwen4Kernels,
     pub stream: CudaStream,
     pub input: DeviceBuffer,
@@ -106,6 +110,17 @@ impl<'a> ResidualTile<'a> {
         self.ops.hyper_inject(self.tokens, out)
     }
 
+    /// Mix, evaluate all experts, and inject without staging either 2048-wide
+    /// tensor on the host. The last MoE kernel reuses the mixed rows for output.
+    pub fn apply_moe(&mut self, hyper_prefix: &str, prefix: &str) -> Result<(), String> {
+        let ops = self.ops;
+        ops.mix_residuals(hyper_prefix, self.tokens, true)?;
+        let mixed = ops.hyper.attention.as_device_ptr();
+        let logits = ops.moe_shared_device(prefix, self.tokens, mixed)?;
+        ops.routed_device(prefix, mixed, &logits)?;
+        ops.hyper_inject_device(self.tokens)
+    }
+
     pub fn download(&self) -> Result<Vec<f32>, String> {
         self.ops.stream.synchronize().map_err(|e| e.to_string())?;
         download(self.ops.hyper.residuals.as_device_ptr(), self.tokens * 8192)
@@ -118,10 +133,18 @@ impl<'a> ResidualTile<'a> {
     }
 }
 
-pub(super) const PREFILL_TILE: usize = 16;
-pub(super) const GDN_ROW: usize = 8192 + 32 + 32 + 4096;
-const OUTPUT_CAPACITY: usize = 248320; // also holds the vocabulary logits
-const _: () = assert!(PREFILL_TILE * GDN_ROW <= OUTPUT_CAPACITY);
+pub(super) const PREFILL_TILE: usize = 64;
+pub(super) const MAX_VERIFY_ROWS: usize = 16;
+pub(super) const GDN_INPUT: usize = 8192 + 32 + 32;
+
+pub(super) struct GdnWeights {
+    pub conv: Vec<f32>,
+    pub bias: Vec<f32>,
+    pub neg_exp_log: Vec<f32>,
+}
+
+const OUTPUT_CAPACITY: usize = PREFILL_TILE * (GDN_INPUT + 4096);
+const _: () = assert!(OUTPUT_CAPACITY >= 248320 && PREFILL_TILE >= MAX_VERIFY_ROWS);
 #[cfg(test)]
 #[test]
 #[ignore = "requires GB10 and pinned RadixArk weights"]
@@ -142,22 +165,90 @@ fn gdn_tile_projections_match_scalar_rows() {
         })
         .collect();
     let mut expected = Vec::new();
+    let mut expected_z = Vec::new();
     for row in &rows {
-        for proj in ["qkv", "a", "b", "z"] {
+        for proj in ["qkv", "a", "b"] {
             expected.extend(ops.linear(&format!("{p}.in_proj_{proj}"), row).unwrap());
         }
+        expected_z.extend(ops.linear(&format!("{p}.in_proj_z"), row).unwrap());
     }
-    for n in [2, 5, PREFILL_TILE] {
+    for n in [1, 2, 5, 16, 32, 48, 63, PREFILL_TILE] {
         let actual = ops.gdn_projections(p, &rows[..n]).unwrap();
-        assert!(actual == expected[..n * (8192 + 32 + 32 + 4096)]);
+        assert!(bytes(&actual) == bytes(&expected[..n * GDN_INPUT]));
+        let z_ptr = ops.output.as_device_ptr() + (n * GDN_INPUT * 4) as u64;
+        let z = download(z_ptr, n * 4096).unwrap();
+        assert!(bytes(&z) == bytes(&expected_z[..n * 4096]));
     }
 }
 const EXPERTS_PER_TILE: usize = PREFILL_TILE * 8;
+const _: () = assert!(EXPERTS_PER_TILE <= u16::MAX as usize + 1);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ExpertPanel<const WIDTH: usize> {
+    expert: u16,
+    count: u16,
+    slots: [u16; WIDTH],
+}
+const _: () = assert!(size_of::<ExpertPanel<2>>() == 8 && size_of::<ExpertPanel<4>>() == 12);
+
+fn expert_counts(routes: &[u32]) -> [usize; 256] {
+    let mut counts = [0; 256];
+    for route in routes {
+        counts[(route & 255) as usize] += 1;
+    }
+    counts
+}
+
+fn expert_panels<const WIDTH: usize>(
+    routes: &[u32],
+    counts: &[usize; 256],
+) -> Vec<ExpertPanel<WIDTH>> {
+    let mut next = [0; 256];
+    let mut total = 0;
+    for (expert, &count) in counts.iter().enumerate() {
+        next[expert] = total;
+        total += count.div_ceil(WIDTH);
+    }
+    let empty = ExpertPanel { expert: 0, count: 0, slots: [0; WIDTH] };
+    let mut panels = vec![empty; total];
+    for (slot, &route) in routes.iter().enumerate() {
+        let expert = (route & 255) as usize;
+        let panel = &mut panels[next[expert]];
+        panel.expert = expert as u16;
+        panel.slots[panel.count as usize] = slot as u16;
+        panel.count += 1;
+        if panel.count as usize == WIDTH {
+            next[expert] += 1;
+        }
+    }
+    panels
+}
+
+#[cfg(test)]
+#[test]
+fn expert_panels_keep_original_slot_order_with_sparse_tails() {
+    let routes = [2, 1, 2, 2, 0, 1, 2, 2].map(|expert| 0x3e000000 | expert);
+    let counts = expert_counts(&routes);
+    let panels = expert_panels::<4>(&routes, &counts);
+    let jobs: Vec<_> = panels
+        .iter()
+        .map(|p| (p.expert, p.slots[..usize::from(p.count)].to_vec()))
+        .collect();
+    assert_eq!(
+        jobs,
+        [(0, vec![4]), (1, vec![1, 5]), (2, vec![0, 2, 3, 6]), (2, vec![7])]
+    );
+}
+const ROUTED_QUANT_BYTES: usize = EXPERTS_PER_TILE * 2 * 2048 * 4;
 
 struct BatchWorkspace {
+    // Each layer points into the immutable device descriptor table.
+    experts: HashMap<String, u64>,
     silu: DeviceBuffer,
     descriptors: DeviceBuffer,
-    routing_weights: DeviceBuffer,
+    routes: DeviceBuffer,
+    panels: DeviceBuffer,
     tokens: DeviceBuffer,
     quantized: DeviceBuffer,
     gate_up: DeviceBuffer,
@@ -165,15 +256,60 @@ struct BatchWorkspace {
     output: DeviceBuffer,
 }
 
+impl BatchWorkspace {
+    fn schedule(&self, routes: &[u32]) -> Result<ExpertSchedule, String> {
+        // GB10 projection A/B (including plan construction/upload): small
+        // or shallow batches favor an ungrouped packed-pair dot. Four slots
+        // pay off around 2.5 actual slots per panel, including sparse tails.
+        let slots = routes.len();
+        if slots < 5 * 8 {
+            return Ok(ExpertSchedule::Slots);
+        }
+        let counts = expert_counts(routes);
+        let quads: usize = counts.iter().map(|n| n.div_ceil(4)).sum();
+        let ptr = self.panels.as_device_ptr();
+        if slots * 2 >= 5 * quads {
+            let panels = expert_panels::<4>(routes, &counts);
+            copy_to_device_sync(ptr, bytes(&panels)).map_err(|e| e.to_string())?;
+            return Ok(ExpertSchedule::Quads { ptr, count: quads as u32 });
+        }
+        if slots >= 32 * 8 {
+            let pairs: usize = counts.iter().map(|n| n.div_ceil(2)).sum();
+            if slots * 10 >= 19 * pairs {
+                let panels = expert_panels::<2>(routes, &counts);
+                copy_to_device_sync(ptr, bytes(&panels)).map_err(|e| e.to_string())?;
+                return Ok(ExpertSchedule::Pairs { ptr, count: pairs as u32 });
+            }
+        }
+        Ok(ExpertSchedule::Slots)
+    }
+}
+
 impl Ops {
     pub fn new(weights: Qwen4Weights) -> Result<Self, String> {
         let mut offsets = HashMap::new();
+        let mut gdn_weights = HashMap::new();
         let mut total = 0usize;
         visit_text_tensors(|name, dtype, shape| {
-            // Only the hyperconnection kernels need a 1-D device binding.
+            if let Some(prefix) = name.strip_suffix(".in_proj_qkv.weight") {
+                let vector = |suffix: &str| -> Result<Vec<f32>, String> {
+                    let (_, tensor) = weights.archive.get(&format!("{prefix}.{suffix}"))?;
+                    Ok(read_bf16(tensor.data))
+                };
+                gdn_weights.insert(
+                    prefix.to_owned(),
+                    GdnWeights {
+                        conv: vector("conv1d.weight")?,
+                        bias: vector("dt_bias")?,
+                        neg_exp_log: vector("A_log")?.into_iter().map(|x| -x.exp()).collect(),
+                    },
+                );
+            }
             let dense = matches!(dtype, DType::BF16 | DType::U8 | DType::F8E4M3);
             if dense
-                && (shape.len() == 2 || name.ends_with(".hc_norm.weight"))
+                && (shape.len() == 2
+                    || name.ends_with(".hc_norm.weight")
+                    || name.ends_with(".linear_attn.norm.weight"))
                 && !name.contains(".ngram_embedding.")
                 && !name.ends_with(".embed_tokens.weight")
             {
@@ -216,10 +352,11 @@ impl Ops {
         let sigmoid_table = alloc(sigmoids.len() * 4)?;
         copy_to_device_sync(sigmoid_table.as_device_ptr(), bytes(&sigmoids))
             .map_err(|e| e.to_string())?;
-        Ok(Self {
+        let mut ops = Self {
             weights,
             _storage: storage,
             offsets,
+            gdn_weights,
             kernels: Qwen4Kernels::load().map_err(|e| e.to_string())?,
             stream: CudaStream::new().map_err(|e| e.to_string())?,
             input: alloc((8192 + 64) * 4)?,
@@ -235,16 +372,35 @@ impl Ops {
                 sigmoid: sigmoid_table,
             },
             batch: BatchWorkspace {
+                experts: HashMap::new(),
                 silu: silu_table,
-                descriptors: alloc(EXPERTS_PER_TILE * 3 * size_of::<ExpertProjection>())?,
-                routing_weights: alloc(EXPERTS_PER_TILE * 4)?,
+                descriptors: alloc(40 * 256 * 3 * size_of::<ExpertProjection>())?,
+                routes: alloc(EXPERTS_PER_TILE * 4)?,
+                panels: alloc(EXPERTS_PER_TILE * size_of::<ExpertPanel<4>>())?,
                 tokens: alloc(PREFILL_TILE * 2048 * 4)?,
-                quantized: alloc(EXPERTS_PER_TILE * 2 * 2048 * 4)?,
+                quantized: alloc(ROUTED_QUANT_BYTES)?,
                 gate_up: alloc(EXPERTS_PER_TILE * 2 * 512 * 4)?,
                 activated: alloc(EXPERTS_PER_TILE * 512 * 4)?,
                 output: alloc(EXPERTS_PER_TILE * 2048 * 4)?,
             },
-        })
+        };
+        for layer in 0..40 {
+            let prefix = format!("model.language_model.layers.{layer}.mlp");
+            let mut experts = Vec::with_capacity(256);
+            for i in 0..256 {
+                let p = format!("{prefix}.experts.{i}");
+                experts.push([
+                    ops.projection(&format!("{p}.gate_proj"))?,
+                    ops.projection(&format!("{p}.up_proj"))?,
+                    ops.projection(&format!("{p}.down_proj"))?,
+                ]);
+            }
+            let data = bytes(&experts);
+            let ptr = ops.batch.descriptors.as_device_ptr() + (layer * data.len()) as u64;
+            copy_to_device_sync(ptr, data).map_err(|e| e.to_string())?;
+            ops.batch.experts.insert(prefix, ptr);
+        }
+        Ok(ops)
     }
 
     /// Mixed attention/MLP inputs for a whole tile, with the injection gates
@@ -252,6 +408,17 @@ impl Ops {
     /// prefix. Tile rows live in their own buffer; the scalar `input` buffer
     /// only holds one 8192-float row.
     fn hyper_read(&self, prefix: &str, n: usize) -> Result<Vec<Vec<f32>>, String> {
+        self.mix_residuals(prefix, n, true)?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        Ok(download(self.hyper.attention.as_device_ptr(), n * 2048)?
+            .as_chunks::<2048>()
+            .0
+            .iter()
+            .map(|row| row.to_vec())
+            .collect())
+    }
+
+    fn mix_residuals(&self, prefix: &str, n: usize, with_gates: bool) -> Result<(), String> {
         let h = &self.hyper;
         let stream = &self.stream;
         let residuals = h.residuals.as_device_ptr();
@@ -279,16 +446,18 @@ impl Ops {
                 h.mix.as_device_ptr(),
             )
             .map_err(|e| e.to_string())?;
-        self.kernels
-            .hyper_gates(
-                stream,
-                n as u32,
-                norm,
-                weight("block_inject_weight.weight"),
-                h.sigmoid.as_device_ptr(),
-                h.gates.as_device_ptr(),
-            )
-            .map_err(|e| e.to_string())?;
+        if with_gates {
+            self.kernels
+                .hyper_gates(
+                    stream,
+                    n as u32,
+                    norm,
+                    weight("block_inject_weight.weight"),
+                    h.sigmoid.as_device_ptr(),
+                    h.gates.as_device_ptr(),
+                )
+                .map_err(|e| e.to_string())?;
+        }
         self.kernels
             .hyper_attention(
                 stream,
@@ -298,13 +467,7 @@ impl Ops {
                 h.sigmoid.as_device_ptr(),
                 h.attention.as_device_ptr(),
             )
-            .map_err(|e| e.to_string())?;
-        stream.synchronize().map_err(|e| e.to_string())?;
-        let mut mixed = Vec::with_capacity(n);
-        for row in download(h.attention.as_device_ptr(), n * 2048)?.as_chunks::<2048>().0 {
-            mixed.push(row.to_vec());
-        }
-        Ok(mixed)
+            .map_err(|e| e.to_string())
     }
 
     /// Applies the gates captured by the preceding [`Self::hyper_read`] of the
@@ -313,9 +476,13 @@ impl Ops {
         if out.len() != n * 2048 {
             return Err("invalid hyper injection".into());
         }
-        let h = &self.hyper;
-        copy_to_device_sync(h.attention.as_device_ptr(), bytes(out))
+        copy_to_device_sync(self.hyper.attention.as_device_ptr(), bytes(out))
             .map_err(|e| e.to_string())?;
+        self.hyper_inject_device(n)
+    }
+
+    fn hyper_inject_device(&self, n: usize) -> Result<(), String> {
+        let h = &self.hyper;
         self.kernels
             .hyper_inject(
                 &self.stream,
@@ -328,7 +495,7 @@ impl Ops {
             .map_err(|e| e.to_string())
     }
 
-    pub fn projection(&self, prefix: &str) -> Result<ExpertProjection, String> {
+    fn projection(&self, prefix: &str) -> Result<ExpertProjection, String> {
         Ok(ExpertProjection {
             weight: self.offsets[&format!("{prefix}.weight")],
             scales: self.offsets[&format!("{prefix}.weight_scale")],
@@ -343,57 +510,191 @@ impl Ops {
         }
         let src = self.batch.tokens.as_device_ptr();
         let dst = self.output.as_device_ptr();
-        let input: Vec<f32> = rows.iter().flatten().copied().collect();
-        copy_to_device_sync(src, bytes(&input)).map_err(|e| e.to_string())?;
+        let packed;
+        let input = if let [row] = rows {
+            row.as_slice()
+        } else {
+            packed = rows.concat();
+            &packed
+        };
+        copy_to_device_sync(src, bytes(input)).map_err(|e| e.to_string())?;
         let weights = ["qkv", "a", "b", "z"]
             .map(|name| self.offsets[&format!("{prefix}.in_proj_{name}.weight")]);
         self.kernels
             .gdn_projections(&self.stream, rows.len() as u32, src, weights, dst)
             .map_err(|e| e.to_string())?;
         self.stream.synchronize().map_err(|e| e.to_string())?;
-        download(dst, rows.len() * GDN_ROW)
+        download(dst, rows.len() * GDN_INPUT)
+    }
+
+    // The preceding gdn_projections leaves the z plane immediately after the
+    // host-visible projection rows. Overwrite just those rows with prepared
+    // inputs. The recurrent heads fit the otherwise idle routed activations
+    // (8 * 512 floats per token). All three kernels run on the same stream.
+    pub fn gdn_finish_tile(
+        &self,
+        prefix: &str,
+        x: &[f32],
+        state: u64,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let n = x.len() / GDN_INPUT;
+        if !(1..=PREFILL_TILE).contains(&n) || !x.len().is_multiple_of(GDN_INPUT) {
+            return Err("invalid GDN recurrent input tile".into());
+        }
+        let src = self.output.as_device_ptr();
+        let data = bytes(x);
+        copy_to_device_sync(src, data).map_err(|e| e.to_string())?;
+        let z = src + data.len() as u64;
+        let y = self.batch.activated.as_device_ptr();
+        self.kernels
+            .recurrent_tile(&self.stream, n as u32, src, state, y)
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .gdn_gate(
+                &self.stream,
+                n as u32,
+                y,
+                z,
+                self.offsets[&format!("{prefix}.norm.weight")],
+                self.hyper.sigmoid.as_device_ptr(),
+            )
+            .map_err(|e| e.to_string())?;
+        let weight = self.offsets[&format!("{prefix}.out_proj.weight")];
+        self.kernels
+            .gdn_out_proj(&self.stream, n as u32, y, weight, src)
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        Ok(download(src, n * 2048)?
+            .as_chunks::<2048>()
+            .0
+            .iter()
+            .map(|row| row.to_vec())
+            .collect())
+    }
+
+    /// Upload the tile once. Leave the token rows and the gated shared output
+    /// resident for `routed_batch`, and return just the router logits to the CPU.
+    pub fn moe_shared(
+        &self,
+        prefix: &str,
+        rows: &[impl AsRef<[f32]>],
+    ) -> Result<Vec<f32>, String> {
+        let n = rows.len();
+        if !(1..=PREFILL_TILE).contains(&n) || rows.iter().any(|r| r.as_ref().len() != 2048) {
+            return Err("invalid Qwen4 MoE tile".into());
+        }
+        let input: Vec<f32>;
+        let flat = if n == 1 {
+            rows[0].as_ref()
+        } else {
+            input = rows
+                .iter()
+                .flat_map(|r| r.as_ref().iter().copied())
+                .collect();
+            &input
+        };
+        let tokens = self.batch.tokens.as_device_ptr();
+        copy_to_device_sync(tokens, bytes(flat)).map_err(|e| e.to_string())?;
+        self.moe_shared_device(prefix, n, tokens)
+    }
+
+    fn moe_shared_device(&self, prefix: &str, n: usize, tokens: u64) -> Result<Vec<f32>, String> {
+        let b = &self.batch;
+        let weights = [
+            "shared_expert.gate_proj",
+            "shared_expert.up_proj",
+            "shared_expert.down_proj",
+            "gate",
+            "shared_expert_gate",
+        ].map(|p| self.offsets[&format!("{prefix}.{p}.weight")]);
+        // Reuse routed scratch before the host selects any experts. Only the
+        // shared output in `self.output` must survive the routed projections.
+        let logits = b.quantized.as_device_ptr();
+        self.kernels
+            .moe_shared(
+                &self.stream,
+                n as u32,
+                tokens,
+                weights,
+                self.hyper.sigmoid.as_device_ptr(),
+                b.silu.as_device_ptr(),
+                b.gate_up.as_device_ptr(),
+                b.activated.as_device_ptr(),
+                logits,
+                self.output.as_device_ptr(),
+            )
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        let mut bits = vec![0u8; n * 256 * 2];
+        copy_from_device_sync(&mut bits, logits).map_err(|e| e.to_string())?;
+        Ok(read_bf16(&bits))
     }
 
     pub fn routed_batch(
         &self,
-        rows: &[Vec<f32>],
-        projections: &[ExpertProjection],
-        weights: &[f32],
+        prefix: &str,
+        logits: &[f32],
     ) -> Result<Vec<f32>, String> {
-        if !(1..=PREFILL_TILE).contains(&rows.len())
-            || rows.iter().any(|r| r.len() != 2048)
-            || projections.len() != rows.len() * 8 * 3
-            || weights.len() != rows.len() * 8
-        {
+        let tokens = self.batch.tokens.as_device_ptr();
+        self.routed_device(prefix, tokens, logits)?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        download(tokens, logits.len() / 256 * 2048)
+    }
+
+    fn routed_device(&self, prefix: &str, tokens: u64, logits: &[f32]) -> Result<(), String> {
+        let (rows, tail) = logits.as_chunks::<256>();
+        let n = rows.len();
+        if !(1..=PREFILL_TILE).contains(&n) || !tail.is_empty() {
             return Err("invalid Qwen4 routed projection tile".into());
         }
         let b = &self.batch;
-        let input: Vec<f32> = rows.iter().flatten().copied().collect();
-        copy_to_device_sync(b.tokens.as_device_ptr(), bytes(&input)).map_err(|e| e.to_string())?;
-        copy_to_device_sync(b.descriptors.as_device_ptr(), bytes(projections))
+        // Every routing weight is BF16-rounded, so its low half is free for
+        // the expert ID. The device reads descriptors directly from this layer.
+        let routes: Vec<_> = rows.iter().flat_map(super::layers::route)
+            .map(|(i, weight)| weight.to_bits() | i as u32).collect();
+        copy_to_device_sync(b.routes.as_device_ptr(), bytes(&routes))
             .map_err(|e| e.to_string())?;
-        copy_to_device_sync(b.routing_weights.as_device_ptr(), bytes(weights))
-            .map_err(|e| e.to_string())?;
+        let schedule = b.schedule(&routes)?;
         self.kernels
             .routed_batch(
                 &self.stream,
-                rows.len() as u32,
-                b.descriptors.as_device_ptr(),
-                b.tokens.as_device_ptr(),
+                n as u32,
+                b.experts[prefix],
+                tokens,
                 b.quantized.as_device_ptr(),
                 b.gate_up.as_device_ptr(),
                 b.silu.as_device_ptr(),
                 b.activated.as_device_ptr(),
                 b.output.as_device_ptr(),
-                b.routing_weights.as_device_ptr(),
+                b.routes.as_device_ptr(),
+                self.output.as_device_ptr(),
+                schedule,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn ple_projections(&self, prefix: &str, rows: &[f32]) -> Result<Vec<f32>, String> {
+        let n = rows.len() / 2048;
+        if !(1..=PREFILL_TILE).contains(&n) || rows.len() != n * 2048 {
+            return Err("invalid PLE input tile".into());
+        }
+        let input = self.batch.tokens.as_device_ptr();
+        let output = self.output.as_device_ptr();
+        copy_to_device_sync(input, bytes(rows)).map_err(|e| e.to_string())?;
+        self.kernels.ple_projections(
+            &self.stream, n as u32, input, self.weight_ptr(&format!("{prefix}.key_proj.weight")),
+            self.weight_ptr(&format!("{prefix}.value_proj.weight")), output,
+        ).map_err(|e| e.to_string())?;
         self.stream.synchronize().map_err(|e| e.to_string())?;
-        download(b.tokens.as_device_ptr(), rows.len() * 2048)
+        download(output, n * 10240)
     }
 
     pub fn vector(&self, name: &str) -> Result<Vec<f32>, String> {
         Ok(read_bf16(self.weights.archive.get(name)?.1.data))
+    }
+
+    pub fn weight_ptr(&self, name: &str) -> u64 {
+        self.offsets[name]
     }
 
     pub fn scalar(&self, name: &str) -> Result<f32, String> {

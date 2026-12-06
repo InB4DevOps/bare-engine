@@ -370,6 +370,7 @@ impl InferenceBackend for QwenBackend {
             finish_reason: finish_reason.to_string(),
             ttft_ms,
             decode_tok_s: Some(gen.decode_tok_s),
+            prefill_ms: None,
             accept_rate_pct: None,
             mean_k: None,
             prefix_cache_hit: Some(reuse > 0),

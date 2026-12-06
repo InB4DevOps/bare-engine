@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
+#include <math_constants.h>
 
 static __device__ float rounded(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 static __device__ float fp4(unsigned char v) {
@@ -27,19 +28,25 @@ extern "C" __global__ void q4_dense(int rows, int cols, const float *x,
     if (!lane) out[row] = rounded(sum);
 }
 
+static __device__ const __nv_bfloat16 *gdn_weight_row(int row,
+        const __nv_bfloat16 *qkv, const __nv_bfloat16 *a,
+        const __nv_bfloat16 *b, const __nv_bfloat16 *z) {
+    constexpr int width = 2048;
+    if (row < 8192) return qkv + row * width;
+    if (row < 8224) return a + (row - 8192) * width;
+    if (row < 8256) return b + (row - 8224) * width;
+    return z + (row - 8256) * width;
+}
+
 // One warp computes the same projection row for up to four prompt tokens.
 // Each lane uses q4_dense's FMA order; only the weight load is shared.
 extern "C" __global__ void q4_gdn_projections(int tokens, const float *x,
         const __nv_bfloat16 *qkv, const __nv_bfloat16 *a, const __nv_bfloat16 *b,
         const __nv_bfloat16 *z, float *out) {
-    constexpr int width = 2048, stride = 8192 + 32 + 32 + 4096;
+    constexpr int width = 2048, prepared = 8192 + 32 + 32;
     int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
     int first_token = blockIdx.y * 4;
-    const __nv_bfloat16 *w;
-    if (row < 8192) w = qkv + row * width;
-    else if (row < 8224) w = a + (row - 8192) * width;
-    else if (row < 8256) w = b + (row - 8224) * width;
-    else w = z + (row - 8256) * width;
+    const __nv_bfloat16 *w = gdn_weight_row(row, qkv, a, b, z);
     float sums[4] = {};
     for (int i = lane; i < width; i += 32) {
         float weight = __bfloat162float(w[i]);
@@ -53,9 +60,85 @@ extern "C" __global__ void q4_gdn_projections(int tokens, const float *x,
     for (int t = 0; t < 4; ++t) {
         if (first_token + t < tokens) {
             float sum = warp_sum(sums[t]);
-            if (!lane) out[(first_token+t)*stride+row] = rounded(sum);
+            if (!lane) {
+                // Only [qkv, a, b] goes to the host. Retain the contiguous z
+                // rows at the end of the buffer until the norm/gate kernel.
+                int token = first_token + t;
+                int dst = row < prepared ? token * prepared + row
+                    : tokens * prepared + token * 4096 + row - prepared;
+                out[dst] = rounded(sum);
+            }
         }
     }
+}
+
+// Compute adjacent output channels per warp. Each element of an FMA
+// pair belongs to a different token; its K stride, FMA chain, warp sum and
+// BF16 rounding match the single-token projection.
+template<int width, int panel, int channels = 4>
+static __device__ __forceinline__ void dense_panel(const float *x,
+        const __nv_bfloat16 *weights, float *dst, int stride) {
+    int first_token = blockIdx.y * panel;
+    int lane = threadIdx.x % 32;
+    float2 sums[channels][panel / 2] = {};
+    for (int i = lane; i < width; i += 32) {
+        float2 w[channels];
+        #pragma unroll
+        for (int r = 0; r < channels; ++r) {
+            float value = __bfloat162float(weights[r * width + i]);
+            w[r] = make_float2(value, value);
+        }
+        #pragma unroll
+        for (int t = 0; t < panel; t += 2) {
+            const float *input = x + (first_token + t) * width + i;
+            float2 pair = make_float2(input[0], input[width]);
+            #pragma unroll
+            for (int r = 0; r < channels; ++r)
+                sums[r][t / 2] = __ffma2_rn(w[r], pair, sums[r][t / 2]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < channels; ++r) {
+        #pragma unroll
+        for (int t = 0; t < panel; t += 2) {
+            float even = warp_sum(sums[r][t / 2].x);
+            float odd = warp_sum(sums[r][t / 2].y);
+            if (!lane) {
+                dst[(first_token + t) * stride + r] = rounded(even);
+                dst[(first_token + t + 1) * stride + r] = rounded(odd);
+            }
+        }
+    }
+}
+
+template<int panel>
+static __device__ __forceinline__ void gdn_projection_panel(int tokens, const float *x,
+        const __nv_bfloat16 *qkv, const __nv_bfloat16 *a, const __nv_bfloat16 *b,
+        const __nv_bfloat16 *z, float *out) {
+    constexpr int prepared = 8192 + 32 + 32;
+    int row = (blockIdx.x * 4 + threadIdx.x / 32) * 4;
+    // The four-channel panel cannot cross any projection boundary.
+    const __nv_bfloat16 *weights = gdn_weight_row(row, qkv, a, b, z);
+    float *dst = row < prepared ? out + row : out + tokens * prepared + row - prepared;
+    dense_panel<2048,panel>(x, weights, dst, row < prepared ? prepared : 4096);
+}
+
+extern "C" __global__ void q4_gdn_projections16(int tokens, const float *x,
+        const __nv_bfloat16 *qkv, const __nv_bfloat16 *a, const __nv_bfloat16 *b,
+        const __nv_bfloat16 *z, float *out) {
+    gdn_projection_panel<16>(tokens, x, qkv, a, b, z, out);
+}
+
+extern "C" __global__ void q4_gdn_projections32(int tokens, const float *x,
+        const __nv_bfloat16 *qkv, const __nv_bfloat16 *a, const __nv_bfloat16 *b,
+        const __nv_bfloat16 *z, float *out) {
+    gdn_projection_panel<32>(tokens, x, qkv, a, b, z, out);
+}
+
+extern "C" __global__ void q4_attention_out_proj8(const float *x,
+        const __nv_bfloat16 *weight, float *out) {
+    int row = (blockIdx.x * 4 + threadIdx.x / 32) * 4;
+    dense_panel<4096,8>(x, weight + row * 4096, out + row, 2048);
 }
 
 // The tile keeps normalization, mixing, gating and injection on the stream.
@@ -105,21 +188,80 @@ static __device__ void hyper_dot4(int count, const float *x,
         if (t < count) sums[t] = rounded(warp_sum(sums[t]));
 }
 
+static __device__ float hyper_down_silu(float projection, const float *silu) {
+    float scaled = projection * 0.25f;
+    // Scaling can leave the BF16 grid only in the subnormal range.
+    // There expf(-scaled) rounds to 1, so scalar SiLU is scaled/2.
+    unsigned bits = __float_as_uint(scaled);
+    return rounded((bits & 0xffff) ? scaled * 0.5f : silu[bits >> 16]);
+}
+
+extern "C" __global__ void q4_hyper_down_one(const float *x,
+        const __nv_bfloat16 *w, const float *silu, float *out) {
+    int row = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    float sum = 0;
+    #pragma unroll 32
+    for (int i = lane; i < 4 * H; i += 32)
+        sum = fmaf(__bfloat162float(w[row * 4 * H + i]), x[i], sum);
+    float projection = rounded(warp_sum(sum));
+    if (!lane) out[row] = hyper_down_silu(projection, silu);
+}
+
 extern "C" __global__ void q4_hyper_down(int tokens, const float *x,
         const __nv_bfloat16 *w, const float *silu, float *out) {
     int first = blockIdx.y * 4, row = blockIdx.x * 8 + threadIdx.x / 32;
     float sums[4] = {};
     hyper_dot4<4*H>(tokens - first, x + first * 4 * H, w + row * 4 * H, sums);
     for (int t = 0; t < 4 && first + t < tokens; ++t) {
-        float scaled = sums[t] * 0.25f;
-        if (threadIdx.x % 32 == 0) {
-            // Scaling can leave the BF16 grid only in the subnormal range.
-            // There expf(-scaled) rounds to 1, so scalar SiLU is scaled/2.
-            unsigned bits = __float_as_uint(scaled);
-            float value = (bits & 0xffff) ? scaled * 0.5f : silu[bits >> 16];
-            out[(first + t) * 256 + row] = rounded(value);
-        }
+        if (threadIdx.x % 32 == 0)
+            out[(first + t) * 256 + row] = hyper_down_silu(sums[t], silu);
     }
+}
+
+// Verify at most four rows before inspecting predictions. Every logit uses the
+// same FP32 lane-strided FMA/shuffle and BF16 boundary as q4_dense.
+static constexpr int q4_vocab = 248320;
+extern "C" __global__ void q4_verify_head(int tokens, const float *x,
+        const __nv_bfloat16 *w, __nv_bfloat16 *logits) {
+    int row = blockIdx.x * 8 + threadIdx.x / 32;
+    float sums[4] = {};
+    hyper_dot4<H>(tokens, x, w + row * H, sums);
+    if (threadIdx.x % 32 == 0)
+        for (int t = 0; t < tokens; ++t)
+            logits[t * q4_vocab + row] = __float2bfloat16_rn(sums[t]);
+}
+
+extern "C" __global__ void q4_verify_ids(const __nv_bfloat16 *logits, unsigned *ids) {
+    int t = blockIdx.x, lane = threadIdx.x;
+    logits += t * q4_vocab;
+    __shared__ float maxima[256];
+    __shared__ unsigned indices[256];
+    bool invalid = false;
+    unsigned best = lane;
+    float high = -CUDART_INF_F;
+    for (int i = lane; i < q4_vocab; i += 256) {
+        float score = __bfloat162float(logits[i]);
+        invalid |= !isfinite(score);
+        if (score > high) { high = score; best = i; }
+    }
+    maxima[lane] = high;
+    indices[lane] = best;
+    if (__syncthreads_or(invalid)) {
+        if (!lane) ids[t] = ~0u;
+        return;
+    }
+    for (int stride = 128; stride; stride /= 2) {
+        if (lane < stride) {
+            float other = maxima[lane + stride];
+            unsigned index = indices[lane + stride];
+            if (other > maxima[lane] || (other == maxima[lane] && index < indices[lane])) {
+                maxima[lane] = other;
+                indices[lane] = index;
+            }
+        }
+        __syncthreads();
+    }
+    if (!lane) ids[t] = indices[0];
 }
 
 extern "C" __global__ void q4_hyper_mix(int tokens, const float *low,
@@ -209,31 +351,130 @@ extern "C" __global__ void q4_expert(int rows, int cols, const float *x, const u
     expert_dot(rows, cols, x, w, scales, global_scale, out);
 }
 
-// Three descriptors per selected expert, in gate, up, down order. A prefill
-// tile carries eight selected experts per token; projections retain separate
-// activation scales even where gate and up consume the same token vector.
+// The layer's immutable descriptors are in expert-major, gate/up/down order.
 struct Projection {
     const unsigned char *weight, *scales;
     float input_scale, weight_scale;
 };
 static_assert(sizeof(Projection) == 24);
 
-extern "C" __global__ void q4_batch_quantize(int down, const Projection *projections,
+// Four tokens share each dense weight row; hyper_dot4 preserves q4_dense's
+// per-lane FMA chain, warp reduction and BF16 rounding.
+extern "C" __global__ void q4_moe_inputs(int tokens, const float *x,
+        const __nv_bfloat16 *gate, const __nv_bfloat16 *up,
+        const __nv_bfloat16 *router, const __nv_bfloat16 *shared_gate,
+        const float *sigmoid, float *gate_up, unsigned short *logits, float *gates) {
+    int row = blockIdx.x * 8 + threadIdx.x / 32, first = blockIdx.y * 4;
+    if (row > 1280) return;
+    const __nv_bfloat16 *w;
+    if (row < 512) w = gate + row * H;
+    else if (row < 1024) w = up + (row - 512) * H;
+    else if (row < 1280) w = router + (row - 1024) * H;
+    else w = shared_gate;
+    float sums[4] = {};
+    hyper_dot4<H>(tokens - first, x + first * H, w, sums);
+    if (threadIdx.x % 32 == 0) {
+        for (int t = 0; t < 4 && first + t < tokens; ++t) {
+            int token = first + t;
+            if (row < 1024) gate_up[token * 1024 + row] = sums[t];
+            else if (row < 1280) logits[token * 256 + row - 1024] = __float_as_uint(sums[t]) >> 16;
+            else gates[token] = rounded(sigmoid[__float_as_uint(sums[t]) >> 16]);
+        }
+    }
+}
+
+extern "C" __global__ void q4_moe_shared_down(int tokens, const float *activated,
+        const __nv_bfloat16 *w, const float *gates, float *shared) {
+    int row = blockIdx.x * 8 + threadIdx.x / 32, first = blockIdx.y * 4;
+    float sums[4] = {};
+    hyper_dot4<512>(tokens - first, activated + first * 512, w + row * 512, sums);
+    if (threadIdx.x % 32 == 0)
+        for (int t = 0; t < 4 && first + t < tokens; ++t)
+            shared[(first + t) * H + row] = rounded(gates[first + t] * sums[t]);
+}
+
+// A route packs the BF16 weight in the high half and the expert ID in the low half.
+static __device__ int projection_index(int down, int job, const unsigned *routes) {
+    int expert = routes[down ? job : job / 2] & 0xffff;
+    return 3 * expert + (down ? 2 : job % 2);
+}
+
+extern "C" __global__ void q4_batch_quantize(int down, const Projection *projections, const unsigned *routes,
                                               const float *x, float *out) {
     int job = blockIdx.y;
     int cols = down ? 512 : 2048;
-    int index = down ? 3*job + 2 : 3*(job/2) + job%2;
+    int index = projection_index(down, job, routes);
     int src = down ? job : job/16;
     quantize_row(cols, x + src*cols, projections[index].input_scale, out + job*cols);
 }
 
-extern "C" __global__ void q4_batch_expert(int down, const Projection *projections,
+template<int width>
+struct ExpertPanel {
+    unsigned short expert, count, slots[width];
+};
+static_assert(sizeof(ExpertPanel<2>) == 8 && sizeof(ExpertPanel<4>) == 12);
+
+// Each lane owns the same sequence of pairs as expert_dot, but unpacks the
+// weights and scale once for several independent slots. Keep the high-nibble
+// product rounded before the low-nibble FMA, as in the scalar GB10 kernel.
+template<int width, int cols, int rows, bool down>
+static __device__ void expert_panel_dot(const Projection *projections,
+        const ExpertPanel<width> &panel, const float *x, float *out) {
+    int proj = down ? 2 : blockIdx.z;
+    Projection p = projections[3 * panel.expert + proj];
+    int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    int jobs[width];
+    float sums[width] = {};
+    #pragma unroll
+    for (int t = 0; t < width; ++t)
+        jobs[t] = down ? panel.slots[t] : panel.slots[t] * 2 + proj;
+    const unsigned char *weights = p.weight + row * (cols / 2);
+    const unsigned char *scales = p.scales + row * (cols / 16);
+    int count = panel.count;
+    #pragma unroll 2
+    for (int i = lane; i < cols / 2; i += 32) {
+        float2 w = __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2(weights[i], __NV_E2M1)));
+        float s = fp8(scales[i / 8]);
+        #pragma unroll
+        for (int t = 0; t < width; ++t) {
+            if (t < count) {
+                float2 a = reinterpret_cast<const float2 *>(x + jobs[t] * cols)[i];
+                sums[t] = fmaf(s, fmaf(a.x, w.x, __fmul_rn(a.y, w.y)), sums[t]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < width; ++t) {
+        if (t < count) {
+            float sum = warp_sum(sums[t]);
+            if (!lane) out[jobs[t] * rows + row] = rounded(sum * p.weight_scale);
+        }
+    }
+}
+
+template<int width>
+static __device__ void batch_expert(int down, const Projection *p,
+        const ExpertPanel<width> &panel, const float *x, float *out) {
+    if (down) expert_panel_dot<width, 512, 2048, true>(p, panel, x, out);
+    else expert_panel_dot<width, 2048, 512, false>(p, panel, x, out);
+}
+
+extern "C" __global__ void q4_batch_expert(int down, const Projection *p, const unsigned *routes,
                                             const float *x, float *out) {
-    int job = blockIdx.y;
-    int rows = down ? 2048 : 512, cols = down ? 512 : 2048;
-    int index = down ? 3*job + 2 : 3*(job/2) + job%2;
-    Projection p = projections[index];
-    expert_dot(rows, cols, x + job*cols, p.weight, p.scales, p.weight_scale, out + job*rows);
+    int slot = blockIdx.y;
+    ExpertPanel<1> panel = {static_cast<unsigned short>(routes[slot]), 1,
+                            {static_cast<unsigned short>(slot)}};
+    batch_expert(down, p, panel, x, out);
+}
+
+extern "C" __global__ void q4_batch_expert2(int down, const Projection *p,
+        const ExpertPanel<2> *panels, const float *x, float *out) {
+    batch_expert(down, p, panels[blockIdx.y], x, out);
+}
+
+extern "C" __global__ void q4_batch_expert4(int down, const Projection *p,
+        const ExpertPanel<4> *panels, const float *x, float *out) {
+    batch_expert(down, p, panels[blockIdx.y], x, out);
 }
 
 extern "C" __global__ void q4_batch_swiglu(const float *gate_up, const float *silu, float *activated) {
@@ -242,13 +483,16 @@ extern "C" __global__ void q4_batch_swiglu(const float *gate_up, const float *si
     activated[job*512+d] = rounded(silu[__float_as_uint(g) >> 16] * u);
 }
 
-extern "C" __global__ void q4_batch_reduce(const float *experts, const float *weights, float *out) {
+extern "C" __global__ void q4_batch_reduce(const float *experts, const unsigned *routes,
+                                            const float *shared, float *out) {
     int token = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
     float sum = 0;
     // Keep both roundings and the scalar router's slot order.
-    for (int i = token * 8; i < (token + 1) * 8; ++i)
-        sum = __fadd_rn(sum, __fmul_rn(weights[i], experts[i*2048+d]));
-    out[token*2048+d] = sum;
+    for (int i = token * 8; i < (token + 1) * 8; ++i) {
+        float weight = __uint_as_float(routes[i] & 0xffff0000);
+        sum = __fadd_rn(sum, __fmul_rn(weight, experts[i*2048+d]));
+    }
+    out[token*2048+d] = rounded(rounded(sum) + shared[token*2048+d]);
 }
 
 // Each warp maintains one value channel of a 128-wide Gated DeltaNet state.
@@ -276,21 +520,298 @@ extern "C" __global__ void q4_recurrent(const float *x, float *state, float *out
     if (!lane) out[channel] = rounded(result);
 }
 
-// The caller passes only selected causal positions, including any incomplete
-// trailing group. Width 256, two KV heads shared by 16 query heads.
-extern "C" __global__ void q4_scores(int n, const int *ids, const float *q,
-                                      const __nv_bfloat16 *keys, float *scores) {
+// A warp owns the same state row as in q4_recurrent for the whole tile.
+// Each lane's four FP32 values stay in registers between causal positions.
+extern "C" __global__ void q4_recurrent_tile(int tokens, const float *x,
+                                              float *state, float *out) {
+    int channel = blockIdx.x * 8 + threadIdx.x / 32;
+    int lane = threadIdx.x % 32, head = channel / 128, key_head = head / 2;
+    float *row = state + channel * 128;
+    float values[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) values[j] = row[j * 32 + lane];
+    for (int t = 0; t < tokens; ++t) {
+        const float *input = x + t * (8192 + 64);
+        const float *q = input + 128 * key_head, *k = q + 2048;
+        float projected = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            values[j] *= input[8192 + head];
+            projected = fmaf(values[j], k[32 * j + lane], projected);
+        }
+        float previous = __shfl_sync(0xffffffff, warp_sum(projected), 0);
+        float delta = (input[4096 + channel] - previous) * input[8192 + 32 + head];
+        float result = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int d = 32 * j + lane;
+            values[j] = fmaf(k[d], delta, values[j]);
+            result = fmaf(values[j], q[d], result);
+        }
+        result = warp_sum(result);
+        if (!lane) out[t * 4096 + channel] = rounded(result);
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) row[j * 32 + lane] = values[j];
+}
+
+// One block normalizes a complete value head. The 128 separately rounded
+// squares must be folded in index order (not a tree), just like ops::norm.
+extern "C" __global__ void q4_gdn_gate(float *y, const float *z,
+                                        const __nv_bfloat16 *w, const float *sigmoid) {
+    __shared__ float squares[128], inv;
+    int d = threadIdx.x, i = blockIdx.x * 128 + d;
+    float v = y[i];
+    squares[d] = __fmul_rn(v, v);
+    __syncthreads();
+    if (!d) {
+        float sum = -0.f;
+        for (int j = 0; j < 128; ++j) sum = __fadd_rn(sum, squares[j]);
+        inv = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn(1e-6f, __fmul_rn(sum, 1.f / 128))));
+    }
+    __syncthreads();
+    // Include the +0 weight offset, even for -0 weights. Round to BF16
+    // before applying the host-computed sigmoid of the BF16 z projection.
+    float weight = __fadd_rn(0.f, __bfloat162float(w[d]));
+    float normalized = rounded(__fmul_rn(__fmul_rn(v, inv), weight));
+    y[i] = rounded(__fmul_rn(normalized, sigmoid[__float_as_uint(z[i]) >> 16]));
+}
+
+extern "C" __global__ void q4_gdn_out_proj(int tokens, const float *x,
+                                            const __nv_bfloat16 *w, float *out) {
+    int first = blockIdx.y * 4, row = blockIdx.x * 8 + threadIdx.x / 32;
+    float sums[4] = {};
+    hyper_dot4<4096>(tokens - first, x + first * 4096, w + row * 4096, sums);
+    if (threadIdx.x % 32 == 0)
+        for (int t = 0; t < 4 && first + t < tokens; ++t)
+            out[(first + t) * 2048 + row] = sums[t];
+}
+
+static __device__ const __nv_bfloat16 *qsa_weight_row(int row,
+        const __nv_bfloat16 *q, const __nv_bfloat16 *k, const __nv_bfloat16 *v,
+        const __nv_bfloat16 *index) {
+    if (row < 8192) return q + row * H;
+    if (row < 8704) return k + (row - 8192) * H;
+    if (row < 9216) return v + (row - 8704) * H;
+    return index + (row - 9216) * H;
+}
+
+extern "C" __global__ void q4_qsa_projections(int tokens, const float *x,
+        const __nv_bfloat16 *q, const __nv_bfloat16 *k, const __nv_bfloat16 *v,
+        const __nv_bfloat16 *index, float *out) {
+    constexpr int stride = 8192 + 512 + 512 + 640;
+    int row = blockIdx.x * 8 + threadIdx.x / 32, first = blockIdx.y * 4;
+    const __nv_bfloat16 *w = qsa_weight_row(row, q, k, v, index);
+    float sums[4] = {};
+    hyper_dot4<H>(tokens - first, x + first * H, w, sums);
+    if (threadIdx.x % 32 == 0)
+        for (int t = 0; t < 4 && first + t < tokens; ++t)
+            out[(first + t) * stride + row] = sums[t];
+}
+
+extern "C" __global__ void q4_qsa_projections_packed(int panel, const float *x,
+        const __nv_bfloat16 *q, const __nv_bfloat16 *k, const __nv_bfloat16 *v,
+        const __nv_bfloat16 *index, float *out) {
+    constexpr int stride = 8192 + 512 + 512 + 640;
+    int row = (blockIdx.x * 4 + threadIdx.x / 32) * (panel == 32 ? 2 : 4);
+    const __nv_bfloat16 *w = qsa_weight_row(row, q, k, v, index);
+    if (panel == 32) dense_panel<H,32,2>(x, w, out + row, stride);
+    else if (panel == 16) dense_panel<H,16>(x, w, out + row, stride);
+    else dense_panel<H,8>(x, w, out + row, stride);
+}
+
+extern "C" __global__ void q4_ple_projections(int tokens, const float *x,
+        const __nv_bfloat16 *key, const __nv_bfloat16 *value, float *out) {
+    constexpr int stride = 5 * H;
+    int row = blockIdx.x * 8 + threadIdx.x / 32, first = blockIdx.y * 4;
+    const __nv_bfloat16 *w = row < 4 * H ? key + row * H : value + (row - 4 * H) * H;
+    float sums[4] = {};
+    hyper_dot4<H>(tokens - first, x + first * H, w, sums);
+    if (threadIdx.x % 32 == 0)
+        for (int t = 0; t < 4 && first + t < tokens; ++t)
+            out[(first + t) * stride + row] = sums[t];
+}
+
+// The indexer is *not* an attention dot product: ad49b2f sums separately
+// rounded products serially, applies ReLU per head, then sums heads in order.
+extern "C" __global__ void q4_qsa_scores(int groups, int tail, const float *q,
+        const unsigned short *keys, float *scores) {
+    int token = blockIdx.y;
+    scores += token * (groups + (tail + gridDim.y - 1) / 4);
+    groups += (tail + token) / 4;
+    q += token * 512;
+    __shared__ float tile[8][129]; // pad to avoid bank conflicts across groups
+    __shared__ float heads[8][4];
+    int t = threadIdx.x, first = blockIdx.x * 8;
+    for (int i = t; i < 8 * 128; i += blockDim.x) {
+        if (first + i / 128 < groups)
+            tile[i / 128][i % 128] = __uint_as_float((unsigned)keys[first * 128 + i] << 16);
+    }
+    __syncthreads();
+    if (t >= 32) return;
+    int g = t / 4, h = t % 4;
+    if (first + g < groups) {
+        float dot = -0.f;
+        for (int d = 0; d < 128; ++d)
+            dot = __fadd_rn(dot, __fmul_rn(q[h * 128 + d], tile[g][d]));
+        heads[g][h] = fmaxf(dot, 0.f);
+    }
+    __syncwarp();
+    if (h == 0 && first + g < groups) {
+        float sum = -0.f;
+        for (int j = 0; j < 4; ++j) sum = __fadd_rn(sum, heads[g][j]);
+        scores[first + g] = sum;
+    }
+}
+
+// Monotonic unsigned key for Rust f32::total_cmp (including signed zero).
+static __device__ unsigned qsa_order(float value) {
+    unsigned bits = __float_as_uint(value);
+    return bits ^ ((bits >> 31) ? ~0u : 0x80000000u);
+}
+
+extern "C" __global__ void q4_qsa_positions(int groups, int tail, const float *scores, int *ids) {
+    int token = blockIdx.y;
+    scores += token * (groups + (tail + gridDim.y - 1) / 4);
+    groups += (tail + token) / 4;
+    tail = (tail + token) % 4;
+    ids += token * 2052; // int4-aligned even when the previous row has a tail
+    __shared__ int histogram[256], remaining;
+    __shared__ unsigned cutoff;
+    int t = threadIdx.x;
+    if (!t) { cutoff = 0; remaining = 512; }
+    // Find the 512th score's total-order key one byte at a time. `remaining`
+    // is then the number to keep among groups tied at exactly that score.
+    unsigned mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (t < 256) histogram[t] = 0;
+        __syncthreads();
+        unsigned prefix = cutoff;
+        for (int i = t; i < groups; i += blockDim.x) {
+            unsigned bits = qsa_order(scores[i]);
+            if ((bits & mask) == prefix) atomicAdd(histogram + ((bits >> shift) & 255), 1);
+        }
+        __syncthreads();
+        if (!t) {
+            for (int digit = 255; digit >= 0; --digit) {
+                if (remaining <= histogram[digit]) {
+                    cutoff |= (unsigned)digit << shift;
+                    break;
+                }
+                remaining -= histogram[digit];
+            }
+        }
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    // Compact an entire block in chronological order. Each warp contributes
+    // counts of (strictly above cutoff, tied); the pair fits in two 16-bit
+    // fields even after summing all 1024 lanes.
+    __shared__ unsigned warp_counts[32];
+    int warp = t / 32, lane = t % 32, warps = blockDim.x / 32;
+    int equal_budget = remaining, written = 0;
+    unsigned earlier = (1u << lane) - 1;
+    for (int first = 0; first < groups && written < 512; first += blockDim.x) {
+        int group = first + t;
+        unsigned key = group < groups ? qsa_order(scores[group]) : 0;
+        unsigned equal = __ballot_sync(~0u, group < groups && key == cutoff);
+        unsigned above = __ballot_sync(~0u, group < groups && key > cutoff);
+        if (!lane) warp_counts[warp] = (__popc(above) << 16) | __popc(equal);
+        __syncthreads();
+        unsigned sum = lane < warps ? warp_counts[lane] : 0;
+        for (int step = 1; step < warps; step *= 2) {
+            unsigned prev = __shfl_up_sync(~0u, sum, step);
+            if (lane >= step) sum += prev;
+        }
+        unsigned prefix = __shfl_sync(~0u, sum, max(0, warp - 1));
+        if (!warp) prefix = 0;
+        unsigned total = __shfl_sync(~0u, sum, warps - 1);
+        int before_above = (prefix >> 16) + __popc(above & earlier);
+        int before_equal = (prefix & 65535) + __popc(equal & earlier);
+        if (group < groups && (key > cutoff || (key == cutoff && before_equal < equal_budget))) {
+            int index = written + before_above + min(before_equal, equal_budget);
+            int base = group * 4;
+            reinterpret_cast<int4 *>(ids)[index] =
+                make_int4(base, base + 1, base + 2, base + 3);
+        }
+        int kept_equal = min(equal_budget, int(total & 65535));
+        written += (total >> 16) + kept_equal;
+        equal_budget -= kept_equal;
+        __syncthreads();
+    }
+    if (t < tail) ids[2048 + t] = groups * 4 + t;
+}
+
+static __device__ int qsa_visible(int pos) {
+    return min((pos + 1) / 4, 512) * 4 + (pos + 1) % 4;
+}
+
+// In a tile `stride` bounds every row; `n` is that row's own causal count.
+// Dense rows address the prefix directly. Sparse rows address the selector IDs.
+static __device__ const int *qsa_row_ids(int pos, const int *ids) {
+    return pos < 2051 ? nullptr : ids + blockIdx.y * 2052;
+}
+
+extern "C" __global__ void q4_scores(int stride, const int *ids, const float *q,
+                                      const __nv_bfloat16 *keys, float *scores, int start) {
+    int n = stride;
+    if (start >= 0) {
+        int pos = start + blockIdx.y;
+        n = qsa_visible(pos);
+        ids = qsa_row_ids(pos, ids);
+        q += blockIdx.y * 4096;
+        scores += blockIdx.y * 16 * stride;
+    }
     int entry = blockIdx.x * 8 + threadIdx.x/32, lane = threadIdx.x%32;
     if (entry >= 16*n) return;
     int head = entry/n;
-    size_t off = (size_t)ids[entry % n]*512 + (head/8)*256;
+    size_t off = (size_t)(ids ? ids[entry % n] : entry % n)*512 + (head/8)*256;
     float dot = 0;
     for (int d = lane; d < 256; d += 32) dot = fmaf(q[head*256+d], __bfloat162float(keys[off+d]), dot);
     dot = warp_sum(dot);
     if (!lane) scores[entry] = dot / 16.0f;
 }
 
-extern "C" __global__ void q4_softmax(int n, float *scores) {
+// A KV head serves eight query heads. A warp reuses one selected key while
+// preserving the scalar scorer's eight lane-strided FMAs and final warp sum
+// separately for every query head.
+extern "C" __global__ void q4_qsa_head_scores(int stride, const int *ids, const float *q,
+        const __nv_bfloat16 *keys, float *scores, int start) {
+    int pos = start + blockIdx.y, n = qsa_visible(pos);
+    int entry = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (entry >= n) return;
+    ids = qsa_row_ids(pos, ids);
+    int key_pos = ids ? ids[entry] : entry;
+    int kv_head = blockIdx.z;
+    keys += key_pos * 512 + kv_head * 256;
+    q += blockIdx.y * 4096 + kv_head * 8 * 256;
+    scores += blockIdx.y * 16 * stride + kv_head * 8 * n + entry;
+    float2 sums[4] = {};
+    #pragma unroll
+    for (int d = lane; d < 256; d += 32) {
+        float key = __bfloat162float(keys[d]);
+        #pragma unroll
+        for (int h = 0; h < 8; h += 2) {
+            float2 query = make_float2(q[h * 256 + d], q[(h + 1) * 256 + d]);
+            sums[h / 2] = __ffma2_rn(query, make_float2(key, key), sums[h / 2]);
+        }
+    }
+    #pragma unroll
+    for (int h = 0; h < 8; h += 2) {
+        float even = warp_sum(sums[h / 2].x), odd = warp_sum(sums[h / 2].y);
+        if (!lane) {
+            scores[h * n] = even / 16.f;
+            scores[(h + 1) * n] = odd / 16.f;
+        }
+    }
+}
+
+extern "C" __global__ void q4_softmax(int stride, float *scores, int start) {
+    int n = stride;
+    if (start >= 0) {
+        n = qsa_visible(start + blockIdx.y);
+        scores += blockIdx.y * 16 * stride;
+    }
     int d = threadIdx.x;
     float *row = scores + blockIdx.x*n;
     __shared__ float sm[256];
@@ -312,13 +833,62 @@ extern "C" __global__ void q4_softmax(int n, float *scores) {
     for (int i=d; i<n; i+=256) row[i] /= sm[0];
 }
 
-extern "C" __global__ void q4_values(int n, const int *ids, const float *scores,
-                                      const __nv_bfloat16 *values, float *out) {
+extern "C" __global__ void q4_values(int stride, const int *ids, const float *scores,
+                                      const __nv_bfloat16 *values, float *out, int start) {
+    int n = stride;
+    if (start >= 0) {
+        int pos = start + blockIdx.y;
+        n = qsa_visible(pos);
+        ids = qsa_row_ids(pos, ids);
+        scores += blockIdx.y * 16 * stride;
+        out += blockIdx.y * 4096;
+    }
     int head = blockIdx.x, d = threadIdx.x;
     float v = 0;
     for (int i=0; i<n; ++i) {
-        size_t off = (size_t)ids[i]*512 + (head/8)*256 + d;
+        size_t off = (size_t)(ids ? ids[i] : i)*512 + (head/8)*256 + d;
         v = fmaf(scores[head*n+i], __bfloat162float(values[off]), v);
     }
     out[head*256+d] = rounded(v);
+}
+
+// Give independent channel ranges to different blocks, and issue several
+// independent V loads ahead of the serial, increasing-ID FMA chain.
+template<int batch, typename Index>
+static __device__ void qsa_gather_values(int n, int d, int kv_head, const int *ids,
+        const float *weights, const __nv_bfloat16 *values, float *out) {
+    float sum = 0.f;
+    int i = 0;
+    for (; i + batch <= n; i += batch) {
+        float gathered[batch];
+        #pragma unroll
+        for (int j = 0; j < batch; ++j) {
+            int pos = ids ? ids[i + j] : i + j;
+            gathered[j] = __bfloat162float(values[Index(pos) * 512 + kv_head * 256 + d]);
+        }
+        #pragma unroll
+        for (int j = 0; j < batch; ++j)
+            sum = fmaf(weights[i + j], gathered[j], sum);
+    }
+    for (; i < n; ++i) {
+        int pos = ids ? ids[i] : i;
+        sum = fmaf(weights[i], __bfloat162float(values[Index(pos) * 512 + kv_head * 256 + d]), sum);
+    }
+    out[d] = rounded(sum);
+}
+
+extern "C" __global__ void q4_qsa_values(int stride, const int *ids, const float *scores,
+        const __nv_bfloat16 *values, float *out, int start) {
+    int token = blockIdx.y, pos = start + token, n = qsa_visible(pos);
+    int chunks = 256 / blockDim.x, head = blockIdx.x / chunks;
+    int d = (blockIdx.x % chunks) * blockDim.x + threadIdx.x;
+    ids = qsa_row_ids(pos, ids);
+    scores += token * 16 * stride + head * n;
+    out += token * 4096 + head * 256;
+    // At most 2^20 positions x 512 elements: the single-row-dominated
+    // 32-channel launch can form each gather offset in a single i32.
+    if (blockDim.x == 32)
+        qsa_gather_values<8, int>(n, d, head / 8, ids, scores, values, out);
+    else
+        qsa_gather_values<16, size_t>(n, d, head / 8, ids, scores, values, out);
 }

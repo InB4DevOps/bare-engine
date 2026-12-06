@@ -20,8 +20,8 @@ impl Qwen4MemoryPlan {
             let groups = n.div_ceil(4);
             let kv = 10 * n * 2 * 512 * 2;
             let index = 10 * groups * 128 * 2;
-            let scores = (16 * n + 2 * groups) * 4;
-            let plan = Self { context, fixed_bytes, context_bytes: kv + index + scores };
+            let scratch = super::attention::Qsa::scratch_sizes(context).into_iter().sum::<usize>();
+            let plan = Self { context, fixed_bytes, context_bytes: kv + index + 10 * scratch as u64 };
             if plan.runtime_bytes() > available {
                 return Err(format!("Qwen4 context {context} requires {} bytes above weights, {available} available", plan.runtime_bytes()));
             }

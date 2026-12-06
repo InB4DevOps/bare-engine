@@ -36,6 +36,7 @@ pub struct ServerMetrics {
     refusal_guard_stops_total: AtomicU64,
     last_decode_tok_s: GaugeF64,
     last_ttft_ms: GaugeF64,
+    last_prefill_ms: GaugeF64,
     dspark_accept_rate_pct: GaugeF64,
     last_mean_k: GaugeF64,
 }
@@ -88,6 +89,9 @@ impl ServerMetrics {
         if let Some(v) = s.ttft_ms {
             self.last_ttft_ms.set(v);
         }
+        if let Some(v) = s.prefill_ms {
+            self.last_prefill_ms.set(v);
+        }
         if let Some(v) = s.accept_rate_pct {
             self.dspark_accept_rate_pct.set(v);
         }
@@ -129,7 +133,9 @@ impl ServerMetrics {
         gauge("bare_active_requests", "Requests running on the inference worker.", load(&self.active_requests) as f64);
         gauge("bare_last_decode_tok_s", "Decode throughput of the last request (tokens/s).", self.last_decode_tok_s.get());
         gauge("bare_last_ttft_ms", "Time to first token of the last request (ms).", self.last_ttft_ms.get());
-        gauge("bare_dspark_accept_rate_pct", "DSpark draft acceptance of the last speculative request (%).", self.dspark_accept_rate_pct.get());
+        gauge("bare_last_prefill_ms", "Engine prefill duration of the last reporting request (ms).", self.last_prefill_ms.get());
+        gauge("bare_last_draft_accept_rate_pct", "Draft acceptance of the last speculative request (%).", self.dspark_accept_rate_pct.get());
+        gauge("bare_dspark_accept_rate_pct", "Legacy name for draft acceptance of the last speculative request (%).", self.dspark_accept_rate_pct.get());
         gauge("bare_last_mean_k", "Mean speculative draft length of the last request.", self.last_mean_k.get());
         if let Some(m) = mem_available {
             gauge("bare_mem_available_bytes", "Host MemAvailable from /proc/meminfo (bytes).", m as f64);
@@ -244,6 +250,7 @@ mod tests {
             completion_tokens: 512,
             finish_reason: String::from("length"),
             ttft_ms: Some(5848.75),
+            prefill_ms: Some(5711.5),
             decode_tok_s: Some(73.74),
             accept_rate_pct: Some(86.1),
             mean_k: Some(6.91),
@@ -280,7 +287,9 @@ mod tests {
         assert_eq!(get("bare_prefix_cache_misses_total"), 1.0);
         assert_eq!(get("bare_last_decode_tok_s"), 73.74);
         assert_eq!(get("bare_last_ttft_ms"), 5848.75);
+        assert_eq!(get("bare_last_prefill_ms"), 5711.5);
         assert_eq!(get("bare_dspark_accept_rate_pct"), 86.1);
+        assert_eq!(get("bare_last_draft_accept_rate_pct"), 86.1);
         assert_eq!(get("bare_last_mean_k"), 6.91);
         assert_eq!(get("bare_mem_available_bytes"), 46.0 * 1024.0 * 1024.0 * 1024.0);
         // Live render also works and stays valid.
