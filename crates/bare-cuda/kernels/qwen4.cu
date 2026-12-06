@@ -58,6 +58,124 @@ extern "C" __global__ void q4_gdn_projections(int tokens, const float *x,
     }
 }
 
+// The tile keeps normalization, mixing, gating and injection on the stream.
+// Dot products preserve q4_dense's FP32 lane ordering and BF16 boundaries.
+// Normalization reproduces the scalar fold of separately rounded squares, so
+// products are staged and folded strictly in index order on one lane.
+static constexpr int H = 2048;
+extern "C" __global__ void q4_hyper_norm(int tokens, const float *x,
+        const __nv_bfloat16 *w, float *out) {
+    __shared__ float products[4 * H];
+    int token = blockIdx.x;
+    if (token >= tokens) return;
+    int t = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const float *src = x + token * 4 * H + t * H;
+    for (int i = lane; i < H; i += 32) {
+        float v = src[i];
+        products[t * H + i] = __fmul_rn(v, v);
+    }
+    __syncwarp();
+    float sum = 0;
+    if (!lane)
+        for (int i = 0; i < H; ++i)
+            sum = __fadd_rn(sum, products[t * H + i]);
+    sum = __shfl_sync(0xffffffff, sum, 0);
+    float inv = 1.f / sqrtf(1e-6f + sum / H);
+    for (int i = lane; i < H; i += 32) {
+        float v = src[i];
+        out[token * 4 * H + t * H + i] =
+            rounded(v * inv * (1.f + __bfloat162float(w[t * H + i])));
+    }
+}
+
+// Share the down/up projection's weight row across four tokens. Each sum has
+// the same lane-strided FMA chain and shuffle reduction as q4_dense.
+template<int width>
+static __device__ void hyper_dot4(int count, const float *x,
+        const __nv_bfloat16 *weight, float (&sums)[4]) {
+    int lane = threadIdx.x % 32;
+    for (int i = lane; i < width; i += 32) {
+        float w = __bfloat162float(weight[i]);
+        #pragma unroll
+        for (int t = 0; t < 4; ++t)
+            if (t < count) sums[t] = fmaf(w, x[t * width + i], sums[t]);
+    }
+    #pragma unroll
+    for (int t = 0; t < 4; ++t)
+        if (t < count) sums[t] = rounded(warp_sum(sums[t]));
+}
+
+extern "C" __global__ void q4_hyper_down(int tokens, const float *x,
+        const __nv_bfloat16 *w, const float *silu, float *out) {
+    int first = blockIdx.y * 4, row = blockIdx.x * 8 + threadIdx.x / 32;
+    float sums[4] = {};
+    hyper_dot4<4*H>(tokens - first, x + first * 4 * H, w + row * 4 * H, sums);
+    for (int t = 0; t < 4 && first + t < tokens; ++t) {
+        float scaled = sums[t] * 0.25f;
+        if (threadIdx.x % 32 == 0) {
+            // Scaling can leave the BF16 grid only in the subnormal range.
+            // There expf(-scaled) rounds to 1, so scalar SiLU is scaled/2.
+            unsigned bits = __float_as_uint(scaled);
+            float value = (bits & 0xffff) ? scaled * 0.5f : silu[bits >> 16];
+            out[(first + t) * 256 + row] = rounded(value);
+        }
+    }
+}
+
+extern "C" __global__ void q4_hyper_mix(int tokens, const float *low,
+        const __nv_bfloat16 *w, float *mix) {
+    int first = blockIdx.y * 4, row = blockIdx.x * 8 + threadIdx.x / 32;
+    float sums[4] = {};
+    hyper_dot4<256>(tokens - first, low + first * 256, w + row * 256, sums);
+    if (threadIdx.x % 32 == 0)
+        for (int t = 0; t < 4 && first + t < tokens; ++t)
+            mix[(first + t) * 8192 + row] = sums[t];
+}
+
+extern "C" __global__ void q4_hyper_gates(int tokens, const float *norm,
+        const __nv_bfloat16 *w, const float *sigmoid_table, float *gates) {
+    int token = blockIdx.x, row = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    if (token >= tokens || row >= 4) return;
+    float sum = 0;
+    for (int i = lane; i < 4 * H; i += 32)
+        sum = fmaf(__bfloat162float(w[row * 4 * H + i]), norm[token * 4 * H + i], sum);
+    sum = warp_sum(sum);
+    if (!lane) {
+        // Scalar gates are 2 * bf16(sigmoid(x * 0.25)); the host-built table
+        // keeps the exp boundary identical.
+        float scaled = rounded(sum) * 0.25f;
+        gates[token * 4 + row] = 2 * rounded(sigmoid_table[__float_as_uint(scaled) >> 16]);
+    }
+}
+
+// mixed[d] = bf16(sum_s bf16(bf16(sigmoid(mix)) * norm)) * 0.25, in scalar order.
+extern "C" __global__ void q4_hyper_attention(int tokens, const float *mix,
+        const float *norm, const float *sigmoid_table, float *attention) {
+    int token = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (token >= tokens || i >= H) return;
+    float value = -0.0f; // identity used by Rust's Iterator::sum::<f32>
+    for (int s = 0; s < 4; ++s) {
+        float gated = rounded(
+            sigmoid_table[__float_as_uint(mix[token * 4 * H + s * H + i]) >> 16]);
+        value += rounded(gated * norm[token * 4 * H + s * H + i]);
+    }
+    attention[token * H + i] = rounded(value * 0.25f);
+}
+
+// updated = bf16(residual + bf16(gate * mixed)) per residual stream.
+extern "C" __global__ void q4_hyper_inject(int tokens, const float *residuals,
+        const float *attention, const float *gates, float *updated) {
+    int token = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (token >= tokens || i >= H) return;
+    float mixed = attention[token * H + i];
+    for (int h = 0; h < 4; ++h) {
+        float residual = residuals[token * 4 * H + h * H + i];
+        updated[token * 4 * H + h * H + i] =
+            rounded(residual + rounded(gates[token * 4 + h] * mixed));
+    }
+}
+
 static __device__ void quantize_row(int cols, const float *x, float global_scale, float *out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= cols) return;

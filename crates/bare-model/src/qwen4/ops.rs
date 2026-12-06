@@ -60,6 +60,62 @@ pub(super) struct Ops {
     quantized: DeviceBuffer,
     pub output: DeviceBuffer,
     batch: BatchWorkspace,
+    hyper: HyperWorkspace,
+}
+
+struct HyperWorkspace {
+    residuals: DeviceBuffer,
+    normalized: DeviceBuffer,
+    low: DeviceBuffer,
+    mix: DeviceBuffer,
+    gates: DeviceBuffer,
+    attention: DeviceBuffer,
+    sigmoid: DeviceBuffer,
+}
+
+pub(super) struct ResidualTile<'a> {
+    ops: &'a Ops,
+    tokens: usize,
+}
+
+impl<'a> ResidualTile<'a> {
+    pub fn new(ops: &'a Ops, rows: &[f32]) -> Result<Self, String> {
+        let tokens = rows.len() / 8192;
+        if !(1..=PREFILL_TILE).contains(&tokens) || !rows.len().is_multiple_of(8192) {
+            return Err("invalid residual tile".into());
+        }
+        let tile = Self { ops, tokens };
+        tile.upload(rows)?;
+        Ok(tile)
+    }
+
+    pub fn upload(&self, rows: &[f32]) -> Result<(), String> {
+        if rows.len() != self.tokens * 8192 {
+            return Err("invalid residual tile upload".into());
+        }
+        self.ops.stream.synchronize().map_err(|e| e.to_string())?;
+        copy_to_device_sync(self.ops.hyper.residuals.as_device_ptr(), bytes(rows))
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn read(&mut self, prefix: &str) -> Result<Vec<Vec<f32>>, String> {
+        self.ops.hyper_read(prefix, self.tokens)
+    }
+
+    pub fn inject(&mut self, out: &[f32]) -> Result<(), String> {
+        self.ops.hyper_inject(self.tokens, out)
+    }
+
+    pub fn download(&self) -> Result<Vec<f32>, String> {
+        self.ops.stream.synchronize().map_err(|e| e.to_string())?;
+        download(self.ops.hyper.residuals.as_device_ptr(), self.tokens * 8192)
+    }
+
+    pub fn last_row(&self) -> Result<Vec<f32>, String> {
+        self.ops.stream.synchronize().map_err(|e| e.to_string())?;
+        let offset = (self.tokens - 1) * 8192 * size_of::<f32>();
+        download(self.ops.hyper.residuals.as_device_ptr() + offset as u64, 8192)
+    }
 }
 
 pub(super) const PREFILL_TILE: usize = 16;
@@ -114,8 +170,10 @@ impl Ops {
         let mut offsets = HashMap::new();
         let mut total = 0usize;
         visit_text_tensors(|name, dtype, shape| {
-            if shape.len() == 2
-                && matches!(dtype, DType::BF16 | DType::U8 | DType::F8E4M3)
+            // Only the hyperconnection kernels need a 1-D device binding.
+            let dense = matches!(dtype, DType::BF16 | DType::U8 | DType::F8E4M3);
+            if dense
+                && (shape.len() == 2 || name.ends_with(".hc_norm.weight"))
                 && !name.contains(".ngram_embedding.")
                 && !name.ends_with(".embed_tokens.weight")
             {
@@ -143,13 +201,20 @@ impl Ops {
         for offset in offsets.values_mut() {
             *offset += storage.as_device_ptr();
         }
-        // All gate projections return BF16. Tabulating the tokenwise SiLU
-        // avoids a host/device exp implementation difference near a BF16 tie.
+        // All gate projections return BF16. Tabulating the tokenwise SiLU and
+        // sigmoid avoids a host/device exp implementation difference near a
+        // BF16 tie; the hyperconnection kernels index the same tables.
         let activations: Vec<_> = (0..=u16::MAX)
             .map(|bits| silu(f32::from_bits(u32::from(bits) << 16)))
             .collect();
         let silu_table = alloc(activations.len() * 4)?;
         copy_to_device_sync(silu_table.as_device_ptr(), bytes(&activations))
+            .map_err(|e| e.to_string())?;
+        let sigmoids: Vec<_> = (0..=u16::MAX)
+            .map(|bits| sigmoid(f32::from_bits(u32::from(bits) << 16)))
+            .collect();
+        let sigmoid_table = alloc(sigmoids.len() * 4)?;
+        copy_to_device_sync(sigmoid_table.as_device_ptr(), bytes(&sigmoids))
             .map_err(|e| e.to_string())?;
         Ok(Self {
             weights,
@@ -160,6 +225,15 @@ impl Ops {
             input: alloc((8192 + 64) * 4)?,
             quantized: alloc(2048 * 4)?,
             output: alloc(OUTPUT_CAPACITY * 4)?,
+            hyper: HyperWorkspace {
+                residuals: alloc(PREFILL_TILE * 4 * 2048 * 4)?,
+                normalized: alloc(PREFILL_TILE * 4 * 2048 * 4)?,
+                low: alloc(PREFILL_TILE * 256 * 4)?,
+                mix: alloc(PREFILL_TILE * 4 * 2048 * 4)?,
+                gates: alloc(PREFILL_TILE * 4 * 4)?,
+                attention: alloc(PREFILL_TILE * 2048 * 4)?,
+                sigmoid: sigmoid_table,
+            },
             batch: BatchWorkspace {
                 silu: silu_table,
                 descriptors: alloc(EXPERTS_PER_TILE * 3 * size_of::<ExpertProjection>())?,
@@ -171,6 +245,87 @@ impl Ops {
                 output: alloc(EXPERTS_PER_TILE * 2048 * 4)?,
             },
         })
+    }
+
+    /// Mixed attention/MLP inputs for a whole tile, with the injection gates
+    /// kept on the stream for a following [`Self::hyper_inject`] of the same
+    /// prefix. Tile rows live in their own buffer; the scalar `input` buffer
+    /// only holds one 8192-float row.
+    fn hyper_read(&self, prefix: &str, n: usize) -> Result<Vec<Vec<f32>>, String> {
+        let h = &self.hyper;
+        let stream = &self.stream;
+        let residuals = h.residuals.as_device_ptr();
+        let weight = |suffix: &str| self.offsets[&format!("{prefix}.{suffix}")];
+        let norm = h.normalized.as_device_ptr();
+        self.kernels
+            .hyper_norm(stream, n as u32, residuals, weight("hc_norm.weight"), norm)
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .hyper_down(
+                stream,
+                n as u32,
+                norm,
+                weight("input_mix_weight_down.weight"),
+                self.batch.silu.as_device_ptr(),
+                h.low.as_device_ptr(),
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .hyper_mix(
+                stream,
+                n as u32,
+                h.low.as_device_ptr(),
+                weight("input_mix_weight_up.weight"),
+                h.mix.as_device_ptr(),
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .hyper_gates(
+                stream,
+                n as u32,
+                norm,
+                weight("block_inject_weight.weight"),
+                h.sigmoid.as_device_ptr(),
+                h.gates.as_device_ptr(),
+            )
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .hyper_attention(
+                stream,
+                n as u32,
+                h.mix.as_device_ptr(),
+                norm,
+                h.sigmoid.as_device_ptr(),
+                h.attention.as_device_ptr(),
+            )
+            .map_err(|e| e.to_string())?;
+        stream.synchronize().map_err(|e| e.to_string())?;
+        let mut mixed = Vec::with_capacity(n);
+        for row in download(h.attention.as_device_ptr(), n * 2048)?.as_chunks::<2048>().0 {
+            mixed.push(row.to_vec());
+        }
+        Ok(mixed)
+    }
+
+    /// Applies the gates captured by the preceding [`Self::hyper_read`] of the
+    /// same prefix, updating the device residuals in place.
+    fn hyper_inject(&self, n: usize, out: &[f32]) -> Result<(), String> {
+        if out.len() != n * 2048 {
+            return Err("invalid hyper injection".into());
+        }
+        let h = &self.hyper;
+        copy_to_device_sync(h.attention.as_device_ptr(), bytes(out))
+            .map_err(|e| e.to_string())?;
+        self.kernels
+            .hyper_inject(
+                &self.stream,
+                n as u32,
+                h.residuals.as_device_ptr(),
+                h.attention.as_device_ptr(),
+                h.gates.as_device_ptr(),
+                h.residuals.as_device_ptr(),
+            )
+            .map_err(|e| e.to_string())
     }
 
     pub fn projection(&self, prefix: &str) -> Result<ExpertProjection, String> {

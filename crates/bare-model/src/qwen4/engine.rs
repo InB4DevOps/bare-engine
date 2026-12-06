@@ -2,7 +2,7 @@ use std::path::Path;
 
 use super::attention::{Gdn, Qsa};
 use super::layers::{hyper_read, inject, moe, moe_batch, ple};
-use super::ops::{read_bf16, Ops, PREFILL_TILE};
+use super::ops::{read_bf16, Ops, ResidualTile, PREFILL_TILE};
 use super::{Qwen4Config, Qwen4MemoryPlan, Qwen4Weights};
 use crate::BareModelEngine;
 use bare_cuda::{CudaContext, CudaDevice};
@@ -11,6 +11,53 @@ use bare_runtime::mem_guard::MemoryGuard;
 enum Attention {
     Recurrent(Gdn),
     Sparse(Qsa),
+}
+
+enum Residuals<'a> {
+    Single { row: Vec<f32>, gates: Vec<f32> },
+    Tile(ResidualTile<'a>),
+}
+
+impl Residuals<'_> {
+    fn read(&mut self, ops: &Ops, prefix: &str) -> Result<Vec<Vec<f32>>, String> {
+        match self {
+            Self::Single { row, gates } => {
+                let (mixed, next_gates) = hyper_read(ops, prefix, row, true)?;
+                *gates = next_gates;
+                Ok(vec![mixed])
+            }
+            Self::Tile(tile) => tile.read(prefix),
+        }
+    }
+
+    fn inject(&mut self, outputs: &[f32]) -> Result<(), String> {
+        match self {
+            Self::Single { row, gates } => {
+                inject(row, outputs, gates);
+                Ok(())
+            }
+            Self::Tile(tile) => tile.inject(outputs),
+        }
+    }
+
+    fn apply_ple(
+        &mut self,
+        ops: &Ops,
+        history: &[u32],
+        state: &mut [f32],
+        start: usize,
+    ) -> Result<(), String> {
+        match self {
+            Self::Single { row, .. } => ple(ops, row, history, state),
+            Self::Tile(tile) => {
+                let mut rows = tile.download()?;
+                for (offset, row) in rows.as_chunks_mut::<8192>().0.iter_mut().enumerate() {
+                    ple(ops, row, &history[..=start + offset], state)?;
+                }
+                tile.upload(&rows)
+            }
+        }
+    }
 }
 
 pub struct Qwen4Engine {
@@ -70,37 +117,31 @@ impl Qwen4Engine {
             .archive
             .get("model.language_model.embed_tokens.weight")?
             .1;
-        let mut residuals: Vec<_> = tokens
+        let rows: Vec<_> = tokens
             .iter()
-            .map(|&id| {
+            .flat_map(|&id| {
                 let start = id as usize * 4096;
                 read_bf16(&embed.data[start..start + 4096]).repeat(4)
             })
             .collect();
+        let mut residuals = if tokens.len() == 1 {
+            Residuals::Single {
+                row: rows,
+                gates: Vec::new(),
+            }
+        } else {
+            Residuals::Tile(ResidualTile::new(&self.ops, &rows)?)
+        };
         for (i, attention) in self.layers.iter_mut().enumerate() {
             let layer = format!("model.language_model.layers.{i}");
-            let mut attention_rows = Vec::with_capacity(tokens.len());
-            let mut attention_gates = Vec::with_capacity(tokens.len());
-            for (offset, streams) in residuals.iter_mut().enumerate() {
-                let pos = start_pos + offset;
-                if i == 1 {
-                    ple(
-                        &self.ops,
-                        streams,
-                        &self.history[..=pos],
-                        &mut self.ple_history,
-                    )?;
-                }
-                let (mixed, gates) = hyper_read(
-                    &self.ops,
-                    &format!("{layer}.attn_hyper_connection"),
-                    streams,
-                    true,
-                )?;
-                #[cfg(test)]
-                dump(i, "mixed", &mixed)?;
-                attention_rows.push(mixed);
-                attention_gates.push(gates);
+            if i == 1 {
+                residuals.apply_ple(&self.ops, &self.history, &mut self.ple_history, start_pos)?;
+            }
+            let attention_rows =
+                residuals.read(&self.ops, &format!("{layer}.attn_hyper_connection"))?;
+            #[cfg(test)]
+            for row in &attention_rows {
+                dump(i, "mixed", row)?;
             }
             let results = match attention {
                 Attention::Recurrent(gdn) => gdn.forward_tile(
@@ -118,23 +159,19 @@ impl Qwen4Engine {
                         .collect::<Result<Vec<_>, _>>()?
                 }
             };
-            let mut rows = Vec::with_capacity(tokens.len());
-            let mut injections = Vec::with_capacity(tokens.len());
-            for ((streams, gates), result) in residuals.iter_mut().zip(attention_gates).zip(results)
-            {
-                #[cfg(test)]
-                dump(i, "attention", &result)?;
-                inject(streams, &result, &gates);
-                let (mixed, gates) = hyper_read(
-                    &self.ops,
-                    &format!("{layer}.mlp_hyper_connection"),
-                    streams,
-                    true,
-                )?;
-                #[cfg(test)]
-                dump(i, "ffn_input", &mixed)?;
-                rows.push(mixed);
-                injections.push(gates);
+            let mut results = results;
+            let outputs = if results.len() == 1 {
+                results.pop().unwrap()
+            } else {
+                results.concat()
+            };
+            #[cfg(test)]
+            dump(i, "attention", &outputs)?;
+            residuals.inject(&outputs)?;
+            let rows = residuals.read(&self.ops, &format!("{layer}.mlp_hyper_connection"))?;
+            #[cfg(test)]
+            for row in &rows {
+                dump(i, "ffn_input", row)?;
             }
             let prefix = format!("{layer}.mlp");
             let outputs = if rows.len() == 1 {
@@ -142,23 +179,25 @@ impl Qwen4Engine {
             } else {
                 moe_batch(&self.ops, &prefix, &rows)?
             };
-            for ((streams, gates), result) in residuals
-                .iter_mut()
-                .zip(injections)
-                .zip(outputs.as_chunks::<2048>().0)
-            {
-                #[cfg(test)]
-                dump(i, "moe", result)?;
-                inject(streams, result, &gates);
-                #[cfg(test)]
-                dump(i, "residual", streams)?;
+            residuals.inject(&outputs)?;
+            #[cfg(test)]
+            if std::env::var_os("Q4_TRACE").is_some() {
+                dump(i, "moe", &outputs)?;
+                match &residuals {
+                    Residuals::Single { row, .. } => dump(i, "residual", row)?,
+                    Residuals::Tile(tile) => dump(i, "residual", &tile.download()?)?,
+                }
             }
         }
         if need_logits {
+            let last = match residuals {
+                Residuals::Single { row, .. } => row,
+                Residuals::Tile(tile) => tile.last_row()?,
+            };
             let (mixed, _) = hyper_read(
                 &self.ops,
                 "model.language_model.hyper_connection_mixer",
-                residuals.last().expect("nonempty prefill tile"),
+                &last,
                 false,
             )?;
             self.logits = self.ops.linear("lm_head", &mixed)?;

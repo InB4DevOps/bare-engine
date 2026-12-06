@@ -9,6 +9,40 @@ use bare_cuda::{CudaContext, CudaDevice, CudaEvent, CudaStream, DeviceBuffer};
 
 #[test]
 #[ignore = "needs GB10"]
+fn qwen4_hyper_subnormal_projection_and_signed_zero() {
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let kernels = bare_cuda::qwen4_kernels::Qwen4Kernels::load().unwrap();
+    let stream = CudaStream::new().unwrap();
+    let mut norm = DeviceBuffer::alloc_managed(8192 * 4).unwrap();
+    let mut weights = DeviceBuffer::alloc_managed(256 * 8192 * 2).unwrap();
+    let mut table = DeviceBuffer::alloc_managed(65536 * 4).unwrap();
+    let mut mix = DeviceBuffer::alloc_managed(8192 * 4).unwrap();
+    let low = DeviceBuffer::alloc_managed(256 * 4).unwrap();
+    let output = DeviceBuffer::alloc_managed(2048 * 4).unwrap();
+    unsafe {
+        norm.as_host_slice_mut::<f32>().fill(-0.0);
+        norm.as_host_slice_mut::<f32>()[0] = f32::from_bits(5 << 16);
+        weights.as_host_slice_mut::<u16>().fill(0);
+        weights.as_host_slice_mut::<u16>()[0] = 0x3f80; // unit weight
+        mix.as_host_slice_mut::<f32>().fill(0.0);
+        table.as_host_slice_mut::<f32>().fill(0.0);
+        table.as_host_slice_mut::<f32>()[1] = f32::from_bits(1 << 16) * 0.5;
+    }
+    kernels.hyper_down(&stream, 1, norm.as_device_ptr(), weights.as_device_ptr(),
+                       table.as_device_ptr(), low.as_device_ptr()).unwrap();
+    stream.synchronize().unwrap();
+    unsafe { table.as_host_slice_mut::<f32>()[0] = 0.5; } // sigmoid(0)
+    kernels.hyper_attention(&stream, 1, mix.as_device_ptr(), norm.as_device_ptr(),
+                            table.as_device_ptr(), output.as_device_ptr()).unwrap();
+    stream.synchronize().unwrap();
+    let actual = unsafe { (low.as_host_slice::<f32>()[0], output.as_host_slice::<f32>()[1]) };
+    // bf16(silu(5 subnormal units / 4)) rounds up to one unit; the scalar
+    // sum of four -0.0 products preserves -0.0.
+    assert_eq!((actual.0.to_bits(), actual.1.to_bits()), (1 << 16, (-0.0f32).to_bits()));
+}
+
+#[test]
+#[ignore = "needs GB10"]
 fn qwen4_scaled_expert_dot() {
     use bare_cuda::qwen4_kernels::Qwen4Kernels;
     let dev = CudaDevice::get(0).unwrap();

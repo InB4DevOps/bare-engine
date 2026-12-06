@@ -263,6 +263,43 @@ mod tests {
 
     #[test]
     #[ignore = "requires GB10 and pinned RadixArk weights"]
+    fn hyper_tile_matches_scalar_read_and_injection() {
+        use super::super::ops::ResidualTile;
+        use super::super::{Qwen4Config, Qwen4Weights};
+        use bare_cuda::{CudaContext, CudaDevice};
+        let d = std::env::var("BARE_QWEN4_DIR").unwrap();
+        let path = std::path::Path::new(&d);
+        let config = Qwen4Config::from_dir(path).unwrap();
+        let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+        let ops = Ops::new(Qwen4Weights::open(path, &config).unwrap()).unwrap();
+        for n in [1, 3, 5, 16] {
+            let rows: Vec<_> = (0..n * 4 * H)
+                .map(|i| bf16(((i * 13 + 7) as f32).sin()))
+                .collect();
+            let mut tile = ResidualTile::new(&ops, &rows).unwrap();
+            // The scalar accumulator follows the same block order as the tile.
+            let mut expected_rows = rows.clone();
+            for block in ["attn", "mlp"] {
+                let p = format!("model.language_model.layers.0.{block}_hyper_connection");
+                let mut mixed = Vec::new();
+                let actual = tile.read(&p).unwrap_or_else(|e| {
+                    panic!("n={n} block={block} input_bytes={} rows={n}: {e}", rows.len() * 4)
+                });
+                for (offset, row) in expected_rows.as_chunks_mut::<{ 4 * H }>().0.iter_mut().enumerate() {
+                    let (expected, gates) = hyper_read(&ops, &p, row, true).unwrap();
+                    assert!(actual[offset] == expected, "{block} mixed, token {offset}");
+                    mixed.push(actual[offset].clone());
+                    inject(row, &expected, &gates);
+                }
+                tile.inject(&mixed.concat()).unwrap();
+                assert!(tile.download().unwrap() == expected_rows, "{block} device residuals");
+                assert!(tile.last_row().unwrap() == expected_rows[(n - 1) * 4 * H..]);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GB10 and pinned RadixArk weights"]
     fn batched_moe_matches_individual_tokens() {
         use super::super::{Qwen4Config, Qwen4Weights};
         use bare_cuda::{CudaContext, CudaDevice};

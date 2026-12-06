@@ -29,6 +29,50 @@ pub struct ExpertProjection {
 const _: () = assert!(size_of::<ExpertProjection>() == 24);
 
 impl Qwen4Kernels {
+    // Each typed hyperconnection launch mirrors its kernel parameter list
+    // exactly; grids stay within the 1024-thread block limit.
+    pub fn hyper_norm(
+        &self, stream: &CudaStream, mut tokens: u32,
+        mut input: u64, mut weight: u64, mut output: u64,
+    ) -> Result<(), CudaError> {
+        launch!(self, "q4_hyper_norm", stream, tokens, 128, tokens, input, weight, output)
+    }
+    pub fn hyper_down(
+        &self, stream: &CudaStream, mut tokens: u32,
+        mut input: u64, mut weight: u64, mut silu: u64, mut output: u64,
+    ) -> Result<(), CudaError> {
+        launch_grid!(self, "q4_hyper_down", stream, (32, tokens.div_ceil(4), 1), 256,
+                     tokens, input, weight, silu, output)
+    }
+    pub fn hyper_mix(
+        &self, stream: &CudaStream, mut tokens: u32,
+        mut input: u64, mut weight: u64, mut output: u64,
+    ) -> Result<(), CudaError> {
+        launch_grid!(self, "q4_hyper_mix", stream, (1024, tokens.div_ceil(4), 1), 256,
+                     tokens, input, weight, output)
+    }
+    pub fn hyper_gates(
+        &self, stream: &CudaStream, mut tokens: u32,
+        mut input: u64, mut weight: u64, mut sigmoid: u64, mut output: u64,
+    ) -> Result<(), CudaError> {
+        launch_grid!(self, "q4_hyper_gates", stream, (tokens, 1, 1), 128,
+                     tokens, input, weight, sigmoid, output)
+    }
+    pub fn hyper_attention(
+        &self, stream: &CudaStream, mut tokens: u32,
+        mut mix: u64, mut norm: u64, mut sigmoid: u64, mut output: u64,
+    ) -> Result<(), CudaError> {
+        launch_grid!(self, "q4_hyper_attention", stream, (8, tokens, 1), 256,
+                     tokens, mix, norm, sigmoid, output)
+    }
+    pub fn hyper_inject(
+        &self, stream: &CudaStream, mut tokens: u32,
+        mut residuals: u64, mut attention: u64, mut gates: u64, mut updated: u64,
+    ) -> Result<(), CudaError> {
+        launch_grid!(self, "q4_hyper_inject", stream, (8, tokens, 1), 256,
+                     tokens, residuals, attention, gates, updated)
+    }
+
     pub fn gdn_projections(
         &self,
         stream: &CudaStream,
