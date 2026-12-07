@@ -2,11 +2,18 @@
 //!
 //! `InklingEngine` (with or without DSpark speculation, which stays model-specific) and
 //! `Qwen3MoeEngine` both implement `BareModelEngine`; the CLI picks one from `config.json`.
+//! `SpecTargetEngine` is the narrower surface a neural drafter (DFlash2) needs from the
+//! target it speculates for; `InklingEngine` implements it today and the Qwen4 engine
+//! implements the same trait.
 
 use std::path::Path;
 use std::time::Instant;
 
-use crate::engine::{argmax_f32, GenOutput, InklingEngine};
+use bare_cuda::fp8_kernels::Fp8DenseKernels;
+use bare_cuda::kernels::InklingKernels;
+use bare_cuda::{CudaContext, CudaStream};
+
+use crate::engine::{argmax_f32, AcceptOutcome, GenOutput, InklingEngine};
 use crate::qwen3_moe::Qwen3MoeEngine;
 use crate::sampling::{logits_to_probs, sample_from_probs, Rng, SamplingParams};
 
@@ -29,6 +36,65 @@ pub trait BareModelEngine {
     fn decode_step(&mut self, token: u32) -> Result<u32, String>;
     /// Logits of the most recent `prefill` / `decode_step`.
     fn logits(&self) -> &[f32];
+}
+
+/// Receives each prefill chunk's taps: `(engine, base_pos, taps_bf16_ptr, count)`.
+pub type TapSink<'a> = dyn FnMut(&dyn SpecTargetEngine, usize, u64, usize) -> Result<(), String> + 'a;
+
+/// What a speculative drafter (DFlash2) needs from its target model.
+///
+/// Taps are the target's hidden states at the drafter's `target_layer_ids`, exported as
+/// BF16 `[row][num_tap_layers][hidden_size]`; verify / accept / commit handle up to
+/// `MAX_VERIFY_B` (8) tokens per step at the engine's current position.
+pub trait SpecTargetEngine: BareModelEngine {
+    /// Every token id that ends generation (Qwen4: `<|im_end|>` and `<|endoftext|>`).
+    fn eos_token_ids(&self) -> &[u32];
+    /// Width of each hidden-state tap (and of the embedding / unembedding rows).
+    fn hidden_size(&self) -> usize;
+    /// Number of hidden-state taps exported per token (Inkling 4, Qwen4 5).
+    fn num_tap_layers(&self) -> usize;
+
+    fn ctx(&self) -> &CudaContext;
+    fn stream(&self) -> &CudaStream;
+    /// Shared BF16 kernel module (GEMMs, RMSNorm, embedding lookups, copies).
+    fn common_kernels(&self) -> &InklingKernels;
+    /// FP8 dense kernels when the target runs with `--fp8-dense`.
+    fn fp8_kernels(&self) -> Option<&Fp8DenseKernels>;
+
+    /// BF16 `[vocab, hidden]` token embedding.
+    fn embed_ptr(&self) -> u64;
+    /// `Some((rmsnorm_weight_ptr, eps))` when embeddings are RMS-normalized after the
+    /// lookup (Inkling); `None` when the raw embedding row is the model input (Qwen4).
+    fn embed_norm_ptr(&self) -> Option<(u64, f32)>;
+    /// BF16 `[vocab, hidden]` LM head.
+    fn unembed_ptr(&self) -> u64;
+    /// FP8 rowwise LM head `(weights, row_scales)` when available.
+    fn fp8_unembed(&self) -> Option<(u64, u64)>;
+
+    /// Captures verify graphs for the given block sizes (1..=8) ahead of decoding.
+    fn prewarm_verify_graphs(&mut self, ms: &[usize]) -> Result<(), String>;
+    /// Captures fused verify + accept + commit graphs for `(nodes, is_tree)` pairs.
+    fn prewarm_accept_graphs(&mut self, ms: &[(usize, bool)]) -> Result<(), String>;
+    /// Batched M = 1..=8 verification at `pos()` without advancing; returns the argmax
+    /// per row and the device pointer of the rows' taps.
+    fn verify_block_argmax(&mut self, tokens: &[u32]) -> Result<(Vec<u32>, u64), String>;
+    /// Commits the first `accepted_len` rows of the last verify block.
+    fn commit_verified(&mut self, accepted_len: usize) -> Result<(), String>;
+    /// Verify, greedy-accept (chain, or tree when `parents` is given) and commit in one
+    /// step; stops at any of `eos_token_ids()` or after `budget` emitted tokens.
+    fn verify_accept_commit(
+        &mut self,
+        tokens: &[u32],
+        parents: Option<&[i32]>,
+        budget: usize,
+    ) -> Result<AcceptOutcome, String>;
+    /// Prefills `tokens` after `pos()` and hands every chunk's taps to `on_chunk(engine,
+    /// base_pos, taps_ptr, count)`; returns the greedy next token.
+    fn prefill_with_taps(
+        &mut self,
+        tokens: &[u32],
+        on_chunk: &mut TapSink<'_>,
+    ) -> Result<u32, String>;
 }
 
 /// Which backend a model directory needs.
@@ -185,5 +251,69 @@ impl BareModelEngine for InklingEngine {
     }
     fn logits(&self) -> &[f32] {
         self.trait_logits()
+    }
+}
+
+impl SpecTargetEngine for InklingEngine {
+    fn eos_token_ids(&self) -> &[u32] {
+        std::slice::from_ref(&self.config().eos_token_id)
+    }
+    fn hidden_size(&self) -> usize {
+        self.config().text_config.hidden_size
+    }
+    fn num_tap_layers(&self) -> usize {
+        crate::engine::NUM_TAP_LAYERS
+    }
+    fn ctx(&self) -> &CudaContext {
+        InklingEngine::ctx(self)
+    }
+    fn stream(&self) -> &CudaStream {
+        InklingEngine::stream(self)
+    }
+    fn common_kernels(&self) -> &InklingKernels {
+        self.inkling_kernels()
+    }
+    fn fp8_kernels(&self) -> Option<&Fp8DenseKernels> {
+        InklingEngine::fp8_kernels(self)
+    }
+    fn embed_ptr(&self) -> u64 {
+        InklingEngine::embed_ptr(self)
+    }
+    fn embed_norm_ptr(&self) -> Option<(u64, f32)> {
+        Some((InklingEngine::embed_norm_ptr(self), self.config().text_config.rms_norm_eps))
+    }
+    fn unembed_ptr(&self) -> u64 {
+        InklingEngine::unembed_ptr(self)
+    }
+    fn fp8_unembed(&self) -> Option<(u64, u64)> {
+        InklingEngine::fp8_unembed(self)
+    }
+    fn prewarm_verify_graphs(&mut self, ms: &[usize]) -> Result<(), String> {
+        InklingEngine::prewarm_verify_graphs(self, ms.iter().copied())
+    }
+    fn prewarm_accept_graphs(&mut self, ms: &[(usize, bool)]) -> Result<(), String> {
+        InklingEngine::prewarm_accept_graphs(self, ms.iter().copied())
+    }
+    fn verify_block_argmax(&mut self, tokens: &[u32]) -> Result<(Vec<u32>, u64), String> {
+        InklingEngine::verify_block_argmax(self, tokens)
+    }
+    fn commit_verified(&mut self, accepted_len: usize) -> Result<(), String> {
+        InklingEngine::commit_verified(self, accepted_len)
+    }
+    fn verify_accept_commit(
+        &mut self,
+        tokens: &[u32],
+        parents: Option<&[i32]>,
+        budget: usize,
+    ) -> Result<AcceptOutcome, String> {
+        let eos = self.config().eos_token_id;
+        InklingEngine::verify_accept_commit(self, tokens, parents, eos, budget)
+    }
+    fn prefill_with_taps(
+        &mut self,
+        tokens: &[u32],
+        on_chunk: &mut TapSink<'_>,
+    ) -> Result<u32, String> {
+        self.prefill_chunked(tokens, &[], |eng, base_pos, taps, count| on_chunk(eng, base_pos, taps, count))
     }
 }

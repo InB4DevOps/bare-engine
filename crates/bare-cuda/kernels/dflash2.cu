@@ -354,6 +354,11 @@ extern "C" __global__ void dflash2_rope_neox_posptr_bf16(
     xh[d + half] = f32_to_bf16(x1 * c + x0 * s);
 }
 
+// One warp per (block token, query head); a CTA holds `blockDim.x / (32 * G)` tokens of one
+// KV head and blockIdx.z selects the token group, so G * blk_len may exceed one CTA.
+// Context row of position t lives in ring slot `t % kv_cap` (kv_cap <= 0: linear cache).
+// The window never exceeds kv_cap, so every attended row is resident and rows are read
+// in position order: ring and linear caches give bit-identical partials.
 extern "C" __global__ void dflash2_attn_flash_splitk_posptr_bf16(
     const uint16_t* __restrict__ q,
     const uint16_t* __restrict__ k_ctx,
@@ -369,7 +374,8 @@ extern "C" __global__ void dflash2_attn_flash_splitk_posptr_bf16(
     float attn_scale,
     float* __restrict__ part_out,
     float* __restrict__ part_m,
-    float* __restrict__ part_l
+    float* __restrict__ part_l,
+    int kv_cap
 ) {
     int ctx_len = *position;
     int kv_h = blockIdx.x;
@@ -377,9 +383,12 @@ extern "C" __global__ void dflash2_attn_flash_splitk_posptr_bf16(
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int G = num_q_heads / num_kv_heads;
+    int toks_per_cta = (int)(blockDim.x >> 5) / G;
     int g = warp_id % G;
-    int t_tok = warp_id / G;
-    if (t_tok >= blk_len) return;
+    int t_tok = blockIdx.z * toks_per_cta + warp_id / G;
+    // Warps past the block still help stage K/V tiles; they only skip the math.
+    bool active = t_tok < blk_len;
+    if (!active) t_tok = blk_len - 1;
     int h = kv_h * G + g;
     int kv_dim = num_kv_heads * 128;
 
@@ -420,6 +429,7 @@ extern "C" __global__ void dflash2_attn_flash_splitk_posptr_bf16(
             const uint16_t* base_ptr;
             if (kv_idx < ctx_count) {
                 int t = ctx_start + kv_idx;
+                if (kv_cap > 0) t %= kv_cap;
                 base_ptr = (is_v ? v_ctx : k_ctx) + (size_t)t * kv_dim + kv_h * 128;
             } else {
                 int b = kv_idx - ctx_count;
@@ -457,6 +467,7 @@ extern "C" __global__ void dflash2_attn_flash_splitk_posptr_bf16(
         __syncthreads();
     }
 
+    if (!active) return;
     size_t part_idx = ((size_t)t_tok * num_q_heads + h) * num_splits + split;
     float4* po = reinterpret_cast<float4*>(part_out + part_idx * 128);
     po[lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
@@ -464,6 +475,21 @@ extern "C" __global__ void dflash2_attn_flash_splitk_posptr_bf16(
         part_m[part_idx] = m;
         part_l[part_idx] = l;
     }
+}
+
+// out[i] = embed_table[ids[i]] for i < n (raw BF16 rows; targets without an embedding
+// RMSNorm). Token ids are read on the device so captured graphs can replay new anchors.
+extern "C" __global__ void dflash2_embed_gather_bf16(
+    uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ embed_table,
+    const int32_t* __restrict__ ids,
+    int n,
+    int D
+) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    int i = blockIdx.y;
+    if (d >= D || i >= n) return;
+    out[(size_t)i * (size_t)D + d] = embed_table[(size_t)ids[i] * (size_t)D + d];
 }
 
 // Launch-time position keeps context writes stream ordered without a host buffer.
@@ -481,6 +507,9 @@ extern "C" __global__ void dflash2_write_context_kv_bf16(
     if (i >= kv_dim) return;
     int t = blockIdx.y;
     if (t >= m_tokens) return;
+    // A chunk longer than the ring keeps only its last kv_cap rows; earlier rows would
+    // share slots with them inside this one launch.
+    if (t < m_tokens - kv_cap) return;
     int slot = (base_pos + t) % kv_cap;
     size_t dst = (size_t)slot * kv_dim + i;
     size_t src = (size_t)t * kv_dim + i;

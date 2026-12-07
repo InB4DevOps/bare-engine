@@ -28,6 +28,9 @@ use crate::weights::InklingTextWeights;
 /// Largest speculative verify batch (K + 1 for K <= 7). Verify CUDA graphs, logits rows
 /// and argmax ids are sized for this.
 pub const MAX_VERIFY_B: usize = 8;
+/// Hidden-state taps exported per token for the speculative drafters
+/// (`taps_bf16` is `[row][NUM_TAP_LAYERS][hidden]`).
+pub const NUM_TAP_LAYERS: usize = 4;
 /// Largest batched-prefill chunk. The engine sizes its per-token scratch, taps and local
 /// sliding-window KV rings for this many rows when the memory budget allows it (see
 /// `InklingEngine::new`), else for DEFAULT_PREFILL_B.
@@ -193,7 +196,7 @@ pub struct InklingEngine {
     saved_attn_conv: Vec<u64>,
     saved_mlp_conv: Vec<u64>,
 
-    taps_bf16: u64, // [8, 4, hidden] BF16
+    taps_bf16: u64, // [rows, NUM_TAP_LAYERS, hidden] BF16
 
     block_slots: Vec<u64>,
     partial_buf: u64,
@@ -313,7 +316,7 @@ impl InklingEngine {
             + tc.n_routed_experts * 4 + 2 * topk * 4                 // router logits, top-k
             + topk * (tc.intermediate_size * 2 + 4)                  // moe act, perm
             + 2 * h * 2 + tc.loop_config.gate_rank * 2               // controller concat/latent
-            + 4 * h * 2                                              // taps
+            + NUM_TAP_LAYERS * h * 2                                 // taps
             + h + h / 16 + 4                                         // native MoE: quantized input
             + topk * (tc.intermediate_size + tc.intermediate_size / 16 + 4); // and activation
         let moe_groups = Self::moe_max_groups_for(tc.n_routed_experts, max_b);
@@ -486,7 +489,7 @@ impl InklingEngine {
         let logits_host =
             DeviceBuffer::alloc_managed(MAX_VERIFY_B * tc.vocab_size * 4).map_err(|e| e.to_string())?;
         let logits_f32 = logits_host.as_device_ptr();
-        let taps_bf16 = alloc(max_b * 4 * h * 2)?;
+        let taps_bf16 = alloc(max_b * NUM_TAP_LAYERS * h * 2)?;
         let step_args = DeviceBuffer::alloc_managed(8).map_err(|e| e.to_string())?;
         let batch_tok_ids = DeviceBuffer::alloc_managed(max_b * 4).map_err(|e| e.to_string())?;
         let batch_base_pos = DeviceBuffer::alloc_managed(4).map_err(|e| e.to_string())?;
@@ -1797,7 +1800,7 @@ impl InklingEngine {
                 self.taps_bf16 + (tap_idx * h * 2) as u64,
                 m_tokens as i32,
                 h as i32,
-                (4 * h) as i32,
+                (NUM_TAP_LAYERS * h) as i32,
             )
             .map_err(|e| e.to_string())
     }

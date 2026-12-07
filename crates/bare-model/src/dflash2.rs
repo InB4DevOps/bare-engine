@@ -10,12 +10,15 @@ use bare_runtime::mem_guard::MemoryGuard;
 use serde::Deserialize;
 
 use crate::engine::InklingEngine;
+use crate::model_engine::SpecTargetEngine;
 use crate::safetensors::{SafetensorsArchive, TensorView};
 use crate::sampling::{logits_to_probs, sample_from_probs, Rng, SamplingParams};
 
 const CTX_PREFILL_BATCH: usize = 1024;
 const TOPK_CHUNKS: usize = 64;
 const TOP_K: usize = 16;
+/// Largest vocabulary the two-stage top-16 covers (64 chunks x 256 threads x 16 slots).
+const MAX_TOPK_VOCAB: usize = TOPK_CHUNKS * 256 * 16;
 
 #[derive(Debug, Clone, Deserialize)]
 struct RawRopeParams {
@@ -28,11 +31,12 @@ struct RawDflashSubConfig {
     conv_group_size: usize,
     #[allow(dead_code)]
     conv_kernel_size: usize,
-    final_logit_softcapping: f32,
+    /// `null` (Qwen4) disables the selector's tanh softcap.
+    #[serde(default)]
+    final_logit_softcapping: Option<f32>,
     mask_token_id: u32,
     selector_rank: usize,
     selector_top_k: usize,
-    #[allow(dead_code)]
     target_layer_ids: Vec<usize>,
 }
 
@@ -65,10 +69,30 @@ pub struct DFlash2Config {
     pub vocab_size: usize,
     pub block_size: usize,
     pub conv_group_size: usize,
-    pub final_logit_softcapping: f32,
+    /// Selector score softcap (`None`: no tanh capping).
+    pub final_logit_softcapping: Option<f32>,
     pub mask_token_id: u32,
     pub selector_rank: usize,
     pub selector_top_k: usize,
+    /// Target layers whose hidden states feed `fc` (`fc` input width = len * hidden).
+    pub target_layer_ids: Vec<usize>,
+}
+
+impl DFlash2Config {
+    /// Hidden-state taps the drafter consumes per context token.
+    pub fn num_taps(&self) -> usize {
+        self.target_layer_ids.len()
+    }
+
+    /// Context KV rows kept per layer: the attention window, as a ring indexed by
+    /// `position % ctx_ring_len` (the whole sequence when there is no window).
+    pub fn ctx_ring_len(&self, max_seq_len: usize) -> usize {
+        if self.sliding_window > 0 {
+            self.sliding_window.min(max_seq_len.max(1))
+        } else {
+            max_seq_len
+        }
+    }
 }
 
 impl DFlash2Config {
@@ -95,6 +119,7 @@ impl DFlash2Config {
             mask_token_id: raw.dflash_config.mask_token_id,
             selector_rank: raw.dflash_config.selector_rank,
             selector_top_k: raw.dflash_config.selector_top_k,
+            target_layer_ids: raw.dflash_config.target_layer_ids,
         })
     }
 }
@@ -138,7 +163,7 @@ struct Nvfp4Head {
 
 impl Nvfp4Head {
     fn load(
-        engine: &InklingEngine,
+        engine: &dyn SpecTargetEngine,
         kernels: &Dflash2Kernels,
         guard: &MemoryGuard,
         n: usize,
@@ -199,6 +224,8 @@ pub struct DFlash2Engine {
     _fp8_arena: Option<UnifiedArena>,
     nvfp4_head: Option<Nvfp4Head>,
     valid_vocab_size: usize,
+    /// Context KV rows per layer (ring slots; see `DFlash2Config::ctx_ring_len`).
+    ctx_ring_len: usize,
     fc: DenseMat,
     hidden_norm: u64,
     final_norm: u64,
@@ -259,7 +286,7 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> Result<(), String>
 }
 
 fn linear_bf16_or_fp8(
-    engine: &InklingEngine,
+    engine: &dyn SpecTargetEngine,
     mat: DenseMat,
     x: u64,
     m: i32,
@@ -273,14 +300,14 @@ fn linear_bf16_or_fp8(
             .map_err(|e| e.to_string())
     } else {
         engine
-            .inkling_kernels()
+            .common_kernels()
             .linear_bf16_batched(stream, x, mat.bf16, m, k, n, out)
             .map_err(|e| e.to_string())
     }
 }
 
 fn linear_ctx(
-    engine: &InklingEngine,
+    engine: &dyn SpecTargetEngine,
     mat: DenseMat,
     x: u64,
     m: i32,
@@ -292,7 +319,7 @@ fn linear_ctx(
         linear_bf16_or_fp8(engine, mat, x, m, k, n, out)
     } else {
         engine
-            .inkling_kernels()
+            .common_kernels()
             .linear_bf16_batched(engine.stream(), x, mat.bf16, m, k, n, out)
             .map_err(|e| e.to_string())
     }
@@ -301,7 +328,7 @@ fn linear_ctx(
 impl DFlash2Engine {
     pub fn load(
         dir: &Path,
-        engine: &InklingEngine,
+        engine: &dyn SpecTargetEngine,
         guard: &MemoryGuard,
         max_seq_len: usize,
     ) -> Result<Self, String> {
@@ -327,11 +354,37 @@ impl DFlash2Engine {
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let inter = cfg.intermediate_size;
         let blk = cfg.block_size;
-        let valid_vocab_size = engine.config().text_config.unpadded_vocab_size;
+        let valid_vocab_size = engine.vocab_size();
+        if valid_vocab_size > MAX_TOPK_VOCAB {
+            return Err(format!(
+                "DFlash2 top-16 covers at most {MAX_TOPK_VOCAB} vocabulary entries, target has {valid_vocab_size}"
+            ));
+        }
+        let num_taps = cfg.num_taps();
+        if num_taps == 0 || num_taps != engine.num_tap_layers() {
+            return Err(format!(
+                "DFlash2 expects {num_taps} target layer taps, the target exports {}",
+                engine.num_tap_layers()
+            ));
+        }
+        if engine.hidden_size() != h {
+            return Err(format!("DFlash2 hidden_size {h} differs from the target's {}", engine.hidden_size()));
+        }
+        let fc_shape = archive.get("fc.weight")?.meta.shape.clone();
+        if fc_shape != [h, num_taps * h] {
+            return Err(format!("DFlash2 fc.weight is {fc_shape:?}, expected [{h}, {}]", num_taps * h));
+        }
+        if !(1..=8).contains(&(cfg.num_attention_heads / cfg.num_key_value_heads.max(1))) || cfg.head_dim != 128 {
+            return Err(format!(
+                "DFlash2 attention needs head_dim 128 and 1..=8 query heads per KV head, got {} / {} / {}",
+                cfg.head_dim, cfg.num_attention_heads, cfg.num_key_value_heads
+            ));
+        }
+        let ctx_ring_len = cfg.ctx_ring_len(max_seq_len);
 
         let total_weight_bytes = archive.file_size_bytes();
         let tensor_count = archive.len();
-        let kv_bytes = cfg.num_hidden_layers * 2 * max_seq_len * kv_dim * 2;
+        let kv_bytes = cfg.num_hidden_layers * 2 * ctx_ring_len * kv_dim * 2;
         let logits_bytes = blk * valid_vocab_size * 4;
         let scratch_bytes = 48 * 1024 * 1024;
         let arena_bytes = total_weight_bytes
@@ -420,7 +473,7 @@ impl DFlash2Engine {
         // Optional FP8 quantization of fc + 5-layer dense weights when --fp8-dense is active.
         let fp8_arena = if let Some(fk) = engine.fp8_kernels() {
             let fc_n = h;
-            let fc_k = 4 * h;
+            let fc_k = num_taps * h;
             let per_layer_fp8 =
                 q_dim * h + kv_dim * h + kv_dim * h + h * q_dim + inter * h + inter * h + h * inter;
             let per_layer_scales = (q_dim + kv_dim + kv_dim + h + inter + inter + h) * 4;
@@ -478,8 +531,8 @@ impl DFlash2Engine {
         let mut k_ctx_caches = Vec::with_capacity(cfg.num_hidden_layers);
         let mut v_ctx_caches = Vec::with_capacity(cfg.num_hidden_layers);
         for _ in 0..cfg.num_hidden_layers {
-            k_ctx_caches.push(alloc(max_seq_len * kv_dim * 2)?);
-            v_ctx_caches.push(alloc(max_seq_len * kv_dim * 2)?);
+            k_ctx_caches.push(alloc(ctx_ring_len * kv_dim * 2)?);
+            v_ctx_caches.push(alloc(ctx_ring_len * kv_dim * 2)?);
         }
 
         let mask_embed = alloc(h * 2)?;
@@ -489,20 +542,32 @@ impl DFlash2Engine {
         unsafe {
             draft_toks_buf.as_host_slice_mut::<i32>()[0] = cfg.mask_token_id as i32;
         }
-        // Precompute mask_embed using InklingEngine's embed + embed_norm convention.
-        engine
-            .inkling_kernels()
-            .embed_lookup(
+        // Precompute mask_embed with the target's input-embedding convention.
+        match engine.embed_norm_ptr() {
+            Some((norm, eps)) => engine.common_kernels().embed_lookup(
                 engine.stream(),
                 engine.embed_ptr(),
-                engine.embed_norm_ptr(),
+                norm,
                 draft_toks_buf.as_device_ptr(),
                 h as i32,
-                engine.config().text_config.rms_norm_eps,
+                eps,
                 mask_embed,
-            )
-            .map_err(|e| e.to_string())?;
+            ),
+            None => d2k.embed_gather(
+                engine.stream(),
+                mask_embed,
+                engine.embed_ptr(),
+                draft_toks_buf.as_device_ptr(),
+                1,
+                h as i32,
+            ),
+        }
+        .map_err(|e| e.to_string())?;
         engine.stream().synchronize().map_err(|e| e.to_string())?;
+        eprintln!(
+            "DFlash2 drafter arena {arena_bytes} device bytes (context KV ring {ctx_ring_len} rows x {} layers = {kv_bytes} bytes, {num_taps} taps)",
+            cfg.num_hidden_layers
+        );
 
         let ctx_fc_out = alloc(CTX_PREFILL_BATCH * h * 2)?;
         let ctx_k = alloc(CTX_PREFILL_BATCH * kv_dim * 2)?;
@@ -547,6 +612,7 @@ impl DFlash2Engine {
             _fp8_arena: fp8_arena,
             nvfp4_head,
             valid_vocab_size,
+            ctx_ring_len,
             fc,
             hidden_norm,
             final_norm,
@@ -592,17 +658,22 @@ impl DFlash2Engine {
         self.cfg.num_key_value_heads * self.cfg.head_dim * 2
     }
 
-    pub fn ctx_snapshot_bytes(&self, engine: &InklingEngine) -> usize {
-        2 * self.k_ctx_caches.len()
-            * (engine.max_seq_len * self.ctx_row_bytes() + DEFAULT_ARENA_ALIGN)
+    /// Context KV rows kept per layer (the ring size).
+    pub fn ctx_ring_len(&self) -> usize {
+        self.ctx_ring_len
+    }
+
+    pub fn ctx_snapshot_bytes(&self, engine: &dyn SpecTargetEngine) -> usize {
+        let _ = engine;
+        2 * self.k_ctx_caches.len() * (self.ctx_ring_len * self.ctx_row_bytes() + DEFAULT_ARENA_ALIGN)
     }
 
     pub fn alloc_ctx_snapshot(
         &self,
-        engine: &InklingEngine,
+        engine: &dyn SpecTargetEngine,
         guard: &MemoryGuard,
     ) -> Result<Dflash2Snapshot, String> {
-        let layer_bytes = engine.max_seq_len * self.ctx_row_bytes();
+        let layer_bytes = self.ctx_ring_len * self.ctx_row_bytes();
         let n = self.k_ctx_caches.len();
         let mut arena = UnifiedArena::allocate_device(self.ctx_snapshot_bytes(engine), guard)
             .map_err(|e| e.to_string())?;
@@ -625,15 +696,18 @@ impl DFlash2Engine {
         })
     }
 
+    /// Swaps the context KV of the first `rows` positions with `snap`. Position `p` lives
+    /// in slot `p % ctx_ring_len`, so `rows` positions occupy the first
+    /// `min(rows, ctx_ring_len)` slots.
     pub fn swap_ctx(
         &self,
-        engine: &InklingEngine,
+        engine: &dyn SpecTargetEngine,
         snap: &mut Dflash2Snapshot,
         rows: usize,
     ) -> Result<(), String> {
-        let ik = engine.inkling_kernels();
+        let ik = engine.common_kernels();
         let stream = engine.stream();
-        let bytes = rows.min(engine.max_seq_len) * self.ctx_row_bytes();
+        let bytes = rows.min(self.ctx_ring_len) * self.ctx_row_bytes();
         for i in 0..self.k_ctx_caches.len() {
             ik.swap_bytes(stream, self.k_ctx_caches[i], snap.k_ctx_caches[i], bytes)
                 .map_err(|e| e.to_string())?;
@@ -644,11 +718,16 @@ impl DFlash2Engine {
     }
 
     pub(crate) fn ssd_ctx_geom(&self) -> String {
-        format!("dflash2 layers={} row={}", self.k_ctx_caches.len(), self.ctx_row_bytes())
+        format!(
+            "dflash2 layers={} row={} ring={}",
+            self.k_ctx_caches.len(),
+            self.ctx_row_bytes(),
+            self.ctx_ring_len
+        )
     }
 
     pub(crate) fn ssd_ctx_regions(&self, max_seq_len: usize, pos: usize) -> Vec<(u64, usize)> {
-        let bytes = pos.min(max_seq_len) * self.ctx_row_bytes();
+        let bytes = pos.min(max_seq_len).min(self.ctx_ring_len) * self.ctx_row_bytes();
         let mut r = Vec::with_capacity(2 * self.k_ctx_caches.len());
         for i in 0..self.k_ctx_caches.len() {
             r.push((self.k_ctx_caches[i], bytes));
@@ -659,7 +738,7 @@ impl DFlash2Engine {
 
     pub fn commit_context(
         &mut self,
-        engine: &InklingEngine,
+        engine: &dyn SpecTargetEngine,
         taps_bf16: u64,
         start_pos: usize,
         count: usize,
@@ -673,13 +752,14 @@ impl DFlash2Engine {
 
     fn enqueue_context(
         &self,
-        engine: &InklingEngine,
+        engine: &dyn SpecTargetEngine,
         taps_bf16: u64,
         start_pos: usize,
         count: usize,
     ) -> Result<(), String> {
         let stream = engine.stream();
-        let ik = engine.inkling_kernels();
+        let ik = engine.common_kernels();
+        let num_taps = self.cfg.num_taps();
         let h = self.cfg.hidden_size as i32;
         let kv_dim = (self.cfg.num_key_value_heads * self.cfg.head_dim) as i32;
         let eps = self.cfg.rms_norm_eps;
@@ -690,9 +770,9 @@ impl DFlash2Engine {
             let m = m_usize as i32;
             let m_u32 = m_usize as u32;
             let pos = start_pos + done;
-            let taps_chunk = taps_bf16 + (done * 4 * self.cfg.hidden_size * 2) as u64;
+            let taps_chunk = taps_bf16 + (done * num_taps * self.cfg.hidden_size * 2) as u64;
 
-            linear_ctx(engine, self.fc, taps_chunk, m, 4 * h, h, self.ctx_fc_out)?;
+            linear_ctx(engine, self.fc, taps_chunk, m, num_taps as i32 * h, h, self.ctx_fc_out)?;
             ik.rms_norm_bf16(
                 stream,
                 m_u32,
@@ -737,7 +817,7 @@ impl DFlash2Engine {
                     pos as i32,
                     m,
                     kv_dim,
-                    engine.max_seq_len as i32,
+                    self.ctx_ring_len as i32,
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -750,11 +830,11 @@ impl DFlash2Engine {
 
     fn run_draft_block_backbone(
         &self,
-        engine: &InklingEngine,
+        engine: &dyn SpecTargetEngine,
         blk: usize,
     ) -> Result<(), String> {
         let stream = engine.stream();
-        let ik = engine.inkling_kernels();
+        let ik = engine.common_kernels();
         let m = blk as i32;
         let m_u32 = blk as u32;
         let h = self.cfg.hidden_size as i32;
@@ -768,15 +848,26 @@ impl DFlash2Engine {
         let attn_scale = (self.cfg.head_dim as f32).powf(-0.5);
         let win = self.cfg.sliding_window as i32;
 
-        ik.embed_lookup(
-            stream,
-            engine.embed_ptr(),
-            engine.embed_norm_ptr(),
-            self.draft_toks_buf.as_device_ptr(),
-            h,
-            eps,
-            self.blk_hidden,
-        )
+        // Anchor row. The normed lookup keeps the drafter's eps (historical numerics).
+        match engine.embed_norm_ptr() {
+            Some((norm, _)) => ik.embed_lookup(
+                stream,
+                engine.embed_ptr(),
+                norm,
+                self.draft_toks_buf.as_device_ptr(),
+                h,
+                eps,
+                self.blk_hidden,
+            ),
+            None => self.d2k.embed_gather(
+                stream,
+                self.blk_hidden,
+                engine.embed_ptr(),
+                self.draft_toks_buf.as_device_ptr(),
+                1,
+                h,
+            ),
+        }
         .map_err(|e| e.to_string())?;
         for b in 1..blk {
             ik.copy_bf16(
@@ -895,6 +986,7 @@ impl DFlash2Engine {
                     self.blk_attn_part_out,
                     self.blk_attn_part_m,
                     self.blk_attn_part_l,
+                    self.ctx_ring_len as i32,
                 )
                 .map_err(|e| e.to_string())?;
             self.dk
@@ -1069,7 +1161,7 @@ impl DFlash2Engine {
             .map_err(|e| e.to_string())
     }
 
-    fn ensure_draft_graph(&mut self, engine: &InklingEngine, blk: usize) -> Result<(), String> {
+    fn ensure_draft_graph(&mut self, engine: &dyn SpecTargetEngine, blk: usize) -> Result<(), String> {
         if self.draft_graphs[blk].is_some() {
             return Ok(());
         }
@@ -1094,7 +1186,7 @@ impl DFlash2Engine {
                 self.h_proj_bf16,
                 self.pred_codebook,
                 self.succ_codebook,
-                self.cfg.final_logit_softcapping,
+                self.cfg.final_logit_softcapping.unwrap_or(0.0),
                 (blk - 1) as i32,
             )
         }).map_err(|e| launch_error.unwrap_or_else(|| e.to_string()))?;
@@ -1104,7 +1196,7 @@ impl DFlash2Engine {
 
     fn launch_draft_graph(
         &mut self,
-        engine: &InklingEngine,
+        engine: &dyn SpecTargetEngine,
         anchor_tok: u32,
         start_pos: usize,
         blk: usize,
@@ -1123,7 +1215,7 @@ impl DFlash2Engine {
 
     pub fn draft_block(
         &mut self,
-        engine: &InklingEngine,
+        engine: &dyn SpecTargetEngine,
         anchor_tok: u32,
         start_pos: usize,
         draft_steps: usize,
@@ -1143,7 +1235,7 @@ impl DFlash2Engine {
         Ok(out)
     }
 
-    fn ensure_tree_draft_graph(&mut self, engine: &InklingEngine, blk: usize) -> Result<(), String> {
+    fn ensure_tree_draft_graph(&mut self, engine: &dyn SpecTargetEngine, blk: usize) -> Result<(), String> {
         if self.tree_draft_graphs[blk].is_some() {
             return Ok(());
         }
@@ -1169,7 +1261,7 @@ impl DFlash2Engine {
                 self.h_proj_bf16,
                 self.pred_codebook,
                 self.succ_codebook,
-                self.cfg.final_logit_softcapping,
+                self.cfg.final_logit_softcapping.unwrap_or(0.0),
                 (blk - 1) as i32,
             )
         })
@@ -1181,7 +1273,7 @@ impl DFlash2Engine {
     /// Captures (without executing) the tree draft graphs for each draft length in `steps`.
     pub fn prewarm_tree_draft_graphs(
         &mut self,
-        engine: &InklingEngine,
+        engine: &dyn SpecTargetEngine,
         steps: impl IntoIterator<Item = usize>,
     ) -> Result<(), String> {
         for k in steps {
@@ -1196,7 +1288,7 @@ impl DFlash2Engine {
     /// score margin, at no extra backbone cost.
     pub fn draft_tree(
         &mut self,
-        engine: &InklingEngine,
+        engine: &dyn SpecTargetEngine,
         anchor_tok: u32,
         start_pos: usize,
         draft_steps: usize,
@@ -1226,7 +1318,7 @@ impl DFlash2Engine {
 
     pub fn draft_block_sampled(
         &mut self,
-        engine: &InklingEngine,
+        engine: &dyn SpecTargetEngine,
         anchor_tok: u32,
         start_pos: usize,
         draft_steps: usize,

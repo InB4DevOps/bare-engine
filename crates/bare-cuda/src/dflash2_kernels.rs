@@ -15,6 +15,7 @@ pub struct Dflash2Kernels {
     rope_neox_posptr: *mut c_void,
     attn_flash_splitk_posptr: *mut c_void,
     write_context_kv: *mut c_void,
+    embed_gather: *mut c_void,
     quantize_nvfp4: *mut c_void,
     linear_nvfp4: [*mut c_void; 7],
 }
@@ -75,6 +76,7 @@ impl Dflash2Kernels {
             rope_neox_posptr: get("dflash2_rope_neox_posptr_bf16")?,
             attn_flash_splitk_posptr: get("dflash2_attn_flash_splitk_posptr_bf16")?,
             write_context_kv: get("dflash2_write_context_kv_bf16")?,
+            embed_gather: get("dflash2_embed_gather_bf16")?,
             quantize_nvfp4: get("dflash2_quantize_bf16_to_nvfp4")?,
             linear_nvfp4: [
                 get("dflash2_linear_nvfp4_batched_f32_m1")?,
@@ -307,9 +309,22 @@ impl Dflash2Kernels {
         mut part_out: u64,
         mut part_m: u64,
         mut part_l: u64,
+        mut kv_cap: i32,
     ) -> Result<(), CudaError> {
         let g = num_q_heads / num_kv_heads;
-        let threads = (32 * g * blk_len) as u32;
+        if g <= 0 || blk_len <= 0 || 32 * g > 1024 {
+            return Err(CudaError {
+                code: -1,
+                name: String::from("DFLASH2_ATTN_SHAPE"),
+                message: format!("unsupported GQA shape: {num_q_heads} q heads / {num_kv_heads} kv heads, block {blk_len}"),
+                op: "dflash2_attn_flash_splitk_posptr",
+            });
+        }
+        // Whole block in one CTA when it fits (the historical launch); otherwise token
+        // groups along grid z (e.g. 8 query heads per KV head x 8 block tokens).
+        let toks_per_cta = (1024 / (32 * g)).min(blk_len);
+        let threads = (32 * g * toks_per_cta) as u32;
+        let groups = (blk_len as u32).div_ceil(toks_per_cta as u32);
         let mut p = [
             &mut q as *mut _ as *mut c_void,
             &mut k_ctx as *mut _ as *mut c_void,
@@ -326,10 +341,11 @@ impl Dflash2Kernels {
             &mut part_out as *mut _ as *mut c_void,
             &mut part_m as *mut _ as *mut c_void,
             &mut part_l as *mut _ as *mut c_void,
+            &mut kv_cap as *mut _ as *mut c_void,
         ];
         launch_raw(
             self.attn_flash_splitk_posptr,
-            (num_kv_heads as u32, num_splits as u32, 1),
+            (num_kv_heads as u32, num_splits as u32, groups),
             (threads, 1, 1),
             stream,
             &mut p,
@@ -366,6 +382,26 @@ impl Dflash2Kernels {
             stream,
             &mut p,
         )
+    }
+
+    /// `out[i] = embed_table[ids[i]]` for `i < n` (raw BF16 rows of width `d`).
+    pub fn embed_gather(
+        &self,
+        stream: &CudaStream,
+        mut out: u64,
+        mut embed_table: u64,
+        mut ids: u64,
+        mut n: i32,
+        mut d: i32,
+    ) -> Result<(), CudaError> {
+        let mut p = [
+            &mut out as *mut _ as *mut c_void,
+            &mut embed_table as *mut _ as *mut c_void,
+            &mut ids as *mut _ as *mut c_void,
+            &mut n as *mut _ as *mut c_void,
+            &mut d as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.embed_gather, ((d as u32).div_ceil(256), n as u32, 1), (256, 1, 1), stream, &mut p)
     }
 
     pub fn quantize_bf16_to_nvfp4(
@@ -713,7 +749,7 @@ mod tests {
                 &stream, q.as_device_ptr(), k.as_device_ptr(), v.as_device_ptr(),
                 bk.as_device_ptr(), bv.as_device_ptr(), pos.as_device_ptr(),
                 blk, q_heads, kv_heads, window, splits, scale,
-                got[0].as_device_ptr(), got[1].as_device_ptr(), got[2].as_device_ptr(),
+                got[0].as_device_ptr(), got[1].as_device_ptr(), got[2].as_device_ptr(), 0,
             )
         }).unwrap();
         let q_bytes = unsafe { std::slice::from_raw_parts(q_bits.as_ptr().cast::<u8>(), q_len * 2) };
@@ -735,6 +771,154 @@ mod tests {
             for i in 0..sizes.len() {
                 assert_eq!(download::<u32>(&stream, &got[i], sizes[i]), download::<u32>(&stream, &want[i], sizes[i]));
             }
+        }
+    }
+
+    /// Context written through `write_context_kv` into a `cap`-slot ring and read with
+    /// `kv_cap = cap` gives bit-identical attention partials to a linear cache, including
+    /// positions that wrapped the ring several times.
+    #[test]
+    fn dflash2_ring_kv_matches_linear_bit_exact() {
+        let dev = CudaDevice::get(0).unwrap();
+        let _ctx = CudaContext::primary(&dev).unwrap();
+        let stream = CudaStream::new().unwrap();
+        let kernels = Dflash2Kernels::load().unwrap();
+        let (blk, q_heads, kv_heads, dim, splits) = (8i32, 32i32, 8i32, 128i32, 8i32);
+        let (cap, total) = (48usize, 301usize);
+        let kv_dim = (kv_heads * dim) as usize;
+        let sequence = |n: usize, salt: usize| {
+            (0..n).map(|i| f32_to_bf16((((i * 131 + salt) % 127) as f32 - 63.0) / 97.0)).collect::<Vec<u16>>()
+        };
+        let k_all = sequence(total * kv_dim, 5);
+        let v_all = sequence(total * kv_dim, 17);
+        let k_lin = upload(&stream, &k_all);
+        let v_lin = upload(&stream, &v_all);
+        let k_ring = DeviceBuffer::alloc(cap * kv_dim * 2).unwrap();
+        let v_ring = DeviceBuffer::alloc(cap * kv_dim * 2).unwrap();
+        let q = upload(&stream, &sequence((blk * q_heads * dim) as usize, 1));
+        let bk = upload(&stream, &sequence(blk as usize * kv_dim, 27));
+        let bv = upload(&stream, &sequence(blk as usize * kv_dim, 36));
+        let rows = (blk * q_heads * splits) as usize;
+        let sizes = [rows * dim as usize, rows, rows];
+        let partials = || sizes.map(|len| DeviceBuffer::alloc(len * 4).unwrap());
+        let (got, want) = (partials(), partials());
+        let mut pos = DeviceBuffer::alloc_managed(4).unwrap();
+        let scale = (dim as f32).powf(-0.5);
+        let mut written = 0usize;
+        // Commit in uneven chunks (as prefill + verify commits do) and attend after each.
+        for end in [5usize, 47, 48, 49, 96, 130, 200, 301] {
+            let m = end - written;
+            let src = |buf: &DeviceBuffer| buf.as_device_ptr() + (written * kv_dim * 2) as u64;
+            kernels
+                .write_context_kv(&stream, src(&k_lin), src(&v_lin), k_ring.as_device_ptr(), v_ring.as_device_ptr(),
+                    written as i32, m as i32, kv_dim as i32, cap as i32)
+                .unwrap();
+            written = end;
+            unsafe { pos.as_host_slice_mut::<i32>()[0] = end as i32 };
+            for (cache, kv_cap, out) in [((&k_lin, &v_lin), 0, &want), ((&k_ring, &v_ring), cap as i32, &got)] {
+                kernels
+                    .attn_flash_splitk_posptr(
+                        &stream, q.as_device_ptr(), cache.0.as_device_ptr(), cache.1.as_device_ptr(),
+                        bk.as_device_ptr(), bv.as_device_ptr(), pos.as_device_ptr(),
+                        blk, q_heads, kv_heads, cap as i32, splits, scale,
+                        out[0].as_device_ptr(), out[1].as_device_ptr(), out[2].as_device_ptr(), kv_cap,
+                    )
+                    .unwrap();
+            }
+            for i in 0..sizes.len() {
+                assert_eq!(
+                    download::<u32>(&stream, &got[i], sizes[i]),
+                    download::<u32>(&stream, &want[i], sizes[i]),
+                    "ring partials differ at ctx_len={end} (part {i})"
+                );
+            }
+        }
+    }
+
+    /// Qwen4 DFlash2 geometry (16 query / 2 KV heads, block 8: 2048 warps-worth of threads)
+    /// launches as token groups along grid z and matches a CPU softmax reference.
+    #[test]
+    fn dflash2_attention_supports_wide_gqa_groups() {
+        let dev = CudaDevice::get(0).unwrap();
+        let _ctx = CudaContext::primary(&dev).unwrap();
+        let stream = CudaStream::new().unwrap();
+        let kernels = Dflash2Kernels::load().unwrap();
+        let (blk, q_heads, kv_heads, dim, splits, window, ring) = (8usize, 16usize, 2usize, 128usize, 8usize, 32usize, 32usize);
+        let ctx_len = 75usize;
+        let kv_dim = kv_heads * dim;
+        let sequence = |n: usize, salt: usize| {
+            (0..n).map(|i| f32_to_bf16((((i * 37 + salt) % 61) as f32 - 30.0) / 41.0)).collect::<Vec<u16>>()
+        };
+        let q_bits = sequence(blk * q_heads * dim, 3);
+        let k_bits = sequence(ring * kv_dim, 7);
+        let v_bits = sequence(ring * kv_dim, 11);
+        let bk_bits = sequence(blk * kv_dim, 13);
+        let bv_bits = sequence(blk * kv_dim, 19);
+        let (q, k, v) = (upload(&stream, &q_bits), upload(&stream, &k_bits), upload(&stream, &v_bits));
+        let (bk, bv) = (upload(&stream, &bk_bits), upload(&stream, &bv_bits));
+        let mut pos = DeviceBuffer::alloc_managed(4).unwrap();
+        unsafe { pos.as_host_slice_mut::<i32>()[0] = ctx_len as i32 };
+        let rows = blk * q_heads * splits;
+        let (po, pm, pl) = (
+            DeviceBuffer::alloc(rows * dim * 4).unwrap(),
+            DeviceBuffer::alloc(rows * 4).unwrap(),
+            DeviceBuffer::alloc(rows * 4).unwrap(),
+        );
+        let scale = (dim as f32).powf(-0.5);
+        kernels
+            .attn_flash_splitk_posptr(
+                &stream, q.as_device_ptr(), k.as_device_ptr(), v.as_device_ptr(), bk.as_device_ptr(),
+                bv.as_device_ptr(), pos.as_device_ptr(), blk as i32, q_heads as i32, kv_heads as i32,
+                window as i32, splits as i32, scale, po.as_device_ptr(), pm.as_device_ptr(), pl.as_device_ptr(),
+                ring as i32,
+            )
+            .unwrap();
+        let (po, pm, pl) = (download::<f32>(&stream, &po, rows * dim), download::<f32>(&stream, &pm, rows), download::<f32>(&stream, &pl, rows));
+        let f = |b: &[u16], i: usize| bf16_to_f32(b[i]);
+        for t in 0..blk {
+            for h in 0..q_heads {
+                let kvh = h / (q_heads / kv_heads);
+                // Keys: the last `window` context positions (ring slots), then the block.
+                let keys: Vec<(&[u16], &[u16], usize)> = (ctx_len - window..ctx_len)
+                    .map(|p| (k_bits.as_slice(), v_bits.as_slice(), (p % ring) * kv_dim + kvh * dim))
+                    .chain((0..blk).map(|b| (bk_bits.as_slice(), bv_bits.as_slice(), b * kv_dim + kvh * dim)))
+                    .collect();
+                let qo = (t * q_heads + h) * dim;
+                let scores: Vec<f32> = keys
+                    .iter()
+                    .map(|(kb, _, o)| (0..dim).map(|d| f(&q_bits, qo + d) * scale * f(kb, o + d)).sum())
+                    .collect();
+                let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let w: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+                let den: f32 = w.iter().sum();
+                // Merge the GPU split partials.
+                let base = (t * q_heads + h) * splits;
+                let gm = (0..splits).map(|s| pm[base + s]).fold(f32::NEG_INFINITY, f32::max);
+                let gl: f32 = (0..splits).map(|s| pl[base + s] * (pm[base + s] - gm).exp()).sum();
+                for d in 0..dim {
+                    let want: f32 = keys.iter().zip(&w).map(|((_, vb, o), wi)| wi * f(vb, o + d)).sum::<f32>() / den;
+                    let got: f32 = (0..splits).map(|s| po[(base + s) * dim + d] * (pm[base + s] - gm).exp()).sum::<f32>() / gl;
+                    assert!((got - want).abs() < 2e-3, "t={t} h={h} d={d}: got {got} want {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dflash2_embed_gather_copies_rows() {
+        let dev = CudaDevice::get(0).unwrap();
+        let _ctx = CudaContext::primary(&dev).unwrap();
+        let stream = CudaStream::new().unwrap();
+        let kernels = Dflash2Kernels::load().unwrap();
+        let (vocab, d) = (37usize, 300usize);
+        let table: Vec<u16> = (0..vocab * d).map(|i| (i * 7 % 65521) as u16).collect();
+        let ids = [5i32, 36, 0, 5];
+        let (t, i) = (upload(&stream, &table), upload(&stream, &ids));
+        let out = DeviceBuffer::alloc(ids.len() * d * 2).unwrap();
+        kernels.embed_gather(&stream, out.as_device_ptr(), t.as_device_ptr(), i.as_device_ptr(), ids.len() as i32, d as i32).unwrap();
+        let got = download::<u16>(&stream, &out, ids.len() * d);
+        for (r, &id) in ids.iter().enumerate() {
+            assert_eq!(&got[r * d..(r + 1) * d], &table[id as usize * d..(id as usize + 1) * d]);
         }
     }
 
