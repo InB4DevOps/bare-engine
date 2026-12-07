@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{GenerateParams, GenerateStats, ResponseFormat, StreamEvent};
+use crate::{ChatTemplateKwargs, GenerateParams, GenerateStats, ResponseFormat, StreamEvent};
 
 #[derive(Deserialize)]
 struct Request {
@@ -18,6 +18,9 @@ struct Request {
     tools: Option<Vec<Value>>,
     tool_choice: Option<Value>,
     thinking: Option<Value>,
+    reasoning_effort: Option<Value>,
+    enable_thinking: Option<bool>,
+    chat_template_kwargs: Option<ChatTemplateKwargs>,
     temperature: Option<f32>,
     top_p: Option<f32>,
     stop_sequences: Option<Vec<String>>,
@@ -178,23 +181,32 @@ pub(crate) fn parse(body: &[u8], count_only: bool) -> Result<Parsed, String> {
     {
         return Err("metadata.user_id must be a string".into());
     }
-    let reasoning_effort = match req.thinking.as_ref() {
-        None => 0.0,
-        Some(thinking) => match field(thinking, "type")? {
-            "disabled" => 0.0,
-            "adaptive" => 0.5,
-            "enabled" => match thinking["budget_tokens"]
-                .as_u64()
-                .filter(|&n| n > 0)
-                .ok_or("thinking.budget_tokens must be positive")?
-            {
-                1..=2048 => 0.2,
-                2049..=8192 => 0.5,
-                _ => 0.8,
-            },
+    let native_thinking = match req.thinking.as_ref() {
+        None => None,
+        Some(thinking) => Some(match field(thinking, "type")? {
+            "disabled" => (false, 0.0),
+            "adaptive" => (true, 0.5),
+            "enabled" => {
+                let budget = thinking["budget_tokens"]
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or("thinking.budget_tokens must be positive")?;
+                (true, match budget {
+                    1..=2048 => 0.2,
+                    2049..=8192 => 0.5,
+                    _ => 0.8,
+                })
+            }
             _ => return Err("unsupported thinking type".into()),
-        },
+        }),
     };
+    let thinking = req.chat_template_kwargs.unwrap_or_default();
+    let reasoning_effort = thinking.resolve(
+        req.enable_thinking,
+        req.reasoning_effort.as_ref(),
+        native_thinking,
+        0.0,
+    )?;
     let mut tools = req
         .tools
         .map(|tools| {
@@ -264,6 +276,7 @@ pub(crate) fn parse(body: &[u8], count_only: bool) -> Result<Parsed, String> {
     {
         return Err("messages must include a user turn".into());
     }
+    thinking.apply_to_history(&mut messages);
     let (_, prompt, image_urls) = crate::extract_chat_multimodal(&messages)?;
     let stop = req.stop_sequences.unwrap_or_default();
     if stop.iter().any(String::is_empty) {
