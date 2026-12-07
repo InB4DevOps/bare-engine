@@ -7,6 +7,7 @@ pub mod lookup;
 pub mod model_engine;
 pub mod prefix_cache;
 pub mod qwen3_moe;
+pub mod qwen4_config;
 pub mod safetensors;
 pub mod sampling;
 pub mod structured;
@@ -32,7 +33,13 @@ pub use engine::{EngineSnapshot, GenOutput, InklingEngine, DEFAULT_PREFILL_B, MA
 pub use lookup::SuffixLookup;
 pub use model_engine::{generate_stream, BareModelEngine, ModelKind};
 pub use prefix_cache::{PrefixCache, PrefixLru, PrefixPick, PrefixStore, QwenPrefixCache};
-pub use qwen3_moe::{render_qwen_chat, Qwen3MoeConfig, Qwen3MoeEngine, QwenBinding, QwenSnapshot, ShardedSafetensors};
+pub use qwen3_moe::{
+    render_qwen_chat, Qwen3MoeConfig, Qwen3MoeEngine, QwenBinding, QwenSnapshot, ShardedSafetensors,
+};
+pub use qwen4_config::{
+    is_qwen4_dir, reject_multimodal_inputs, Qwen4Config, Qwen4DrafterInspect, Qwen4Inspect,
+    Qwen4LayerKind, Qwen4TensorGroup,
+};
 pub use safetensors::{DType, MmapFile, SafetensorsArchive, TensorMeta, TensorView};
 pub use sampling::{find_stop_suffix, logits_to_probs, sample_from_probs, Rng, SamplingParams};
 pub use tokenizer::{
