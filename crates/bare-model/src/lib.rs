@@ -8,6 +8,7 @@ pub mod model_engine;
 pub mod prefix_cache;
 pub mod qwen3_moe;
 pub mod qwen4_protocol;
+pub mod qwen4_shortlist;
 pub mod safetensors;
 pub mod sampling;
 pub mod structured;

@@ -7,6 +7,11 @@ use std::rc::Rc;
 
 use serde_json::{Map, Value};
 
+use crate::qwen4_protocol::{
+    EOS_TOKEN_IDS, SUPPORTED_REASONING_EFFORTS, THINK_CLOSE_ID, THINK_OPEN_ID, TOOL_OPEN_ID,
+};
+use crate::qwen4_shortlist::{QWEN4_BASE_VOCAB_SIZE, QWEN4_VOCAB_SIZE};
+
 const MAX_DEPTH: usize = 64;
 const OBJECT: u8 = 1;
 const ARRAY: u8 = 2;
@@ -1060,13 +1065,20 @@ pub struct TokenVocabulary {
     plain_chars: Vec<usize>,
     plain: TokenTrie,
     syntax: TokenTrie,
+    is_qwen4: bool,
 }
 
 impl TokenVocabulary {
     pub fn from_dir(dir: &Path) -> Result<Self, String> {
-        let file = std::fs::File::open(dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
-        let json =
-            serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
+        let compat = dir.join("tokenizer-compat/tokenizer.json");
+        let path = if compat.is_file() {
+            compat
+        } else {
+            dir.join("tokenizer.json")
+        };
+        let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let json = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
         Self::from_json(&json)
     }
 
@@ -1083,11 +1095,30 @@ impl TokenVocabulary {
                 .and_then(|v| u32::try_from(v).ok())
                 .ok_or("invalid tokenizer vocabulary id")
         };
+        let tokens = json["added_tokens"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        // Match the Qwen4 tokenizer by its base vocabulary and protocol IDs.
+        // Other ByteLevel models retain their individual AddedToken flags.
+        let is_qwen4 = vocab.len() >= QWEN4_BASE_VOCAB_SIZE
+            && [
+                (THINK_OPEN_ID, "<think>"),
+                (THINK_CLOSE_ID, "</think>"),
+                (TOOL_OPEN_ID, "<tool_call>"),
+            ]
+            .into_iter()
+            .all(|(id, spelling)| {
+                vocab.get(spelling).is_some_and(|value| value == id)
+                    || tokens
+                        .iter()
+                        .any(|token| token["id"] == id && token["content"] == spelling)
+            });
         let mut added = BTreeMap::new();
-        if let Some(tokens) = json["added_tokens"].as_array() {
-            for token in tokens {
-                let id = ids(&token["id"])?;
-                let entry = if token["special"] == true {
+        for token in tokens {
+            let id = ids(&token["id"])?;
+            let entry =
+                if token["special"] == true || (is_qwen4 && id as usize >= QWEN4_BASE_VOCAB_SIZE) {
                     None
                 } else {
                     Some(
@@ -1096,8 +1127,7 @@ impl TokenVocabulary {
                             .ok_or("missing added token content")?,
                     )
                 };
-                added.insert(id, entry);
-            }
+            added.insert(id, entry);
         }
         let mut pieces = Vec::new();
         let alphabet = crate::tokenizer::byte_level_alphabet();
@@ -1116,7 +1146,7 @@ impl TokenVocabulary {
         };
         for (piece, id) in vocab {
             let id = ids(id)?;
-            if added.contains_key(&id) {
+            if added.contains_key(&id) || (is_qwen4 && id as usize >= QWEN4_BASE_VOCAB_SIZE) {
                 continue;
             }
             let bytes = piece
@@ -1140,7 +1170,12 @@ impl TokenVocabulary {
                 insert(id, bytes)?;
             }
         }
-        Ok(Self::new(pieces))
+        if is_qwen4 {
+            pieces.resize_with(QWEN4_VOCAB_SIZE, || None);
+        }
+        let mut vocabulary = Self::new(pieces);
+        vocabulary.is_qwen4 = is_qwen4;
+        Ok(vocabulary)
     }
 
     fn new(pieces: Vec<Option<Box<[u8]>>>) -> Self {
@@ -1165,6 +1200,7 @@ impl TokenVocabulary {
             plain_chars,
             plain,
             syntax,
+            is_qwen4: false,
         }
     }
 
@@ -1245,6 +1281,32 @@ pub struct StructuredSampler<'a> {
 }
 
 impl<'a> StructuredSampler<'a> {
+    /// Start JSON immediately in off mode, or after Qwen4's closing think token.
+    /// The JSON grammar accepts leading whitespace, including whitespace merged
+    /// into the first JSON token.
+    pub fn for_qwen4(
+        schema: &'a Schema,
+        vocabulary: &'a TokenVocabulary,
+        effort: &str,
+        seed: Option<u64>,
+    ) -> Result<Self, String> {
+        if !vocabulary.is_qwen4 {
+            return Err("structured Qwen4 sampling requires a Qwen4 token vocabulary".into());
+        }
+        if !SUPPORTED_REASONING_EFFORTS.contains(&effort) {
+            return Err(format!("unsupported Qwen4 reasoning effort: {effort:?}"));
+        }
+        let boundary = (effort != "off").then_some(THINK_CLOSE_ID);
+        Ok(Self::new(
+            schema,
+            vocabulary,
+            boundary,
+            &[THINK_OPEN_ID],
+            &EOS_TOKEN_IDS,
+            seed,
+        ))
+    }
+
     pub fn new(
         schema: &'a Schema,
         vocabulary: &'a TokenVocabulary,
@@ -1858,6 +1920,199 @@ mod tests {
         assert_eq!(vocab.piece(1), Some([0xc3].as_slice()));
         assert_eq!(vocab.piece(2), Some([0xa9].as_slice()));
         assert_eq!(vocab.piece(3), None);
+    }
+
+    fn qwen4_structured_fixture() -> Option<(&'static Path, &'static TokenVocabulary)> {
+        use std::sync::OnceLock;
+        use std::time::Instant;
+        static FIXTURE: OnceLock<Option<(std::path::PathBuf, TokenVocabulary)>> = OnceLock::new();
+        let fixture = FIXTURE.get_or_init(|| {
+            let configured = std::env::var_os("BARE_QWEN4_REFERENCE_DIR");
+            let root = configured
+                .as_deref()
+                .map(Path::new)
+                .unwrap_or_else(|| Path::new("/home/decapostos/Qwen4-35B-A3B"));
+            if configured.is_none() && !root.is_dir() {
+                eprintln!("set BARE_QWEN4_REFERENCE_DIR to run the real-vocabulary tests");
+                return None;
+            }
+            let started = Instant::now();
+            let vocabulary = TokenVocabulary::from_dir(root).unwrap();
+            println!(
+                "Structured Qwen4 vocabulary load: {:.3} ms",
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+            Some((root.to_owned(), vocabulary))
+        });
+        fixture
+            .as_ref()
+            .map(|(root, vocabulary)| (root.as_path(), vocabulary))
+    }
+
+    #[test]
+    fn qwen4_structured_lifecycle_checks_full_vocab_and_both_eos() {
+        use crate::qwen4_protocol::{Qwen4Tokenizer, TOOL_CLOSE_ID};
+
+        let Some((root, vocabulary)) = qwen4_structured_fixture() else {
+            return;
+        };
+        assert_eq!(vocabulary.pieces.len(), QWEN4_VOCAB_SIZE);
+        assert!(vocabulary.pieces[QWEN4_BASE_VOCAB_SIZE..]
+            .iter()
+            .all(Option::is_none));
+        let alternate = TokenVocabulary::from_dir(&root.join("tokenizer-compat")).unwrap();
+        assert_eq!(vocabulary.pieces, alternate.pieces);
+
+        let tokenizer = Qwen4Tokenizer::from_dir(root).unwrap();
+        let literal = |text| tokenizer.tokenize_segment(text, false).unwrap();
+        let schema = Schema::compile(&json!({
+            "type":"object", "properties":{"result":{"type":"string","const":"雪"}},
+            "required":["result"], "additionalProperties":false
+        }))
+        .unwrap();
+        assert!(StructuredSampler::for_qwen4(&schema, vocabulary, "unknown", None).is_err());
+        let prefix = literal("\n\n{\"result\":\"");
+        let complete = literal("雪\"}");
+        let invalid = literal("no\"}");
+        let sampling = SamplingParams::default();
+        let mut logits = vec![f32::NEG_INFINITY; QWEN4_VOCAB_SIZE];
+        for effort in SUPPORTED_REASONING_EFFORTS {
+            for eos in EOS_TOKEN_IDS {
+                let mut sampler =
+                    StructuredSampler::for_qwen4(&schema, vocabulary, effort, None).unwrap();
+                assert!(!sampler.allows(eos));
+                assert!(sampler.accept(eos).is_err());
+                if effort != "off" {
+                    assert!(matches!(
+                        sampler.accept(THINK_OPEN_ID).unwrap(),
+                        StructuredEvent::Boundary
+                    ));
+                    let mut reasoning = String::new();
+                    for token in literal("Consider 中文\n") {
+                        let StructuredEvent::Reasoning(text) = sampler.accept(token).unwrap()
+                        else {
+                            panic!("expected reasoning");
+                        };
+                        reasoning.push_str(&text);
+                    }
+                    assert_eq!(reasoning, "Consider 中文\n");
+                    assert!(matches!(
+                        sampler.accept(THINK_CLOSE_ID).unwrap(),
+                        StructuredEvent::Boundary
+                    ));
+                }
+                let mut content = String::new();
+                for id in &prefix {
+                    let StructuredEvent::Content(text) = sampler.accept(*id).unwrap() else {
+                        panic!("expected leading whitespace or JSON");
+                    };
+                    content.push_str(&text);
+                }
+                for id in [
+                    THINK_OPEN_ID,
+                    THINK_CLOSE_ID,
+                    TOOL_OPEN_ID,
+                    TOOL_CLOSE_ID,
+                    248060,
+                    248077,
+                    248319,
+                    eos,
+                ] {
+                    assert!(!sampler.allows(id), "effort {effort}, token {id}");
+                    assert!(sampler.accept(id).is_err());
+                }
+                let mut invalid_sampler = sampler.fork();
+                assert!(invalid
+                    .iter()
+                    .any(|&id| invalid_sampler.accept(id).is_err()));
+                let first = complete[0] as usize;
+                logits[first] = 0.0;
+                logits[248060] = 100.0;
+                logits[eos as usize] = 100.0;
+                let random = SamplingParams {
+                    temperature: 1.0,
+                    ..Default::default()
+                };
+                let probabilities = sampler
+                    .probabilities(&logits, logits.len(), &random)
+                    .unwrap();
+                assert_eq!(probabilities[first], 1.0);
+                assert_eq!(probabilities[248060], 0.0);
+                assert_eq!(probabilities[eos as usize], 0.0);
+                logits[first] = f32::NEG_INFINITY;
+                logits[248060] = f32::NEG_INFINITY;
+                for id in &complete {
+                    assert!(sampler.allows(*id));
+                    let StructuredEvent::Content(text) = sampler.accept(*id).unwrap() else {
+                        panic!("expected JSON content");
+                    };
+                    content.push_str(&text);
+                }
+                assert_eq!(content, "\n\n{\"result\":\"雪\"}");
+                assert!(sampler.complete());
+                assert!(sampler.closed());
+                logits[eos as usize] = 100.0;
+                assert_eq!(sampler.next(&logits, logits.len(), &sampling).unwrap(), eos);
+                assert!(matches!(sampler.accept(eos).unwrap(), StructuredEvent::End));
+                logits[eos as usize] = f32::NEG_INFINITY;
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_structured_full_vocab_mask_and_argmax_timing() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        let Some((_, vocabulary)) = qwen4_structured_fixture() else {
+            return;
+        };
+        let schema = Schema::compile(&json!({
+            "type":"object", "properties":{"body":{"type":"string","maxLength":1024}},
+            "required":["body"], "additionalProperties":false
+        }))
+        .unwrap();
+        let mut sampler = StructuredSampler::for_qwen4(&schema, vocabulary, "off", None).unwrap();
+        let mut logits = vec![0.0; QWEN4_VOCAB_SIZE];
+        for (id, score) in logits.iter_mut().enumerate() {
+            *score = ((id * 10) % 251) as f32;
+        }
+        logits[THINK_OPEN_ID as usize] = 1_000.0;
+        let mut masked = vec![f32::NEG_INFINITY; logits.len()];
+        let sampling = SamplingParams::default();
+        let runs = 32;
+        for (label, prefix) in [("root", &b""[..]), ("inside string", &br#"{"body":""#[..])] {
+            sampler.state = feed(&schema, &[prefix]).unwrap();
+            let mut mask_elapsed = Duration::ZERO;
+            let mut fused_elapsed = Duration::ZERO;
+            for _ in 0..runs {
+                let started = Instant::now();
+                masked.fill(f32::NEG_INFINITY);
+                vocabulary.mask(&sampler.state, black_box(&logits), &mut masked);
+                let best = masked
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, score)| score.is_finite())
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map(|(id, _)| id as u32)
+                    .unwrap();
+                mask_elapsed += started.elapsed();
+                let started = Instant::now();
+                let greedy = sampler
+                    .next(black_box(&logits), logits.len(), &sampling)
+                    .unwrap();
+                fused_elapsed += started.elapsed();
+                assert_eq!(greedy, best);
+                assert_ne!(greedy, THINK_OPEN_ID);
+            }
+            println!(
+                "Structured Qwen4 {label} ({} logits, {runs} iterations): mask + argmax {:.3} ms, fused greedy {:.3} ms",
+                logits.len(),
+                (mask_elapsed / runs).as_secs_f64() * 1_000.0,
+                (fused_elapsed / runs).as_secs_f64() * 1_000.0
+            );
+        }
     }
 
     #[test]
