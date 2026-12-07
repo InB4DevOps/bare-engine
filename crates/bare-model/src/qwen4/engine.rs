@@ -203,21 +203,45 @@ impl Qwen4Engine {
             if i == 1 {
                 residuals.apply_ple(&self.ops, &self.history, &mut self.ple_history)?;
             }
-            let attention_rows =
-                residuals.read(&self.ops, &format!("{layer}.attn_hyper_connection"))?;
-            if let Some(taps) = taps.as_deref_mut() {
-                if let Some(index) = TAP_LAYERS.iter().position(|&layer| layer == i) {
-                    for (dst, row) in taps
-                        .as_chunks_mut::<TAP_WIDTH>()
-                        .0
-                        .iter_mut()
-                        .zip(&attention_rows)
-                    {
-                        for (dst, value) in dst[index * 2048..][..2048].iter_mut().zip(row) {
-                            *dst = (value.to_bits() >> 16) as u16;
-                        }
-                    }
+            let attn_prefix = format!("{layer}.attn_hyper_connection");
+            let tap_index = TAP_LAYERS.iter().position(|&layer| layer == i);
+            if let (Residuals::Tile(tile), Attention::Recurrent(gdn), false) =
+                (&mut residuals, &mut *attention, trace)
+            {
+                if let (Some(taps), Some(index)) = (taps.as_deref_mut(), tap_index) {
+                    let rows = tile.read(&attn_prefix)?;
+                    save_attention_tap(taps, index, &rows);
+                } else {
+                    tile.mix_attention(&attn_prefix)?;
                 }
+                let p = format!("{layer}.linear_attn");
+                let mixed = tile.attention_output();
+                if captured.is_none()
+                    && tokens.len() > MAX_VERIFY_ROWS
+                    && super::gdn_libm::matches_host()
+                {
+                    gdn.forward_compact(&self.ops, &p, tokens.len(), start_pos, mixed)?;
+                } else {
+                    let projected = self.ops.gdn_projections_device(&p, tokens.len(), mixed)?;
+                    gdn.forward_to(
+                        &self.ops,
+                        &p,
+                        projected,
+                        start_pos,
+                        captured.as_deref_mut(),
+                        mixed,
+                    )?;
+                }
+                tile.inject_attention_output()?;
+                tile.apply_moe(
+                    &format!("{layer}.mlp_hyper_connection"),
+                    &format!("{layer}.mlp"),
+                )?;
+                continue;
+            }
+            let attention_rows = residuals.read(&self.ops, &attn_prefix)?;
+            if let (Some(taps), Some(index)) = (taps.as_deref_mut(), tap_index) {
+                save_attention_tap(taps, index, &attention_rows);
             }
             #[cfg(test)]
             for row in &attention_rows {
@@ -802,6 +826,14 @@ fn verifier_head_matches_every_logit_bit_and_first_argmax() {
                 "head {n} rows / {accepted} accepted: scalar {scalar:?}, batched {:?}",
                 start.elapsed() / 4
             );
+        }
+    }
+}
+
+fn save_attention_tap(taps: &mut [u16], index: usize, rows: &[Vec<f32>]) {
+    for (dst, row) in taps.as_chunks_mut::<TAP_WIDTH>().0.iter_mut().zip(rows) {
+        for (dst, value) in dst[index * 2048..][..2048].iter_mut().zip(row) {
+            *dst = (value.to_bits() >> 16) as u16;
         }
     }
 }

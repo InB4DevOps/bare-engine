@@ -35,8 +35,19 @@ const _: () = assert!(size_of::<ExpertProjection>() == 24);
 #[derive(Clone, Copy)]
 pub enum ExpertSchedule {
     Slots,
-    Pairs { ptr: u64, count: u32 },
-    Quads { ptr: u64, count: u32 },
+    Pairs {
+        ptr: u64,
+        count: u32,
+    },
+    Quads {
+        ptr: u64,
+        count: u32,
+    },
+    Eights {
+        ptr: u64,
+        count: u32,
+        shared_input_scale: bool,
+    },
 }
 
 #[cfg(test)]
@@ -128,6 +139,19 @@ impl Qwen4Kernels {
         if tokens == 1 {
             return launch!(self, "q4_hyper_down_one", stream, 64, 128, input, weight, silu, output);
         }
+        if tokens >= 32 && tokens.is_multiple_of(16) {
+            return launch_grid!(
+                self,
+                "q4_hyper_down16",
+                stream,
+                (256 / 8, tokens / 16, 1),
+                128,
+                input,
+                weight,
+                silu,
+                output
+            );
+        }
         launch_grid!(self, "q4_hyper_down", stream, (32, tokens.div_ceil(4), 1), 256,
                      tokens, input, weight, silu, output)
     }
@@ -135,6 +159,18 @@ impl Qwen4Kernels {
         &self, stream: &CudaStream, mut tokens: u32,
         mut input: u64, mut weight: u64, mut output: u64,
     ) -> Result<(), CudaError> {
+        if tokens >= 32 && tokens.is_multiple_of(16) {
+            return launch_grid!(
+                self,
+                "q4_hyper_mix16",
+                stream,
+                (8192 / 16, tokens / 16, 1),
+                128,
+                input,
+                weight,
+                output
+            );
+        }
         if tokens != 0 && tokens.is_multiple_of(8) {
             return launch_grid!(
                 self, "q4_hyper_mix8", stream, (8192 / 16, tokens / 8, 1),
@@ -177,9 +213,18 @@ impl Qwen4Kernels {
         let [mut qkv, mut a, mut b, mut z] = weights;
         if tokens != 0 && tokens.is_multiple_of(32) {
             return launch_grid!(
-                self, "q4_gdn_projections32", stream,
-                ((8192 + 32 + 32 + 4096) / 16, tokens / 32, 1),
-                128, tokens, input, qkv, a, b, z, output
+                self,
+                "q4_gdn_token_panel_first",
+                stream,
+                (tokens / 32, (8192 + 32 + 32 + 4096) / 32, 1),
+                256,
+                tokens,
+                input,
+                qkv,
+                a,
+                b,
+                z,
+                output
             );
         }
         if tokens != 0 && tokens.is_multiple_of(16) {
@@ -221,6 +266,47 @@ impl Qwen4Kernels {
         let [mut gate, mut up, mut down, mut router, mut shared_gate] = weights;
         // BF16 router logits followed by one FP32 shared gate per token.
         let mut gates = logits + u64::from(tokens) * 256 * 2;
+        if tokens > 16 && tokens.is_multiple_of(16) {
+            launch_grid!(
+                self,
+                "q4_moe_inputs16",
+                stream,
+                (161, tokens / 16, 1),
+                256,
+                tokens,
+                input,
+                gate,
+                up,
+                router,
+                shared_gate,
+                sigmoid,
+                gate_up,
+                logits,
+                gates
+            )?;
+            launch_grid!(
+                self,
+                "q4_batch_swiglu",
+                stream,
+                (2, tokens, 1),
+                256,
+                gate_up,
+                silu,
+                activated
+            )?;
+            return launch_grid!(
+                self,
+                "q4_moe_shared_down16",
+                stream,
+                (256, tokens / 16, 1),
+                256,
+                tokens,
+                activated,
+                down,
+                gates,
+                shared
+            );
+        }
         launch_grid!(
             self, "q4_moe_inputs", stream, (161, tokens.div_ceil(4), 1), 256,
             tokens, input, gate, up, router, shared_gate, sigmoid, gate_up, logits, gates
@@ -258,18 +344,31 @@ impl Qwen4Kernels {
             } else {
                 (512, 2048, experts, activated, expert_outputs)
             };
-            launch_grid!(
-                self,
-                "q4_batch_quantize",
-                stream,
-                (cols / 256, jobs, 1),
-                256,
-                down,
-                projections,
-                routes,
-                src,
-                quantized
-            )?;
+            let compact = down == 0
+                && matches!(
+                    schedule,
+                    ExpertSchedule::Eights {
+                        shared_input_scale: true,
+                        ..
+                    }
+                );
+            if compact {
+                launch_grid!(
+                    self,
+                    "q4_quantize_gate_tokens",
+                    stream,
+                    (cols / 256, tokens, 1),
+                    256,
+                    projections,
+                    src,
+                    quantized
+                )?;
+            } else {
+                launch_grid!(
+                    self, "q4_batch_quantize", stream, (cols / 256, jobs, 1), 256,
+                    down, projections, routes, src, quantized
+                )?;
+            }
             let matrices = if down == 0 { 2 } else { 1 };
             match schedule {
                 ExpertSchedule::Slots => launch_grid!(
@@ -280,6 +379,26 @@ impl Qwen4Kernels {
                     self, "q4_batch_expert2", stream, (rows / 8, count, matrices), 256,
                     down, projections, ptr, quantized, dst
                 ),
+                ExpertSchedule::Eights { mut ptr, count, .. } => {
+                    let name = if compact {
+                        "q4_gate_up_token_input"
+                    } else if down == 0 {
+                        "q4_expert_eight_gate_up"
+                    } else {
+                        "q4_expert_eight_down"
+                    };
+                    launch_grid!(
+                        self,
+                        name,
+                        stream,
+                        (rows / 16, count, matrices),
+                        128,
+                        projections,
+                        ptr,
+                        quantized,
+                        dst
+                    )
+                }
                 ExpertSchedule::Quads { mut ptr, count } if tokens >= 16 => {
                     let name = if down == 0 { "q4_expert_prefill_gate_up" } else { "q4_expert_prefill_down" };
                     launch_grid!(self, name, stream, (rows / 16, count, matrices), 128, projections, ptr, quantized, dst)
@@ -336,9 +455,94 @@ impl Qwen4Kernels {
         launch!(self, "q4_recurrent_tile", stream, 512, 256, tokens, x, state, out)
     }
 
+    pub fn pack_qsa_fields(
+        &self,
+        stream: &CudaStream,
+        n: u32,
+        mut projected: u64,
+        mut packed: u64,
+    ) -> Result<(), CudaError> {
+        launch_grid!(
+            self,
+            "q4_pack_qsa_fields",
+            stream,
+            (16, n, 1),
+            256,
+            projected,
+            packed
+        )
+    }
+
+    pub fn prepare_query_heads(
+        &self,
+        stream: &CudaStream,
+        n: u32,
+        mut projected: u64,
+        mut coeff: u64,
+        mut weight: u64,
+        mut queries: u64,
+    ) -> Result<(), CudaError> {
+        launch_grid!(
+            self,
+            "q4_prepare_query_heads",
+            stream,
+            (16, n, 1),
+            256,
+            projected,
+            coeff,
+            weight,
+            queries
+        )
+    }
+
     pub fn qsa_gate(&self, stream: &CudaStream, tokens: u32, mut values: u64,
                     mut projections: u64, mut sigmoid: u64) -> Result<(), CudaError> {
         launch_grid!(self, "q4_qsa_gate", stream, (16, tokens, 1), 256, values, projections, sigmoid)
+    }
+
+    pub fn gdn_host_fields(
+        &self,
+        stream: &CudaStream,
+        mut n: u32,
+        mut projected: u64,
+        mut packed: u64,
+    ) -> Result<(), CudaError> {
+        launch!(
+            self,
+            "q4_gdn_host_fields",
+            stream,
+            (n * 64 + 32768).div_ceil(256),
+            256,
+            n,
+            projected,
+            packed
+        )
+    }
+
+    pub fn prepare_conv(
+        &self,
+        stream: &CudaStream,
+        n: u32,
+        mut projected: u64,
+        mut history: u64,
+        mut weights: u64,
+        mut tail: u64,
+        mut prepared: u64,
+        mut start: i32,
+    ) -> Result<(), CudaError> {
+        launch_grid!(
+            self,
+            "q4_prepare_conv",
+            stream,
+            (64, n, 1),
+            128,
+            projected,
+            history,
+            weights,
+            tail,
+            prepared,
+            start
+        )
     }
 
     pub fn gdn_gate(
@@ -361,6 +565,18 @@ impl Qwen4Kernels {
         mut weight: u64,
         mut out: u64,
     ) -> Result<(), CudaError> {
+        if tokens >= 32 && tokens.is_multiple_of(16) {
+            return launch_grid!(
+                self,
+                "q4_attention_out_proj16",
+                stream,
+                (2048 / 16, tokens / 16, 1),
+                128,
+                x,
+                weight,
+                out
+            );
+        }
         if tokens != 0 && tokens.is_multiple_of(8) {
             return launch_grid!(
                 self, "q4_attention_out_proj8", stream, (2048 / 16, tokens / 8, 1),
@@ -408,8 +624,23 @@ impl Qwen4Kernels {
         mut query: u64, mut compressed: u64, mut scores: u64, mut ids: u64,
     ) -> Result<(), CudaError> {
         let max_groups = groups + (tail + tokens - 1) / 4;
-        launch_grid!(self, "q4_qsa_scores", stream, (max_groups.div_ceil(8), tokens, 1),
-                     128, groups, tail, query, compressed, scores)?;
+        if tokens >= 32 && tokens.is_multiple_of(8) {
+            launch_grid!(
+                self,
+                "q4_qsa_scores8",
+                stream,
+                (max_groups.div_ceil(32), tokens / 8, 1),
+                256,
+                groups,
+                tail,
+                query,
+                compressed,
+                scores
+            )?;
+        } else {
+            launch_grid!(self, "q4_qsa_scores", stream, (max_groups.div_ceil(8), tokens, 1),
+                         128, groups, tail, query, compressed, scores)?;
+        }
         launch_grid!(self, "q4_qsa_positions", stream, (1, tokens, 1),
                      1024, groups, tail, scores, ids)
     }

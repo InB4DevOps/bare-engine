@@ -1,5 +1,4 @@
-//! Device-resident projections, including shared and routed experts for tiles
-//! of up to 64 tokens.
+//! Device-resident projections for prefill tiles and speculative verifier rows.
 use std::collections::HashMap;
 
 use super::weights::{visit_text_tensors, Qwen4Weights};
@@ -106,6 +105,18 @@ impl<'a> ResidualTile<'a> {
         self.ops.hyper_read(prefix, self.tokens)
     }
 
+    pub fn mix_attention(&self, prefix: &str) -> Result<(), String> {
+        self.ops.mix_residuals(prefix, self.tokens, true)
+    }
+
+    pub fn attention_output(&self) -> u64 {
+        self.ops.hyper.attention.as_device_ptr()
+    }
+
+    pub fn inject_attention_output(&mut self) -> Result<(), String> {
+        self.ops.hyper_inject_device(self.tokens)
+    }
+
     pub fn inject(&mut self, out: &[f32]) -> Result<(), String> {
         self.ops.hyper_inject(self.tokens, out)
     }
@@ -133,7 +144,7 @@ impl<'a> ResidualTile<'a> {
     }
 }
 
-pub(super) const PREFILL_TILE: usize = 64;
+pub(super) const PREFILL_TILE: usize = 256;
 pub(super) const MAX_VERIFY_ROWS: usize = 16;
 pub(super) const GDN_INPUT: usize = 8192 + 32 + 32;
 
@@ -252,7 +263,7 @@ const ROUTED_QUANT_BYTES: usize = EXPERTS_PER_TILE * 2 * 2048 * 4;
 
 struct BatchWorkspace {
     // Each layer points into the immutable device descriptor table.
-    experts: HashMap<String, u64>,
+    experts: HashMap<String, (u64, bool)>,
     silu: DeviceBuffer,
     descriptors: DeviceBuffer,
     routes: DeviceBuffer,
@@ -265,7 +276,7 @@ struct BatchWorkspace {
 }
 
 impl BatchWorkspace {
-    fn schedule(&self, routes: &[u32]) -> Result<ExpertSchedule, String> {
+    fn schedule(&self, routes: &[u32], shared_input_scale: bool) -> Result<ExpertSchedule, String> {
         // GB10 projection A/B (including plan construction/upload): small
         // or shallow batches favor an ungrouped packed-pair dot. Four slots
         // pay off around 2.5 actual slots per panel, including sparse tails.
@@ -276,6 +287,19 @@ impl BatchWorkspace {
         let counts = expert_counts(routes);
         let quads: usize = counts.iter().map(|n| n.div_ceil(4)).sum();
         let ptr = self.panels.as_device_ptr();
+        if slots >= 32 * 8 {
+            let eights: usize = counts.iter().map(|n| n.div_ceil(8)).sum();
+            if slots >= 5 * eights {
+                let panels = expert_panels::<8>(routes, &counts);
+                // At least five slots/panel, so this fits even the existing quad scratch.
+                copy_to_device_sync(ptr, bytes(&panels)).map_err(|e| e.to_string())?;
+                return Ok(ExpertSchedule::Eights {
+                    ptr,
+                    count: eights as u32,
+                    shared_input_scale,
+                });
+            }
+        }
         if slots * 2 >= 5 * quads {
             let panels = expert_panels::<4>(routes, &counts);
             copy_to_device_sync(ptr, bytes(&panels)).map_err(|e| e.to_string())?;
@@ -409,7 +433,15 @@ impl Ops {
             let data = bytes(&experts);
             let ptr = ops.batch.descriptors.as_device_ptr() + (layer * data.len()) as u64;
             copy_to_device_sync(ptr, data).map_err(|e| e.to_string())?;
-            ops.batch.experts.insert(prefix, ptr);
+            let first = experts[0][0].input_scale;
+            let shared_input = first.is_finite()
+                && first > 0.0
+                && experts.iter().all(|e| {
+                    e[..2]
+                        .iter()
+                        .all(|p| p.input_scale.to_bits() == first.to_bits())
+                });
+            ops.batch.experts.insert(prefix, (ptr, shared_input));
         }
         Ok(ops)
     }
@@ -520,7 +552,6 @@ impl Ops {
             return Err("invalid GDN input tile".into());
         }
         let src = self.batch.tokens.as_device_ptr();
-        let dst = self.output.as_device_ptr();
         let packed;
         let input = if let [row] = rows {
             row.as_slice()
@@ -529,13 +560,43 @@ impl Ops {
             &packed
         };
         copy_to_device_sync(src, bytes(input)).map_err(|e| e.to_string())?;
+        self.gdn_projections_device(prefix, rows.len(), src)
+    }
+
+    fn launch_gdn_projections(&self, prefix: &str, tokens: usize, src: u64) -> Result<(), String> {
+        let dst = self.output.as_device_ptr();
         let weights = ["qkv", "a", "b", "z"]
             .map(|name| self.offsets[&format!("{prefix}.in_proj_{name}.weight")]);
         self.kernels
-            .gdn_projections(&self.stream, rows.len() as u32, src, weights, dst)
+            .gdn_projections(&self.stream, tokens as u32, src, weights, dst)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn compact_gdn_projections(
+        &self,
+        prefix: &str,
+        n: usize,
+        src: u64,
+    ) -> Result<Vec<f32>, String> {
+        self.launch_gdn_projections(prefix, n, src)?;
+        let packed = self.batch.quantized.as_device_ptr();
+        self.kernels
+            .gdn_host_fields(&self.stream, n as u32, self.output.as_device_ptr(), packed)
             .map_err(|e| e.to_string())?;
         self.stream.synchronize().map_err(|e| e.to_string())?;
-        download(dst, rows.len() * GDN_INPUT)
+        download(packed, n * 64 + 4 * 8192)
+    }
+
+    pub fn gdn_projections_device(
+        &self,
+        prefix: &str,
+        tokens: usize,
+        src: u64,
+    ) -> Result<Vec<f32>, String> {
+        self.launch_gdn_projections(prefix, tokens, src)?;
+        let dst = self.output.as_device_ptr();
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        download(dst, tokens * GDN_INPUT)
     }
 
     // Rebuild only the matrix state; the verifier already computed the outputs.
@@ -574,7 +635,8 @@ impl Ops {
         prefix: &str,
         x: &[f32],
         state: u64,
-    ) -> Result<Vec<Vec<f32>>, String> {
+        dst: u64,
+    ) -> Result<(), String> {
         let n = x.len() / GDN_INPUT;
         if !(1..=PREFILL_TILE).contains(&n) || !x.len().is_multiple_of(GDN_INPUT) {
             return Err("invalid GDN recurrent input tile".into());
@@ -583,6 +645,52 @@ impl Ops {
         let data = bytes(x);
         copy_to_device_sync(src, data).map_err(|e| e.to_string())?;
         let z = src + data.len() as u64;
+        self.gdn_finish_prepared(prefix, n, src, z, state, dst)
+    }
+
+    pub fn prepare_conv(
+        &self,
+        start: usize,
+        n: usize,
+        history: &[f32],
+        weights: &[f32],
+        tail: &[f32],
+    ) -> Result<Option<u64>, String> {
+        let prepared = self.batch.quantized.as_device_ptr();
+        let hist = prepared + (n * GDN_INPUT * 4) as u64;
+        let w = hist + (4 * 8192 * 4);
+        let tail_ptr = w + (4 * 8192 * 4);
+        const _: () =
+            assert!((PREFILL_TILE * (GDN_INPUT + 64) + 2 * 4 * 8192 + 1) * 4 <= ROUTED_QUANT_BYTES);
+        for (ptr, data) in [(hist, history), (w, weights), (tail_ptr, tail)] {
+            copy_to_device_sync(ptr, bytes(data)).map_err(|e| e.to_string())?;
+        }
+        self.kernels
+            .prepare_conv(
+                &self.stream,
+                n as u32,
+                self.output.as_device_ptr(),
+                hist,
+                w,
+                tail_ptr,
+                prepared,
+                start as i32,
+            )
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        let flag = download(tail_ptr + (n * 64 * 4) as u64, 1)?;
+        Ok((flag[0].to_bits() == 0).then_some(prepared))
+    }
+
+    pub fn gdn_finish_prepared(
+        &self,
+        prefix: &str,
+        n: usize,
+        src: u64,
+        z: u64,
+        state: u64,
+        dst: u64,
+    ) -> Result<(), String> {
         let y = self.batch.activated.as_device_ptr();
         self.kernels
             .recurrent_tile(&self.stream, n as u32, src, state, y)
@@ -599,15 +707,8 @@ impl Ops {
             .map_err(|e| e.to_string())?;
         let weight = self.offsets[&format!("{prefix}.out_proj.weight")];
         self.kernels
-            .gdn_out_proj(&self.stream, n as u32, y, weight, src)
-            .map_err(|e| e.to_string())?;
-        self.stream.synchronize().map_err(|e| e.to_string())?;
-        Ok(download(src, n * 2048)?
-            .as_chunks::<2048>()
-            .0
-            .iter()
-            .map(|row| row.to_vec())
-            .collect())
+            .gdn_out_proj(&self.stream, n as u32, y, weight, dst)
+            .map_err(|e| e.to_string())
     }
 
     /// Upload the tile once. Leave the token rows and the gated shared output
@@ -692,12 +793,13 @@ impl Ops {
             .map(|(i, weight)| weight.to_bits() | i as u32).collect();
         copy_to_device_sync(b.routes.as_device_ptr(), bytes(&routes))
             .map_err(|e| e.to_string())?;
-        let schedule = b.schedule(&routes)?;
+        let (descriptors, shared_input_scale) = b.experts[prefix];
+        let schedule = b.schedule(&routes, shared_input_scale)?;
         self.kernels
             .routed_batch(
                 &self.stream,
                 n as u32,
-                b.experts[prefix],
+                descriptors,
                 tokens,
                 b.quantized.as_device_ptr(),
                 b.gate_up.as_device_ptr(),

@@ -113,22 +113,75 @@ impl Gdn {
         start: usize,
         captured: Option<&mut Vec<ReplayLayer>>,
     ) -> Result<Vec<Vec<f32>>, String> {
+        let dst = ops.output.as_device_ptr();
+        self.forward_to(ops, p, ops.gdn_projections(p, rows)?, start, captured, dst)?;
+        ops.stream.synchronize().map_err(|e| e.to_string())?;
+        Ok(download(dst, rows.len() * 2048)?
+            .as_chunks::<2048>()
+            .0
+            .iter()
+            .map(|row| row.to_vec())
+            .collect())
+    }
+
+    pub fn forward_compact(
+        &mut self,
+        ops: &Ops,
+        p: &str,
+        n: usize,
+        start: usize,
+        mixed: u64,
+    ) -> Result<(), String> {
+        let packed = ops.compact_gdn_projections(p, n, mixed)?;
+        let (gates, history) = packed.split_at(n * 64);
         let weights = &ops.gdn_weights[p];
-        let projected = ops.gdn_projections(p, rows)?;
+        let mut tail = vec![0.; n * 64 + 1];
+        for (dst, row) in tail
+            .as_chunks_mut::<64>()
+            .0
+            .iter_mut()
+            .zip(gates.as_chunks::<64>().0)
+        {
+            let (a, b) = row.split_at(32);
+            Self::prepare_tail(dst, weights, a, b);
+        }
+        let Some(prepared) = ops.prepare_conv(start, n, &self.conv, &weights.conv_by_tap, &tail)?
+        else {
+            let projected = download(ops.output.as_device_ptr(), n * GDN_INPUT)?;
+            return self.forward_to(ops, p, projected, start, None, mixed);
+        };
+        for (i, row) in history.as_chunks::<8192>().0.iter().enumerate() {
+            let slot = (start + n - 4 + i) % 4;
+            self.conv[slot * 8192..][..8192].copy_from_slice(row);
+        }
+        let z = ops.output.as_device_ptr() + (n * GDN_INPUT * 4) as u64;
+        ops.gdn_finish_prepared(p, n, prepared, z, self.matrix.as_device_ptr(), mixed)
+    }
+
+    pub fn forward_to(
+        &mut self,
+        ops: &Ops,
+        p: &str,
+        projected: Vec<f32>,
+        start: usize,
+        captured: Option<&mut Vec<ReplayLayer>>,
+        dst: u64,
+    ) -> Result<(), String> {
+        let weights = &ops.gdn_weights[p];
         let data = projected.as_chunks::<GDN_INPUT>().0;
         let mut input = gdn_conv_tile(data, &weights.conv_by_tap, &mut self.conv, start);
         for (dst, row) in input.as_chunks_mut::<GDN_INPUT>().0.iter_mut().zip(data) {
             let (a, b) = row[8192..GDN_INPUT].split_at(32);
             Self::prepare_input(dst, weights, a, b);
         }
-        let out = ops.gdn_finish_tile(p, &input, self.matrix.as_device_ptr())?;
+        ops.gdn_finish_tile(p, &input, self.matrix.as_device_ptr(), dst)?;
         if let Some(log) = captured {
             log.push(ReplayLayer::Gdn {
                 projected,
                 prepared: input,
             });
         }
-        Ok(out)
+        Ok(())
     }
 
     pub(super) fn replay_prefix(
@@ -160,7 +213,11 @@ impl Gdn {
                 *v *= scale;
             }
         }
-        let (decay, beta) = u[8192..].split_at_mut(32);
+        Self::prepare_tail(&mut u[8192..], weights, a, b);
+    }
+
+    fn prepare_tail(tail: &mut [f32], weights: &GdnWeights, a: &[f32], b: &[f32]) {
+        let (decay, beta) = tail.split_at_mut(32);
         for (i, value) in decay.iter_mut().enumerate() {
             let t = a[i] + weights.bias[i];
             let softplus = t.max(0.) + (-t.abs()).exp().ln_1p();
@@ -655,26 +712,52 @@ impl Qsa {
         ops.kernels
             .qsa_projections(&ops.stream, n as u32, workspace, weights, projected_ptr)
             .map_err(|e| e.to_string())?;
-        ops.stream.synchronize().map_err(|e| e.to_string())?;
-        let projected = download(projected_ptr, n * QSA_ROW)?;
         let q_norm = ops.vector(&format!("{p}.q_norm.weight"))?;
         let k_norm = ops.vector(&format!("{p}.k_norm.weight"))?;
         let index_q_norm = ops.vector(&format!("{p}.indexer.q_layernorm.weight"))?;
         let index_k_norm = ops.vector(&format!("{p}.indexer.k_layernorm.weight"))?;
+        let bounded = |v: &f32| (v.to_bits() & 0x7fff_ffff) <= 0x4f80_0000;
+        const TAIL: usize = QSA_ROW - 8192;
+        let compact_allowed = n >= 128 && q_norm.iter().all(bounded);
+        if compact_allowed {
+            // Write packed fields and per-head guard bits into the consumed input.
+            debug_assert!(n * (TAIL + 16) <= input.len());
+            ops.kernels
+                .pack_qsa_fields(&ops.stream, n as u32, projected_ptr, workspace)
+                .map_err(|e| e.to_string())?;
+        }
+        ops.stream.synchronize().map_err(|e| e.to_string())?;
+        let packed = if compact_allowed {
+            download(workspace, n * (TAIL + 16))?
+        } else {
+            Vec::new()
+        };
+        let device_query = compact_allowed && packed[n * TAIL..].iter().all(|v| v.to_bits() == 0);
+        let (fields, stride) = if device_query {
+            (packed, TAIL)
+        } else {
+            (download(projected_ptr, n * QSA_ROW)?, QSA_ROW)
+        };
+        let mut coeff = Vec::new();
         let mut queries = Vec::with_capacity(n * 4096);
         let mut ks = Vec::with_capacity(n * 512);
         let mut vs = Vec::with_capacity(n * 512);
         let mut index_queries = Vec::new();
         let mut checkpoints = Vec::new();
-        for (t, row) in projected.as_chunks::<QSA_ROW>().0.iter().enumerate() {
+        for (t, row) in fields[..n * stride].chunks_exact(stride).enumerate() {
             let pos = start + t;
             let coefficients = rotary_coefficients(pos);
-            append_normalized_heads(&row[..8192], 512, &q_norm, &coefficients, &mut queries);
+            if device_query {
+                coeff.extend(coefficients.iter().map(|&(s, c)| [s, c]));
+            } else {
+                append_normalized_heads(&row[..8192], 512, &q_norm, &coefficients, &mut queries);
+            }
+            let tail = &row[stride - TAIL..];
             let mut k = Vec::with_capacity(512);
-            append_normalized_heads(&row[8192..8704], 256, &k_norm, &coefficients, &mut k);
+            append_normalized_heads(&tail[..512], 256, &k_norm, &coefficients, &mut k);
             ks.extend(k.iter().map(|v| (v.to_bits() >> 16) as u16));
-            vs.extend(row[8704..9216].iter().map(|v| (v.to_bits() >> 16) as u16));
-            let qk = &row[9216..];
+            vs.extend(tail[512..1024].iter().map(|v| (v.to_bits() >> 16) as u16));
+            let qk = &tail[1024..];
             self.accumulate_key(&qk[512..]);
             if pos % 4 == 3 {
                 self.finish_group(&index_k_norm, pos)?;
@@ -693,8 +776,27 @@ impl Qsa {
             copy_to_device_sync(cache.as_device_ptr() + (start * 1024) as u64, bytes(data))
                 .map_err(|e| e.to_string())?;
         }
-        let workspace = ops.qsa_query_scratch();
-        copy_to_device_sync(workspace, bytes(&queries)).map_err(|e| e.to_string())?;
+        let query_ptr = ops.qsa_query_scratch();
+        if device_query {
+            // Reuse the consumed projection input; the projected gates remain intact.
+            let norm_ptr = workspace + bytes(&coeff).len() as u64;
+            debug_assert!(norm_ptr + bytes(&q_norm).len() as u64 <= projected_ptr);
+            copy_to_device_sync(workspace, bytes(&coeff)).map_err(|e| e.to_string())?;
+            copy_to_device_sync(norm_ptr, bytes(&q_norm)).map_err(|e| e.to_string())?;
+            ops.kernels
+                .prepare_query_heads(
+                    &ops.stream,
+                    n as u32,
+                    projected_ptr,
+                    workspace,
+                    norm_ptr,
+                    query_ptr,
+                )
+                .map_err(|e| e.to_string())?;
+        } else {
+            copy_to_device_sync(query_ptr, bytes(&queries)).map_err(|e| e.to_string())?;
+        }
+        let workspace = query_ptr;
         let sparse = index_queries.len() / 512;
         if sparse > 0 {
             let query = self.index_query.as_device_ptr();
@@ -720,7 +822,7 @@ impl Qsa {
                     .map_err(|e| e.to_string())?;
             }
         }
-        let out_ptr = workspace + bytes(&queries).len() as u64;
+        let out_ptr = workspace + (n * 4096 * 4) as u64;
         ops.kernels
             .attention_rows(
                 &ops.stream,

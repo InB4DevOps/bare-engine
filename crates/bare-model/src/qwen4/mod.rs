@@ -9,6 +9,7 @@ mod tokenizer;
 mod memory;
 mod attention;
 mod engine;
+mod gdn_libm;
 mod layers;
 mod ops;
 pub mod dflash2;

@@ -232,10 +232,7 @@ pub(super) fn ple(
     let norm_query = ops.vector(&format!("{p}.norm_query.weight"))?;
     let norm_conv = ops.vector(&format!("{p}.norm_conv.weight"))?;
     let conv = ops.vector(&format!("{p}.conv1d.weight"))?;
-    // Projections are independent; consume rows in causal order for the history.
-    for (i, (projection, streams)) in projected.as_chunks::<{ 5 * H }>().0.iter()
-        .zip(streams.as_chunks_mut::<{ 4 * H }>().0).enumerate()
-    {
+    let prepare_row = |projection: &[f32], streams: &[f32]| {
         let (key, value) = projection.split_at(4 * H);
         let key = grouped_norm(key, &norm_key);
         let query = grouped_norm(streams, &norm_query);
@@ -246,6 +243,79 @@ pub(super) fn ple(
             gated.extend(value.iter().map(|v| bf16(v * gate)));
         }
         let normalized = grouped_norm(&gated, &norm_conv);
+        (gated, normalized)
+    };
+    if tokens >= 64 {
+        let width = 4 * H;
+        let span = tokens.div_ceil(if tokens >= 128 { 8 } else { 4 });
+        let prepared = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for (pchunk, rchunk) in projected
+                .chunks(span * 5 * H)
+                .zip(streams.chunks(span * width))
+            {
+                workers.push(scope.spawn(move || {
+                    pchunk
+                        .as_chunks::<{ 5 * H }>()
+                        .0
+                        .iter()
+                        .zip(rchunk.chunks_exact(width))
+                        .map(|(p, r)| prepare_row(p, r))
+                        .collect::<Vec<_>>()
+                }));
+            }
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().expect("PLE preparation worker"))
+                .collect::<Vec<_>>()
+        });
+        // Seed each private ring with the original history and any intervening
+        // rows still visible at the chunk boundary. Reuse the serial convolution.
+        let last_history = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for (part, rchunk) in streams.chunks_mut(span * width).enumerate() {
+                let first = part * span;
+                let mut ring = history.to_vec();
+                let slots = ring.len() / width;
+                for (pos, (_, normalized)) in prepared[..first]
+                    .iter()
+                    .enumerate()
+                    .skip(first.saturating_sub(slots))
+                {
+                    let slot = (start + pos) % slots * width;
+                    ring[slot..slot + width].copy_from_slice(normalized);
+                }
+                let (prepared, conv) = (&prepared, &conv);
+                workers.push(scope.spawn(move || {
+                    for (i, dst) in rchunk.chunks_exact_mut(width).enumerate() {
+                        let (gated, normalized) = &prepared[first + i];
+                        let convolved =
+                            causal_conv(normalized, conv, &mut ring, start + first + i, 3);
+                        for ((x, &g), c) in dst.iter_mut().zip(gated).zip(convolved) {
+                            *x = bf16(*x + bf16(g + c));
+                        }
+                    }
+                    ring
+                }));
+            }
+            workers
+                .into_iter()
+                .map(|w| w.join().expect("PLE convolution worker"))
+                .last()
+                .unwrap()
+        });
+        history.copy_from_slice(&last_history);
+        return Ok(());
+    }
+    // Projections are independent; consume rows in causal order for the history.
+    for (i, (projection, streams)) in projected
+        .as_chunks::<{ 5 * H }>()
+        .0
+        .iter()
+        .zip(streams.as_chunks_mut::<{ 4 * H }>().0)
+        .enumerate()
+    {
+        let (gated, normalized) = prepare_row(projection, streams);
         let convolved = causal_conv(&normalized, &conv, history, start + i, 3);
         for ((x, g), c) in streams.iter_mut().zip(gated).zip(convolved) {
             *x = bf16(*x + bf16(g + c));
