@@ -14,7 +14,7 @@ but are **not loaded**: BARE runs text-only and rejects `--image` requests.
 | `model_type` (config.json) | `qwen4_moe` / `qwen4_moe_text` |
 | Quantization | NVFP4 group-16 experts + FP8 PLE n-gram shards + BF16 dense (optional rowwise FP8 dense) |
 | Drafter | bundled `Dflash2/` (DFlash2, 5 taps) |
-| Verified on | BARE Wave 1/2 integration branch, CUDA 13.0 driver, 128 GB GB10 (see measurement note below) |
+| Verified on | BARE Wave 2 CLI integration branch, CUDA 13.0 toolkit, 128 GB GB10 (see measurement note below) |
 | Context | default 262,144 tokens; hard cap 1,048,576 |
 
 > **Measurement note.** Performance numbers below are release-build streaming upload
@@ -97,27 +97,41 @@ and rowwise-FP8 dequantisation cosine > 0.9995.
 ## 5. `bare run` / `bare bench` / `bare chat`
 
 ```bash
-# Single prompt (text only; --image is rejected)
+# Single prompt (text only; --image is rejected with MULTIMODAL_REJECT_MESSAGE)
 target/release/bare run ~/Qwen4-35B-A3B --prompt "Explain NVFP4 in one paragraph" \
-  --max-tokens 256 --max-seq-len 262144 --fp8-dense --spec
+  --max-tokens 256 --max-seq-len 262144 --fp8-dense --spec \
+  --system "You are a concise systems engineer" --reasoning-effort high \
+  --shortlist-len 65536
 
-# Throughput bench
-target/release/bare bench ~/Qwen4-35B-A3B --tokens 256 --max-seq-len 262144 --fp8-dense
+# Raw (no chat template) and constrained JSON output
+target/release/bare run ~/Qwen4-35B-A3B --raw --prompt "The capital of France is" \
+  --json-schema '{"type":"object","required":["answer"],"properties":{"answer":{"type":"string"}}}'
 
-# Local chat
-target/release/bare chat --model-path ~/Qwen4-35B-A3B
+# Throughput bench: plain vs speculative greedy output hashes are printed directly
+target/release/bare bench ~/Qwen4-35B-A3B --tokens 256 --max-seq-len 262144 \
+  --fp8-dense --warmup 1 --iters 3
+target/release/bare bench ~/Qwen4-35B-A3B --tokens 256 --max-seq-len 262144 \
+  --fp8-dense --spec --warmup 1 --iters 3
+
+# Local direct chat (no HTTP server)
+target/release/bare chat ~/Qwen4-35B-A3B --max-tokens 256 --reasoning-effort low
 ```
 
 `--spec` resolves `<model_dir>/Dflash2` automatically; `--drafter <path>` overrides
-it. Wave 1 exposes header inspection and CLI validation; the Qwen4 engine backend
-is the Wave 3 hook (`qwen4_cli::wave3_hook`), so these commands currently report the
-engine boundary rather than generating tokens.
+it. When tokenizer files are present the 64K draft shortlist is attached
+automatically; `--shortlist-len <N>` changes its size and `--no-shortlist` disables
+it (synthetic checkpoints without `tiktoken.model` / `tokenizer.json` skip it
+gracefully). `--reasoning-effort` accepts `off|low|high|xhigh` and numeric values
+mapped identically to `GenerateParams::qwen4_reasoning_effort`. Streamed `<think>`
+reasoning is dim/tagged, content is clean, and XML tool calls are printed as
+`[tool <index> <id> <name>] <arguments>`. Every run prints cold load, TTFT,
+post-TTFT decode tok/s, acceptance / `mean_k` with `--spec`, and peak RSS/GPU MiB.
 
 ## 6. `bare serve` (OpenAI + Anthropic)
 
 ```bash
 target/release/bare serve ~/Qwen4-35B-A3B --host 127.0.0.1 --port 8080 \
-  --fp8-dense --spec --max-seq-len 262144 \
+  --fp8-dense --spec --max-seq-len 262144 --shortlist-len 65536 \
   --ssd-cache-dir ~/.cache/bare/qwen4-ssd --ssd-cache-gb 32
 ```
 
@@ -160,13 +174,19 @@ target/release/bare cache prune --dir ~/.cache/bare/qwen4-ssd \
   --keep-fingerprint <32-hex-from-status>
 ```
 
-Snapshots capture six components: tokens/position/logits, 30 DeltaNet conv+SSM
+`Qwen4ServeBackend` keeps a `Qwen4PrefixCache` L1 LRU; `--ssd-cache-dir` (or
+`BARE_SSD_CACHE_DIR`) opens the `.bssd` L2 tier with the checkpoint fingerprint.
+Multi-turn requests reuse the longest matching token prefix (`cached_tokens` in
+the response), and a cold prefix is spilled for later warm restores. The cache
+format captures six components: tokens/position/logits, 30 DeltaNet conv+SSM
 states, 10 QSA KV + indexer block keys **and the 0–3 token raw tail**, PLE n-gram
 history + dilated conv, the DFlash2 ring KV, and fingerprint/`fp8_dense`/
 `w4a4_experts`/tap metadata. Mismatched fingerprints, dense mode, tap ids or tap
-mode are rejected on restore. L1 is a host-memory LRU; L2 spills to `.bssd` via
-`ssd_cache.rs` with O_DIRECT and checksum validation. GPU round-trip tests cover
-`pos % 4 ∈ {0,1,2,3}`, L1 eviction → `.bssd` spill → cold restore bit-identity.
+mode are rejected on restore. GPU round-trip tests cover `pos % 4 ∈ {0,1,2,3}`,
+L1 eviction → `.bssd` spill → cold restore bit-identity. (Promoting the backend's
+token-level reuse into a full six-component device-state restore requires the
+engine to expose a `Qwen4DeviceStateView`; until then the engine owns those
+buffers privately.)
 
 ## 8. Checkpoint compatibility
 
@@ -179,3 +199,30 @@ Both use untied `embed_tokens` / `lm_head`, `vocab_size=248320`, `hidden_size=20
 `max_position_embeddings=1048576` and NVFP4 group-16 experts. A fingerprint mismatch
 between the model used to create a `.bssd` entry and the model being served causes
 the entry to be ignored (or removed by `bare cache prune`), never silently restored.
+
+## 9. Final benchmark & lossless verification (`scripts/bench_qwen4.py`)
+
+stdlib-only Python 3; GPU subprocesses run under `flock /tmp/bare-gpu.lock`, or
+use `--url` to drive a running `bare serve` without launching a GPU process.
+
+```bash
+# End-to-end smoke on the 0.8 GiB synthetic checkpoint (plain vs --spec hash gate)
+python3 scripts/bench_qwen4.py --smoke-synth --bare target/release/bare \
+  --out /tmp/qwen4-smoke --tokens 8
+
+# Full DGX Spark sweep: cold load, 1K/4K/16K/64K/262K prefill, 5 workload
+# categories, JSON + Markdown results in <out>/
+python3 scripts/bench_qwen4.py --full --fp8-dense --out /tmp/qwen4-full
+
+# HTTP path, including the warm .bssd prefix-restore gate
+python3 scripts/bench_qwen4.py --url http://127.0.0.1:8080 --out /tmp/qwen4-http
+```
+
+`bare bench` emits a `BARE_BENCH_JSON {...}` line (cold load, TTFT, prefill tok/s,
+decode tok/s, acceptance / `mean_k`, output hash, RSS/GPU MiB) that the harness
+parses. Two automated zero-quality-loss gates fail the run (unless `--no-gate`):
+`spec_equals_plain_greedy` (DFlash2 + 64K shortlist + SuffixLookup vs plain greedy,
+0 token drift) and `bssd_warm_equals_cold` (HTTP warm restore vs cold prefill).
+For the synthetic fixture the byte-level tokenizer shim yields empty decoded
+content, so HTTP response hashes are equal but not meaningful; run the full gate
+against the real checkpoint with tokenizer files for a substantive comparison.

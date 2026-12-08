@@ -187,7 +187,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 )
             }
             ModelKind::Qwen4Moe => {
-                let q4_opts = crate::qwen4_cli_opts(
+                let mut q4_opts = crate::qwen4_cli_opts(
                     engine.fp8_dense,
                     engine.use_spec,
                     &engine.drafter_choice,
@@ -196,8 +196,13 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                     &engine.mem_cfg,
                     None,
                 );
-                crate::qwen4_cli::wave3_hook("chat", &dir, &q4_opts)?;
-                unreachable!("wave3_hook returns Err until Wave 3 wires Qwen4Backend")
+                q4_opts.draft_steps = engine.draft_steps;
+                q4_opts.shortlist_len = engine.shortlist_len;
+                q4_opts.no_shortlist = engine.no_shortlist;
+                q4_opts.ssd_cache = ssd.clone();
+                let (backend, max_len) =
+                    crate::qwen4_cli::load_serve_backend(&dir, model.to_owned(), &q4_opts)?;
+                (Box::new(backend), max_len)
             }
         };
         Transport::Direct {
