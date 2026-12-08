@@ -173,6 +173,7 @@ pub(crate) fn run(
     rx: mpsc::Receiver<BatchRequest>,
     metrics: &ServerMetrics,
 ) {
+    let _ = crate::affinity::pin_current_thread_to_p_cores();
     backend.worker_start();
     while let Ok(first) = rx.recv() {
         let capacity = backend.max_batch_size().max(1);
@@ -274,6 +275,43 @@ mod tests {
     use std::time::Instant;
 
     const OPENAI: &str = "/v1/chat/completions";
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn scheduler_worker_starts_on_gb10_p_cores() {
+        if std::env::var_os("BARE_TEST_GB10").is_none()
+            || std::env::var("BARE_NO_PIN").as_deref() == Ok("1")
+        {
+            return;
+        }
+
+        struct CheckAffinity;
+        impl BatchInferenceBackend for CheckAffinity {
+            fn model_id(&self) -> &str {
+                "affinity-test"
+            }
+            fn max_batch_size(&self) -> usize {
+                1
+            }
+            fn worker_start(&mut self) {
+                let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+                let allowed = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+                    .unwrap();
+                assert_eq!(allowed.trim(), "5-9,15-19");
+            }
+            fn run_batch(&mut self, _: Vec<BatchRequest>) {
+                unreachable!("no jobs are queued by this test");
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        std::thread::spawn(move || run(CheckAffinity, rx, &ServerMetrics::new()))
+            .join()
+            .unwrap();
+    }
 
     fn start(
         backend: impl BatchInferenceBackend + Send + 'static,

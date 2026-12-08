@@ -1,4 +1,4 @@
-//! CPU packing and ID mapping for a draft-only Qwen4 output head.
+//! CPU packing and ID mapping for draft-only output heads.
 //! Target verification still uses the full vocabulary.
 
 use std::io::{BufRead, BufReader};
@@ -55,6 +55,37 @@ impl DraftShortlist {
         Ok(Self::select(&priorities, cap))
     }
 
+    /// Keep protocol tokens first, followed by ordinary ByteLevel BPE pieces
+    /// ranked by byte class and BPE merge order. Printable ASCII pieces of up
+    /// to three bytes precede longer ASCII pieces. Unused placeholders fill
+    /// any remaining slots.
+    pub fn for_inkling(dir: impl AsRef<Path>, cap: usize) -> Result<Self, String> {
+        let dir = dir.as_ref();
+        let config_path = dir.join("config.json");
+        let config = match std::fs::File::open(&config_path) {
+            Ok(file) => serde_json::from_reader(BufReader::new(file))
+                .map_err(|error| format!("{}: {error}", config_path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
+            Err(error) => return Err(format!("{}: {error}", config_path.display())),
+        };
+        let tokenizer_path = dir.join("tokenizer.json");
+        read_inkling(&tokenizer_path, &config, cap)
+            .map_err(|error| format!("{}: {error}", tokenizer_path.display()))
+    }
+
+    pub fn for_model_dir(
+        dir: impl AsRef<Path>,
+        kind: crate::model_engine::ModelKind,
+        cap: usize,
+    ) -> Result<Self, String> {
+        use crate::model_engine::ModelKind;
+        match kind {
+            ModelKind::Qwen4Moe => Self::for_qwen4(dir, cap),
+            ModelKind::Inkling => Self::for_inkling(dir, cap),
+            ModelKind::Qwen3Moe => Err("Qwen3-MoE draft shortlists are unsupported".into()),
+        }
+    }
+
     fn select(priorities: &[u8], cap: usize) -> Self {
         let ordinary = (cap - REQUIRED.len()).min(priorities.len());
         let mut token_ids = Vec::with_capacity(ordinary + REQUIRED.len());
@@ -96,12 +127,29 @@ impl DraftShortlist {
         full_lm_head_bf16: &[u8],
         hidden_size: usize,
     ) -> Result<Vec<u8>, String> {
+        self.gather_bf16_rows_with_vocab(full_lm_head_bf16, QWEN4_VOCAB_SIZE, hidden_size)
+    }
+
+    /// Pack rows from a head with an explicitly specified vocabulary size.
+    pub fn gather_bf16_rows_with_vocab(
+        &self,
+        full_lm_head_bf16: &[u8],
+        vocab_size: usize,
+        hidden_size: usize,
+    ) -> Result<Vec<u8>, String> {
+        if self
+            .token_ids
+            .last()
+            .is_some_and(|&id| id as usize >= vocab_size)
+        {
+            return Err("shortlist token ID exceeds the BF16 head vocabulary".into());
+        }
         let row_bytes = hidden_size
             .checked_mul(2)
             .filter(|&size| size != 0)
             .ok_or("invalid BF16 hidden size")?;
         let full_bytes = row_bytes
-            .checked_mul(QWEN4_VOCAB_SIZE)
+            .checked_mul(vocab_size)
             .ok_or("full BF16 head size overflows usize")?;
         if full_lm_head_bf16.len() != full_bytes {
             return Err(format!(
@@ -213,10 +261,390 @@ fn read_compat(path: &Path) -> Result<Vec<u8>, String> {
     validate_ranks(ranks)
 }
 
+struct InklingPiece<'a> {
+    text: &'a str,
+    id: u32,
+    tier: u8,
+    byte_len: usize,
+    merge_rank: usize,
+    ascii_rank: u64,
+}
+
+// Inkling's space-prefixed words form a later block of merges. Compare
+// each form's position within its own group so the earlier block cannot
+// consume the entire ASCII budget.
+fn balance_inkling_ascii(pieces: &mut [InklingPiece<'_>]) {
+    let is_long_ascii = |piece: &InklingPiece<'_>| piece.tier == 1 && piece.byte_len > 3;
+    let group = |piece: &InklingPiece<'_>| usize::from(piece.text.starts_with('Ġ'));
+    let mut lengths = [0u64; 2];
+    for piece in pieces.iter().filter(|piece| is_long_ascii(piece)) {
+        lengths[group(piece)] += 1;
+    }
+
+    // Scale both group positions to a common denominator using integer
+    // arithmetic, then give both forms of a piece its better position.
+    let mut positions = [0u64; 2];
+    let mut best = std::collections::HashMap::new();
+    for piece in pieces.iter().filter(|piece| is_long_ascii(piece)) {
+        let group = group(piece);
+        let rank = 1 + positions[group] * lengths[1 - group].max(1);
+        positions[group] += 1;
+        best.entry(piece.text.trim_start_matches('Ġ'))
+            .and_modify(|current: &mut u64| *current = (*current).min(rank))
+            .or_insert(rank);
+    }
+    for piece in pieces.iter_mut().filter(|piece| is_long_ascii(piece)) {
+        piece.ascii_rank = best[piece.text.trim_start_matches('Ġ')];
+    }
+}
+
+fn read_inkling(
+    path: &Path,
+    config: &serde_json::Value,
+    cap: usize,
+) -> Result<DraftShortlist, String> {
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let json: serde_json::Value =
+        serde_json::from_reader(BufReader::new(file)).map_err(|error| error.to_string())?;
+    if json["decoder"]["type"] != "ByteLevel" || json["model"]["type"] != "BPE" {
+        return Err("expected a ByteLevel BPE tokenizer".into());
+    }
+    let vocab = json["model"]["vocab"]
+        .as_object()
+        .ok_or("missing model.vocab")?;
+    let token_id = |value: &serde_json::Value| {
+        value
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .ok_or("invalid token ID")
+    };
+    let limit = config["text_config"]
+        .get("unpadded_vocab_size")
+        .or_else(|| config.get("unpadded_vocab_size"))
+        .map(token_id)
+        .transpose()?;
+    let in_vocab = |id| limit.is_none_or(|limit| id < limit);
+    let mut required = std::collections::BTreeSet::new();
+    let mut unused = std::collections::BTreeSet::new();
+    if let Some(added) = json.get("added_tokens") {
+        for entry in added.as_array().ok_or("invalid added_tokens")? {
+            let id = token_id(&entry["id"])?;
+            if in_vocab(id) {
+                let piece = entry["content"]
+                    .as_str()
+                    .ok_or("invalid added token content")?;
+                if piece.starts_with("<|unused") {
+                    unused.insert(id);
+                } else {
+                    required.insert(id);
+                }
+            }
+        }
+    }
+    if let Some(eos) = config
+        .get("eos_token_id")
+        .filter(|value| !value.is_null())
+        .or_else(|| {
+            config["text_config"]
+                .get("eos_token_id")
+                .filter(|value| !value.is_null())
+        })
+    {
+        let id = token_id(eos)?;
+        if !in_vocab(id) {
+            return Err("eos_token_id exceeds the unpadded vocabulary".into());
+        }
+        required.insert(id);
+    }
+    if cap < required.len() {
+        return Err(format!("shortlist cap must be at least {}", required.len()));
+    }
+
+    let mut merge_ranks = std::collections::HashMap::new();
+    if let Some(merges) = json["model"].get("merges") {
+        let mut merged = String::new();
+        for (rank, merge) in merges
+            .as_array()
+            .ok_or("invalid model.merges")?
+            .iter()
+            .enumerate()
+        {
+            let (left, right) = match merge {
+                serde_json::Value::Array(pair) if pair.len() == 2 => {
+                    pair[0].as_str().zip(pair[1].as_str())
+                }
+                serde_json::Value::String(pair) => pair.split_once(' '),
+                _ => None,
+            }
+            .ok_or_else(|| format!("invalid BPE merge at index {rank}"))?;
+            merged.clear();
+            merged.push_str(left);
+            merged.push_str(right);
+            if let Some(id) = vocab.get(&merged) {
+                merge_ranks.entry(token_id(id)?).or_insert(rank);
+            }
+        }
+    }
+
+    let alphabet = crate::tokenizer::byte_level_alphabet();
+    let mut bytes = Vec::new();
+    let mut ordinary = Vec::with_capacity(vocab.len());
+    for (piece, id) in vocab {
+        let id = token_id(id)?;
+        if !in_vocab(id) || required.contains(&id) || unused.contains(&id) {
+            continue;
+        }
+        bytes.clear();
+        for ch in piece.chars() {
+            bytes.push(*alphabet.get(&ch).ok_or("invalid ByteLevel character")?);
+        }
+        if bytes.is_empty() {
+            return Err(format!("empty piece at ordinary token {id}"));
+        }
+        let tier = if bytes.len() == 1 {
+            0
+        } else if bytes
+            .iter()
+            .all(|byte| matches!(byte, b'\t' | b'\n' | b'\r' | b' '..=b'~'))
+        {
+            1
+        } else {
+            2
+        };
+        ordinary.push(InklingPiece {
+            text: piece,
+            id,
+            tier,
+            byte_len: bytes.len(),
+            merge_rank: merge_ranks.get(&id).copied().unwrap_or(usize::MAX),
+            ascii_rank: 0,
+        });
+    }
+    ordinary.sort_unstable_by_key(|piece| piece.id);
+    if ordinary.windows(2).any(|pair| pair[0].id == pair[1].id) {
+        return Err("duplicate ordinary token ID".into());
+    }
+    ordinary.sort_unstable_by_key(|piece| (piece.merge_rank, piece.id));
+    balance_inkling_ascii(&mut ordinary);
+    ordinary.sort_unstable_by_key(|piece| {
+        let len = if piece.tier == 1 && piece.ascii_rank == 0 {
+            piece.byte_len
+        } else {
+            0
+        };
+        (
+            piece.tier,
+            piece.ascii_rank,
+            piece.merge_rank,
+            len,
+            piece.id,
+        )
+    });
+    let mut token_ids: Vec<_> = required.iter().copied().collect();
+    token_ids.extend(
+        ordinary
+            .into_iter()
+            .take(cap - token_ids.len())
+            .map(|piece| piece.id),
+    );
+    token_ids.extend(
+        unused
+            .difference(&required)
+            .copied()
+            .take(cap - token_ids.len()),
+    );
+    token_ids.sort_unstable();
+    Ok(DraftShortlist { token_ids })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::qwen4_protocol::{ChatOptions, ChatValue, Qwen4ChatEncoder, Qwen4Tokenizer};
+
+    #[test]
+    fn inkling_shortlist_ranks_byte_pieces_and_protects_protocol() {
+        use crate::model_engine::ModelKind;
+
+        let dir =
+            std::env::temp_dir().join(format!("bare-inkling-shortlist-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let run = || {
+            std::fs::write(
+                dir.join("tokenizer.json"),
+                r#"{
+                    "model":{
+                        "type":"BPE",
+                        "vocab":{"hello":0,"az":1,"Ġ":2,"123":3,"a":4,"bye":5,"wide":12,"Ã©":13,"Ã±":14},
+                        "merges":[["Ã","±"],["by","e"],"a z",["he","llo"],["Ã","©"]]
+                    },
+                    "decoder":{"type":"ByteLevel"},
+                    "added_tokens":[
+                        {"id":6,"content":"<|unused0|>"},
+                        {"id":7,"content":"<|message_user|>"},
+                        {"id":8,"content":"<|unused1|>"},
+                        {"id":9,"content":"<|unused2|>"},
+                        {"id":7,"content":"<|message_user|>"},
+                        {"id":11,"content":"<|outside|>"}
+                    ]
+                }"#,
+            )
+            .unwrap();
+            assert_eq!(
+                DraftShortlist::for_inkling(&dir, 4).unwrap().token_ids(),
+                &[2, 4, 7, 11]
+            );
+            assert_eq!(
+                DraftShortlist::for_inkling(&dir, 10).unwrap().token_ids(),
+                &[0, 1, 2, 3, 4, 5, 7, 11, 12, 14]
+            );
+            std::fs::write(
+                dir.join("config.json"),
+                r#"{"eos_token_id":8,"text_config":{"unpadded_vocab_size":10}}"#,
+            )
+            .unwrap();
+            assert!(DraftShortlist::for_inkling(&dir, 1)
+                .unwrap_err()
+                .contains("at least 2"));
+            let small = DraftShortlist::for_model_dir(&dir, ModelKind::Inkling, 5).unwrap();
+            assert_eq!(small.token_ids(), &[2, 4, 5, 7, 8]);
+            assert_eq!(
+                DraftShortlist::for_inkling(&dir, 6).unwrap().token_ids(),
+                &[1, 2, 4, 5, 7, 8]
+            );
+            assert_eq!(
+                DraftShortlist::for_inkling(&dir, 8).unwrap().token_ids(),
+                &[0, 1, 2, 3, 4, 5, 7, 8]
+            );
+            assert_eq!(
+                DraftShortlist::for_inkling(&dir, usize::MAX)
+                    .unwrap()
+                    .token_ids(),
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+            );
+            let rows: Vec<_> = (0..10u16).flat_map(u16::to_le_bytes).collect();
+            let expected: Vec<_> = [2u16, 4, 5, 7, 8]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            assert_eq!(
+                small.gather_bf16_rows_with_vocab(&rows, 10, 1).unwrap(),
+                expected
+            );
+            assert!(small
+                .gather_bf16_rows_with_vocab(&rows[..16], 8, 1)
+                .is_err());
+            assert!(DraftShortlist::for_model_dir(&dir, ModelKind::Qwen3Moe, 5).is_err());
+        };
+        let result = std::panic::catch_unwind(run);
+        std::fs::remove_dir_all(dir).unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
+    fn inkling_shortlist_live_coverage() {
+        use crate::tokenizer::BareTokenizer;
+
+        let dir = std::env::var_os("BARE_INKLING_TEST_DIR").map(std::path::PathBuf::from).or_else(|| {
+            Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(
+                ".cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
+            ))
+        });
+        let Some(dir) = dir.filter(|dir| dir.join("tokenizer.json").is_file()) else {
+            assert!(
+                std::env::var_os("BARE_INKLING_TEST_DIR").is_none(),
+                "configured tokenizer is missing"
+            );
+            eprintln!("Inkling-2-Mini tokenizer is absent from the local cache");
+            return;
+        };
+        let shortlist = DraftShortlist::for_inkling(&dir, DEFAULT_SHORTLIST_LEN).unwrap();
+        let ids = shortlist.token_ids();
+        assert_eq!(ids.len(), DEFAULT_SHORTLIST_LEN);
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(ids.iter().all(|&id| id < 200_058));
+        let json: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(dir.join("tokenizer.json")).unwrap())
+                .unwrap();
+        let protocol = [
+            "<|endoftext|>",
+            "<|message_user|>",
+            "<|message_model|>",
+            "<|message_system|>",
+            "<|message_tool|>",
+            "<|content_text|>",
+            "<|content_image|>",
+            "<|content_model_end_sampling|>",
+            "<|content_thinking|>",
+            "<|end_message|>",
+            "<|content_tool_error|>",
+            "<|content_xml|>",
+            "<|begin_of_text|>",
+            "<|content_invoke_tool_json|>",
+            "<|content_invoke_tool_text|>",
+        ];
+        let added = json["added_tokens"].as_array().unwrap();
+        for piece in protocol {
+            let entry = added
+                .iter()
+                .find(|entry| entry["content"] == piece)
+                .unwrap();
+            assert!(
+                shortlist
+                    .vocab_to_shortlist(entry["id"].as_u64().unwrap() as u32)
+                    .is_some(),
+                "{piece}"
+            );
+        }
+        for piece in crate::tokenizer::byte_level_alphabet().keys() {
+            let id = json["model"]["vocab"][piece.to_string()].as_u64().unwrap() as u32;
+            assert!(
+                shortlist.vocab_to_shortlist(id).is_some(),
+                "byte piece {piece:?}"
+            );
+        }
+
+        let tokenizer = BareTokenizer::from_dir(dir).unwrap();
+        let prompts = [
+            ("Rust", "Review this Rust function and write a test for the empty slice.\nfn total(values: &[u32]) -> u32 {\n    values.iter().copied().sum()\n}"),
+            ("JSON", r#"Read this JSON event and return the job ID and any failed steps. {"job_id":42,"status":"done","steps":[{"name":"load","ok":true},{"name":"save","ok":false}],"error":null}"#),
+            ("prose", "Draft a short note to the team explaining that the release moved to Friday. Ask each person to check their tasks by noon and flag any work that may need more time."),
+        ];
+        let additional_prompts = [
+            ("Rust", "Add error handling without changing the public API. Explain when the function returns None.\nfn last_positive(xs: &[i64]) -> Option<i64> {\n    xs.iter().rev().copied().find(|n| *n > 0)\n}"),
+            ("Rust", "Find the off-by-one issue in this loop and suggest the smallest patch. Show how to handle an empty vector.\nfor i in 0..=items.len() {\n    println!(\"{}\", items[i]);\n}"),
+            ("JSON", r#"Convert this API response into a short table with the service name, status code, and retry flag. {"services":[{"name":"search","status":503,"retry":true},{"name":"billing","status":200,"retry":false}],"region":"eu-west-1"}"#),
+            ("JSON", r#"Return a JSON object containing an array with the three missing fields and a human-readable summary. Use this response as the example: {"account":{"id":123,"name":null},"warnings":["missing email","missing phone"]}"#),
+            ("prose", "Write an email asking a supplier to confirm the updated delivery date and send the tracking number if it is available. Mention that the warehouse will close early next Thursday."),
+            ("prose", "Summarize the meeting notes for a teammate who was away. The design review ran long, so the group postponed the accessibility discussion and agreed to send comments before the next meeting."),
+        ];
+        for (label, corpus) in [
+            ("original", &prompts[..]),
+            ("additional", &additional_prompts[..]),
+        ] {
+            let (mut covered, mut total) = (0, 0);
+            for &(name, prompt) in corpus {
+                let tokens = tokenizer.encode(prompt, false).unwrap();
+                let found = tokens
+                    .iter()
+                    .filter(|&&id| shortlist.vocab_to_shortlist(id).is_some())
+                    .count();
+                eprintln!(
+                    "Inkling 64K {label} {name} coverage: {found}/{}",
+                    tokens.len()
+                );
+                covered += found;
+                total += tokens.len();
+            }
+            eprintln!("Inkling 64K {label} corpus coverage: {covered}/{total}");
+            assert!(
+                covered * 100 >= total * 97,
+                "{label} coverage {covered}/{total} is below 97%"
+            );
+        }
+    }
 
     #[test]
     fn qwen4_shortlist_gathers_rows_and_validates_input() {

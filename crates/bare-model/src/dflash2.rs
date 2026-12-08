@@ -156,6 +156,7 @@ pub struct Dflash2Snapshot {
 
 struct Nvfp4Head {
     _arena: UnifiedArena,
+    source: u64,
     packed: u64,
     block_scales: u64,
     row_scales: u64,
@@ -190,10 +191,11 @@ impl Nvfp4Head {
         let (packed, block_scales, row_scales) =
             (alloc(sizes[0])?, alloc(sizes[1])?, alloc(sizes[2])?);
         let stream = engine.stream();
+        let source = engine.unembed_ptr();
         kernels
             .quantize_bf16_to_nvfp4(
                 stream,
-                engine.unembed_ptr(),
+                source,
                 n as i32,
                 k as i32,
                 packed,
@@ -205,6 +207,7 @@ impl Nvfp4Head {
         eprintln!("DFlash2 drafter NVFP4 head allocated {bytes} device bytes");
         Ok(Self {
             _arena: arena,
+            source,
             packed,
             block_scales,
             row_scales,
@@ -212,12 +215,25 @@ impl Nvfp4Head {
     }
 }
 
+enum ShortlistHead {
+    Nvfp4 {
+        packed: DeviceBuffer,
+        block_scales: DeviceBuffer,
+        row_scales: DeviceBuffer,
+    },
+    Fp8 {
+        weights: DeviceBuffer,
+        scales: DeviceBuffer,
+    },
+    Bf16(DeviceBuffer),
+}
+
 struct GpuDraftShortlist {
-    weights: DeviceBuffer,
-    scales: Option<DeviceBuffer>,
+    head: ShortlistHead,
     ids: DeviceBuffer,
     len: usize,
-    source: u64,
+    // BF16 (also the source of NVFP4 quantization) or the original FP8 pair.
+    source: (u64, Option<u64>),
 }
 
 pub struct DFlash2Engine {
@@ -679,48 +695,94 @@ impl DFlash2Engine {
         target: &dyn SpecTargetEngine,
         token_ids: &[u32],
     ) -> Result<(), String> {
-        if target.hidden_size() != self.cfg.hidden_size || target.vocab_size() != self.valid_vocab_size {
+        if target.hidden_size() != self.cfg.hidden_size
+            || target.vocab_size() != self.valid_vocab_size
+        {
             return Err("shortlist target geometry differs from the drafter".into());
         }
         if token_ids.len() < TOP_K
             || token_ids.windows(2).any(|pair| pair[0] >= pair[1])
-            || token_ids.last().is_none_or(|&id| id as usize >= self.valid_vocab_size)
+            || token_ids
+                .last()
+                .is_none_or(|&id| id as usize >= self.valid_vocab_size)
         {
-            return Err("shortlist requires at least 16 strictly ascending in-vocabulary IDs".into());
-        }
-        let fp8 = target.fp8_unembed().filter(|_| target.fp8_kernels().is_some());
-        let source = fp8.map_or_else(|| target.unembed_ptr(), |(ptr, _)| ptr);
-        if source == 0 || fp8.is_some_and(|(_, scales)| scales == 0) {
-            return Err("shortlist target head is unavailable".into());
-        }
-        let width = self.cfg.hidden_size * if fp8.is_some() { 1 } else { 2 };
-        let size = token_ids.len().checked_mul(width).ok_or("shortlist allocation overflows")?;
-        if width == 0 || !width.is_multiple_of(4) || u32::try_from(size / 4).is_err() {
-            return Err("shortlist head row geometry is unsupported".into());
+            return Err(
+                "shortlist requires at least 16 strictly ascending in-vocabulary IDs".into(),
+            );
         }
         let stream = target.stream();
         target.ctx().set_current().map_err(|e| e.to_string())?;
         let alloc = |bytes| DeviceBuffer::alloc(bytes).map_err(|e| e.to_string());
         let len = token_ids.len();
         let mut ids = alloc(len * 4)?;
-        let weights = alloc(size)?;
-        let scales = fp8.map(|_| alloc(len * 4)).transpose()?;
         let ids_bytes: Vec<_> = token_ids.iter().flat_map(|id| id.to_ne_bytes()).collect();
-        let result = (|| {
-            ids.copy_from_host(&ids_bytes, stream)?;
-            let gather = |out, input, words| {
-                self.d2k.gather_shortlist_rows(stream, out, input, ids.as_device_ptr(), len as i32, words)
-            };
-            gather(weights.as_device_ptr(), source, (width / 4) as i32)?;
-            if let (Some((_, input_scales)), Some(output_scales)) = (fp8, &scales) {
-                gather(output_scales.as_device_ptr(), input_scales, 1)?;
+        ids.copy_from_host(&ids_bytes, stream)
+            .map_err(|e| e.to_string())?;
+        stream.synchronize().map_err(|e| e.to_string())?;
+
+        let gather = |source, width: usize| -> Result<DeviceBuffer, String> {
+            if source == 0 {
+                return Err("shortlist target head is unavailable".into());
             }
-            Ok::<_, CudaError>(())
-        })();
-        let synchronized = stream.synchronize();
-        result.and(synchronized).map_err(|e| e.to_string())?;
+            let size = len
+                .checked_mul(width)
+                .ok_or("shortlist allocation overflows")?;
+            if width == 0 || !width.is_multiple_of(4) || u32::try_from(size / 4).is_err() {
+                return Err("shortlist head row geometry is unsupported".into());
+            }
+            let output = alloc(size)?;
+            self.d2k
+                .gather_shortlist_rows(
+                    stream,
+                    output.as_device_ptr(),
+                    source,
+                    ids.as_device_ptr(),
+                    len as i32,
+                    (width / 4) as i32,
+                )
+                .map_err(|e| e.to_string())?;
+            stream.synchronize().map_err(|e| e.to_string())?;
+            Ok(output)
+        };
+        let h = self.cfg.hidden_size;
+        let bf16 = target.unembed_ptr();
+        let (head, source) = if let Some(nvfp4) = self
+            .nvfp4_head
+            .as_ref()
+            .filter(|_| (h / 2).is_multiple_of(4) && (h / 16).is_multiple_of(4))
+        {
+            if nvfp4.source != bf16 {
+                return Err("NVFP4 head was quantized from a different target head".into());
+            }
+            (
+                ShortlistHead::Nvfp4 {
+                    packed: gather(nvfp4.packed, h / 2)?,
+                    block_scales: gather(nvfp4.block_scales, h / 16)?,
+                    row_scales: gather(nvfp4.row_scales, size_of::<f32>())?,
+                },
+                (bf16, None),
+            )
+        } else if let Some((weights, scales)) = target
+            .fp8_unembed()
+            .filter(|_| target.fp8_kernels().is_some())
+        {
+            (
+                ShortlistHead::Fp8 {
+                    weights: gather(weights, h)?,
+                    scales: gather(scales, size_of::<f32>())?,
+                },
+                (weights, Some(scales)),
+            )
+        } else {
+            (ShortlistHead::Bf16(gather(bf16, h * 2)?), (bf16, None))
+        };
         self.clear_shortlist();
-        self.shortlist = Some(GpuDraftShortlist { weights, scales, ids, len, source });
+        self.shortlist = Some(GpuDraftShortlist {
+            head,
+            ids,
+            len,
+            source,
+        });
         Ok(())
     }
 
@@ -1230,46 +1292,71 @@ impl DFlash2Engine {
         // Project rows 1..blk-1 through the draft head and selector.
         let m_draft = (blk - 1) as i32;
         let h_draft = self.blk_normed + (self.cfg.hidden_size * 2) as u64;
-        let vocab = self.shortlist.as_ref().map_or(self.valid_vocab_size, |head| head.len) as i32;
-        if let Some(head) = &self.shortlist {
-            let weights = head.weights.as_device_ptr();
-            if let Some(scales) = &head.scales {
-                let fk = engine.fp8_kernels().ok_or("shortlist requires FP8 dense kernels")?;
-                fk.linear_fp8_batched_f32(
-                    stream, h_draft, weights, scales.as_device_ptr(), m_draft, h, vocab, self.logits_f32,
-                ).map_err(|e| e.to_string())?;
-            } else {
-                ik.linear_f32_batched(stream, h_draft, weights, m_draft, h, vocab, self.logits_f32)
-                    .map_err(|e| e.to_string())?;
+        let vocab = self
+            .shortlist
+            .as_ref()
+            .map_or(self.valid_vocab_size, |head| head.len) as i32;
+        let nvfp4 = match self.shortlist.as_ref().map(|shortlist| &shortlist.head) {
+            Some(ShortlistHead::Nvfp4 {
+                packed,
+                block_scales,
+                row_scales,
+            }) => Some((
+                packed.as_device_ptr(),
+                block_scales.as_device_ptr(),
+                row_scales.as_device_ptr(),
+            )),
+            None => self
+                .nvfp4_head
+                .as_ref()
+                .map(|head| (head.packed, head.block_scales, head.row_scales)),
+            _ => None,
+        };
+        let fp8 = match self.shortlist.as_ref().map(|shortlist| &shortlist.head) {
+            Some(ShortlistHead::Fp8 { weights, scales }) => {
+                Some((weights.as_device_ptr(), scales.as_device_ptr()))
             }
-        } else if let Some(head) = &self.nvfp4_head {
-            self.d2k.linear_nvfp4_batched_f32(
-                stream, h_draft, head.packed, head.block_scales, head.row_scales,
-                m_draft, h, self.valid_vocab_size as i32, self.logits_f32,
-            ).map_err(|e| e.to_string())?;
-        } else if let (Some((u_fp8, u_scales)), Some(fk)) = (engine.fp8_unembed(), engine.fp8_kernels()) {
+            None => engine
+                .fp8_unembed()
+                .filter(|_| engine.fp8_kernels().is_some()),
+            _ => None,
+        };
+        if let Some((packed, block_scales, row_scales)) = nvfp4 {
+            self.d2k
+                .linear_nvfp4_batched_f32(
+                    stream,
+                    h_draft,
+                    packed,
+                    block_scales,
+                    row_scales,
+                    m_draft,
+                    h,
+                    vocab,
+                    self.logits_f32,
+                )
+                .map_err(|e| e.to_string())?;
+        } else if let Some((weights, scales)) = fp8 {
+            let fk = engine
+                .fp8_kernels()
+                .ok_or("shortlist requires FP8 dense kernels")?;
             fk.linear_fp8_batched_f32(
                 stream,
                 h_draft,
-                u_fp8,
-                u_scales,
+                weights,
+                scales,
                 m_draft,
                 h,
-                self.valid_vocab_size as i32,
+                vocab,
                 self.logits_f32,
             )
             .map_err(|e| e.to_string())?;
         } else {
-            ik.linear_f32_batched(
-                stream,
-                h_draft,
-                engine.unembed_ptr(),
-                m_draft,
-                h,
-                self.valid_vocab_size as i32,
-                self.logits_f32,
-            )
-            .map_err(|e| e.to_string())?;
+            let weights = match self.shortlist.as_ref().map(|shortlist| &shortlist.head) {
+                Some(ShortlistHead::Bf16(weights)) => weights.as_device_ptr(),
+                _ => engine.unembed_ptr(),
+            };
+            ik.linear_f32_batched(stream, h_draft, weights, m_draft, h, vocab, self.logits_f32)
+                .map_err(|e| e.to_string())?;
         }
 
         ik.linear_bf16_batched(
@@ -1283,12 +1370,9 @@ impl DFlash2Engine {
         )
         .map_err(|e| e.to_string())?;
 
-        let bf16_head = self.shortlist.as_ref().map_or(
-            self.nvfp4_head.is_none() && (engine.fp8_unembed().is_none() || engine.fp8_kernels().is_none()),
-            |head| head.scales.is_none(),
-        );
-        if qwen4 && bf16_head {
-            self.d2k.round_head_logits(stream, self.logits_f32, m_draft * vocab)
+        if qwen4 && nvfp4.is_none() && fp8.is_none() {
+            self.d2k
+                .round_head_logits(stream, self.logits_f32, m_draft * vocab)
                 .map_err(|e| e.to_string())?;
         }
 
@@ -1315,8 +1399,14 @@ impl DFlash2Engine {
 
     fn check_shortlist_source(&self, engine: &dyn SpecTargetEngine) -> Result<(), String> {
         if let Some(head) = &self.shortlist {
-            let source = if head.scales.is_some() { engine.fp8_unembed().map(|(ptr, _)| ptr) }
-                else { Some(engine.unembed_ptr()) };
+            let source = if head.source.1.is_some() {
+                engine
+                    .fp8_unembed()
+                    .filter(|_| engine.fp8_kernels().is_some())
+                    .map(|(weights, scales)| (weights, Some(scales)))
+            } else {
+                Some((engine.unembed_ptr(), None))
+            };
             if source != Some(head.source) {
                 return Err("shortlist is attached to a different target head".into());
             }
@@ -1555,6 +1645,31 @@ impl SpecDrafter {
         match self {
             Self::Dspark(_) => "dspark",
             Self::Dflash2(_) => "dflash2",
+        }
+    }
+
+    pub fn attach_shortlist(
+        &mut self,
+        engine: &InklingEngine,
+        shortlist: &crate::qwen4_shortlist::DraftShortlist,
+    ) -> Result<(), String> {
+        self.attach_shortlist_ids(engine, shortlist.token_ids())
+    }
+
+    pub fn attach_shortlist_ids(
+        &mut self,
+        engine: &InklingEngine,
+        token_ids: &[u32],
+    ) -> Result<(), String> {
+        if let Self::Dflash2(draft) = self {
+            draft.attach_shortlist_ids(engine, token_ids)?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_shortlist(&mut self) {
+        if let Self::Dflash2(draft) = self {
+            draft.clear_shortlist();
         }
     }
 
@@ -2054,8 +2169,13 @@ mod tree_bench {
 
     fn snapshot(repo: &str, file: &str) -> Option<PathBuf> {
         let home = std::env::var("HOME").ok()?;
-        let snaps = PathBuf::from(home).join(format!(".cache/huggingface/hub/models--{repo}/snapshots"));
-        std::fs::read_dir(snaps).ok()?.flatten().map(|e| e.path()).find(|p| p.join(file).exists())
+        let snaps =
+            PathBuf::from(home).join(format!(".cache/huggingface/hub/models--{repo}/snapshots"));
+        std::fs::read_dir(snaps)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.join(file).exists())
     }
 
     fn fnv1a(ids: &[u32]) -> u64 {
@@ -2067,6 +2187,182 @@ mod tree_bench {
             }
         }
         h
+    }
+
+    #[test]
+    #[ignore = "needs GB10 and cached Inkling-2-Mini target and DFlash2 weights"]
+    fn inkling_shortlist_gpu_parity_and_benchmark() {
+        use super::{ShortlistHead, TOP_K};
+        use crate::dspark::generate_speculative_greedy;
+        use crate::model_engine::BareModelEngine;
+        use crate::qwen4_shortlist::{DraftShortlist, DEFAULT_SHORTLIST_LEN};
+        use crate::sampling::{Rng, SamplingParams};
+
+        const MAX_SEQ: usize = 4096;
+        const STEPS: usize = 7;
+        const REPLAYS: u32 = 200;
+        const NEW_TOKENS: usize = 48;
+        let dir = std::env::var_os("BARE_INKLING_TEST_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                snapshot(
+                    "thinkingmachines--Inkling-2-Mini",
+                    "model-00001-of-00001.safetensors",
+                )
+            })
+            .expect("Inkling-2-Mini snapshot is required");
+        let d2_dir = std::env::var_os("BARE_INKLING_DFLASH2_TEST_DIR")
+            .map(PathBuf::from)
+            .or_else(|| snapshot("incoai--Inkling-2-Mini-DFlash2", "model.safetensors"))
+            .expect("Inkling-2-Mini-DFlash2 snapshot is required");
+        let shortlist = DraftShortlist::for_inkling(&dir, DEFAULT_SHORTLIST_LEN).unwrap();
+        let cfg = InklingModelConfig::from_file(dir.join("config.json")).unwrap();
+        let quant = QuantConfig::from_file(dir.join("hf_quant_config.json")).unwrap();
+        let archive =
+            SafetensorsArchive::open(dir.join("model-00001-of-00001.safetensors")).unwrap();
+        let weights =
+            InklingTextWeights::bind(&archive, &cfg, &quant, ShardConfig::default()).unwrap();
+        let tokenizer = BareTokenizer::from_dir(&dir).unwrap();
+        let prompt = crate::tokenizer::format_chat_prompt(
+            None,
+            "Write a Rust function that returns the sum of the even numbers in a slice. Explain it briefly.",
+            0.0,
+        );
+        let prompt_ids = tokenizer.encode(&prompt, false).unwrap();
+        let pos = prompt_ids.len();
+        let guard = MemoryGuard::new(MemoryGuardConfig::default());
+        let dev = CudaDevice::get(0).unwrap();
+        let ctx = CudaContext::primary(&dev).unwrap();
+        let mut engine = InklingEngine::new(
+            ctx,
+            &archive,
+            &weights,
+            cfg,
+            &guard,
+            Arc::new(NoopCommunicator),
+            MAX_SEQ,
+        )
+        .unwrap();
+
+        for fp8_dense in [false, true] {
+            engine.reset_caches().unwrap();
+            if fp8_dense {
+                engine.enable_fp8_dense(&guard).unwrap();
+            }
+            let mut draft = DFlash2Engine::load(&d2_dir, &engine, &guard, MAX_SEQ).unwrap();
+            assert_eq!(draft.nvfp4_head.is_some(), fp8_dense);
+            let anchor = engine
+                .prefill_chunked(&prompt_ids, &[], |engine, base, taps, count| {
+                    draft.commit_context(engine, taps, base, count)
+                })
+                .unwrap();
+
+            let read_topk = |draft: &DFlash2Engine| {
+                let mut bytes = [0; STEPS * TOP_K * size_of::<u32>()];
+                bare_cuda::copy_from_device_sync(&mut bytes, draft.topk_ids).unwrap();
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_ne_bytes)
+                    .collect::<Vec<_>>()
+            };
+
+            let full = draft
+                .benchmark_draft_step_ms(&engine, anchor, pos, STEPS, REPLAYS)
+                .unwrap();
+            if fp8_dense {
+                let (tokens, logits) = draft
+                    .draft_block_with_logits(&engine, anchor, pos, STEPS)
+                    .unwrap();
+                let topk = read_topk(&draft);
+                let tree = draft.draft_tree(&engine, anchor, pos, STEPS).unwrap();
+                let all: Vec<_> = (0..engine.vocab_size() as u32).collect();
+                assert_eq!(all.len(), 200_058);
+                draft.attach_shortlist_ids(&engine, &all).unwrap();
+                let (got, got_logits) = draft
+                    .draft_block_with_logits(&engine, anchor, pos, STEPS)
+                    .unwrap();
+                assert_eq!(got, tokens);
+                assert_eq!(read_topk(&draft), topk);
+                assert_eq!(logits.len(), got_logits.len());
+                assert!(logits
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .eq(got_logits.iter().map(|value| value.to_bits())));
+                let got_tree = draft.draft_tree(&engine, anchor, pos, STEPS).unwrap();
+                assert_eq!(got_tree.chain, tree.chain);
+                assert_eq!(got_tree.alt, tree.alt);
+                assert_eq!(got_tree.alt_next, tree.alt_next);
+                assert_eq!(got_tree.margin, tree.margin);
+                eprintln!("Full-vocabulary NVFP4 shortlist: logits and top-k IDs bit-identical");
+            }
+            draft.attach_shortlist(&engine, &shortlist).unwrap();
+            let compact = draft
+                .benchmark_draft_step_ms(&engine, anchor, pos, STEPS, REPLAYS)
+                .unwrap();
+            let head = &draft.shortlist.as_ref().unwrap().head;
+            match (fp8_dense, head) {
+                (true, ShortlistHead::Nvfp4 { .. }) | (false, ShortlistHead::Bf16(_)) => {}
+                _ => panic!("unexpected shortlist head format"),
+            }
+            eprintln!(
+                "Inkling {} draft step CUDA mean (k={STEPS}, {REPLAYS} replays): full {full:.6} ms, 64K {compact:.6} ms, {:.4}x",
+                if fp8_dense { "NVFP4" } else { "BF16" },
+                full / compact,
+            );
+            if fp8_dense {
+                let in_shortlist = |id| shortlist.vocab_to_shortlist(id).is_some();
+                let tree = draft.draft_tree(&engine, anchor, pos, STEPS).unwrap();
+                assert_eq!(tree.chain.len(), STEPS + 1);
+                assert!(tree.chain[1..]
+                    .iter()
+                    .chain(&tree.alt)
+                    .chain(tree.alt_next.iter().flatten())
+                    .copied()
+                    .all(in_shortlist));
+                let sampling = SamplingParams {
+                    temperature: 0.7,
+                    top_p: 0.95,
+                    ..Default::default()
+                };
+                let (sampled, probs) = draft
+                    .draft_block_sampled(
+                        &engine,
+                        anchor,
+                        pos,
+                        STEPS,
+                        &sampling,
+                        &mut Rng::from_seed(Some(42)),
+                    )
+                    .unwrap();
+                assert_eq!(probs.len(), STEPS);
+                assert!(sampled[1..].iter().copied().all(in_shortlist));
+
+                engine.reset_caches().unwrap();
+                let plain = engine
+                    .generate_greedy(&prompt_ids, NEW_TOKENS)
+                    .unwrap()
+                    .token_ids;
+                engine.reset_caches().unwrap();
+                let mut drafter = SpecDrafter::Dflash2(Box::new(draft));
+                drafter.attach_shortlist(&engine, &shortlist).unwrap();
+                let spec =
+                    generate_speculative_greedy(&mut engine, &mut drafter, &prompt_ids, NEW_TOKENS)
+                        .unwrap();
+                assert!(
+                    spec.steps > 0,
+                    "test must exercise speculative verification"
+                );
+                assert_eq!(spec.token_ids, plain);
+                eprintln!(
+                    "64K NVFP4 speculative greedy: {} tokens, 0 token ID differences",
+                    plain.len()
+                );
+                drafter.clear_shortlist();
+            }
+        }
     }
 
     #[test]
