@@ -177,6 +177,32 @@ pub struct GenerateParams {
     pub retain_prompt: bool,
 }
 
+impl GenerateParams {
+    /// Map the request's legacy sampling effort to Qwen4's discrete levels.
+    pub fn qwen4_reasoning_effort(&self) -> &'static str {
+        match self.reasoning_effort {
+            effort if effort <= 0.0 => "off",
+            effort if effort <= 0.2 => "low",
+            // Anthropic's largest budget tier has the legacy sampling value 0.8.
+            effort if effort == 0.8 || effort >= 0.95 => "xhigh",
+            _ => "high",
+        }
+    }
+}
+
+pub const QWEN4_EOS_TOKEN_IDS: [u32; 2] = [248046, 248044];
+
+/// Combine model EOS IDs with other token stops, preserving first occurrence.
+pub fn merge_stop_token_ids(eos: &[u32], stops: &[u32]) -> Vec<u32> {
+    let mut merged = Vec::with_capacity(eos.len() + stops.len());
+    for &id in eos.iter().chain(stops) {
+        if !merged.contains(&id) {
+            merged.push(id);
+        }
+    }
+    merged
+}
+
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     /// Prompt accounting, sent before generated content when known.
@@ -256,6 +282,8 @@ struct CompletionReq {
 #[derive(Debug, Deserialize)]
 struct ChatCompletionReq {
     messages: Vec<Value>,
+    enable_thinking: Option<bool>,
+    chat_template_kwargs: Option<ChatTemplateKwargs>,
     #[serde(default = "default_max_tokens")]
     max_tokens: usize,
     #[serde(default = "one_choice")]
@@ -299,9 +327,16 @@ fn validate_choices(n: usize, stream: bool, temperature: f32) -> Result<(), Stri
 }
 
 fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(GenerateParams, bool), String> {
-    let parsed: ChatCompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let mut parsed: ChatCompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     validate_choices(parsed.n, parsed.stream, parsed.temperature.unwrap_or(0.0))?;
-    let reasoning_effort = parse_effort(parsed.reasoning_effort.as_ref())?;
+    let thinking = parsed.chat_template_kwargs.unwrap_or_default();
+    let reasoning_effort = thinking.resolve(
+        parsed.enable_thinking,
+        parsed.reasoning_effort.as_ref(),
+        None,
+        0.9,
+    )?;
+    thinking.apply_to_history(&mut parsed.messages);
     let stop = parse_stop_sequences(parsed.stop.as_ref());
     if parsed.response_format.is_structured() {
         if !stop.is_empty() {
@@ -361,6 +396,68 @@ fn parse_stop_sequences(val: Option<&Value>) -> Vec<String> {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ChatTemplateKwargs {
+    enable_thinking: Option<bool>,
+    preserve_thinking: Option<bool>,
+}
+
+impl ChatTemplateKwargs {
+    fn resolve(
+        &self,
+        enable_thinking: Option<bool>,
+        reasoning_effort: Option<&Value>,
+        // Anthropic's native thinking setting carries both an on/off flag and a budget.
+        native_thinking: Option<(bool, f32)>,
+        default_effort: f32,
+    ) -> Result<f32, String> {
+        let mut enabled = None;
+        let flags = [
+            enable_thinking,
+            self.enable_thinking,
+            native_thinking.map(|(flag, _)| flag),
+        ];
+        for flag in flags.into_iter().flatten() {
+            if enabled.is_some_and(|previous| previous != flag) {
+                return Err("conflict thinking settings: enable_thinking values disagree".into());
+            }
+            enabled = Some(flag);
+        }
+        let explicit = reasoning_effort
+            .filter(|value| !value.is_null())
+            .map(|value| parse_effort(Some(value)))
+            .transpose()?;
+        if let (Some(enabled), Some(effort)) = (enabled, explicit) {
+            if enabled != (effort > 0.0) {
+                return Err("conflict thinking settings: enable_thinking disagrees with reasoning_effort".into());
+            }
+        }
+        let default = match enabled {
+            Some(true) => 0.9,
+            Some(false) => 0.0,
+            None => default_effort,
+        };
+        Ok(explicit
+            .or(native_thinking.map(|(_, effort)| effort))
+            .unwrap_or(default))
+    }
+
+    fn apply_to_history(&self, messages: &mut [Value]) {
+        if self.preserve_thinking != Some(false) {
+            return;
+        }
+        if let Some(last_user) = messages.iter().rposition(|message| message["role"] == "user") {
+            for message in &mut messages[..last_user] {
+                if message["role"] == "assistant" {
+                    let fields = message.as_object_mut().expect("assistant message is an object");
+                    fields.remove("reasoning_content");
+                    fields.remove("reasoning");
+                }
+            }
+        }
+    }
+}
+
 // Keep in sync with `parse_reasoning_effort_str` in crates/bare-model/src/tokenizer.rs (CLI
 // `--reasoning-effort`; bare-server cannot depend on bare-model) and README.md: same names,
 // values and 0.0..=0.99 range. HTTP chat requests default to 0.9.
@@ -373,7 +470,7 @@ fn parse_effort(val: Option<&Value>) -> Result<f32, String> {
     }
     if let Some(s) = v.as_str() {
         return match s.trim() {
-            "none" => Ok(0.0),
+            "off" | "none" => Ok(0.0),
             "minimal" => Ok(0.1),
             "low" => Ok(0.2),
             "medium" => Ok(0.7),
@@ -383,11 +480,16 @@ fn parse_effort(val: Option<&Value>) -> Result<f32, String> {
         };
     }
     if let Some(num) = v.as_f64() {
-        let f = num as f32;
-        if !(0.0..=0.99).contains(&f) {
-            return Err(format!("reasoning_effort must be in [0.0, 0.99], got {f}"));
+        if !(0.0..=0.99).contains(&num) {
+            return Err(format!("reasoning_effort must be in [0.0, 0.99], got {num}"));
         }
-        return Ok(f);
+        let effort = num as f32;
+        // Keep a positive request enabled even if the legacy f32 would underflow.
+        return Ok(if num > 0.0 && effort == 0.0 {
+            f32::from_bits(1)
+        } else {
+            effort
+        });
     }
     Err(format!("invalid reasoning_effort: {v}"))
 }
@@ -1573,6 +1675,91 @@ mod tests {
     fn chat_request() -> String {
         let body = json!({"messages":[{"role":"user","content":"ping"}]}).to_string();
         format!("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+    }
+
+    #[test]
+    fn qwen4_protocol_openai_and_anthropic_conflicts_are_http_400() {
+        let mut requests = Vec::new();
+        for (path, mut body) in [
+            ("/v1/chat/completions", json!({"enable_thinking":false,"reasoning_effort":"high"})),
+            ("/v1/chat/completions", json!({"enable_thinking":false,"reasoning_effort":"low"})),
+            ("/v1/chat/completions", json!({"enable_thinking":false,"reasoning_effort":"xhigh"})),
+            ("/v1/chat/completions", json!({"enable_thinking":true,"reasoning_effort":"none"})),
+            ("/v1/chat/completions", json!({"chat_template_kwargs":{"enable_thinking":true},"reasoning_effort":"off"})),
+            ("/v1/chat/completions", json!({"chat_template_kwargs":{"enable_thinking":false},"reasoning_effort":0.1})),
+            ("/v1/chat/completions", json!({"enable_thinking":true,"chat_template_kwargs":{"enable_thinking":false}})),
+            ("/v1/chat/completions", json!({"reasoning_effort":0.990000001})),
+            ("/v1/messages", json!({"thinking":{"type":"disabled"},"reasoning_effort":"high"})),
+            ("/v1/messages", json!({"thinking":{"type":"enabled","budget_tokens":1024},"reasoning_effort":"off"})),
+            ("/v1/messages", json!({"thinking":{"type":"adaptive"},"chat_template_kwargs":{"enable_thinking":false}})),
+        ] {
+            body["messages"] = json!([{"role":"user","content":"test"}]);
+            body["model"] = json!("fixture");
+            body["max_tokens"] = json!(32);
+            let body = body.to_string();
+            requests.push(format!("POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+        }
+        for response in serve_raw(ServeConfig::default(), PanicFixture { panics: 0 }, &requests) {
+            assert!(response.starts_with("HTTP/1.1 400 Bad Request"), "{response}");
+            let (_, body) = response.split_once("\r\n\r\n").unwrap();
+            let error: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+        }
+    }
+
+    #[test]
+    fn qwen4_protocol_effort_history_and_stop_helpers() {
+        let mut body = json!({
+            "messages":[
+                {"role":"user","content":"first"},
+                {"role":"assistant","content":"reply","reasoning":"prior"},
+                {"role":"user","content":"next"},
+                {"role":"assistant","content":"reply","reasoning_content":"current"},
+                {"role":"tool","content":"result"}
+            ]
+        });
+        for (request, legacy, mapped) in [
+            (Value::Null, 0.9, "high"),
+            (json!("off"), 0.0, "off"),
+            (json!("none"), 0.0, "off"),
+            (json!("minimal"), 0.1, "low"),
+            (json!("low"), 0.2, "low"),
+            (json!("medium"), 0.7, "high"),
+            (json!("high"), 0.9, "high"),
+            (json!("xhigh"), 0.99, "xhigh"),
+            (json!("max"), 0.99, "xhigh"),
+            (json!(0.55), 0.55, "high"),
+        ] {
+            body["reasoning_effort"] = request;
+            let (params, _) = parse_chat_request::<StructuredFixture>(body.to_string().as_bytes()).unwrap();
+            assert_eq!(params.reasoning_effort, legacy);
+            assert_eq!(params.qwen4_reasoning_effort(), mapped);
+            assert_eq!(params.messages[1]["reasoning"], "prior");
+        }
+        body["reasoning_effort"] = Value::Null;
+        body["chat_template_kwargs"] = json!({"enable_thinking":false,"preserve_thinking":false});
+        let (params, _) = parse_chat_request::<StructuredFixture>(body.to_string().as_bytes()).unwrap();
+        assert_eq!(params.qwen4_reasoning_effort(), "off");
+        assert!(params.messages[1].get("reasoning").is_none());
+        assert_eq!(params.messages[3]["reasoning_content"], "current");
+
+        let mut body = json!({"model":"fixture","max_tokens":32,"messages":[{"role":"user","content":"test"}]});
+        for (thinking, legacy, mapped) in [
+            (Value::Null, 0.0, "off"),
+            (json!({"type":"disabled"}), 0.0, "off"),
+            (json!({"type":"adaptive"}), 0.5, "high"),
+            (json!({"type":"enabled","budget_tokens":2048}), 0.2, "low"),
+            (json!({"type":"enabled","budget_tokens":2049}), 0.5, "high"),
+            (json!({"type":"enabled","budget_tokens":8192}), 0.5, "high"),
+            (json!({"type":"enabled","budget_tokens":8193}), 0.8, "xhigh"),
+        ] {
+            body["thinking"] = thinking;
+            let params = anthropic::parse(body.to_string().as_bytes(), false).unwrap().params;
+            assert_eq!(params.reasoning_effort, legacy);
+            assert_eq!(params.qwen4_reasoning_effort(), mapped);
+        }
+        assert_eq!(merge_stop_token_ids(&QWEN4_EOS_TOKEN_IDS, &[99, 248044, 99]), [248046, 248044, 99]);
+        assert_eq!(merge_stop_token_ids(&[7], &[]), [7]);
     }
 
     #[test]
