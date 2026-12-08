@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,14 +10,15 @@ use bare_cuda::{CudaContext, CudaDevice, DeviceBuffer};
 use bare_model::prefix_cache::{ssd_cache, ssd_cache::SsdCacheConfig, SSD_LIMIT_FILE};
 use bare_model::structured::{Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::tokenizer::{
-    history_before_last_input, render_chat_history, strict_token_prefix, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_END_SAMPLING, TOK_MSG_MODEL,
+    history_before_last_input, render_chat_history, strict_token_prefix, TOK_CONTENT_TEXT,
+    TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_END_SAMPLING, TOK_MSG_MODEL,
 };
 use bare_model::{
     find_stop_suffix, format_chat_prompt, generate_speculative_sampled_stream,
     generate_speculative_structured_stream, generate_speculative_with_lookup_history,
     image_placeholder_token_id, is_qwen4_dir, load_image_source, parse_reasoning_effort_str,
     reject_multimodal_inputs, render_chat_prompt, BareModelEngine, BareTokenizer, DFlash2Engine,
-    DsparkEngine, DsparkWeights, InklingBatchEngine, InklingEngine, InklingModelConfig,
+    DsparkEngine, DsparkWeights, GenOutput, InklingBatchEngine, InklingEngine, InklingModelConfig,
     InklingStreamParser, InklingTextWeights, ModelKind, ParsedDelta, PrefixCache, QuantConfig,
     Qwen4Config, Qwen4DrafterInspect, Qwen4Inspect, SafetensorsArchive, SamplingParams,
     ShardConfig, SpecDrafter, VisionEngine, DEFAULT_POOL_TOKENS, DRAFT_STEPS_AUTO, MAX_LANES,
@@ -26,8 +28,8 @@ use bare_runtime::comm::NoopCommunicator;
 use bare_runtime::diag::run_system_diag;
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB, MIB};
 use bare_server::{
-    serve_http_with_config, BatchInferenceBackend, BatchRequest, GenerateParams, GenerateStats, InferenceBackend,
-    ResponseFormat, ServeConfig, StreamEvent,
+    serve_http_with_config, BatchInferenceBackend, BatchRequest, GenerateParams, GenerateStats,
+    InferenceBackend, ResponseFormat, ServeConfig, StreamEvent,
 };
 
 mod chat_cli;
@@ -40,7 +42,7 @@ fn print_help() {
     println!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Run prefill and decode throughput benchmark\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --fp8-dense                       FP8 dense projections / LM head\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Run prefill and decode throughput benchmark\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default 65536)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version"
     );
 }
@@ -85,7 +87,9 @@ fn fnv1a_tokens(ids: &[u32]) -> u64 {
 fn parse_prefill_chunk_flag(args: &[String], idx: &mut usize) -> Result<usize, String> {
     let n = parse_u64_flag(args, idx, "--prefill-chunk")? as usize;
     if !(1..=MAX_PREFILL_B).contains(&n) {
-        return Err(format!("--prefill-chunk must be 1..={MAX_PREFILL_B}, got {n}"));
+        return Err(format!(
+            "--prefill-chunk must be 1..={MAX_PREFILL_B}, got {n}"
+        ));
     }
     Ok(n)
 }
@@ -104,6 +108,160 @@ fn parse_drafter_flag(args: &[String], idx: &mut usize) -> Result<DrafterChoice,
         "dflash2" => Ok(DrafterChoice::Dflash2(None)),
         other => Ok(DrafterChoice::Dflash2(Some(PathBuf::from(other)))),
     }
+}
+
+/// Inverse of the GPT-2 ByteLevel byte-to-Unicode alphabet. Inkling's
+/// `tokenizer.json` stores ByteLevel BPE pieces, so the original bytes behind a
+/// piece must be recovered before assigning shortlist priorities.
+fn inkling_byte_level_alphabet() -> BTreeMap<char, u8> {
+    let mut alphabet = BTreeMap::new();
+    let mut next = 256u32;
+    for byte in 0..=255u8 {
+        let code = if matches!(byte, 33..=126 | 161..=172 | 174..=255) {
+            u32::from(byte)
+        } else {
+            next += 1;
+            next - 1
+        };
+        if let Some(ch) = char::from_u32(code) {
+            alphabet.insert(ch, byte);
+        }
+    }
+    alphabet
+}
+
+/// 0: single-byte pieces, 1: 2-byte ASCII or ASCII digit/punct/whitespace,
+/// 2: the remaining BPE pieces (kept in ascending ID order by the caller).
+fn inkling_piece_priority(piece: &str, alphabet: &BTreeMap<char, u8>) -> Option<u8> {
+    let mut bytes = Vec::with_capacity(piece.len());
+    for ch in piece.chars() {
+        bytes.push(*alphabet.get(&ch)?);
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(if bytes.len() == 1 {
+        0
+    } else if (bytes.len() == 2 && bytes.iter().all(|byte| byte.is_ascii()))
+        || bytes.iter().all(|byte| {
+            byte.is_ascii_digit() || byte.is_ascii_punctuation() || byte.is_ascii_whitespace()
+        })
+    {
+        1
+    } else {
+        2
+    })
+}
+
+/// Build the lossless DFlash2 draft shortlist for an Inkling target directly
+/// from its `tokenizer.json`. Protocol tokens and the EOS token win first,
+/// then single-byte pieces, then short ASCII pieces, then every remaining BPE
+/// ID in ascending order. Results are deduplicated and strictly ascending, as
+/// required by `DFlash2Engine::attach_shortlist_ids`.
+fn build_inkling_shortlist_ids(
+    target_dir: &Path,
+    unpadded_vocab_size: usize,
+    eos_token_id: u32,
+    cap: usize,
+) -> Result<Vec<u32>, String> {
+    let path = target_dir.join("tokenizer.json");
+    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let json: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if json["model"]["type"] != "BPE" || json["decoder"]["type"] != "ByteLevel" {
+        return Err(format!(
+            "{}: expected a ByteLevel BPE tokenizer",
+            path.display()
+        ));
+    }
+    let vocab = json["model"]["vocab"]
+        .as_object()
+        .ok_or_else(|| format!("{}: missing model.vocab", path.display()))?;
+    let alphabet = inkling_byte_level_alphabet();
+    let mut tiers: [BTreeSet<u32>; 3] = Default::default();
+    for (piece, value) in vocab {
+        let Some(id) = value.as_u64().and_then(|v| usize::try_from(v).ok()) else {
+            continue;
+        };
+        if id >= unpadded_vocab_size {
+            continue;
+        }
+        if let Some(priority) = inkling_piece_priority(piece, &alphabet) {
+            tiers[priority as usize].insert(id as u32);
+        }
+    }
+
+    let mut specials = BTreeSet::new();
+    if (eos_token_id as usize) < unpadded_vocab_size {
+        specials.insert(eos_token_id);
+    }
+    if let Some(added) = json["added_tokens"].as_array() {
+        for token in added {
+            if token["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("<|unused"))
+            {
+                continue;
+            }
+            if let Some(id) = token["id"].as_u64().and_then(|v| u32::try_from(v).ok()) {
+                if (id as usize) < unpadded_vocab_size {
+                    specials.insert(id);
+                }
+            }
+        }
+    }
+
+    let mut selected = BTreeSet::new();
+    for id in specials.into_iter().chain(tiers.into_iter().flatten()) {
+        if selected.len() >= cap {
+            break;
+        }
+        selected.insert(id);
+    }
+    Ok(selected.into_iter().collect())
+}
+
+/// Shortlist flags shared by `run`, `bench`, `chat` and `serve`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShortlistFlags {
+    len: usize,
+    disabled: bool,
+}
+
+impl Default for ShortlistFlags {
+    fn default() -> Self {
+        Self {
+            len: qwen4_cli::DEFAULT_SHORTLIST_LEN,
+            disabled: false,
+        }
+    }
+}
+
+impl ShortlistFlags {
+    fn parse_flag(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
+        match args[*i].as_str() {
+            "--shortlist-len" => self.len = parse_u64_flag(args, i, "--shortlist-len")? as usize,
+            "--no-shortlist" => self.disabled = true,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+/// `--warmup` / `--iters` are benchmark-only; parsed in one place so they can
+/// be unit-tested without loading a model.
+fn parse_bench_timing_flag(
+    args: &[String],
+    i: &mut usize,
+    warmup: &mut usize,
+    iters: &mut usize,
+) -> Result<bool, String> {
+    match args[*i].as_str() {
+        "--warmup" => *warmup = parse_u64_flag(args, i, "--warmup")? as usize,
+        "--iters" => *iters = parse_u64_flag(args, i, "--iters")? as usize,
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 fn resolve_dflash2_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
@@ -133,6 +291,7 @@ fn resolve_dflash2_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)] // target, config, guard and the shortlist policy are all load inputs
 fn load_drafter(
     choice: &DrafterChoice,
     target_dir: &Path,
@@ -140,6 +299,8 @@ fn load_drafter(
     engine: &InklingEngine,
     guard: &MemoryGuard,
     max_seq_len: usize,
+    shortlist_len: usize,
+    no_shortlist: bool,
 ) -> Result<SpecDrafter, String> {
     match choice {
         DrafterChoice::Dspark => {
@@ -151,7 +312,22 @@ fn load_drafter(
         }
         DrafterChoice::Dflash2(explicit) => {
             let d2_dir = resolve_dflash2_dir(explicit.as_deref())?;
-            let d2 = DFlash2Engine::load(&d2_dir, engine, guard, max_seq_len)?;
+            let mut d2 = DFlash2Engine::load(&d2_dir, engine, guard, max_seq_len)?;
+            let vocab = cfg.text_config.unpadded_vocab_size;
+            if !no_shortlist
+                && shortlist_len > 0
+                && shortlist_len < vocab
+                && target_dir.join("tokenizer.json").is_file()
+            {
+                let ids = build_inkling_shortlist_ids(
+                    target_dir,
+                    vocab,
+                    cfg.eos_token_id,
+                    shortlist_len,
+                )?;
+                d2.attach_shortlist_ids(engine, &ids)?;
+                eprintln!("DFlash2 shortlist active: {} / {} tokens", ids.len(), vocab);
+            }
             Ok(SpecDrafter::Dflash2(Box::new(d2)))
         }
     }
@@ -240,10 +416,12 @@ fn has_required_files(dir: &Path, need_spec: bool) -> bool {
         return false;
     }
     match ModelKind::detect(dir) {
-        Ok(ModelKind::Qwen3Moe | ModelKind::Qwen4Moe) => {
-            index_shards(dir).is_some_and(|s| !s.is_empty() && s.iter().all(|f| dir.join(f).is_file()))
+        Ok(ModelKind::Qwen3Moe | ModelKind::Qwen4Moe) => index_shards(dir)
+            .is_some_and(|s| !s.is_empty() && s.iter().all(|f| dir.join(f).is_file())),
+        _ => {
+            dir.join("model-00001-of-00001.safetensors").is_file()
+                && (!need_spec || dir.join("mtp.safetensors").is_file())
         }
-        _ => dir.join("model-00001-of-00001.safetensors").is_file() && (!need_spec || dir.join("mtp.safetensors").is_file()),
     }
 }
 
@@ -256,12 +434,19 @@ fn download_hf_file(spec: &str, dir: &Path, fname: &str) -> Result<(), String> {
     let url = format!("https://huggingface.co/{spec}/resolve/main/{fname}");
     eprintln!("Downloading {spec}/{fname} -> {}", dst.display());
     let mut cmd = Command::new("curl");
-    cmd.arg("-fL").arg("--progress-bar").arg("-C").arg("-").arg("-o").arg(&part);
+    cmd.arg("-fL")
+        .arg("--progress-bar")
+        .arg("-C")
+        .arg("-")
+        .arg("-o")
+        .arg(&part);
     if let Some(tok) = env::var("HF_TOKEN").ok().filter(|s| !s.is_empty()) {
         cmd.arg("-H").arg(format!("Authorization: Bearer {tok}"));
     }
     cmd.arg(&url);
-    let status = cmd.status().map_err(|e| format!("failed to invoke curl for {url}: {e}"))?;
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to invoke curl for {url}: {e}"))?;
     if !status.success() {
         return Err(format!("curl download failed for {url} (exit {status})"));
     }
@@ -303,12 +488,18 @@ fn resolve_model_dir(spec: &str, need_spec: bool) -> Result<PathBuf, String> {
     // config.json first: the model type decides which files the checkpoint has.
     download_hf_file(spec, &bare_dir, "config.json")?;
     let kind = ModelKind::detect(&bare_dir)?;
-    let mut files: Vec<String> = ["hf_quant_config.json", "tokenizer.json"].iter().map(|s| s.to_string()).collect();
+    let mut files: Vec<String> = ["hf_quant_config.json", "tokenizer.json"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     match kind {
         ModelKind::Qwen3Moe | ModelKind::Qwen4Moe => {
             files.push(String::from("tokenizer_config.json"));
             download_hf_file(spec, &bare_dir, "model.safetensors.index.json")?;
-            files.extend(index_shards(&bare_dir).ok_or_else(|| String::from("model.safetensors.index.json has no shards"))?);
+            files.extend(
+                index_shards(&bare_dir)
+                    .ok_or_else(|| String::from("model.safetensors.index.json has no shards"))?,
+            );
         }
         ModelKind::Inkling => {
             files.push(String::from("model-00001-of-00001.safetensors"));
@@ -342,8 +533,12 @@ fn resolve_max_seq_len_for_copies(
     if let Some(n) = explicit {
         return Ok(n);
     }
-    let budget = guard.compute_budget(weights_bytes).map_err(|e| e.to_string())?;
-    Ok(MemoryGuard::recommend_max_seq_len_for_copies(&budget, use_spec, kv_copies))
+    let budget = guard
+        .compute_budget(weights_bytes)
+        .map_err(|e| e.to_string())?;
+    Ok(MemoryGuard::recommend_max_seq_len_for_copies(
+        &budget, use_spec, kv_copies,
+    ))
 }
 
 fn run_diag(args: &[String]) -> Result<(), String> {
@@ -773,7 +968,11 @@ fn build_multimodal_prompt(
         ids.extend_from_slice(&suffix);
     }
 
-    let suffix = if reasoning_effort == 0.0 { "<|content_text|>" } else { "" };
+    let suffix = if reasoning_effort == 0.0 {
+        "<|content_text|>"
+    } else {
+        ""
+    };
     let text_turn = tokenizer.encode(
         &format!("<|message_user|><|content_text|>{text}<|end_message|><|message_model|>{suffix}"),
         false,
@@ -798,13 +997,16 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut sampling = SamplingParams::default();
     let mut reasoning_effort: f32 = 0.0;
     let mut mem_cfg = MemoryGuardConfig::default();
-    let mut shortlist_len = qwen4_cli::DEFAULT_SHORTLIST_LEN;
-    let mut no_shortlist = false;
+    let mut shortlist = ShortlistFlags::default();
     let mut system: Option<String> = None;
     let mut json_schema: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
+        if shortlist.parse_flag(args, &mut i)? {
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--prompt" => prompt = parse_str_flag(args, &mut i, "--prompt")?,
             "--image" => images.push(parse_str_flag(args, &mut i, "--image")?),
@@ -824,7 +1026,9 @@ fn run_inference(args: &[String]) -> Result<(), String> {
                 drafter_choice = parse_drafter_flag(args, &mut i)?;
                 use_spec = true;
             }
-            "--temperature" => sampling.temperature = parse_f32_flag(args, &mut i, "--temperature")?,
+            "--temperature" => {
+                sampling.temperature = parse_f32_flag(args, &mut i, "--temperature")?
+            }
             "--top-p" => sampling.top_p = parse_f32_flag(args, &mut i, "--top-p")?,
             "--seed" => sampling.seed = Some(parse_u64_flag(args, &mut i, "--seed")?),
             "--stop" => sampling.stop.push(parse_str_flag(args, &mut i, "--stop")?),
@@ -839,14 +1043,10 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--raw" => raw_prompt = true,
             "--system" => system = Some(parse_str_flag(args, &mut i, "--system")?),
             "--json-schema" => json_schema = Some(parse_str_flag(args, &mut i, "--json-schema")?),
-            "--shortlist-len" => {
-                shortlist_len = parse_u64_flag(args, &mut i, "--shortlist-len")? as usize;
-            }
-            "--no-shortlist" => no_shortlist = true,
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--spec]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [--spec | --drafter <dflash2|dspark|path>] [--fp8-dense] [--shortlist-len <N>] [--no-shortlist]"
                 );
                 return Ok(());
             }
@@ -863,9 +1063,17 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     if is_qwen4_dir(&dir) {
         reject_multimodal_inputs(images.len(), 0)?;
-        let mut opts = qwen4_cli_opts(fp8_dense, use_spec, &drafter_choice, max_seq_len, 1, &mem_cfg, None);
-        opts.shortlist_len = shortlist_len;
-        opts.no_shortlist = no_shortlist;
+        let mut opts = qwen4_cli_opts(
+            fp8_dense,
+            use_spec,
+            &drafter_choice,
+            max_seq_len,
+            1,
+            &mem_cfg,
+            None,
+        );
+        opts.shortlist_len = shortlist.len;
+        opts.no_shortlist = shortlist.disabled;
         opts.system = system;
         opts.json_schema = json_schema;
         opts.draft_steps = draft_steps;
@@ -879,8 +1087,22 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     }
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
-        let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
-        return qwen_cli::run_inference(&dir, opts, &prompt, raw_prompt, max_tokens, &sampling, reasoning_effort);
+        let opts = qwen_cli::QwenOpts {
+            max_seq_len,
+            prefill_chunk,
+            exact_prefill,
+            fp8_lm_head: fp8_dense,
+            mem_cfg,
+        };
+        return qwen_cli::run_inference(
+            &dir,
+            opts,
+            &prompt,
+            raw_prompt,
+            max_tokens,
+            &sampling,
+            reasoning_effort,
+        );
     }
     let t_load = Instant::now();
 
@@ -926,6 +1148,8 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             &engine,
             &guard,
             eff_max_seq_len,
+            shortlist.len,
+            shortlist.disabled,
         )?)
     } else {
         None
@@ -942,7 +1166,14 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
     let (prompt_ids, _vis_bufs, vis_spans) = if let Some(vision) = vision_opt.as_ref() {
-        build_multimodal_prompt(&tokenizer, &prompt, &images, reasoning_effort, vision, &engine)?
+        build_multimodal_prompt(
+            &tokenizer,
+            &prompt,
+            &images,
+            reasoning_effort,
+            vision,
+            &engine,
+        )?
     } else {
         let formatted = if raw_prompt {
             prompt.clone()
@@ -969,7 +1200,11 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             format_draft_steps(gen.draft_steps),
             gen.mean_draft_steps
         );
-        println!("Cold Load  : {:.1} ms (mode={})", load_ms, engine.load_mode());
+        println!(
+            "Cold Load  : {:.1} ms (mode={})",
+            load_ms,
+            engine.load_mode()
+        );
         println!("Prompt Toks: {}", prompt_ids.len());
         println!("Prefill    : {:.1} ms", gen.prefill_ms);
         println!(
@@ -1013,6 +1248,45 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Target-only greedy decoding through the same block-verify kernel used by
+/// speculative verification. `InklingEngine::generate_greedy` takes the CUDA
+/// graphed single-token path, whose logits differ in the last bits from the
+/// block path; using the block path for the A/B baseline keeps parity checks
+/// apples-to-apples (both are exact target argmax, neither uses a drafter).
+fn generate_target_verify_greedy(
+    engine: &mut InklingEngine,
+    prompt_ids: &[u32],
+    max_new: usize,
+) -> Result<GenOutput, String> {
+    let t_pre = Instant::now();
+    let mut last = engine.prefill_chunked(prompt_ids, &[], |_, _, _, _| Ok(()))?;
+    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+    let eos = engine.config().eos_token_id;
+    let mut token_ids = Vec::with_capacity(max_new);
+    let t_dec = Instant::now();
+    while token_ids.len() < max_new {
+        token_ids.push(last);
+        if last == eos || token_ids.len() == max_new {
+            break;
+        }
+        let (argmax, _) = engine.verify_block_argmax(&[last])?;
+        engine.commit_verified(1)?;
+        last = argmax[0];
+    }
+    let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+    let decode_tok_s = if decode_ms > 0.0 {
+        token_ids.len().saturating_sub(1) as f64 / (decode_ms / 1000.0)
+    } else {
+        0.0
+    };
+    Ok(GenOutput {
+        token_ids,
+        prefill_ms,
+        decode_ms,
+        decode_tok_s,
+    })
+}
+
 fn run_bench(args: &[String]) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = None;
     let mut tokens: usize = 64;
@@ -1029,23 +1303,32 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let mut mem_cfg = MemoryGuardConfig::default();
     let mut warmup: usize = 0;
     let mut iters: usize = 1;
-    let mut shortlist_len = qwen4_cli::DEFAULT_SHORTLIST_LEN;
-    let mut no_shortlist = false;
+    let mut shortlist = ShortlistFlags::default();
     let mut json_schema: Option<String> = None;
     let mut ssd_dir: Option<PathBuf> = None;
+    let mut verify_baseline = false;
 
     let mut i = 0;
     while i < args.len() {
+        if shortlist.parse_flag(args, &mut i)? {
+            i += 1;
+            continue;
+        }
+        if parse_bench_timing_flag(args, &mut i, &mut warmup, &mut iters)? {
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--tokens" => tokens = parse_u64_flag(args, &mut i, "--tokens")? as usize,
-            "--warmup" => warmup = parse_u64_flag(args, &mut i, "--warmup")? as usize,
-            "--iters" => iters = parse_u64_flag(args, &mut i, "--iters")? as usize,
-            "--shortlist-len" => {
-                shortlist_len = parse_u64_flag(args, &mut i, "--shortlist-len")? as usize;
-            }
-            "--no-shortlist" => no_shortlist = true,
+            "--verify-baseline" => verify_baseline = true,
             "--json-schema" => json_schema = Some(parse_str_flag(args, &mut i, "--json-schema")?),
-            "--ssd-cache-dir" => ssd_dir = Some(PathBuf::from(parse_str_flag(args, &mut i, "--ssd-cache-dir")?)),
+            "--ssd-cache-dir" => {
+                ssd_dir = Some(PathBuf::from(parse_str_flag(
+                    args,
+                    &mut i,
+                    "--ssd-cache-dir",
+                )?))
+            }
             "--max-seq-len" => {
                 max_seq_len = Some(parse_u64_flag(args, &mut i, "--max-seq-len")? as usize);
             }
@@ -1072,7 +1355,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>] [--chat [--reasoning-effort <level>]] [--spec | --drafter <name-or-path>] [--fp8-dense]"
+                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--warmup <N>] [--iters <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>] [--chat [--reasoning-effort <level>]] [--spec | --drafter <dflash2|dspark|path>] [--fp8-dense] [--shortlist-len <N>] [--no-shortlist] [--verify-baseline] [--json-schema <spec>]"
                 );
                 return Ok(());
             }
@@ -1092,11 +1375,19 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         model_dir.ok_or_else(|| String::from("usage: bare bench <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     if is_qwen4_dir(&dir) {
-        let mut opts = qwen4_cli_opts(fp8_dense, use_spec, &drafter_choice, max_seq_len, 1, &mem_cfg, None);
+        let mut opts = qwen4_cli_opts(
+            fp8_dense,
+            use_spec,
+            &drafter_choice,
+            max_seq_len,
+            1,
+            &mem_cfg,
+            None,
+        );
         opts.warmup = warmup;
         opts.iters = iters;
-        opts.shortlist_len = shortlist_len;
-        opts.no_shortlist = no_shortlist;
+        opts.shortlist_len = shortlist.len;
+        opts.no_shortlist = shortlist.disabled;
         opts.json_schema = json_schema;
         opts.draft_steps = draft_steps;
         opts.reasoning_effort = Some(reasoning_effort.to_string());
@@ -1110,7 +1401,13 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     }
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
-        let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
+        let opts = qwen_cli::QwenOpts {
+            max_seq_len,
+            prefill_chunk,
+            exact_prefill,
+            fp8_lm_head: fp8_dense,
+            mem_cfg,
+        };
         let prompt = if chat {
             bare_model::render_qwen_chat(
                 &[serde_json::json!({"role": "user", "content": prompt})],
@@ -1165,6 +1462,8 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             &engine,
             &guard,
             eff_max_seq_len,
+            shortlist.len,
+            shortlist.disabled,
         )?)
     } else {
         None
@@ -1177,81 +1476,186 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         prompt
     };
     let prompt_ids = tokenizer.encode(&prompt, false)?;
+    let bench_iters = iters.max(1);
+
+    // Shared instrumentation for greedy parity: every timed iteration must
+    // produce the same FNV-1a token hash as the plain and shortlist runs.
+    let mut prefill_sum = 0.0f64;
+    let mut decode_sum = 0.0f64;
+    let mut decode_best = 0.0f64;
+    let mut ttft_sum = 0.0f64;
+    let mut mean_k_sum = 0.0f64;
+    let mut accept_sum = 0.0f64;
+    let mut generated = 0usize;
+    let mut hashes: Vec<u64> = Vec::with_capacity(bench_iters);
+    let mut graph_ms = 0.0f64;
+
     if let Some(dspark) = dspark_opt.as_mut() {
-        let gen = generate_speculative_sampled_stream(
-            &mut engine,
-            dspark,
-            &prompt_ids,
-            &[],
-            tokens,
-            draft_steps,
-            &SamplingParams::default(),
-            &mut |_| true,
-        )?;
-        println!(
-            "=== BARE Benchmark ({} Speculative, K={}) ===",
-            dspark.name(),
-            format_draft_steps(gen.draft_steps)
-        );
-        println!("Cold Load      : {:.1} ms (mode={})", load_ms, engine.load_mode());
-        println!("Prompt Toks    : {}", prompt_ids.len());
-        println!("Generated Toks : {}", gen.token_ids.len());
-        println!("Prefill        : {:.1} ms", gen.prefill_ms);
-        println!(
-            "Prefill Chunk  : {} rows (engine arena {:.0} MiB)",
-            engine.prefill_chunk().min(engine.prefill_capacity()),
-            engine.arena_bytes() as f64 / (1024.0 * 1024.0)
-        );
-        println!(
-            "Decode         : {} tokens in {:.1} ms ({:.2} tok/s | steps={} | tokens/step={:.2})",
-            gen.token_ids.len(),
-            gen.decode_ms,
-            gen.decode_tok_s,
-            gen.steps,
-            gen.mean_accept_len
-        );
-        println!(
-            "TPOT / Spec    : mean={:.2} ms | median={:.2} ms | accept_rate={:.1}% | unique_experts/layer={:.1}",
-            gen.mean_tpot_ms,
-            gen.median_tpot_ms,
-            gen.accept_rate_pct,
-            gen.mean_unique_experts_per_layer
-        );
-        println!(
-            "Draft Length   : mean_K={:.2} | k_switches={}",
-            gen.mean_draft_steps, gen.k_switches
-        );
-        if let Some(lookup_steps) = gen.lookup_steps {
-            println!("Suffix Lookup  : lookup_steps={lookup_steps}/{}", gen.steps);
+        for _ in 0..warmup {
+            engine.reset_caches()?;
+            let _ = generate_speculative_sampled_stream(
+                &mut engine,
+                dspark,
+                &prompt_ids,
+                &[],
+                tokens.min(16),
+                draft_steps,
+                &SamplingParams::default(),
+                &mut |_| true,
+            )?;
         }
-        println!("Output Hash    : {:016x}", fnv1a_tokens(&gen.token_ids));
-        println!(
-            "Breakdown      : draft={:.1} ms | verify={:.1} ms | commit={:.1} ms",
-            gen.draft_ms, gen.verify_ms, gen.commit_ms
-        );
+        let mut last = None;
+        for _ in 0..bench_iters {
+            engine.reset_caches()?;
+            let gen = generate_speculative_sampled_stream(
+                &mut engine,
+                dspark,
+                &prompt_ids,
+                &[],
+                tokens,
+                draft_steps,
+                &SamplingParams::default(),
+                &mut |_| true,
+            )?;
+            prefill_sum += prompt_ids.len() as f64 / (gen.prefill_ms / 1000.0).max(f64::EPSILON);
+            decode_sum += gen.decode_tok_s;
+            decode_best = decode_best.max(gen.decode_tok_s);
+            ttft_sum += gen.prefill_ms;
+            mean_k_sum += gen.mean_draft_steps;
+            accept_sum += gen.accept_rate_pct;
+            generated += gen.token_ids.len();
+            hashes.push(fnv1a_tokens(&gen.token_ids));
+            last = Some(gen);
+        }
+        if let Some(gen) = last {
+            println!(
+                "=== BARE Benchmark ({} Speculative, K={}, warmup={warmup}, iters={bench_iters}) ===",
+                dspark.name(),
+                format_draft_steps(gen.draft_steps)
+            );
+            println!(
+                "Cold Load      : {:.1} ms (mode={})",
+                load_ms,
+                engine.load_mode()
+            );
+            println!("Prompt Toks    : {}", prompt_ids.len());
+            println!("Generated Toks : {}", gen.token_ids.len());
+            println!(
+                "Prefill Chunk  : {} rows (engine arena {:.0} MiB)",
+                engine.prefill_chunk().min(engine.prefill_capacity()),
+                engine.arena_bytes() as f64 / (1024.0 * 1024.0)
+            );
+            println!(
+                "Final Decode   : {} tokens in {:.1} ms ({:.2} tok/s | steps={} | tokens/step={:.2})",
+                gen.token_ids.len(),
+                gen.decode_ms,
+                gen.decode_tok_s,
+                gen.steps,
+                gen.mean_accept_len
+            );
+            println!(
+                "TPOT / Spec    : mean={:.2} ms | median={:.2} ms | accept_rate={:.1}% | unique_experts/layer={:.1}",
+                gen.mean_tpot_ms,
+                gen.median_tpot_ms,
+                gen.accept_rate_pct,
+                gen.mean_unique_experts_per_layer
+            );
+            println!(
+                "Draft Length   : mean_K={:.2} | k_switches={}",
+                gen.mean_draft_steps, gen.k_switches
+            );
+            if let Some(lookup_steps) = gen.lookup_steps {
+                println!("Suffix Lookup  : lookup_steps={lookup_steps}/{}", gen.steps);
+            }
+            println!(
+                "Breakdown      : draft={:.1} ms | verify={:.1} ms | commit={:.1} ms",
+                gen.draft_ms, gen.verify_ms, gen.commit_ms
+            );
+        }
     } else {
-        // Warmup (triggers CUDA Graph capture)
-        let _ = engine.generate_greedy(&prompt_ids, 4)?;
-        let graph_ms = engine.graph_capture_ms;
-
-        // Timed benchmark
-        engine.reset_caches()?;
-        let gen = engine.generate_greedy(&prompt_ids, tokens)?;
-        let eff_gb_s = gen.decode_tok_s * 5.35;
-
-        println!("=== BARE Benchmark ===");
-        println!("Cold Load    : {:.1} ms (mode={})", load_ms, engine.load_mode());
-        println!("Graph Capture: {:.1} ms", graph_ms);
-        println!("Prompt Toks  : {}", prompt_ids.len());
-        println!("Prefill      : {:.1} ms", gen.prefill_ms);
-        println!(
-            "Decode       : {} tokens in {:.1} ms ({:.2} tok/s | ~{:.1} GB/s effective)",
-            gen.token_ids.len(),
-            gen.decode_ms,
-            gen.decode_tok_s,
-            eff_gb_s
-        );
+        for _ in 0..warmup {
+            engine.reset_caches()?;
+            if verify_baseline {
+                let _ = generate_target_verify_greedy(&mut engine, &prompt_ids, 4)?;
+            } else {
+                let _ = engine.generate_greedy(&prompt_ids, 4)?;
+            }
+        }
+        graph_ms = engine.graph_capture_ms;
+        let mut last = None;
+        for _ in 0..bench_iters {
+            engine.reset_caches()?;
+            let gen = if verify_baseline {
+                generate_target_verify_greedy(&mut engine, &prompt_ids, tokens)?
+            } else {
+                engine.generate_greedy(&prompt_ids, tokens)?
+            };
+            prefill_sum += prompt_ids.len() as f64 / (gen.prefill_ms / 1000.0).max(f64::EPSILON);
+            decode_sum += gen.decode_tok_s;
+            decode_best = decode_best.max(gen.decode_tok_s);
+            ttft_sum += gen.prefill_ms;
+            generated += gen.token_ids.len();
+            hashes.push(fnv1a_tokens(&gen.token_ids));
+            last = Some(gen);
+        }
+        if let Some(gen) = last {
+            println!("=== BARE Benchmark (greedy, warmup={warmup}, iters={bench_iters}) ===");
+            println!(
+                "Cold Load    : {:.1} ms (mode={})",
+                load_ms,
+                engine.load_mode()
+            );
+            println!("Graph Capture: {:.1} ms", graph_ms);
+            println!("Prompt Toks  : {}", prompt_ids.len());
+            println!(
+                "Final Decode : {} tokens in {:.1} ms ({:.2} tok/s | ~{:.1} GB/s effective)",
+                gen.token_ids.len(),
+                gen.decode_ms,
+                gen.decode_tok_s,
+                gen.decode_tok_s * 5.35
+            );
+        }
     }
+
+    let n = bench_iters as f64;
+    let output_hash = format!("{:016x}", hashes.last().copied().unwrap_or_default());
+    let deterministic = hashes.windows(2).all(|pair| pair[0] == pair[1]);
+    let json = serde_json::json!({
+        "model": dir.to_string_lossy(),
+        "spec": use_spec,
+        "verify_baseline": verify_baseline && !use_spec,
+        "fp8_dense": fp8_dense,
+        "drafter": dspark_opt.as_ref().map(|d| d.name()),
+        "shortlist_len": shortlist.len,
+        "no_shortlist": shortlist.disabled,
+        "warmup": warmup,
+        "iters": bench_iters,
+        "prompt_tokens": prompt_ids.len(),
+        "completion_tokens": generated / bench_iters,
+        "cold_load_ms": load_ms,
+        "graph_capture_ms": graph_ms,
+        "ttft_ms": ttft_sum / n,
+        "prefill_tok_s": prefill_sum / n,
+        "decode_tok_s": decode_sum / n,
+        "decode_tok_s_best": decode_best,
+        "mean_k": mean_k_sum / n,
+        "accept_rate_pct": accept_sum / n,
+        "output_hash": output_hash,
+        "deterministic": deterministic,
+    });
+    println!("BARE_BENCH_JSON {json}");
+    println!(
+        "Inkling bench: load {:.1} ms | TTFT {:.1} ms | prefill {:.1} tok/s | decode {:.1} tok/s (best {:.1}) | mean_k {:.2} | accept {:.1}% | hash {} | deterministic {}",
+        load_ms,
+        ttft_sum / n,
+        prefill_sum / n,
+        decode_sum / n,
+        decode_best,
+        mean_k_sum / n,
+        accept_sum / n,
+        output_hash,
+        deterministic
+    );
     Ok(())
 }
 
@@ -1389,7 +1793,9 @@ impl MultiLaneBareBackend {
                                 String::new()
                             };
                             lane.stopped_by_seq = true;
-                            if !emit_part.is_empty() && !job.event(lane.choice_idx, StreamEvent::Content(emit_part)) {
+                            if !emit_part.is_empty()
+                                && !job.event(lane.choice_idx, StreamEvent::Content(emit_part))
+                            {
                                 return false;
                             }
                             return false;
@@ -1403,9 +1809,17 @@ impl MultiLaneBareBackend {
                     }
                     StreamEvent::Content(c)
                 }
-                ParsedDelta::ToolCall { index, id, name, arguments } => {
-                    StreamEvent::ToolCall { index, id, name, arguments }
-                }
+                ParsedDelta::ToolCall {
+                    index,
+                    id,
+                    name,
+                    arguments,
+                } => StreamEvent::ToolCall {
+                    index,
+                    id,
+                    name,
+                    arguments,
+                },
             };
             if !job.event(lane.choice_idx, mapped) {
                 return false;
@@ -1416,8 +1830,8 @@ impl MultiLaneBareBackend {
 
     fn finish_lane(lane: ActiveHttpLane, job: &BatchRequest) {
         let dec_s = lane.t_dec.elapsed().as_secs_f64();
-        let decode_tok_s = (dec_s > 0.0 && lane.emitted > 1)
-            .then_some((lane.emitted - 1) as f64 / dec_s);
+        let decode_tok_s =
+            (dec_s > 0.0 && lane.emitted > 1).then_some((lane.emitted - 1) as f64 / dec_s);
         let finish_reason = if lane.emitted >= lane.max_tokens && !lane.stopped_by_seq {
             "length"
         } else {
@@ -1497,7 +1911,13 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                     }
                 };
                 let prompt_tokens = prompt_ids.len();
-                if !job.event(*choice_idx, StreamEvent::Start { prompt_tokens, cached_tokens: 0 }) {
+                if !job.event(
+                    *choice_idx,
+                    StreamEvent::Start {
+                        prompt_tokens,
+                        cached_tokens: 0,
+                    },
+                ) {
                     continue;
                 }
                 let sampling = SamplingParams {
@@ -1535,7 +1955,8 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                     emitted: 0,
                     stopped_by_seq: false,
                 };
-                let keep_going = Self::emit_lane_token(&self.inner.tokenizer, &mut lane, job, first_tok);
+                let keep_going =
+                    Self::emit_lane_token(&self.inner.tokenizer, &mut lane, job, first_tok);
                 if !keep_going || seq_done {
                     let _ = self.batch.release(slot);
                     if keep_going || lane.stopped_by_seq {
@@ -1575,7 +1996,8 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                     let seq = self.batch.lane(lane.slot).unwrap();
                     let tok = *seq.generated.last().unwrap();
                     let seq_done = seq.done;
-                    let keep_going = Self::emit_lane_token(&self.inner.tokenizer, &mut lane, job, tok);
+                    let keep_going =
+                        Self::emit_lane_token(&self.inner.tokenizer, &mut lane, job, tok);
                     if !keep_going || seq_done {
                         let _ = self.batch.release(lane.slot);
                         if keep_going || lane.stopped_by_seq {
@@ -1594,16 +2016,24 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
             if job.is_cancelled() {
                 continue;
             }
-            let result = self.inner.generate_stream(&params, &mut |ev| job.event(choice_idx, ev));
+            let result = self
+                .inner
+                .generate_stream(&params, &mut |ev| job.event(choice_idx, ev));
             let _ = job.finish(choice_idx, result);
         }
     }
 }
 
-fn inkling_request_tokens(tokenizer: &BareTokenizer, params: &GenerateParams) -> Result<Vec<u32>, String> {
+fn inkling_request_tokens(
+    tokenizer: &BareTokenizer,
+    params: &GenerateParams,
+) -> Result<Vec<u32>, String> {
     let formatted = if params.is_chat && !params.messages.is_empty() {
         render_chat_prompt(
-            &params.messages, params.tools.as_deref(), params.tool_choice.as_ref(), params.reasoning_effort,
+            &params.messages,
+            params.tools.as_deref(),
+            params.tool_choice.as_ref(),
+            params.reasoning_effort,
         )?
     } else if params.is_chat {
         format_chat_prompt(None, &params.prompt, params.reasoning_effort)
@@ -1611,7 +2041,8 @@ fn inkling_request_tokens(tokenizer: &BareTokenizer, params: &GenerateParams) ->
         params.prompt.clone()
     };
     let mut ids = tokenizer.encode(&formatted, false)?;
-    if params.response_format.is_structured() && params.reasoning_effort == 0.0
+    if params.response_format.is_structured()
+        && params.reasoning_effort == 0.0
         && ids.last() != Some(&TOK_CONTENT_TEXT)
     {
         ids.push(TOK_CONTENT_TEXT);
@@ -1620,17 +2051,29 @@ fn inkling_request_tokens(tokenizer: &BareTokenizer, params: &GenerateParams) ->
 }
 
 fn inkling_message_boundary(
-    tokenizer: &BareTokenizer, params: &GenerateParams, prompt: &[u32],
+    tokenizer: &BareTokenizer,
+    params: &GenerateParams,
+    prompt: &[u32],
 ) -> Result<Option<usize>, String> {
-    let Some(history) = history_before_last_input(&params.messages) else { return Ok(None) };
+    let Some(history) = history_before_last_input(&params.messages) else {
+        return Ok(None);
+    };
     let rendered = render_chat_history(
-        history, params.tools.as_deref(), params.tool_choice.as_ref(), params.reasoning_effort,
+        history,
+        params.tools.as_deref(),
+        params.tool_choice.as_ref(),
+        params.reasoning_effort,
     )?;
-    Ok(strict_token_prefix(prompt, &tokenizer.encode(&rendered, false)?))
+    Ok(strict_token_prefix(
+        prompt,
+        &tokenizer.encode(&rendered, false)?,
+    ))
 }
 
 fn prefill_inkling_prefix(
-    engine: &mut InklingEngine, drafter: &mut Option<SpecDrafter>, tokens: &[u32],
+    engine: &mut InklingEngine,
+    drafter: &mut Option<SpecDrafter>,
+    tokens: &[u32],
     visual_spans: &[(usize, u64, usize)],
 ) -> Result<(), String> {
     engine.prefill_chunked(tokens, visual_spans, |engine, pos, taps, count| {
@@ -1700,33 +2143,52 @@ impl InferenceBackend for BareBackend {
         let t_request = Instant::now();
         let ids = inkling_request_tokens(&self.tokenizer, params)?;
         if !params.image_urls.is_empty() && self.vision.is_none() {
-            let config = self.engine.config().vision_config.clone()
+            let config = self
+                .engine
+                .config()
+                .vision_config
+                .clone()
                 .ok_or("model config.json has no vision_config")?;
             self.vision = Some(VisionEngine::load(&self.model_dir, config, &self.guard)?);
         }
         let (prompt_ids, images) = expand_request_images(ids, &params.image_urls, |bytes| {
-            self.vision.as_ref().ok_or("vision encoder unavailable")?.encode_image(self.engine.stream(), bytes)
+            self.vision
+                .as_ref()
+                .ok_or("vision encoder unavailable")?
+                .encode_image(self.engine.stream(), bytes)
         })?;
-        let vis_spans: Vec<_> = images.iter().map(|(pos, data, count)| (*pos, data.as_device_ptr(), *count)).collect();
+        let vis_spans: Vec<_> = images
+            .iter()
+            .map(|(pos, data, count)| (*pos, data.as_device_ptr(), *count))
+            .collect();
         let prompt_tokens = prompt_ids.len();
 
         let visual = !vis_spans.is_empty();
         let mut pick = if params.choice_index > 0 {
-            let reuse = self.prefix.restore_prompt(&mut self.engine, self.dspark.as_ref(), &prompt_ids, visual)?
+            let reuse = self
+                .prefix
+                .restore_prompt(&mut self.engine, self.dspark.as_ref(), &prompt_ids, visual)?
                 .unwrap_or(0);
             if reuse == 0 {
                 self.engine.reset_caches()?;
             }
             bare_model::PrefixPick {
-                reuse, restored_slot: None, evicted_slot: None, ssd_restored: false, ssd_spilled: false,
+                reuse,
+                restored_slot: None,
+                evicted_slot: None,
+                ssd_restored: false,
+                ssd_spilled: false,
             }
         } else {
-            self.prefix.prepare(&mut self.engine, self.dspark.as_mut(), &prompt_ids, visual)?
+            self.prefix
+                .prepare(&mut self.engine, self.dspark.as_mut(), &prompt_ids, visual)?
         };
         let reuse = pick.reuse;
         if reuse > 0 {
             match pick.restored_slot {
-                Some(i) => eprintln!("[prefix-cache] restored slot {i}: reused {reuse} / {prompt_tokens} tokens"),
+                Some(i) => eprintln!(
+                    "[prefix-cache] restored slot {i}: reused {reuse} / {prompt_tokens} tokens"
+                ),
                 None => eprintln!("[prefix-cache] reused {reuse} / {prompt_tokens} tokens"),
             }
         } else if let Some(i) = pick.evicted_slot {
@@ -1739,19 +2201,36 @@ impl InferenceBackend for BareBackend {
             stop: params.stop.clone(),
         };
 
-        if !on_event(StreamEvent::Start { prompt_tokens, cached_tokens: reuse }) {
-            return Ok(GenerateStats { prompt_tokens, cached_tokens: reuse, ssd_spilled: pick.ssd_spilled, ssd_restored: pick.ssd_restored, ..Default::default() });
+        if !on_event(StreamEvent::Start {
+            prompt_tokens,
+            cached_tokens: reuse,
+        }) {
+            return Ok(GenerateStats {
+                prompt_tokens,
+                cached_tokens: reuse,
+                ssd_spilled: pick.ssd_spilled,
+                ssd_restored: pick.ssd_restored,
+                ..Default::default()
+            });
         }
 
         let mut prefilled = reuse;
         if !visual && params.choice_index == 0 && self.prefix.ssd_tier().is_some() {
-            if let Some(boundary) = inkling_message_boundary(&self.tokenizer, params, &prompt_ids)? {
+            if let Some(boundary) = inkling_message_boundary(&self.tokenizer, params, &prompt_ids)?
+            {
                 if boundary >= prefilled && self.prefix.needs_checkpoint(&prompt_ids[..boundary]) {
                     if prefilled < boundary {
-                        prefill_inkling_prefix(&mut self.engine, &mut self.dspark, &prompt_ids[prefilled..boundary], &[])?;
+                        prefill_inkling_prefix(
+                            &mut self.engine,
+                            &mut self.dspark,
+                            &prompt_ids[prefilled..boundary],
+                            &[],
+                        )?;
                         prefilled = boundary;
                     }
-                    pick.ssd_spilled |= self.prefix.checkpoint_prefix(&self.engine, self.dspark.as_ref());
+                    pick.ssd_spilled |= self
+                        .prefix
+                        .checkpoint_prefix(&self.engine, self.dspark.as_ref());
                 }
             }
         }
@@ -1761,18 +2240,30 @@ impl InferenceBackend for BareBackend {
         if params.choice_index == 0 && save_prompt && checkpoint > 0 {
             if checkpoint > prefilled {
                 prefill_inkling_prefix(
-                    &mut self.engine, &mut self.dspark, &prompt_ids[prefilled..checkpoint], &vis_spans,
+                    &mut self.engine,
+                    &mut self.dspark,
+                    &prompt_ids[prefilled..checkpoint],
+                    &vis_spans,
                 )?;
                 prefilled = checkpoint;
             }
             let visual_tokens = visual.then_some(&prompt_ids[..checkpoint]);
-            if let Err(e) = self.prefix.save_prompt(&self.engine, self.dspark.as_ref(), visual_tokens) {
-                if params.choice_count > 1 { return Err(e); }
+            if let Err(e) =
+                self.prefix
+                    .save_prompt(&self.engine, self.dspark.as_ref(), visual_tokens)
+            {
+                if params.choice_count > 1 {
+                    return Err(e);
+                }
                 eprintln!("[prefix-cache] could not save prompt for retry: {e}");
             }
         }
         let active_prompt = &prompt_ids[prefilled..];
-        let active_visual = if prefilled > 0 { &[][..] } else { &vis_spans[..] };
+        let active_visual = if prefilled > 0 {
+            &[][..]
+        } else {
+            &vis_spans[..]
+        };
 
         if let Some(schema) = response_schema(&params.response_format)? {
             let vocabulary = self
@@ -1780,7 +2271,8 @@ impl InferenceBackend for BareBackend {
                 .get_or_init(|| TokenVocabulary::from_dir(&self.model_dir))
                 .as_ref()
                 .map_err(Clone::clone)?;
-            let boundary = (prompt_ids.last() != Some(&TOK_CONTENT_TEXT)).then_some(TOK_CONTENT_TEXT);
+            let boundary =
+                (prompt_ids.last() != Some(&TOK_CONTENT_TEXT)).then_some(TOK_CONTENT_TEXT);
             let stop_ids = [
                 self.engine.config().eos_token_id,
                 TOK_END_SAMPLING,
@@ -1797,18 +2289,30 @@ impl InferenceBackend for BareBackend {
             let result = if let Some(drafter) = self.dspark.as_mut() {
                 let mut ttft_ms = None;
                 generate_speculative_structured_stream(
-                    &mut self.engine, drafter, active_prompt, &prompt_ids, active_visual,
-                    params.max_tokens, self.draft_steps, &sampling, &mut sampler,
+                    &mut self.engine,
+                    drafter,
+                    active_prompt,
+                    &prompt_ids,
+                    active_visual,
+                    params.max_tokens,
+                    self.draft_steps,
+                    &sampling,
+                    &mut sampler,
                     &mut |event| {
                         let event = match event {
-                            StructuredEvent::Reasoning(text) if !text.is_empty() => StreamEvent::Reasoning(text),
-                            StructuredEvent::Content(text) if !text.is_empty() => StreamEvent::Content(text),
+                            StructuredEvent::Reasoning(text) if !text.is_empty() => {
+                                StreamEvent::Reasoning(text)
+                            }
+                            StructuredEvent::Content(text) if !text.is_empty() => {
+                                StreamEvent::Content(text)
+                            }
                             _ => return true,
                         };
                         ttft_ms.get_or_insert_with(|| t_request.elapsed().as_secs_f64() * 1000.0);
                         on_event(event)
                     },
-                ).map(|generated| GenerateStats {
+                )
+                .map(|generated| GenerateStats {
                     prompt_tokens,
                     cached_tokens: reuse,
                     ssd_spilled: pick.ssd_spilled,
@@ -1817,13 +2321,16 @@ impl InferenceBackend for BareBackend {
                     finish_reason: if generated.stopped { "stop" } else { "length" }.into(),
                     ttft_ms,
                     decode_tok_s: Some(generated.decode_tok_s),
-                    accept_rate_pct: (generated.examined > 0).then(|| 100.0 * generated.accepted as f64 / generated.examined as f64),
-                    mean_k: (generated.steps > 0).then(|| generated.drafted as f64 / generated.steps as f64),
+                    accept_rate_pct: (generated.examined > 0)
+                        .then(|| 100.0 * generated.accepted as f64 / generated.examined as f64),
+                    mean_k: (generated.steps > 0)
+                        .then(|| generated.drafted as f64 / generated.steps as f64),
                     prefix_cache_hit: Some(reuse > 0),
                 })
             } else {
                 (|| {
-                    self.engine.prefill_chunked(active_prompt, active_visual, |_, _, _, _| Ok(()))?;
+                    self.engine
+                        .prefill_chunked(active_prompt, active_visual, |_, _, _, _| Ok(()))?;
                     let logits = self.engine.prefill_logits().to_vec();
                     decode_structured(
                         &mut self.engine,
@@ -1840,13 +2347,14 @@ impl InferenceBackend for BareBackend {
                         prompt_tokens,
                         t_request,
                         on_event,
-                    ).map(|mut stats| {
-                            stats.cached_tokens = reuse;
-                            stats.ssd_spilled = pick.ssd_spilled;
-                            stats.ssd_restored = pick.ssd_restored;
-                            stats.prefix_cache_hit = Some(reuse > 0);
-                            stats
-                        })
+                    )
+                    .map(|mut stats| {
+                        stats.cached_tokens = reuse;
+                        stats.ssd_spilled = pick.ssd_spilled;
+                        stats.ssd_restored = pick.ssd_restored;
+                        stats.prefix_cache_hit = Some(reuse > 0);
+                        stats
+                    })
                 })()
             };
             if result.is_err() {
@@ -1881,7 +2389,9 @@ impl InferenceBackend for BareBackend {
                                         String::new()
                                     };
                                     stopped_by_seq = true;
-                                    if !emit_part.is_empty() && !on_event(StreamEvent::Content(emit_part)) {
+                                    if !emit_part.is_empty()
+                                        && !on_event(StreamEvent::Content(emit_part))
+                                    {
                                         return false;
                                     }
                                     return false;
@@ -1918,41 +2428,48 @@ impl InferenceBackend for BareBackend {
             true
         };
 
-        let (completion_tokens, decode_tok_s, accept_rate_pct, mean_k) = if let Some(dspark) = self.dspark.as_mut() {
-            let gen = if sampling.is_greedy() {
-                generate_speculative_with_lookup_history(
-                    &mut self.engine, dspark, active_prompt, &prompt_ids, active_visual,
-                    params.max_tokens, self.draft_steps, &mut handle_toks,
-                )?
+        let (completion_tokens, decode_tok_s, accept_rate_pct, mean_k) =
+            if let Some(dspark) = self.dspark.as_mut() {
+                let gen = if sampling.is_greedy() {
+                    generate_speculative_with_lookup_history(
+                        &mut self.engine,
+                        dspark,
+                        active_prompt,
+                        &prompt_ids,
+                        active_visual,
+                        params.max_tokens,
+                        self.draft_steps,
+                        &mut handle_toks,
+                    )?
+                } else {
+                    generate_speculative_sampled_stream(
+                        &mut self.engine,
+                        dspark,
+                        active_prompt,
+                        active_visual,
+                        params.max_tokens,
+                        self.draft_steps,
+                        &sampling,
+                        &mut handle_toks,
+                    )?
+                };
+                let spec = gen.steps > 0;
+                (
+                    gen.token_ids.len(),
+                    gen.decode_tok_s,
+                    spec.then_some(gen.accept_rate_pct),
+                    spec.then_some(gen.mean_draft_steps),
+                )
             } else {
-                generate_speculative_sampled_stream(
-                    &mut self.engine,
-                    dspark,
+                let gen = self.engine.generate_sampled_multimodal_stream(
                     active_prompt,
                     active_visual,
                     params.max_tokens,
-                    self.draft_steps,
                     &sampling,
                     &mut handle_toks,
-                )?
+                )?;
+                (gen.token_ids.len(), gen.decode_tok_s, None, None)
             };
-            let spec = gen.steps > 0;
-            (
-                gen.token_ids.len(),
-                gen.decode_tok_s,
-                spec.then_some(gen.accept_rate_pct),
-                spec.then_some(gen.mean_draft_steps),
-            )
-        } else {
-            let gen = self.engine.generate_sampled_multimodal_stream(
-                active_prompt,
-                active_visual,
-                params.max_tokens,
-                &sampling,
-                &mut handle_toks,
-            )?;
-            (gen.token_ids.len(), gen.decode_tok_s, None, None)
-        };
 
         let finish_reason = if parser.saw_tool_call {
             String::from("tool_calls")
@@ -2008,10 +2525,20 @@ impl InferenceBackend for QwenServingBackend {
     ) -> Result<GenerateStats, String> {
         let t_request = Instant::now();
         let prompt = qwen_cli::request_tokens(&self.q, params)?;
-        let (pick, prefilled) = qwen_cli::prepare_prefix(&mut self.prefix, &mut self.q, &prompt, params)?;
+        let (pick, prefilled) =
+            qwen_cli::prepare_prefix(&mut self.prefix, &mut self.q, &prompt, params)?;
         let reuse = pick.reuse;
-        if !on_event(StreamEvent::Start { prompt_tokens: prompt.len(), cached_tokens: reuse }) {
-            return Ok(GenerateStats { prompt_tokens: prompt.len(), cached_tokens: reuse, ssd_spilled: pick.ssd_spilled, ssd_restored: pick.ssd_restored, ..Default::default() });
+        if !on_event(StreamEvent::Start {
+            prompt_tokens: prompt.len(),
+            cached_tokens: reuse,
+        }) {
+            return Ok(GenerateStats {
+                prompt_tokens: prompt.len(),
+                cached_tokens: reuse,
+                ssd_spilled: pick.ssd_spilled,
+                ssd_restored: pick.ssd_restored,
+                ..Default::default()
+            });
         }
 
         let mut in_think = params.is_chat && params.reasoning_effort > 0.0;
@@ -2237,8 +2764,19 @@ impl Default for EngineOptions {
 
 impl EngineOptions {
     fn parse_flag(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
+        let mut shortlist = ShortlistFlags {
+            len: self.shortlist_len,
+            disabled: self.no_shortlist,
+        };
+        if shortlist.parse_flag(args, i)? {
+            self.shortlist_len = shortlist.len;
+            self.no_shortlist = shortlist.disabled;
+            return Ok(true);
+        }
         match args[*i].as_str() {
-            "--max-seq-len" => self.max_seq_len = Some(parse_u64_flag(args, i, "--max-seq-len")? as usize),
+            "--max-seq-len" => {
+                self.max_seq_len = Some(parse_u64_flag(args, i, "--max-seq-len")? as usize)
+            }
             "--draft-steps" => self.draft_steps = parse_draft_steps_flag(args, i)?,
             "--exact-prefill" => self.exact_prefill = true,
             "--fp8-dense" => self.fp8_dense = true,
@@ -2247,14 +2785,15 @@ impl EngineOptions {
                 self.use_spec = true;
             }
             "--spec" => self.use_spec = true,
-            "--shortlist-len" => {
-                self.shortlist_len = parse_u64_flag(args, i, "--shortlist-len")? as usize
+            "--ssd-cache-dir" => {
+                self.ssd_dir = Some(PathBuf::from(parse_str_flag(args, i, "--ssd-cache-dir")?))
             }
-            "--no-shortlist" => self.no_shortlist = true,
-            "--ssd-cache-dir" => self.ssd_dir = Some(PathBuf::from(parse_str_flag(args, i, "--ssd-cache-dir")?)),
-            "--ssd-cache-gb" => self.ssd_bytes = Some(parse_ssd_gib(&parse_str_flag(args, i, "--ssd-cache-gb")?)?),
+            "--ssd-cache-gb" => {
+                self.ssd_bytes = Some(parse_ssd_gib(&parse_str_flag(args, i, "--ssd-cache-gb")?)?)
+            }
             "--max-mem-gb" => {
-                self.mem_cfg.max_mem_bytes = Some(parse_u64_flag(args, i, "--max-mem-gb")?.saturating_mul(GIB));
+                self.mem_cfg.max_mem_bytes =
+                    Some(parse_u64_flag(args, i, "--max-mem-gb")?.saturating_mul(GIB));
             }
             _ => return Ok(false),
         }
@@ -2265,9 +2804,18 @@ impl EngineOptions {
         if self.ssd_dir.is_none() && self.ssd_bytes.is_none() {
             return Ok(None);
         }
-        let dir = self.ssd_dir.clone().or_else(ssd_dir_from_env).filter(|p| !p.as_os_str().is_empty())
-            .ok_or("SSD cache options require a directory from --ssd-cache-dir or BARE_SSD_CACHE_DIR")?;
-        Ok(Some(SsdCacheConfig::new(dir, self.ssd_bytes.unwrap_or_else(ssd_budget_from_env))))
+        let dir = self
+            .ssd_dir
+            .clone()
+            .or_else(ssd_dir_from_env)
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or(
+                "SSD cache options require a directory from --ssd-cache-dir or BARE_SSD_CACHE_DIR",
+            )?;
+        Ok(Some(SsdCacheConfig::new(
+            dir,
+            self.ssd_bytes.unwrap_or_else(ssd_budget_from_env),
+        )))
     }
 
     fn qwen_options(&self) -> qwen_cli::QwenOpts {
@@ -2342,12 +2890,15 @@ fn load_inkling_backend(
             &engine,
             &guard,
             eff_max_seq_len,
+            options.shortlist_len,
+            options.no_shortlist,
         )?)
     } else {
         None
     };
 
-    let prefix = PrefixCache::new_with_ssd_config(prefix_slots, &engine, dspark.as_ref(), &guard, ssd)?;
+    let prefix =
+        PrefixCache::new_with_ssd_config(prefix_slots, &engine, dspark.as_ref(), &guard, ssd)?;
     let backend = BareBackend {
         vision: None,
         dspark,
@@ -2371,7 +2922,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| String::from("127.0.0.1"));
     let mut port: u64 = 8080;
-    let mut cors_origin: Option<String> = env::var("BARE_CORS_ORIGIN").ok().filter(|s| !s.is_empty());
+    let mut cors_origin: Option<String> =
+        env::var("BARE_CORS_ORIGIN").ok().filter(|s| !s.is_empty());
     let mut prefix_slots: Option<usize> = None;
     let mut api_key: Option<String> = env::var("BARE_API_KEY").ok().filter(|s| !s.is_empty());
     let mut max_queue: usize = 32;
@@ -2401,12 +2953,14 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             "--batch-lanes" => {
                 batch_lanes = parse_u64_flag(args, &mut i, "--batch-lanes")? as usize;
                 if !(1..=MAX_LANES).contains(&batch_lanes) {
-                    return Err(format!("--batch-lanes must be 1..={MAX_LANES}, got {batch_lanes}"));
+                    return Err(format!(
+                        "--batch-lanes must be 1..={MAX_LANES}, got {batch_lanes}"
+                    ));
                 }
             }
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 127.0.0.1] [--port 8080] [--spec | --drafter <name>] [--draft-steps auto|1..=7] [--batch-lanes 1..=8] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--cors-origin <origin>] [--max-queue 32]"
+                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 127.0.0.1] [--port 8080] [--spec | --drafter <dflash2|dspark|path>] [--draft-steps auto|1..=7] [--fp8-dense] [--shortlist-len <N>] [--no-shortlist] [--batch-lanes 1..=8] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--cors-origin <origin>] [--max-queue 32]"
                 );
                 println!("--host defaults to BARE_HOST, else 127.0.0.1; --api-key to BARE_API_KEY; --cors-origin to BARE_CORS_ORIGIN (unset: no CORS headers).");
                 println!("SSD capacity defaults to 32.0 GiB. Flags override BARE_SSD_CACHE_DIR and BARE_SSD_CACHE_GB.");
@@ -2421,14 +2975,20 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     }
 
     let port = u16::try_from(port).map_err(|_| format!("--port must be 0..=65535, got {port}"))?;
-    let serve_config = ServeConfig { api_key, max_queue, cors_origin, ..Default::default() };
+    let serve_config = ServeConfig {
+        api_key,
+        max_queue,
+        cors_origin,
+        ..Default::default()
+    };
     let bind_addr = bare_server::bind_address(&host, port);
     if let Some(warning) = bare_server::network_auth_warning(&host, port, &serve_config) {
         eprintln!("{warning}");
     }
 
     let ssd = engine_options.ssd_config()?;
-    let model_spec = model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
+    let model_spec =
+        model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec)?;
     if is_qwen4_dir(&dir) {
         let mut opts = qwen4_cli_opts(
@@ -2444,9 +3004,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         opts.shortlist_len = engine_options.shortlist_len;
         opts.no_shortlist = engine_options.no_shortlist;
         opts.ssd_cache = ssd.clone();
-        let model_id = model_spec.to_string_lossy().trim_end_matches('/').to_string();
-        let (backend, max_seq_len) =
-            qwen4_cli::load_serve_backend(&dir, model_id, &opts)?;
+        let model_id = model_spec
+            .to_string_lossy()
+            .trim_end_matches('/')
+            .to_string();
+        let (backend, max_seq_len) = qwen4_cli::load_serve_backend(&dir, model_id, &opts)?;
         println!(
             "bare serve listening on http://{bind_addr} (qwen4_moe, max_seq_len={max_seq_len}, spec={}, shortlist={}, auth={})",
             engine_options.use_spec,
@@ -2458,20 +3020,34 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(engine_options.use_spec, engine_options.draft_steps);
         let opts = engine_options.qwen_options();
-        let model_id = model_spec.to_string_lossy().trim_end_matches('/').to_string();
+        let model_id = model_spec
+            .to_string_lossy()
+            .trim_end_matches('/')
+            .to_string();
         return run_qwen_serve(
-            &dir, opts, &bind_addr, model_id, serve_config,
-            prefix_slots, ssd,
+            &dir,
+            opts,
+            &bind_addr,
+            model_id,
+            serve_config,
+            prefix_slots,
+            ssd,
         );
     }
     let t_load = Instant::now();
 
-    let (backend, prefix_slots) = load_inkling_backend(dir, &engine_options, prefix_slots, batch_lanes, ssd)?;
+    let (backend, prefix_slots) =
+        load_inkling_backend(dir, &engine_options, prefix_slots, batch_lanes, ssd)?;
     let use_spec = engine_options.use_spec;
     let draft_steps = engine_options.draft_steps;
     let eff_max_seq_len = backend.engine.max_seq_len;
     let batch = if batch_lanes > 1 {
-        Some(InklingBatchEngine::new(&backend.engine, &backend.guard, batch_lanes, DEFAULT_POOL_TOKENS)?)
+        Some(InklingBatchEngine::new(
+            &backend.engine,
+            &backend.guard,
+            batch_lanes,
+            DEFAULT_POOL_TOKENS,
+        )?)
     } else {
         None
     };
@@ -2495,7 +3071,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     if let Some(batch) = batch {
         serve_http_with_config(
             &bind_addr,
-            MultiLaneBareBackend { inner: backend, batch, max_lanes: batch_lanes },
+            MultiLaneBareBackend {
+                inner: backend,
+                batch,
+                max_lanes: batch_lanes,
+            },
             serve_config,
         )
     } else {
@@ -2506,17 +3086,22 @@ fn run_serve(args: &[String]) -> Result<(), String> {
 fn parse_ssd_gib(value: &str) -> Result<u64, String> {
     let bytes = value.parse::<f64>().unwrap_or(f64::NAN) * GIB as f64;
     if !(1.0..u64::MAX as f64).contains(&bytes) {
-        return Err(format!("--ssd-cache-gb requires a positive finite GiB value, got {value}"));
+        return Err(format!(
+            "--ssd-cache-gb requires a positive finite GiB value, got {value}"
+        ));
     }
     Ok(bytes as u64)
 }
 
 fn ssd_dir_from_env() -> Option<PathBuf> {
-    env::var_os("BARE_SSD_CACHE_DIR").filter(|p| !p.is_empty()).map(PathBuf::from)
+    env::var_os("BARE_SSD_CACHE_DIR")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
 }
 
 fn ssd_budget_from_env() -> u64 {
-    env::var("BARE_SSD_CACHE_GB").ok()
+    env::var("BARE_SSD_CACHE_GB")
+        .ok()
         .and_then(|value| parse_ssd_gib(value.trim()).ok())
         .unwrap_or(32 * GIB)
 }
@@ -2761,11 +3346,17 @@ mod cache_tests {
 
     #[test]
     fn status_and_clear_validate_and_scope_ssd_files() {
-        let dir = env::temp_dir().join(format!("bare-cache-cli-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let dir = env::temp_dir().join(format!(
+            "bare-cache-cli-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         fs::create_dir(&dir).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
-            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
         }
         let _cleanup = Cleanup(dir.clone());
         let mut file = vec![0u8; 8192];
@@ -2791,7 +3382,11 @@ mod cache_tests {
 
         let run = |action: &str| {
             let mut output = Vec::new();
-            cache_command(&[action.into(), "--dir".into(), dir.to_string_lossy().into()], &mut output).unwrap();
+            cache_command(
+                &[action.into(), "--dir".into(), dir.to_string_lossy().into()],
+                &mut output,
+            )
+            .unwrap();
             String::from_utf8(output).unwrap()
         };
         let status = run("status");
@@ -2802,7 +3397,10 @@ mod cache_tests {
         assert_eq!(run("clear"), "Cleared 2 entries, freed 16384 bytes\n");
         assert!(dir.join("live.bssd.tmp").exists() && dir.join("unrelated.bssd").exists());
         #[cfg(unix)]
-        assert!(fs::symlink_metadata(dir.join("symlink.bssd")).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(dir.join("symlink.bssd"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert!(run("status").contains("0 entries, 1 invalid, 0 tokens"));
         assert_eq!(parse_ssd_gib("1.25").unwrap(), GIB + GIB / 4);
         assert!(parse_ssd_gib("NaN").is_err() && parse_ssd_gib("-1").is_err());
@@ -2918,5 +3516,202 @@ mod cache_tests {
             &mut output,
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod inkling_cli_tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = env::temp_dir().join(format!(
+                "bare-{name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn shortlist_ids_prioritize_byte_protocol_and_ascending_bpe_ids() {
+        let dir = TempDir::new("inkling-shortlist-synth");
+        let tokenizer = serde_json::json!({
+            "decoder": { "type": "ByteLevel" },
+            "model": {
+                "type": "BPE",
+                // A/B/! are single bytes, AB and "ĠA" are two-byte ASCII,
+                // XYZ is the catch-all tier.
+                "vocab": { "A": 0, "B": 1, "AB": 2, "!": 3, "XYZ": 4, "ĠA": 5 }
+            },
+            "added_tokens": [
+                { "id": 100, "content": "<|endoftext|>" },
+                { "id": 101, "content": "<|message_user|>" },
+                { "id": 102, "content": "<|unused_102|>" }
+            ]
+        });
+        fs::write(
+            dir.0.join("tokenizer.json"),
+            serde_json::to_string(&tokenizer).unwrap(),
+        )
+        .unwrap();
+
+        // EOS + real protocol tokens win, then single-byte pieces, then 2-byte ASCII.
+        let small = build_inkling_shortlist_ids(&dir.0, 200, 3, 6).unwrap();
+        assert_eq!(small, vec![0, 1, 2, 3, 100, 101]);
+
+        let all = build_inkling_shortlist_ids(&dir.0, 200, 3, 200).unwrap();
+        assert_eq!(all, vec![0, 1, 2, 3, 4, 5, 100, 101]);
+        assert!(!all.contains(&102), "unused tokens must be excluded");
+        assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(build_inkling_shortlist_ids(&dir.0, 200, 3, 0)
+            .unwrap()
+            .is_empty());
+
+        // Out-of-vocabulary IDs are dropped even from added_tokens.
+        assert_eq!(
+            build_inkling_shortlist_ids(&dir.0, 100, 3, 200).unwrap(),
+            vec![0, 1, 2, 3, 4, 5]
+        );
+        fs::write(dir.0.join("tokenizer.json"), b"{\"model\":{}}").unwrap();
+        assert!(build_inkling_shortlist_ids(&dir.0, 200, 3, 16)
+            .unwrap_err()
+            .contains("ByteLevel BPE"));
+        assert!(
+            build_inkling_shortlist_ids(&PathBuf::from("/missing/inkling"), 200, 3, 16).is_err()
+        );
+    }
+
+    #[test]
+    fn shortlist_ids_cover_live_inkling_tokenizer() {
+        let dir = env::var_os("BARE_INKLING_REFERENCE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(
+                "/home/decapostos/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
+            ));
+        if !dir.join("tokenizer.json").is_file() {
+            eprintln!("set BARE_INKLING_REFERENCE_DIR to run the live shortlist coverage test");
+            return;
+        }
+        let vocab: usize = 200_058;
+        let eos: u32 = 200_006;
+        let ids = build_inkling_shortlist_ids(&dir, vocab, eos, qwen4_cli::DEFAULT_SHORTLIST_LEN)
+            .unwrap();
+        assert_eq!(ids.len(), qwen4_cli::DEFAULT_SHORTLIST_LEN);
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(ids.iter().all(|&id| (id as usize) < vocab));
+        // All 256 raw byte tokens and all 15 protocol tokens survive the cap.
+        for byte in 0..=255u32 {
+            assert!(
+                ids.binary_search(&byte).is_ok(),
+                "missing byte token {byte}"
+            );
+        }
+        let protocol = [
+            199_999, 200_000, 200_001, 200_002, 200_003, 200_004, 200_005, 200_006, 200_008,
+            200_010, 200_022, 200_024, 200_028, 200_049, 200_057,
+        ];
+        for id in protocol {
+            assert!(
+                ids.binary_search(&id).is_ok(),
+                "missing protocol token {id}"
+            );
+        }
+        assert!(
+            build_inkling_shortlist_ids(&dir, vocab, eos, 256)
+                .unwrap()
+                .len()
+                <= 256
+        );
+    }
+
+    #[test]
+    fn cli_flags_parse_for_run_bench_chat_and_serve() {
+        // run / bench share ShortlistFlags.
+        let args: Vec<String> = ["--shortlist-len", "1024", "--no-shortlist"]
+            .iter()
+            .map(|s| (*s).into())
+            .collect();
+        let mut flags = ShortlistFlags::default();
+        let mut i = 0;
+        assert!(flags.parse_flag(&args, &mut i).unwrap());
+        i += 1;
+        assert!(flags.parse_flag(&args, &mut i).unwrap());
+        assert_eq!(
+            flags,
+            ShortlistFlags {
+                len: 1024,
+                disabled: true
+            }
+        );
+        let bad: Vec<String> = ["--shortlist-len", "nope"]
+            .iter()
+            .map(|s| (*s).into())
+            .collect();
+        let mut i = 0;
+        assert!(flags.parse_flag(&bad, &mut i).is_err());
+
+        // chat / serve share EngineOptions::parse_flag.
+        let mut engine = EngineOptions::default();
+        let mut i = 0;
+        assert!(engine.parse_flag(&args, &mut i).unwrap());
+        i += 1;
+        assert!(engine.parse_flag(&args, &mut i).unwrap());
+        assert_eq!((engine.shortlist_len, engine.no_shortlist), (1024, true));
+        let mut i = 0;
+        assert!(engine.parse_flag(&bad, &mut i).is_err());
+
+        // bench timing flags are parsed in one place.
+        let timing: Vec<String> = ["--warmup", "2", "--iters", "4"]
+            .iter()
+            .map(|s| (*s).into())
+            .collect();
+        let (mut warmup, mut iters) = (0, 1);
+        let mut i = 0;
+        assert!(parse_bench_timing_flag(&timing, &mut i, &mut warmup, &mut iters).unwrap());
+        i += 1;
+        assert!(parse_bench_timing_flag(&timing, &mut i, &mut warmup, &mut iters).unwrap());
+        assert_eq!((warmup, iters), (2, 4));
+        let bad: Vec<String> = ["--iters", "nope"].iter().map(|s| (*s).into()).collect();
+        let mut i = 0;
+        assert!(parse_bench_timing_flag(&bad, &mut i, &mut warmup, &mut iters).is_err());
+
+        // Each command's argument loop actually recognizes the flags (it fails
+        // while parsing the value, before touching the GPU or any model file).
+        assert!(run_inference(&["--shortlist-len".into()])
+            .unwrap_err()
+            .contains("missing value for --shortlist-len"));
+        assert!(run_bench(&["--warmup".into()])
+            .unwrap_err()
+            .contains("missing value for --warmup"));
+        assert!(run_bench(&["--iters".into()])
+            .unwrap_err()
+            .contains("missing value for --iters"));
+        assert!(run_bench(&["--verify-baseline".into()])
+            .unwrap_err()
+            .contains("usage: bare bench"));
+        assert!(run_serve(&["--no-shortlist".into()])
+            .unwrap_err()
+            .contains("usage: bare serve"));
+        assert!(crate::chat_cli::run(&["--shortlist-len".into()])
+            .unwrap_err()
+            .contains("missing value for --shortlist-len"));
+    }
+
+    #[test]
+    fn fnv1a_tokens_is_order_sensitive_and_stable() {
+        assert_eq!(fnv1a_tokens(&[1, 2, 3]), fnv1a_tokens(&[1, 2, 3]));
+        assert_ne!(fnv1a_tokens(&[1, 2, 3]), fnv1a_tokens(&[3, 2, 1]));
+        assert_eq!(fnv1a_tokens(&[]), 0xcbf2_9ce4_8422_2325);
     }
 }
