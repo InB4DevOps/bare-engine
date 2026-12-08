@@ -47,14 +47,14 @@ DFASH2_SNAPSHOT = (
     "snapshots/4f9088ea66c21f2b99ed657d1941c306b03e84d2"
 )
 DEFAULT_BARE = str(Path(__file__).resolve().parent.parent / "target/release/bare")
-SHORTLIST_LEN = 65_536
+DEFAULT_SHORTLIST_LEN = 131_072
 
 # (label, prompt, use_chat_template)
 WORKLOADS = [
     (
         "Rust code generation",
         "Write a Rust function that parses a line of JSON into a struct. Answer with code only.",
-        False,
+        True,
     ),
     (
         "Prose",
@@ -68,7 +68,7 @@ WORKLOADS = [
     ),
 ]
 
-MODES = ("plain", "dflash2_no_shortlist", "dflash2_shortlist_64k")
+MODES = ("plain", "dflash2_no_shortlist", "dflash2_shortlist")
 
 
 def log(msg: str) -> None:
@@ -160,7 +160,7 @@ def bench(args: argparse.Namespace, mode: str, prompt: str, use_chat: bool) -> d
         if mode == "dflash2_no_shortlist":
             cmd.append("--no-shortlist")
         else:
-            cmd.extend(["--shortlist-len", str(SHORTLIST_LEN)])
+            cmd.extend(["--shortlist-len", str(args.shortlist_len)])
     rc, out = run_cmd(cmd)
     data = parse_bench(out)
     data.update(rc=rc, mode=mode, detail=out.strip()[-1600:])
@@ -188,7 +188,7 @@ def write_summary(args: argparse.Namespace, rows: list[dict], gates: dict[str, b
             "iters": args.iters,
             "max_seq_len": args.max_seq_len,
             "fp8_dense": args.fp8_dense,
-            "shortlist_len": SHORTLIST_LEN,
+            "shortlist_len": args.shortlist_len,
         },
         "rows": rows,
         "gates": gates,
@@ -201,7 +201,7 @@ def write_summary(args: argparse.Namespace, rows: list[dict], gates: dict[str, b
         f"- Model: `{args.model}`",
         f"- DFlash2: `{args.drafter}` (cached at `{DFASH2_SNAPSHOT}` when `dflash2`)",
         f"- Config: tokens={args.tokens}, warmup={args.warmup}, iters={args.iters}, "
-        f"max_seq_len={args.max_seq_len}, fp8_dense={args.fp8_dense}, shortlist={SHORTLIST_LEN}",
+        f"max_seq_len={args.max_seq_len}, fp8_dense={args.fp8_dense}, shortlist={args.shortlist_len}",
         "",
         "| Workload | Mode | Prefill tok/s | TTFT (ms) | Decode tok/s | Best tok/s | mean_k | Accept % | Hash |",
         "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
@@ -246,6 +246,8 @@ def main() -> int:
     p.add_argument("--iters", type=int, default=3)
     p.add_argument("--fp8-dense", action=argparse.BooleanOptionalAction, default=True,
                    help="FP8 dense projections / LM head (default: enabled)")
+    p.add_argument("--shortlist-len", type=int, default=DEFAULT_SHORTLIST_LEN,
+                   help="DFlash2 shortlist rows (default: 131072)")
     p.add_argument("--out", default="/tmp/inkling-bench")
     p.add_argument("--no-gate", action="store_true", help="do not fail the process when a gate fails")
     args = p.parse_args()
@@ -272,9 +274,9 @@ def main() -> int:
         by_mode = {r["mode"]: r for r in rows if r["workload"] == label}
         plain = by_mode["plain"].get("output_hash")
         no_sl = by_mode["dflash2_no_shortlist"].get("output_hash")
-        sl = by_mode["dflash2_shortlist_64k"].get("output_hash")
+        sl = by_mode["dflash2_shortlist"].get("output_hash")
         gates[f"{label}: spec_equals_plain_greedy"] = bool(plain and no_sl and plain == no_sl)
-        gates[f"{label}: shortlist_64k_equals_no_shortlist"] = bool(no_sl and sl and no_sl == sl)
+        gates[f"{label}: shortlist_equals_no_shortlist"] = bool(no_sl and sl and no_sl == sl)
         gates[f"{label}: deterministic"] = all(
             r.get("deterministic") is True for r in by_mode.values()
         )

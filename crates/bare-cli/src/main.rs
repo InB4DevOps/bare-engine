@@ -1,4 +1,3 @@
-use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,11 +17,11 @@ use bare_model::{
     generate_speculative_structured_stream, generate_speculative_with_lookup_history,
     image_placeholder_token_id, is_qwen4_dir, load_image_source, parse_reasoning_effort_str,
     reject_multimodal_inputs, render_chat_prompt, BareModelEngine, BareTokenizer, DFlash2Engine,
-    DsparkEngine, DsparkWeights, GenOutput, InklingBatchEngine, InklingEngine, InklingModelConfig,
-    InklingStreamParser, InklingTextWeights, ModelKind, ParsedDelta, PrefixCache, QuantConfig,
-    Qwen4Config, Qwen4DrafterInspect, Qwen4Inspect, SafetensorsArchive, SamplingParams,
-    ShardConfig, SpecDrafter, VisionEngine, DEFAULT_POOL_TOKENS, DRAFT_STEPS_AUTO, MAX_LANES,
-    MAX_PREFILL_B,
+    DraftShortlist, DsparkEngine, DsparkWeights, GenOutput, InklingBatchEngine, InklingEngine,
+    InklingModelConfig, InklingStreamParser, InklingTextWeights, ModelKind, ParsedDelta,
+    PrefixCache, QuantConfig, Qwen4Config, Qwen4DrafterInspect, Qwen4Inspect, SafetensorsArchive,
+    SamplingParams, ShardConfig, SpecDrafter, VisionEngine, DEFAULT_POOL_TOKENS, DRAFT_STEPS_AUTO,
+    MAX_LANES, MAX_PREFILL_B,
 };
 use bare_runtime::comm::NoopCommunicator;
 use bare_runtime::diag::run_system_diag;
@@ -42,7 +41,7 @@ fn print_help() {
     println!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Run prefill and decode throughput benchmark\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default 65536)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Run prefill and decode throughput benchmark\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version"
     );
 }
@@ -110,137 +109,31 @@ fn parse_drafter_flag(args: &[String], idx: &mut usize) -> Result<DrafterChoice,
     }
 }
 
-/// Inverse of the GPT-2 ByteLevel byte-to-Unicode alphabet. Inkling's
-/// `tokenizer.json` stores ByteLevel BPE pieces, so the original bytes behind a
-/// piece must be recovered before assigning shortlist priorities.
-fn inkling_byte_level_alphabet() -> BTreeMap<char, u8> {
-    let mut alphabet = BTreeMap::new();
-    let mut next = 256u32;
-    for byte in 0..=255u8 {
-        let code = if matches!(byte, 33..=126 | 161..=172 | 174..=255) {
-            u32::from(byte)
-        } else {
-            next += 1;
-            next - 1
-        };
-        if let Some(ch) = char::from_u32(code) {
-            alphabet.insert(ch, byte);
-        }
-    }
-    alphabet
-}
-
-/// 0: single-byte pieces, 1: 2-byte ASCII or ASCII digit/punct/whitespace,
-/// 2: the remaining BPE pieces (kept in ascending ID order by the caller).
-fn inkling_piece_priority(piece: &str, alphabet: &BTreeMap<char, u8>) -> Option<u8> {
-    let mut bytes = Vec::with_capacity(piece.len());
-    for ch in piece.chars() {
-        bytes.push(*alphabet.get(&ch)?);
-    }
-    if bytes.is_empty() {
-        return None;
-    }
-    Some(if bytes.len() == 1 {
-        0
-    } else if (bytes.len() == 2 && bytes.iter().all(|byte| byte.is_ascii()))
-        || bytes.iter().all(|byte| {
-            byte.is_ascii_digit() || byte.is_ascii_punctuation() || byte.is_ascii_whitespace()
-        })
-    {
-        1
-    } else {
-        2
-    })
-}
-
-/// Build the lossless DFlash2 draft shortlist for an Inkling target directly
-/// from its `tokenizer.json`. Protocol tokens and the EOS token win first,
-/// then single-byte pieces, then short ASCII pieces, then every remaining BPE
-/// ID in ascending order. Results are deduplicated and strictly ascending, as
-/// required by `DFlash2Engine::attach_shortlist_ids`.
-fn build_inkling_shortlist_ids(
-    target_dir: &Path,
-    unpadded_vocab_size: usize,
-    eos_token_id: u32,
-    cap: usize,
-) -> Result<Vec<u32>, String> {
-    let path = target_dir.join("tokenizer.json");
-    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let json: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    if json["model"]["type"] != "BPE" || json["decoder"]["type"] != "ByteLevel" {
-        return Err(format!(
-            "{}: expected a ByteLevel BPE tokenizer",
-            path.display()
-        ));
-    }
-    let vocab = json["model"]["vocab"]
-        .as_object()
-        .ok_or_else(|| format!("{}: missing model.vocab", path.display()))?;
-    let alphabet = inkling_byte_level_alphabet();
-    let mut tiers: [BTreeSet<u32>; 3] = Default::default();
-    for (piece, value) in vocab {
-        let Some(id) = value.as_u64().and_then(|v| usize::try_from(v).ok()) else {
-            continue;
-        };
-        if id >= unpadded_vocab_size {
-            continue;
-        }
-        if let Some(priority) = inkling_piece_priority(piece, &alphabet) {
-            tiers[priority as usize].insert(id as u32);
-        }
-    }
-
-    let mut specials = BTreeSet::new();
-    if (eos_token_id as usize) < unpadded_vocab_size {
-        specials.insert(eos_token_id);
-    }
-    if let Some(added) = json["added_tokens"].as_array() {
-        for token in added {
-            if token["content"]
-                .as_str()
-                .is_some_and(|content| content.contains("<|unused"))
-            {
-                continue;
-            }
-            if let Some(id) = token["id"].as_u64().and_then(|v| u32::try_from(v).ok()) {
-                if (id as usize) < unpadded_vocab_size {
-                    specials.insert(id);
-                }
-            }
-        }
-    }
-
-    let mut selected = BTreeSet::new();
-    for id in specials.into_iter().chain(tiers.into_iter().flatten()) {
-        if selected.len() >= cap {
-            break;
-        }
-        selected.insert(id);
-    }
-    Ok(selected.into_iter().collect())
-}
+const DEFAULT_INKLING_SHORTLIST_LEN: usize = 131_072;
 
 /// Shortlist flags shared by `run`, `bench`, `chat` and `serve`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// When `--shortlist-len` is omitted, Qwen4 defaults to 65,536 and Inkling defaults
+/// to 131,072 (stripping ~69K rare-ideograph/unused rows with 0% acceptance loss).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ShortlistFlags {
-    len: usize,
+    len: Option<usize>,
     disabled: bool,
 }
 
-impl Default for ShortlistFlags {
-    fn default() -> Self {
-        Self {
-            len: qwen4_cli::DEFAULT_SHORTLIST_LEN,
-            disabled: false,
-        }
-    }
-}
-
 impl ShortlistFlags {
+    fn for_qwen4(self) -> usize {
+        self.len.unwrap_or(qwen4_cli::DEFAULT_SHORTLIST_LEN)
+    }
+
+    fn for_inkling(self) -> usize {
+        self.len.unwrap_or(DEFAULT_INKLING_SHORTLIST_LEN)
+    }
+
     fn parse_flag(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
         match args[*i].as_str() {
-            "--shortlist-len" => self.len = parse_u64_flag(args, i, "--shortlist-len")? as usize,
+            "--shortlist-len" => {
+                self.len = Some(parse_u64_flag(args, i, "--shortlist-len")? as usize)
+            }
             "--no-shortlist" => self.disabled = true,
             _ => return Ok(false),
         }
@@ -312,23 +205,23 @@ fn load_drafter(
         }
         DrafterChoice::Dflash2(explicit) => {
             let d2_dir = resolve_dflash2_dir(explicit.as_deref())?;
-            let mut d2 = DFlash2Engine::load(&d2_dir, engine, guard, max_seq_len)?;
+            let d2 = DFlash2Engine::load(&d2_dir, engine, guard, max_seq_len)?;
+            let mut drafter = SpecDrafter::Dflash2(Box::new(d2));
             let vocab = cfg.text_config.unpadded_vocab_size;
             if !no_shortlist
                 && shortlist_len > 0
                 && shortlist_len < vocab
                 && target_dir.join("tokenizer.json").is_file()
             {
-                let ids = build_inkling_shortlist_ids(
-                    target_dir,
-                    vocab,
-                    cfg.eos_token_id,
-                    shortlist_len,
-                )?;
-                d2.attach_shortlist_ids(engine, &ids)?;
-                eprintln!("DFlash2 shortlist active: {} / {} tokens", ids.len(), vocab);
+                let sl = DraftShortlist::for_inkling(target_dir, shortlist_len)?;
+                drafter.attach_shortlist(engine, &sl)?;
+                eprintln!(
+                    "DFlash2 shortlist active: {} / {} tokens",
+                    sl.token_ids().len(),
+                    vocab
+                );
             }
-            Ok(SpecDrafter::Dflash2(Box::new(d2)))
+            Ok(drafter)
         }
     }
 }
@@ -1072,7 +965,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             &mem_cfg,
             None,
         );
-        opts.shortlist_len = shortlist.len;
+        opts.shortlist_len = shortlist.for_qwen4();
         opts.no_shortlist = shortlist.disabled;
         opts.system = system;
         opts.json_schema = json_schema;
@@ -1148,7 +1041,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             &engine,
             &guard,
             eff_max_seq_len,
-            shortlist.len,
+            shortlist.for_inkling(),
             shortlist.disabled,
         )?)
     } else {
@@ -1386,7 +1279,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         );
         opts.warmup = warmup;
         opts.iters = iters;
-        opts.shortlist_len = shortlist.len;
+        opts.shortlist_len = shortlist.for_qwen4();
         opts.no_shortlist = shortlist.disabled;
         opts.json_schema = json_schema;
         opts.draft_steps = draft_steps;
@@ -1462,7 +1355,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             &engine,
             &guard,
             eff_max_seq_len,
-            shortlist.len,
+            shortlist.for_inkling(),
             shortlist.disabled,
         )?)
     } else {
@@ -1626,7 +1519,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         "verify_baseline": verify_baseline && !use_spec,
         "fp8_dense": fp8_dense,
         "drafter": dspark_opt.as_ref().map(|d| d.name()),
-        "shortlist_len": shortlist.len,
+        "shortlist_len": shortlist.for_inkling(),
         "no_shortlist": shortlist.disabled,
         "warmup": warmup,
         "iters": bench_iters,
@@ -2740,7 +2633,7 @@ struct EngineOptions {
     use_spec: bool,
     drafter_choice: DrafterChoice,
     mem_cfg: MemoryGuardConfig,
-    shortlist_len: usize,
+    shortlist_len: Option<usize>,
     no_shortlist: bool,
 }
 
@@ -2756,13 +2649,22 @@ impl Default for EngineOptions {
             use_spec: false,
             drafter_choice: DrafterChoice::Dspark,
             mem_cfg: MemoryGuardConfig::default(),
-            shortlist_len: qwen4_cli::DEFAULT_SHORTLIST_LEN,
+            shortlist_len: None,
             no_shortlist: false,
         }
     }
 }
 
 impl EngineOptions {
+    fn shortlist_for_qwen4(&self) -> usize {
+        self.shortlist_len
+            .unwrap_or(qwen4_cli::DEFAULT_SHORTLIST_LEN)
+    }
+
+    fn shortlist_for_inkling(&self) -> usize {
+        self.shortlist_len.unwrap_or(DEFAULT_INKLING_SHORTLIST_LEN)
+    }
+
     fn parse_flag(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
         let mut shortlist = ShortlistFlags {
             len: self.shortlist_len,
@@ -2890,7 +2792,7 @@ fn load_inkling_backend(
             &engine,
             &guard,
             eff_max_seq_len,
-            options.shortlist_len,
+            options.shortlist_for_inkling(),
             options.no_shortlist,
         )?)
     } else {
@@ -3001,7 +2903,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             None,
         );
         opts.draft_steps = engine_options.draft_steps;
-        opts.shortlist_len = engine_options.shortlist_len;
+        opts.shortlist_len = engine_options.shortlist_for_qwen4();
         opts.no_shortlist = engine_options.no_shortlist;
         opts.ssd_cache = ssd.clone();
         let model_id = model_spec
@@ -3523,75 +3425,6 @@ mod cache_tests {
 mod inkling_cli_tests {
     use super::*;
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = env::temp_dir().join(format!(
-                "bare-{name}-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn shortlist_ids_prioritize_byte_protocol_and_ascending_bpe_ids() {
-        let dir = TempDir::new("inkling-shortlist-synth");
-        let tokenizer = serde_json::json!({
-            "decoder": { "type": "ByteLevel" },
-            "model": {
-                "type": "BPE",
-                // A/B/! are single bytes, AB and "ĠA" are two-byte ASCII,
-                // XYZ is the catch-all tier.
-                "vocab": { "A": 0, "B": 1, "AB": 2, "!": 3, "XYZ": 4, "ĠA": 5 }
-            },
-            "added_tokens": [
-                { "id": 100, "content": "<|endoftext|>" },
-                { "id": 101, "content": "<|message_user|>" },
-                { "id": 102, "content": "<|unused_102|>" }
-            ]
-        });
-        fs::write(
-            dir.0.join("tokenizer.json"),
-            serde_json::to_string(&tokenizer).unwrap(),
-        )
-        .unwrap();
-
-        // EOS + real protocol tokens win, then single-byte pieces, then 2-byte ASCII.
-        let small = build_inkling_shortlist_ids(&dir.0, 200, 3, 6).unwrap();
-        assert_eq!(small, vec![0, 1, 2, 3, 100, 101]);
-
-        let all = build_inkling_shortlist_ids(&dir.0, 200, 3, 200).unwrap();
-        assert_eq!(all, vec![0, 1, 2, 3, 4, 5, 100, 101]);
-        assert!(!all.contains(&102), "unused tokens must be excluded");
-        assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(build_inkling_shortlist_ids(&dir.0, 200, 3, 0)
-            .unwrap()
-            .is_empty());
-
-        // Out-of-vocabulary IDs are dropped even from added_tokens.
-        assert_eq!(
-            build_inkling_shortlist_ids(&dir.0, 100, 3, 200).unwrap(),
-            vec![0, 1, 2, 3, 4, 5]
-        );
-        fs::write(dir.0.join("tokenizer.json"), b"{\"model\":{}}").unwrap();
-        assert!(build_inkling_shortlist_ids(&dir.0, 200, 3, 16)
-            .unwrap_err()
-            .contains("ByteLevel BPE"));
-        assert!(
-            build_inkling_shortlist_ids(&PathBuf::from("/missing/inkling"), 200, 3, 16).is_err()
-        );
-    }
-
     #[test]
     fn shortlist_ids_cover_live_inkling_tokenizer() {
         let dir = env::var_os("BARE_INKLING_REFERENCE_DIR")
@@ -3604,9 +3437,8 @@ mod inkling_cli_tests {
             return;
         }
         let vocab: usize = 200_058;
-        let eos: u32 = 200_006;
-        let ids = build_inkling_shortlist_ids(&dir, vocab, eos, qwen4_cli::DEFAULT_SHORTLIST_LEN)
-            .unwrap();
+        let sl = DraftShortlist::for_inkling(&dir, qwen4_cli::DEFAULT_SHORTLIST_LEN).unwrap();
+        let ids = sl.token_ids();
         assert_eq!(ids.len(), qwen4_cli::DEFAULT_SHORTLIST_LEN);
         assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(ids.iter().all(|&id| (id as usize) < vocab));
@@ -3628,8 +3460,9 @@ mod inkling_cli_tests {
             );
         }
         assert!(
-            build_inkling_shortlist_ids(&dir, vocab, eos, 256)
+            DraftShortlist::for_inkling(&dir, 256)
                 .unwrap()
+                .token_ids()
                 .len()
                 <= 256
         );
@@ -3650,9 +3483,19 @@ mod inkling_cli_tests {
         assert_eq!(
             flags,
             ShortlistFlags {
-                len: 1024,
+                len: Some(1024),
                 disabled: true
             }
+        );
+        assert_eq!(
+            (
+                ShortlistFlags::default().for_qwen4(),
+                ShortlistFlags::default().for_inkling()
+            ),
+            (
+                qwen4_cli::DEFAULT_SHORTLIST_LEN,
+                DEFAULT_INKLING_SHORTLIST_LEN
+            )
         );
         let bad: Vec<String> = ["--shortlist-len", "nope"]
             .iter()
@@ -3663,11 +3506,21 @@ mod inkling_cli_tests {
 
         // chat / serve share EngineOptions::parse_flag.
         let mut engine = EngineOptions::default();
+        assert_eq!(
+            (engine.shortlist_for_qwen4(), engine.shortlist_for_inkling()),
+            (
+                qwen4_cli::DEFAULT_SHORTLIST_LEN,
+                DEFAULT_INKLING_SHORTLIST_LEN
+            )
+        );
         let mut i = 0;
         assert!(engine.parse_flag(&args, &mut i).unwrap());
         i += 1;
         assert!(engine.parse_flag(&args, &mut i).unwrap());
-        assert_eq!((engine.shortlist_len, engine.no_shortlist), (1024, true));
+        assert_eq!(
+            (engine.shortlist_len, engine.no_shortlist),
+            (Some(1024), true)
+        );
         let mut i = 0;
         assert!(engine.parse_flag(&bad, &mut i).is_err());
 

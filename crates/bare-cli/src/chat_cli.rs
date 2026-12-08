@@ -25,7 +25,7 @@ Chat options
 
 Standalone engine options
     --spec  --drafter <dflash2|dspark|path>  --draft-steps <auto|1..=7>
-    --fp8-dense  --shortlist-len <N> (default 65536)  --no-shortlist
+    --fp8-dense  --shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling)  --no-shortlist
     --max-seq-len <N>  --exact-prefill  --max-mem-gb <N>
     --ssd-cache-dir <path>  --ssd-cache-gb <float>
 
@@ -198,7 +198,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                     None,
                 );
                 q4_opts.draft_steps = engine.draft_steps;
-                q4_opts.shortlist_len = engine.shortlist_len;
+                q4_opts.shortlist_len = engine.shortlist_for_qwen4();
                 q4_opts.no_shortlist = engine.no_shortlist;
                 q4_opts.ssd_cache = ssd.clone();
                 let (backend, max_len) =

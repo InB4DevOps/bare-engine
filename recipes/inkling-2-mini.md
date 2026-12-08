@@ -79,37 +79,40 @@ Point `base_url` to `http://127.0.0.1:8080/v1` with model `thinkingmachines/Inkl
 | `--drafter dspark` (or `--spec`) | Uses the checkpoint's bundled `mtp.safetensors` 3-layer recurrent DSpark drafter |
 | Omit `--fp8-dense` | Runs dense attention projections and LM head in pure BF16 instead of E4M3 FP8 (`--fp8-dense` enables E4M3 FP8) |
 | `--exact-prefill` | Uses 8-token CUDA-core prefill tiles instead of Tensor-Core MMA prefill |
-| `--shortlist-len <N>` | DFlash2 draft-head shortlist rows; **default `65536`** on `run`, `bench`, `chat`, `serve` |
+| `--shortlist-len <N>` | DFlash2 draft-head shortlist rows; **default `131072`** on Inkling (`run`, `bench`, `chat`, `serve`) |
 | `--no-shortlist` | Disable the automatic DFlash2 shortlist (full-vocabulary draft head) |
 
 ---
 
-## 4. Automatic Lossless 64K DFlash2 Draft Shortlist
+## 4. Automatic Lossless 128K NVFP4 DFlash2 Draft Shortlist
 
 With `--drafter dflash2` (or `--spec --drafter dflash2`), BARE automatically
-narrows the *draft* head to the 65,536 most useful tokens whenever the target
-checkpoint contains `tokenizer.json`. The target still verifies against the
-full 200,058-token vocabulary, so generated text is unchanged:
+gathers a 131,072-row 4-bit NVFP4 draft shortlist (or BF16 shortlist when
+`--fp8-dense` is off) whenever the target checkpoint contains `tokenizer.json`.
+The target still verifies against the full 200,058-token vocabulary, so
+generated text is bit-identical:
 
 ```
-DFlash2 shortlist active: 65536 / 200058 tokens
+DFlash2 shortlist active: 131072 / 200058 tokens
 ```
 
-The shortlist is built from the target's ByteLevel BPE `model.vocab` plus the
-15 non-`<|unused...>` `added_tokens` below `unpadded_vocab_size`, in this order:
-all protocol/EOS tokens, single-byte pieces (all 256 byte tokens), 2-byte ASCII
-or pure digit/punctuation/whitespace pieces, then remaining BPE IDs in ascending
-order. IDs are deduplicated and strictly ascending before the draft head rows
-are gathered onto the GPU.
+`DraftShortlist::for_inkling` keeps all 15 non-`<|unused...>` Inkling protocol
+tokens and `eos_token_id` first, followed by all 256 single-byte pieces,
+balanced short/space-prefixed printable ASCII BPE pieces ordered by
+`model.merges` rank, and remaining multi-byte BPE merges. At `131072` rows it
+retains 100% of real code/prose/reasoning acceptance while stripping ~69K rare
+Unicode ideograph and unused placeholder rows (`--shortlist-len 65536` trades a
+small ~1–2% acceptance dip for an even smaller 64K head: `3.99 → 3.09 ms` NVFP4,
+`7.54 → 4.73 ms` BF16).
 
 The same two flags are accepted by all four commands:
 
 ```bash
 bare run thinkingmachines/Inkling-2-Mini --prompt '...' --drafter dflash2 --fp8-dense
-bare bench thinkingmachines/Inkling-2-Mini --tokens 64 --drafter dflash2 --fp8-dense \
-  --shortlist-len 65536 --max-seq-len 8192
+bare bench thinkingmachines/Inkling-2-Mini --tokens 128 --chat --drafter dflash2 --fp8-dense \
+  --max-seq-len 8192
 bare chat thinkingmachines/Inkling-2-Mini --drafter dflash2 --no-shortlist
-bare serve thinkingmachines/Inkling-2-Mini --drafter dflash2 --fp8-dense --shortlist-len 65536
+bare serve thinkingmachines/Inkling-2-Mini --drafter dflash2 --fp8-dense
 ```
 
 `--shortlist-len 0`, a value `>= unpadded_vocab_size`, or a missing
@@ -126,7 +129,7 @@ addition to Qwen4). Each timed iteration resets caches, reports prefill
 and the greedy FNV-1a token hash in a machine-readable line:
 
 ```
-BARE_BENCH_JSON {"output_hash":"...","decode_tok_s":51.8,"mean_k":4.79,"spec":true,...}
+BARE_BENCH_JSON {"output_hash":"...","decode_tok_s":91.5,"mean_k":6.70,"spec":true,...}
 ```
 
 For apples-to-apples parity, the non-speculative baseline uses
@@ -136,13 +139,13 @@ single-token path has slightly different last-bit logits).
 
 The full automated harness runs representative Rust-code, prose, and reasoning
 workloads across three modes — `plain`, `dflash2_no_shortlist`, and
-`dflash2_shortlist_64k` — and asserts exact hash equality in all of them:
+`dflash2_shortlist` — and asserts exact hash equality in all of them:
 
 ```bash
 cargo build --release --locked -p bare-cli
 export PATH="$HOME/.cargo/bin:/usr/local/cuda/bin:$PATH"
 HF_HUB_OFFLINE=1 flock /tmp/bare-gpu.lock \
-  python3 -P scripts/bench_inkling.py --tokens 64 --warmup 1 --iters 2 \
+  python3 -P scripts/bench_inkling.py --tokens 128 --warmup 1 --iters 2 \
   --max-seq-len 8192
 ```
 
@@ -152,15 +155,13 @@ the run fully offline using the local Inkling + DFlash2 cache. Results land in
 `<out>/summary.json` and `<out>/summary.md` (default `/tmp/inkling-bench`);
 every gate must report **PASS**, including `spec_equals_plain_greedy`.
 
-Example run (`--tokens 64 --warmup 1 --iters 2 --max-seq-len 8192 --fp8-dense`,
-`bare bench` after each variant's load):
+Measured run on 1× GB10 (`--tokens 128 --warmup 1 --iters 2 --max-seq-len 8192 --fp8-dense`,
+with 8-warp `uint4` FP8 decode kernels + 4-bit NVFP4 `131072` shortlist):
 
-| Workload | plain (tok/s) | DFlash2 no shortlist | DFlash2 64K shortlist | Greedy hash |
+| Workload | plain (tok/s) | DFlash2 no shortlist | DFlash2 128K shortlist | Greedy hash |
 | :--- | ---: | ---: | ---: | :--- |
-| Rust code generation | 43.2 | 47.4 (`mean_k 4.92`, 63.3%) | 51.7 (`mean_k 4.79`, 65.0%) | `0f445f062fb411e2` |
-| Prose | 43.2 | 87.5 (`mean_k 6.38`, 90.9%) | 32.2 (`mean_k 4.09`, 32.3%) | `d35c7b8029d96001` |
-| Reasoning | 43.1 | 76.5 (`mean_k 6.47`, 85.7%) | 31.7 (`mean_k 4.26`, 34.4%) | `43bf0a7e0d534e25` |
+| Rust code generation | 46.5 | 68.8 (`mean_k 6.66`, 82.9%) | **69.5** (`mean_k 6.66`, 82.9%) | `6963817cbd2961d6` |
+| Prose | 46.6 | 68.7 (`mean_k 6.49`, 80.0%) | **69.3** (`mean_k 6.49`, 80.0%) | `e79edec4789b1042` |
+| Reasoning | 46.6 | 90.2 (`mean_k 6.70`, 90.1%) | **91.5** (`mean_k 6.70`, 90.1%) | `c39aa5d3db977915` |
 
-All three hashes are identical per workload: **lossless parity PASS**. The
-shortlist changes which draft candidates are proposed (hence acceptance and
-speed vary by workload), never the target's greedy output.
+All three hashes are identical per workload: **lossless parity PASS**.
