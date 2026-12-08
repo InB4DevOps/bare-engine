@@ -1077,19 +1077,33 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     };
 
     if let Some(dspark) = dspark_opt.as_mut() {
-        let gen = generate_speculative_sampled_stream(
-            &mut engine,
-            dspark,
-            &prompt_ids,
-            &vis_spans,
-            max_tokens,
-            draft_steps,
-            &sampling,
-            &mut |_| true,
-        )?;
+        let gen = if sampling.is_greedy() && sampling.stop.is_empty() {
+            generate_speculative_with_lookup_history(
+                &mut engine,
+                dspark,
+                &prompt_ids,
+                &prompt_ids,
+                &vis_spans,
+                max_tokens,
+                draft_steps,
+                &mut |_| true,
+            )?
+        } else {
+            generate_speculative_sampled_stream(
+                &mut engine,
+                dspark,
+                &prompt_ids,
+                &vis_spans,
+                max_tokens,
+                draft_steps,
+                &sampling,
+                &mut |_| true,
+            )?
+        };
         let text = tokenizer.decode(&gen.token_ids, false)?;
         println!(
-            "=== BARE Inference (DSpark Speculative, K={}, mean_K={:.2}) ===",
+            "=== BARE Inference ({} Speculative, K={}, mean_K={:.2}) ===",
+            dspark.name(),
             format_draft_steps(gen.draft_steps),
             gen.mean_draft_steps
         );
@@ -1386,28 +1400,28 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     if let Some(dspark) = dspark_opt.as_mut() {
         for _ in 0..warmup {
             engine.reset_caches()?;
-            let _ = generate_speculative_sampled_stream(
+            let _ = generate_speculative_with_lookup_history(
                 &mut engine,
                 dspark,
+                &prompt_ids,
                 &prompt_ids,
                 &[],
                 tokens.min(16),
                 draft_steps,
-                &SamplingParams::default(),
                 &mut |_| true,
             )?;
         }
         let mut last = None;
         for _ in 0..bench_iters {
             engine.reset_caches()?;
-            let gen = generate_speculative_sampled_stream(
+            let gen = generate_speculative_with_lookup_history(
                 &mut engine,
                 dspark,
+                &prompt_ids,
                 &prompt_ids,
                 &[],
                 tokens,
                 draft_steps,
-                &SamplingParams::default(),
                 &mut |_| true,
             )?;
             prefill_sum += prompt_ids.len() as f64 / (gen.prefill_ms / 1000.0).max(f64::EPSILON);
