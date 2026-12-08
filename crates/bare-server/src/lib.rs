@@ -236,8 +236,233 @@ pub struct GenerateStats {
     pub prefix_cache_hit: Option<bool>,
 }
 
+/// Ordered, normalized JSON for template-sensitive backends. The existing
+/// GenerateParams values remain available to backends that use ordinary JSON.
+#[derive(Debug, Clone)]
+pub struct WireChat {
+    pub messages_json: String,
+    pub tools_json: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(untagged)]
+enum WireJson {
+    #[serde(deserialize_with = "wire_object")]
+    Object(Vec<(String, Self)>),
+    Array(Vec<Self>),
+    Scalar(Value),
+}
+
+fn wire_object<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<(String, WireJson)>, D::Error> {
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = Vec<(String, WireJson)>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut fields: Self::Value = Vec::new();
+            while let Some((name, value)) = map.next_entry()? {
+                if let Some((_, old)) = fields.iter_mut().find(|(key, _)| *key == name) {
+                    *old = value;
+                } else {
+                    fields.push((name, value));
+                }
+            }
+            Ok(fields)
+        }
+    }
+    deserializer.deserialize_map(Object)
+}
+
+impl serde::Serialize for WireJson {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Object(fields) => {
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (name, value) in fields {
+                    map.serialize_entry(name, value)?;
+                }
+                map.end()
+            }
+            Self::Array(items) => items.serialize(serializer),
+            Self::Scalar(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl WireJson {
+    fn from_value(value: Value) -> Self {
+        match value {
+            Value::Object(fields) => Self::Object(
+                fields
+                    .into_iter()
+                    .map(|(name, value)| (name, Self::from_value(value)))
+                    .collect(),
+            ),
+            Value::Array(items) => Self::Array(items.into_iter().map(Self::from_value).collect()),
+            scalar => Self::Scalar(scalar),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&Self> {
+        let Self::Object(fields) = self else {
+            return None;
+        };
+        fields
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut Self> {
+        let Self::Object(fields) = self else {
+            return None;
+        };
+        fields
+            .iter_mut()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
+    }
+
+    fn items(&self) -> &[Self] {
+        if let Self::Array(items) = self {
+            items
+        } else {
+            &[]
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        if let Self::Scalar(value) = self {
+            value.as_str()
+        } else {
+            None
+        }
+    }
+
+    fn json(&self) -> String {
+        serde_json::to_string(self).expect("JSON values are serializable")
+    }
+}
+
+impl WireChat {
+    fn openai(body: &[u8], normalized: &GenerateParams) -> Result<Self, String> {
+        let ordered: WireJson = serde_json::from_slice(body).map_err(|error| error.to_string())?;
+        let original = ordered.get("messages").ok_or("messages are required")?;
+        let mut messages = original.clone();
+        if let WireJson::Array(messages) = &mut messages {
+            for (message, normalized) in messages.iter_mut().zip(&normalized.messages) {
+                if let WireJson::Object(fields) = message {
+                    fields.retain(|(key, _)| {
+                        !matches!(key.as_str(), "reasoning" | "reasoning_content")
+                            || normalized.get(key).is_some()
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            messages_json: messages.json(),
+            tools_json: normalized
+                .tools
+                .as_ref()
+                .and_then(|_| ordered.get("tools"))
+                .map(WireJson::json),
+        })
+    }
+
+    fn append_message(&mut self, message: &Value) {
+        self.messages_json.pop();
+        if self.messages_json.len() > 1 {
+            self.messages_json.push(',');
+        }
+        self.messages_json.push_str(&message.to_string());
+        self.messages_json.push(']');
+    }
+}
+
+fn has_visual_content(value: &Value) -> bool {
+    value.as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|part| match part.get("type").and_then(Value::as_str) {
+                Some(
+                    "image" | "image_url" | "input_image" | "video" | "video_url" | "input_video",
+                ) => true,
+                Some("tool_result") => has_visual_content(&part["content"]),
+                _ => false,
+            })
+    })
+}
+
+fn reject_visual_request(body: &[u8], rejection: Option<&str>) -> Result<(), String> {
+    let Some(rejection) = rejection else {
+        return Ok(());
+    };
+    let raw: Value = serde_json::from_slice(body).map_err(|error| error.to_string())?;
+    if has_visual_content(&raw["system"])
+        || raw["messages"].as_array().is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|message| has_visual_content(&message["content"]))
+        })
+    {
+        return Err(rejection.to_owned());
+    }
+    Ok(())
+}
+
+pub(crate) fn add_generation_metrics(usage: &mut Value, stats: &GenerateStats) {
+    for (name, value) in [
+        ("ttft_ms", stats.ttft_ms),
+        ("decode_tok_s", stats.decode_tok_s),
+        ("accept_rate_pct", stats.accept_rate_pct),
+        ("mean_k", stats.mean_k),
+    ] {
+        if let Some(value) = value.filter(|value| value.is_finite()) {
+            usage[name] = json!(value);
+        }
+    }
+}
+
 pub trait InferenceBackend {
     fn model_id(&self) -> &str;
+
+    /// Run on the scheduler thread before accepting jobs.
+    fn worker_start(&mut self) {}
+
+    fn multimodal_rejection(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn uses_ordered_chat(&self) -> bool {
+        false
+    }
+
+    fn count_wire_tokens(
+        &mut self,
+        params: &GenerateParams,
+        _wire: Option<&WireChat>,
+    ) -> Result<usize, String> {
+        self.count_tokens(params)
+    }
+
+    fn generate_wire_stream(
+        &mut self,
+        params: &GenerateParams,
+        _wire: Option<&WireChat>,
+        on_event: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<GenerateStats, String> {
+        self.generate_stream(params, on_event)
+    }
 
     fn count_tokens(&mut self, _params: &GenerateParams) -> Result<usize, String> {
         Err("token counting is unavailable on this backend".into())
@@ -854,6 +1079,8 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
         validate_cors_origin(origin)?;
     }
     let model_id: Arc<str> = Arc::from(backend.model_id());
+    let multimodal_rejection = backend.multimodal_rejection();
+    let ordered_chat = backend.uses_ordered_chat();
     let (tx, rx) = mpsc::sync_channel(config.max_queue.max(1));
     let metrics = Arc::new(ServerMetrics::new());
     let worker_metrics = metrics.clone();
@@ -861,9 +1088,23 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
 
     let config = Arc::new(config);
     for stream in connections.into_iter().flatten() {
-        let (model_id, config, tx, metrics) =
-            (model_id.clone(), config.clone(), tx.clone(), metrics.clone());
-        std::thread::spawn(move || handle_connection::<B>(stream, &tx, &metrics, &config, &model_id));
+        let (model_id, config, tx, metrics) = (
+            model_id.clone(),
+            config.clone(),
+            tx.clone(),
+            metrics.clone(),
+        );
+        std::thread::spawn(move || {
+            handle_connection::<B>(
+                stream,
+                &tx,
+                &metrics,
+                &config,
+                &model_id,
+                multimodal_rejection,
+                ordered_chat,
+            )
+        });
     }
     Ok(())
 }
@@ -874,6 +1115,8 @@ fn handle_connection<B: BatchInferenceBackend>(
     metrics: &Arc<ServerMetrics>,
     config: &ServeConfig,
     model_id: &str,
+    multimodal_rejection: Option<&str>,
+    ordered_chat: bool,
 ) {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
@@ -962,10 +1205,27 @@ fn handle_connection<B: BatchInferenceBackend>(
                 choice_count: parsed.n,
                 retain_prompt: true,
             };
-            deliver(&mut stream, tx, metrics, model_id, params, Protocol::OpenAi, parsed.stream);
+            deliver(
+                &mut stream,
+                tx,
+                metrics,
+                model_id,
+                params,
+                None,
+                Protocol::OpenAi,
+                parsed.stream,
+            );
         }
         ("POST", "/v1/chat/completions") => {
-            let (params, streaming) = match parse_chat_request::<B>(&req.body) {
+            let parsed = reject_visual_request(&req.body, multimodal_rejection)
+                .and_then(|()| parse_chat_request::<B>(&req.body))
+                .and_then(|(params, streaming)| {
+                    let wire = ordered_chat
+                        .then(|| WireChat::openai(&req.body, &params))
+                        .transpose()?;
+                    Ok((params, streaming, wire))
+                });
+            let (params, streaming, wire) = match parsed {
                 Ok(v) => v,
                 Err(e) => {
                     write_json_response(
@@ -976,11 +1236,28 @@ fn handle_connection<B: BatchInferenceBackend>(
                     return;
                 }
             };
-            deliver(&mut stream, tx, metrics, model_id, params, Protocol::OpenAi, streaming);
+            deliver(
+                &mut stream,
+                tx,
+                metrics,
+                model_id,
+                params,
+                wire,
+                Protocol::OpenAi,
+                streaming,
+            );
         }
         ("POST", "/v1/messages" | "/v1/messages/count_tokens") => {
             let count_only = req.path.ends_with("/count_tokens");
-            let parsed = match anthropic::parse(&req.body, count_only) {
+            let parsed = match reject_visual_request(&req.body, multimodal_rejection)
+                .and_then(|()| anthropic::parse(&req.body, count_only))
+                .and_then(|parsed| {
+                    B::validate_response_format(&parsed.params.response_format)?;
+                    let wire = ordered_chat
+                        .then(|| anthropic::wire_chat(&req.body, &parsed.params))
+                        .transpose()?;
+                    Ok((parsed, wire))
+                }) {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     write_json_response(
@@ -990,8 +1267,22 @@ fn handle_connection<B: BatchInferenceBackend>(
                     return;
                 }
             };
-            let protocol = if count_only { Protocol::CountTokens } else { Protocol::Anthropic };
-            deliver(&mut stream, tx, metrics, model_id, parsed.params, protocol, parsed.stream);
+            let (parsed, wire) = parsed;
+            let protocol = if count_only {
+                Protocol::CountTokens
+            } else {
+                Protocol::Anthropic
+            };
+            deliver(
+                &mut stream,
+                tx,
+                metrics,
+                model_id,
+                parsed.params,
+                wire,
+                protocol,
+                parsed.stream,
+            );
         }
         _ => {
             write_json_response(
@@ -1016,12 +1307,14 @@ fn write_openai_error(stream: &mut TcpStream, status: &str, kind: &str, message:
     write_json_response(stream, status, &json!({"error":{"type":kind,"message":message}}).to_string());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deliver(
     stream: &mut TcpStream,
     tx: &mpsc::SyncSender<BatchRequest>,
     metrics: &Arc<ServerMetrics>,
     model_id: &str,
     mut params: GenerateParams,
+    mut wire: Option<WireChat>,
     protocol: Protocol,
     streaming: bool,
 ) {
@@ -1032,7 +1325,11 @@ fn deliver(
             refusal_guard::Action::Continue => {}
             refusal_guard::Action::Nudge(reminder) => {
                 metrics.record_refusal_guard(false);
-                params.messages.push(json!({"role":"system","content":reminder}));
+                let message = json!({"role":"system","content":reminder});
+                if let Some(wire) = &mut wire {
+                    wire.append_message(&message);
+                }
+                params.messages.push(message);
             }
             refusal_guard::Action::Stop(text) => {
                 metrics.record_refusal_guard(true);
@@ -1041,7 +1338,8 @@ fn deliver(
         }
     }
     let choices = params.choice_count;
-    let (job, connection) = BatchRequest::channel(params, choices, count_only, metrics.clone());
+    let (mut job, connection) = BatchRequest::channel(params, choices, count_only, metrics.clone());
+    job.wire = wire;
     let is_chat = job.params.is_chat;
     let thinking = job.params.reasoning_effort > 0.0;
     if let Some(text) = guard_reply {
@@ -1097,6 +1395,7 @@ fn handle_generation(
             return;
         }
         let mut aborted = false;
+        let mut has_tools = false;
         let res = (ResponseEvents { rx }).choice(stream, |stream, ev| {
             let payload = if is_chat {
                 let delta = match ev {
@@ -1108,14 +1407,17 @@ fn handle_generation(
                         id,
                         name,
                         arguments,
-                    } => json!({
+                    } => {
+                        has_tools = true;
+                        json!({
                         "tool_calls": [{
                             "index": index,
                             "id": id,
                             "type": "function",
                             "function": {"name": name, "arguments": arguments}
                         }]
-                    }),
+                        })
+                    }
                 };
                 json!({
                     "id": id,
@@ -1149,19 +1451,8 @@ fn handle_generation(
         });
 
         if !aborted {
-            let (finish, prompt_toks, comp_toks, cached_tokens, decode_tok_s, ttft_ms) = match res {
-                Ok(s) => (
-                    if s.finish_reason.is_empty() {
-                        String::from("stop")
-                    } else {
-                        s.finish_reason
-                    },
-                    s.prompt_tokens,
-                    s.completion_tokens,
-                    s.cached_tokens,
-                    s.decode_tok_s,
-                    s.ttft_ms,
-                ),
+            let stats = match res {
+                Ok(stats) => stats,
                 Err(e) => {
                     let payload = json!({"error": {"message": e, "type": "server_error"}}).to_string();
                     let _ = stream.write_all(format_sse_data(&payload).as_bytes());
@@ -1171,18 +1462,20 @@ fn handle_generation(
                 }
             };
             if is_chat {
+                let finish = if has_tools {
+                    "tool_calls"
+                } else if stats.finish_reason.is_empty() {
+                    "stop"
+                } else {
+                    &stats.finish_reason
+                };
                 let mut usage = json!({
-                    "prompt_tokens": prompt_toks,
-                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
-                    "completion_tokens": comp_toks,
-                    "total_tokens": prompt_toks + comp_toks
+                    "prompt_tokens": stats.prompt_tokens,
+                    "prompt_tokens_details": {"cached_tokens": stats.cached_tokens},
+                    "completion_tokens": stats.completion_tokens,
+                    "total_tokens": stats.prompt_tokens + stats.completion_tokens
                 });
-                if let Some(dps) = decode_tok_s {
-                    usage["decode_tok_s"] = json!(dps);
-                }
-                if let Some(ttft) = ttft_ms {
-                    usage["ttft_ms"] = json!(ttft);
-                }
+                add_generation_metrics(&mut usage, &stats);
                 let end_payload = json!({
                     "id": id,
                     "object": "chat.completion.chunk",
@@ -1223,10 +1516,10 @@ fn handle_generation(
                 }
                 Some(ServerChunk::Finished(index, Ok(stats))) if index < choices && output[index].finish.is_empty() => {
                     let choice = &mut output[index];
-                    choice.finish = if !stats.finish_reason.is_empty() {
-                        stats.finish_reason
-                    } else if !choice.calls.is_empty() {
+                    choice.finish = if !choice.calls.is_empty() {
                         "tool_calls".into()
+                    } else if !stats.finish_reason.is_empty() {
+                        stats.finish_reason
                     } else {
                         "stop".into()
                     };
@@ -1446,6 +1739,8 @@ mod tests {
                     &Arc::new(ServerMetrics::new()),
                     &ServeConfig::default(),
                     "fixture",
+                    None,
+                    false,
                 );
             });
             let job = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();

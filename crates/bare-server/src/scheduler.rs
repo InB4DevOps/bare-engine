@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::{
     GenerateParams, GenerateStats, InferenceBackend, ResponseFormat, ServerMetrics, StreamEvent,
+    WireChat,
 };
 
 pub enum ServerChunk {
@@ -22,6 +23,7 @@ pub struct BatchRequest {
     pub params: GenerateParams,
     pub choices: usize,
     pub count_only: bool,
+    pub wire: Option<WireChat>,
     sender: mpsc::Sender<ServerChunk>,
     metrics: Arc<ServerMetrics>,
     cancelled: Arc<AtomicBool>,
@@ -45,6 +47,7 @@ impl BatchRequest {
                 params,
                 choices,
                 count_only,
+                wire: None,
                 sender,
                 metrics,
                 cancelled,
@@ -96,6 +99,13 @@ impl Drop for ConnectionEvents {
 pub trait BatchInferenceBackend {
     fn model_id(&self) -> &str;
     fn max_batch_size(&self) -> usize;
+    fn worker_start(&mut self) {}
+    fn multimodal_rejection(&self) -> Option<&'static str> {
+        None
+    }
+    fn uses_ordered_chat(&self) -> bool {
+        false
+    }
 
     fn validate_response_format(format: &ResponseFormat) -> Result<(), String>
     where
@@ -122,19 +132,33 @@ impl<B: InferenceBackend> BatchInferenceBackend for B {
         B::validate_response_format(format)
     }
 
+    fn worker_start(&mut self) {
+        InferenceBackend::worker_start(self);
+    }
+
+    fn multimodal_rejection(&self) -> Option<&'static str> {
+        InferenceBackend::multimodal_rejection(self)
+    }
+
+    fn uses_ordered_chat(&self) -> bool {
+        InferenceBackend::uses_ordered_chat(self)
+    }
+
     fn run_batch(&mut self, jobs: Vec<BatchRequest>) {
         for job in jobs {
             if job.count_only {
-                job.finish_count(self.count_tokens(&job.params));
+                job.finish_count(self.count_wire_tokens(&job.params, job.wire.as_ref()));
                 continue;
             }
             for index in 0..job.choices {
                 if job.is_cancelled() {
                     break;
                 }
-                let result = self.generate_stream(&job.choice_params(index), &mut |event| {
-                    job.event(index, event)
-                });
+                let result = self.generate_wire_stream(
+                    &job.choice_params(index),
+                    job.wire.as_ref(),
+                    &mut |event| job.event(index, event),
+                );
                 let failed = result.is_err();
                 if !job.finish(index, result) || failed {
                     break;
@@ -149,6 +173,7 @@ pub(crate) fn run(
     rx: mpsc::Receiver<BatchRequest>,
     metrics: &ServerMetrics,
 ) {
+    backend.worker_start();
     while let Ok(first) = rx.recv() {
         let capacity = backend.max_batch_size().max(1);
         let mut jobs = Vec::with_capacity(capacity);
@@ -184,7 +209,8 @@ pub(crate) fn run(
         // A panicking backend must not take the worker down with it: the unwind drops
         // the in-flight jobs (closing their channels, so each waiting connection answers
         // 500) and the loop keeps serving later requests.
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.run_batch(jobs)));
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.run_batch(jobs)));
         if let Err(payload) = outcome {
             let reason = payload
                 .downcast_ref::<&str>()
@@ -494,5 +520,331 @@ mod tests {
             let mut response = http(addr, "POST", path, body);
             assert!(headers(&mut response).starts_with("HTTP/1.1 400"));
         }
+    }
+    struct OrderedBackend {
+        seen: mpsc::Sender<(String, WireChat)>,
+        cached: bool,
+    }
+
+    impl InferenceBackend for OrderedBackend {
+        fn model_id(&self) -> &str {
+            "qwen4-fixture"
+        }
+        fn multimodal_rejection(&self) -> Option<&'static str> {
+            Some("Qwen4 vision/video inputs are not supported in BARE text-only mode")
+        }
+        fn uses_ordered_chat(&self) -> bool {
+            true
+        }
+        fn validate_response_format(_: &ResponseFormat) -> Result<(), String> {
+            Ok(())
+        }
+        fn count_wire_tokens(
+            &mut self,
+            params: &GenerateParams,
+            wire: Option<&WireChat>,
+        ) -> Result<usize, String> {
+            self.seen
+                .send((
+                    params.qwen4_reasoning_effort().into(),
+                    wire.unwrap().clone(),
+                ))
+                .unwrap();
+            Ok(13)
+        }
+        fn generate_stream(
+            &mut self,
+            _: &GenerateParams,
+            _: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            Err("ordered path is required by fixture".into())
+        }
+        fn generate_wire_stream(
+            &mut self,
+            params: &GenerateParams,
+            wire: Option<&WireChat>,
+            emit: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            let effort = params.qwen4_reasoning_effort();
+            self.seen
+                .send((effort.into(), wire.unwrap().clone()))
+                .unwrap();
+            let is_followup = params
+                .messages
+                .iter()
+                .any(|message| message["role"] == "tool");
+            let cached = if is_followup && self.cached { 7 } else { 0 };
+            self.cached = params.tools.is_some();
+            emit(StreamEvent::Start {
+                prompt_tokens: 13,
+                cached_tokens: cached,
+            });
+            if effort != "off" {
+                emit(StreamEvent::Reasoning("checking".into()));
+            }
+            if params.response_format.is_structured() {
+                emit(StreamEvent::Content("{\"answer\":true}".into()));
+            } else {
+                emit(StreamEvent::Content("done".into()));
+                if params.tools.is_some() && !is_followup {
+                    for (index, name, arguments) in [
+                        (0, "lookup", r#"{"z":2,"a":true}"#),
+                        (1, "write", r#"{"value":"42"}"#),
+                    ] {
+                        emit(StreamEvent::ToolCall {
+                            index,
+                            id: format!("call_{index}"),
+                            name: name.into(),
+                            arguments: arguments.into(),
+                        });
+                    }
+                }
+            }
+            Ok(GenerateStats {
+                prompt_tokens: 13,
+                cached_tokens: cached,
+                completion_tokens: 5,
+                finish_reason: "stop".into(),
+                ttft_ms: Some(1.5),
+                decode_tok_s: Some(124.),
+                accept_rate_pct: Some(75.),
+                mean_k: Some(4.),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn raw_post(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn qwen4_http_ordered_chat_effort_and_structured_responses() {
+        let (seen, captured) = mpsc::channel();
+        let addr = start(
+            OrderedBackend {
+                seen,
+                cached: false,
+            },
+            12,
+        );
+        for effort in ["off", "low", "high", "xhigh"] {
+            for stream in [false, true] {
+                let body = format!(
+                    r#"{{"messages":[{{"role":"user","content":"say"}}],"stream":{stream},
+                    "reasoning_effort":"{effort}","tools":[{{"type":"function","function":{{"name":"lookup",
+                    "parameters":{{"properties":{{"z":{{"type":"integer"}},"a":{{"type":"boolean"}}}}}}}}}}]}}"#
+                );
+                let response = raw_post(addr, OPENAI, &body);
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                assert_eq!(response.contains("reasoning_content"), effort != "off");
+                assert!(response.contains(r#""finish_reason":"tool_calls""#));
+                assert!(response.contains("call_0") && response.contains("call_1"));
+                assert!(!response.contains("<tool_call>"));
+                if stream {
+                    assert!(response.contains(r#""accept_rate_pct":75.0"#));
+                    assert!(response.contains(r#""mean_k":4.0"#));
+                }
+                let (received, wire) = captured.recv_timeout(Duration::from_secs(1)).unwrap();
+                assert_eq!(received, effort);
+                assert!(wire
+                    .tools_json
+                    .unwrap()
+                    .contains(r#""z":{"type":"integer"},"a":{"type":"boolean"}"#));
+            }
+        }
+        for stream in [false, true] {
+            let body = format!(
+                r#"{{"messages":[{{"role":"user","content":"answer"}}],"stream":{stream},
+                "reasoning_effort":"high","response_format":{{"type":"json_schema",
+                "json_schema":{{"name":"result","schema":{{"type":"object"}}}}}}}}"#
+            );
+            let response = raw_post(addr, OPENAI, &body);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(response.contains("reasoning_content"));
+            assert!(response.contains(r#"{\"answer\":true}"#));
+            captured.recv_timeout(Duration::from_secs(1)).unwrap();
+        }
+        for (body, expected) in [
+            (
+                r#"{"messages":[{"role":"user","content":"x"}],"reasoning_effort":"off","enable_thinking":true}"#,
+                "conflict",
+            ),
+            (
+                r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/photo"}}]}]}"#,
+                "text-only mode",
+            ),
+        ] {
+            let response = raw_post(addr, OPENAI, body);
+            assert!(
+                response.starts_with("HTTP/1.1 400")
+                    && response.contains("invalid_request_error")
+                    && response.contains(expected),
+                "{response}"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_http_anthropic_cli_turn_and_ordered_tool_input() {
+        let (seen, captured) = mpsc::channel();
+        let addr = start(
+            OrderedBackend {
+                seen,
+                cached: false,
+            },
+            5,
+        );
+        let first = r#"{"model":"qwen4","max_tokens":32,"stream":true,"system":[{"type":"text","text":"Use tools"}],
+            "thinking":{"type":"enabled","budget_tokens":9000},"tools":[{"name":"lookup","input_schema":{"properties":{"z":{"type":"integer"},"a":{"type":"boolean"}}}}],
+            "messages":[{"role":"user","content":"lookup"}]}"#;
+        let response = raw_post(addr, "/v1/messages", first);
+        assert!(response.starts_with("HTTP/1.1 200"));
+        let thinking = response.find("thinking_delta").unwrap();
+        let text = response.find("text_delta").unwrap();
+        let tool = response.find(r#""type":"tool_use""#).unwrap();
+        assert!(thinking < text && text < tool);
+        assert!(response.contains(r#""stop_reason":"tool_use""#));
+        assert!(response.contains(r#""decode_tok_s":124.0"#));
+        let (effort, wire) = captured.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(effort, "xhigh");
+        assert!(wire
+            .tools_json
+            .unwrap()
+            .contains(r#""z":{"type":"integer"},"a":{"type":"boolean"}"#));
+        let followup = r#"{"model":"qwen4","max_tokens":32,"stream":true,"system":[{"type":"text","text":"Use tools"}],
+            "thinking":{"type":"enabled","budget_tokens":9000},"tools":[{"name":"lookup","input_schema":{"properties":{"z":{"type":"integer"},"a":{"type":"boolean"}}}}],
+            "messages":[{"role":"user","content":"lookup"},{"role":"assistant","content":[{"type":"tool_use","id":"call_0","name":"lookup","input":{"z":2,"a":{"y":true,"b":1}}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_0","content":"found"}]}]}"#;
+        let response = raw_post(addr, "/v1/messages", followup);
+        assert!(response.contains(r#""cache_read_input_tokens":7"#));
+        assert!(response.contains("thinking_delta"));
+        let (effort, wire) = captured.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(effort, "xhigh");
+        assert!(wire
+            .messages_json
+            .contains(r#"{\"z\":2,\"a\":{\"y\":true,\"b\":1}}"#));
+        let count = raw_post(addr, "/v1/messages/count_tokens", followup);
+        assert!(count.contains(r#""input_tokens":13"#));
+        captured.recv_timeout(Duration::from_secs(1)).unwrap();
+        let disabled = raw_post(
+            addr,
+            "/v1/messages",
+            r#"{"model":"qwen4","max_tokens":16,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"plain"}]}"#,
+        );
+        assert!(disabled.starts_with("HTTP/1.1 200") && !disabled.contains("thinking"));
+        assert_eq!(
+            captured.recv_timeout(Duration::from_secs(1)).unwrap().0,
+            "off"
+        );
+        let rejected = raw_post(
+            addr,
+            "/v1/messages/count_tokens",
+            r#"{"model":"qwen4","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_0","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA"}}]}]}]}"#,
+        );
+        assert!(rejected.starts_with("HTTP/1.1 400") && rejected.contains("text-only mode"));
+    }
+
+    struct FourLaneBackend {
+        holding: mpsc::Sender<()>,
+        received: mpsc::Sender<usize>,
+        proceed: mpsc::Receiver<()>,
+    }
+
+    impl BatchInferenceBackend for FourLaneBackend {
+        fn model_id(&self) -> &str {
+            "qwen4-four-lane"
+        }
+        fn max_batch_size(&self) -> usize {
+            4
+        }
+        fn run_batch(&mut self, jobs: Vec<BatchRequest>) {
+            if jobs[0].params.prompt == "hold" {
+                self.holding.send(()).unwrap();
+                self.proceed.recv_timeout(Duration::from_secs(3)).unwrap();
+                jobs[0].finish(0, Ok(GenerateStats::default()));
+                return;
+            }
+            self.received.send(jobs.len()).unwrap();
+            for job in &jobs {
+                job.event(0, StreamEvent::Content(job.params.prompt.clone()));
+            }
+            if let Some(cancel) = jobs.iter().find(|job| job.params.prompt == "cancel") {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !cancel.is_cancelled() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            for job in jobs.iter().filter(|job| !job.is_cancelled()) {
+                assert!(job.event(0, StreamEvent::Content(" tail".into())));
+                assert!(job.finish(
+                    0,
+                    Ok(GenerateStats {
+                        finish_reason: "stop".into(),
+                        ..Default::default()
+                    })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_http_four_lane_sse_disconnect_is_isolated() {
+        let (holding, held) = mpsc::channel();
+        let (received, batches) = mpsc::channel();
+        let (proceed, release) = mpsc::channel();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            serve_connections(
+                listener.incoming().take(5),
+                FourLaneBackend {
+                    holding,
+                    received,
+                    proceed: release,
+                },
+                ServeConfig::default(),
+            )
+            .unwrap();
+        });
+        let mut hold = http(addr, "POST", OPENAI, chat("hold"));
+        assert!(headers(&mut hold).starts_with("HTTP/1.1 200"));
+        held.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut clients: Vec<_> = ["a", "cancel", "b", "c"]
+            .into_iter()
+            .map(|prompt| {
+                let mut client = http(addr, "POST", OPENAI, chat(prompt));
+                assert!(headers(&mut client).starts_with("HTTP/1.1 200"));
+                (prompt, client)
+            })
+            .collect();
+        proceed.send(()).unwrap();
+        assert_eq!(batches.recv_timeout(Duration::from_secs(3)).unwrap(), 4);
+        let (_, mut cancelled) = clients.remove(1);
+        assert!(frame(&mut cancelled).contains(r#""content":"cancel""#));
+        cancelled
+            .get_ref()
+            .shutdown(std::net::Shutdown::Both)
+            .unwrap();
+        drop(cancelled);
+        for (prompt, mut client) in clients {
+            assert!(frame(&mut client).contains(&format!(r#""content":"{prompt}""#)));
+            assert!(frame(&mut client).contains(r#""content":" tail""#));
+            assert!(frame(&mut client).contains(r#""finish_reason":"stop""#));
+            assert!(frame(&mut client).contains("[DONE]"));
+        }
+        server.join().unwrap();
     }
 }
