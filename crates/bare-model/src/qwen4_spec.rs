@@ -209,8 +209,11 @@ fn generate(
     let vocab = target.vocab_size();
     let mut lengths = DraftLenController::new(options.draft_steps);
     let prefill_start = Instant::now();
-    target.reset_caches()?;
-    let top = prefill(target, drafter, prompt)?;
+    let reuse = target.prefix_reuse_len(prompt);
+    if reuse == 0 {
+        target.reset_caches()?;
+    }
+    let top = prefill(target, drafter, &prompt[reuse..])?;
     let first = policy.select(vocab, target.logits(), top, None)?;
     output.generation.prefill_ms = prefill_start.elapsed().as_secs_f64() * 1_000.0;
     output.generation.token_ids.push(first);

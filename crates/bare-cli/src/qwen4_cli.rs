@@ -6,23 +6,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use bare_cuda::DeviceBuffer;
 use bare_model::prefix_cache::ssd_cache::{SsdCacheConfig, SsdPrefixTier};
 use bare_model::qwen4_config::{drafter_dir_for, MULTIMODAL_REJECT_MESSAGE};
 use bare_model::qwen4_engine::{ExpertMode, Qwen4Engine, Qwen4TapMode};
 use bare_model::qwen4_protocol::{ChatOptions, ChatValue};
 use bare_model::qwen4_spec::{
-    generate_dflash2_stream, generate_dflash2_structured_stream, DflashOutput, SpecOptions,
+    generate_dflash2_sampled_stream, generate_dflash2_stream,
+    generate_dflash2_structured_stream, DflashOutput, SpecOptions,
 };
 use bare_model::structured::{Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::{
     checkpoint_fingerprint, generate_stream, BareModelEngine, DFlash2Config, DFlash2Engine,
     DraftShortlist, GenOutput, Qwen4CacheMetadata, Qwen4CacheUse, Qwen4ChatEncoder,
-    Qwen4Config, Qwen4DeviceStateView, Qwen4PrefixCache, Qwen4Snapshot, Qwen4StreamEvent,
-    Qwen4StreamParser, Qwen4Tokenizer, SamplingParams, SuffixLookup,
+    Qwen4Config, Qwen4PrefixCache, Qwen4Snapshot, Qwen4StreamEvent, Qwen4StreamParser,
+    Qwen4Tokenizer, SamplingParams, SpecTargetEngine, SuffixLookup,
 };
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB};
-use bare_server::{GenerateParams, GenerateStats, InferenceBackend, ResponseFormat, StreamEvent};
+use bare_server::{
+    GenerateParams, GenerateStats, InferenceBackend, ResponseFormat, StreamEvent, WireChat,
+};
 use serde_json::Value;
 
 /// Default advertised context for a Qwen4 lane.
@@ -215,8 +217,11 @@ impl Qwen4Text {
         match self {
             Self::Real(t) => t.decode(ids),
             Self::Byte { .. } => {
-                let bytes: Vec<u8> = ids.iter().map(|&id| id.min(255) as u8).collect();
-                Ok(String::from_utf8_lossy(&bytes).into_owned())
+                let mut s = String::with_capacity(ids.len() * 6);
+                for &id in ids {
+                    s.push_str(&format!("t{id} "));
+                }
+                Ok(s)
             }
         }
     }
@@ -238,11 +243,8 @@ pub struct Qwen4Runtime {
     pub load_ms: f64,
 }
 
-/// Central loader.
-///
-/// When Claude's CUDA backend lands, replace the `Qwen4Engine::load_reference_on_device`
-/// call below with `Qwen4Engine::load_cuda(&model_dir, &guard, max_seq_len, tap_layers,
-/// tap_mode, fp8_dense)?` (three lines; everything else is backend-independent).
+/// Central loader constructing the handwritten `sm_121a` CUDA Qwen4 engine (+ optional
+/// DFlash2 drafter and lossless 64K draft-head shortlist).
 pub fn load_qwen4_engine(model_dir: &Path, opts: &Qwen4CliOptions) -> Result<Qwen4Runtime, String> {
     let t0 = Instant::now();
     let cfg = Qwen4Config::from_dir(model_dir)?;
@@ -259,14 +261,17 @@ pub fn load_qwen4_engine(model_dir: &Path, opts: &Qwen4CliOptions) -> Result<Qwe
         }
         None => (Vec::new(), Qwen4TapMode::AttnHcMixInput),
     };
-    let engine = Qwen4Engine::load_reference_on_device(
+    let mut engine = Qwen4Engine::load_cuda_on_device(
         model_dir,
         0,
         max_seq_len,
+        opts.fp8_dense,
+        ExpertMode::W4A4,
         tap_layers,
         tap_mode,
-        ExpertMode::W4A16,
+        &guard,
     )?;
+    engine.set_cuda_graphs(true);
     let mut drafter = None;
     let mut shortlist = None;
     if let Some(dir) = &drafter_dir {
@@ -513,6 +518,7 @@ fn generate_with_text(
     parser: &mut Qwen4StreamParser<'_>,
 ) -> Result<GenerationResult, String> {
     let Qwen4Runtime { engine, drafter, opts, .. } = rt;
+    let t_start = Instant::now();
     let mut first: Option<Instant> = None;
     let mut lookup = SuffixLookup::new(prompt);
     let spec_opts = SpecOptions { max_new_tokens: max_new, draft_steps: opts.draft_steps };
@@ -523,6 +529,7 @@ fn generate_with_text(
             let out = generate_dflash2_structured_stream(
                 engine, draft, prompt, spec_opts, sampling, &mut sampler,
                 &mut |event| {
+                    first.get_or_insert_with(Instant::now);
                     match event {
                         StructuredEvent::Reasoning(t) => on_event(Qwen4StreamEvent::Reasoning(t)),
                         StructuredEvent::Content(t) => on_event(Qwen4StreamEvent::Content(t)),
@@ -532,72 +539,84 @@ fn generate_with_text(
                     true
                 },
             )?;
+            output.extend_from_slice(&out.generation.token_ids);
             let (accept, mean_k) = spec_stats(&out);
             return Ok(GenerationResult {
                 gen: out.generation, accept, mean_k,
-                ttft_ms: first.map(|t| t.elapsed().as_secs_f64() * 1000.0),
+                ttft_ms: first.map(|t| t.duration_since(t_start).as_secs_f64() * 1000.0),
             });
         }
-        let out = generate_dflash2_stream(
-            engine, draft, prompt, spec_opts, Some(&mut lookup),
-            &mut |ids| {
-                output.extend_from_slice(ids);
-                emit_ids(text, parser, on_event, &mut first, ids);
-                true
-            },
-        )?;
+        let mut on_toks = |ids: &[u32]| {
+            output.extend_from_slice(ids);
+            emit_ids(text, parser, on_event, &mut first, ids);
+            true
+        };
+        let out = if sampling.is_greedy() {
+            generate_dflash2_stream(engine, draft, prompt, spec_opts, Some(&mut lookup), &mut on_toks)?
+        } else {
+            generate_dflash2_sampled_stream(engine, draft, prompt, spec_opts, sampling, &mut on_toks)?
+        };
         let (accept, mean_k) = spec_stats(&out);
         return Ok(GenerationResult {
             gen: out.generation, accept, mean_k,
-            ttft_ms: first.map(|t| t.elapsed().as_secs_f64() * 1000.0),
+            ttft_ms: first.map(|t| t.duration_since(t_start).as_secs_f64() * 1000.0),
         });
     }
 
     if let Some((schema, vocab)) = schema {
         let mut sampler = StructuredSampler::for_qwen4(schema, vocab, effort, sampling.seed)?;
-        let next = engine.prefill(prompt)?;
+        let t_pre = Instant::now();
+        let _ = engine.prefill(prompt)?;
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+        let t_dec = Instant::now();
         let mut tokens = Vec::new();
-        for token in std::iter::once(next) {
-            emit_ids(text, parser, on_event, &mut first, &[token]);
-            output.push(token);
-            tokens.push(token);
-        }
-        for _ in 1..max_new {
+        for step in 0..max_new {
             let token = sampler.next(engine.logits(), engine.vocab_size(), sampling)?;
+            first.get_or_insert_with(Instant::now);
             match sampler.accept(token)? {
                 StructuredEvent::Reasoning(t) => on_event(Qwen4StreamEvent::Reasoning(t)),
                 StructuredEvent::Content(t) => on_event(Qwen4StreamEvent::Content(t)),
-                StructuredEvent::End => break,
+                StructuredEvent::End => {
+                    output.push(token);
+                    tokens.push(token);
+                    break;
+                }
                 StructuredEvent::Boundary => {}
             }
-            emit_ids(text, parser, on_event, &mut first, &[token]);
             output.push(token);
             tokens.push(token);
-            if engine.pos() + 1 > engine.max_seq_len() {
+            if step + 1 >= max_new || engine.pos() + 1 > engine.max_seq_len() {
                 break;
             }
             engine.decode_step(token)?;
         }
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        let decode_tok_s = if tokens.len() > 1 && decode_ms > 0.0 {
+            (tokens.len() - 1) as f64 / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
         let gen = GenOutput {
-            token_ids: tokens, prefill_ms: 0.0, decode_ms: 0.0, decode_tok_s: 0.0,
+            token_ids: tokens, prefill_ms, decode_ms, decode_tok_s,
         };
         return Ok(GenerationResult {
             gen, accept: None, mean_k: None,
-            ttft_ms: first.map(|t| t.elapsed().as_secs_f64() * 1000.0),
+            ttft_ms: first.map(|t| t.duration_since(t_start).as_secs_f64() * 1000.0),
         });
     }
 
+    let eos_ids = engine.eos_token_ids().to_vec();
     let gen = generate_stream(
         engine, prompt, max_new, sampling,
         &mut |ids| {
             output.extend_from_slice(ids);
             emit_ids(text, parser, on_event, &mut first, ids);
-            true
+            !ids.iter().any(|id| eos_ids.contains(id))
         },
     )?;
     Ok(GenerationResult {
         gen, accept: None, mean_k: None,
-        ttft_ms: first.map(|t| t.elapsed().as_secs_f64() * 1000.0),
+        ttft_ms: first.map(|t| t.duration_since(t_start).as_secs_f64() * 1000.0),
     })
 }
 
@@ -685,19 +704,36 @@ fn cache_metadata(rt: &Qwen4Runtime) -> Result<Qwen4CacheMetadata, String> {
     Ok(Qwen4CacheMetadata {
         checkpoint_fingerprint: checkpoint_fingerprint(&rt.model_dir)?,
         fp8_dense: rt.opts.fp8_dense,
-        w4a4_experts: false,
+        w4a4_experts: true,
         tap_layer_ids: rt.engine.tap_layer_ids().to_vec(),
         tap_mode: 0,
     })
 }
 
-fn dummy_view(vocab: usize, logits_ptr: u64) -> Qwen4DeviceStateView {
-    Qwen4DeviceStateView {
-        pos: 0,
-        vocab_size: vocab,
-        logits_ptr,
-        ..Qwen4DeviceStateView::default()
-    }
+fn parse_wire_messages_and_tools(
+    params: &GenerateParams,
+    wire: Option<&WireChat>,
+) -> Result<(Vec<ChatValue>, Option<Vec<ChatValue>>), String> {
+    let messages: Vec<ChatValue> = if let Some(w) = wire {
+        serde_json::from_str(&w.messages_json).map_err(|e| e.to_string())?
+    } else {
+        serde_json::from_value(Value::Array(params.messages.clone())).map_err(|e| e.to_string())?
+    };
+    let tools: Option<Vec<ChatValue>> = if let Some(w) = wire {
+        w.tools_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| e.to_string())?
+    } else {
+        params
+            .tools
+            .as_ref()
+            .map(|t| serde_json::from_value(Value::Array(t.clone())))
+            .transpose()
+            .map_err(|e| e.to_string())?
+    };
+    Ok((messages, tools.filter(|t| !t.is_empty())))
 }
 
 /// OpenAI/Anthropic backend used by both `bare serve` and direct `bare chat`.
@@ -706,7 +742,6 @@ pub struct Qwen4ServeBackend {
     text: Qwen4Text,
     model_id: String,
     cache: Mutex<Qwen4PrefixCache>,
-    logits_dev: Mutex<DeviceBuffer>,
 }
 
 impl Qwen4ServeBackend {
@@ -724,53 +759,24 @@ impl Qwen4ServeBackend {
                 .map(|cfg| SsdPrefixTier::open(cfg, meta.fingerprint()))
                 .transpose()?,
         };
-        let l1_bytes = 8 * 1024 * 1024;
+        let l1_bytes = 512 * 1024 * 1024;
         let cache = Qwen4PrefixCache::new(l1_bytes, meta, l2)?;
-        let logits_dev = DeviceBuffer::alloc(rt.cfg.vocab_size * 4).map_err(|e| e.to_string())?;
         Ok(Self {
             rt: Mutex::new(rt),
             text,
             model_id,
             cache: Mutex::new(cache),
-            logits_dev: Mutex::new(logits_dev),
         })
     }
 
     pub fn max_seq_len(&self) -> usize {
         self.rt.lock().unwrap().max_seq_len
     }
-}
 
-impl InferenceBackend for Qwen4ServeBackend {
-    fn model_id(&self) -> &str {
-        &self.model_id
-    }
-
-    fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {
-        if params.is_chat {
-            let messages: Vec<ChatValue> = serde_json::from_value(serde_json::Value::Array(params.messages.clone()))
-                .map_err(|e| e.to_string())?;
-            if let Qwen4Text::Real(tokenizer) = &self.text {
-                Ok(Qwen4ChatEncoder::new(tokenizer)
-                    .render_tokens(&messages, None, ChatOptions::default())?
-                    .len())
-            } else {
-                Ok(params.prompt.len())
-            }
-        } else {
-            Ok(self.text.encode(&params.prompt)?.len())
-        }
-    }
-
-    fn validate_response_format(format: &ResponseFormat) -> Result<(), String> {
-        match format {
-            ResponseFormat::Text | ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_) => Ok(()),
-        }
-    }
-
-    fn generate_stream(
+    fn run_wire_stream(
         &mut self,
         params: &GenerateParams,
+        wire: Option<&WireChat>,
         on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
         if !params.image_urls.is_empty() {
@@ -779,13 +785,12 @@ impl InferenceBackend for Qwen4ServeBackend {
         let t_request = Instant::now();
         let effort = params.qwen4_reasoning_effort();
         let mut rt = self.rt.lock().unwrap();
-        let msg_values = Value::Array(params.messages.clone());
-        let messages: Vec<ChatValue> = serde_json::from_value(msg_values.clone()).unwrap_or_default();
         let prompt = if params.is_chat {
             if let Qwen4Text::Real(tokenizer) = &self.text {
+                let (messages, tools) = parse_wire_messages_and_tools(params, wire)?;
                 Qwen4ChatEncoder::new(tokenizer).render_tokens(
                     &messages,
-                    None,
+                    tools.as_deref(),
                     ChatOptions {
                         add_generation_prompt: true,
                         reasoning_effort: Some(effort),
@@ -802,36 +807,44 @@ impl InferenceBackend for Qwen4ServeBackend {
             return Err(String::from("empty Qwen4 prompt"));
         }
 
-        // Token-prefix reuse. Qwen4Engine retains the last conversation's device state;
-        // Qwen4PrefixCache tracks its token history and L2 `.bssd` presence. (A full
-        // six-component device-state restore becomes automatic when the engine exposes
-        // a Qwen4DeviceStateView; today the engine owns those buffers privately.)
+        // Full 6-component GPU prefix reuse: live resident prefix -> L1 snapshot -> `.bssd` L2.
         let cache_use = Qwen4CacheUse { min_trailing: 1, has_visual: false };
-        let mut cached = 0usize;
+        let live_reuse = rt.engine.prefix_reuse_len(&prompt);
+        let mut cached = live_reuse;
         let mut ssd_restored = false;
         {
             let mut cache = self.cache.lock().unwrap();
-            if let Some((_, reuse)) = cache.best(&prompt, cache_use) {
-                cached = reuse;
-            } else if cache.ssd_tier().is_some() {
-                let view = dummy_view(rt.cfg.vocab_size, self.logits_dev.lock().unwrap().as_device_ptr());
-                if cache
-                    .restore_from_l2(&mut dummy_view(rt.cfg.vocab_size, view.logits_ptr), &prompt, cache_use)?
-                    .is_some()
-                {
-                    cached = cache.best(&prompt, cache_use).map_or(0, |(_, n)| n);
-                    ssd_restored = true;
+            let l1 = cache.best(&prompt, cache_use);
+            let l1_len = l1.map_or(0, |(_, n)| n);
+            let l2_len = cache
+                .ssd_tier()
+                .map_or(0, |tier| tier.best_reuse(&prompt, false));
+            if l2_len > cached && l2_len >= l1_len {
+                let Qwen4Runtime { engine, drafter, .. } = &mut *rt;
+                if let Ok(mut view) = engine.state_view(drafter.as_ref()) {
+                    if let Some((tokens, hit)) = cache.restore_from_l2(&mut view, &prompt, cache_use)? {
+                        engine.adopt_restored(tokens)?;
+                        cached = hit;
+                        ssd_restored = true;
+                    }
+                }
+            } else if let Some((idx, _)) = l1.filter(|&(_, n)| n > cached) {
+                let Qwen4Runtime { engine, drafter, .. } = &mut *rt;
+                if let Ok(mut view) = engine.state_view(drafter.as_ref()) {
+                    let (tokens, hit) = cache.restore(idx, &mut view)?;
+                    if let Ok(copy) = Qwen4Snapshot::capture_from_device(&view, &tokens, cache.metadata(), None) {
+                        let _ = cache.put(copy);
+                    }
+                    engine.adopt_restored(tokens)?;
+                    cached = hit;
                 }
             }
         }
-        let live_reuse = rt.engine.prefix_reuse_len(&prompt);
-        cached = cached.max(live_reuse);
-        // The engine holds exactly one live conversation. A request that does not extend
-        // it starts fresh; otherwise repeated turns would walk past max_seq_len.
-        if live_reuse == 0 {
+        if cached == 0 {
             rt.engine.reset_caches()?;
         }
-        let reuse = cached.min(prompt.len().saturating_sub(1));
+        let reuse = rt.engine.prefix_reuse_len(&prompt);
+        cached = reuse;
         let prefix = &prompt[..reuse];
 
         let mut stats = GenerateStats {
@@ -878,58 +891,113 @@ impl InferenceBackend for Qwen4ServeBackend {
         let gen = {
             let Qwen4Runtime { engine, drafter, .. } = &mut *rt;
             if let Some(draft) = drafter.as_mut() {
-            let mut lookup = SuffixLookup::new(prefix);
-            let mut collect = |ids: &[u32]| {
-                out_ids.extend_from_slice(ids);
-                if !first.is_some() {
-                    first = Some(Instant::now());
-                }
-                if let Ok(text) = self.text.decode(ids) {
-                    for ev in parser.push(&text) {
-                        emit_server_event(ev, on_event, &mut stats, &t_request);
+                let mut lookup = SuffixLookup::new(prefix);
+                let mut collect = |ids: &[u32]| {
+                    out_ids.extend_from_slice(ids);
+                    if first.is_none() {
+                        first = Some(Instant::now());
                     }
+                    if let Ok(text) = self.text.decode(ids) {
+                        for ev in parser.push(&text) {
+                            emit_server_event(ev, on_event, &mut stats, &t_request);
+                        }
+                    }
+                    true
+                };
+                if let (Some(schema), Some(vocab)) = (schema.as_ref(), vocabulary.as_ref()) {
+                    let mut sampler = StructuredSampler::for_qwen4(schema, vocab, effort, sampling.seed)?;
+                    let out = generate_dflash2_structured_stream(
+                        engine, draft, &prompt, spec_opts, &sampling, &mut sampler,
+                        &mut |event| {
+                            let text = match event {
+                                StructuredEvent::Reasoning(t) => Qwen4StreamEvent::Reasoning(t),
+                                StructuredEvent::Content(t) => Qwen4StreamEvent::Content(t),
+                                StructuredEvent::End => {
+                                    stats.finish_reason = "stop".into();
+                                    return false;
+                                }
+                                StructuredEvent::Boundary => return true,
+                            };
+                            emit_server_event(text, on_event, &mut stats, &t_request);
+                            true
+                        },
+                    )?;
+                    out_ids.extend_from_slice(&out.generation.token_ids);
+                    stats.accept_rate_pct = Some(out.accepted as f64 / out.examined.max(1) as f64 * 100.0);
+                    stats.mean_k = Some(out.generation.token_ids.len() as f64 / out.steps.max(1) as f64);
+                    out.generation
+                } else {
+                    let out = if sampling.is_greedy() {
+                        generate_dflash2_stream(
+                            engine, draft, &prompt, spec_opts, Some(&mut lookup), &mut collect,
+                        )?
+                    } else {
+                        generate_dflash2_sampled_stream(
+                            engine, draft, &prompt, spec_opts, &sampling, &mut collect,
+                        )?
+                    };
+                    if out.generation.token_ids.last().is_some_and(|t| engine.eos_token_ids().contains(t)) {
+                        stats.finish_reason = "stop".into();
+                    }
+                    stats.accept_rate_pct = Some(out.accepted as f64 / out.examined.max(1) as f64 * 100.0);
+                    stats.mean_k = Some(out.generation.token_ids.len() as f64 / out.steps.max(1) as f64);
+                    out.generation
                 }
-                true
-            };
-            if let (Some(schema), Some(vocab)) = (schema.as_ref(), vocabulary.as_ref()) {
+            } else if let (Some(schema), Some(vocab)) = (schema.as_ref(), vocabulary.as_ref()) {
                 let mut sampler = StructuredSampler::for_qwen4(schema, vocab, effort, sampling.seed)?;
-                let out = generate_dflash2_structured_stream(
-                    engine, draft, &prompt, spec_opts, &sampling, &mut sampler,
-                    &mut |event| {
-                        let text = match event {
-                            StructuredEvent::Reasoning(t) => Qwen4StreamEvent::Reasoning(t),
-                            StructuredEvent::Content(t) => Qwen4StreamEvent::Content(t),
-                            StructuredEvent::End => {
-                                stats.finish_reason = "stop".into();
-                                return false;
-                            }
-                            StructuredEvent::Boundary => return true,
-                        };
-                        emit_server_event(text, on_event, &mut stats, &t_request);
-                        true
-                    },
-                )?;
-                stats.accept_rate_pct = Some(out.accepted as f64 / out.examined.max(1) as f64 * 100.0);
-                stats.mean_k = Some(out.generation.token_ids.len() as f64 / out.steps.max(1) as f64);
-                out.generation
+                let t_pre = Instant::now();
+                let _ = engine.prefill(&prompt[reuse..])?;
+                let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+                let t_dec = Instant::now();
+                let mut tokens = Vec::new();
+                for step in 0..max_new {
+                    let token = sampler.next(engine.logits(), engine.vocab_size(), &sampling)?;
+                    tokens.push(token);
+                    out_ids.push(token);
+                    match sampler.accept(token)? {
+                        StructuredEvent::Reasoning(t) => {
+                            emit_server_event(Qwen4StreamEvent::Reasoning(t), on_event, &mut stats, &t_request);
+                        }
+                        StructuredEvent::Content(t) => {
+                            emit_server_event(Qwen4StreamEvent::Content(t), on_event, &mut stats, &t_request);
+                        }
+                        StructuredEvent::End => {
+                            stats.finish_reason = "stop".into();
+                            break;
+                        }
+                        StructuredEvent::Boundary => {}
+                    }
+                    if step + 1 >= max_new || engine.pos() + 1 > engine.max_seq_len() {
+                        break;
+                    }
+                    engine.decode_step(token)?;
+                }
+                let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+                let decode_tok_s = if tokens.len() > 1 && decode_ms > 0.0 {
+                    (tokens.len() - 1) as f64 / (decode_ms / 1000.0)
+                } else {
+                    0.0
+                };
+                GenOutput { token_ids: tokens, prefill_ms, decode_ms, decode_tok_s }
             } else {
-                let out = generate_dflash2_stream(
-                    engine, draft, &prompt, spec_opts, Some(&mut lookup), &mut collect,
-                )?;
-                stats.accept_rate_pct = Some(out.accepted as f64 / out.examined.max(1) as f64 * 100.0);
-                stats.mean_k = Some(out.generation.token_ids.len() as f64 / out.steps.max(1) as f64);
-                out.generation
-            }
-            } else {
-                generate_stream(engine, &prompt, max_new, &sampling, &mut |ids| {
+                let eos_ids = engine.eos_token_ids().to_vec();
+                let g = generate_stream(engine, &prompt[reuse..], max_new, &sampling, &mut |ids| {
+                    out_ids.extend_from_slice(ids);
                     collect_events(
                         ids, &self.text, &mut parser, on_event, &mut stats, &t_request, &mut first,
                     );
-                    true
-                })?
+                    !ids.iter().any(|id| eos_ids.contains(id))
+                })?;
+                if g.token_ids.last().is_some_and(|t| eos_ids.contains(t)) {
+                    stats.finish_reason = "stop".into();
+                }
+                g
             }
         };
         for ev in parser.finish() {
+            if matches!(ev, Qwen4StreamEvent::ToolCall { .. }) {
+                stats.finish_reason = "tool_calls".into();
+            }
             emit_server_event(ev, on_event, &mut stats, &t_request);
         }
         stats.completion_tokens = gen.token_ids.len();
@@ -937,21 +1005,87 @@ impl InferenceBackend for Qwen4ServeBackend {
         stats.prefix_cache_hit = Some(cached > 0);
         stats.ssd_spilled = false;
 
-        // Record the (token-level) history in L1 and, when configured, spill to `.bssd`.
-        {
-            let meta = cache_metadata(&rt)?;
-            let mut view = dummy_view(rt.cfg.vocab_size, self.logits_dev.lock().unwrap().as_device_ptr());
-            let mut history = prompt.clone();
-            history.extend_from_slice(&out_ids);
-            view.pos = history.len();
-            if let Ok(snap) = Qwen4Snapshot::capture_from_device(&view, &history, &meta, None) {
+        // Capture the full 6-component committed GPU device state into L1 and `.bssd` L2.
+        if let Ok(meta) = cache_metadata(&rt) {
+            if let Ok(snap) = rt.engine.capture_snapshot(rt.drafter.as_ref(), meta) {
                 let mut cache = self.cache.lock().unwrap();
-                if cache.put(snap).is_ok() && cache.ssd_tier().is_some() {
-                    stats.ssd_spilled = cache.spill_to_l2(&view, &history, view.pos).unwrap_or(false);
+                let want_l2 = cache.ssd_tier().is_some();
+                let _ = cache.put(snap);
+                if want_l2 {
+                    if let Ok(view) = rt.engine.state_view(rt.drafter.as_ref()) {
+                        let committed = rt.engine.tokens();
+                        stats.ssd_spilled = cache
+                            .spill_to_l2(&view, committed, committed.len())
+                            .unwrap_or(false);
+                    }
                 }
             }
         }
         Ok(stats)
+    }
+}
+
+impl InferenceBackend for Qwen4ServeBackend {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn worker_start(&mut self) {
+        let _ = bare_runtime::affinity::pin_current_thread_to_p_cores();
+    }
+
+    fn multimodal_rejection(&self) -> Option<&'static str> {
+        Some(MULTIMODAL_REJECT_MESSAGE)
+    }
+
+    fn uses_ordered_chat(&self) -> bool {
+        true
+    }
+
+    fn count_wire_tokens(
+        &mut self,
+        params: &GenerateParams,
+        wire: Option<&WireChat>,
+    ) -> Result<usize, String> {
+        if params.is_chat {
+            if let Qwen4Text::Real(tokenizer) = &self.text {
+                let (messages, tools) = parse_wire_messages_and_tools(params, wire)?;
+                Ok(Qwen4ChatEncoder::new(tokenizer)
+                    .render_tokens(&messages, tools.as_deref(), ChatOptions::default())?
+                    .len())
+            } else {
+                Ok(params.prompt.len())
+            }
+        } else {
+            Ok(self.text.encode(&params.prompt)?.len())
+        }
+    }
+
+    fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {
+        self.count_wire_tokens(params, None)
+    }
+
+    fn validate_response_format(format: &ResponseFormat) -> Result<(), String> {
+        match format {
+            ResponseFormat::Text | ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_) => Ok(()),
+        }
+    }
+
+    fn generate_wire_stream(
+        &mut self,
+        params: &GenerateParams,
+        wire: Option<&WireChat>,
+        on_event: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<GenerateStats, String> {
+        self.run_wire_stream(params, wire, on_event)
+    }
+
+    fn generate_stream(
+        &mut self,
+        params: &GenerateParams,
+        on_event: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<GenerateStats, String> {
+        self.run_wire_stream(params, None, on_event)
     }
 }
 

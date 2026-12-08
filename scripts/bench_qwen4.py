@@ -96,14 +96,23 @@ def bench(bare: str, model: str, *, tokens: int, spec: bool, fp8: bool, extra: l
     return data
 
 
-def post_chat(url: str, prompt: str, model: str, max_tokens: int = 128) -> str:
-    body = json.dumps({
+def post_chat(
+    url: str,
+    messages: list[dict],
+    model: str,
+    max_tokens: int = 128,
+    reasoning_effort: str | None = None,
+) -> tuple[str, dict]:
+    req_obj: dict = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": messages,
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": False,
-    }).encode()
+    }
+    if reasoning_effort:
+        req_obj["reasoning_effort"] = reasoning_effort
+    body = json.dumps(req_obj).encode()
     req = urllib.request.Request(
         url.rstrip("/") + "/v1/chat/completions",
         data=body,
@@ -111,7 +120,12 @@ def post_chat(url: str, prompt: str, model: str, max_tokens: int = 128) -> str:
     )
     with urllib.request.urlopen(req, timeout=600) as response:
         payload = json.loads(response.read())
-    return payload["choices"][0]["message"].get("content") or ""
+    msg = payload["choices"][0]["message"]
+    reasoning = msg.get("reasoning_content") or ""
+    content = msg.get("content") or ""
+    tools = json.dumps(msg.get("tool_calls") or [], separators=(",", ":"))
+    combined = f"R:{reasoning}|C:{content}|T:{tools}"
+    return combined, payload.get("usage") or {}
 
 
 def smoke_synth(args: argparse.Namespace) -> dict:
@@ -182,32 +196,70 @@ def http_bench(args: argparse.Namespace) -> dict:
         log("--url is required for HTTP mode")
         return {"rows": [], "gates": {}}
     rows = []
-    hashes = []
-    for i, item in enumerate(CATEGORIES):
+    first_reply = ""
+    for item in CATEGORIES:
         name, prompt, *effort = item
+        eff = effort[0] if effort else None
         t0 = time.monotonic()
         try:
-            text = post_chat(args.url, prompt, args.model or "qwen4-35b-a3b")
+            text, usage = post_chat(
+                args.url,
+                [{"role": "user", "content": prompt}],
+                args.model or "qwen4-35b-a3b",
+                max_tokens=args.tokens,
+                reasoning_effort=eff,
+            )
         except (urllib.error.URLError, KeyError, ValueError) as exc:
             log(f"SKIP {name}: {exc}")
             continue
+        if not first_reply:
+            first_reply = text
         elapsed = time.monotonic() - t0
         digest = hash_text(text)
-        hashes.append(digest)
-        rows.append({"workload": name, "ttft_ms": None, "decode_tok_s": None,
-                     "elapsed_s": round(elapsed, 3), "output_hash": digest})
-    # Warm .bssd restore: repeat the first prompt with identical messages.
-    name, prompt = CATEGORIES[0][0], CATEGORIES[0][1]
-    t0 = time.monotonic()
+        rows.append({
+            "workload": name,
+            "ttft_ms": usage.get("ttft_ms"),
+            "decode_tok_s": usage.get("decode_tok_s"),
+            "mean_k": usage.get("mean_k"),
+            "elapsed_s": round(elapsed, 3),
+            "output_hash": digest,
+        })
+    # Multi-turn warm .bssd restore: turn 1 populates cache, turn 2 extends turn 1,
+    # then a second turn-2 request after another prompt evicts live state so `.bssd` / L1
+    # prefix restore is exercised and must produce the exact same hash.
+    gates = {}
     try:
-        warm = post_chat(args.url, prompt, args.model or "qwen4-35b-a3b")
-        warm_hash = hash_text(warm)
-        rows.append({"workload": "Multi-Turn .bssd Prefix-Cache Hit (warm)",
-                     "elapsed_s": round(time.monotonic() - t0, 3), "output_hash": warm_hash})
-        gates = {"bssd_warm_equals_cold": hashes[0] == warm_hash} if hashes else {}
+        base_msgs = [
+            {"role": "user", "content": CATEGORIES[0][1]},
+            {"role": "assistant", "content": "fn parse_line(s: &str) {}"},
+            {"role": "user", "content": "Now add error handling."},
+        ]
+        cold_turn, _ = post_chat(
+            args.url, base_msgs, args.model or "qwen4-35b-a3b",
+            max_tokens=args.tokens, reasoning_effort="off",
+        )
+        # Interleave an unrelated request to force prefix restore on the follow-up.
+        _ = post_chat(
+            args.url, [{"role": "user", "content": CATEGORIES[3][1]}],
+            args.model or "qwen4-35b-a3b", max_tokens=4, reasoning_effort="off",
+        )
+        t0 = time.monotonic()
+        warm_turn, warm_usage = post_chat(
+            args.url, base_msgs, args.model or "qwen4-35b-a3b",
+            max_tokens=args.tokens, reasoning_effort="off",
+        )
+        cold_hash = hash_text(cold_turn)
+        warm_hash = hash_text(warm_turn)
+        rows.append({
+            "workload": "Multi-Turn .bssd Prefix-Cache Hit (warm)",
+            "ttft_ms": warm_usage.get("ttft_ms"),
+            "decode_tok_s": warm_usage.get("decode_tok_s"),
+            "elapsed_s": round(time.monotonic() - t0, 3),
+            "output_hash": warm_hash,
+        })
+        gates["bssd_warm_equals_cold"] = (cold_hash == warm_hash) and (cold_turn != "R:|C:|T:[]")
     except (urllib.error.URLError, KeyError, ValueError) as exc:
         log(f"SKIP warm gate: {exc}")
-        gates = {}
     return {"rows": rows, "gates": gates}
 
 

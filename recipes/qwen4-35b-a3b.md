@@ -182,11 +182,9 @@ format captures six components: tokens/position/logits, 30 DeltaNet conv+SSM
 states, 10 QSA KV + indexer block keys **and the 0–3 token raw tail**, PLE n-gram
 history + dilated conv, the DFlash2 ring KV, and fingerprint/`fp8_dense`/
 `w4a4_experts`/tap metadata. Mismatched fingerprints, dense mode, tap ids or tap
-mode are rejected on restore. GPU round-trip tests cover `pos % 4 ∈ {0,1,2,3}`,
-L1 eviction → `.bssd` spill → cold restore bit-identity. (Promoting the backend's
-token-level reuse into a full six-component device-state restore requires the
-engine to expose a `Qwen4DeviceStateView`; until then the engine owns those
-buffers privately.)
+mode are rejected on restore. GPU round-trip tests cover `pos % 4 ∈ {0,1,2,3}`, L1 eviction → `.bssd` spill →
+cold restore bit-identity, and `Qwen4ServeBackend` restores/spills all six
+device-state components directly through `Qwen4Engine::state_view`.
 
 ## 8. Checkpoint compatibility
 
