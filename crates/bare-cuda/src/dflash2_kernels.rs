@@ -7,6 +7,12 @@ pub const DFLASH2_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dflas
 pub struct Dflash2Kernels {
     _module: CudaModule,
     dyn_conv: *mut c_void,
+    gather_shortlist: *mut c_void,
+    remap_shortlist: *mut c_void,
+    reference_rms: *mut c_void,
+    reference_rope: *mut c_void,
+    reference_swiglu: *mut c_void,
+    round_head: *mut c_void,
     topk16_stage1: *mut c_void,
     topk16_stage2: *mut c_void,
     select_step: *mut c_void,
@@ -68,6 +74,12 @@ impl Dflash2Kernels {
         let get = |name: &str| module.function(name).map(|f| f.raw());
         Ok(Self {
             dyn_conv: get("dflash2_dyn_conv_bf16")?,
+            gather_shortlist: get("dflash2_gather_shortlist_rows")?,
+            remap_shortlist: get("dflash2_remap_shortlist_topk")?,
+            reference_rms: get("dflash2_reference_rms")?,
+            reference_rope: get("dflash2_reference_rope")?,
+            reference_swiglu: get("dflash2_reference_swiglu")?,
+            round_head: get("dflash2_round_head")?,
             topk16_stage1: get("dflash2_topk16_stage1_f32")?,
             topk16_stage2: get("dflash2_topk16_stage2_f32")?,
             select_step: get("dflash2_select_step_f32")?,
@@ -89,6 +101,75 @@ impl Dflash2Kernels {
             ],
             _module: module,
         })
+    }
+
+    pub fn gather_shortlist_rows(
+        &self,
+        stream: &CudaStream,
+        mut destination: u64,
+        mut source: u64,
+        mut ids: u64,
+        mut count: i32,
+        mut width_words: i32,
+    ) -> Result<(), CudaError> {
+        let blocks = (count as u32 * width_words as u32).div_ceil(256);
+        let mut params = [
+            &mut destination as *mut _ as *mut c_void,
+            &mut source as *mut _ as *mut c_void,
+            &mut ids as *mut _ as *mut c_void,
+            &mut count as *mut _ as *mut c_void,
+            &mut width_words as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.gather_shortlist, (blocks, 1, 1), (256, 1, 1), stream, &mut params)
+    }
+
+    pub fn remap_shortlist_topk(
+        &self,
+        stream: &CudaStream,
+        mut top_ids: u64,
+        mut ids: u64,
+        mut count: i32,
+        mut top_count: i32,
+    ) -> Result<(), CudaError> {
+        let mut params = [
+            &mut top_ids as *mut _ as *mut c_void,
+            &mut ids as *mut _ as *mut c_void,
+            &mut count as *mut _ as *mut c_void,
+            &mut top_count as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.remap_shortlist, (1, 1, 1), (128, 1, 1), stream, &mut params)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reference_rms(
+        &self, stream: &CudaStream, rows: u32, mut x: u64, mut weights: u64,
+        mut width: i32, mut eps: f32, mut output: u64,
+    ) -> Result<(), CudaError> {
+        let mut params = [
+            &mut x as *mut _ as *mut c_void, &mut weights as *mut _ as *mut c_void,
+            &mut output as *mut _ as *mut c_void, &mut width as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.reference_rms, (rows, 1, 1), (256, 1, 1), stream, &mut params)
+    }
+
+    pub fn reference_swiglu(
+        &self, stream: &CudaStream, mut gate: u64, mut up: u64, mut count: i32,
+    ) -> Result<(), CudaError> {
+        let mut params = [
+            &mut gate as *mut _ as *mut c_void, &mut up as *mut _ as *mut c_void,
+            &mut count as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.reference_swiglu, ((count as u32).div_ceil(256), 1, 1), (256, 1, 1), stream, &mut params)
+    }
+
+    pub fn round_head_logits(
+        &self, stream: &CudaStream, mut logits: u64, mut count: i32,
+    ) -> Result<(), CudaError> {
+        let mut params = [
+            &mut logits as *mut _ as *mut c_void, &mut count as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.round_head, ((count as u32).div_ceil(256), 1, 1), (256, 1, 1), stream, &mut params)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -284,6 +365,37 @@ impl Dflash2Kernels {
         ];
         launch_raw(
             self.rope_neox_posptr,
+            (total.div_ceil(256), 1, 1),
+            (256, 1, 1),
+            stream,
+            &mut p,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reference_rope(
+        &self,
+        stream: &CudaStream,
+        mut x: u64,
+        position: (u64, i32),
+        mut m_tokens: i32,
+        mut n_heads: i32,
+        mut head_dim: i32,
+        mut rope_theta: f32,
+    ) -> Result<(), CudaError> {
+        let (mut pos_ptr, mut fixed) = position;
+        let total = (m_tokens * n_heads * (head_dim / 2)) as u32;
+        let mut p = [
+            &mut x as *mut _ as *mut c_void,
+            &mut pos_ptr as *mut _ as *mut c_void,
+            &mut m_tokens as *mut _ as *mut c_void,
+            &mut n_heads as *mut _ as *mut c_void,
+            &mut head_dim as *mut _ as *mut c_void,
+            &mut rope_theta as *mut _ as *mut c_void,
+            &mut fixed as *mut _ as *mut c_void,
+        ];
+        launch_raw(
+            self.reference_rope,
             (total.div_ceil(256), 1, 1),
             (256, 1, 1),
             stream,
