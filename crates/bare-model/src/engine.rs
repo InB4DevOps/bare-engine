@@ -4960,4 +4960,205 @@ mod native_moe_tests {
             worst_cos[0], worst_cos[1], top1_ok[0], top1_ok[1]
         );
     }
+
+    /// `--fp8-dense` end to end on Inkling-2-Mini (+ DFlash2), `max_seq_len` 8192: fast
+    /// (BF16-MMA) prefill vs `--exact-prefill` last-token logits at several prefix lengths,
+    /// timed 2K-token prefill, 128-token M = 1 greedy decode on the FP8-dense GEMV path, and
+    /// DFlash2 speculative greedy that must reproduce the plain greedy token ids exactly.
+    /// `cargo test --release -p bare-model --lib fp8_dense_e2e -- --ignored --nocapture`
+    /// Prompt: `BARE_FP8_E2E_PROMPT` (file), else this source file.
+    #[test]
+    #[ignore = "needs GPU + Inkling-2-Mini + DFlash2 weights"]
+    fn fp8_dense_e2e() {
+        let Some(dir) = model_dir() else {
+            eprintln!("skipping: no model directory");
+            return;
+        };
+        let home = std::env::var("HOME").unwrap();
+        let d2_snaps = PathBuf::from(home)
+            .join(".cache/huggingface/hub/models--incoai--Inkling-2-Mini-DFlash2/snapshots");
+        let d2_dir = std::fs::read_dir(d2_snaps).ok().and_then(|r| {
+            r.flatten()
+                .map(|e| e.path())
+                .find(|p| p.join("model.safetensors").exists())
+        });
+        let cfg = InklingModelConfig::from_file(dir.join("config.json")).unwrap();
+        let quant = QuantConfig::from_file(dir.join("hf_quant_config.json")).unwrap();
+        let st = SafetensorsArchive::open(dir.join("model-00001-of-00001.safetensors")).unwrap();
+        let tw = InklingTextWeights::bind(&st, &cfg, &quant, ShardConfig::default()).unwrap();
+        let tok = BareTokenizer::from_dir(&dir).unwrap();
+        let guard = MemoryGuard::new(MemoryGuardConfig::default());
+        let dev = CudaDevice::get(0).unwrap();
+        let ctx = CudaContext::primary(&dev).unwrap();
+        let max_seq = 8192;
+        let mut eng = InklingEngine::new(
+            ctx,
+            &st,
+            &tw,
+            cfg.clone(),
+            &guard,
+            Arc::new(NoopCommunicator),
+            max_seq,
+        )
+        .unwrap();
+        eng.enable_fp8_dense(&guard).unwrap();
+
+        let text = match std::env::var("BARE_FP8_E2E_PROMPT") {
+            Ok(p) => std::fs::read_to_string(p).unwrap(),
+            Err(_) => include_str!("engine.rs").to_string(),
+        };
+        let ids_full = tok.encode(&text, false).unwrap();
+        let n_prompt = 2048.min(ids_full.len());
+        let ids = &ids_full[..n_prompt];
+
+        let prefill = |e: &mut InklingEngine, ids: &[u32]| {
+            e.reset_caches().unwrap();
+            let t0 = std::time::Instant::now();
+            let t = e.prefill_chunked(ids, &[], |_, _, _, _| Ok(())).unwrap();
+            (
+                t,
+                t0.elapsed().as_secs_f64() * 1e3,
+                e.prefill_logits().to_vec(),
+            )
+        };
+        let (mut worst, mut ref_worst) = (1f64, 1f64);
+        let mut lens: Vec<usize> = [17usize, 64, 333, 1024]
+            .into_iter()
+            .filter(|&l| l < n_prompt)
+            .collect();
+        lens.push(n_prompt);
+        for len in lens {
+            eng.set_exact_prefill(true);
+            let (_, _, exact) = prefill(&mut eng, &ids[..len]);
+            eng.set_exact_prefill(false);
+            let (_, _, fast) = prefill(&mut eng, &ids[..len]);
+            let c = cosine(&fast, &exact);
+            worst = worst.min(c);
+            // Cross-build comparison of the fast prefill logits:
+            // `BARE_FP8_E2E_DUMP=<dir>` writes, `BARE_FP8_E2E_REF=<dir>` compares.
+            if let Ok(d) = std::env::var("BARE_FP8_E2E_DUMP") {
+                let bytes: Vec<u8> = fast.iter().flat_map(|v| v.to_le_bytes()).collect();
+                std::fs::write(PathBuf::from(d).join(format!("logits_{len}.f32")), bytes).unwrap();
+            }
+            if let Ok(d) = std::env::var("BARE_FP8_E2E_REF") {
+                let raw =
+                    std::fs::read(PathBuf::from(d).join(format!("logits_{len}.f32"))).unwrap();
+                let reference: Vec<f32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect();
+                let c_ref = cosine(&fast, &reference);
+                println!(
+                    "E2E prefill len={len}: logits cosine vs reference build={c_ref:.6} top1 {}/{}",
+                    argmax(&fast),
+                    argmax(&reference)
+                );
+                ref_worst = ref_worst.min(c_ref);
+            }
+            println!(
+                "E2E prefill len={len}: logits cosine fast/exact={c:.6} top1 {}/{}",
+                argmax(&fast),
+                argmax(&exact)
+            );
+        }
+
+        // Timed 2K prefill (default fast path), best of 3 after a warm-up.
+        eng.set_exact_prefill(false);
+        prefill(&mut eng, ids);
+        let best = (0..3)
+            .map(|_| prefill(&mut eng, ids).1)
+            .fold(f64::MAX, f64::min);
+        println!(
+            "E2E prefill {n_prompt} tokens: {best:.1} ms ({:.0} tok/s)",
+            n_prompt as f64 / best * 1e3
+        );
+
+        // 128-token greedy decode (M = 1 verify forwards, the FP8-dense decode path).
+        let n_gen = 128usize;
+        let eos = eng.config().eos_token_id;
+        let (first, _, _) = prefill(&mut eng, ids);
+        let mut greedy = vec![first];
+        let t0 = std::time::Instant::now();
+        while greedy.len() < n_gen && *greedy.last().unwrap() != eos {
+            let (am, _) = eng.verify_block_argmax(&[*greedy.last().unwrap()]).unwrap();
+            eng.commit_verified(1).unwrap();
+            greedy.push(am[0]);
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        println!(
+            "E2E decode {} tokens: {:.2} tok/s",
+            greedy.len() - 1,
+            (greedy.len() - 1) as f64 / dt
+        );
+        if let Ok(d) = std::env::var("BARE_FP8_E2E_DUMP") {
+            let bytes: Vec<u8> = greedy.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(PathBuf::from(d).join("greedy.u32"), bytes).unwrap();
+        }
+        if let Ok(d) = std::env::var("BARE_FP8_E2E_REF") {
+            let raw = std::fs::read(PathBuf::from(d).join("greedy.u32")).unwrap();
+            let reference: Vec<u32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b))
+                .collect();
+            let same = greedy
+                .iter()
+                .zip(&reference)
+                .take_while(|(a, b)| a == b)
+                .count();
+            println!(
+                "E2E greedy matches reference build for {same}/{} tokens",
+                greedy.len()
+            );
+            println!(
+                "E2E greedy text: {:?}",
+                tok.decode(&greedy, false).unwrap_or_default()
+            );
+            println!(
+                "E2E reference text: {:?}",
+                tok.decode(&reference, false).unwrap_or_default()
+            );
+        }
+
+        if let Some(d2_dir) = d2_dir {
+            let d2 = crate::DFlash2Engine::load(&d2_dir, &eng, &guard, max_seq).unwrap();
+            let mut drafter = crate::SpecDrafter::Dflash2(Box::new(d2));
+            for _ in 0..2 {
+                eng.reset_caches().unwrap();
+                let out = crate::generate_speculative_multimodal_stream(
+                    &mut eng,
+                    &mut drafter,
+                    ids,
+                    &[],
+                    n_gen,
+                    crate::DRAFT_STEPS_AUTO,
+                    &mut |_| true,
+                )
+                .unwrap();
+                println!(
+                    "E2E DFlash2 speculative: {:.2} tok/s, tokens/step {:.2}, identical to greedy: {}",
+                    out.decode_tok_s,
+                    out.mean_accept_len,
+                    out.token_ids == greedy
+                );
+                assert_eq!(
+                    out.token_ids, greedy,
+                    "speculative greedy diverged from plain greedy"
+                );
+            }
+        } else {
+            eprintln!("DFlash2 checkpoint not found: speculative parity skipped");
+        }
+        // Reported, not asserted: how far the fast prefill (MMA attention / MoE / dense) sits
+        // from --exact-prefill is prompt dependent (0.93 .. 0.999 on GB10).
+        println!("E2E worst prefill logits cosine fast/exact = {worst:.6}");
+        // Against a reference build's dump the prefill must be unchanged up to f32 rounding.
+        assert!(
+            ref_worst >= 0.9999,
+            "prefill logits moved vs reference build: {ref_worst}"
+        );
+    }
 }
