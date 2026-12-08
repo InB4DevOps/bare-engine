@@ -49,7 +49,8 @@ pub const PLE_CONV_STATE: usize = 9;
 /// Max rows of the register-resident recurrent DeltaNet step.
 pub const DN_MAX_VERIFY_ROWS: usize = 8;
 /// Dynamic shared memory of `qwen4_deltanet_prefill_chunk64` (must match qwen4.cu).
-const DNP_SMEM: u32 = 2 * 64 * 136 * 2 + 6 * 64 * 4 + 2 * 64 * 65 * 4 + 128 * 33 * 4 + 64 * 33 * 4;
+const DNP_SMEM: u32 =
+    2 * 64 * 136 * 2 + 6 * 64 * 4 + 2 * 64 * 65 * 4 + 2 * 32 * 136 * 2 + 64 * 33 * 4;
 const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
 extern "C" {
@@ -198,12 +199,32 @@ pub struct SharedExpert {
     pub down: u64,
     pub gate_logit: u64,
     pub inter: i32,
+    /// `[I]`, `[I]`, `[H]` f32 row scales when `gate` / `up` / `down` are rowwise E4M3
+    /// (`--fp8-dense`); 0 = BF16. `gate_logit` is always BF16.
+    pub gate_scale: u64,
+    pub up_scale: u64,
+    pub down_scale: u64,
+}
+
+/// Dense `[N, K]` weight: BF16 (`scale == 0`) or rowwise E4M3 with `[N]` f32 scales.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dense {
+    pub w: u64,
+    pub scale: u64,
+}
+
+impl Dense {
+    pub fn bf16(w: u64) -> Self {
+        Self { w, scale: 0 }
+    }
 }
 
 /// Scratch of the MoE block for `M` rows.
 #[derive(Clone, Copy, Debug)]
 pub struct MoeScratch {
-    /// `[M * topk, I]` BF16, `[M * topk, H]` BF16.
+    /// `[M * topk, I]` BF16 (W4A16), or in W4A4 mode the down-projection input already
+    /// quantized per pair row (stride `2 I` bytes: e2m1 `[I / 2]` then ue4m3 `[I / 16]`);
+    /// `[M * topk, H]` BF16.
     pub h: u64,
     pub y: u64,
     /// Shared expert `[M, I_shared]`, `[M, H]`, `[M]` BF16.
@@ -297,6 +318,14 @@ pub struct Qwen4Kernels {
     w2_w4a4: *mut c_void,
     shared_gate_up: *mut c_void,
     moe_combine: *mut c_void,
+    dense_gemv: *mut c_void,
+    dense_mma: *mut c_void,
+    shared_gate_up_fp8: *mut c_void,
+    silu_mul: *mut c_void,
+    tap_rows: *mut c_void,
+    argmax: *mut c_void,
+    accept: *mut c_void,
+    commit_finalize: *mut c_void,
 }
 
 // SAFETY: `Qwen4Kernels` holds its `CudaModule` (`Send + Sync`) plus `CUfunction` handles
@@ -342,6 +371,14 @@ impl Qwen4Kernels {
             w2_w4a4: get("qwen4_moe_w2_w4a4")?,
             shared_gate_up: get("qwen4_shared_gate_up_bf16")?,
             moe_combine: get("qwen4_moe_combine_bf16")?,
+            dense_gemv: get("qwen4_dense_gemv")?,
+            dense_mma: get("qwen4_dense_gemm_mma")?,
+            shared_gate_up_fp8: get("qwen4_shared_gate_up_fp8")?,
+            silu_mul: get("qwen4_silu_mul_bf16")?,
+            tap_rows: get("qwen4_tap_rows_bf16")?,
+            argmax: get("qwen4_argmax_rows")?,
+            accept: get("qwen4_accept_greedy")?,
+            commit_finalize: get("qwen4_commit_finalize")?,
             _module: module,
         };
         // SAFETY: `dn_prefill` is a live function handle of the module owned by `k`.
@@ -427,7 +464,14 @@ impl Qwen4Kernels {
             256,
             0,
             stream,
-            [Arg::P(ids), Arg::P(embed), Arg::P(x), Arg::I(m as i32), Arg::I(hidden as i32), Arg::I(HC as i32)],
+            [
+                Arg::P(ids),
+                Arg::P(embed),
+                Arg::P(x),
+                Arg::I(m as i32),
+                Arg::I(hidden as i32),
+                Arg::I(HC as i32),
+            ],
         )
     }
 
@@ -448,9 +492,10 @@ impl Qwen4Kernels {
         group: usize,
         eps: f32,
     ) -> Result<(), CudaError> {
-        ensure(group > 0 && width.is_multiple_of(group) && group.is_multiple_of(32), || {
-            format!("rmsnorm width {width} group {group}")
-        })?;
+        ensure(
+            group > 0 && width.is_multiple_of(group) && group.is_multiple_of(32),
+            || format!("rmsnorm width {width} group {group}"),
+        )?;
         self.launch(
             self.rms_grouped,
             ((width / group) as u32, m as u32, 1),
@@ -489,7 +534,15 @@ impl Qwen4Kernels {
             DN_HEAD_DIM as u32,
             0,
             stream,
-            [Arg::P(x), Arg::P(z), Arg::P(w), Arg::P(y), Arg::I(rows as i32), Arg::I(DN_HEAD_DIM as i32), Arg::F(eps)],
+            [
+                Arg::P(x),
+                Arg::P(z),
+                Arg::P(w),
+                Arg::P(y),
+                Arg::I(rows as i32),
+                Arg::I(DN_HEAD_DIM as i32),
+                Arg::F(eps),
+            ],
         )
     }
 
@@ -507,7 +560,9 @@ impl Qwen4Kernels {
         n: usize,
         k: usize,
     ) -> Result<(), CudaError> {
-        ensure(k.is_multiple_of(8) && ldx.is_multiple_of(8), || format!("gemv K {k} / ldx {ldx} must be multiples of 8"))?;
+        ensure(k.is_multiple_of(8) && ldx.is_multiple_of(8), || {
+            format!("gemv K {k} / ldx {ldx} must be multiples of 8")
+        })?;
         self.launch(
             self.gemv,
             (cdiv(n, 8), cdiv(m, 8), 1),
@@ -736,7 +791,14 @@ impl Qwen4Kernels {
             256,
             0,
             stream,
-            [Arg::P(hist), Arg::P(conv_state), Arg::P(ids), Arg::P(n_rows), Arg::I(n_host), Arg::P(d_n)],
+            [
+                Arg::P(hist),
+                Arg::P(conv_state),
+                Arg::P(ids),
+                Arg::P(n_rows),
+                Arg::I(n_host),
+                Arg::P(d_n),
+            ],
         )
     }
 
@@ -791,7 +853,13 @@ impl Qwen4Kernels {
             256,
             0,
             stream,
-            [Arg::P(state), Arg::P(input), Arg::I(DN_CONV_DIM as i32), Arg::I(n_host), Arg::P(d_n)],
+            [
+                Arg::P(state),
+                Arg::P(input),
+                Arg::I(DN_CONV_DIM as i32),
+                Arg::I(n_host),
+                Arg::P(d_n),
+            ],
         )
     }
 
@@ -806,7 +874,9 @@ impl Qwen4Kernels {
         write_state: bool,
         rows: Rows,
     ) -> Result<(), CudaError> {
-        ensure((1..=DN_MAX_VERIFY_ROWS).contains(&m), || format!("deltanet recurrent M {m} not in 1..=8"))?;
+        ensure((1..=DN_MAX_VERIFY_ROWS).contains(&m), || {
+            format!("deltanet recurrent M {m} not in 1..=8")
+        })?;
         let (n_host, d_n) = rows.split();
         self.launch(
             self.dn_recurrent,
@@ -879,7 +949,11 @@ impl Qwen4Kernels {
     ) -> Result<(), CudaError> {
         self.launch(
             self.dn_prefill,
-            (DN_V_HEADS as u32, (DN_HEAD_DIM / 32) as u32, if m == 0 { 0 } else { 1 }),
+            (
+                DN_V_HEADS as u32,
+                (DN_HEAD_DIM / 32) as u32,
+                if m == 0 { 0 } else { 1 },
+            ),
             256,
             DNP_SMEM,
             stream,
@@ -1057,7 +1131,14 @@ impl Qwen4Kernels {
             IDX_HEAD_DIM as u32,
             0,
             stream,
-            [Arg::P(src), Arg::P(dst), Arg::I(base), Arg::P(d_pos), Arg::I(n_host), Arg::P(d_n)],
+            [
+                Arg::P(src),
+                Arg::P(dst),
+                Arg::I(base),
+                Arg::P(d_pos),
+                Arg::I(n_host),
+                Arg::P(d_n),
+            ],
         )
     }
 
@@ -1110,7 +1191,14 @@ impl Qwen4Kernels {
             QSA_HEAD_DIM as u32,
             0,
             stream,
-            [Arg::P(o_part), Arg::P(ml_part), Arg::P(qg), Arg::P(out), Arg::I(m as i32), Arg::I(splits as i32)],
+            [
+                Arg::P(o_part),
+                Arg::P(ml_part),
+                Arg::P(qg),
+                Arg::P(out),
+                Arg::I(m as i32),
+                Arg::I(splits as i32),
+            ],
         )
     }
 
@@ -1130,11 +1218,22 @@ impl Qwen4Kernels {
         routing: &MoeRouting,
         probs: u64,
     ) -> Result<(), CudaError> {
-        ensure(n_experts <= 512 && (1..=8).contains(&topk) && topk <= n_experts, || {
-            format!("router E {n_experts} topk {topk}")
-        })?;
+        ensure(
+            n_experts <= 512 && (1..=8).contains(&topk) && topk <= n_experts,
+            || format!("router E {n_experts} topk {topk}"),
+        )?;
         if routing.logits != 0 {
-            self.gemv_bf16(stream, x, HIDDEN, router_w, routing.logits, n_experts, m, n_experts, HIDDEN)?;
+            self.gemv_bf16(
+                stream,
+                x,
+                HIDDEN,
+                router_w,
+                routing.logits,
+                n_experts,
+                m,
+                n_experts,
+                HIDDEN,
+            )?;
         }
         self.launch(
             self.router,
@@ -1198,10 +1297,38 @@ impl Qwen4Kernels {
         m: usize,
         topk: usize,
     ) -> Result<(), CudaError> {
+        self.moe_stage(stream, mode, x, experts, routing, scratch, m, topk, 1)?;
+        self.moe_stage(stream, mode, x, experts, routing, scratch, m, topk, 2)
+    }
+
+    /// One routed-expert stage: 1 = gate / up + silu-mul (`h`), 2 = down (`y`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_stage(
+        &self,
+        stream: &CudaStream,
+        mode: MoeMode,
+        x: u64,
+        experts: &NvFp4Experts,
+        routing: &MoeRouting,
+        scratch: &MoeScratch,
+        m: usize,
+        topk: usize,
+        stage: u8,
+    ) -> Result<(), CudaError> {
         let (hd, it) = (experts.hidden as usize, experts.inter as usize);
         let max_active = (m * topk).min(experts.n_experts as usize) as u32;
-        let w13 = Arg::W([experts.w13_packed, experts.w13_scale, experts.w13_scale2, experts.w13_input_scale]);
-        let w2 = Arg::W([experts.w2_packed, experts.w2_scale, experts.w2_scale2, experts.w2_input_scale]);
+        let w13 = Arg::W([
+            experts.w13_packed,
+            experts.w13_scale,
+            experts.w13_scale2,
+            experts.w13_input_scale,
+        ]);
+        let w2 = Arg::W([
+            experts.w2_packed,
+            experts.w2_scale,
+            experts.w2_scale2,
+            experts.w2_input_scale,
+        ]);
         let route = [
             Arg::P(routing.expert_start),
             Arg::P(routing.pair_list),
@@ -1210,26 +1337,30 @@ impl Qwen4Kernels {
         ];
         match mode {
             MoeMode::W4A16 => {
-                ensure(hd.is_multiple_of(64) && it == 512 && hd <= 3072, || format!("w4a16 kernels need I 512 and H % 64 == 0 (<= 3072), got H {hd} I {it}"))?;
-                self.launch(
-                    self.w13_w4a16,
-                    (cdiv(it, 32), max_active, 1),
-                    256,
-                    (8 * hd * 2) as u32,
-                    stream,
-                    [
-                        Arg::P(x),
-                        Arg::I(topk as i32),
-                        route[0],
-                        route[1],
-                        route[2],
-                        route[3],
-                        w13,
-                        Arg::P(scratch.h),
-                        Arg::I(hd as i32),
-                        Arg::I(it as i32),
-                    ],
-                )?;
+                ensure(hd.is_multiple_of(64) && it == 512 && hd <= 3072, || {
+                    format!("w4a16 kernels need I 512 and H % 64 == 0 (<= 3072), got H {hd} I {it}")
+                })?;
+                if stage == 1 {
+                    return self.launch(
+                        self.w13_w4a16,
+                        (cdiv(it, 32), max_active, 1),
+                        256,
+                        (8 * hd * 2) as u32,
+                        stream,
+                        [
+                            Arg::P(x),
+                            Arg::I(topk as i32),
+                            route[0],
+                            route[1],
+                            route[2],
+                            route[3],
+                            w13,
+                            Arg::P(scratch.h),
+                            Arg::I(hd as i32),
+                            Arg::I(it as i32),
+                        ],
+                    );
+                }
                 self.launch(
                     self.w2_w4a16,
                     (cdiv(hd, 64), max_active, 1),
@@ -1250,26 +1381,31 @@ impl Qwen4Kernels {
                 )
             }
             MoeMode::W4A4 => {
-                ensure(hd == 2048 && it == 512, || format!("w4a4 kernels are built for H 2048 / I 512, got {hd} / {it}"))?;
-                self.launch(
-                    self.w13_w4a4,
-                    (cdiv(it, 32), max_active, 1),
-                    128,
-                    0,
-                    stream,
-                    [
-                        Arg::P(x),
-                        Arg::I(topk as i32),
-                        route[0],
-                        route[1],
-                        route[2],
-                        route[3],
-                        w13,
-                        Arg::P(scratch.h),
-                        Arg::I(hd as i32),
-                        Arg::I(it as i32),
-                    ],
-                )?;
+                ensure(hd == 2048 && it == 512, || {
+                    format!("w4a4 kernels are built for H 2048 / I 512, got {hd} / {it}")
+                })?;
+                if stage == 1 {
+                    return self.launch(
+                        self.w13_w4a4,
+                        (cdiv(it, 32), max_active, 1),
+                        128,
+                        0,
+                        stream,
+                        [
+                            Arg::P(x),
+                            Arg::I(topk as i32),
+                            route[0],
+                            route[1],
+                            route[2],
+                            route[3],
+                            w13,
+                            Arg::P(experts.w2_input_scale),
+                            Arg::P(scratch.h),
+                            Arg::I(hd as i32),
+                            Arg::I(it as i32),
+                        ],
+                    );
+                }
                 self.launch(
                     self.w2_w4a4,
                     (cdiv(hd, 64), max_active, 1),
@@ -1292,7 +1428,9 @@ impl Qwen4Kernels {
         }
     }
 
-    /// BF16 shared expert: `sh_y [M, H] = down(silu(gate(x)) * up(x))`, `sh_gate [M]` logit.
+    /// Shared expert: `sh_y [M, H] = down(silu(gate(x)) * up(x))`, `sh_gate [M]` logit (BF16 or
+    /// rowwise-FP8 weights). M <= 8 runs the row-independent fused gate/up kernel; larger M
+    /// (prefill) runs gate / up on tensor cores into `scratch.h` (needs `M * topk >= 2 M`).
     pub fn shared_expert(
         &self,
         stream: &CudaStream,
@@ -1302,25 +1440,133 @@ impl Qwen4Kernels {
         m: usize,
     ) -> Result<(), CudaError> {
         let it = sh.inter as usize;
-        self.launch(
-            self.shared_gate_up,
-            ((it / 8 + 1) as u32, cdiv(m, 8), 1),
-            256,
-            0,
+        let down = Dense {
+            w: sh.down,
+            scale: sh.down_scale,
+        };
+        if m > 8 {
+            let (g, u) = (scratch.h, scratch.h + (m * it * 2) as u64);
+            self.dense_linear(
+                stream,
+                x,
+                HIDDEN,
+                Dense {
+                    w: sh.gate,
+                    scale: sh.gate_scale,
+                },
+                g,
+                it,
+                m,
+                it,
+                HIDDEN,
+                false,
+            )?;
+            self.dense_linear(
+                stream,
+                x,
+                HIDDEN,
+                Dense {
+                    w: sh.up,
+                    scale: sh.up_scale,
+                },
+                u,
+                it,
+                m,
+                it,
+                HIDDEN,
+                false,
+            )?;
+            let n = m * it;
+            self.launch(
+                self.silu_mul,
+                (cdiv(n, 256).min(4096), 1, 1),
+                256,
+                0,
+                stream,
+                [Arg::P(g), Arg::P(u), Arg::P(scratch.sh_h), Arg::L(n as i64)],
+            )?;
+            self.dense_gemv(
+                stream,
+                x,
+                HIDDEN,
+                Dense::bf16(sh.gate_logit),
+                scratch.sh_gate,
+                1,
+                m,
+                1,
+                HIDDEN,
+                false,
+            )?;
+            return self.dense_linear(
+                stream,
+                scratch.sh_h,
+                it,
+                down,
+                scratch.sh_y,
+                HIDDEN,
+                m,
+                HIDDEN,
+                it,
+                false,
+            );
+        }
+        let grid = ((it / 8 + 1) as u32, cdiv(m, 8), 1);
+        if sh.gate_scale != 0 {
+            ensure(sh.up_scale != 0, || {
+                String::from("shared expert gate / up must share a format")
+            })?;
+            self.launch(
+                self.shared_gate_up_fp8,
+                grid,
+                256,
+                0,
+                stream,
+                [
+                    Arg::P(x),
+                    Arg::P(sh.gate),
+                    Arg::P(sh.gate_scale),
+                    Arg::P(sh.up),
+                    Arg::P(sh.up_scale),
+                    Arg::P(sh.gate_logit),
+                    Arg::P(scratch.sh_h),
+                    Arg::P(scratch.sh_gate),
+                    Arg::I(m as i32),
+                    Arg::I(HIDDEN as i32),
+                    Arg::I(it as i32),
+                ],
+            )?;
+        } else {
+            self.launch(
+                self.shared_gate_up,
+                grid,
+                256,
+                0,
+                stream,
+                [
+                    Arg::P(x),
+                    Arg::P(sh.gate),
+                    Arg::P(sh.up),
+                    Arg::P(sh.gate_logit),
+                    Arg::P(scratch.sh_h),
+                    Arg::P(scratch.sh_gate),
+                    Arg::I(m as i32),
+                    Arg::I(HIDDEN as i32),
+                    Arg::I(it as i32),
+                ],
+            )?;
+        }
+        self.dense_linear(
             stream,
-            [
-                Arg::P(x),
-                Arg::P(sh.gate),
-                Arg::P(sh.up),
-                Arg::P(sh.gate_logit),
-                Arg::P(scratch.sh_h),
-                Arg::P(scratch.sh_gate),
-                Arg::I(m as i32),
-                Arg::I(HIDDEN as i32),
-                Arg::I(it as i32),
-            ],
-        )?;
-        self.gemv_bf16(stream, scratch.sh_h, it, sh.down, scratch.sh_y, HIDDEN, m, HIDDEN, it)
+            scratch.sh_h,
+            it,
+            down,
+            scratch.sh_y,
+            HIDDEN,
+            m,
+            HIDDEN,
+            it,
+            false,
+        )
     }
 
     /// HF-order combine: experts summed in ascending id, shared expert added last.
@@ -1378,5 +1624,230 @@ impl Qwen4Kernels {
         self.moe_experts(stream, mode, x, experts, routing, scratch, m, topk)?;
         self.shared_expert(stream, x, shared, scratch, m)?;
         self.moe_combine(stream, routing, scratch, true, out, m, topk)
+    }
+
+    // ------------------------------------------------------------------ dense / engine glue
+
+    /// Row-independent skinny linear `y [M, N] = x [M, K] W^T` (BF16 or rowwise FP8, any M
+    /// in passes of 8). `out_f32` writes the BF16-rounded value as f32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense_gemv(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        ldx: usize,
+        w: Dense,
+        y: u64,
+        ldy: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        out_f32: bool,
+    ) -> Result<(), CudaError> {
+        let align = if w.scale != 0 { 16 } else { 8 };
+        ensure(k.is_multiple_of(align) && ldx.is_multiple_of(8), || {
+            format!("dense gemv K {k} / ldx {ldx}")
+        })?;
+        self.launch(
+            self.dense_gemv,
+            (cdiv(n, 8), cdiv(m, 8), 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::P(x),
+                Arg::L(ldx as i64),
+                Arg::P(w.w),
+                Arg::P(w.scale),
+                Arg::P(y),
+                Arg::L(ldy as i64),
+                Arg::I(m as i32),
+                Arg::I(n as i32),
+                Arg::I(k as i32),
+                Arg::I(out_f32 as i32),
+            ],
+        )
+    }
+
+    /// Tensor-core prefill linear (BF16 MMA, FP8 weights widened exactly), any M.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense_gemm_mma(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        ldx: usize,
+        w: Dense,
+        y: u64,
+        ldy: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        out_f32: bool,
+    ) -> Result<(), CudaError> {
+        ensure(k.is_multiple_of(32) && ldx.is_multiple_of(8), || {
+            format!("dense mma K {k} / ldx {ldx}")
+        })?;
+        self.launch(
+            self.dense_mma,
+            (cdiv(n, 128), cdiv(m, 64), 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::P(x),
+                Arg::L(ldx as i64),
+                Arg::P(w.w),
+                Arg::P(w.scale),
+                Arg::P(y),
+                Arg::L(ldy as i64),
+                Arg::I(m as i32),
+                Arg::I(n as i32),
+                Arg::I(k as i32),
+                Arg::I(out_f32 as i32),
+            ],
+        )
+    }
+
+    /// Dense linear: the row-independent GEMV for M <= 8 (decode / verify) and tensor cores
+    /// for larger M (prefill).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense_linear(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        ldx: usize,
+        w: Dense,
+        y: u64,
+        ldy: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        out_f32: bool,
+    ) -> Result<(), CudaError> {
+        if m <= 8 || !k.is_multiple_of(32) {
+            self.dense_gemv(stream, x, ldx, w, y, ldy, m, n, k, out_f32)
+        } else {
+            self.dense_gemm_mma(stream, x, ldx, w, y, ldy, m, n, k, out_f32)
+        }
+    }
+
+    /// Copy `M` rows of `H` BF16 (`mean4`: the mean of 4 residual streams) into a strided
+    /// destination (drafter taps).
+    #[allow(clippy::too_many_arguments)]
+    pub fn tap_rows(
+        &self,
+        stream: &CudaStream,
+        src: u64,
+        lds: usize,
+        dst: u64,
+        ldd: usize,
+        m: usize,
+        h: usize,
+        mean4: bool,
+    ) -> Result<(), CudaError> {
+        self.launch(
+            self.tap_rows,
+            (cdiv(h, 256), m as u32, 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::P(src),
+                Arg::L(lds as i64),
+                Arg::P(dst),
+                Arg::L(ldd as i64),
+                Arg::I(m as i32),
+                Arg::I(h as i32),
+                Arg::I(mean4 as i32),
+            ],
+        )
+    }
+
+    /// `out [M]` i32 = first index of the maximum of each f32 logits row.
+    pub fn argmax_rows(
+        &self,
+        stream: &CudaStream,
+        logits: u64,
+        ld: usize,
+        v: usize,
+        m: usize,
+        out: u64,
+    ) -> Result<(), CudaError> {
+        self.launch(
+            self.argmax,
+            (m as u32, 1, 1),
+            1024,
+            0,
+            stream,
+            [
+                Arg::P(logits),
+                Arg::L(ld as i64),
+                Arg::I(v as i32),
+                Arg::P(out),
+            ],
+        )
+    }
+
+    /// Greedy acceptance of a verified block (device-side): `acc = ` emitted rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_greedy(
+        &self,
+        stream: &CudaStream,
+        argmax: u64,
+        tokens: u64,
+        m: usize,
+        eos: u64,
+        n_eos: usize,
+        budget: u64,
+        acc: u64,
+    ) -> Result<(), CudaError> {
+        self.launch(
+            self.accept,
+            (1, 1, 1),
+            32,
+            0,
+            stream,
+            [
+                Arg::P(argmax),
+                Arg::P(tokens),
+                Arg::I(m as i32),
+                Arg::P(eos),
+                Arg::I(n_eos as i32),
+                Arg::P(budget),
+                Arg::P(acc),
+            ],
+        )
+    }
+
+    /// Commit epilogue: logits row `n - 1` of `src` (0 = skip) to `dst [V]`, `*d_pos += n`
+    /// (`d_pos` 0 = skip).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_finalize(
+        &self,
+        stream: &CudaStream,
+        src: u64,
+        ld: usize,
+        dst: u64,
+        v: usize,
+        n: Rows,
+        d_pos: u64,
+    ) -> Result<(), CudaError> {
+        let (n_host, d_n) = n.split();
+        self.launch(
+            self.commit_finalize,
+            (cdiv(v.max(1), 256), 1, 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::P(src),
+                Arg::L(ld as i64),
+                Arg::P(dst),
+                Arg::I(v as i32),
+                Arg::I(n_host),
+                Arg::P(d_n),
+                Arg::P(d_pos),
+            ],
+        )
     }
 }

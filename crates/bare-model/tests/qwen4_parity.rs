@@ -3,8 +3,10 @@ use std::sync::Mutex;
 
 use bare_cuda::DeviceBuffer;
 use bare_model::model_engine::SpecTargetEngine;
+use bare_model::prefix_cache::ssd_cache::{SsdCacheConfig, SsdPrefixTier};
 use bare_model::qwen4_engine::{ExpertMode, Qwen4Engine, Qwen4TapMode};
 use bare_model::qwen4_spec::{generate_dflash2_greedy, SpecOptions};
+use bare_model::{checkpoint_fingerprint, Qwen4CacheMetadata, Qwen4CacheUse, Qwen4PrefixCache};
 use bare_model::{BareModelEngine, DFlash2Config, DFlash2Engine, SafetensorsArchive, SuffixLookup};
 use bare_runtime::mem_guard::MemoryGuard;
 use serde::Deserialize;
@@ -33,17 +35,55 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/qwen4_synth")
 }
 
-fn engine(dir: &Path, mode: ExpertMode) -> Qwen4Engine {
-    let config = DFlash2Config::from_dir(&dir.join("Dflash2")).unwrap();
+fn tap_layers(dir: &Path) -> Vec<usize> {
+    DFlash2Config::from_dir(&dir.join("Dflash2"))
+        .unwrap()
+        .target_layer_ids
+}
+
+/// GPU-GEMM reference backend (host orchestration), kept as the fallback oracle.
+fn reference(dir: &Path, mode: ExpertMode) -> Qwen4Engine {
     Qwen4Engine::load_reference_on_device(
         dir,
         0,
         512,
-        config.target_layer_ids,
+        tap_layers(dir),
         Qwen4TapMode::AttnHcMixInput,
         mode,
     )
     .unwrap()
+}
+
+/// Device-resident `CudaQwen4Backend` engine.
+fn engine_with(dir: &Path, mode: ExpertMode, fp8_dense: bool) -> Qwen4Engine {
+    let mut engine = Qwen4Engine::load_cuda_on_device(
+        dir,
+        0,
+        512,
+        fp8_dense,
+        mode,
+        tap_layers(dir),
+        Qwen4TapMode::AttnHcMixInput,
+        &MemoryGuard::new(Default::default()),
+    )
+    .unwrap();
+    engine.set_full_prefill_logits(true);
+    engine
+}
+
+fn engine(dir: &Path, mode: ExpertMode) -> Qwen4Engine {
+    engine_with(dir, mode, false)
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+fn taps_bytes(engine: &Qwen4Engine, rows: usize) -> Vec<u8> {
+    let mut out = vec![0u8; rows * engine.num_tap_layers() * engine.hidden_size() * 2];
+    engine.stream().synchronize().unwrap();
+    bare_cuda::copy_from_device_sync(&mut out, engine.taps_ptr()).unwrap();
+    out
 }
 
 #[derive(Deserialize)]
@@ -138,8 +178,23 @@ fn qwen4_fixture_parity() {
     }
     let dir = synthetic();
     let mut failures = Vec::new();
-    for mode in [ExpertMode::W4A16, ExpertMode::W4A4] {
-        let mut engine = engine(&dir, mode);
+    for (mode, fp8) in [
+        (ExpertMode::W4A16, false),
+        (ExpertMode::W4A4, false),
+        (ExpertMode::W4A16, true),
+        (ExpertMode::W4A4, true),
+    ] {
+        let started = std::time::Instant::now();
+        let mut engine = engine_with(&dir, mode, fp8);
+        let tag = if fp8 { "fp8-dense" } else { "bf16-dense" };
+        // `--fp8-dense` stores every large dense matrix as rowwise E4M3 (3 mantissa bits): a
+        // deliberate approximation of the BF16 oracle, measured at ~0.9976 logit / >=0.9985
+        // tap cosine after 6 layers. BF16-dense must hold the 0.9999 bar.
+        let (min_cos, min_tap) = if fp8 {
+            (0.997, 0.998)
+        } else {
+            (0.9999, 0.9999)
+        };
         for name in ["t1", "t6", "t13", "t67", "t150", "t301"] {
             engine.reset_caches().unwrap();
             let fixture = fixture(name);
@@ -159,6 +214,7 @@ fn qwen4_fixture_parity() {
                 max_error = max_error.max(error);
             }
             if name == "t13" && mode == ExpertMode::W4A16 {
+                // ops_t13 holds the BF16-expert oracle; W4A4 is compared on the top-k below.
                 let ops = SafetensorsArchive::open(fixtures().join("ops_t13.safetensors")).unwrap();
                 let oracle = bf16(ops.get("logits").unwrap().data);
                 let minimum = rows
@@ -166,9 +222,11 @@ fn qwen4_fixture_parity() {
                     .zip(oracle.chunks_exact(vocab))
                     .map(|(got, expected)| cosine(got, expected))
                     .fold(1.0f64, f64::min);
-                eprintln!("{name} {mode:?} logit cosine {minimum:.9}");
-                if minimum < 0.999 {
-                    failures.push(format!("{name} {mode:?} logit cosine {minimum}"));
+                eprintln!(
+                    "{name} {mode:?} {tag} ops_t13 logit cosine (min over rows) {minimum:.9}"
+                );
+                if minimum < min_cos {
+                    failures.push(format!("{name} {mode:?} {tag} logit cosine {minimum}"));
                 }
             }
             if name == "t67" && mode == ExpertMode::W4A16 {
@@ -190,8 +248,8 @@ fn qwen4_fixture_parity() {
                             .collect::<Vec<_>>()
                     };
                     let similarity = cosine(&unpack(&actual), &unpack(&reference));
-                    eprintln!("{name} tap layer {layer} cosine {similarity:.9}");
-                    if similarity < 0.9999 {
+                    eprintln!("{name} {tag} tap layer {layer} cosine {similarity:.9}");
+                    if similarity < min_tap {
                         failures.push(format!("{name} tap layer {layer} cosine {similarity}"));
                     }
                 }
@@ -212,7 +270,7 @@ fn qwen4_fixture_parity() {
                 min_overlap = min_overlap.min(overlap);
                 max_error = max_error.max(error);
             }
-            eprintln!("{name} {mode:?}: overlap {min_overlap}/64, max logprob error {max_error:.5}, attended {}, greedy {greedy:?}",
+            eprintln!("{name} {mode:?} {tag}: overlap {min_overlap}/64, max logprob error {max_error:.5}, attended {}, greedy {greedy:?}",
                 engine.qsa_max_attended());
             if engine.qsa_max_attended() > 67 {
                 failures.push(format!("{name} {mode:?} QSA exceeded budget"));
@@ -223,12 +281,14 @@ fn qwen4_fixture_parity() {
             // delta between cuBLAS and `InklingKernels` shifts flat logprobs by up to
             // ~0.45 and can flip near-tied greedy argmaxes during 8-step rollouts while
             // keeping full-vector logit cosine > 0.9999.
-            if min_overlap < 56 || max_error > 0.50 {
+            let (need_overlap, max_err) = if fp8 { (48, 1.25) } else { (56, 0.50) };
+            if min_overlap < need_overlap || max_error > max_err {
                 failures.push(format!(
-                    "{name} {mode:?} overlap {min_overlap}, error {max_error}"
+                    "{name} {mode:?} {tag} overlap {min_overlap}, error {max_error}"
                 ));
             }
-            if greedy[0] != expected.greedy[0]
+            if !fp8
+                && greedy[0] != expected.greedy[0]
                 && !expected.prefill_top.values().last().is_some_and(|top| {
                     top.ids.iter().take(2).any(|&id| id == greedy[0])
                         && (top.logprobs[0] - top.logprobs[1]).abs() < 0.25
@@ -240,8 +300,223 @@ fn qwen4_fixture_parity() {
                 ));
             }
         }
+        eprintln!(
+            "{mode:?} {tag}: six fixtures in {:.2} s",
+            started.elapsed().as_secs_f64()
+        );
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The host-orchestrated GPU-GEMM reference backend still matches the oracle (fallback).
+#[test]
+fn qwen4_reference_backend_t13() {
+    let _serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if bare_cuda::CudaDevice::count().unwrap_or(0) == 0 {
+        return;
+    }
+    let dir = synthetic();
+    let mut engine = reference(&dir, ExpertMode::W4A16);
+    engine.prefill(&fixture("t13").prompt_ids).unwrap();
+    let ops = SafetensorsArchive::open(fixtures().join("ops_t13.safetensors")).unwrap();
+    let oracle = bf16(ops.get("logits").unwrap().data);
+    let vocab = engine.vocab_size();
+    let minimum = engine
+        .logits_rows()
+        .chunks_exact(vocab)
+        .zip(oracle.chunks_exact(vocab))
+        .map(|(got, expected)| cosine(got, expected))
+        .fold(1.0f64, f64::min);
+    eprintln!("reference backend t13 logit cosine {minimum:.9}");
+    assert!(minimum >= 0.999);
+}
+
+/// CUDA graph replay == eager launches, and M = 1 == row 0 of M = 8, bit for bit
+/// (logits and drafter taps), across prefill, decode, verify, commit and device accept.
+#[test]
+fn qwen4_cuda_graphs_and_row_independence_bitexact() {
+    let _serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if bare_cuda::CudaDevice::count().unwrap_or(0) == 0 {
+        return;
+    }
+    let dir = synthetic();
+    let inputs = fixture("t67").prompt_ids;
+    for (mode, fp8) in [(ExpertMode::W4A4, false), (ExpertMode::W4A16, true)] {
+        let mut engine = engine_with(&dir, mode, fp8);
+        let run = |engine: &mut Qwen4Engine| {
+            let mut trace: Vec<Vec<u32>> = Vec::new();
+            let mut tap_trace = Vec::new();
+            engine.reset_caches().unwrap();
+            engine.prefill(&inputs[..21]).unwrap();
+            trace.push(bits(engine.logits()));
+            let (argmax, _) = engine.verify_block_argmax(&inputs[21..29]).unwrap();
+            trace.push(bits(engine.logits()));
+            trace.push(argmax.clone());
+            tap_trace.push(taps_bytes(engine, 8));
+            engine.commit_verified(3).unwrap();
+            trace.push(bits(engine.logits()));
+            for &t in &inputs[24..27] {
+                trace.push(vec![engine.decode_step(t).unwrap()]);
+                trace.push(bits(engine.logits()));
+                tap_trace.push(taps_bytes(engine, 1));
+            }
+            let out = engine
+                .verify_accept_commit(&inputs[27..35], None, 8)
+                .unwrap();
+            trace.push(out.emitted.clone());
+            trace.push(bits(engine.logits()));
+            tap_trace.push(taps_bytes(engine, 8));
+            (trace, tap_trace, engine.pos())
+        };
+        engine.set_cuda_graphs(true);
+        let graphs = run(&mut engine);
+        engine.set_cuda_graphs(false);
+        let eager = run(&mut engine);
+        assert_eq!(graphs.2, eager.2);
+        assert!(
+            graphs.0 == eager.0,
+            "{mode:?} fp8={fp8}: graph logits differ from eager"
+        );
+        assert!(
+            graphs.1 == eager.1,
+            "{mode:?} fp8={fp8}: graph taps differ from eager"
+        );
+        engine.set_cuda_graphs(true);
+        eprintln!(
+            "{mode:?} fp8={fp8}: CUDA graph == eager (0 ULP), pos {}",
+            graphs.2
+        );
+
+        // Row independence: verify M = 1..=8 from the same committed state.
+        engine.reset_caches().unwrap();
+        engine.prefill(&inputs[..21]).unwrap();
+        let vocab = engine.vocab_size();
+        let row = engine.num_tap_layers() * engine.hidden_size() * 2;
+        engine.verify_block_argmax(&inputs[21..29]).unwrap();
+        let full = bits(engine.logits());
+        let full_taps = taps_bytes(&engine, 8);
+        engine.commit_verified(0).unwrap();
+        for m in 1..=8 {
+            engine.verify_block_argmax(&inputs[21..21 + m]).unwrap();
+            assert_eq!(
+                bits(engine.logits()),
+                full[..m * vocab],
+                "{mode:?} fp8={fp8}: M={m} rows differ from M=8"
+            );
+            assert_eq!(
+                taps_bytes(&engine, m),
+                full_taps[..m * row],
+                "{mode:?} fp8={fp8}: M={m} taps differ"
+            );
+            engine.commit_verified(0).unwrap();
+        }
+        let first = engine.decode_step(inputs[21]).unwrap();
+        assert_eq!(
+            bits(engine.logits()),
+            full[..vocab],
+            "{mode:?} fp8={fp8}: decode != verify row 0"
+        );
+        eprintln!(
+            "{mode:?} fp8={fp8}: M=1..8 verify rows and decode == M=8 rows (0 ULP), next {first}"
+        );
+    }
+}
+
+/// Cold prefill == L1 `Qwen4Snapshot` restore == `.bssd` L2 restore: identical subsequent
+/// logits (0 ULP), greedy tokens and DFlash2 drafts.
+#[test]
+fn qwen4_snapshot_and_bssd_restore_bitexact() {
+    let _serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if bare_cuda::CudaDevice::count().unwrap_or(0) == 0 {
+        return;
+    }
+    let dir = synthetic();
+    let mut target = engine(&dir, ExpertMode::W4A4);
+    let guard = MemoryGuard::new(Default::default());
+    let mut draft = DFlash2Engine::load(&dir.join("Dflash2"), &target, &guard, 512).unwrap();
+    let mut inputs = fixture("t150").prompt_ids;
+    inputs[0] = 8188;
+    let (prefix, rest) = inputs.split_at(43);
+    let prefill = |t: &mut Qwen4Engine, d: &mut DFlash2Engine, tokens: &[u32]| -> u32 {
+        t.prefill_with_taps(tokens, &mut |eng, base, taps, n| {
+            d.commit_context(eng, taps, base, n)
+        })
+        .unwrap()
+    };
+    let tail = |t: &mut Qwen4Engine, d: &mut DFlash2Engine| -> (Vec<Vec<u32>>, Vec<u32>) {
+        let mut next = prefill(t, d, rest);
+        let mut logits = vec![bits(t.logits())];
+        let mut tokens = vec![next];
+        let pos = t.pos();
+        tokens.extend(d.draft_block(t, next, pos, 7).unwrap());
+        for _ in 0..6 {
+            next = t.decode_step(next).unwrap();
+            tokens.push(next);
+            logits.push(bits(t.logits()));
+        }
+        (logits, tokens)
+    };
+    target.reset_caches().unwrap();
+    prefill(&mut target, &mut draft, prefix);
+    let cold = tail(&mut target, &mut draft);
+
+    let meta = Qwen4CacheMetadata {
+        checkpoint_fingerprint: checkpoint_fingerprint(&dir).unwrap(),
+        fp8_dense: false,
+        w4a4_experts: true,
+        tap_layer_ids: target.tap_layer_ids().to_vec(),
+        tap_mode: 0,
+    };
+    target.reset_caches().unwrap();
+    prefill(&mut target, &mut draft, prefix);
+    let snap = target.capture_snapshot(Some(&draft), meta.clone()).unwrap();
+    assert_eq!(snap.pos, prefix.len());
+    let ssd_dir = std::env::temp_dir().join(format!("qwen4-bssd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ssd_dir);
+    let tier = SsdPrefixTier::open(
+        SsdCacheConfig::new(ssd_dir.clone(), 256 << 20),
+        meta.fingerprint(),
+    )
+    .unwrap();
+    let mut cache = Qwen4PrefixCache::new(1 << 30, meta, Some(tier)).unwrap();
+    let view = target.state_view(Some(&draft)).unwrap();
+    assert!(cache
+        .spill_to_l2(&view, target.tokens(), target.pos())
+        .unwrap());
+
+    // Clobber every state component with a different conversation, then restore (L1).
+    target.reset_caches().unwrap();
+    prefill(&mut target, &mut draft, &inputs[60..131]);
+    target.restore_snapshot(&snap, Some(&mut draft)).unwrap();
+    assert_eq!(target.pos(), prefix.len());
+    let l1 = tail(&mut target, &mut draft);
+    assert!(l1 == cold, "L1 snapshot restore diverged from cold prefill");
+
+    // `.bssd` L2: clobber again, restore from disk.
+    target.reset_caches().unwrap();
+    prefill(&mut target, &mut draft, &inputs[60..131]);
+    let mut view = target.state_view(Some(&draft)).unwrap();
+    let (tokens, pos) = cache
+        .restore_from_l2(
+            &mut view,
+            &inputs,
+            Qwen4CacheUse {
+                min_trailing: 1,
+                has_visual: false,
+            },
+        )
+        .unwrap()
+        .expect(".bssd restore");
+    assert_eq!((tokens.as_slice(), pos), (prefix, prefix.len()));
+    target.adopt_restored(tokens).unwrap();
+    let l2 = tail(&mut target, &mut draft);
+    assert!(l2 == cold, ".bssd restore diverged from cold prefill");
+    let _ = std::fs::remove_dir_all(&ssd_dir);
+    eprintln!(
+        "cold == L1 snapshot == .bssd restore: {} logits rows (0 ULP), tokens {:?}",
+        cold.0.len(),
+        cold.1
+    );
 }
 
 #[test]

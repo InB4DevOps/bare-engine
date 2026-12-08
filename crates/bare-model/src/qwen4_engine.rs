@@ -1,14 +1,21 @@
 //! Qwen4 target engine and a GPU-GEMM reference backend.
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 use bare_cuda::fp8_kernels::Fp8DenseKernels;
 use bare_cuda::kernels::InklingKernels;
 use bare_cuda::{CudaContext, CudaDevice, CudaStream, DeviceBuffer};
 
+use bare_runtime::mem_guard::MemoryGuard;
+
+use crate::dflash2::DFlash2Engine;
 use crate::engine::{argmax_f32, AcceptOutcome, MAX_PREFILL_B, MAX_VERIFY_B};
 use crate::model_engine::{BareModelEngine, SpecTargetEngine, TapSink};
 use crate::qwen3_moe::ShardedSafetensors;
+use crate::qwen4_cache::{
+    Qwen4CacheMetadata, Qwen4DeviceStateView, Qwen4DrafterStateView, Qwen4Snapshot,
+};
 use crate::qwen4_config::{Qwen4Config, Qwen4LayerKind, TEXT_PREFIX};
 use crate::safetensors::{DType, TensorView};
 
@@ -66,6 +73,109 @@ pub trait Qwen4Backend: Send {
         verify: bool,
     ) -> Result<Qwen4Batch, String>;
     fn commit(&mut self, count: usize) -> Result<(), String>;
+
+    /// True when the backend implements [`Self::forward_device`]; the engine then keeps
+    /// activations, taps, logits and argmax on the GPU.
+    fn device_resident(&self) -> bool {
+        false
+    }
+    /// Device-resident forward. Taps are written straight to `taps`
+    /// (`[tokens, tap layers, hidden]` BF16); logits stay on the device.
+    fn forward_device(
+        &mut self,
+        _tokens: &[u32],
+        _tap_layers: &[usize],
+        _tap_mode: Qwen4TapMode,
+        _kind: Qwen4StepKind,
+        _taps: u64,
+    ) -> Result<Qwen4DeviceStep, String> {
+        Err("Qwen4 backend has no device-resident path".into())
+    }
+    /// f32 `[vocab]` logits of the last committed token (device).
+    fn committed_logits(&self) -> Option<u64> {
+        None
+    }
+    /// Raw device addresses of the committed sequence state (snapshot / `.bssd` hook).
+    fn state_view(&self) -> Option<Qwen4DeviceStateView> {
+        None
+    }
+    /// The state behind [`Self::state_view`] was overwritten with a sequence of `pos` tokens.
+    fn restored(&mut self, _pos: usize) -> Result<(), String> {
+        Err("Qwen4 backend cannot restore device state".into())
+    }
+    /// Enables or disables CUDA graph replay (eager launches are bit-identical).
+    fn set_cuda_graphs(&mut self, _on: bool) {}
+    /// Waits for all queued device work.
+    fn sync(&self) -> Result<(), String> {
+        self.stream().synchronize().map_err(cuda_err)
+    }
+}
+
+/// What a device-resident forward computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qwen4StepKind {
+    /// Committing prefill chunk. `full_logits` keeps every row's logits (tests / scoring);
+    /// otherwise only the last row is projected.
+    Prefill { full_logits: bool },
+    /// One committing token (single CUDA graph).
+    Decode,
+    /// Tentative block (M <= 8); state is untouched until `commit`.
+    Verify,
+    /// Verify + device-side greedy acceptance + commit (single CUDA graph).
+    VerifyAccept { budget: usize },
+}
+
+/// Result of a device-resident forward.
+pub struct Qwen4DeviceStep {
+    /// Greedy argmax of each verified row, of the committed row otherwise (accepted rows only
+    /// for `VerifyAccept`).
+    pub argmax: Vec<u32>,
+    /// Device f32 logits `[logit_rows, vocab]`, valid until the next forward.
+    pub logits: u64,
+    pub logit_rows: usize,
+    pub accepted: Option<usize>,
+    pub qsa_max_attended: usize,
+}
+
+/// Host logits, or device rows copied to the host on first use.
+#[derive(Default)]
+struct Logits {
+    host: OnceLock<Vec<f32>>,
+    dev: u64,
+    rows: usize,
+}
+
+impl Logits {
+    fn host(values: Vec<f32>) -> Self {
+        let host = OnceLock::new();
+        let _ = host.set(values);
+        Self {
+            host,
+            dev: 0,
+            rows: 0,
+        }
+    }
+    fn device(dev: u64, rows: usize) -> Self {
+        Self {
+            host: OnceLock::new(),
+            dev,
+            rows,
+        }
+    }
+    fn get(&self, vocab: usize) -> &[f32] {
+        self.host.get_or_init(|| {
+            if self.dev == 0 || self.rows == 0 {
+                return Vec::new();
+            }
+            let mut raw = vec![0u8; self.rows * vocab * 4];
+            bare_cuda::copy_from_device_sync(&mut raw, self.dev).expect("Qwen4 logits download");
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect()
+        })
+    }
 }
 
 pub struct Qwen4Engine {
@@ -76,10 +186,16 @@ pub struct Qwen4Engine {
     tap_mode: Qwen4TapMode,
     max_seq_len: usize,
     prefix: Vec<u32>,
-    last_logits: Vec<f32>,
+    /// Logits of the last committed token.
+    committed: Logits,
+    /// Every row of the last forward block (verify rows, or prefill rows when kept).
+    rows: Logits,
+    /// `rows` describes the committed prefix (a full-logits prefill).
+    rows_committed: bool,
     pending: Vec<u32>,
-    pending_logits: Vec<f32>,
     max_attended: usize,
+    device: bool,
+    full_prefill_logits: bool,
 }
 
 impl Qwen4Engine {
@@ -108,19 +224,155 @@ impl Qwen4Engine {
         }
         backend.ctx().set_current().map_err(cuda_err)?;
         let bytes = max_seq_len.min(MAX_PREFILL_B) * tap_layers.len() * config.hidden_size * 2;
+        let device = backend.device_resident();
         Ok(Self {
-            taps: DeviceBuffer::alloc(bytes).map_err(cuda_err)?,
+            taps: DeviceBuffer::alloc(bytes.max(16)).map_err(cuda_err)?,
             backend,
             config,
             tap_layers,
             tap_mode,
             max_seq_len,
             prefix: Vec::new(),
-            last_logits: Vec::new(),
+            committed: Logits::default(),
+            rows: Logits::default(),
+            rows_committed: false,
             pending: Vec::new(),
-            pending_logits: Vec::new(),
             max_attended: 0,
+            device,
+            full_prefill_logits: false,
         })
+    }
+
+    /// Loads the GPU weights (`fp8_dense`: rowwise-E4M3 dense matrices) and runs every layer
+    /// on the handwritten `sm_121a` kernels with CUDA-graph decode / verify.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_cuda(
+        dir: &Path,
+        ctx: CudaContext,
+        max_seq_len: usize,
+        fp8_dense: bool,
+        experts: ExpertMode,
+        tap_layers: Vec<usize>,
+        tap_mode: Qwen4TapMode,
+        guard: &MemoryGuard,
+    ) -> Result<Self, String> {
+        let backend = crate::qwen4_cuda_backend::CudaQwen4Backend::load(
+            dir,
+            ctx,
+            max_seq_len,
+            fp8_dense,
+            experts,
+            guard,
+        )?;
+        let config = backend.weights().config.clone();
+        Self::from_backend(config, Box::new(backend), max_seq_len, tap_layers, tap_mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_cuda_on_device(
+        dir: &Path,
+        ordinal: i32,
+        max_seq_len: usize,
+        fp8_dense: bool,
+        experts: ExpertMode,
+        tap_layers: Vec<usize>,
+        tap_mode: Qwen4TapMode,
+        guard: &MemoryGuard,
+    ) -> Result<Self, String> {
+        let device = CudaDevice::get(ordinal).map_err(cuda_err)?;
+        let ctx = CudaContext::primary(&device).map_err(cuda_err)?;
+        Self::load_cuda(
+            dir,
+            ctx,
+            max_seq_len,
+            fp8_dense,
+            experts,
+            tap_layers,
+            tap_mode,
+            guard,
+        )
+    }
+
+    /// Keep every prefill row's logits for [`Self::logits_rows`] (device backends otherwise
+    /// project only the last row).
+    pub fn set_full_prefill_logits(&mut self, on: bool) {
+        self.full_prefill_logits = on;
+    }
+
+    /// Enables or disables CUDA graph replay of the device backend.
+    pub fn set_cuda_graphs(&mut self, on: bool) {
+        self.backend.set_cuda_graphs(on);
+    }
+
+    pub fn is_device_resident(&self) -> bool {
+        self.device
+    }
+
+    /// Committed token history.
+    pub fn tokens(&self) -> &[u32] {
+        &self.prefix
+    }
+
+    /// Device addresses of the committed state, plus the drafter ring when given.
+    pub fn state_view(
+        &self,
+        drafter: Option<&DFlash2Engine>,
+    ) -> Result<Qwen4DeviceStateView, String> {
+        let mut view = self
+            .backend
+            .state_view()
+            .ok_or("Qwen4 backend does not expose device state")?;
+        if !self.pending.is_empty() {
+            return Err("Qwen4 state view requested with an uncommitted verify block".into());
+        }
+        view.drafter = drafter.map(|d| {
+            let ring = d.ctx_ring_len();
+            let full = d.ssd_ctx_regions(usize::MAX, ring);
+            Qwen4DrafterStateView {
+                k_ptrs: full.iter().step_by(2).map(|r| r.0).collect(),
+                v_ptrs: full.iter().skip(1).step_by(2).map(|r| r.0).collect(),
+                row_bytes: full.first().map_or(0, |r| r.1 / ring.max(1)),
+                ring_len: ring,
+            }
+        });
+        self.backend.sync()?;
+        Ok(view)
+    }
+
+    /// Bit-exact host capture of the committed state (and the DFlash2 ring KV).
+    pub fn capture_snapshot(
+        &self,
+        drafter: Option<&DFlash2Engine>,
+        meta: Qwen4CacheMetadata,
+    ) -> Result<Qwen4Snapshot, String> {
+        let view = self.state_view(drafter)?;
+        Qwen4Snapshot::capture_from_device(&view, &self.prefix, &meta, None)
+    }
+
+    /// Restores a snapshot taken by [`Self::capture_snapshot`] (same drafter presence).
+    pub fn restore_snapshot(
+        &mut self,
+        snap: &Qwen4Snapshot,
+        drafter: Option<&mut DFlash2Engine>,
+    ) -> Result<(), String> {
+        self.pending.clear();
+        let mut view = self.state_view(drafter.as_deref())?;
+        snap.restore_to_device(&mut view)?;
+        self.adopt_restored(snap.tokens.clone())
+    }
+
+    /// Adopts a state written through [`Self::state_view`] (L1 snapshot or `.bssd` L2).
+    pub fn adopt_restored(&mut self, tokens: Vec<u32>) -> Result<(), String> {
+        if tokens.len() > self.max_seq_len {
+            return Err("restored Qwen4 prefix exceeds max_seq_len".into());
+        }
+        self.backend.restored(tokens.len())?;
+        self.prefix = tokens;
+        self.pending.clear();
+        self.committed = Logits::device(self.backend.committed_logits().unwrap_or(0), 1);
+        self.rows = Logits::default();
+        self.rows_committed = false;
+        Ok(())
     }
 
     pub fn load_reference(
@@ -162,16 +414,18 @@ impl Qwen4Engine {
         self.max_attended
     }
 
-    /// Full logits of the last forward block, in token order.
+    /// Full logits of the last forward block, in token order (device backends keep every
+    /// prefill row only with [`Self::set_full_prefill_logits`]).
     pub fn logits_rows(&self) -> &[f32] {
-        if self.pending.is_empty() {
-            &self.last_logits
+        let v = self.config.vocab_size;
+        if !self.pending.is_empty() || self.rows_committed {
+            self.rows.get(v)
         } else {
-            &self.pending_logits
+            self.committed.get(v)
         }
     }
 
-    fn run(&mut self, tokens: &[u32], verify: bool) -> Result<Vec<f32>, String> {
+    fn check_input(&self, tokens: &[u32]) -> Result<(), String> {
         if tokens.is_empty()
             || tokens.len() > self.max_seq_len - self.prefix.len()
             || tokens
@@ -180,6 +434,11 @@ impl Qwen4Engine {
         {
             return Err("empty, out-of-range, or over-capacity Qwen4 input".into());
         }
+        Ok(())
+    }
+
+    fn run(&mut self, tokens: &[u32], verify: bool) -> Result<Vec<f32>, String> {
+        self.check_input(tokens)?;
         self.backend.ctx().set_current().map_err(cuda_err)?;
         let result = self
             .backend
@@ -197,6 +456,25 @@ impl Qwen4Engine {
         }
         self.max_attended = self.max_attended.max(result.qsa_max_attended);
         Ok(result.logits)
+    }
+
+    fn run_device(
+        &mut self,
+        tokens: &[u32],
+        kind: Qwen4StepKind,
+    ) -> Result<Qwen4DeviceStep, String> {
+        self.check_input(tokens)?;
+        self.backend.ctx().set_current().map_err(cuda_err)?;
+        let taps = self.taps.as_device_ptr();
+        let step =
+            self.backend
+                .forward_device(tokens, &self.tap_layers, self.tap_mode, kind, taps)?;
+        self.max_attended = self.max_attended.max(step.qsa_max_attended);
+        Ok(step)
+    }
+
+    fn committed_from_device(&mut self) {
+        self.committed = Logits::device(self.backend.committed_logits().unwrap_or(0), 1);
     }
 }
 
@@ -220,9 +498,10 @@ impl BareModelEngine for Qwen4Engine {
     fn reset_caches(&mut self) -> Result<(), String> {
         self.backend.reset()?;
         self.prefix.clear();
-        self.last_logits.clear();
+        self.committed = Logits::default();
+        self.rows = Logits::default();
+        self.rows_committed = false;
         self.pending.clear();
-        self.pending_logits.clear();
         self.max_attended = 0;
         Ok(())
     }
@@ -240,17 +519,25 @@ impl BareModelEngine for Qwen4Engine {
     }
 
     fn decode_step(&mut self, token: u32) -> Result<u32, String> {
-        self.prefill(&[token])
+        if !self.device {
+            return self.prefill(&[token]);
+        }
+        self.pending.clear();
+        let step = self.run_device(&[token], Qwen4StepKind::Decode)?;
+        self.prefix.push(token);
+        self.committed_from_device();
+        self.rows = Logits::default();
+        self.rows_committed = false;
+        Ok(step.argmax[0])
     }
 
     fn logits(&self) -> &[f32] {
+        let v = self.config.vocab_size;
         if self.pending.is_empty() {
-            &self.last_logits[self
-                .last_logits
-                .len()
-                .saturating_sub(self.config.vocab_size)..]
+            let rows = self.committed.get(v);
+            &rows[rows.len().saturating_sub(v)..]
         } else {
-            &self.pending_logits
+            self.rows.get(v)
         }
     }
 }
@@ -309,15 +596,21 @@ impl SpecTargetEngine for Qwen4Engine {
             return Err("Qwen4 verify batch must be in 1..=8".into());
         }
         self.pending.clear();
-        self.pending_logits.clear();
-        let logits = self.run(tokens, true)?;
-        let argmax = logits
-            .chunks_exact(self.config.vocab_size)
-            .map(|row| argmax_f32(row) as u32)
-            .collect();
-        self.pending.clear();
+        let argmax = if self.device {
+            let step = self.run_device(tokens, Qwen4StepKind::Verify)?;
+            self.rows = Logits::device(step.logits, step.logit_rows);
+            step.argmax
+        } else {
+            let logits = self.run(tokens, true)?;
+            let argmax = logits
+                .chunks_exact(self.config.vocab_size)
+                .map(|row| argmax_f32(row) as u32)
+                .collect();
+            self.rows = Logits::host(logits);
+            argmax
+        };
+        self.rows_committed = false;
         self.pending.extend_from_slice(tokens);
-        self.pending_logits = logits;
         Ok((argmax, self.taps_ptr()))
     }
 
@@ -327,12 +620,17 @@ impl SpecTargetEngine for Qwen4Engine {
         }
         self.backend.commit(count)?;
         if count > 0 {
-            let width = self.config.vocab_size;
-            self.last_logits = self.pending_logits[(count - 1) * width..count * width].to_vec();
+            if self.device {
+                self.committed_from_device();
+            } else {
+                let width = self.config.vocab_size;
+                let rows = self.rows.get(width);
+                self.committed = Logits::host(rows[(count - 1) * width..count * width].to_vec());
+            }
             self.prefix.extend_from_slice(&self.pending[..count]);
         }
         self.pending.clear();
-        self.pending_logits.clear();
+        self.rows = Logits::default();
         Ok(())
     }
 
@@ -352,6 +650,28 @@ impl SpecTargetEngine for Qwen4Engine {
         }
         if let Some(parents) = parents {
             return self.verify_tree(tokens, parents, budget);
+        }
+        if self.device {
+            if !(1..=MAX_VERIFY_B).contains(&tokens.len()) {
+                return Err("Qwen4 verify batch must be in 1..=8".into());
+            }
+            self.pending.clear();
+            let step = self.run_device(tokens, Qwen4StepKind::VerifyAccept { budget })?;
+            let emitted = step.argmax;
+            let last = *emitted
+                .last()
+                .ok_or("Qwen4 device acceptance emitted nothing")?;
+            let hit_stop = self.eos_token_ids().contains(&last) || emitted.len() == budget;
+            self.prefix.extend_from_slice(&tokens[..emitted.len()]);
+            self.committed_from_device();
+            self.rows = Logits::default();
+            self.rows_committed = false;
+            return Ok(AcceptOutcome {
+                path: (0..emitted.len()).collect(),
+                emitted,
+                hit_stop,
+                taps: self.taps_ptr(),
+            });
         }
         let (top, taps) = self.verify_block_argmax(tokens)?;
         let mut emitted = Vec::new();
@@ -382,15 +702,38 @@ impl SpecTargetEngine for Qwen4Engine {
             return Err("empty, out-of-range, or over-capacity Qwen4 prefill".into());
         }
         self.pending.clear();
-        self.pending_logits.clear();
+        let mut next = 0;
         for chunk in tokens.chunks(MAX_PREFILL_B) {
             let base = self.pos();
-            let logits = self.run(chunk, false)?;
-            self.last_logits = logits;
+            if self.device {
+                let kind = if chunk.len() == 1 {
+                    Qwen4StepKind::Decode
+                } else {
+                    Qwen4StepKind::Prefill {
+                        full_logits: self.full_prefill_logits,
+                    }
+                };
+                let step = self.run_device(chunk, kind)?;
+                next = step.argmax[0];
+                self.committed_from_device();
+                self.rows_committed = step.logit_rows > 1;
+                self.rows = if self.rows_committed {
+                    Logits::device(step.logits, step.logit_rows)
+                } else {
+                    Logits::default()
+                };
+            } else {
+                let logits = self.run(chunk, false)?;
+                let width = self.config.vocab_size;
+                next = argmax_f32(&logits[logits.len() - width..]) as u32;
+                self.committed = Logits::host(logits[logits.len() - width..].to_vec());
+                self.rows = Logits::host(logits);
+                self.rows_committed = true;
+            }
             self.prefix.extend_from_slice(chunk);
             sink(self, base, self.taps_ptr(), chunk.len())?;
         }
-        Ok(argmax_f32(self.logits()) as u32)
+        Ok(next)
     }
 }
 

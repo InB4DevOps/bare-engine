@@ -9,6 +9,7 @@ pub mod prefix_cache;
 pub mod qwen3_moe;
 pub mod qwen4_cache;
 pub mod qwen4_config;
+pub mod qwen4_cuda_backend;
 pub mod qwen4_engine;
 pub mod qwen4_protocol;
 pub mod qwen4_shortlist;
