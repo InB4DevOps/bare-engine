@@ -1,0 +1,1831 @@
+//! Qwen4 kernel parity, determinism, rollback and micro-benchmarks.
+//!
+//! * Parity vs `fixtures/qwen4_synth/ops_t13.safetensors` with the synthetic checkpoint in
+//!   `/tmp/qwen4-synth` (`python3 -P scripts/gen_qwen4_synth.py --out /tmp/qwen4-synth`).
+//! * M = 1 vs M = 8 bit-exactness of row 0 for every kernel.
+//! * verify -> reject -> commit(k) rollback integrity for PLE, DeltaNet and QSA.
+//! * Benchmarks (ignored): `cargo test -p bare-cuda --release --test qwen4_kbench -- --ignored --nocapture`.
+//!
+//! GPU tests skip (with a message) when no GPU or no synthetic checkpoint is present.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use bare_cuda::qwen4_kernels::*;
+use bare_cuda::{copy_from_device_sync, copy_to_device_sync, CudaContext, CudaDevice, CudaEvent, CudaStream, DeviceBuffer};
+
+const EPS: f32 = 1e-6;
+const THETA: f32 = 1e7;
+/// Norm / HC / RoPE / PLE checks: at most this fraction of elements may sit more than
+/// 2 BF16 ulp from the reference (BF16 cancellation in sums such as `gated + c` or the
+/// 4-stream mean turns a 1-ulp operand flip into many ulps of a near-zero result).
+const ULP_FRAC: f64 = 1e-3;
+const SYNTH_DIR: &str = "/tmp/qwen4-synth";
+const PFX: &str = "model.language_model.";
+
+// =========================================================================== mini JSON
+#[derive(Debug, Clone)]
+enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn get(&self, k: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(v) => v.iter().find(|(a, _)| a == k).map(|(_, b)| b),
+            _ => None,
+        }
+    }
+    fn num(&self) -> f64 {
+        match self {
+            Json::Num(n) => *n,
+            Json::Bool(b) => *b as i32 as f64,
+            _ => panic!("not a number: {self:?}"),
+        }
+    }
+    fn str(&self) -> &str {
+        match self {
+            Json::Str(s) => s,
+            _ => panic!("not a string"),
+        }
+    }
+    fn arr(&self) -> &[Json] {
+        match self {
+            Json::Arr(a) => a,
+            _ => panic!("not an array"),
+        }
+    }
+    fn obj(&self) -> &[(String, Json)] {
+        match self {
+            Json::Obj(o) => o,
+            _ => panic!("not an object"),
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl JsonParser<'_> {
+    fn ws(&mut self) {
+        while self.i < self.s.len() && (self.s[self.i] as char).is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+    fn value(&mut self) -> Json {
+        self.ws();
+        match self.s[self.i] {
+            b'{' => {
+                self.i += 1;
+                let mut v = Vec::new();
+                loop {
+                    self.ws();
+                    if self.s[self.i] == b'}' {
+                        self.i += 1;
+                        break;
+                    }
+                    let k = match self.value() {
+                        Json::Str(k) => k,
+                        _ => panic!("json key"),
+                    };
+                    self.ws();
+                    assert_eq!(self.s[self.i], b':');
+                    self.i += 1;
+                    let val = self.value();
+                    v.push((k, val));
+                    self.ws();
+                    if self.s[self.i] == b',' {
+                        self.i += 1;
+                    }
+                }
+                Json::Obj(v)
+            }
+            b'[' => {
+                self.i += 1;
+                let mut v = Vec::new();
+                loop {
+                    self.ws();
+                    if self.s[self.i] == b']' {
+                        self.i += 1;
+                        break;
+                    }
+                    v.push(self.value());
+                    self.ws();
+                    if self.s[self.i] == b',' {
+                        self.i += 1;
+                    }
+                }
+                Json::Arr(v)
+            }
+            b'"' => {
+                self.i += 1;
+                let mut out = String::new();
+                while self.s[self.i] != b'"' {
+                    if self.s[self.i] == b'\\' {
+                        self.i += 1;
+                        let c = self.s[self.i];
+                        match c {
+                            b'n' => out.push('\n'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                let hex = std::str::from_utf8(&self.s[self.i + 1..self.i + 5]).unwrap();
+                                out.push(char::from_u32(u32::from_str_radix(hex, 16).unwrap()).unwrap_or('?'));
+                                self.i += 4;
+                            }
+                            c => out.push(c as char),
+                        }
+                        self.i += 1;
+                    } else {
+                        let st = self.i;
+                        while self.s[self.i] != b'"' && self.s[self.i] != b'\\' {
+                            self.i += 1;
+                        }
+                        out.push_str(std::str::from_utf8(&self.s[st..self.i]).unwrap());
+                    }
+                }
+                self.i += 1;
+                Json::Str(out)
+            }
+            b't' => {
+                self.i += 4;
+                Json::Bool(true)
+            }
+            b'f' => {
+                self.i += 5;
+                Json::Bool(false)
+            }
+            b'n' => {
+                self.i += 4;
+                Json::Null
+            }
+            _ => {
+                let st = self.i;
+                while self.i < self.s.len() && b"+-0123456789.eE".contains(&self.s[self.i]) {
+                    self.i += 1;
+                }
+                Json::Num(std::str::from_utf8(&self.s[st..self.i]).unwrap().parse().unwrap())
+            }
+        }
+    }
+}
+
+fn parse_json(s: &[u8]) -> Json {
+    JsonParser { s, i: 0 }.value()
+}
+
+// =========================================================================== safetensors
+#[derive(Clone, Debug)]
+struct TInfo {
+    dtype: String,
+    shape: Vec<usize>,
+    begin: u64,
+    end: u64,
+}
+
+struct St {
+    path: PathBuf,
+    data_start: u64,
+    tensors: HashMap<String, TInfo>,
+}
+
+impl St {
+    fn open(path: &Path) -> St {
+        let mut f = File::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+        let mut n = [0u8; 8];
+        f.read_exact(&mut n).unwrap();
+        let n = u64::from_le_bytes(n);
+        let mut hdr = vec![0u8; n as usize];
+        f.read_exact(&mut hdr).unwrap();
+        let j = parse_json(&hdr);
+        let mut tensors = HashMap::new();
+        for (k, v) in j.obj() {
+            if k == "__metadata__" {
+                continue;
+            }
+            let offs = v.get("data_offsets").unwrap().arr();
+            tensors.insert(
+                k.clone(),
+                TInfo {
+                    dtype: v.get("dtype").unwrap().str().to_string(),
+                    shape: v.get("shape").unwrap().arr().iter().map(|x| x.num() as usize).collect(),
+                    begin: offs[0].num() as u64,
+                    end: offs[1].num() as u64,
+                },
+            );
+        }
+        St { path: path.to_path_buf(), data_start: 8 + n, tensors }
+    }
+    fn info(&self, name: &str) -> &TInfo {
+        self.tensors.get(name).unwrap_or_else(|| panic!("tensor {name} missing in {}", self.path.display()))
+    }
+    fn bytes(&self, name: &str) -> Vec<u8> {
+        let t = self.info(name);
+        let mut f = File::open(&self.path).unwrap();
+        f.seek(SeekFrom::Start(self.data_start + t.begin)).unwrap();
+        let mut v = vec![0u8; (t.end - t.begin) as usize];
+        f.read_exact(&mut v).unwrap();
+        v
+    }
+    /// BF16 / F32 tensor as f32.
+    fn f32(&self, name: &str) -> Vec<f32> {
+        let t = self.info(name).clone();
+        let b = self.bytes(name);
+        match t.dtype.as_str() {
+            "BF16" => u16s(&b).iter().map(|&x| bf2f(x)).collect(),
+            "F32" => f32s(&b),
+            d => panic!("dtype {d}"),
+        }
+    }
+}
+
+struct Ckpt {
+    dir: PathBuf,
+    map: HashMap<String, String>,
+    files: RefCell<HashMap<String, St>>,
+}
+
+impl Ckpt {
+    fn open(dir: &Path) -> Option<Ckpt> {
+        let idx = std::fs::read(dir.join("model.safetensors.index.json")).ok()?;
+        let j = parse_json(&idx);
+        let map = j.get("weight_map")?.obj().iter().map(|(k, v)| (k.clone(), v.str().to_string())).collect();
+        Some(Ckpt { dir: dir.to_path_buf(), map, files: RefCell::new(HashMap::new()) })
+    }
+    fn with<R>(&self, name: &str, f: impl FnOnce(&St) -> R) -> R {
+        let file = self.map.get(name).unwrap_or_else(|| panic!("{name} not in index")).clone();
+        let mut files = self.files.borrow_mut();
+        let st = files.entry(file.clone()).or_insert_with(|| St::open(&self.dir.join(&file)));
+        f(st)
+    }
+    fn bytes(&self, name: &str) -> Vec<u8> {
+        self.with(name, |s| s.bytes(name))
+    }
+    fn shape(&self, name: &str) -> Vec<usize> {
+        self.with(name, |s| s.info(name).shape.clone())
+    }
+    fn f32(&self, name: &str) -> Vec<f32> {
+        self.with(name, |s| s.f32(name))
+    }
+}
+
+// =========================================================================== numerics
+fn bf2f(x: u16) -> f32 {
+    f32::from_bits((x as u32) << 16)
+}
+
+fn f2bf(x: f32) -> u16 {
+    let b = x.to_bits();
+    if x.is_nan() {
+        return 0x7FC0;
+    }
+    let r = 0x7FFF + ((b >> 16) & 1);
+    ((b + r) >> 16) as u16
+}
+
+fn rbf(x: f32) -> f32 {
+    bf2f(f2bf(x))
+}
+
+fn u16s(b: &[u8]) -> Vec<u16> {
+    b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect()
+}
+
+fn f32s(b: &[u8]) -> Vec<f32> {
+    b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
+}
+
+fn i32s(b: &[u8]) -> Vec<i32> {
+    b.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)).collect()
+}
+
+fn i64s(b: &[u8]) -> Vec<i64> {
+    b.as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c)).collect()
+}
+
+fn as_bytes<T: Copy>(v: &[T]) -> Vec<u8> {
+    let n = std::mem::size_of_val(v);
+    // SAFETY: plain-old-data slice reinterpreted as bytes of the same length.
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, n) }.to_vec()
+}
+
+fn bf_bytes(v: &[f32]) -> Vec<u8> {
+    as_bytes(&v.iter().map(|&x| f2bf(x)).collect::<Vec<u16>>())
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    /// Uniform in [-1, 1).
+    fn f(&mut self) -> f32 {
+        ((self.next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+    fn bf_vec(&mut self, n: usize, scale: f32) -> Vec<f32> {
+        (0..n).map(|_| rbf(self.f() * scale)).collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Cmp {
+    cos: f64,
+    max_abs: f64,
+    ref_absmax: f64,
+    max_ulp: f64,
+    /// Fraction of elements more than 2 BF16 ulp (of the reference element) away.
+    frac_gt2: f64,
+}
+
+/// ulp of a BF16 value (spacing at its exponent).
+fn bf_ulp(x: f32) -> f64 {
+    let e = ((f2bf(x) >> 7) & 0xFF) as i32;
+    2f64.powi(e.max(1) - 127 - 7)
+}
+
+fn compare(got: &[f32], want: &[f32]) -> Cmp {
+    assert_eq!(got.len(), want.len(), "length mismatch");
+    let (mut d, mut na, mut nb, mut ma, mut ra, mut mu, mut gt2) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0usize);
+    for (&a, &b) in got.iter().zip(want) {
+        let (a, b) = (a as f64, b as f64);
+        d += a * b;
+        na += a * a;
+        nb += b * b;
+        ma = ma.max((a - b).abs());
+        ra = ra.max(b.abs());
+        let u = (a - b).abs() / bf_ulp(b as f32);
+        mu = mu.max(u);
+        if u > 2.0 {
+            gt2 += 1;
+        }
+    }
+    let cos = if na == 0.0 && nb == 0.0 { 1.0 } else { d / (na.sqrt() * nb.sqrt()).max(1e-300) };
+    Cmp { cos, max_abs: ma, ref_absmax: ra, max_ulp: mu, frac_gt2: gt2 as f64 / got.len().max(1) as f64 }
+}
+
+struct Report {
+    rows: Vec<String>,
+    failures: Vec<String>,
+}
+
+impl Report {
+    fn new() -> Self {
+        Report { rows: Vec::new(), failures: Vec::new() }
+    }
+    /// `ulp_max`: optional max BF16 ulp; `rel_abs`: optional max |diff| relative to ref absmax.
+    /// `frac_max`: max fraction of elements more than 2 BF16 ulp from the reference element
+    /// (`Some(0.0)` = every element within 2 ulp); `rel_abs`: max |diff| / ref absmax.
+    fn check(&mut self, name: &str, c: Cmp, min_cos: f64, frac_max: Option<f64>, rel_abs: Option<f64>) {
+        let mut ok = c.cos >= min_cos;
+        if let Some(f) = frac_max {
+            ok &= c.frac_gt2 <= f;
+        }
+        if let Some(r) = rel_abs {
+            ok &= c.max_abs <= r * c.ref_absmax;
+        }
+        let line = format!(
+            "{:<42} cos {:.8}  max|d| {:.2e} (ref absmax {:.2e})  >2ulp {:>8.5}% (max {:.0})  [{}] {}",
+            name,
+            c.cos,
+            c.max_abs,
+            c.ref_absmax,
+            100.0 * c.frac_gt2,
+            c.max_ulp.min(1e9),
+            format_args!(
+                "cos>={min_cos}{}{}",
+                frac_max.map_or(String::new(), |f| format!(", >2ulp<={}%", 100.0 * f)),
+                rel_abs.map_or(String::new(), |r| format!(", |d|<={}% absmax", 100.0 * r))
+            ),
+            if ok { "ok" } else { "FAIL" }
+        );
+        println!("{line}");
+        if !ok {
+            self.failures.push(line.clone());
+        }
+        self.rows.push(line);
+    }
+    fn exact(&mut self, name: &str, ok: bool, detail: String) {
+        let line = format!("{:<40} {} {}", name, if ok { "bit-exact" } else { "MISMATCH" }, detail);
+        println!("{line}");
+        if !ok {
+            self.failures.push(line.clone());
+        }
+        self.rows.push(line);
+    }
+    fn finish(self) {
+        assert!(self.failures.is_empty(), "failures:\n{}", self.failures.join("\n"));
+    }
+}
+
+// =========================================================================== GPU helpers
+struct Gpu {
+    k: Qwen4Kernels,
+    s: CudaStream,
+    _ctx: CudaContext,
+}
+
+fn gpu() -> Option<Gpu> {
+    let dev = CudaDevice::get(0).ok()?;
+    let ctx = CudaContext::primary(&dev).ok()?;
+    let s = CudaStream::new().ok()?;
+    let k = Qwen4Kernels::load().expect("load qwen4 cubin");
+    Some(Gpu { k, s, _ctx: ctx })
+}
+
+fn up(bytes: &[u8]) -> DeviceBuffer {
+    let b = DeviceBuffer::alloc(bytes.len().max(256)).unwrap();
+    copy_to_device_sync(b.as_device_ptr(), bytes).unwrap();
+    b
+}
+
+fn zeros(n: usize) -> DeviceBuffer {
+    up(&vec![0u8; n])
+}
+
+impl Gpu {
+    fn sync(&self) {
+        self.s.synchronize().unwrap();
+    }
+    fn dl(&self, p: u64, n: usize) -> Vec<u8> {
+        self.sync();
+        let mut v = vec![0u8; n];
+        copy_from_device_sync(&mut v, p).unwrap();
+        v
+    }
+    fn dl_bf(&self, p: u64, n: usize) -> Vec<f32> {
+        u16s(&self.dl(p, 2 * n)).into_iter().map(bf2f).collect()
+    }
+    fn dl_u16(&self, p: u64, n: usize) -> Vec<u16> {
+        u16s(&self.dl(p, 2 * n))
+    }
+    fn dl_f32(&self, p: u64, n: usize) -> Vec<f32> {
+        f32s(&self.dl(p, 4 * n))
+    }
+    fn dl_i32(&self, p: u64, n: usize) -> Vec<i32> {
+        i32s(&self.dl(p, 4 * n))
+    }
+    fn clone_buf(&self, b: &DeviceBuffer) -> DeviceBuffer {
+        let n = b.len_bytes();
+        let c = DeviceBuffer::alloc(n).unwrap();
+        bare_cuda::copy_device_async(c.as_device_ptr(), b.as_device_ptr(), n, &self.s).unwrap();
+        self.sync();
+        c
+    }
+    fn linear(&self, x: u64, w: u64, m: usize, n: usize, k: usize) -> DeviceBuffer {
+        let y = zeros(m * n * 2);
+        self.k.gemv_bf16(&self.s, x, k, w, y.as_device_ptr(), n, m, n, k).unwrap();
+        y
+    }
+    fn rms(&self, x: u64, w: u64, w_len: usize, m: usize, width: usize, group: usize) -> DeviceBuffer {
+        let y = zeros(m * width * 2);
+        self.k.rmsnorm_1pw_grouped(&self.s, x, width, w, w_len, y.as_device_ptr(), width, m, width, group, EPS).unwrap();
+        y
+    }
+}
+
+fn p(b: &DeviceBuffer) -> u64 {
+    b.as_device_ptr()
+}
+
+/// Lazily uploaded synthetic-checkpoint weights.
+struct Model {
+    ck: Ckpt,
+    cache: RefCell<HashMap<String, DeviceBuffer>>,
+}
+
+struct LayerMoe {
+    experts: NvFp4Experts,
+    shared: SharedExpert,
+    router: u64,
+}
+
+impl Model {
+    fn open() -> Option<Model> {
+        let ck = Ckpt::open(Path::new(SYNTH_DIR))?;
+        Some(Model { ck, cache: RefCell::new(HashMap::new()) })
+    }
+    fn put(&self, key: &str, bytes: &[u8]) -> u64 {
+        let mut c = self.cache.borrow_mut();
+        let b = c.entry(key.to_string()).or_insert_with(|| up(bytes));
+        b.as_device_ptr()
+    }
+    fn has(&self, key: &str) -> Option<u64> {
+        self.cache.borrow().get(key).map(|b| b.as_device_ptr())
+    }
+    /// Tensor `model.language_model.<short>` (or a top-level name) on the device.
+    fn w(&self, short: &str) -> u64 {
+        let name = if self.ck.map.contains_key(short) { short.to_string() } else { format!("{PFX}{short}") };
+        if let Some(p) = self.has(&name) {
+            return p;
+        }
+        let b = self.ck.bytes(&name);
+        self.put(&name, &b)
+    }
+    fn n_experts(&self) -> usize {
+        16
+    }
+    fn moe(&self, l: usize) -> LayerMoe {
+        let e_n = self.n_experts();
+        let key = format!("stack{l}");
+        let names = ["w13p", "w13s", "w13s2", "w13in", "w2p", "w2s", "w2s2", "w2in"];
+        if self.has(&format!("{key}.w13p")).is_none() {
+            let mut bufs: Vec<Vec<u8>> = vec![Vec::new(); 8];
+            for e in 0..e_n {
+                let pe = format!("{PFX}layers.{l}.mlp.experts.{e}");
+                for pr in ["gate_proj", "up_proj"] {
+                    bufs[0].extend(self.ck.bytes(&format!("{pe}.{pr}.weight")));
+                    bufs[1].extend(self.ck.bytes(&format!("{pe}.{pr}.weight_scale")));
+                    bufs[2].extend(self.ck.bytes(&format!("{pe}.{pr}.weight_scale_2")));
+                    bufs[3].extend(self.ck.bytes(&format!("{pe}.{pr}.input_scale")));
+                }
+                bufs[4].extend(self.ck.bytes(&format!("{pe}.down_proj.weight")));
+                bufs[5].extend(self.ck.bytes(&format!("{pe}.down_proj.weight_scale")));
+                bufs[6].extend(self.ck.bytes(&format!("{pe}.down_proj.weight_scale_2")));
+                bufs[7].extend(self.ck.bytes(&format!("{pe}.down_proj.input_scale")));
+            }
+            for (n, b) in names.iter().zip(&bufs) {
+                self.put(&format!("{key}.{n}"), b);
+            }
+        }
+        let g = |n: &str| self.has(&format!("{key}.{n}")).unwrap();
+        let pl = format!("layers.{l}.mlp");
+        LayerMoe {
+            experts: NvFp4Experts {
+                w13_packed: g("w13p"),
+                w13_scale: g("w13s"),
+                w13_scale2: g("w13s2"),
+                w13_input_scale: g("w13in"),
+                w2_packed: g("w2p"),
+                w2_scale: g("w2s"),
+                w2_scale2: g("w2s2"),
+                w2_input_scale: g("w2in"),
+                n_experts: e_n as i32,
+                hidden: HIDDEN as i32,
+                inter: 512,
+            },
+            shared: SharedExpert {
+                gate: self.w(&format!("{pl}.shared_expert.gate_proj.weight")),
+                up: self.w(&format!("{pl}.shared_expert.up_proj.weight")),
+                down: self.w(&format!("{pl}.shared_expert.down_proj.weight")),
+                gate_logit: self.w(&format!("{pl}.shared_expert_gate.weight")),
+                inter: 512,
+            },
+            router: self.w(&format!("{pl}.gate.weight")),
+        }
+    }
+    fn ple_table(&self, l: usize) -> PleTable {
+        let pe = format!("layers.{l}.ple.ple_embedding");
+        let mut ptrs = Vec::new();
+        let mut rows = 0i64;
+        for s in 0..4 {
+            let n = format!("{pe}.ngram_embedding.shard_{s}.weight");
+            rows = self.ck.shape(&format!("{PFX}{n}"))[0] as i64;
+            ptrs.push(self.w(&n));
+        }
+        let scale = f32s(&self.ck.bytes(&format!("{PFX}{pe}.ngram_embedding.weight_scale")))[0];
+        PleTable {
+            shard_ptrs: self.put(&format!("{pe}.ptrs"), &as_bytes(&ptrs)),
+            shard_rows: rows,
+            weight_scale: scale,
+            multipliers: self.w(&format!("{pe}.layer_multipliers")),
+            vocab_sizes: self.w(&format!("{pe}.ngram_heads_vocab_sizes")),
+            offsets: self.w(&format!("{pe}.ngram_heads_offsets")),
+            eos: 8188,
+        }
+    }
+}
+
+fn setup() -> Option<(Gpu, Model)> {
+    let Some(g) = gpu() else {
+        eprintln!("SKIP: no CUDA device");
+        return None;
+    };
+    let Some(m) = Model::open() else {
+        eprintln!("SKIP: {SYNTH_DIR} missing (python3 -P scripts/gen_qwen4_synth.py --out {SYNTH_DIR})");
+        return None;
+    };
+    Some((g, m))
+}
+
+fn fixture() -> St {
+    St::open(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/qwen4_synth/ops_t13.safetensors"))
+}
+
+// =========================================================================== layer runners
+struct DnState {
+    conv: DeviceBuffer,
+    ssm: DeviceBuffer,
+}
+
+impl DnState {
+    fn new() -> Self {
+        DnState { conv: zeros(3 * DN_CONV_DIM * 2), ssm: zeros(DN_V_HEADS * DN_HEAD_DIM * DN_HEAD_DIM * 4) }
+    }
+}
+
+struct DnProj {
+    qkv_pre: DeviceBuffer,
+    z: DeviceBuffer,
+    a: DeviceBuffer,
+    b: DeviceBuffer,
+}
+
+fn dn_proj(g: &Gpu, md: &Model, l: usize, h: u64, m: usize) -> DnProj {
+    let w = |n: &str| md.w(&format!("layers.{l}.linear_attn.{n}"));
+    DnProj {
+        qkv_pre: g.linear(h, w("in_proj_qkv.weight"), m, DN_CONV_DIM, HIDDEN),
+        z: g.linear(h, w("in_proj_z.weight"), m, DN_V_HEADS * DN_HEAD_DIM, HIDDEN),
+        a: g.linear(h, w("in_proj_a.weight"), m, DN_V_HEADS, HIDDEN),
+        b: g.linear(h, w("in_proj_b.weight"), m, DN_V_HEADS, HIDDEN),
+    }
+}
+
+fn dn_in(md: &Model, l: usize, post: u64, pj: &DnProj) -> DeltaNetIn {
+    DeltaNetIn {
+        qkv: post,
+        ld_qkv: DN_CONV_DIM as i32,
+        a: p(&pj.a),
+        b: p(&pj.b),
+        ld_ab: DN_V_HEADS as i32,
+        a_log: md.w(&format!("layers.{l}.linear_attn.A_log")),
+        dt_bias: md.w(&format!("layers.{l}.linear_attn.dt_bias")),
+    }
+}
+
+/// Gated norm + out_proj of DeltaNet output `o [m, 32, 128]`.
+fn dn_out(g: &Gpu, md: &Model, l: usize, o: u64, z: u64, m: usize) -> DeviceBuffer {
+    let y = zeros(m * 4096 * 2);
+    g.k.rmsnorm_gated_sigmoid(&g.s, o, z, md.w(&format!("layers.{l}.linear_attn.norm.weight")), p(&y), m, EPS)
+        .unwrap();
+    g.linear(p(&y), md.w(&format!("layers.{l}.linear_attn.out_proj.weight")), m, HIDDEN, 4096)
+}
+
+/// Prefill DeltaNet (chunked) with in-launch commits.
+fn deltanet_prefill(g: &Gpu, md: &Model, l: usize, h: u64, m: usize, st: &DnState) -> DeviceBuffer {
+    let pj = dn_proj(g, md, l, h, m);
+    let post = zeros(m * DN_CONV_DIM * 2);
+    let cw = md.w(&format!("layers.{l}.linear_attn.conv1d.weight"));
+    g.k.deltanet_conv_silu(&g.s, p(&pj.qkv_pre), p(&post), p(&st.conv), cw, m, Some(Rows::Host(m as i32))).unwrap();
+    let o = zeros(m * 4096 * 2);
+    g.k.deltanet_prefill_chunk64(&g.s, &dn_in(md, l, p(&post), &pj), p(&st.ssm), p(&o), m).unwrap();
+    dn_out(g, md, l, p(&o), p(&pj.z), m)
+}
+
+const SYN_BUDGET_BLOCKS: usize = 16;
+
+struct QsaState {
+    cache: QsaCache,
+    _bufs: Vec<DeviceBuffer>,
+    block_keys: DeviceBuffer,
+    tail: DeviceBuffer,
+    max_blocks: usize,
+    budget_blocks: usize,
+}
+
+impl QsaState {
+    fn new(max_seq: usize, budget_blocks: usize) -> Self {
+        let k = zeros(max_seq * 2 * 256 * 2);
+        let v = zeros(max_seq * 2 * 256 * 2);
+        let cache = QsaCache { k: p(&k), v: p(&v), block_table: 0, page_size: 0 };
+        QsaState {
+            cache,
+            _bufs: vec![k, v],
+            block_keys: zeros(max_seq.div_ceil(4) * 128 * 2),
+            tail: zeros(16 * 128 * 2),
+            max_blocks: max_seq.div_ceil(4),
+            budget_blocks,
+        }
+    }
+    fn max_sel(&self) -> usize {
+        4 * self.budget_blocks + 3
+    }
+}
+
+struct QsaOut {
+    out: DeviceBuffer,
+    q_out: DeviceBuffer,
+    attn: DeviceBuffer,
+    sel_idx: DeviceBuffer,
+    sel_cnt: DeviceBuffer,
+}
+
+struct QsaProj {
+    qg: DeviceBuffer,
+    kp: DeviceBuffer,
+    vp: DeviceBuffer,
+    iqk: DeviceBuffer,
+}
+
+fn qsa_proj(g: &Gpu, md: &Model, l: usize, h: u64, m: usize) -> QsaProj {
+    let w = |n: &str| md.w(&format!("layers.{l}.self_attn.{n}.weight"));
+    QsaProj {
+        qg: g.linear(h, w("q_proj"), m, 8192, HIDDEN),
+        kp: g.linear(h, w("k_proj"), m, 512, HIDDEN),
+        vp: g.linear(h, w("v_proj"), m, 512, HIDDEN),
+        iqk: g.linear(h, w("indexer.index_qk_proj"), m, 640, HIDDEN),
+    }
+}
+
+/// One QSA launch of m rows at `pos`. `raw_tail`: tail buffer to use (persistent tail for
+/// small launches, or a scratch seeded by the caller). `o_proj`: also apply the output proj.
+#[allow(clippy::too_many_arguments)]
+fn qsa_run(g: &Gpu, md: &Model, l: usize, pj: &QsaProj, row0: usize, m: usize, pos: Pos, st: &QsaState, raw_tail: u64) -> QsaOut {
+    let w = |n: &str| md.w(&format!("layers.{l}.self_attn.{n}.weight"));
+    let q_out = zeros(m * 16 * 256 * 2);
+    let qg = p(&pj.qg) + (row0 * 8192 * 2) as u64;
+    g.k.qsa_qkv_prep(
+        &g.s,
+        qg,
+        p(&pj.kp) + (row0 * 512 * 2) as u64,
+        p(&pj.vp) + (row0 * 512 * 2) as u64,
+        w("q_norm"),
+        w("k_norm"),
+        p(&q_out),
+        &st.cache,
+        m,
+        pos,
+        THETA,
+        EPS,
+    )
+    .unwrap();
+    let iq = zeros(m * 4 * 128 * 2);
+    let scores = zeros(m * st.max_blocks * 4);
+    let max_sel = st.max_sel();
+    let sel_idx = zeros(m * max_sel * 4);
+    let sel_cnt = zeros(m * 4);
+    let idx = QsaIndexer {
+        q_ln: w("indexer.q_layernorm"),
+        k_ln: w("indexer.k_layernorm"),
+        block_keys: p(&st.block_keys),
+        raw_tail,
+        scores: p(&scores),
+        max_blocks: st.max_blocks as i32,
+        budget_blocks: st.budget_blocks as i32,
+    };
+    let sel = QsaSelection { idx: p(&sel_idx), count: p(&sel_cnt), max_sel: max_sel as i32 };
+    g.k.qsa_indexer_and_select(&g.s, p(&pj.iqk) + (row0 * 640 * 2) as u64, p(&iq), &idx, &sel, m, pos, THETA, EPS)
+        .unwrap();
+    let splits = Qwen4Kernels::qsa_splits(max_sel);
+    let o_part = zeros(m * 16 * splits * 256 * 4);
+    let ml = zeros(m * 16 * splits * 2 * 4);
+    let attn = zeros(m * 4096 * 2);
+    g.k.qsa_sparse_attn_gated(&g.s, p(&q_out), qg, &st.cache, &sel, p(&o_part), p(&ml), p(&attn), m).unwrap();
+    let out = g.linear(p(&attn), w("o_proj"), m, HIDDEN, 4096);
+    QsaOut { out, q_out, attn, sel_idx, sel_cnt }
+}
+
+/// Prefill-style QSA launch: scratch tail seeded from and committed back to the state.
+fn qsa_prefill(g: &Gpu, md: &Model, l: usize, h: u64, m: usize, pos: usize, st: &QsaState) -> QsaOut {
+    let pj = qsa_proj(g, md, l, h, m);
+    let scratch = zeros((m + 4) * 128 * 2);
+    g.k.qsa_tail_commit(&g.s, p(&st.tail), p(&scratch), Pos::Host(pos as i32), Rows::Host(0)).unwrap();
+    let o = qsa_run(g, md, l, &pj, 0, m, Pos::Host(pos as i32), st, p(&scratch));
+    g.k.qsa_tail_commit(&g.s, p(&scratch), p(&st.tail), Pos::Host(pos as i32), Rows::Host(m as i32)).unwrap();
+    o
+}
+
+struct PleState {
+    hist: DeviceBuffer,
+    conv: DeviceBuffer,
+}
+
+impl PleState {
+    fn new() -> Self {
+        PleState { hist: up(&as_bytes(&[8188u32, 8188])), conv: zeros(PLE_CONV_STATE * RESID * 2) }
+    }
+}
+
+struct PleOut {
+    emb: DeviceBuffer,
+    row_ids: DeviceBuffer,
+    gate: DeviceBuffer,
+    ple_out: DeviceBuffer,
+}
+
+/// PLE on `x` (in place) with committing launches.
+fn ple_prefill(g: &Gpu, md: &Model, l: usize, x: u64, ids: u64, m: usize, st: &PleState) -> PleOut {
+    let tab = md.ple_table(l);
+    let w = |n: &str| md.w(&format!("layers.{l}.ple.{n}.weight"));
+    let emb = zeros(m * 2048 * 2);
+    let row_ids = zeros(m * 16 * 8);
+    g.k.ple_hash_gather(&g.s, &tab, p(&st.hist), ids, m, p(&row_ids), p(&emb), true).unwrap();
+    let kp = g.linear(p(&emb), w("key_proj"), m, RESID, 2048);
+    let kn = g.rms(p(&kp), w("norm_key"), RESID, m, RESID, HIDDEN);
+    let qn = g.rms(x, w("norm_query"), RESID, m, RESID, HIDDEN);
+    let v = g.linear(p(&emb), w("value_proj"), m, HIDDEN, 2048);
+    let n_rows = zeros(m * RESID * 2);
+    let gate = zeros(m * 4 * 4);
+    let ple_out = zeros(m * RESID * 2);
+    g.k.ple_gate_conv_add(
+        &g.s,
+        p(&qn),
+        p(&kn),
+        p(&v),
+        w("norm_conv"),
+        w("conv1d"),
+        p(&st.conv),
+        p(&n_rows),
+        p(&gate),
+        x,
+        p(&ple_out),
+        m,
+        EPS,
+        Some(Rows::Host(m as i32)),
+    )
+    .unwrap();
+    PleOut { emb, row_ids, gate, ple_out }
+}
+
+struct MoeBufs {
+    routing: MoeRouting,
+    scratch: MoeScratch,
+    _bufs: Vec<DeviceBuffer>,
+}
+
+fn moe_bufs(m: usize, topk: usize, e: usize, inter: usize) -> MoeBufs {
+    let sizes = [
+        m * topk * 4,
+        m * topk * 2,
+        (e + 1) * 4,
+        m * topk * 4,
+        e * 4,
+        4,
+        m * topk * inter * 2,
+        m * topk * HIDDEN * 2,
+        m * 512 * 2,
+        m * HIDDEN * 2,
+        m * 2,
+        m * e * 2,
+    ];
+    let b: Vec<DeviceBuffer> = sizes.iter().map(|&n| zeros(n)).collect();
+    MoeBufs {
+        routing: MoeRouting {
+            topk_ids: p(&b[0]),
+            topk_w: p(&b[1]),
+            expert_start: p(&b[2]),
+            pair_list: p(&b[3]),
+            active: p(&b[4]),
+            n_active: p(&b[5]),
+            logits: p(&b[11]),
+        },
+        scratch: MoeScratch { h: p(&b[6]), y: p(&b[7]), sh_h: p(&b[8]), sh_y: p(&b[9]), sh_gate: p(&b[10]) },
+        _bufs: b,
+    }
+}
+
+fn moe_run(g: &Gpu, md: &Model, l: usize, x: u64, m: usize, mode: MoeMode, shared: bool) -> (DeviceBuffer, MoeBufs) {
+    let lm = md.moe(l);
+    let mb = moe_bufs(m, 8, md.n_experts(), 512);
+    let out = zeros(m * HIDDEN * 2);
+    if shared {
+        g.k.moe_forward(&g.s, mode, x, lm.router, &lm.experts, &lm.shared, &mb.routing, &mb.scratch, p(&out), m, 8)
+            .unwrap();
+    } else {
+        g.k.moe_router(&g.s, x, lm.router, m, md.n_experts(), 8, &mb.routing, 0).unwrap();
+        g.k.moe_align(&g.s, &mb.routing, m, 8, md.n_experts()).unwrap();
+        g.k.moe_experts(&g.s, mode, x, &lm.experts, &mb.routing, &mb.scratch, m, 8).unwrap();
+        g.k.moe_combine(&g.s, &mb.routing, &mb.scratch, false, p(&out), m, 8).unwrap();
+    }
+    (out, mb)
+}
+
+/// Hyper-connection mix: returns (mixed [m, 2048], normed [m, 8192]).
+fn hc_mix(g: &Gpu, md: &Model, pfx: &str, x: u64, m: usize) -> (DeviceBuffer, DeviceBuffer) {
+    let normed = g.rms(x, md.w(&format!("{pfx}.hc_norm.weight")), RESID, m, RESID, HIDDEN);
+    let t = zeros(m * 256 * 2);
+    let mixed = zeros(m * HIDDEN * 2);
+    g.k.hc_mix(
+        &g.s,
+        p(&normed),
+        md.w(&format!("{pfx}.input_mix_weight_down.weight")),
+        md.w(&format!("{pfx}.input_mix_weight_up.weight")),
+        p(&t),
+        p(&mixed),
+        m,
+    )
+    .unwrap();
+    (mixed, normed)
+}
+
+fn hc_combine(g: &Gpu, md: &Model, pfx: &str, x: u64, normed: u64, out: u64, m: usize) {
+    g.k.hc_combine(&g.s, x, normed, out, md.w(&format!("{pfx}.block_inject_weight.weight")), m).unwrap();
+}
+
+// =========================================================================== CPU references
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum::<f64>() as f32
+}
+
+/// Router reference: bf16 logits, softmax fp32, top-k (ties -> lower id), bf16 weights.
+fn router_ref(x: &[f32], w: &[f32], e: usize, topk: usize) -> (Vec<i32>, Vec<f32>) {
+    let h = HIDDEN;
+    let m = x.len() / h;
+    let (mut ids, mut ws) = (Vec::new(), Vec::new());
+    for r in 0..m {
+        let lg: Vec<f32> = (0..e).map(|j| rbf(dot(&x[r * h..(r + 1) * h], &w[j * h..(j + 1) * h]))).collect();
+        let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let ex: Vec<f32> = lg.iter().map(|&v| (v - mx).exp()).collect();
+        let s: f32 = ex.iter().sum();
+        let pr: Vec<f32> = ex.iter().map(|&v| v / s).collect();
+        let mut ord: Vec<usize> = (0..e).collect();
+        ord.sort_by(|&a, &b| pr[b].partial_cmp(&pr[a]).unwrap().then(a.cmp(&b)));
+        let top = &ord[..topk];
+        let ts: f32 = top.iter().map(|&i| pr[i]).sum();
+        for &i in top {
+            ids.push(i as i32);
+            ws.push(rbf(pr[i] / ts));
+        }
+    }
+    (ids, ws)
+}
+
+const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+
+fn e4m3_dec(b: u8) -> f32 {
+    let s = if b & 0x80 != 0 { -1.0 } else { 1.0 };
+    let e = ((b >> 3) & 0xF) as i32;
+    let mt = (b & 7) as f32;
+    if e == 0 {
+        s * mt / 8.0 * 2f32.powi(-6)
+    } else {
+        s * (1.0 + mt / 8.0) * 2f32.powi(e - 7)
+    }
+}
+
+/// Round a non-negative value to E4M3 (nearest, ties to even code, saturating at 448).
+fn e4m3_rne(x: f32) -> f32 {
+    let mut best = (f32::INFINITY, 0u8);
+    for c in 0u8..=126 {
+        let v = e4m3_dec(c);
+        let d = (v - x).abs();
+        if d < best.0 || (d == best.0 && c % 2 == 0) {
+            best = (d, c);
+        }
+    }
+    e4m3_dec(best.1)
+}
+
+fn e2m1_rne(x: f32) -> f32 {
+    let a = x.abs().min(6.0);
+    let mut idx = 0usize;
+    for i in 0..7 {
+        let mid = (E2M1[i] + E2M1[i + 1]) / 2.0;
+        if a > mid || (a == mid && i % 2 == 1) {
+            idx = i + 1;
+        }
+    }
+    E2M1[idx] * x.signum() * if x == 0.0 { 0.0 } else { 1.0 }
+}
+
+fn fake_quant(x: &[f32], s: f32) -> Vec<f32> {
+    let mut out = vec![0f32; x.len()];
+    for (o, g) in out.chunks_mut(16).zip(x.chunks(16)) {
+        let amax = g.iter().fold(0f32, |a, &v| a.max(v.abs()));
+        let bs = e4m3_rne((amax / (6.0 * s)).min(448.0));
+        let den = bs * s;
+        for (oo, &v) in o.iter_mut().zip(g) {
+            *oo = if den > 0.0 { e2m1_rne(v / den) * den } else { 0.0 };
+        }
+    }
+    out
+}
+
+fn dequant_nvfp4(packed: &[u8], scale: &[u8], s2: f32, n: usize, k: usize) -> Vec<f32> {
+    let mut w = vec![0f32; n * k];
+    for r in 0..n {
+        for j in 0..k / 2 {
+            let b = packed[r * k / 2 + j];
+            let sc = e4m3_dec(scale[r * k / 16 + j / 8]);
+            for (q, nib) in [b & 0xF, b >> 4].into_iter().enumerate() {
+                let v = E2M1[(nib & 7) as usize] * if nib & 8 != 0 { -1.0 } else { 1.0 };
+                w[r * k + 2 * j + q] = v * sc * s2;
+            }
+        }
+    }
+    w
+}
+
+/// Oracle W4A4 routed-expert output (no shared expert) for rows `x` with routing ids / w.
+type ExpertRef = (Vec<f32>, Vec<f32>, Vec<f32>, [f32; 3]);
+
+fn w4a4_ref(md: &Model, l: usize, x: &[f32], ids: &[i32], wts: &[f32], topk: usize) -> Vec<f32> {
+    let (h, it) = (HIDDEN, 512);
+    let m = x.len() / h;
+    let mut out = vec![0f32; m * h];
+    let mut cache: HashMap<i32, ExpertRef> = HashMap::new();
+    let mut experts: Vec<i32> = ids.to_vec();
+    experts.sort();
+    experts.dedup();
+    for &e in &experts {
+        let pe = format!("{PFX}layers.{l}.mlp.experts.{e}");
+        let f = |n: &str| f32s(&md.ck.bytes(&format!("{pe}.{n}")))[0];
+        let g = dequant_nvfp4(&md.ck.bytes(&format!("{pe}.gate_proj.weight")), &md.ck.bytes(&format!("{pe}.gate_proj.weight_scale")), f("gate_proj.weight_scale_2"), it, h);
+        let u = dequant_nvfp4(&md.ck.bytes(&format!("{pe}.up_proj.weight")), &md.ck.bytes(&format!("{pe}.up_proj.weight_scale")), f("up_proj.weight_scale_2"), it, h);
+        let d = dequant_nvfp4(&md.ck.bytes(&format!("{pe}.down_proj.weight")), &md.ck.bytes(&format!("{pe}.down_proj.weight_scale")), f("down_proj.weight_scale_2"), h, it);
+        cache.insert(e, (g, u, d, [f("gate_proj.input_scale"), f("up_proj.input_scale"), f("down_proj.input_scale")]));
+    }
+    for r in 0..m {
+        let xr = &x[r * h..(r + 1) * h];
+        let mut slots: Vec<usize> = (0..topk).collect();
+        slots.sort_by_key(|&k| ids[r * topk + k]);
+        let mut acc = vec![0f32; h];
+        for k in slots {
+            let (g, u, d, s) = &cache[&ids[r * topk + k]];
+            let xg = fake_quant(xr, s[0]);
+            let xu = fake_quant(xr, s[1]);
+            let act: Vec<f32> = (0..it)
+                .map(|j| {
+                    let gv = rbf(dot(&xg, &g[j * h..(j + 1) * h]));
+                    let uv = rbf(dot(&xu, &u[j * h..(j + 1) * h]));
+                    rbf(rbf(gv / (1.0 + (-gv).exp())) * uv)
+                })
+                .collect();
+            let aq = fake_quant(&act, s[2]);
+            for (c, a) in acc.iter_mut().enumerate() {
+                let y = rbf(dot(&aq, &d[c * it..(c + 1) * it]));
+                *a = rbf(*a + rbf(y * wts[r * topk + k]));
+            }
+        }
+        out[r * h..(r + 1) * h].copy_from_slice(&acc);
+    }
+    out
+}
+
+// =========================================================================== parity
+#[test]
+fn qwen4_parity_ops_t13() {
+    let Some((g, md)) = setup() else { return };
+    let fx = fixture();
+    let ids64 = i64s(&fx.bytes("prompt_ids"));
+    let m = ids64.len();
+    let ids32: Vec<i32> = ids64.iter().map(|&v| v as i32).collect();
+    let ids = up(&as_bytes(&ids32));
+    let mut rep = Report::new();
+    let fxb = |n: &str| up(&fx.bytes(n));
+    let cmp_bf = |b: &DeviceBuffer, n: &str| compare(&g.dl_bf(p(b), fx.f32(n).len()), &fx.f32(n));
+    const NORM: f64 = 0.99999;
+    const GEMM: f64 = 0.9999;
+
+    for &l in &[0usize, 1, 3] {
+        let ahc = format!("layers.{l}.attn_hyper_connection");
+        let mhc = format!("layers.{l}.mlp_hyper_connection");
+        // ---- PLE (layer 1), from x_in
+        let x_attn = if l == 1 {
+            let st = PleState::new();
+            let x = fxb("L1.x_in");
+            let po = ple_prefill(&g, &md, 1, p(&x), p(&ids), m, &st);
+            let rid = i64s(&g.dl(p(&po.row_ids), m * 16 * 8));
+            let want = i64s(&fx.bytes("L1.ple_ids"));
+            let bad = rid.iter().zip(&want).filter(|(a, b)| a != b).count();
+            rep.exact("L1.ple_ids", bad == 0, format!("{bad}/{} differ", want.len()));
+            let emb = g.dl_u16(p(&po.emb), m * 2048);
+            let wemb = u16s(&fx.bytes("L1.ple_emb"));
+            let bad = emb.iter().zip(&wemb).filter(|(a, b)| a != b).count();
+            rep.exact("L1.ple_emb (fp8 gather)", bad == 0, format!("{bad}/{} differ", wemb.len()));
+            rep.check("L1.ple_gate", compare(&g.dl_f32(p(&po.gate), m * 4), &fx.f32("L1.ple_gate")), NORM, Some(ULP_FRAC), None);
+            rep.check("L1.ple_out (gate+norm+conv)", cmp_bf(&po.ple_out, "L1.ple_out"), NORM, Some(ULP_FRAC), None);
+            let (mixed_ch, _) = hc_mix(&g, &md, &ahc, p(&x), m);
+            rep.check("L1.attn_in chained after our PLE", cmp_bf(&mixed_ch, "L1.attn_in"), NORM, None, None);
+            // op-level input: the oracle's x + ple_out (one BF16 add)
+            let xi = fx.f32("L1.x_in");
+            let po_f = fx.f32("L1.ple_out");
+            let xa: Vec<f32> = xi.iter().zip(&po_f).map(|(&a, &b)| rbf(a + b)).collect();
+            up(&bf_bytes(&xa))
+        } else {
+            fxb(&format!("L{l}.x_in"))
+        };
+        // ---- attention-side mix
+        let (mixed, _) = hc_mix(&g, &md, &ahc, p(&x_attn), m);
+        rep.check(&format!("L{l}.attn_in (rms + hc_mix)"), cmp_bf(&mixed, &format!("L{l}.attn_in")), NORM, Some(ULP_FRAC), None);
+        // ---- mixer block from the fixture input
+        let h = fxb(&format!("L{l}.attn_in"));
+        if l == 3 {
+            let st = QsaState::new(64, SYN_BUDGET_BLOCKS);
+            let o = qsa_prefill(&g, &md, l, p(&h), m, 0, &st);
+            rep.check("L3.qsa_block_keys", compare(&g.dl_bf(p(&st.block_keys), 3 * 128), &fx.f32("L3.qsa_block_keys")), NORM, Some(ULP_FRAC), None);
+            let cnt = g.dl_i32(p(&o.sel_cnt), m);
+            let idx = g.dl_i32(p(&o.sel_idx), m * st.max_sel());
+            let mut mat = vec![0u8; m * m];
+            for r in 0..m {
+                for j in 0..cnt[r] as usize {
+                    mat[r * m + idx[r * st.max_sel() + j] as usize] = 1;
+                }
+            }
+            let want = fx.bytes("L3.qsa_select");
+            rep.exact("L3.qsa_select", mat == want, format!("counts {cnt:?}"));
+            rep.check("L3.attn_out (QSA + o_proj)", cmp_bf(&o.out, "L3.attn_out"), GEMM, None, Some(0.01));
+        } else {
+            let st = DnState::new();
+            let o = deltanet_prefill(&g, &md, l, p(&h), m, &st);
+            rep.check(&format!("L{l}.attn_out (DeltaNet chunk64)"), cmp_bf(&o, &format!("L{l}.attn_out")), GEMM, None, Some(0.01));
+            // recurrent verify of the first 8 rows from a zero state vs the same chunked prefill
+            let pj = dn_proj(&g, &md, l, p(&h), 8);
+            let post = zeros(8 * DN_CONV_DIM * 2);
+            let st2 = DnState::new();
+            let cw = md.w(&format!("layers.{l}.linear_attn.conv1d.weight"));
+            g.k.deltanet_conv_silu(&g.s, p(&pj.qkv_pre), p(&post), p(&st2.conv), cw, 8, None).unwrap();
+            let ov = zeros(8 * 4096 * 2);
+            let ia = dn_in(&md, l, p(&post), &pj);
+            g.k.deltanet_verify_m8(&g.s, &ia, p(&st2.ssm), p(&ov), 8).unwrap();
+            let oc = zeros(8 * 4096 * 2);
+            let st3 = DnState::new();
+            g.k.deltanet_prefill_chunk64(&g.s, &ia, p(&st3.ssm), p(&oc), 8).unwrap();
+            rep.check(&format!("L{l}.deltanet verify_m8 vs chunk64 (o)"), compare(&g.dl_bf(p(&ov), 8 * 4096), &g.dl_bf(p(&oc), 8 * 4096)), GEMM, None, None);
+            g.k.deltanet_commit_m8(&g.s, &ia, p(&st2.ssm), 8, Rows::Host(8)).unwrap();
+            let n = DN_V_HEADS * 128 * 128;
+            rep.check(&format!("L{l}.deltanet state commit_m8 vs chunk64"), compare(&g.dl_f32(p(&st2.ssm), n), &g.dl_f32(p(&st3.ssm), n)), GEMM, None, None);
+        }
+        // ---- combine (fixture block output)
+        let xin = g.clone_buf(&x_attn);
+        let attn_out = fxb(&format!("L{l}.attn_out"));
+        let normed_fx = {
+            let (_, n) = hc_mix(&g, &md, &ahc, p(&xin), m);
+            n
+        };
+        hc_combine(&g, &md, &ahc, p(&xin), p(&normed_fx), p(&attn_out), m);
+        rep.check(&format!("L{l}.x_mid (hc_combine)"), cmp_bf(&xin, &format!("L{l}.x_mid")), NORM, Some(ULP_FRAC), None);
+        // ---- mlp mix
+        let xm = fxb(&format!("L{l}.x_mid"));
+        let (mixed2, normed2) = hc_mix(&g, &md, &mhc, p(&xm), m);
+        rep.check(&format!("L{l}.mlp_in (rms + hc_mix)"), cmp_bf(&mixed2, &format!("L{l}.mlp_in")), NORM, Some(ULP_FRAC), None);
+        // ---- MoE (fixture input)
+        let hm = fxb(&format!("L{l}.mlp_in"));
+        let (out, mb) = moe_run(&g, &md, l, p(&hm), m, MoeMode::W4A16, true);
+        rep.check(&format!("L{l}.moe_out (W4A16 + shared)"), cmp_bf(&out, &format!("L{l}.moe_out")), GEMM, None, Some(0.01));
+        let rid = g.dl_i32(mb.routing.topk_ids, m * 8);
+        let rw = g.dl_bf(mb.routing.topk_w, m * 8);
+        let xf = fx.f32(&format!("L{l}.mlp_in"));
+        let (want_ids, want_w) = router_ref(&xf, &md.ck.f32(&format!("{PFX}layers.{l}.mlp.gate.weight")), md.n_experts(), 8);
+        rep.exact(&format!("L{l}.router top-8 ids"), rid == want_ids, String::new());
+        rep.check(&format!("L{l}.router weights"), compare(&rw, &want_w), NORM, Some(0.0), None);
+        let (out4, _) = moe_run(&g, &md, l, p(&hm), m, MoeMode::W4A4, false);
+        let want4 = w4a4_ref(&md, l, &xf, &want_ids, &want_w, 8);
+        rep.check(&format!("L{l}.moe routed W4A4 vs oracle w4a4"), compare(&g.dl_bf(p(&out4), m * HIDDEN), &want4), 0.999, None, None);
+        // ---- final combine
+        let xo = fxb(&format!("L{l}.x_mid"));
+        let mo = fxb(&format!("L{l}.moe_out"));
+        hc_combine(&g, &md, &mhc, p(&xo), p(&normed2), p(&mo), m);
+        rep.check(&format!("L{l}.x_out (hc_combine)"), cmp_bf(&xo, &format!("L{l}.x_out")), NORM, Some(ULP_FRAC), None);
+    }
+
+    // ---- full 6-layer forward from token ids (chained kernels), final mixer and logits
+    let x = zeros(m * RESID * 2);
+    g.k.embed_repeat4(&g.s, p(&ids), md.w("embed_tokens.weight"), p(&x), m, HIDDEN).unwrap();
+    let ple_st = PleState::new();
+    for l in 0..6 {
+        let ahc = format!("layers.{l}.attn_hyper_connection");
+        let mhc = format!("layers.{l}.mlp_hyper_connection");
+        if l == 1 {
+            ple_prefill(&g, &md, 1, p(&x), p(&ids), m, &ple_st);
+        }
+        let (h, normed) = hc_mix(&g, &md, &ahc, p(&x), m);
+        let o = if l == 3 || l == 5 {
+            qsa_prefill(&g, &md, l, p(&h), m, 0, &QsaState::new(64, SYN_BUDGET_BLOCKS)).out
+        } else {
+            deltanet_prefill(&g, &md, l, p(&h), m, &DnState::new())
+        };
+        hc_combine(&g, &md, &ahc, p(&x), p(&normed), p(&o), m);
+        let (h2, normed2) = hc_mix(&g, &md, &mhc, p(&x), m);
+        let (mo, _) = moe_run(&g, &md, l, p(&h2), m, MoeMode::W4A16, true);
+        hc_combine(&g, &md, &mhc, p(&x), p(&normed2), p(&mo), m);
+        if [0, 1, 3].contains(&l) {
+            rep.check(&format!("chain L{l}.x_out"), cmp_bf(&x, &format!("L{l}.x_out")), 0.999, None, None);
+        }
+    }
+    let (fin, _) = hc_mix(&g, &md, "hyper_connection_mixer", p(&x), m);
+    rep.check("chain final_hidden (mixer)", cmp_bf(&fin, "final_hidden"), 0.999, None, None);
+    let logits = g.linear(p(&fin), md.w("lm_head.weight"), m, 8192, HIDDEN);
+    let lg = g.dl_bf(p(&logits), m * 8192);
+    let wl = fx.f32("logits");
+    rep.check("chain logits", compare(&lg, &wl), 0.999, None, None);
+    let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |a, (i, &x)| if x > a.1 { (i, x) } else { a }).0;
+    let agree = (0..m).filter(|&r| am(&lg[r * 8192..(r + 1) * 8192]) == am(&wl[r * 8192..(r + 1) * 8192])).count();
+    println!("chain logits top-1 agreement {agree}/{m}");
+    rep.finish();
+}
+
+// =========================================================================== QSA selection vs CPU (block dropping)
+#[test]
+fn qwen4_qsa_select_topk_vs_cpu() {
+    let Some((g, md)) = setup() else { return };
+    let mut rep = Report::new();
+    for &(base, budget) in &[(300usize, 16usize), (301, 16), (8000, 512), (2050, 512)] {
+        let m = 8;
+        let st = QsaState::new(base + m + 8, budget);
+        let mut rng = Rng(0x5EED ^ base as u64);
+        // random committed block keys (the launch materializes the blocks it completes)
+        let nb = base / 4;
+        let bk = rng.bf_vec(nb * 128, 1.0);
+        copy_to_device_sync(p(&st.block_keys), &bf_bytes(&bk)).unwrap();
+        let h = up(&bf_bytes(&rng.bf_vec(m * HIDDEN, 1.0)));
+        let pj = qsa_proj(&g, &md, 3, p(&h), m);
+        let o = qsa_run(&g, &md, 3, &pj, 0, m, Pos::Host(base as i32), &st, p(&st.tail));
+        // reference from the GPU's iq / block keys
+        let iq = zeros(m * 512 * 2);
+        let pre = Qwen4Kernels::load().unwrap();
+        pre.qsa_indexer_and_select(
+            &g.s,
+            p(&pj.iqk),
+            p(&iq),
+            &QsaIndexer {
+                q_ln: md.w("layers.3.self_attn.indexer.q_layernorm.weight"),
+                k_ln: md.w("layers.3.self_attn.indexer.k_layernorm.weight"),
+                block_keys: p(&st.block_keys),
+                raw_tail: p(&st.tail),
+                scores: p(&zeros(m * st.max_blocks * 4)),
+                max_blocks: st.max_blocks as i32,
+                budget_blocks: budget as i32,
+            },
+            &QsaSelection { idx: p(&zeros(m * st.max_sel() * 4)), count: p(&zeros(m * 4)), max_sel: st.max_sel() as i32 },
+            m,
+            Pos::Host(base as i32),
+            THETA,
+            EPS,
+        )
+        .unwrap();
+        let iqf = g.dl_bf(p(&iq), m * 512);
+        let bkf = g.dl_bf(p(&st.block_keys), st.max_blocks * 128);
+        let cnt = g.dl_i32(p(&o.sel_cnt), m);
+        let idx = g.dl_i32(p(&o.sel_idx), m * st.max_sel());
+        let mut ok = true;
+        for r in 0..m {
+            let pos = base + r;
+            let c = (pos + 1) / 4;
+            let sc: Vec<f32> = (0..c)
+                .map(|b| {
+                    (0..4).map(|hh| dot(&iqf[(r * 4 + hh) * 128..(r * 4 + hh + 1) * 128], &bkf[b * 128..(b + 1) * 128]).max(0.0)).sum::<f32>()
+                        / 128f32.sqrt()
+                })
+                .collect();
+            let mut ord: Vec<usize> = (0..c).collect();
+            ord.sort_by(|&a, &b| sc[b].partial_cmp(&sc[a]).unwrap().then(a.cmp(&b)));
+            let mut sel: Vec<usize> = ord[..budget.min(c)].to_vec();
+            sel.sort();
+            let mut want: Vec<i32> = sel.iter().flat_map(|&b| (0..4).map(move |j| (4 * b + j) as i32)).collect();
+            want.extend((4 * c..=pos).map(|t| t as i32));
+            let got = &idx[r * st.max_sel()..r * st.max_sel() + cnt[r] as usize];
+            if got != want.as_slice() {
+                ok = false;
+                println!("row {r} pos {pos}: got {} keys, want {}", got.len(), want.len());
+            }
+        }
+        rep.exact(&format!("qsa_select base {base} budget {budget} (C up to {})", (base + m) / 4), ok, format!("counts {cnt:?}"));
+    }
+    rep.finish();
+}
+
+// =========================================================================== M = 1 vs M = 8
+struct Exact<'a> {
+    g: &'a Gpu,
+    rep: Report,
+}
+
+impl Exact<'_> {
+    /// Row 0 of an M = 8 result vs the M = 1 result (`bytes` per row).
+    fn row0(&mut self, name: &str, b8: u64, b1: u64, bytes: usize) {
+        let a = self.g.dl(b8, bytes);
+        let b = self.g.dl(b1, bytes);
+        let bad = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        self.rep.exact(name, bad == 0, format!("({bad}/{bytes} bytes differ)"));
+    }
+}
+
+/// Warm a QSA state with a committed prefill of `n` random tokens.
+fn qsa_warm(g: &Gpu, md: &Model, l: usize, n: usize, st: &QsaState, seed: u64) {
+    let mut rng = Rng(seed);
+    let h = up(&bf_bytes(&rng.bf_vec(n * HIDDEN, 1.0)));
+    qsa_prefill(g, md, l, p(&h), n, 0, st);
+}
+
+/// Warm a DeltaNet state with a committed prefill of `n` random tokens.
+fn dn_warm(g: &Gpu, md: &Model, l: usize, n: usize, st: &DnState, seed: u64) {
+    let mut rng = Rng(seed);
+    let h = up(&bf_bytes(&rng.bf_vec(n * HIDDEN, 1.0)));
+    deltanet_prefill(g, md, l, p(&h), n, st);
+}
+
+#[test]
+fn qwen4_m1_vs_m8_bitexact() {
+    let Some((g, md)) = setup() else { return };
+    let mut ex = Exact { g: &g, rep: Report::new() };
+    let mut rng = Rng(0xC0FFEE);
+    let g = &g;
+    let m = 8;
+    let ids: Vec<i32> = (0..m).map(|i| if i == 3 { 8188 } else { (rng.next() % 8188) as i32 }).collect();
+    let ids_b = up(&as_bytes(&ids));
+    let x = up(&bf_bytes(&rng.bf_vec(m * RESID, 2.0)));
+    let h = up(&bf_bytes(&rng.bf_vec(m * HIDDEN, 1.0)));
+
+    // embedding
+    let (e8, e1) = (zeros(m * RESID * 2), zeros(RESID * 2));
+    g.k.embed_repeat4(&g.s, p(&ids_b), md.w("embed_tokens.weight"), p(&e8), m, HIDDEN).unwrap();
+    g.k.embed_repeat4(&g.s, p(&ids_b), md.w("embed_tokens.weight"), p(&e1), 1, HIDDEN).unwrap();
+    ex.row0("embed_repeat4", p(&e8), p(&e1), RESID * 2);
+    // norms
+    let hcn = md.w("layers.0.attn_hyper_connection.hc_norm.weight");
+    let (n8, n1) = (g.rms(p(&x), hcn, RESID, m, RESID, HIDDEN), g.rms(p(&x), hcn, RESID, 1, RESID, HIDDEN));
+    ex.row0("rmsnorm_1pw group 2048", p(&n8), p(&n1), RESID * 2);
+    let qn = md.w("layers.3.self_attn.q_norm.weight");
+    let (a8, a1) = (g.rms(p(&x), qn, 256, m, 4096, 256), g.rms(p(&x), qn, 256, 1, 4096, 256));
+    ex.row0("rmsnorm_1pw group 256", p(&a8), p(&a1), 4096 * 2);
+    let iqn = md.w("layers.3.self_attn.indexer.q_layernorm.weight");
+    let (b8, b1) = (g.rms(p(&x), iqn, 128, m, 512, 128), g.rms(p(&x), iqn, 128, 1, 512, 128));
+    ex.row0("rmsnorm_1pw group 128", p(&b8), p(&b1), 512 * 2);
+    let z = up(&bf_bytes(&rng.bf_vec(m * 4096, 3.0)));
+    let (y8, y1) = (zeros(m * 4096 * 2), zeros(4096 * 2));
+    let nw = md.w("layers.0.linear_attn.norm.weight");
+    g.k.rmsnorm_gated_sigmoid(&g.s, p(&x), p(&z), nw, p(&y8), m, EPS).unwrap();
+    g.k.rmsnorm_gated_sigmoid(&g.s, p(&x), p(&z), nw, p(&y1), 1, EPS).unwrap();
+    ex.row0("rmsnorm_gated_sigmoid", p(&y8), p(&y1), 4096 * 2);
+    // gemv
+    let w = md.w("layers.0.linear_attn.in_proj_z.weight");
+    let (l8, l1) = (g.linear(p(&h), w, m, 4096, HIDDEN), g.linear(p(&h), w, 1, 4096, HIDDEN));
+    ex.row0("gemv_bf16", p(&l8), p(&l1), 4096 * 2);
+    // hyper-connections
+    let pfx = "layers.0.attn_hyper_connection";
+    let (m8, nn8) = hc_mix(g, &md, pfx, p(&x), m);
+    let (m1, nn1) = hc_mix(g, &md, pfx, p(&x), 1);
+    ex.row0("hc_mix", p(&m8), p(&m1), HIDDEN * 2);
+    let (x8, x1) = (g.clone_buf(&x), g.clone_buf(&x));
+    hc_combine(g, &md, pfx, p(&x8), p(&nn8), p(&h), m);
+    hc_combine(g, &md, pfx, p(&x1), p(&nn1), p(&h), 1);
+    ex.row0("hc_combine", p(&x8), p(&x1), RESID * 2);
+
+    // PLE (non-committing, same committed state)
+    let tab = md.ple_table(1);
+    let st = PleState::new();
+    let (emb8, emb1, r8, r1) = (zeros(m * 4096), zeros(4096), zeros(m * 128), zeros(128));
+    g.k.ple_hash_gather(&g.s, &tab, p(&st.hist), p(&ids_b), m, p(&r8), p(&emb8), false).unwrap();
+    g.k.ple_hash_gather(&g.s, &tab, p(&st.hist), p(&ids_b), 1, p(&r1), p(&emb1), false).unwrap();
+    ex.row0("ple_hash_gather emb", p(&emb8), p(&emb1), 4096);
+    ex.row0("ple_hash_gather row ids", p(&r8), p(&r1), 128);
+    let conv = up(&bf_bytes(&rng.bf_vec(PLE_CONV_STATE * RESID, 1.0)));
+    let kn = up(&bf_bytes(&rng.bf_vec(m * RESID, 1.0)));
+    let v = up(&bf_bytes(&rng.bf_vec(m * HIDDEN, 1.0)));
+    let pw = |n: &str| md.w(&format!("layers.1.ple.{n}.weight"));
+    let run_ple = |mm: usize, xx: &DeviceBuffer| {
+        let (nr, gt, po) = (zeros(mm * RESID * 2), zeros(mm * 16), zeros(mm * RESID * 2));
+        g.k.ple_gate_conv_add(&g.s, p(&n8), p(&kn), p(&v), pw("norm_conv"), pw("conv1d"), p(&conv), p(&nr), p(&gt), p(xx), p(&po), mm, EPS, None).unwrap();
+        (nr, gt, po)
+    };
+    let (xp8, xp1) = (g.clone_buf(&x), g.clone_buf(&x));
+    let (_, gt8, po8) = run_ple(m, &xp8);
+    let (_, gt1, po1) = run_ple(1, &xp1);
+    ex.row0("ple_gate_conv_add gate", p(&gt8), p(&gt1), 16);
+    ex.row0("ple_gate_conv_add out", p(&po8), p(&po1), RESID * 2);
+    ex.row0("ple_gate_conv_add x", p(&xp8), p(&xp1), RESID * 2);
+
+    // DeltaNet
+    let dst = DnState::new();
+    dn_warm(g, &md, 0, 37, &dst, 7);
+    let pj = dn_proj(g, &md, 0, p(&h), m);
+    let cw = md.w("layers.0.linear_attn.conv1d.weight");
+    let (c8, c1) = (zeros(m * DN_CONV_DIM * 2), zeros(DN_CONV_DIM * 2));
+    g.k.deltanet_conv_silu(&g.s, p(&pj.qkv_pre), p(&c8), p(&dst.conv), cw, m, None).unwrap();
+    g.k.deltanet_conv_silu(&g.s, p(&pj.qkv_pre), p(&c1), p(&dst.conv), cw, 1, None).unwrap();
+    ex.row0("deltanet_conv_silu", p(&c8), p(&c1), DN_CONV_DIM * 2);
+    let inp = dn_in(&md, 0, p(&c8), &pj);
+    let (o8, o1) = (zeros(m * 8192), zeros(8192));
+    g.k.deltanet_verify_m8(&g.s, &inp, p(&dst.ssm), p(&o8), m).unwrap();
+    g.k.deltanet_verify_m8(&g.s, &inp, p(&dst.ssm), p(&o1), 1).unwrap();
+    ex.row0("deltanet_verify_m8", p(&o8), p(&o1), 8192);
+    let (s8, s1) = (g.clone_buf(&dst.ssm), g.clone_buf(&dst.ssm));
+    let (q8, q1) = (zeros(m * 8192), zeros(8192));
+    g.k.deltanet_prefill_chunk64(&g.s, &inp, p(&s8), p(&q8), m).unwrap();
+    g.k.deltanet_prefill_chunk64(&g.s, &inp, p(&s1), p(&q1), 1).unwrap();
+    ex.row0("deltanet_prefill_chunk64 (row 0)", p(&q8), p(&q1), 8192);
+
+    // QSA (verify-style launches at pos 39 over a warmed cache; budget 16 blocks)
+    let qst = QsaState::new(128, SYN_BUDGET_BLOCKS);
+    qsa_warm(g, &md, 3, 39, &qst, 11);
+    let qpj = qsa_proj(g, &md, 3, p(&h), m);
+    let r8 = qsa_run(g, &md, 3, &qpj, 0, m, Pos::Host(39), &qst, p(&qst.tail));
+    let r1 = qsa_run(g, &md, 3, &qpj, 0, 1, Pos::Host(39), &qst, p(&qst.tail));
+    ex.row0("qsa_qkv_prep q", p(&r8.q_out), p(&r1.q_out), 8192);
+    ex.row0("qsa_select count", p(&r8.sel_cnt), p(&r1.sel_cnt), 4);
+    ex.row0("qsa_select idx", p(&r8.sel_idx), p(&r1.sel_idx), qst.max_sel() * 4);
+    ex.row0("qsa_sparse_attn_gated", p(&r8.attn), p(&r1.attn), 8192);
+    // paged cache (page 16, reversed page order) gives the same attention
+    {
+        let page = 16usize;
+        let pages = 128 / page;
+        let rowb = 2 * 256 * 2;
+        let kc = g.dl(qst.cache.k, 128 * rowb);
+        let vc = g.dl(qst.cache.v, 128 * rowb);
+        let table: Vec<i32> = (0..pages as i32).rev().collect();
+        let (mut kp, mut vp) = (vec![0u8; 128 * rowb], vec![0u8; 128 * rowb]);
+        for pos in 0..128 {
+            let dst = (table[pos / page] as usize * page + pos % page) * rowb;
+            kp[dst..dst + rowb].copy_from_slice(&kc[pos * rowb..(pos + 1) * rowb]);
+            vp[dst..dst + rowb].copy_from_slice(&vc[pos * rowb..(pos + 1) * rowb]);
+        }
+        let (kb, vb, tb) = (up(&kp), up(&vp), up(&as_bytes(&table)));
+        let cache = QsaCache { k: p(&kb), v: p(&vb), block_table: p(&tb), page_size: page as i32 };
+        let sel = QsaSelection { idx: p(&r8.sel_idx), count: p(&r8.sel_cnt), max_sel: qst.max_sel() as i32 };
+        let splits = Qwen4Kernels::qsa_splits(qst.max_sel());
+        let (op, ml, out) = (zeros(m * 16 * splits * 1024), zeros(m * 16 * splits * 8), zeros(m * 8192));
+        g.k.qsa_sparse_attn_gated(&g.s, p(&r8.q_out), p(&qpj.qg), &cache, &sel, p(&op), p(&ml), p(&out), m).unwrap();
+        ex.row0("qsa attn paged vs contiguous (all 8 rows)", p(&out), p(&r8.attn), m * 8192);
+    }
+
+    // MoE
+    for mode in [MoeMode::W4A16, MoeMode::W4A4] {
+        let (o8, mb8) = moe_run(g, &md, 0, p(&h), m, mode, true);
+        let (o1, mb1) = moe_run(g, &md, 0, p(&h), 1, mode, true);
+        ex.row0(&format!("moe_router ids ({mode:?})"), mb8.routing.topk_ids, mb1.routing.topk_ids, 32);
+        ex.row0(&format!("moe_router weights ({mode:?})"), mb8.routing.topk_w, mb1.routing.topk_w, 16);
+        ex.row0(&format!("moe_forward out ({mode:?})"), p(&o8), p(&o1), HIDDEN * 2);
+    }
+    ex.rep.finish();
+}
+
+// =========================================================================== rollback
+#[test]
+fn qwen4_rollback_verify_reject_commit() {
+    let Some((g, md)) = setup() else { return };
+    let g = &g;
+    let mut rep = Report::new();
+    let m = 8;
+    let same = |rep: &mut Report, name: &str, a: &[u8], b: &[u8]| {
+        let bad = a.iter().zip(b).filter(|(x, y)| x != y).count();
+        if bad != 0 {
+            rep.exact(name, false, format!("{bad}/{} bytes differ", a.len()));
+        }
+        bad == 0
+    };
+    let mut rng = Rng(0xBADC0DE);
+    let ids: Vec<i32> = (0..m).map(|i| if i == 2 || i == 3 { 8188 } else { (rng.next() % 8188) as i32 }).collect();
+    let ids_b = up(&as_bytes(&ids));
+    let x0 = up(&bf_bytes(&rng.bf_vec(m * RESID, 2.0)));
+    let h = up(&bf_bytes(&rng.bf_vec(m * HIDDEN, 1.0)));
+    let qn = up(&bf_bytes(&rng.bf_vec(m * RESID, 1.0)));
+    let kn = up(&bf_bytes(&rng.bf_vec(m * RESID, 1.0)));
+    let v = up(&bf_bytes(&rng.bf_vec(m * HIDDEN, 1.0)));
+    let tab = md.ple_table(1);
+    let pw = |n: &str| md.w(&format!("layers.1.ple.{n}.weight"));
+    let conv0 = bf_bytes(&rng.bf_vec(PLE_CONV_STATE * RESID, 1.0));
+    let dn0 = DnState::new();
+    dn_warm(g, &md, 0, 29, &dn0, 3);
+    let pj = dn_proj(g, &md, 0, p(&h), m);
+    let cw = md.w("layers.0.linear_attn.conv1d.weight");
+    let base = 41usize; // QSA committed length (41 % 4 = 1: tail entry present)
+    let q0 = QsaState::new(128, SYN_BUDGET_BLOCKS);
+    qsa_warm(g, &md, 3, base, &q0, 5);
+    let qpj = qsa_proj(g, &md, 3, p(&h), m);
+    let rowb = 2 * 256 * 2;
+
+    for k in 0..=m {
+        let dev_k = up(&as_bytes(&[k as i32]));
+        let acc = if k % 2 == 1 { Rows::Device(p(&dev_k)) } else { Rows::Host(k as i32) };
+        let mut ok = true;
+        // ---------------- PLE
+        {
+            let (ha, hb) = (up(&as_bytes(&[8188u32, 77])), up(&as_bytes(&[8188u32, 77])));
+            let (ca, cb) = (up(&conv0), up(&conv0));
+            let (xa, xb) = (g.clone_buf(&x0), g.clone_buf(&x0));
+            let (ea, eb) = (zeros(m * 4096), zeros(m * 4096));
+            let (nra, gta) = (zeros(m * RESID * 2), zeros(m * 16));
+            g.k.ple_hash_gather(&g.s, &tab, p(&ha), p(&ids_b), m, 0, p(&ea), false).unwrap();
+            g.k.ple_gate_conv_add(&g.s, p(&qn), p(&kn), p(&v), pw("norm_conv"), pw("conv1d"), p(&ca), p(&nra), p(&gta), p(&xa), 0, m, EPS, None).unwrap();
+            ok &= same(&mut rep, "ple verify left hist untouched", &g.dl(p(&ha), 8), &as_bytes(&[8188u32, 77]));
+            ok &= same(&mut rep, "ple verify left conv untouched", &g.dl(p(&ca), conv0.len()), &conv0);
+            g.k.ple_commit_state(&g.s, p(&ha), p(&ca), p(&ids_b), p(&nra), acc).unwrap();
+            for t in 0..k {
+                let off = |b: &DeviceBuffer, w: usize| p(b) + (t * w) as u64;
+                let (nr, gt) = (zeros(RESID * 2), zeros(16));
+                g.k.ple_hash_gather(&g.s, &tab, p(&hb), off(&ids_b, 4), 1, 0, off(&eb, 4096), true).unwrap();
+                g.k.ple_gate_conv_add(&g.s, off(&qn, RESID * 2), off(&kn, RESID * 2), off(&v, HIDDEN * 2), pw("norm_conv"), pw("conv1d"), p(&cb), p(&nr), p(&gt), off(&xb, RESID * 2), 0, 1, EPS, Some(Rows::Host(1))).unwrap();
+            }
+            ok &= same(&mut rep, &format!("ple hist k={k}"), &g.dl(p(&ha), 8), &g.dl(p(&hb), 8));
+            ok &= same(&mut rep, &format!("ple conv k={k}"), &g.dl(p(&ca), conv0.len()), &g.dl(p(&cb), conv0.len()));
+            ok &= same(&mut rep, &format!("ple emb rows k={k}"), &g.dl(p(&ea), k * 4096), &g.dl(p(&eb), k * 4096));
+            ok &= same(&mut rep, &format!("ple x rows k={k}"), &g.dl(p(&xa), k * RESID * 2), &g.dl(p(&xb), k * RESID * 2));
+        }
+        // ---------------- DeltaNet
+        {
+            let (sa, sb) = (DnState { conv: g.clone_buf(&dn0.conv), ssm: g.clone_buf(&dn0.ssm) }, DnState { conv: g.clone_buf(&dn0.conv), ssm: g.clone_buf(&dn0.ssm) });
+            let conv_before = g.dl(p(&sa.conv), 3 * DN_CONV_DIM * 2);
+            let ssm_n = DN_V_HEADS * 128 * 128 * 4;
+            let ssm_before = g.dl(p(&sa.ssm), ssm_n);
+            let post = zeros(m * DN_CONV_DIM * 2);
+            g.k.deltanet_conv_silu(&g.s, p(&pj.qkv_pre), p(&post), p(&sa.conv), cw, m, None).unwrap();
+            let oa = zeros(m * 8192);
+            let ia = dn_in(&md, 0, p(&post), &pj);
+            g.k.deltanet_verify_m8(&g.s, &ia, p(&sa.ssm), p(&oa), m).unwrap();
+            ok &= same(&mut rep, "deltanet verify left conv untouched", &g.dl(p(&sa.conv), conv_before.len()), &conv_before);
+            ok &= same(&mut rep, "deltanet verify left ssm untouched", &g.dl(p(&sa.ssm), ssm_n), &ssm_before);
+            g.k.deltanet_conv_commit(&g.s, p(&sa.conv), p(&pj.qkv_pre), acc).unwrap();
+            g.k.deltanet_commit_m8(&g.s, &ia, p(&sa.ssm), m, acc).unwrap();
+            let ob = zeros(m * 8192);
+            for t in 0..k {
+                let pt = zeros(DN_CONV_DIM * 2);
+                let row = |b: &DeviceBuffer, w: usize| p(b) + (t * w) as u64;
+                g.k.deltanet_conv_silu(&g.s, row(&pj.qkv_pre, DN_CONV_DIM * 2), p(&pt), p(&sb.conv), cw, 1, Some(Rows::Host(1))).unwrap();
+                let mut ib = dn_in(&md, 0, p(&pt), &pj);
+                ib.a = row(&pj.a, 64);
+                ib.b = row(&pj.b, 64);
+                g.k.deltanet_step_in_place(&g.s, &ib, p(&sb.ssm), row(&ob, 8192)).unwrap();
+            }
+            ok &= same(&mut rep, &format!("deltanet conv k={k}"), &g.dl(p(&sa.conv), conv_before.len()), &g.dl(p(&sb.conv), conv_before.len()));
+            ok &= same(&mut rep, &format!("deltanet ssm k={k}"), &g.dl(p(&sa.ssm), ssm_n), &g.dl(p(&sb.ssm), ssm_n));
+            ok &= same(&mut rep, &format!("deltanet o rows k={k}"), &g.dl(p(&oa), k * 8192), &g.dl(p(&ob), k * 8192));
+        }
+        // ---------------- QSA
+        {
+            let clone = |s: &QsaState| {
+                let n = QsaState::new(128, SYN_BUDGET_BLOCKS);
+                for (d, src) in [(n.cache.k, s.cache.k), (n.cache.v, s.cache.v), (p(&n.block_keys), p(&s.block_keys)), (p(&n.tail), p(&s.tail))] {
+                    let len = if d == p(&n.tail) { 16 * 256 } else if d == p(&n.block_keys) { 32 * 256 } else { 128 * rowb };
+                    bare_cuda::copy_device_async(d, src, len, &g.s).unwrap();
+                }
+                g.sync();
+                n
+            };
+            let (qa, qb) = (clone(&q0), clone(&q0));
+            let kv_before = g.dl(qa.cache.k, base * rowb);
+            let bk_before = g.dl(p(&qa.block_keys), base / 4 * 256);
+            let tail_before = g.dl(p(&qa.tail), base % 4 * 256);
+            let ra = qsa_run(g, &md, 3, &qpj, 0, m, Pos::Host(base as i32), &qa, p(&qa.tail));
+            ok &= same(&mut rep, "qsa verify left K rows < pos untouched", &g.dl(qa.cache.k, base * rowb), &kv_before);
+            ok &= same(&mut rep, "qsa verify left block keys untouched", &g.dl(p(&qa.block_keys), base / 4 * 256), &bk_before);
+            ok &= same(&mut rep, "qsa verify left committed tail untouched", &g.dl(p(&qa.tail), base % 4 * 256), &tail_before);
+            g.k.qsa_tail_commit(&g.s, p(&qa.tail), p(&qa.tail), Pos::Host(base as i32), acc).unwrap();
+            let mut outs_b = Vec::new();
+            for t in 0..k {
+                let rb = qsa_run(g, &md, 3, &qpj, t, 1, Pos::Host((base + t) as i32), &qb, p(&qb.tail));
+                g.k.qsa_tail_commit(&g.s, p(&qb.tail), p(&qb.tail), Pos::Host((base + t) as i32), Rows::Host(1)).unwrap();
+                outs_b.extend(g.dl(p(&rb.attn), 8192));
+            }
+            let nb = base + k;
+            ok &= same(&mut rep, &format!("qsa K cache k={k}"), &g.dl(qa.cache.k, nb * rowb), &g.dl(qb.cache.k, nb * rowb));
+            ok &= same(&mut rep, &format!("qsa V cache k={k}"), &g.dl(qa.cache.v, nb * rowb), &g.dl(qb.cache.v, nb * rowb));
+            ok &= same(&mut rep, &format!("qsa block keys k={k}"), &g.dl(p(&qa.block_keys), nb / 4 * 256), &g.dl(p(&qb.block_keys), nb / 4 * 256));
+            ok &= same(&mut rep, &format!("qsa tail k={k}"), &g.dl(p(&qa.tail), nb % 4 * 256), &g.dl(p(&qb.tail), nb % 4 * 256));
+            ok &= same(&mut rep, &format!("qsa attn rows k={k}"), &g.dl(p(&ra.attn), k * 8192), &outs_b);
+        }
+        rep.exact(
+            &format!("rollback k={k} ({})", if matches!(acc, Rows::Device(_)) { "device len" } else { "host len" }),
+            ok,
+            String::from("PLE hist+conv, DeltaNet conv+ssm, QSA K/V+block keys+tail, outputs"),
+        );
+    }
+    rep.finish();
+}
+
+// =========================================================================== benchmarks
+fn time_us<F: FnMut()>(g: &Gpu, iters: usize, mut f: F) -> f64 {
+    for _ in 0..3 {
+        f();
+    }
+    let start = CudaEvent::new().unwrap();
+    let end = CudaEvent::new().unwrap();
+    start.record(&g.s).unwrap();
+    for _ in 0..iters {
+        f();
+    }
+    end.record(&g.s).unwrap();
+    end.synchronize().unwrap();
+    end.elapsed_ms(&start).unwrap() as f64 * 1000.0 / iters as f64
+}
+
+fn rand_bytes(rng: &mut Rng, n: usize, f: impl Fn(u64) -> u8) -> Vec<u8> {
+    (0..n).map(|_| f(rng.next())).collect()
+}
+
+/// Random NVFP4 expert bank at the real shape (E experts, H 2048, I 512).
+fn rand_experts(rng: &mut Rng, e: usize, bufs: &mut Vec<DeviceBuffer>) -> NvFp4Experts {
+    let (h, it) = (HIDDEN, 512);
+    let mut put = |v: Vec<u8>| {
+        let b = up(&v);
+        let ptr = p(&b);
+        bufs.push(b);
+        ptr
+    };
+    let scale = |x: u64| 0x30 + (x % 16) as u8; // ue4m3 ~0.5 .. 0.94
+    NvFp4Experts {
+        w13_packed: put(rand_bytes(rng, e * 2 * it * h / 2, |x| x as u8)),
+        w13_scale: put(rand_bytes(rng, e * 2 * it * h / 16, scale)),
+        w13_scale2: put(as_bytes(&vec![0.002f32; 2 * e])),
+        w13_input_scale: put(as_bytes(&vec![0.0016f32; 2 * e])),
+        w2_packed: put(rand_bytes(rng, e * h * it / 2, |x| x as u8)),
+        w2_scale: put(rand_bytes(rng, e * h * it / 16, scale)),
+        w2_scale2: put(as_bytes(&vec![0.002f32; e])),
+        w2_input_scale: put(as_bytes(&vec![0.0075f32; e])),
+        n_experts: e as i32,
+        hidden: h as i32,
+        inter: it as i32,
+    }
+}
+
+#[test]
+#[ignore = "benchmark: cargo test -p bare-cuda --release --test qwen4_kbench -- --ignored --nocapture"]
+fn qwen4_kbench_timings() {
+    let Some((g, md)) = setup() else { return };
+    let g = &g;
+    let mut rng = Rng(0xBE7C4);
+    let iters = 50;
+    let mut rows: Vec<(String, f64, f64)> = Vec::new();
+    let mut bufs = Vec::new();
+    let exp256 = rand_experts(&mut rng, 256, &mut bufs);
+    let router256 = up(&bf_bytes(&rng.bf_vec(256 * HIDDEN, 0.05)));
+    let shared = md.moe(0).shared;
+    // QSA state: 8196 committed tokens, real budget 512 blocks -> 2051 attended keys at pos 8195
+    let qst = QsaState::new(8200, 512);
+    copy_to_device_sync(qst.cache.k, &bf_bytes(&rng.bf_vec(8200 * 512, 1.0))).unwrap();
+    copy_to_device_sync(qst.cache.v, &bf_bytes(&rng.bf_vec(8200 * 512, 1.0))).unwrap();
+    copy_to_device_sync(p(&qst.block_keys), &bf_bytes(&rng.bf_vec(2050 * 128, 1.0))).unwrap();
+    copy_to_device_sync(p(&qst.tail), &bf_bytes(&rng.bf_vec(16 * 128, 1.0))).unwrap();
+    let tab = md.ple_table(1);
+    let pw = |n: &str| md.w(&format!("layers.1.ple.{n}.weight"));
+    for &m in &[1usize, 8] {
+        let mut t: Vec<(String, f64)> = Vec::new();
+        let x = up(&bf_bytes(&rng.bf_vec(m * RESID, 2.0)));
+        let h = up(&bf_bytes(&rng.bf_vec(m * HIDDEN, 1.0)));
+        let normed = zeros(m * RESID * 2);
+        let hcn = md.w("layers.0.attn_hyper_connection.hc_norm.weight");
+        t.push(("rmsnorm_1pw 8192/g2048".into(), time_us(g, iters, || g.k.rmsnorm_1pw_grouped(&g.s, p(&x), RESID, hcn, RESID, p(&normed), RESID, m, RESID, HIDDEN, EPS).unwrap())));
+        let (tt, mixed) = (zeros(m * 512), zeros(m * HIDDEN * 2));
+        let pfx = "layers.0.attn_hyper_connection";
+        let (dw, uw, iw) = (md.w(&format!("{pfx}.input_mix_weight_down.weight")), md.w(&format!("{pfx}.input_mix_weight_up.weight")), md.w(&format!("{pfx}.block_inject_weight.weight")));
+        t.push(("hc_mix (down+silu, up+sigmoid+mean)".into(), time_us(g, iters, || g.k.hc_mix(&g.s, p(&normed), dw, uw, p(&tt), p(&mixed), m).unwrap())));
+        t.push(("hc_combine".into(), time_us(g, iters, || g.k.hc_combine(&g.s, p(&x), p(&normed), p(&h), iw, m).unwrap())));
+        // PLE
+        let ids = up(&as_bytes(&(0..m as i32).map(|i| 100 + 37 * i).collect::<Vec<_>>()));
+        let (hist, emb) = (up(&as_bytes(&[8188u32, 8188])), zeros(m * 4096));
+        t.push(("ple_hash_gather (verify)".into(), time_us(g, iters, || g.k.ple_hash_gather(&g.s, &tab, p(&hist), p(&ids), m, 0, p(&emb), false).unwrap())));
+        let (conv, nr, gt, v) = (zeros(9 * RESID * 2), zeros(m * RESID * 2), zeros(m * 16), up(&bf_bytes(&rng.bf_vec(m * HIDDEN, 1.0))));
+        t.push(("ple_gate_conv_add (verify)".into(), time_us(g, iters, || g.k.ple_gate_conv_add(&g.s, p(&normed), p(&normed), p(&v), pw("norm_conv"), pw("conv1d"), p(&conv), p(&nr), p(&gt), p(&x), 0, m, EPS, None).unwrap())));
+        // DeltaNet
+        let dst = DnState::new();
+        let pre = up(&bf_bytes(&rng.bf_vec(m * DN_CONV_DIM, 1.0)));
+        let post = zeros(m * DN_CONV_DIM * 2);
+        let cw = md.w("layers.0.linear_attn.conv1d.weight");
+        t.push(("deltanet_conv_silu".into(), time_us(g, iters, || g.k.deltanet_conv_silu(&g.s, p(&pre), p(&post), p(&dst.conv), cw, m, None).unwrap())));
+        let ab = up(&bf_bytes(&rng.bf_vec(m * 32, 1.0)));
+        let inp = DeltaNetIn { qkv: p(&post), ld_qkv: DN_CONV_DIM as i32, a: p(&ab), b: p(&ab), ld_ab: 32, a_log: md.w("layers.0.linear_attn.A_log"), dt_bias: md.w("layers.0.linear_attn.dt_bias") };
+        let o = zeros(m * 8192);
+        t.push(("deltanet_verify_m8".into(), time_us(g, iters, || g.k.deltanet_verify_m8(&g.s, &inp, p(&dst.ssm), p(&o), m).unwrap())));
+        t.push(("deltanet_commit_m8 (all rows)".into(), time_us(g, iters, || g.k.deltanet_commit_m8(&g.s, &inp, p(&dst.ssm), m, Rows::Host(m as i32)).unwrap())));
+        // QSA at 2051 attended keys (pos 8195 - m + 1 .. 8195)
+        let qpj = QsaProj {
+            qg: up(&bf_bytes(&rng.bf_vec(m * 8192, 1.0))),
+            kp: up(&bf_bytes(&rng.bf_vec(m * 512, 1.0))),
+            vp: up(&bf_bytes(&rng.bf_vec(m * 512, 1.0))),
+            iqk: up(&bf_bytes(&rng.bf_vec(m * 640, 1.0))),
+        };
+        let pos = Pos::Host((8196 - m) as i32);
+        let wq = |n: &str| md.w(&format!("layers.3.self_attn.{n}.weight"));
+        let q_out = zeros(m * 8192);
+        t.push(("qsa_qkv_prep".into(), time_us(g, iters, || g.k.qsa_qkv_prep(&g.s, p(&qpj.qg), p(&qpj.kp), p(&qpj.vp), wq("q_norm"), wq("k_norm"), p(&q_out), &qst.cache, m, pos, THETA, EPS).unwrap())));
+        let (iq, sc, si, scn) = (zeros(m * 1024), zeros(m * qst.max_blocks * 4), zeros(m * qst.max_sel() * 4), zeros(m * 4));
+        let idx = QsaIndexer { q_ln: wq("indexer.q_layernorm"), k_ln: wq("indexer.k_layernorm"), block_keys: p(&qst.block_keys), raw_tail: p(&qst.tail), scores: p(&sc), max_blocks: qst.max_blocks as i32, budget_blocks: 512 };
+        let sel = QsaSelection { idx: p(&si), count: p(&scn), max_sel: qst.max_sel() as i32 };
+        t.push(("qsa_indexer_and_select (C=2049, top 512)".into(), time_us(g, iters, || g.k.qsa_indexer_and_select(&g.s, p(&qpj.iqk), p(&iq), &idx, &sel, m, pos, THETA, EPS).unwrap())));
+        let cnt = g.dl_i32(p(&scn), m);
+        let splits = Qwen4Kernels::qsa_splits(qst.max_sel());
+        let (op, ml, out) = (zeros(m * 16 * splits * 1024), zeros(m * 16 * splits * 8), zeros(m * 8192));
+        t.push((format!("qsa_sparse_attn_gated ({} keys)", cnt[m - 1]), time_us(g, iters, || g.k.qsa_sparse_attn_gated(&g.s, p(&q_out), p(&qpj.qg), &qst.cache, &sel, p(&op), p(&ml), p(&out), m).unwrap())));
+        // MoE, 256 experts
+        for topk in [8usize, 4] {
+            let mb = moe_bufs(m, topk, 256, 512);
+            let out = zeros(m * HIDDEN * 2);
+            t.push((format!("moe_router E256 top{topk}"), time_us(g, iters, || g.k.moe_router(&g.s, p(&h), p(&router256), m, 256, topk, &mb.routing, 0).unwrap())));
+            for mode in [MoeMode::W4A16, MoeMode::W4A4] {
+                g.k.moe_router(&g.s, p(&h), p(&router256), m, 256, topk, &mb.routing, 0).unwrap();
+                g.k.moe_align(&g.s, &mb.routing, m, topk, 256).unwrap();
+                t.push((format!("moe experts {mode:?} E256 top{topk}"), time_us(g, iters, || g.k.moe_experts(&g.s, mode, p(&h), &exp256, &mb.routing, &mb.scratch, m, topk).unwrap())));
+                t.push((format!("moe_forward {mode:?} E256 top{topk} (+shared)"), time_us(g, iters, || g.k.moe_forward(&g.s, mode, p(&h), p(&router256), &exp256, &shared, &mb.routing, &mb.scratch, p(&out), m, topk).unwrap())));
+            }
+        }
+        for (name, us) in t {
+            if m == 1 {
+                rows.push((name, us, 0.0));
+            } else if let Some(r) = rows.iter_mut().find(|r| r.0 == name || (r.0.starts_with("qsa_sparse") && name.starts_with("qsa_sparse"))) {
+                r.2 = us;
+            }
+        }
+    }
+    // prefill
+    let mut pre_rows = Vec::new();
+    for &m in &[64usize, 512, 2048] {
+        let dst = DnState::new();
+        let post = up(&bf_bytes(&rng.bf_vec(m * DN_CONV_DIM, 1.0)));
+        let ab = up(&bf_bytes(&rng.bf_vec(m * 32, 1.0)));
+        let inp = DeltaNetIn { qkv: p(&post), ld_qkv: DN_CONV_DIM as i32, a: p(&ab), b: p(&ab), ld_ab: 32, a_log: md.w("layers.0.linear_attn.A_log"), dt_bias: md.w("layers.0.linear_attn.dt_bias") };
+        let o = zeros(m * 8192);
+        pre_rows.push((m, time_us(g, 10, || g.k.deltanet_prefill_chunk64(&g.s, &inp, p(&dst.ssm), p(&o), m).unwrap())));
+    }
+    println!("\n{:<48} {:>10} {:>10}", "kernel (real shapes)", "M=1 us", "M=8 us");
+    for (n, a, b) in &rows {
+        println!("{n:<48} {a:>10.1} {b:>10.1}");
+    }
+    for (m, us) in pre_rows {
+        println!("{:<48} {:>10.1}", format!("deltanet_prefill_chunk64 M={m}"), us);
+    }
+}
+
+// =========================================================================== CUDA graph
+/// verify -> commit with device-side position and accepted length, captured once in a CUDA
+/// graph and replayed for several k; results must equal eager launches with host values.
+#[test]
+fn qwen4_graph_verify_commit_device_len() {
+    let Some((g, md)) = setup() else { return };
+    let g = &g;
+    let mut rep = Report::new();
+    let m = 8;
+    let mut rng = Rng(0x6A4F);
+    let h = up(&bf_bytes(&rng.bf_vec(m * HIDDEN, 1.0)));
+    let base = 42usize;
+    // pristine states
+    let dn0 = DnState::new();
+    dn_warm(g, &md, 0, 23, &dn0, 9);
+    let q0 = QsaState::new(128, SYN_BUDGET_BLOCKS);
+    qsa_warm(g, &md, 3, base, &q0, 13);
+    let pj = dn_proj(g, &md, 0, p(&h), m);
+    let qpj = qsa_proj(g, &md, 3, p(&h), m);
+    let cw = md.w("layers.0.linear_attn.conv1d.weight");
+    let wq = |n: &str| md.w(&format!("layers.3.self_attn.{n}.weight"));
+    let snapshot = |src: &DnState, sq: &QsaState, dst: &DnState, dq: &QsaState| {
+        for (d, s, n) in [
+            (p(&dst.conv), p(&src.conv), 3 * DN_CONV_DIM * 2),
+            (p(&dst.ssm), p(&src.ssm), DN_V_HEADS * 128 * 128 * 4),
+            (dq.cache.k, sq.cache.k, 128 * 1024),
+            (dq.cache.v, sq.cache.v, 128 * 1024),
+            (p(&dq.block_keys), p(&sq.block_keys), 32 * 256),
+            (p(&dq.tail), p(&sq.tail), 16 * 256),
+        ] {
+            bare_cuda::copy_device_async(d, s, n, &g.s).unwrap();
+        }
+        g.sync();
+    };
+    // persistent buffers used by the graph
+    let (dg, qg) = (DnState::new(), QsaState::new(128, SYN_BUDGET_BLOCKS));
+    let d_pos = up(&as_bytes(&[base as i32]));
+    let d_k = up(&as_bytes(&[0i32]));
+    let post = zeros(m * DN_CONV_DIM * 2);
+    let o = zeros(m * 8192);
+    let q_out = zeros(m * 8192);
+    let iq = zeros(m * 1024);
+    let scores = zeros(m * qg.max_blocks * 4);
+    let (sel_i, sel_c) = (zeros(m * qg.max_sel() * 4), zeros(m * 4));
+    let splits = Qwen4Kernels::qsa_splits(qg.max_sel());
+    let (op, ml, attn) = (zeros(m * 16 * splits * 1024), zeros(m * 16 * splits * 8), zeros(m * 8192));
+    let idx = QsaIndexer {
+        q_ln: wq("indexer.q_layernorm"),
+        k_ln: wq("indexer.k_layernorm"),
+        block_keys: p(&qg.block_keys),
+        raw_tail: p(&qg.tail),
+        scores: p(&scores),
+        max_blocks: qg.max_blocks as i32,
+        budget_blocks: qg.budget_blocks as i32,
+    };
+    let sel = QsaSelection { idx: p(&sel_i), count: p(&sel_c), max_sel: qg.max_sel() as i32 };
+    let run = |pos: Pos, acc: Rows| -> Result<(), bare_cuda::CudaError> {
+        let k = &g.k;
+        k.deltanet_conv_silu(&g.s, p(&pj.qkv_pre), p(&post), p(&dg.conv), cw, m, None)?;
+        let inp = dn_in(&md, 0, p(&post), &pj);
+        k.deltanet_verify_m8(&g.s, &inp, p(&dg.ssm), p(&o), m)?;
+        k.deltanet_conv_commit(&g.s, p(&dg.conv), p(&pj.qkv_pre), acc)?;
+        k.deltanet_commit_m8(&g.s, &inp, p(&dg.ssm), m, acc)?;
+        k.qsa_qkv_prep(&g.s, p(&qpj.qg), p(&qpj.kp), p(&qpj.vp), wq("q_norm"), wq("k_norm"), p(&q_out), &qg.cache, m, pos, THETA, EPS)?;
+        k.qsa_indexer_and_select(&g.s, p(&qpj.iqk), p(&iq), &idx, &sel, m, pos, THETA, EPS)?;
+        k.qsa_sparse_attn_gated(&g.s, p(&q_out), p(&qpj.qg), &qg.cache, &sel, p(&op), p(&ml), p(&attn), m)?;
+        k.qsa_tail_commit(&g.s, p(&qg.tail), p(&qg.tail), pos, acc)
+    };
+    let graph = bare_cuda::CudaGraphExec::capture(&g.s, || run(Pos::Device(p(&d_pos)), Rows::Device(p(&d_k)))).unwrap();
+    let state_bytes = |dq: &QsaState, ds: &DnState| -> Vec<u8> {
+        let mut v = g.dl(p(&ds.conv), 3 * DN_CONV_DIM * 2);
+        v.extend(g.dl(p(&ds.ssm), DN_V_HEADS * 128 * 128 * 4));
+        for (b, n) in [(dq.cache.k, 128 * 1024), (dq.cache.v, 128 * 1024), (p(&dq.block_keys), 32 * 256), (p(&dq.tail), 16 * 256)] {
+            v.extend(g.dl(b, n));
+        }
+        v.extend(g.dl(p(&o), m * 8192));
+        v.extend(g.dl(p(&attn), m * 8192));
+        v
+    };
+    for k in [0usize, 3, 5, 8] {
+        snapshot(&dn0, &q0, &dg, &qg);
+        copy_to_device_sync(p(&d_k), &as_bytes(&[k as i32])).unwrap();
+        graph.launch(&g.s).unwrap();
+        let a = state_bytes(&qg, &dg);
+        snapshot(&dn0, &q0, &dg, &qg);
+        run(Pos::Host(base as i32), Rows::Host(k as i32)).unwrap();
+        let b = state_bytes(&qg, &dg);
+        let bad = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        rep.exact(&format!("graph replay (device pos/len) k={k} vs eager"), bad == 0, format!("{bad}/{} bytes differ", a.len()));
+    }
+    rep.finish();
+}
