@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bare_cuda::{CudaContext, CudaDevice, DeviceBuffer};
-use bare_model::prefix_cache::{ssd_cache::SsdCacheConfig, SSD_LIMIT_FILE};
+use bare_model::prefix_cache::{ssd_cache, ssd_cache::SsdCacheConfig, SSD_LIMIT_FILE};
 use bare_model::structured::{Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::tokenizer::{
     history_before_last_input, render_chat_history, strict_token_prefix, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_END_SAMPLING, TOK_MSG_MODEL,
@@ -14,11 +14,13 @@ use bare_model::tokenizer::{
 use bare_model::{
     find_stop_suffix, format_chat_prompt, generate_speculative_sampled_stream,
     generate_speculative_structured_stream, generate_speculative_with_lookup_history,
-    image_placeholder_token_id, load_image_source, parse_reasoning_effort_str, render_chat_prompt,
-    BareModelEngine, BareTokenizer, DFlash2Engine, DsparkEngine, DsparkWeights, InklingBatchEngine, InklingEngine,
-    InklingModelConfig, InklingStreamParser, InklingTextWeights, ModelKind, ParsedDelta, PrefixCache, QuantConfig,
-    SafetensorsArchive, SamplingParams, ShardConfig, SpecDrafter, VisionEngine, DEFAULT_POOL_TOKENS, DRAFT_STEPS_AUTO,
-    MAX_LANES, MAX_PREFILL_B,
+    image_placeholder_token_id, is_qwen4_dir, load_image_source, parse_reasoning_effort_str,
+    reject_multimodal_inputs, render_chat_prompt, BareModelEngine, BareTokenizer, DFlash2Engine,
+    DsparkEngine, DsparkWeights, InklingBatchEngine, InklingEngine, InklingModelConfig,
+    InklingStreamParser, InklingTextWeights, ModelKind, ParsedDelta, PrefixCache, QuantConfig,
+    Qwen4Config, Qwen4DrafterInspect, Qwen4Inspect, SafetensorsArchive, SamplingParams,
+    ShardConfig, SpecDrafter, VisionEngine, DEFAULT_POOL_TOKENS, DRAFT_STEPS_AUTO, MAX_LANES,
+    MAX_PREFILL_B,
 };
 use bare_runtime::comm::NoopCommunicator;
 use bare_runtime::diag::run_system_diag;
@@ -37,7 +39,7 @@ fn print_help() {
     println!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Run prefill and decode throughput benchmark\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect or clear NVMe SSD prefix cache files\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --fp8-dense                       FP8 dense projections / LM head\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Run prefill and decode throughput benchmark\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --fp8-dense                       FP8 dense projections / LM head\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version"
     );
 }
@@ -348,6 +350,8 @@ fn run_diag(args: &[String]) -> Result<(), String> {
 fn run_inspect(args: &[String]) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = None;
     let mut mem_cfg = MemoryGuardConfig::default();
+    let mut drafter: Option<PathBuf> = None;
+    let mut fp8_dense = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -355,8 +359,14 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
                 let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
                 mem_cfg.max_mem_bytes = Some(gb.saturating_mul(GIB));
             }
+            "--drafter" => {
+                drafter = Some(PathBuf::from(parse_str_flag(args, &mut i, "--drafter")?))
+            }
+            "--fp8-dense" => fp8_dense = true,
             "-h" | "--help" => {
-                println!("USAGE: bare inspect <model_dir> [--max-mem-gb <N>]");
+                println!(
+                    "USAGE: bare inspect <model_dir> [--drafter <dflash2_dir>] [--fp8-dense] [--max-mem-gb <N>]"
+                );
                 return Ok(());
             }
             other if !other.starts_with('-') && model_dir.is_none() => {
@@ -367,8 +377,17 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let model_spec = model_dir.ok_or_else(|| String::from("usage: bare inspect <model_dir_or_hf_repo>"))?;
+    let model_spec =
+        model_dir.ok_or_else(|| String::from("usage: bare inspect <model_dir_or_hf_repo>"))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), true)?;
+    if Qwen4Config::is_qwen4_dir(&dir) {
+        return run_inspect_qwen4(&dir, &mem_cfg, drafter.as_deref(), fp8_dense);
+    }
+    if drafter.is_some() || fp8_dense {
+        return Err(String::from(
+            "--drafter/--fp8-dense apply to Qwen4 checkpoints; use --spec for Inkling",
+        ));
+    }
     let t0 = Instant::now();
 
     let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
@@ -378,8 +397,7 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     let mtp_st = SafetensorsArchive::open(dir.join("mtp.safetensors"))?;
 
     let text_weights = InklingTextWeights::bind(&main_st, &cfg, &quant, ShardConfig::default())?;
-    let dspark_weights =
-        DsparkWeights::bind(&mtp_st, &cfg.mtp_config, cfg.text_config.vocab_size)?;
+    let dspark_weights = DsparkWeights::bind(&mtp_st, &cfg.mtp_config, cfg.text_config.vocab_size)?;
 
     let tokenizer = BareTokenizer::from_dir(&dir)?;
     let sample = "Hello, DGX Spark!";
@@ -434,6 +452,263 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     );
     println!("Cold-Load Time: {:.1} ms", elapsed_ms);
     Ok(())
+}
+
+fn with_commas(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn qwen4_budget_row(
+    label: &str,
+    total_bytes: u64,
+    weights_bytes: u64,
+    drafter_bytes: u64,
+) -> String {
+    let os_reserve = if total_bytes <= 72 * GIB {
+        8 * GIB
+    } else {
+        12 * GIB
+    };
+    let b = MemoryGuard::qwen4_budget(total_bytes, os_reserve, weights_bytes, drafter_bytes, 1);
+    format!(
+        "{label:<14}: max {} tokens | state {:.2} GiB @ max | ceiling {:.2} GiB (os reserve {:.0} GiB)",
+        with_commas(b.max_context_tokens),
+        round2(b.state_bytes_at(b.max_context_tokens) as f64 / GIB as f64),
+        (b.total_bytes - b.os_reserve_bytes) as f64 / GIB as f64,
+        b.os_reserve_bytes as f64 / GIB as f64,
+    )
+}
+
+/// Round half away from zero (Rust's `{:.2}` rounds half to even, so 20.625 would print
+/// as 20.62; operators expect 20.63).
+fn round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+fn run_inspect_qwen4(
+    dir: &Path,
+    mem_cfg: &MemoryGuardConfig,
+    drafter: Option<&Path>,
+    fp8_dense: bool,
+) -> Result<(), String> {
+    let t0 = Instant::now();
+    let inspect = Qwen4Inspect::from_dir(dir)?;
+    let cfg = &inspect.config;
+    let drafter_dir = match drafter {
+        Some(p) => Some(p.to_path_buf()),
+        None => {
+            let candidate = dir.join("Dflash2");
+            candidate.join("config.json").is_file().then_some(candidate)
+        }
+    };
+    let drafter_inspect = drafter_dir
+        .as_deref()
+        .map(Qwen4DrafterInspect::from_dir)
+        .transpose()?;
+
+    let full = cfg.full_attention_layers();
+    let full_list = full
+        .iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let eos = cfg
+        .eos_token_ids
+        .iter()
+        .map(|t| t.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let fc = drafter_inspect
+        .as_ref()
+        .map(|d| format!("{:?}", d.fc_shape))
+        .unwrap_or_else(|| String::from("n/a"));
+
+    println!("=== BARE Qwen4 Inspect ===");
+    println!("Model dir     : {}", dir.display());
+    println!(
+        "Architecture  : {} ({}) | {} layers | {} linear_attention + {} full_attention",
+        cfg.model_type,
+        cfg.text_model_type,
+        cfg.num_hidden_layers,
+        cfg.linear_attention_layers().len(),
+        full.len()
+    );
+    println!("QSA layers    : {full_list}");
+    println!(
+        "Hyper-conn    : {} streams, lowrank {} | final hyper_connection_mixer present",
+        cfg.hc_count, cfg.hc_lowrank
+    );
+    println!(
+        "PLE           : layer_ids {:?} (1-indexed) -> {} layer(s) | {} FP8 shards [{}, {}]",
+        cfg.ple_layer_ids,
+        cfg.ple_layers_zero_based().len(),
+        cfg.split_ngram_parts,
+        qwen4_config_shard_rows(),
+        cfg.hidden_size / 16
+    );
+    println!(
+        "MoE           : {} experts, top-{} | intermediate {} | shared_expert BF16 + gate [1, {}]",
+        cfg.num_experts, cfg.num_experts_per_tok, cfg.moe_intermediate_size, cfg.hidden_size
+    );
+    println!(
+        "Experts       : {} tensors | {} bytes ({:.3} GiB)",
+        inspect.experts.tensors,
+        inspect.experts.bytes,
+        inspect.experts.bytes as f64 / GIB as f64
+    );
+    println!(
+        "PLE shards    : {} tensors | {} bytes ({:.3} GiB)",
+        inspect.ple_shards.tensors,
+        inspect.ple_shards.bytes,
+        inspect.ple_shards.bytes as f64 / GIB as f64
+    );
+    println!(
+        "Dense weights : {} tensors | {} bytes ({:.3} GiB)",
+        inspect.dense.tensors,
+        inspect.dense.bytes,
+        inspect.dense.bytes as f64 / GIB as f64
+    );
+    println!(
+        "Text payload  : {} bytes ({:.3} GiB)",
+        inspect.text_payload_bytes(),
+        inspect.text_payload_bytes() as f64 / GIB as f64
+    );
+    println!(
+        "Skipped vision: {} tensors | {} bytes ({:.3} GiB)",
+        inspect.vision.tensors,
+        inspect.vision.bytes,
+        inspect.vision.bytes as f64 / GIB as f64
+    );
+    println!(
+        "Skipped MTP   : {} tensors | {} bytes ({:.3} GiB)",
+        inspect.mtp.tensors,
+        inspect.mtp.bytes,
+        inspect.mtp.bytes as f64 / GIB as f64
+    );
+    println!(
+        "Payload total : {} bytes ({:.3} GiB) across {} shards",
+        inspect.total_payload_bytes,
+        inspect.total_payload_bytes as f64 / GIB as f64,
+        inspect.shards
+    );
+    println!(
+        "Quantization  : {} | NVFP4 group_size 16 x{} experts | FP8 PLE",
+        cfg.quant_algo, cfg.nvfp4_expert_layers
+    );
+    println!("EOS tokens    : [{eos}]");
+    println!(
+        "Text-only     : vision/video requests rejected with \"{}\"",
+        bare_model::qwen4_config::MULTIMODAL_REJECT_MESSAGE
+    );
+
+    if let Some(d) = drafter_inspect.as_ref() {
+        println!();
+        println!("=== DFlash2 Drafter ===");
+        println!(
+            "Dir           : {}",
+            drafter_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        );
+        println!(
+            "Tensors       : {} ({}) | {} bytes ({:.3} GiB)",
+            d.tensor_count,
+            d.dtype.as_deref().unwrap_or("unknown"),
+            d.payload_bytes,
+            d.payload_bytes as f64 / GIB as f64
+        );
+        println!("Taps          : target_layer_ids={:?}", d.target_layer_ids);
+        println!(
+            "Block/Mask    : block_size={} mask_token_id={} sliding_window={}",
+            d.block_size, d.mask_token_id, d.sliding_window
+        );
+        println!(
+            "Selector      : rank={} top_k={} final_logit_softcapping={:?}",
+            d.selector_rank, d.selector_top_k, d.final_logit_softcapping
+        );
+        println!(
+            "Shapes        : fc.weight={fc} | {} layers x {} heads / {} kv heads x {} dim",
+            d.num_hidden_layers, d.num_attention_heads, d.num_key_value_heads, d.head_dim
+        );
+    }
+
+    let weights_bytes = if fp8_dense {
+        MemoryGuard::qwen4_active_text_weights_bytes(true)
+    } else {
+        inspect.text_payload_bytes()
+    };
+    let drafter_bytes = if drafter_inspect.is_some() {
+        MemoryGuard::qwen4_drafter_bytes(fp8_dense)
+    } else {
+        0
+    };
+
+    println!();
+    println!("=== Memory Budget (fp8_dense={fp8_dense}) ===");
+    println!(
+        "Active text   : {} bytes ({:.3} GiB)",
+        weights_bytes,
+        weights_bytes as f64 / GIB as f64
+    );
+    println!(
+        "Drafter       : {} bytes ({:.3} GiB){}",
+        drafter_bytes,
+        drafter_bytes as f64 / GIB as f64,
+        if drafter_inspect.is_some() {
+            ""
+        } else {
+            " (not loaded)"
+        }
+    );
+    println!(
+        "Fixed state   : {} bytes ({:.2} MiB) per lane",
+        MemoryGuard::qwen4_fixed_state_per_lane_bytes(),
+        MemoryGuard::qwen4_fixed_state_per_lane_bytes() as f64 / MIB as f64
+    );
+    println!(
+        "Growing state : {} bytes/token ({:.2} KiB/token)",
+        MemoryGuard::qwen4_state_bytes_per_token(),
+        round2(MemoryGuard::qwen4_state_bytes_per_token() as f64 / 1024.0)
+    );
+    println!(
+        "State tiers   : 262,144 tok -> {:.2} GiB | 524,288 tok -> {:.2} GiB | 1,048,576 tok -> {:.2} GiB",
+        round2(bare_runtime::mem_guard::qwen4::context_state_bytes(262_144) as f64 / GIB as f64),
+        round2(bare_runtime::mem_guard::qwen4::context_state_bytes(524_288) as f64 / GIB as f64),
+        round2(bare_runtime::mem_guard::qwen4::context_state_bytes(1_048_576) as f64 / GIB as f64)
+    );
+    let mut budgets = vec![
+        (String::from("128 GiB"), 128 * GIB),
+        (String::from("64 GiB"), 64 * GIB),
+    ];
+    if let Some(cap) = mem_cfg.max_mem_bytes {
+        if cap != 128 * GIB && cap != 64 * GIB {
+            budgets.push((format!("{:.0} GiB cap", cap as f64 / GIB as f64), cap));
+        }
+    }
+    for (label, total) in budgets {
+        println!(
+            "{}",
+            qwen4_budget_row(&label, total, weights_bytes, drafter_bytes)
+        );
+    }
+    println!(
+        "Cold-Load Time: {:.1} ms",
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+fn qwen4_config_shard_rows() -> usize {
+    bare_model::qwen4_config::PLE_NGRAM_SHARD_ROWS
 }
 
 /// Images spliced into a prompt: (token offset of the image, image payload, image token count).
@@ -547,8 +822,15 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let model_spec = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
+    let model_spec =
+        model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
+    if is_qwen4_dir(&dir) {
+        reject_multimodal_inputs(images.len(), 0)?;
+        return Err(String::from(
+            "Qwen4 text inference is not available in this build; use `bare inspect` to validate the checkpoint",
+        ));
+    }
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
         let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
@@ -746,8 +1028,14 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         return Err("--reasoning-effort requires --chat in bare bench".into());
     }
     let reasoning_effort = reasoning_effort.unwrap_or(0.9);
-    let model_spec = model_dir.ok_or_else(|| String::from("usage: bare bench <model_dir_or_hf_repo> ..."))?;
+    let model_spec =
+        model_dir.ok_or_else(|| String::from("usage: bare bench <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
+    if is_qwen4_dir(&dir) {
+        return Err(String::from(
+            "Qwen4 text inference is not available in this build; use `bare inspect` to validate the checkpoint",
+        ));
+    }
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
         let opts = qwen_cli::QwenOpts { max_seq_len, prefill_chunk, exact_prefill, fp8_lm_head: fp8_dense, mem_cfg };
@@ -2130,61 +2418,74 @@ fn ssd_budget_from_env() -> u64 {
 
 const SSD_MAGIC: &[u8; 8] = b"BARESSD1";
 
-// ssd_cache's v1 header starts with a fixed 96-byte record followed by u32
-// token ids. The payload itself is checked when the engine restores an entry.
-fn ssd_header_tokens(reader: &mut impl std::io::Read, file_bytes: u64) -> Result<u64, String> {
-    use bare_model::prefix_cache::ssd_cache::checksum;
-
-    let mut header = [0u8; 96];
-    reader.read_exact(&mut header).map_err(|e| e.to_string())?;
-    let u32_at = |i| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
-    let u64_at = |i| u64::from_le_bytes(header[i..i + 8].try_into().unwrap());
-    if &header[..8] != SSD_MAGIC || u32_at(8) != 1 || checksum(&header[..80]) != u64_at(80) {
-        return Err("invalid v1 header".into());
-    }
-    let tokens = u64_at(48);
-    let header_len = u64::from(u32_at(12));
-    let aligned = |n: u64| n.checked_add(4095).map(|n| n & !4095);
-    let total = aligned(header_len).and_then(|h| aligned(u64_at(56)).and_then(|p| h.checked_add(p)));
-    if tokens == 0 || tokens != u64_at(40)
-        || tokens.checked_mul(4).and_then(|n| n.checked_add(96)) != Some(header_len)
-        || total != Some(file_bytes) || header_len > 8 * MIB
-    {
-        return Err("invalid header lengths".into());
-    }
-    let mut token_bytes = vec![0u8; header_len as usize - 96];
-    reader.read_exact(&mut token_bytes).map_err(|e| e.to_string())?;
-    if checksum(&token_bytes) != u64_at(72) {
-        return Err("invalid token checksum".into());
-    }
-    Ok(tokens)
-}
-
 fn cache_command(args: &[String], out: &mut impl std::io::Write) -> Result<(), String> {
     use std::io::Read;
-    let usage = "USAGE: bare cache <status|clear> [--dir <path>]";
+    let usage =
+        "USAGE: bare cache <status|clear|prune> [--dir <path>] [--keep-fingerprint <32-hex>]";
     let action = match args.first().map(String::as_str) {
         Some("status") => "status",
         Some("clear") => "clear",
+        Some("prune") => "prune",
         Some("--help" | "-h") => {
             writeln!(out, "{usage}").map_err(|e| e.to_string())?;
             return Ok(());
         }
         _ => return Err(usage.into()),
     };
-    let dir = match &args[1..] {
-        [] => ssd_dir_from_env().ok_or("set BARE_SSD_CACHE_DIR or supply --dir")?,
-        [flag, dir] if flag == "--dir" && !dir.is_empty() => PathBuf::from(dir),
-        _ => return Err(usage.into()),
-    };
+    let mut dir: Option<PathBuf> = None;
+    let mut keep: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                let value = args
+                    .get(i + 1)
+                    .filter(|v| !v.is_empty())
+                    .ok_or("missing value for --dir")?;
+                dir = Some(PathBuf::from(value));
+                i += 1;
+            }
+            "--keep-fingerprint" if action == "prune" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or("missing value for --keep-fingerprint")?;
+                keep = Some(ssd_cache::normalize_fingerprint_hex(value)?);
+                i += 1;
+            }
+            other => return Err(format!("unknown option for `bare cache {action}`: {other}")),
+        }
+        i += 1;
+    }
+    let dir = dir
+        .or_else(ssd_dir_from_env)
+        .ok_or("set BARE_SSD_CACHE_DIR or supply --dir")?;
+
+    if action == "prune" {
+        let report = ssd_cache::prune_dir(&dir, keep.as_deref())?;
+        writeln!(
+            out,
+            "Pruned {} invalid + {} foreign entries, kept {} valid, freed {} bytes ({:.3} GiB)",
+            report.removed_invalid,
+            report.removed_foreign,
+            report.valid_kept,
+            report.bytes_freed,
+            report.bytes_freed as f64 / GIB as f64
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
     let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?,
+        Ok(entries) => entries
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && action == "status" => Vec::new(),
         Err(e) => return Err(format!("{}: {e}", dir.display())),
     };
     let mut entries = entries;
     entries.sort_by_key(|entry| entry.file_name());
     let (mut count, mut invalid, mut bytes, mut tokens) = (0u64, 0u64, 0u64, 0u64);
+    let mut fingerprints: Vec<(String, (u64, u64, u64))> = Vec::new();
     for entry in entries {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) != Some("bssd")
@@ -2192,9 +2493,9 @@ fn cache_command(args: &[String], out: &mut impl std::io::Write) -> Result<(), S
         {
             continue;
         }
-        let mut file = fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let meta = file.metadata().map_err(|e| e.to_string())?;
+        let meta = fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if action == "clear" {
+            let mut file = fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let mut magic = [0u8; 8];
             if file.read_exact(&mut magic).is_ok() && &magic == SSD_MAGIC {
                 fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -2204,27 +2505,58 @@ fn cache_command(args: &[String], out: &mut impl std::io::Write) -> Result<(), S
             continue;
         }
         bytes += meta.len();
-        let result = ssd_header_tokens(&mut file, meta.len());
-        if let Ok(n) = result {
-            tokens += n;
-            count += 1;
-        } else {
-            invalid += 1;
-        }
-        let age = meta.modified().ok().and_then(|time| time.elapsed().ok())
-            .map_or_else(|| "unknown".into(), |age| format!("{}s", age.as_secs()));
-        let detail = match result {
-            Ok(n) => format!("{n} tokens"),
-            Err(e) => format!("invalid ({e})"),
+        let detail = match ssd_cache::inspect_entry(&path) {
+            Ok(header) => {
+                let n = header.n_tokens as u64;
+                tokens += n;
+                count += 1;
+                let hex = ssd_cache::fingerprint_hex(header.fingerprint);
+                match fingerprints.iter_mut().find(|(k, _)| *k == hex) {
+                    Some((_, slot)) => {
+                        slot.0 += 1;
+                        slot.1 += n;
+                        slot.2 += meta.len();
+                    }
+                    None => fingerprints.push((hex, (1, n, meta.len()))),
+                }
+                format!("{n} tokens")
+            }
+            Err(e) => {
+                invalid += 1;
+                format!("invalid ({e})")
+            }
         };
-        writeln!(out, "{}  {detail}  {} bytes  age {age}", entry.file_name().to_string_lossy(), meta.len())
-            .map_err(|e| e.to_string())?;
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.elapsed().ok())
+            .map_or_else(|| "unknown".into(), |age| format!("{}s", age.as_secs()));
+        writeln!(
+            out,
+            "{}  {detail}  {} bytes  age {age}",
+            entry.file_name().to_string_lossy(),
+            meta.len()
+        )
+        .map_err(|e| e.to_string())?;
     }
     if action == "clear" {
         writeln!(out, "Cleared {count} entries, freed {bytes} bytes").map_err(|e| e.to_string())?;
     } else {
-        let cap = fs::read_to_string(dir.join(SSD_LIMIT_FILE)).ok()
-            .and_then(|text| text.trim().parse::<u64>().ok()).filter(|&n| n > 0)
+        if !fingerprints.is_empty() {
+            fingerprints.sort_by(|a, b| b.1 .2.cmp(&a.1 .2).then_with(|| a.0.cmp(&b.0)));
+            writeln!(out, "fingerprints:").map_err(|e| e.to_string())?;
+            for (hex, (entries, tokens, bytes)) in &fingerprints {
+                writeln!(
+                    out,
+                    "  {hex}  {entries} entries, {tokens} tokens, {bytes} bytes"
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        let cap = fs::read_to_string(dir.join(SSD_LIMIT_FILE))
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
             .unwrap_or_else(ssd_budget_from_env);
         writeln!(out, "{count} entries, {invalid} invalid, {tokens} tokens, {bytes} bytes ({:.3} / {:.3} GiB)",
             bytes as f64 / GIB as f64, cap as f64 / GIB as f64).map_err(|e| e.to_string())?;
@@ -2308,7 +2640,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod cache_tests {
     use super::*;
-    use bare_model::prefix_cache::ssd_cache::checksum;
+    use bare_model::prefix_cache::ssd_cache::{checksum, fingerprint_hex, SsdFingerprint};
 
     #[test]
     fn status_and_clear_validate_and_scope_ssd_files() {
@@ -2357,5 +2689,117 @@ mod cache_tests {
         assert!(run("status").contains("0 entries, 1 invalid, 0 tokens"));
         assert_eq!(parse_ssd_gib("1.25").unwrap(), GIB + GIB / 4);
         assert!(parse_ssd_gib("NaN").is_err() && parse_ssd_gib("-1").is_err());
+    }
+
+    fn write_valid(path: &PathBuf, model: u64, tokens: &[u32]) {
+        let payload = 64usize;
+        let header = 4096usize;
+        let mut file = vec![0u8; header + 4096];
+        let n = tokens.len() as u64;
+        let header_len = (96 + 4 * tokens.len()) as u32;
+        file[..8].copy_from_slice(SSD_MAGIC);
+        file[8..12].copy_from_slice(&1u32.to_le_bytes());
+        file[12..16].copy_from_slice(&header_len.to_le_bytes());
+        file[16..24].copy_from_slice(&model.to_le_bytes());
+        file[24..32].copy_from_slice(&8u64.to_le_bytes());
+        file[32..40].copy_from_slice(&9u64.to_le_bytes());
+        file[40..48].copy_from_slice(&n.to_le_bytes());
+        file[48..56].copy_from_slice(&n.to_le_bytes());
+        file[56..64].copy_from_slice(&(payload as u64).to_le_bytes());
+        for (i, t) in tokens.iter().enumerate() {
+            file[96 + 4 * i..96 + 4 * i + 4].copy_from_slice(&t.to_le_bytes());
+        }
+        let token_sum = checksum(&file[96..96 + 4 * tokens.len()]);
+        file[72..80].copy_from_slice(&token_sum.to_le_bytes());
+        let header_sum = checksum(&file[..80]);
+        file[80..88].copy_from_slice(&header_sum.to_le_bytes());
+        fs::write(path, &file).unwrap();
+    }
+
+    #[test]
+    fn prune_removes_invalid_then_foreign_fingerprints() {
+        let dir = env::temp_dir().join(format!(
+            "bare-cache-prune-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        fs::write(dir.join("corrupt.bssd"), b"not a cache").unwrap();
+        fs::write(dir.join("notes.txt"), b"keep me").unwrap();
+        fs::write(dir.join("live.bssd.tmp"), b"scratch").unwrap();
+
+        let prune = |keep: Option<&str>| {
+            let mut args = vec![
+                String::from("prune"),
+                String::from("--dir"),
+                dir.to_string_lossy().into_owned(),
+            ];
+            if let Some(hex) = keep {
+                args.push(String::from("--keep-fingerprint"));
+                args.push(hex.to_string());
+            }
+            let mut output = Vec::new();
+            cache_command(&args, &mut output).unwrap();
+            String::from_utf8(output).unwrap()
+        };
+        let out = prune(None);
+        assert!(
+            out.contains("Pruned 1 invalid + 0 foreign entries, kept 0 valid"),
+            "{out}"
+        );
+        assert!(!dir.join("corrupt.bssd").exists());
+        assert!(dir.join("notes.txt").exists() && dir.join("live.bssd.tmp").exists());
+
+        write_valid(&dir.join("a.bssd"), 7, &[1, 2, 3]);
+        write_valid(&dir.join("b.bssd"), 11, &[4, 5]);
+        let hex_a = fingerprint_hex(SsdFingerprint {
+            model: 7,
+            geometry: 8,
+            quant: 9,
+        });
+        let out = prune(Some(&hex_a));
+        assert!(
+            out.contains("Pruned 0 invalid + 1 foreign entries, kept 1 valid"),
+            "{out}"
+        );
+        assert!(dir.join("a.bssd").exists());
+        assert!(!dir.join("b.bssd").exists());
+
+        // Status groups the surviving entry under its 32-char fingerprint.
+        let mut status = Vec::new();
+        cache_command(
+            &[
+                String::from("status"),
+                String::from("--dir"),
+                dir.to_string_lossy().into_owned(),
+            ],
+            &mut status,
+        )
+        .unwrap();
+        let status = String::from_utf8(status).unwrap();
+        assert!(status.contains(&hex_a), "{status}");
+        assert!(
+            status.contains("1 entries, 0 invalid, 3 tokens"),
+            "{status}"
+        );
+        let mut output = Vec::new();
+        assert!(cache_command(
+            &[
+                String::from("prune"),
+                String::from("--dir"),
+                dir.to_string_lossy().into_owned(),
+                String::from("--keep-fingerprint"),
+                String::from("not-hex"),
+            ],
+            &mut output,
+        )
+        .is_err());
     }
 }

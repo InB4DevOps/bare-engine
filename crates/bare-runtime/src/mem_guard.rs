@@ -295,6 +295,178 @@ impl MemoryGuard {
     }
 }
 
+/// Qwen4-35B-A3B memory model (unified LPDDR5X).
+///
+/// All figures are exact byte counts derived from the checkpoint headers and the state
+/// layout the engine will allocate per lane:
+/// * active text weights: 40 layers of dense BF16 + 256 NVFP4 experts + the FP8 PLE
+///   n-gram shards (vision and MTP tensors are excluded); `--fp8-dense` quantizes every
+///   BF16 matrix (including the untied `lm_head`) but keeps `embed_tokens` BF16.
+/// * optional DFlash2 drafter: BF16 (or FP8) weights + the shared NVFP4 head + the
+///   fixed 2,048-token ring-buffer KV.
+/// * fixed per-lane state: FP32 DeltaNet S-matrices, DeltaNet and dilated-PLE conv
+///   histories, the QSA tail and the n-gram ids.
+/// * growing per-token state: attention KV plus the QSA compressed indexer keys.
+pub mod qwen4 {
+    use super::{GIB, MIB};
+
+    /// Active text weights (dense BF16 + NVFP4 experts + FP8 PLE shards).
+    pub const ACTIVE_TEXT_WEIGHTS_BF16_BYTES: u64 = 44_250_802_716;
+    /// Active text weights after `--fp8-dense`.
+    pub const ACTIVE_TEXT_WEIGHTS_FP8_DENSE_BYTES: u64 = 41_934_009_756;
+    /// Every BF16 dense tensor (embed + lm head + projections + norms).
+    pub const BF16_DENSE_BYTES: u64 = 5_650_704_640;
+    /// The untied token embedding table (kept BF16 by `--fp8-dense`).
+    pub const EMBED_TOKENS_BF16_BYTES: u64 = 1_017_118_720;
+
+    /// DFlash2 drafter weights, BF16 (81 tensors).
+    pub const DRAFTER_WEIGHTS_BF16_BYTES: u64 = 790_317_568;
+    /// DFlash2 drafter weights, FP8.
+    pub const DRAFTER_WEIGHTS_FP8_BYTES: u64 = 395_158_784;
+    /// Shared NVFP4 LM head used by the drafter (weights + block scales).
+    pub const DRAFTER_SHARED_HEAD_NVFP4_BYTES: u64 = 286_064_640;
+    /// 2,048-token drafter KV ring buffer (5 layers x 2 kv heads x 128 dim x K/V x BF16).
+    pub const DRAFTER_KV_RING_BYTES: u64 = 10 * MIB;
+
+    /// FP32 DeltaNet state [30 layers, 32 heads, 128, 128] = 60.00 MiB.
+    pub const DELTANET_STATE_BYTES: u64 = 62_914_560;
+    /// BF16 DeltaNet conv history [30, 8192, 3] = 1.41 MiB.
+    pub const DELTANET_CONV_BYTES: u64 = 1_474_560;
+    /// BF16 dilated PLE conv history [8192, 9] = 147.5 KiB.
+    pub const PLE_CONV_STATE_BYTES: u64 = 147_456;
+    /// QSA full-attention tail (compressed indexer head state).
+    pub const QSA_TAIL_BYTES: u64 = 75 * 1024;
+    /// n-gram id bookkeeping.
+    pub const NGRAM_ID_STATE_BYTES: u64 = 16;
+
+    /// Fixed state allocated once per lane.
+    pub const FIXED_STATE_PER_LANE_BYTES: u64 = DELTANET_STATE_BYTES
+        + DELTANET_CONV_BYTES
+        + PLE_CONV_STATE_BYTES
+        + QSA_TAIL_BYTES
+        + NGRAM_ID_STATE_BYTES;
+
+    /// Attention KV per generated token.
+    pub const ATTN_KV_BYTES_PER_TOKEN: u64 = 20_480;
+    /// QSA compressed indexer keys per generated token.
+    pub const QSA_INDEXER_BYTES_PER_TOKEN: u64 = 640;
+    /// Growing state per generated token (20.63 KiB).
+    pub const STATE_BYTES_PER_TOKEN: u64 = ATTN_KV_BYTES_PER_TOKEN + QSA_INDEXER_BYTES_PER_TOKEN;
+
+    /// Hard cap on the advertised context length.
+    pub const MAX_CONTEXT_TOKENS: usize = 1_048_576;
+
+    /// Bytes of growing state for `tokens` tokens (lane independent).
+    pub fn context_state_bytes(tokens: usize) -> u64 {
+        tokens as u64 * STATE_BYTES_PER_TOKEN
+    }
+
+    /// Fixed state for `lanes` live lanes.
+    pub fn fixed_state_bytes(lanes: usize) -> u64 {
+        lanes.max(1) as u64 * FIXED_STATE_PER_LANE_BYTES
+    }
+
+    /// GiB hourly convenience.
+    pub fn gib(bytes: u64) -> f64 {
+        bytes as f64 / GIB as f64
+    }
+}
+
+/// Result of sizing a Qwen4 run for a given memory ceiling.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qwen4MemoryBudget {
+    pub total_bytes: u64,
+    pub os_reserve_bytes: u64,
+    pub weights_bytes: u64,
+    pub drafter_bytes: u64,
+    pub lanes: usize,
+    pub safety_bytes: u64,
+    pub fixed_state_bytes: u64,
+    pub state_bytes_per_token: u64,
+    pub available_state_bytes: u64,
+    pub max_context_tokens: usize,
+}
+
+impl Qwen4MemoryBudget {
+    /// Bytes of growing state consumed at exactly `tokens` tokens.
+    pub fn state_bytes_at(&self, tokens: usize) -> u64 {
+        self.fixed_state_bytes + tokens as u64 * self.state_bytes_per_token
+    }
+}
+
+impl MemoryGuard {
+    /// Active Qwen4 text weights (vision/MTP excluded) for the requested dense mode.
+    pub fn qwen4_active_text_weights_bytes(fp8_dense: bool) -> u64 {
+        if fp8_dense {
+            qwen4::ACTIVE_TEXT_WEIGHTS_FP8_DENSE_BYTES
+        } else {
+            qwen4::ACTIVE_TEXT_WEIGHTS_BF16_BYTES
+        }
+    }
+
+    /// DFlash2 drafter footprint: weights + shared NVFP4 head + fixed KV ring.
+    pub fn qwen4_drafter_bytes(fp8_dense: bool) -> u64 {
+        let weights = if fp8_dense {
+            qwen4::DRAFTER_WEIGHTS_FP8_BYTES
+        } else {
+            qwen4::DRAFTER_WEIGHTS_BF16_BYTES
+        };
+        weights + qwen4::DRAFTER_SHARED_HEAD_NVFP4_BYTES + qwen4::DRAFTER_KV_RING_BYTES
+    }
+
+    /// Fixed state per live lane.
+    pub fn qwen4_fixed_state_per_lane_bytes() -> u64 {
+        qwen4::FIXED_STATE_PER_LANE_BYTES
+    }
+
+    /// Growing state per token.
+    pub fn qwen4_state_bytes_per_token() -> u64 {
+        qwen4::STATE_BYTES_PER_TOKEN
+    }
+
+    /// Total state bytes (fixed + growing) for `tokens` across `lanes`.
+    pub fn qwen4_context_state_bytes(tokens: usize, lanes: usize) -> u64 {
+        qwen4::fixed_state_bytes(lanes) + qwen4::context_state_bytes(tokens)
+    }
+
+    /// Sizes a Qwen4 run for a total unified-memory ceiling.
+    ///
+    /// `os_reserve_bytes` mirrors the Anti-Zombie reserve (8 GiB at 64 GB, 12 GiB at
+    /// 128 GB) and `safety_bytes` keeps 2.5 GiB of slab/scratch headroom free.
+    pub fn qwen4_budget(
+        total_bytes: u64,
+        os_reserve_bytes: u64,
+        weights_bytes: u64,
+        drafter_bytes: u64,
+        lanes: usize,
+    ) -> Qwen4MemoryBudget {
+        let lanes = lanes.max(1);
+        let safety_bytes = 2 * GIB + 512 * MIB;
+        let fixed_state_bytes = qwen4::fixed_state_bytes(lanes);
+        let available_state_bytes = total_bytes
+            .saturating_sub(os_reserve_bytes)
+            .saturating_sub(weights_bytes)
+            .saturating_sub(drafter_bytes)
+            .saturating_sub(safety_bytes)
+            .saturating_sub(fixed_state_bytes);
+        let per_token = qwen4::STATE_BYTES_PER_TOKEN * lanes as u64;
+        let max_context_tokens =
+            ((available_state_bytes / per_token).min(qwen4::MAX_CONTEXT_TOKENS as u64)) as usize;
+        Qwen4MemoryBudget {
+            total_bytes,
+            os_reserve_bytes,
+            weights_bytes,
+            drafter_bytes,
+            lanes,
+            safety_bytes,
+            fixed_state_bytes,
+            state_bytes_per_token: qwen4::STATE_BYTES_PER_TOKEN,
+            available_state_bytes,
+            max_context_tokens,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +551,78 @@ SwapFree:       15728636 kB
         };
         let b128 = guard.compute_budget_from_info(&info128, 20 * GIB).unwrap();
         assert_eq!(MemoryGuard::recommend_max_seq_len(&b128, true), 32768);
+    }
+    #[test]
+    fn qwen4_state_layout_matches_declared_totals() {
+        // Fixed per-lane state: 60 MiB DeltaNet + 1.41 MiB conv + 147.5 KiB PLE + QSA.
+        assert_eq!(qwen4::DELTANET_STATE_BYTES, 60 * MIB);
+        assert_eq!(qwen4::DELTANET_STATE_BYTES, 30 * 32 * 128 * 128 * 4);
+        assert_eq!(qwen4::DELTANET_CONV_BYTES, 30 * 8192 * 3 * 2);
+        assert_eq!(qwen4::PLE_CONV_STATE_BYTES, 8192 * 9 * 2);
+        assert_eq!(MemoryGuard::qwen4_fixed_state_per_lane_bytes(), 64_613_392);
+        assert!(
+            (MemoryGuard::qwen4_fixed_state_per_lane_bytes() as f64 / MIB as f64 - 61.62).abs()
+                < 0.01
+        );
+
+        // Growing state: 20,480 B/tok KV + 640 B/tok QSA indexer = 20.63 KiB/tok.
+        assert_eq!(MemoryGuard::qwen4_state_bytes_per_token(), 21_120);
+        assert_eq!(qwen4::context_state_bytes(262_144), 5_536_481_280); // 5.16 GiB
+        assert_eq!(qwen4::context_state_bytes(1_048_576), 22_145_925_120); // 20.63 GiB
+        assert_eq!(qwen4::context_state_bytes(262_144), 5 * GIB + 160 * MIB);
+        assert_eq!(qwen4::context_state_bytes(1_048_576), 20 * GIB + 640 * MIB);
+    }
+
+    #[test]
+    fn qwen4_weight_and_drafter_budgets() {
+        let bf16 = MemoryGuard::qwen4_active_text_weights_bytes(false);
+        let fp8 = MemoryGuard::qwen4_active_text_weights_bytes(true);
+        assert_eq!(bf16, qwen4::ACTIVE_TEXT_WEIGHTS_BF16_BYTES);
+        assert_eq!(
+            fp8,
+            bf16 - (qwen4::BF16_DENSE_BYTES - qwen4::EMBED_TOKENS_BF16_BYTES) / 2
+        );
+        assert!(fp8 < bf16);
+        // 41.21 GiB BF16 and ~39.06 GiB with --fp8-dense.
+        assert!((qwen4::gib(bf16) - 41.21).abs() < 0.01);
+        assert!((qwen4::gib(fp8) - 39.06).abs() < 0.02);
+
+        let d_bf16 = MemoryGuard::qwen4_drafter_bytes(false);
+        let d_fp8 = MemoryGuard::qwen4_drafter_bytes(true);
+        assert_eq!(d_bf16, 790_317_568 + 286_064_640 + 10 * MIB);
+        assert_eq!(d_fp8, 395_158_784 + 286_064_640 + 10 * MIB);
+        assert_eq!(qwen4::DRAFTER_KV_RING_BYTES, 10 * MIB);
+        assert!((qwen4::gib(d_bf16) - 1.01).abs() < 0.01);
+    }
+
+    #[test]
+    fn qwen4_context_budgets_at_64_and_128_gib() {
+        let weights = MemoryGuard::qwen4_active_text_weights_bytes(true);
+        let drafter = MemoryGuard::qwen4_drafter_bytes(false);
+        let b128 = MemoryGuard::qwen4_budget(128 * GIB, 12 * GIB, weights, drafter, 1);
+        // A 128 GiB machine reaches the 1M-token architectural cap.
+        assert_eq!(b128.max_context_tokens, qwen4::MAX_CONTEXT_TOKENS);
+        assert_eq!(b128.lanes, 1);
+        assert_eq!(
+            b128.state_bytes_at(1_048_576),
+            b128.fixed_state_bytes + 22_145_925_120
+        );
+
+        let b64 = MemoryGuard::qwen4_budget(64 * GIB, 8 * GIB, weights, drafter, 1);
+        // 64 GiB still fits beyond the 262K tier but not 1M.
+        assert!(b64.max_context_tokens >= 262_144);
+        assert!(b64.max_context_tokens < 1_048_576);
+        assert!(b64.max_context_tokens > b64.lanes);
+        // 262K fits comfortably in the 64 GiB budget.
+        assert!(b64.state_bytes_at(262_144) <= b64.available_state_bytes);
+
+        // Two lanes halve the per-lane context budget.
+        let b64_two = MemoryGuard::qwen4_budget(64 * GIB, 8 * GIB, weights, drafter, 2);
+        assert_eq!(
+            b64_two.fixed_state_bytes,
+            2 * MemoryGuard::qwen4_fixed_state_per_lane_bytes()
+        );
+        assert!(b64_two.max_context_tokens < b64.max_context_tokens);
+        assert!(b64_two.max_context_tokens >= 131_072);
     }
 }

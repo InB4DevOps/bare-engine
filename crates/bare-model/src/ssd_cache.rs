@@ -455,6 +455,162 @@ fn read_header(path: &Path) -> Result<(SsdFingerprint, Entry), String> {
     ))
 }
 
+/// Header metadata of one `.bssd` file, validated without reading its payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SsdEntryHeader {
+    pub fingerprint: SsdFingerprint,
+    pub pos: usize,
+    pub n_tokens: u32,
+    pub payload_bytes: u64,
+    pub file_bytes: u64,
+}
+
+/// Validates a `.bssd` file's `BARESSD1` v1 header and returns its fingerprint metadata.
+/// Only the header is read; the payload is checked when the engine restores an entry.
+pub fn inspect_entry(path: &Path) -> Result<SsdEntryHeader, String> {
+    let (fingerprint, entry) = read_header(path)?;
+    Ok(SsdEntryHeader {
+        fingerprint,
+        pos: entry.pos,
+        n_tokens: entry.tokens.len() as u32,
+        payload_bytes: entry.payload_bytes,
+        file_bytes: entry.file_bytes,
+    })
+}
+
+/// True when `path` is a structurally valid `.bssd` entry (header checksums and length).
+pub fn is_valid_entry(path: &Path) -> bool {
+    inspect_entry(path).is_ok()
+}
+
+/// Stable 32-hex-character operator-facing id for a fingerprint.
+///
+/// The full fingerprint is 3 x `u64`; the id folds it into 128 bits so it is easy to copy
+/// into `bare cache prune --keep-fingerprint`. Equality of ids is what prune compares.
+pub fn fingerprint_hex(fp: SsdFingerprint) -> String {
+    let lo = fp.model
+        ^ fp.quant.rotate_left(32)
+        ^ fp.geometry.rotate_left(17)
+        ^ fp.model.wrapping_mul(0x9E37_79B1_85EB_CA87);
+    let hi = fp.geometry
+        ^ fp.model.rotate_left(23)
+        ^ fp.quant.rotate_left(41)
+        ^ fp.quant.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    format!("{hi:016x}{lo:016x}")
+}
+
+/// Normalizes a `--keep-fingerprint` argument to its canonical lowercase 32-hex form.
+pub fn normalize_fingerprint_hex(hex: &str) -> Result<String, String> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 32 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "fingerprint must be 32 hexadecimal characters, got {trimmed:?}"
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Aggregate cache usage for one fingerprint (for `bare cache status`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsdFingerprintUsage {
+    pub fingerprint: SsdFingerprint,
+    pub hex: String,
+    pub entries: u64,
+    pub bytes: u64,
+    pub tokens: u64,
+}
+
+/// Best-effort per-fingerprint usage report over the valid `.bssd` entries in `dir`.
+/// Missing directories yield an empty report. Non-`.bssd` files are never touched.
+pub fn fingerprint_usage(dir: &Path) -> Result<Vec<SsdFingerprintUsage>, String> {
+    let mut usage: Vec<SsdFingerprintUsage> = Vec::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(usage),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    for de in entries.flatten() {
+        let path = de.path();
+        if path.extension().and_then(|e| e.to_str()) != Some(FILE_EXT) {
+            continue;
+        }
+        if !de.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let Ok(header) = inspect_entry(&path) else {
+            continue;
+        };
+        let hex = fingerprint_hex(header.fingerprint);
+        match usage.iter_mut().find(|u| u.hex == hex) {
+            Some(u) => {
+                u.entries += 1;
+                u.bytes += header.file_bytes;
+                u.tokens += header.n_tokens as u64;
+            }
+            None => usage.push(SsdFingerprintUsage {
+                fingerprint: header.fingerprint,
+                hex,
+                entries: 1,
+                bytes: header.file_bytes,
+                tokens: header.n_tokens as u64,
+            }),
+        }
+    }
+    usage.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.hex.cmp(&b.hex)));
+    Ok(usage)
+}
+
+/// What `prune` removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SsdPruneReport {
+    pub removed_invalid: u64,
+    pub removed_foreign: u64,
+    pub valid_kept: u64,
+    pub bytes_freed: u64,
+}
+
+/// Removes corrupt/invalid `.bssd` entries from `dir`, and (when `keep_hex` is set) every
+/// valid entry whose fingerprint id differs. Non-`.bssd` files and `.bssd.tmp` scratch
+/// files are never touched.
+pub fn prune_dir(dir: &Path, keep_hex: Option<&str>) -> Result<SsdPruneReport, String> {
+    let keep = keep_hex.map(normalize_fingerprint_hex).transpose()?;
+    let mut report = SsdPruneReport::default();
+    let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for de in entries.flatten() {
+        let path = de.path();
+        if path.extension().and_then(|e| e.to_str()) != Some(FILE_EXT) {
+            continue;
+        }
+        if !de.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let remove = |report: &mut SsdPruneReport, file_bytes: u64| -> Result<(), String> {
+            fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            report.bytes_freed += file_bytes;
+            Ok(())
+        };
+        let file_bytes = de.metadata().map(|m| m.len()).unwrap_or(0);
+        match inspect_entry(&path) {
+            Err(_) => {
+                remove(&mut report, file_bytes)?;
+                report.removed_invalid += 1;
+            }
+            Ok(header) => {
+                let foreign = keep
+                    .as_ref()
+                    .is_some_and(|keep| fingerprint_hex(header.fingerprint) != *keep);
+                if foreign {
+                    remove(&mut report, file_bytes)?;
+                    report.removed_foreign += 1;
+                } else {
+                    report.valid_kept += 1;
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const O_DIRECT: i32 = 0o200000;
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
@@ -643,6 +799,91 @@ mod tests {
         assert_eq!(tier.stats().rejected, 1);
         let other = SsdPrefixTier::open(SsdCacheConfig::new(&dir, cap * 4), SsdFingerprint { model: 2, ..fp }).unwrap();
         assert_eq!(other.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+    fn write_synthetic_entry(path: &Path, fp: SsdFingerprint, tokens: &[u32], payload: usize) {
+        let header = align_up(FIXED_HEADER + 4 * tokens.len(), STAGING_ALIGN);
+        let file_bytes = header + align_up(payload, STAGING_ALIGN);
+        let mut bytes = vec![0u8; file_bytes];
+        let payload_sum = checksum(&bytes[header..header + payload]);
+        write_header(
+            &mut bytes[..header],
+            fp,
+            tokens.len(),
+            tokens,
+            payload as u64,
+            payload_sum,
+        );
+        fs::write(path, &bytes).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_inspection_and_prune_scope_entries() {
+        let dir = tmpdir("prune");
+        fs::create_dir_all(&dir).unwrap();
+        let fp_a = SsdFingerprint {
+            model: 1,
+            geometry: 2,
+            quant: 3,
+        };
+        let fp_b = SsdFingerprint {
+            model: 4,
+            geometry: 5,
+            quant: 6,
+        };
+        write_synthetic_entry(&dir.join("a.bssd"), fp_a, &[1, 2, 3], 4096);
+        write_synthetic_entry(&dir.join("b.bssd"), fp_b, &[4, 5], 4096);
+        fs::write(dir.join("bad.bssd"), b"garbage").unwrap();
+        fs::write(dir.join("notes.txt"), b"not a cache").unwrap();
+        fs::write(dir.join("scratch.bssd.tmp"), b"temporary").unwrap();
+
+        let header = inspect_entry(&dir.join("a.bssd")).unwrap();
+        assert_eq!(header.fingerprint, fp_a);
+        assert_eq!(header.n_tokens, 3);
+        assert!(is_valid_entry(&dir.join("a.bssd")));
+        assert!(!is_valid_entry(&dir.join("bad.bssd")));
+
+        let hex_a = fingerprint_hex(fp_a);
+        assert_eq!(hex_a.len(), 32);
+        assert_eq!(
+            normalize_fingerprint_hex(&hex_a.to_uppercase()).unwrap(),
+            hex_a
+        );
+        assert!(normalize_fingerprint_hex("not-hex").is_err());
+        assert!(normalize_fingerprint_hex("0011").is_err());
+
+        let usage = fingerprint_usage(&dir).unwrap();
+        assert_eq!(usage.len(), 2);
+        assert!(usage
+            .iter()
+            .any(|u| u.hex == hex_a && u.entries == 1 && u.tokens == 3));
+
+        // Without a keep fingerprint, only the corrupt entry is removed.
+        let report = prune_dir(&dir, None).unwrap();
+        assert_eq!(
+            (
+                report.removed_invalid,
+                report.removed_foreign,
+                report.valid_kept
+            ),
+            (1, 0, 2)
+        );
+        assert!(!dir.join("bad.bssd").exists());
+        assert!(dir.join("a.bssd").exists() && dir.join("b.bssd").exists());
+
+        // Keeping A's fingerprint removes the foreign B entry and nothing else.
+        let report = prune_dir(&dir, Some(&hex_a)).unwrap();
+        assert_eq!(
+            (
+                report.removed_invalid,
+                report.removed_foreign,
+                report.valid_kept
+            ),
+            (0, 1, 1)
+        );
+        assert!(dir.join("a.bssd").exists());
+        assert!(!dir.join("b.bssd").exists());
+        assert!(dir.join("notes.txt").exists() && dir.join("scratch.bssd.tmp").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
