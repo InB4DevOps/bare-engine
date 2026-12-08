@@ -186,6 +186,19 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                     max_seq_len,
                 )
             }
+            ModelKind::Qwen4Moe => {
+                let q4_opts = crate::qwen4_cli_opts(
+                    engine.fp8_dense,
+                    engine.use_spec,
+                    &engine.drafter_choice,
+                    engine.max_seq_len,
+                    1,
+                    &engine.mem_cfg,
+                    None,
+                );
+                crate::qwen4_cli::wave3_hook("chat", &dir, &q4_opts)?;
+                unreachable!("wave3_hook returns Err until Wave 3 wires Qwen4Backend")
+            }
         };
         Transport::Direct {
             backend,

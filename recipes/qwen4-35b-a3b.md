@@ -1,0 +1,181 @@
+# Recipe: `RadixArk/Qwen4-35B-A3B-NVFP4` on NVIDIA DGX Spark (BARE v0.4)
+
+Qwen4-35B-A3B is a 35 B-parameter text MoE with ~3 B active parameters per token:
+40 layers (30 Gated DeltaNet `linear_attention` + 10 QSA `full_attention` at layers
+3, 7, …, 39), 4-stream hyper-connections, a 256-expert NVFP4 MoE (top-8), and a
+parallel lookup embedding (PLE) at 1-indexed layer 2. A bundled DFlash2 drafter
+(5 target taps, 8-token blocks) is available in `<model_dir>/Dflash2`. The
+multimodal tower (`model.visual.*`) and MTP tensors are present in the checkpoint
+but are **not loaded**: BARE runs text-only and rejects `--image` requests.
+
+| Field | Value |
+| :--- | :--- |
+| Hugging Face repo | `RadixArk/Qwen4-35B-A3B-NVFP4` |
+| `model_type` (config.json) | `qwen4_moe` / `qwen4_moe_text` |
+| Quantization | NVFP4 group-16 experts + FP8 PLE n-gram shards + BF16 dense (optional rowwise FP8 dense) |
+| Drafter | bundled `Dflash2/` (DFlash2, 5 taps) |
+| Verified on | BARE Wave 1/2 integration branch, CUDA 13.0 driver, 128 GB GB10 (see measurement note below) |
+| Context | default 262,144 tokens; hard cap 1,048,576 |
+
+> **Measurement note.** Performance numbers below are release-build streaming upload
+> measurements on the synthetic 0.8 GiB fixture (`scripts/gen_qwen4_synth.py`), not
+> end-to-end tokens/s. Do not quote them as inference throughput. The memory table is
+> computed from exact `MemoryGuard` byte constants and is safe for capacity planning.
+
+---
+
+## 1. DGX Spark (GB10) setup
+
+```bash
+export PATH="$HOME/.cargo/bin:/usr/local/cuda/bin:$PATH"
+git clone <bare-engine> && cd bare-engine
+cargo build --release -p bare-cli --bin bare --locked
+
+# Model + drafter (read-only after download)
+huggingface-cli download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ~/Qwen4-35B-A3B
+# <model_dir>/Dflash2/config.json + model.safetensors must exist for --spec
+```
+
+The loader uses 8 parallel `pread` workers with per-worker 64 MiB staging buffers,
+fadvises each finished shard out of the page cache (`POSIX_FADV_DONTNEED`), and never
+mmap-residents the 47 GB checkpoint. The token embedding stays BF16 even with
+`--fp8-dense` (the drafter and 4-stream input repeat gather raw BF16 rows).
+`bare run`, `bench`, `chat` and `serve` pin the calling thread to P-cores; set
+`BARE_NO_PIN=1` to opt out.
+
+## 2. Inspect the checkpoint (header-only, ~0.5 s)
+
+```bash
+flock /tmp/bare-gpu.lock target/release/bare inspect ~/Qwen4-35B-A3B \
+  --drafter ~/Qwen4-35B-A3B/Dflash2 --fp8-dense
+```
+
+Expected identity (real checkpoint): 124,267 tensors across 11 shards,
+46,861,194,748 B total payload; 122,880 NVFP4 expert tensors (16.875 GiB),
+128 FP8 PLE shards (19.074 GiB), 333 skipped `model.visual.*` tensors
+(893,142,496 B), 31 skipped `mtp.*` tensors (1,717,249,536 B), 41.212 GiB active
+text weights. Drafter: 81 BF16 tensors / 790,317,568 B, `fc.weight=[2048,10240]`,
+taps `[19,23,27,31,35]`, `block_size=8`, `mask_token_id=248077`.
+
+## 3. Memory table
+
+State layout: 64,613,392 B fixed per lane (60 MiB FP32 DeltaNet SSM + conv/PLE
+histories + QSA tail) and 21,120 B per token per lane (20,480 KV + 640 indexer).
+The OS reserve is 8 GiB at ≤72 GB and 12 GiB at 128 GB; 2.5 GiB slab/scratch
+headroom is kept free. Values include the DFlash2 drafter (weights + shared NVFP4
+head + 10 MiB ring) and are *state* totals, not GPU weight totals.
+
+| Machine | Dense mode | Lanes | 262K state | 524K state | 1M state | Max context |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 128 GB | BF16 | 1 | 5.22 GiB | 10.37 GiB | 20.69 GiB | 1,048,576 |
+| 128 GB | `--fp8-dense` | 1 | 5.22 GiB | 10.37 GiB | 20.69 GiB | 1,048,576 |
+| 128 GB | BF16 | 8 | 41.73 GiB | — | — | 449,900 / lane |
+| 128 GB | `--fp8-dense` | 8 | 41.73 GiB | — | — | 465,950 / lane |
+| 64 GB | BF16 | 1 | 5.22 GiB | 10.37 GiB | — | 570,213 |
+| 64 GB | `--fp8-dense` | 1 | 5.22 GiB | 10.37 GiB | — | 698,620 |
+| 64 GB | `--fp8-dense` | 8 | — | — | — | 84,650 / lane |
+
+Active text weights: 41.212 GiB (BF16) / 39.054 GiB (`--fp8-dense`, embed kept
+BF16). Drafter: 1.012 GiB (BF16) / 0.644 GiB (`--fp8-dense`). Requesting more
+context than the budget allows fails with the recommended maximum; use
+`--max-seq-len` to choose a smaller tier or `--max-mem-gb` to cap total memory.
+
+## 4. Streaming weight upload (synthetic fixture measurement)
+
+```bash
+python3 -P scripts/gen_qwen4_synth.py --out /tmp/qwen4-synth
+flock /tmp/bare-gpu.lock cargo test -p bare-model --lib qwen4_weights --locked -- --nocapture
+```
+
+Release-build fixture numbers (0.813 GB read): BF16 1,303 tensors, 813,464,604 B
+read, 813,464,632 GPU B in 176 ms (~4.6 GB/s); `--fp8-dense` the same payload
+becomes 568,564,792 GPU B with 41 FP8 matrices in 524 ms (~1.55 GB/s, ~30% less
+GPU memory; host RNE conversion dominates the extra time). Tests verify expert `(0,0)` and `(5,15)`
+repacked bytes against raw safetensors, all-zero expert `(0,5)`, PLE `d_shard_ptrs`,
+and rowwise-FP8 dequantisation cosine > 0.9995.
+
+## 5. `bare run` / `bare bench` / `bare chat`
+
+```bash
+# Single prompt (text only; --image is rejected)
+target/release/bare run ~/Qwen4-35B-A3B --prompt "Explain NVFP4 in one paragraph" \
+  --max-tokens 256 --max-seq-len 262144 --fp8-dense --spec
+
+# Throughput bench
+target/release/bare bench ~/Qwen4-35B-A3B --tokens 256 --max-seq-len 262144 --fp8-dense
+
+# Local chat
+target/release/bare chat --model-path ~/Qwen4-35B-A3B
+```
+
+`--spec` resolves `<model_dir>/Dflash2` automatically; `--drafter <path>` overrides
+it. Wave 1 exposes header inspection and CLI validation; the Qwen4 engine backend
+is the Wave 3 hook (`qwen4_cli::wave3_hook`), so these commands currently report the
+engine boundary rather than generating tokens.
+
+## 6. `bare serve` (OpenAI + Anthropic)
+
+```bash
+target/release/bare serve ~/Qwen4-35B-A3B --host 127.0.0.1 --port 8080 \
+  --fp8-dense --spec --max-seq-len 262144 \
+  --ssd-cache-dir ~/.cache/bare/qwen4-ssd --ssd-cache-gb 32
+```
+
+OpenAI-compatible:
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"max_tokens":128}'
+```
+
+Anthropic-compatible (`/v1/messages`), including `reasoning_effort` and JSON schema:
+
+```bash
+curl http://127.0.0.1:8080/v1/messages -H 'Content-Type: application/json' \
+  -H 'x-api-key: $BARE_API_KEY' -H 'anthropic-version: 2023-06-01' \
+  -d '{"model":"qwen4-35b-a3b","max_tokens":128,"reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}'
+```
+
+Supported `reasoning_effort`: `off`, `low`, `high`, `xhigh` (also accepted by the
+Qwen4 chat encoder as `enable_thinking`/`reasoning_effort`). Tool calls use the
+Qwen4 XML protocol (`<|tool_call>` / `<|tool_call_end|>`) and are streamed as
+incremental tool-call deltas. Structured output accepts `response_format` with
+`json_schema`.
+
+Claude Code:
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+export ANTHROPIC_AUTH_TOKEN="$BARE_API_KEY"   # or any token when auth is disabled
+export ANTHROPIC_MODEL=qwen4-35b-a3b
+claude
+```
+
+## 7. Prefix cache: `bare cache status` / `prune`
+
+```bash
+BARE_SSD_CACHE_DIR=~/.cache/bare/qwen4-ssd target/release/bare cache status
+# Each line groups entries by a 32-hex fingerprint (model + state geometry + mode).
+target/release/bare cache prune --dir ~/.cache/bare/qwen4-ssd \
+  --keep-fingerprint <32-hex-from-status>
+```
+
+Snapshots capture six components: tokens/position/logits, 30 DeltaNet conv+SSM
+states, 10 QSA KV + indexer block keys **and the 0–3 token raw tail**, PLE n-gram
+history + dilated conv, the DFlash2 ring KV, and fingerprint/`fp8_dense`/
+`w4a4_experts`/tap metadata. Mismatched fingerprints, dense mode, tap ids or tap
+mode are rejected on restore. L1 is a host-memory LRU; L2 spills to `.bssd` via
+`ssd_cache.rs` with O_DIRECT and checksum validation. GPU round-trip tests cover
+`pos % 4 ∈ {0,1,2,3}`, L1 eviction → `.bssd` spill → cold restore bit-identity.
+
+## 8. Checkpoint compatibility
+
+| Upstream | Routing | Notes |
+| :--- | :--- | :--- |
+| `RadixArk/Qwen4-35B-A3B-NVFP4` | top-8 (`num_experts_per_tok=8`) | Reference checkpoint used above; 256 experts, `moe_intermediate_size=512`. |
+| `piconv/Qwen4-35B-A3B-NVFP4-DGX-Spark` | top-4 (`num_experts_per_tok=4`) | Same tensor names/layout; `bare inspect` reports top-4 and the loader uses `num_experts_per_tok` from `config.json` for routing metadata. |
+
+Both use untied `embed_tokens` / `lm_head`, `vocab_size=248320`, `hidden_size=2048`,
+`max_position_embeddings=1048576` and NVFP4 group-16 experts. A fingerprint mismatch
+between the model used to create a `.bssd` entry and the model being served causes
+the entry to be ignored (or removed by `bare cache prune`), never silently restored.

@@ -102,6 +102,7 @@ pub trait SpecTargetEngine: BareModelEngine {
 pub enum ModelKind {
     Inkling,
     Qwen3Moe,
+    Qwen4Moe,
 }
 
 impl ModelKind {
@@ -109,7 +110,10 @@ impl ModelKind {
         match model_type {
             "inkling2_loop" => Ok(Self::Inkling),
             "qwen3_moe" => Ok(Self::Qwen3Moe),
-            other => Err(format!("unsupported model_type {other:?} (supported: inkling2_loop, qwen3_moe)")),
+            "qwen4_moe" | "qwen4_moe_text" => Ok(Self::Qwen4Moe),
+            other => Err(format!(
+                "unsupported model_type {other:?} (supported: inkling2_loop, qwen3_moe, qwen4_moe, qwen4_moe_text)"
+            )),
         }
     }
 
@@ -315,5 +319,28 @@ impl SpecTargetEngine for InklingEngine {
         on_chunk: &mut TapSink<'_>,
     ) -> Result<u32, String> {
         self.prefill_chunked(tokens, &[], |eng, base_pos, taps, count| on_chunk(eng, base_pos, taps, count))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ModelKind;
+
+    #[test]
+    fn detects_qwen4_model_types() {
+        assert_eq!(ModelKind::from_model_type("qwen4_moe").unwrap(), ModelKind::Qwen4Moe);
+        assert_eq!(ModelKind::from_model_type("qwen4_moe_text").unwrap(), ModelKind::Qwen4Moe);
+        assert_eq!(
+            ModelKind::detect_json(r#"{"model_type":"qwen4_moe"}"#).unwrap(),
+            ModelKind::Qwen4Moe
+        );
+        assert_eq!(
+            ModelKind::detect_json(
+                r#"{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text"}}"#
+            )
+            .unwrap(),
+            ModelKind::Qwen4Moe
+        );
+        assert!(ModelKind::detect_json(r#"{"model_type":"unknown"}"#).is_err());
     }
 }
