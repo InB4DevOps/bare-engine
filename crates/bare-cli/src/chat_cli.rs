@@ -25,7 +25,8 @@ Chat options
 
 Standalone engine options
     --spec  --drafter <dflash2|dspark|path>  --draft-steps <auto|1..=7>
-    --fp8-dense  --max-seq-len <N>  --exact-prefill  --max-mem-gb <N>
+    --fp8-dense  --shortlist-len <N> (default 65536)  --no-shortlist
+    --max-seq-len <N>  --exact-prefill  --max-mem-gb <N>
     --ssd-cache-dir <path>  --ssd-cache-gb <float>
 
 HTTP mode defaults to BARE_CHAT_URL or http://127.0.0.1:8080, and uses BARE_API_KEY.
