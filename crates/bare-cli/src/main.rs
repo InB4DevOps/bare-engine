@@ -178,6 +178,7 @@ fn qwen4_cli_opts(
         lanes,
         max_mem_gb: mem_cfg.max_mem_bytes.map(|bytes| bytes / GIB),
         reasoning_effort,
+        ..qwen4_cli::Qwen4CliOptions::new()
     }
 }
 
@@ -797,6 +798,10 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut sampling = SamplingParams::default();
     let mut reasoning_effort: f32 = 0.0;
     let mut mem_cfg = MemoryGuardConfig::default();
+    let mut shortlist_len = qwen4_cli::DEFAULT_SHORTLIST_LEN;
+    let mut no_shortlist = false;
+    let mut system: Option<String> = None;
+    let mut json_schema: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -832,6 +837,12 @@ fn run_inference(args: &[String]) -> Result<(), String> {
                 mem_cfg.max_mem_bytes = Some(gb.saturating_mul(GIB));
             }
             "--raw" => raw_prompt = true,
+            "--system" => system = Some(parse_str_flag(args, &mut i, "--system")?),
+            "--json-schema" => json_schema = Some(parse_str_flag(args, &mut i, "--json-schema")?),
+            "--shortlist-len" => {
+                shortlist_len = parse_u64_flag(args, &mut i, "--shortlist-len")? as usize;
+            }
+            "--no-shortlist" => no_shortlist = true,
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
@@ -852,8 +863,19 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     if is_qwen4_dir(&dir) {
         reject_multimodal_inputs(images.len(), 0)?;
-        let opts = qwen4_cli_opts(fp8_dense, use_spec, &drafter_choice, max_seq_len, 1, &mem_cfg, None);
-        return qwen4_cli::wave3_hook("run", &dir, &opts);
+        let mut opts = qwen4_cli_opts(fp8_dense, use_spec, &drafter_choice, max_seq_len, 1, &mem_cfg, None);
+        opts.shortlist_len = shortlist_len;
+        opts.no_shortlist = no_shortlist;
+        opts.system = system;
+        opts.json_schema = json_schema;
+        opts.draft_steps = draft_steps;
+        opts.reasoning_effort = Some(reasoning_effort.to_string());
+        let req = qwen4_cli::RunRequest {
+            prompt: prompt.clone(),
+            raw: raw_prompt,
+            max_tokens,
+        };
+        return qwen4_cli::run_qwen4(&dir, &opts, &req);
     }
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
@@ -1005,11 +1027,25 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let mut use_spec = false;
     let mut drafter_choice = DrafterChoice::Dspark;
     let mut mem_cfg = MemoryGuardConfig::default();
+    let mut warmup: usize = 0;
+    let mut iters: usize = 1;
+    let mut shortlist_len = qwen4_cli::DEFAULT_SHORTLIST_LEN;
+    let mut no_shortlist = false;
+    let mut json_schema: Option<String> = None;
+    let mut ssd_dir: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--tokens" => tokens = parse_u64_flag(args, &mut i, "--tokens")? as usize,
+            "--warmup" => warmup = parse_u64_flag(args, &mut i, "--warmup")? as usize,
+            "--iters" => iters = parse_u64_flag(args, &mut i, "--iters")? as usize,
+            "--shortlist-len" => {
+                shortlist_len = parse_u64_flag(args, &mut i, "--shortlist-len")? as usize;
+            }
+            "--no-shortlist" => no_shortlist = true,
+            "--json-schema" => json_schema = Some(parse_str_flag(args, &mut i, "--json-schema")?),
+            "--ssd-cache-dir" => ssd_dir = Some(PathBuf::from(parse_str_flag(args, &mut i, "--ssd-cache-dir")?)),
             "--max-seq-len" => {
                 max_seq_len = Some(parse_u64_flag(args, &mut i, "--max-seq-len")? as usize);
             }
@@ -1056,8 +1092,21 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         model_dir.ok_or_else(|| String::from("usage: bare bench <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     if is_qwen4_dir(&dir) {
-        let opts = qwen4_cli_opts(fp8_dense, use_spec, &drafter_choice, max_seq_len, 1, &mem_cfg, None);
-        return qwen4_cli::wave3_hook("bench", &dir, &opts);
+        let mut opts = qwen4_cli_opts(fp8_dense, use_spec, &drafter_choice, max_seq_len, 1, &mem_cfg, None);
+        opts.warmup = warmup;
+        opts.iters = iters;
+        opts.shortlist_len = shortlist_len;
+        opts.no_shortlist = no_shortlist;
+        opts.json_schema = json_schema;
+        opts.draft_steps = draft_steps;
+        opts.reasoning_effort = Some(reasoning_effort.to_string());
+        opts.ssd_cache = ssd_dir.map(|dir| SsdCacheConfig::new(dir, ssd_budget_from_env()));
+        let req = qwen4_cli::RunRequest {
+            prompt: prompt.clone(),
+            raw: !chat,
+            max_tokens: tokens,
+        };
+        return qwen4_cli::bench_qwen4(&dir, &opts, &req);
     }
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
@@ -2164,6 +2213,8 @@ struct EngineOptions {
     use_spec: bool,
     drafter_choice: DrafterChoice,
     mem_cfg: MemoryGuardConfig,
+    shortlist_len: usize,
+    no_shortlist: bool,
 }
 
 impl Default for EngineOptions {
@@ -2178,6 +2229,8 @@ impl Default for EngineOptions {
             use_spec: false,
             drafter_choice: DrafterChoice::Dspark,
             mem_cfg: MemoryGuardConfig::default(),
+            shortlist_len: qwen4_cli::DEFAULT_SHORTLIST_LEN,
+            no_shortlist: false,
         }
     }
 }
@@ -2194,6 +2247,10 @@ impl EngineOptions {
                 self.use_spec = true;
             }
             "--spec" => self.use_spec = true,
+            "--shortlist-len" => {
+                self.shortlist_len = parse_u64_flag(args, i, "--shortlist-len")? as usize
+            }
+            "--no-shortlist" => self.no_shortlist = true,
             "--ssd-cache-dir" => self.ssd_dir = Some(PathBuf::from(parse_str_flag(args, i, "--ssd-cache-dir")?)),
             "--ssd-cache-gb" => self.ssd_bytes = Some(parse_ssd_gib(&parse_str_flag(args, i, "--ssd-cache-gb")?)?),
             "--max-mem-gb" => {
@@ -2374,7 +2431,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec)?;
     if is_qwen4_dir(&dir) {
-        let opts = qwen4_cli_opts(
+        let mut opts = qwen4_cli_opts(
             engine_options.fp8_dense,
             engine_options.use_spec,
             &engine_options.drafter_choice,
@@ -2383,7 +2440,20 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             &engine_options.mem_cfg,
             None,
         );
-        return qwen4_cli::wave3_hook("serve", &dir, &opts);
+        opts.draft_steps = engine_options.draft_steps;
+        opts.shortlist_len = engine_options.shortlist_len;
+        opts.no_shortlist = engine_options.no_shortlist;
+        opts.ssd_cache = ssd.clone();
+        let model_id = model_spec.to_string_lossy().trim_end_matches('/').to_string();
+        let (backend, max_seq_len) =
+            qwen4_cli::load_serve_backend(&dir, model_id, &opts)?;
+        println!(
+            "bare serve listening on http://{bind_addr} (qwen4_moe, max_seq_len={max_seq_len}, spec={}, shortlist={}, auth={})",
+            engine_options.use_spec,
+            if opts.no_shortlist { "off" } else { "on" },
+            serve_config.api_key.is_some()
+        );
+        return serve_http_with_config(&bind_addr, backend, serve_config);
     }
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(engine_options.use_spec, engine_options.draft_steps);
@@ -2658,20 +2728,6 @@ fn main() -> ExitCode {
         },
         "chat" => {
             let _ = bare_runtime::affinity::pin_current_thread_to_p_cores();
-            // `bare chat <local-model-dir>` routes here; chat_cli.rs is owned by another
-            // wave, so the Qwen4 hook point lives in main.rs instead.
-            if let Some(spec) = args[1..].iter().find(|a| !a.starts_with('-')) {
-                let local = PathBuf::from(spec);
-                if local.join("config.json").is_file() && is_qwen4_dir(&local) {
-                    match qwen4_cli::wave3_hook("chat", &local, &qwen4_cli::Qwen4CliOptions::new()) {
-                        Ok(()) => return ExitCode::SUCCESS,
-                        Err(e) => {
-                            eprintln!("error: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                }
-            }
             match chat_cli::run(&args[1..]) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
