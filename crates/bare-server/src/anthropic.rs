@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{ChatTemplateKwargs, GenerateParams, GenerateStats, ResponseFormat, StreamEvent};
+use crate::{
+    ChatTemplateKwargs, GenerateParams, GenerateStats, ResponseFormat, StreamEvent, WireChat,
+    WireJson,
+};
 
 #[derive(Deserialize)]
 struct Request {
@@ -24,6 +27,7 @@ struct Request {
     temperature: Option<f32>,
     top_p: Option<f32>,
     stop_sequences: Option<Vec<String>>,
+    output_config: Option<Value>,
     metadata: Option<serde_json::Map<String, Value>>,
     #[serde(default)]
     stream: bool,
@@ -207,6 +211,17 @@ pub(crate) fn parse(body: &[u8], count_only: bool) -> Result<Parsed, String> {
         native_thinking,
         0.0,
     )?;
+    let response_format = match req
+        .output_config
+        .as_ref()
+        .and_then(|config| config.get("format"))
+    {
+        None | Some(Value::Null) => ResponseFormat::Text,
+        Some(format) if format["type"] == "json_schema" => ResponseFormat::parse(json!({
+            "type":"json_schema","json_schema":{"name":"response","schema":format["schema"]}
+        }))?,
+        Some(_) => return Err("unsupported output_config.format".into()),
+    };
     let mut tools = req
         .tools
         .map(|tools| {
@@ -282,6 +297,11 @@ pub(crate) fn parse(body: &[u8], count_only: bool) -> Result<Parsed, String> {
     if stop.iter().any(String::is_empty) {
         return Err("stop_sequences must be nonempty strings".into());
     }
+    if response_format.is_structured()
+        && (!stop.is_empty() || tools.as_ref().is_some_and(|items| !items.is_empty()))
+    {
+        return Err("JSON schema output cannot be combined with tools or stop sequences".into());
+    }
     Ok(Parsed {
         params: GenerateParams {
             prompt,
@@ -296,13 +316,70 @@ pub(crate) fn parse(body: &[u8], count_only: bool) -> Result<Parsed, String> {
             stop,
             reasoning_effort,
             image_urls,
-            response_format: ResponseFormat::Text,
+            response_format,
             refusal_guard: req.refusal_guard,
             choice_index: 0,
             choice_count: 1,
             retain_prompt: req.stream,
         },
         stream: req.stream,
+    })
+}
+
+/// Reinsert object order into the fields where Anthropic translation holds
+/// user data. The generated OpenAI envelope has a stable key order.
+pub(crate) fn wire_chat(body: &[u8], params: &GenerateParams) -> Result<WireChat, String> {
+    let request: WireJson = serde_json::from_slice(body).map_err(|error| error.to_string())?;
+    let ordered_messages = request.get("messages").ok_or("messages are required")?;
+    let mut arguments = ordered_messages
+        .items()
+        .iter()
+        .filter(|message| message.get("role").and_then(WireJson::as_str) == Some("assistant"))
+        .filter_map(|message| message.get("content"))
+        .flat_map(WireJson::items)
+        .filter(|part| part.get("type").and_then(WireJson::as_str) == Some("tool_use"))
+        .filter_map(|part| part.get("input"));
+    let mut messages = WireJson::from_value(Value::Array(params.messages.clone()));
+    if let WireJson::Array(messages) = &mut messages {
+        for message in messages {
+            if let Some(WireJson::Array(calls)) = message.get_mut("tool_calls") {
+                for call in calls {
+                    let value = arguments.next().ok_or("missing ordered tool input")?;
+                    *call
+                        .get_mut("function")
+                        .and_then(|function| function.get_mut("arguments"))
+                        .ok_or("missing normalized tool arguments")? =
+                        WireJson::Scalar(Value::String(value.json()));
+                }
+            }
+        }
+    }
+    let tools_json = params
+        .tools
+        .as_ref()
+        .map(|tools| {
+            let declarations = request
+                .get("tools")
+                .ok_or("missing ordered tool declarations")?;
+            if tools.len() != declarations.items().len() {
+                return Err(String::from("mismatched ordered tool declarations"));
+            }
+            let mut ordered = Vec::with_capacity(tools.len());
+            for (tool, wire) in tools.iter().zip(declarations.items()) {
+                let mut tool = WireJson::from_value(tool.clone());
+                let schema = wire.get("input_schema").ok_or("input_schema is required")?;
+                *tool
+                    .get_mut("function")
+                    .and_then(|function| function.get_mut("parameters"))
+                    .ok_or("missing normalized tool schema")? = schema.clone();
+                ordered.push(tool);
+            }
+            Ok(WireJson::Array(ordered).json())
+        })
+        .transpose()?;
+    Ok(WireChat {
+        messages_json: messages.json(),
+        tools_json,
     })
 }
 
@@ -317,10 +394,12 @@ fn send_event(stream: &mut TcpStream, name: &str, value: Value) -> bool {
 }
 
 fn stop_reason(stats: &GenerateStats, tools: bool) -> &'static str {
+    if tools {
+        return "tool_use";
+    }
     match stats.finish_reason.as_str() {
         "tool_calls" => "tool_use",
         "length" => "max_tokens",
-        "" if tools => "tool_use",
         _ => "end_turn",
     }
 }
@@ -539,11 +618,13 @@ pub(crate) fn generate(
     if open.is_some() && !block_stop(stream, index) {
         return;
     }
+    let mut final_usage = json!({"output_tokens":stats.completion_tokens});
+    crate::add_generation_metrics(&mut final_usage, &stats);
     if send_event(
         stream,
         "message_delta",
         json!({"type":"message_delta","delta":{
-            "stop_reason":stop_reason(&stats,tools),"stop_sequence":null},"usage":{"output_tokens":stats.completion_tokens}
+            "stop_reason":stop_reason(&stats,tools),"stop_sequence":null},"usage":final_usage
         }),
     ) {
         send_event(stream, "message_stop", json!({"type":"message_stop"}));
