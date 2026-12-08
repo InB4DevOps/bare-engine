@@ -212,6 +212,14 @@ impl Nvfp4Head {
     }
 }
 
+struct GpuDraftShortlist {
+    weights: DeviceBuffer,
+    scales: Option<DeviceBuffer>,
+    ids: DeviceBuffer,
+    len: usize,
+    source: u64,
+}
+
 pub struct DFlash2Engine {
     // Destroy executable graphs before releasing their modules and buffers.
     draft_graphs: [Option<CudaGraphExec>; 9],
@@ -223,6 +231,7 @@ pub struct DFlash2Engine {
     _arena: UnifiedArena,
     _fp8_arena: Option<UnifiedArena>,
     nvfp4_head: Option<Nvfp4Head>,
+    shortlist: Option<GpuDraftShortlist>,
     valid_vocab_size: usize,
     /// Context KV rows per layer (ring slots; see `DFlash2Config::ctx_ring_len`).
     ctx_ring_len: usize,
@@ -611,6 +620,7 @@ impl DFlash2Engine {
             _arena: arena,
             _fp8_arena: fp8_arena,
             nvfp4_head,
+            shortlist: None,
             valid_vocab_size,
             ctx_ring_len,
             fc,
@@ -652,6 +662,119 @@ impl DFlash2Engine {
             topk_ids,
             sel_scores_f32,
         })
+    }
+
+    /// Pack the target head on its stream. The shortlist is draft-only.
+    pub fn attach_shortlist(
+        &mut self,
+        target: &dyn SpecTargetEngine,
+        shortlist: &crate::qwen4_shortlist::DraftShortlist,
+    ) -> Result<(), String> {
+        self.attach_shortlist_ids(target, shortlist.token_ids())
+    }
+
+    /// Also supports explicitly listed IDs for reduced or synthetic vocabularies.
+    pub fn attach_shortlist_ids(
+        &mut self,
+        target: &dyn SpecTargetEngine,
+        token_ids: &[u32],
+    ) -> Result<(), String> {
+        if target.hidden_size() != self.cfg.hidden_size || target.vocab_size() != self.valid_vocab_size {
+            return Err("shortlist target geometry differs from the drafter".into());
+        }
+        if token_ids.len() < TOP_K
+            || token_ids.windows(2).any(|pair| pair[0] >= pair[1])
+            || token_ids.last().is_none_or(|&id| id as usize >= self.valid_vocab_size)
+        {
+            return Err("shortlist requires at least 16 strictly ascending in-vocabulary IDs".into());
+        }
+        let fp8 = target.fp8_unembed().filter(|_| target.fp8_kernels().is_some());
+        let source = fp8.map_or_else(|| target.unembed_ptr(), |(ptr, _)| ptr);
+        if source == 0 || fp8.is_some_and(|(_, scales)| scales == 0) {
+            return Err("shortlist target head is unavailable".into());
+        }
+        let width = self.cfg.hidden_size * if fp8.is_some() { 1 } else { 2 };
+        let size = token_ids.len().checked_mul(width).ok_or("shortlist allocation overflows")?;
+        if width == 0 || !width.is_multiple_of(4) || u32::try_from(size / 4).is_err() {
+            return Err("shortlist head row geometry is unsupported".into());
+        }
+        let stream = target.stream();
+        target.ctx().set_current().map_err(|e| e.to_string())?;
+        let alloc = |bytes| DeviceBuffer::alloc(bytes).map_err(|e| e.to_string());
+        let len = token_ids.len();
+        let mut ids = alloc(len * 4)?;
+        let weights = alloc(size)?;
+        let scales = fp8.map(|_| alloc(len * 4)).transpose()?;
+        let ids_bytes: Vec<_> = token_ids.iter().flat_map(|id| id.to_ne_bytes()).collect();
+        let result = (|| {
+            ids.copy_from_host(&ids_bytes, stream)?;
+            let gather = |out, input, words| {
+                self.d2k.gather_shortlist_rows(stream, out, input, ids.as_device_ptr(), len as i32, words)
+            };
+            gather(weights.as_device_ptr(), source, (width / 4) as i32)?;
+            if let (Some((_, input_scales)), Some(output_scales)) = (fp8, &scales) {
+                gather(output_scales.as_device_ptr(), input_scales, 1)?;
+            }
+            Ok::<_, CudaError>(())
+        })();
+        let synchronized = stream.synchronize();
+        result.and(synchronized).map_err(|e| e.to_string())?;
+        self.clear_shortlist();
+        self.shortlist = Some(GpuDraftShortlist { weights, scales, ids, len, source });
+        Ok(())
+    }
+
+    pub fn clear_shortlist(&mut self) {
+        // Graphs contain the shortlist pointers and projection dimensions.
+        self.draft_graphs.fill_with(|| None);
+        self.tree_draft_graphs.fill_with(|| None);
+        self.shortlist = None;
+    }
+
+    /// Read the raw draft head logits for parity checks, alongside selected IDs.
+    pub fn draft_block_with_logits(
+        &mut self,
+        target: &dyn SpecTargetEngine,
+        anchor: u32,
+        pos: usize,
+        steps: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>), String> {
+        let tokens = self.draft_block(target, anchor, pos, steps)?;
+        let width = self.shortlist.as_ref().map_or(self.valid_vocab_size, |head| head.len);
+        let mut logits = vec![0.0f32; (tokens.len() - 1) * width];
+        // SAFETY: f32 is plain data, and the synchronized draft has initialized these slots.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(logits.as_mut_ptr().cast::<u8>(), logits.len() * 4)
+        };
+        bare_cuda::copy_from_device_sync(bytes, self.logits_f32).map_err(|e| e.to_string())?;
+        Ok((tokens, logits))
+    }
+
+    /// Mean elapsed CUDA time for replaying a warmed draft graph.
+    pub fn benchmark_draft_step_ms(
+        &mut self,
+        target: &dyn SpecTargetEngine,
+        anchor: u32,
+        pos: usize,
+        steps: usize,
+        repeats: u32,
+    ) -> Result<f32, String> {
+        if repeats == 0 {
+            return Err("draft benchmark requires at least one replay".into());
+        }
+        let block = steps.clamp(1, self.cfg.block_size - 1) + 1;
+        self.launch_draft_graph(target, anchor, pos, block)?;
+        let graph = self.draft_graphs[block].as_ref().ok_or("draft graph is unavailable")?;
+        let stream = target.stream();
+        let start = bare_cuda::CudaEvent::new().map_err(|e| e.to_string())?;
+        let stop = bare_cuda::CudaEvent::new().map_err(|e| e.to_string())?;
+        start.record(stream).map_err(|e| e.to_string())?;
+        for _ in 0..repeats {
+            graph.launch(stream).map_err(|e| e.to_string())?;
+        }
+        stop.record(stream).map_err(|e| e.to_string())?;
+        stop.synchronize().map_err(|e| e.to_string())?;
+        Ok(stop.elapsed_ms(&start).map_err(|e| e.to_string())? / repeats as f32)
     }
 
     fn ctx_row_bytes(&self) -> usize {
@@ -759,6 +882,14 @@ impl DFlash2Engine {
     ) -> Result<(), String> {
         let stream = engine.stream();
         let ik = engine.common_kernels();
+        let qwen4 = engine.model_type() == "qwen4_moe";
+        let rms = |rows, input, weights, width, eps, out| {
+            if qwen4 {
+                self.d2k.reference_rms(stream, rows, input, weights, width, eps, out)
+            } else {
+                ik.rms_norm_bf16(stream, rows, input, weights, width, eps, out)
+            }
+        };
         let num_taps = self.cfg.num_taps();
         let h = self.cfg.hidden_size as i32;
         let kv_dim = (self.cfg.num_key_value_heads * self.cfg.head_dim) as i32;
@@ -773,8 +904,7 @@ impl DFlash2Engine {
             let taps_chunk = taps_bf16 + (done * num_taps * self.cfg.hidden_size * 2) as u64;
 
             linear_ctx(engine, self.fc, taps_chunk, m, num_taps as i32 * h, h, self.ctx_fc_out)?;
-            ik.rms_norm_bf16(
-                stream,
+            rms(
                 m_u32,
                 self.ctx_fc_out,
                 self.hidden_norm,
@@ -787,8 +917,7 @@ impl DFlash2Engine {
             for (i, l) in self.layers.iter().enumerate() {
                 linear_ctx(engine, l.k_proj, self.ctx_fc_out, m, h, kv_dim, self.ctx_k)?;
                 linear_ctx(engine, l.v_proj, self.ctx_fc_out, m, h, kv_dim, self.ctx_v)?;
-                ik.rms_norm_bf16(
-                    stream,
+                rms(
                     m_u32 * self.cfg.num_key_value_heads as u32,
                     self.ctx_k,
                     l.k_norm,
@@ -797,17 +926,19 @@ impl DFlash2Engine {
                     self.ctx_k,
                 )
                 .map_err(|e| e.to_string())?;
-                self.dk
-                    .rope_neox(
-                        stream,
-                        self.ctx_k,
-                        pos as i32,
-                        m,
-                        self.cfg.num_key_value_heads as i32,
-                        self.cfg.head_dim as i32,
+                if qwen4 {
+                    self.d2k.reference_rope(
+                        stream, self.ctx_k, (0, pos as i32), m,
+                        self.cfg.num_key_value_heads as i32, self.cfg.head_dim as i32,
                         self.cfg.rope_theta,
                     )
-                    .map_err(|e| e.to_string())?;
+                } else {
+                    self.dk.rope_neox(
+                        stream, self.ctx_k, pos as i32, m,
+                        self.cfg.num_key_value_heads as i32, self.cfg.head_dim as i32,
+                        self.cfg.rope_theta,
+                    )
+                }.map_err(|e| e.to_string())?;
                 self.d2k.write_context_kv(
                     stream,
                     self.ctx_k,
@@ -835,6 +966,14 @@ impl DFlash2Engine {
     ) -> Result<(), String> {
         let stream = engine.stream();
         let ik = engine.common_kernels();
+        let qwen4 = engine.model_type() == "qwen4_moe";
+        let rms = |rows, input, weights, width, eps, out| {
+            if qwen4 {
+                self.d2k.reference_rms(stream, rows, input, weights, width, eps, out)
+            } else {
+                ik.rms_norm_bf16(stream, rows, input, weights, width, eps, out)
+            }
+        };
         let m = blk as i32;
         let m_u32 = blk as u32;
         let h = self.cfg.hidden_size as i32;
@@ -883,8 +1022,7 @@ impl DFlash2Engine {
             .map_err(|e| e.to_string())?;
 
         for (i, l) in self.layers.iter().enumerate() {
-            ik.rms_norm_bf16(
-                stream,
+            rms(
                 m_u32,
                 self.blk_residual,
                 l.input_layernorm,
@@ -923,8 +1061,7 @@ impl DFlash2Engine {
             linear_bf16_or_fp8(engine, l.k_proj, self.blk_conv, m, h, kv_dim, self.blk_k)?;
             linear_bf16_or_fp8(engine, l.v_proj, self.blk_conv, m, h, kv_dim, self.blk_v)?;
 
-            ik.rms_norm_bf16(
-                stream,
+            rms(
                 m_u32 * self.cfg.num_attention_heads as u32,
                 self.blk_q,
                 l.q_norm,
@@ -933,8 +1070,7 @@ impl DFlash2Engine {
                 self.blk_q,
             )
             .map_err(|e| e.to_string())?;
-            ik.rms_norm_bf16(
-                stream,
+            rms(
                 m_u32 * self.cfg.num_key_value_heads as u32,
                 self.blk_k,
                 l.k_norm,
@@ -944,28 +1080,17 @@ impl DFlash2Engine {
             )
             .map_err(|e| e.to_string())?;
 
-            self.d2k
-                .rope_neox_posptr(
-                    stream,
-                    self.blk_q,
-                    self.pos_buf.as_device_ptr(),
-                    m,
-                    self.cfg.num_attention_heads as i32,
-                    self.cfg.head_dim as i32,
-                    self.cfg.rope_theta,
-                )
-                .map_err(|e| e.to_string())?;
-            self.d2k
-                .rope_neox_posptr(
-                    stream,
-                    self.blk_k,
-                    self.pos_buf.as_device_ptr(),
-                    m,
-                    self.cfg.num_key_value_heads as i32,
-                    self.cfg.head_dim as i32,
-                    self.cfg.rope_theta,
-                )
-                .map_err(|e| e.to_string())?;
+            let rope = |ptr, heads| {
+                let position = self.pos_buf.as_device_ptr();
+                let (dim, theta) = (self.cfg.head_dim as i32, self.cfg.rope_theta);
+                if qwen4 {
+                    self.d2k.reference_rope(stream, ptr, (position, 0), m, heads, dim, theta)
+                } else {
+                    self.d2k.rope_neox_posptr(stream, ptr, position, m, heads, dim, theta)
+                }
+            };
+            rope(self.blk_q, self.cfg.num_attention_heads as i32).map_err(|e| e.to_string())?;
+            rope(self.blk_k, self.cfg.num_key_value_heads as i32).map_err(|e| e.to_string())?;
 
             const NUM_SPLITS: i32 = 8;
             self.d2k
@@ -1026,8 +1151,7 @@ impl DFlash2Engine {
             )
             .map_err(|e| e.to_string())?;
 
-            ik.rms_norm_bf16(
-                stream,
+            rms(
                 m_u32,
                 self.blk_residual,
                 l.post_attention_layernorm,
@@ -1063,9 +1187,11 @@ impl DFlash2Engine {
 
             linear_bf16_or_fp8(engine, l.gate_proj, self.blk_conv, m, h, inter, self.blk_gate)?;
             linear_bf16_or_fp8(engine, l.up_proj, self.blk_conv, m, h, inter, self.blk_up)?;
-            self.dk
-                .swiglu(stream, self.blk_gate, self.blk_up, m * inter, self.blk_gate)
-                .map_err(|e| e.to_string())?;
+            if qwen4 {
+                self.d2k.reference_swiglu(stream, self.blk_gate, self.blk_up, m * inter)
+            } else {
+                self.dk.swiglu(stream, self.blk_gate, self.blk_up, m * inter, self.blk_gate)
+            }.map_err(|e| e.to_string())?;
             linear_bf16_or_fp8(engine, l.down_proj, self.blk_gate, m, inter, h, self.blk_mlp)?;
             self.d2k
                 .dyn_conv(
@@ -1091,8 +1217,7 @@ impl DFlash2Engine {
             .map_err(|e| e.to_string())?;
         }
 
-        ik.rms_norm_bf16(
-            stream,
+        rms(
             m_u32,
             self.blk_residual,
             self.final_norm,
@@ -1105,7 +1230,19 @@ impl DFlash2Engine {
         // Project rows 1..blk-1 through the draft head and selector.
         let m_draft = (blk - 1) as i32;
         let h_draft = self.blk_normed + (self.cfg.hidden_size * 2) as u64;
-        if let Some(head) = &self.nvfp4_head {
+        let vocab = self.shortlist.as_ref().map_or(self.valid_vocab_size, |head| head.len) as i32;
+        if let Some(head) = &self.shortlist {
+            let weights = head.weights.as_device_ptr();
+            if let Some(scales) = &head.scales {
+                let fk = engine.fp8_kernels().ok_or("shortlist requires FP8 dense kernels")?;
+                fk.linear_fp8_batched_f32(
+                    stream, h_draft, weights, scales.as_device_ptr(), m_draft, h, vocab, self.logits_f32,
+                ).map_err(|e| e.to_string())?;
+            } else {
+                ik.linear_f32_batched(stream, h_draft, weights, m_draft, h, vocab, self.logits_f32)
+                    .map_err(|e| e.to_string())?;
+            }
+        } else if let Some(head) = &self.nvfp4_head {
             self.d2k.linear_nvfp4_batched_f32(
                 stream, h_draft, head.packed, head.block_scales, head.row_scales,
                 m_draft, h, self.valid_vocab_size as i32, self.logits_f32,
@@ -1146,6 +1283,15 @@ impl DFlash2Engine {
         )
         .map_err(|e| e.to_string())?;
 
+        let bf16_head = self.shortlist.as_ref().map_or(
+            self.nvfp4_head.is_none() && (engine.fp8_unembed().is_none() || engine.fp8_kernels().is_none()),
+            |head| head.scales.is_none(),
+        );
+        if qwen4 && bf16_head {
+            self.d2k.round_head_logits(stream, self.logits_f32, m_draft * vocab)
+                .map_err(|e| e.to_string())?;
+        }
+
         self.d2k
             .topk16(
                 stream,
@@ -1155,13 +1301,31 @@ impl DFlash2Engine {
                 self.topk_s1_ids,
                 self.logits_f32,
                 m_draft,
-                self.valid_vocab_size as i32,
+                vocab,
                 TOPK_CHUNKS as i32,
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if let Some(head) = &self.shortlist {
+            self.d2k.remap_shortlist_topk(
+                stream, self.topk_ids, head.ids.as_device_ptr(), vocab, m_draft * TOP_K as i32,
+            ).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn check_shortlist_source(&self, engine: &dyn SpecTargetEngine) -> Result<(), String> {
+        if let Some(head) = &self.shortlist {
+            let source = if head.scales.is_some() { engine.fp8_unembed().map(|(ptr, _)| ptr) }
+                else { Some(engine.unembed_ptr()) };
+            if source != Some(head.source) {
+                return Err("shortlist is attached to a different target head".into());
+            }
+        }
+        Ok(())
     }
 
     fn ensure_draft_graph(&mut self, engine: &dyn SpecTargetEngine, blk: usize) -> Result<(), String> {
+        self.check_shortlist_source(engine)?;
         if self.draft_graphs[blk].is_some() {
             return Ok(());
         }
@@ -1236,6 +1400,7 @@ impl DFlash2Engine {
     }
 
     fn ensure_tree_draft_graph(&mut self, engine: &dyn SpecTargetEngine, blk: usize) -> Result<(), String> {
+        self.check_shortlist_source(engine)?;
         if self.tree_draft_graphs[blk].is_some() {
             return Ok(());
         }

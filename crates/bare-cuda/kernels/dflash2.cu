@@ -753,3 +753,107 @@ extern "C" __global__ void dflash2_select_step_tree_f32(
     }
     if (tid == 0 && M >= 1) tree_out[8 + M - 1] = -1;
 }
+
+// Gather compact rows for the draft projection. Row width is in 32-bit words.
+extern "C" __global__ void dflash2_gather_shortlist_rows(
+    uint32_t* __restrict__ dst, const uint32_t* __restrict__ src,
+    const uint32_t* __restrict__ ids, int count, int width
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t n = uint32_t(count) * uint32_t(width);
+    if (i < n) {
+        uint32_t row = i / width;
+        dst[i] = src[uint64_t(ids[row]) * width + i % width];
+    }
+}
+
+extern "C" __global__ void dflash2_remap_shortlist_topk(
+    int32_t* __restrict__ top_ids, const uint32_t* __restrict__ ids,
+    int count, int top_count
+) {
+    int lane = threadIdx.x;
+    if (lane < top_count) {
+        int index = top_ids[lane];
+        top_ids[lane] = ids[(index >= 0 && index < count) ? index : 0];
+    }
+}
+
+// Qwen4 DFlash2 follows Qwen3's plain RMSNorm rounding order.
+extern "C" __global__ void dflash2_reference_rms(
+    const uint16_t* x, const uint16_t* weights, uint16_t* output, int width, float eps
+) {
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    __shared__ float sums[8];
+    __shared__ float inv;
+    x += size_t(blockIdx.x) * width;
+    output += size_t(blockIdx.x) * width;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        float value = bf16_to_f32(x[i]);
+        sum += value * value;
+    }
+    sum = warp_reduce_sum(sum);
+    if (!lane) sums[warp] = sum;
+    __syncthreads();
+    if (!warp) {
+        sum = warp_reduce_sum(lane < 8 ? sums[lane] : 0.0f);
+        if (!lane) inv = rsqrtf(sum / width + eps);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        float normalized = bf16_to_f32(f32_to_bf16(bf16_to_f32(x[i]) * inv));
+        output[i] = f32_to_bf16(normalized * bf16_to_f32(weights[i]));
+    }
+}
+
+extern "C" __global__ void dflash2_reference_swiglu(
+    uint16_t* gate, const uint16_t* up, int count
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        float v = bf16_to_f32(gate[i]);
+        float silu = bf16_to_f32(f32_to_bf16(v / (1.0f + expf(-v))));
+        gate[i] = f32_to_bf16(silu * bf16_to_f32(up[i]));
+    }
+}
+
+extern "C" __global__ void dflash2_round_head(float* logits, int count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) logits[i] = bf16_to_f32(f32_to_bf16(logits[i]));
+}
+
+extern "C" __global__ void dflash2_reference_rope(
+    uint16_t* __restrict__ x,
+    const int* __restrict__ position,
+    int m_tokens,
+    int n_heads,
+    int head_dim,
+    float rope_theta,
+    int fixed_position
+) {
+    int base_pos = position ? *position : fixed_position;
+    int half = head_dim >> 1;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = m_tokens * n_heads * half;
+    if (idx >= total) return;
+
+    int t = idx / (n_heads * half);
+    int rem = idx % (n_heads * half);
+    int h = rem / half;
+    int d = rem % half;
+
+    float pos = (float)(base_pos + t);
+    float freq = powf(rope_theta, -2.0f * (float)d / (float)head_dim);
+    float angle = pos * freq;
+    float c, s;
+    sincosf(angle, &s, &c);
+    s = bf16_to_f32(f32_to_bf16(s));
+    c = bf16_to_f32(f32_to_bf16(c));
+
+    uint16_t* xh = x + ((size_t)t * n_heads + h) * head_dim;
+    float x0 = bf16_to_f32(xh[d]);
+    float x1 = bf16_to_f32(xh[d + half]);
+    xh[d]        = f32_to_bf16(x0 * c - x1 * s);
+    xh[d + half] = f32_to_bf16(x1 * c + x0 * s);
+}
