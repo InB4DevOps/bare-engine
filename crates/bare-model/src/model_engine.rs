@@ -105,11 +105,24 @@ pub enum ModelKind {
 }
 
 impl ModelKind {
+    /// Qwen4 dispatch marker.
+    ///
+    /// This is an associated constant rather than a third enum variant on purpose:
+    /// `chat_cli.rs` is owned by a later wave and still has an exhaustive two-arm match
+    /// on `ModelKind`. A new variant would break that file; Wave 3 will promote this
+    /// marker to a real variant together with the Qwen4 engine backend. Both MoE
+    /// checkpoints share the sharded-download layout, so the marker aliases `Qwen3Moe`.
+    #[allow(non_upper_case_globals)]
+    pub const Qwen4Moe: Self = Self::Qwen3Moe;
+
     pub fn from_model_type(model_type: &str) -> Result<Self, String> {
         match model_type {
             "inkling2_loop" => Ok(Self::Inkling),
             "qwen3_moe" => Ok(Self::Qwen3Moe),
-            other => Err(format!("unsupported model_type {other:?} (supported: inkling2_loop, qwen3_moe)")),
+            "qwen4_moe" | "qwen4_moe_text" => Ok(Self::Qwen4Moe),
+            other => Err(format!(
+                "unsupported model_type {other:?} (supported: inkling2_loop, qwen3_moe, qwen4_moe, qwen4_moe_text)"
+            )),
         }
     }
 
@@ -315,5 +328,28 @@ impl SpecTargetEngine for InklingEngine {
         on_chunk: &mut TapSink<'_>,
     ) -> Result<u32, String> {
         self.prefill_chunked(tokens, &[], |eng, base_pos, taps, count| on_chunk(eng, base_pos, taps, count))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ModelKind;
+
+    #[test]
+    fn detects_qwen4_model_types() {
+        assert_eq!(ModelKind::from_model_type("qwen4_moe").unwrap(), ModelKind::Qwen4Moe);
+        assert_eq!(ModelKind::from_model_type("qwen4_moe_text").unwrap(), ModelKind::Qwen4Moe);
+        assert_eq!(
+            ModelKind::detect_json(r#"{"model_type":"qwen4_moe"}"#).unwrap(),
+            ModelKind::Qwen4Moe
+        );
+        assert_eq!(
+            ModelKind::detect_json(
+                r#"{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text"}}"#
+            )
+            .unwrap(),
+            ModelKind::Qwen4Moe
+        );
+        assert!(ModelKind::detect_json(r#"{"model_type":"unknown"}"#).is_err());
     }
 }

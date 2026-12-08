@@ -31,6 +31,7 @@ use bare_server::{
 };
 
 mod chat_cli;
+mod qwen4_cli;
 mod qwen_cli;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -153,6 +154,30 @@ fn load_drafter(
             let d2 = DFlash2Engine::load(&d2_dir, engine, guard, max_seq_len)?;
             Ok(SpecDrafter::Dflash2(Box::new(d2)))
         }
+    }
+}
+
+fn qwen4_cli_opts(
+    fp8_dense: bool,
+    use_spec: bool,
+    drafter_choice: &DrafterChoice,
+    max_seq_len: Option<usize>,
+    lanes: usize,
+    mem_cfg: &MemoryGuardConfig,
+    reasoning_effort: Option<String>,
+) -> qwen4_cli::Qwen4CliOptions {
+    let drafter = match drafter_choice {
+        DrafterChoice::Dflash2(Some(path)) => Some(path.clone()),
+        _ => None,
+    };
+    qwen4_cli::Qwen4CliOptions {
+        fp8_dense,
+        use_spec,
+        drafter,
+        max_seq_len,
+        lanes,
+        max_mem_gb: mem_cfg.max_mem_bytes.map(|bytes| bytes / GIB),
+        reasoning_effort,
     }
 }
 
@@ -827,9 +852,8 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     if is_qwen4_dir(&dir) {
         reject_multimodal_inputs(images.len(), 0)?;
-        return Err(String::from(
-            "Qwen4 text inference is not available in this build; use `bare inspect` to validate the checkpoint",
-        ));
+        let opts = qwen4_cli_opts(fp8_dense, use_spec, &drafter_choice, max_seq_len, 1, &mem_cfg, None);
+        return qwen4_cli::wave3_hook("run", &dir, &opts);
     }
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
@@ -1032,9 +1056,8 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         model_dir.ok_or_else(|| String::from("usage: bare bench <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     if is_qwen4_dir(&dir) {
-        return Err(String::from(
-            "Qwen4 text inference is not available in this build; use `bare inspect` to validate the checkpoint",
-        ));
+        let opts = qwen4_cli_opts(fp8_dense, use_spec, &drafter_choice, max_seq_len, 1, &mem_cfg, None);
+        return qwen4_cli::wave3_hook("bench", &dir, &opts);
     }
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
@@ -2350,6 +2373,18 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     let ssd = engine_options.ssd_config()?;
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec)?;
+    if is_qwen4_dir(&dir) {
+        let opts = qwen4_cli_opts(
+            engine_options.fp8_dense,
+            engine_options.use_spec,
+            &engine_options.drafter_choice,
+            engine_options.max_seq_len,
+            batch_lanes,
+            &engine_options.mem_cfg,
+            None,
+        );
+        return qwen4_cli::wave3_hook("serve", &dir, &opts);
+    }
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(engine_options.use_spec, engine_options.draft_steps);
         let opts = engine_options.qwen_options();
@@ -2594,20 +2629,26 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        "run" => match run_inference(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::FAILURE
+        "run" => {
+            let _ = bare_runtime::affinity::pin_current_thread_to_p_cores();
+            match run_inference(&args[1..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
             }
-        },
-        "bench" => match run_bench(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::FAILURE
+        }
+        "bench" => {
+            let _ = bare_runtime::affinity::pin_current_thread_to_p_cores();
+            match run_bench(&args[1..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         "cache" => match cache_command(&args[1..], &mut std::io::stdout().lock()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -2615,20 +2656,40 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        "chat" => match chat_cli::run(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::FAILURE
+        "chat" => {
+            let _ = bare_runtime::affinity::pin_current_thread_to_p_cores();
+            // `bare chat <local-model-dir>` routes here; chat_cli.rs is owned by another
+            // wave, so the Qwen4 hook point lives in main.rs instead.
+            if let Some(spec) = args[1..].iter().find(|a| !a.starts_with('-')) {
+                let local = PathBuf::from(spec);
+                if local.join("config.json").is_file() && is_qwen4_dir(&local) {
+                    match qwen4_cli::wave3_hook("chat", &local, &qwen4_cli::Qwen4CliOptions::new()) {
+                        Ok(()) => return ExitCode::SUCCESS,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
             }
-        },
-        "serve" => match run_serve(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::FAILURE
+            match chat_cli::run(&args[1..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
+        "serve" => {
+            let _ = bare_runtime::affinity::pin_current_thread_to_p_cores();
+            match run_serve(&args[1..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         other => {
             eprintln!("error: unknown command '{other}'\n");
             print_help();
