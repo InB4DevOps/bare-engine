@@ -10,6 +10,9 @@ use serde_json::{json, Value};
 mod anthropic;
 pub mod metrics;
 mod refusal_guard;
+// Share the runtime affinity implementation without changing workspace dependencies.
+#[path = "../../bare-runtime/src/affinity.rs"]
+mod affinity;
 pub mod scheduler;
 
 use scheduler::{ResponseEvents, ServerChunk};
