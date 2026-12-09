@@ -30,11 +30,11 @@ pub use config::{
 };
 pub use dflash2::{DFlash2Config, DFlash2Engine, SpecDrafter, SpecSnapshot};
 pub use dspark::{
-    generate_speculative_structured_stream, StructuredGenOutput,
     generate_speculative_greedy, generate_speculative_multimodal_stream,
-    generate_speculative_sampled_stream, generate_speculative_stream, generate_speculative_with_lookup_history,
-    DraftLenController, DsparkEngine,
-    SpecGenOutput, DRAFT_STEPS_AUTO,
+    generate_speculative_sampled_stream, generate_speculative_stream,
+    generate_speculative_structured_stream, generate_speculative_with_lookup_history,
+    prewarm_speculative_graphs, DraftLenController, DsparkEngine, SpecGenOutput,
+    StructuredGenOutput, DRAFT_STEPS_AUTO,
 };
 pub use engine::paged_batch::{InklingBatchEngine, PagedKvPool, DEFAULT_POOL_TOKENS, MAX_LANES};
 pub use engine::{EngineSnapshot, GenOutput, InklingEngine, DEFAULT_PREFILL_B, MAX_PREFILL_B, MAX_VERIFY_B};

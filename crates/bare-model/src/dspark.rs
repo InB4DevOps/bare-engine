@@ -1102,6 +1102,67 @@ pub fn generate_speculative_multimodal_stream(
     )
 }
 
+/// Pre-captures all verify/accept, token-tree, and drafter CUDA graphs at startup so the
+/// first live `bare serve` / `bare chat` turn does not pay lazy graph-capture latency.
+pub fn prewarm_speculative_graphs(
+    engine: &mut InklingEngine,
+    dspark: &mut crate::dflash2::SpecDrafter,
+    draft_steps: usize,
+) -> Result<(), String> {
+    let kctl = DraftLenController::new(draft_steps);
+    let ks = kctl.possible_ks();
+    let max_k = ks.iter().copied().max().unwrap_or(1);
+    let lookup_enabled = std::env::var("BARE_NO_LOOKUP").as_deref() != Ok("1");
+    let is_dflash2 = matches!(dspark, crate::dflash2::SpecDrafter::Dflash2(_));
+    let tree_enabled = is_dflash2 && std::env::var("BARE_NO_TREE").as_deref() != Ok("1");
+    let host_accept = std::env::var("BARE_HOST_ACCEPT").as_deref() == Ok("1");
+    let tree_policy = crate::dflash2::TreeDraftPolicy::from_env();
+    let max_chain = if tree_enabled {
+        (max_k + 1).max(tree_policy.max_nodes)
+    } else {
+        max_k + 1
+    };
+    if host_accept {
+        if lookup_enabled {
+            engine.prewarm_verify_graphs(2..=max_chain)?;
+        } else if tree_enabled {
+            engine.prewarm_verify_graphs(ks.iter().map(|&k| (k + 1).min(tree_policy.max_nodes)))?;
+        } else {
+            engine.prewarm_verify_graphs(ks.iter().map(|&k| k + 1))?;
+        }
+        if tree_enabled {
+            engine.prewarm_tree_graphs(3..=tree_policy.max_nodes)?;
+        }
+    } else {
+        let chains = if lookup_enabled {
+            (2..=max_chain).collect::<Vec<_>>()
+        } else if tree_enabled {
+            ks.iter().map(|&k| (k + 1).min(tree_policy.max_nodes)).collect()
+        } else {
+            ks.iter().map(|&k| k + 1).collect()
+        };
+        engine.prewarm_accept_graphs(
+            chains
+                .into_iter()
+                .map(|m| (m, false))
+                .chain(
+                    tree_enabled
+                        .then_some(3..=tree_policy.max_nodes)
+                        .into_iter()
+                        .flatten()
+                        .map(|m| (m, true)),
+                ),
+        )?;
+    }
+    if tree_enabled {
+        if let crate::dflash2::SpecDrafter::Dflash2(d) = dspark {
+            d.prewarm_tree_draft_graphs(engine, ks.iter().copied())?;
+        }
+    }
+    dspark.prewarm_draft_graphs(engine, ks)?;
+    Ok(())
+}
+
 /// Greedy speculation with a full prompt for lookup when prefill reuses cached KV.
 #[allow(clippy::too_many_arguments)] // decode-loop entry point: engine, drafter, tokens and per-request knobs
 pub fn generate_speculative_with_lookup_history(

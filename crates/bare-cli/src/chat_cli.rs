@@ -474,23 +474,45 @@ fn repl(
                 history.push(assistant);
                 if settings.stats {
                     let elapsed = start.elapsed();
-                    let ttft_ms = stats.ttft_ms.or(turn.first_token_ms);
-                    let speed = stats.decode_tok_s.unwrap_or_else(|| {
-                        if let Some(first_ms) = ttft_ms.filter(|_| stats.completion_tokens > 1) {
-                            let decode_secs = (elapsed.as_secs_f64() - first_ms * 1e-3).max(1e-3);
-                            (stats.completion_tokens - 1) as f64 / decode_secs
-                        } else {
-                            stats.completion_tokens as f64 / elapsed.as_secs_f64().max(f64::EPSILON)
+                    let elapsed_secs = elapsed.as_secs_f64();
+                    // Prefer the client's true wall-clock stopwatch to first visible token so
+                    // server queue wait or SSD restore latency is never hidden from TTFT.
+                    let client_ttft_ms = turn.first_token_ms.or(stats.ttft_ms);
+                    let queue_ms = match (turn.first_token_ms, stats.ttft_ms) {
+                        (Some(client_ms), Some(server_ms)) if client_ms - server_ms >= 50.0 => {
+                            Some(client_ms - server_ms)
                         }
-                    });
-                    let ttft = ttft_ms.map_or_else(|| "—".into(), |ms| format!("{ms:.0}ms"));
+                        _ => None,
+                    };
+                    let decode_speed = match (turn.first_token_ms, turn.last_token_ms) {
+                        (Some(first_ms), Some(last_ms))
+                            if stats.completion_tokens > 1 && last_ms > first_ms + 2.0 =>
+                        {
+                            Some(
+                                (stats.completion_tokens - 1) as f64
+                                    / ((last_ms - first_ms) * 1e-3),
+                            )
+                        }
+                        _ => stats.decode_tok_s,
+                    };
+                    let e2e_speed = stats.completion_tokens as f64 / elapsed_secs.max(f64::EPSILON);
+                    let speed_label = match decode_speed {
+                        Some(dec) if stats.completion_tokens > 1 => {
+                            format!("decode {dec:.1} tok/s · e2e {e2e_speed:.1} tok/s")
+                        }
+                        _ => format!("{e2e_speed:.1} tok/s"),
+                    };
+                    let ttft = match (client_ttft_ms, queue_ms) {
+                        (Some(ms), Some(q)) => format!("{ms:.0}ms (queued {q:.0}ms)"),
+                        (Some(ms), None) => format!("{ms:.0}ms"),
+                        (None, _) => "—".into(),
+                    };
                     dim(
                         out,
                         display.color,
                         &format!(
-                            "[{} tok · {:.2}s · {speed:.1} tok/s · ttft {ttft} · cached {} tok]",
+                            "[{} tok · {elapsed_secs:.2}s · {speed_label} · ttft {ttft} · cached {} tok]",
                             stats.completion_tokens,
-                            elapsed.as_secs_f64(),
                             stats.cached_tokens,
                         ),
                     )?;
@@ -512,6 +534,7 @@ struct TurnOutput {
     content: String,
     reasoning: String,
     first_token_ms: Option<f64>,
+    last_token_ms: Option<f64>,
     error: Option<io::Error>,
 }
 
@@ -525,8 +548,9 @@ impl TurnOutput {
     ) -> io::Result<()> {
         match event {
             StreamEvent::Reasoning(chunk) if !chunk.is_empty() => {
-                self.first_token_ms
-                    .get_or_insert_with(|| start.elapsed().as_secs_f64() * 1e3);
+                let now_ms = start.elapsed().as_secs_f64() * 1e3;
+                self.first_token_ms.get_or_insert(now_ms);
+                self.last_token_ms = Some(now_ms);
                 if self.reasoning.is_empty() {
                     dim(out, color, "[thinking] ")?;
                 }
@@ -534,8 +558,9 @@ impl TurnOutput {
                 dim(out, color, &display_text(&chunk))?;
             }
             StreamEvent::Content(chunk) if !chunk.is_empty() => {
-                self.first_token_ms
-                    .get_or_insert_with(|| start.elapsed().as_secs_f64() * 1e3);
+                let now_ms = start.elapsed().as_secs_f64() * 1e3;
+                self.first_token_ms.get_or_insert(now_ms);
+                self.last_token_ms = Some(now_ms);
                 if self.content.is_empty() && !self.reasoning.is_empty() {
                     writeln!(out, "\n")?;
                 }

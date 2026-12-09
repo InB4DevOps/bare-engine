@@ -2798,7 +2798,7 @@ fn load_inkling_backend(
 
     engine.set_exact_prefill(options.exact_prefill);
 
-    let dspark = if options.use_spec {
+    let mut dspark = if options.use_spec {
         Some(load_drafter(
             &options.drafter_choice,
             &dir,
@@ -2812,6 +2812,9 @@ fn load_inkling_backend(
     } else {
         None
     };
+    if let Some(drafter) = dspark.as_mut() {
+        bare_model::prewarm_speculative_graphs(&mut engine, drafter, options.draft_steps)?;
+    }
 
     let prefix =
         PrefixCache::new_with_ssd_config(prefix_slots, &engine, dspark.as_ref(), &guard, ssd)?;
