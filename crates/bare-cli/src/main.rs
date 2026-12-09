@@ -304,8 +304,13 @@ fn index_shards(dir: &Path) -> Option<Vec<String>> {
 }
 
 fn has_required_files(dir: &Path, need_spec: bool) -> bool {
-    let base = ["config.json", "hf_quant_config.json", "tokenizer.json"];
-    if !base.iter().all(|f| dir.join(f).is_file()) {
+    if !dir.join("config.json").is_file() || !dir.join("hf_quant_config.json").is_file() {
+        return false;
+    }
+    let has_tokenizer = dir.join("tokenizer.json").is_file()
+        || dir.join("tiktoken.model").is_file()
+        || dir.join("tokenizer-compat/tokenizer.json").is_file();
+    if !has_tokenizer {
         return false;
     }
     match ModelKind::detect(dir) {
@@ -381,12 +386,19 @@ fn resolve_model_dir(spec: &str, need_spec: bool) -> Result<PathBuf, String> {
     // config.json first: the model type decides which files the checkpoint has.
     download_hf_file(spec, &bare_dir, "config.json")?;
     let kind = ModelKind::detect(&bare_dir)?;
-    let mut files: Vec<String> = ["hf_quant_config.json", "tokenizer.json"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let mut files: Vec<String> = vec![String::from("hf_quant_config.json")];
     match kind {
-        ModelKind::Qwen3Moe | ModelKind::Qwen4Moe => {
+        ModelKind::Qwen4Moe => {
+            files.push(String::from("tiktoken.model"));
+            files.push(String::from("tokenizer_config.json"));
+            download_hf_file(spec, &bare_dir, "model.safetensors.index.json")?;
+            files.extend(
+                index_shards(&bare_dir)
+                    .ok_or_else(|| String::from("model.safetensors.index.json has no shards"))?,
+            );
+        }
+        ModelKind::Qwen3Moe => {
+            files.push(String::from("tokenizer.json"));
             files.push(String::from("tokenizer_config.json"));
             download_hf_file(spec, &bare_dir, "model.safetensors.index.json")?;
             files.extend(
@@ -395,6 +407,7 @@ fn resolve_model_dir(spec: &str, need_spec: bool) -> Result<PathBuf, String> {
             );
         }
         ModelKind::Inkling => {
+            files.push(String::from("tokenizer.json"));
             files.push(String::from("model-00001-of-00001.safetensors"));
             if need_spec {
                 files.push(String::from("mtp.safetensors"));
