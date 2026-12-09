@@ -508,12 +508,21 @@ fn load_schema(spec: &str) -> Result<Schema, String> {
 
 fn emit_ids(
     text: &Qwen4Text,
+    eos_ids: &[u32],
     parser: &mut Qwen4StreamParser<'_>,
     on_event: &mut dyn FnMut(Qwen4StreamEvent),
     first: &mut Option<Instant>,
     ids: &[u32],
 ) {
-    if let Ok(delta) = text.decode(ids) {
+    let visible: Vec<u32> = ids
+        .iter()
+        .copied()
+        .filter(|id| !eos_ids.contains(id))
+        .collect();
+    if visible.is_empty() {
+        return;
+    }
+    if let Ok(delta) = text.decode(&visible) {
         for event in parser.push(&delta) {
             first.get_or_insert_with(Instant::now);
             on_event(event);
@@ -563,9 +572,10 @@ fn generate_with_text(
                 ttft_ms: first.map(|t| t.duration_since(t_start).as_secs_f64() * 1000.0),
             });
         }
+        let eos_ids = engine.eos_token_ids().to_vec();
         let mut on_toks = |ids: &[u32]| {
             output.extend_from_slice(ids);
-            emit_ids(text, parser, on_event, &mut first, ids);
+            emit_ids(text, &eos_ids, parser, on_event, &mut first, ids);
             true
         };
         let out = if sampling.is_greedy() {
@@ -627,7 +637,7 @@ fn generate_with_text(
         engine, prompt, max_new, sampling,
         &mut |ids| {
             output.extend_from_slice(ids);
-            emit_ids(text, parser, on_event, &mut first, ids);
+            emit_ids(text, &eos_ids, parser, on_event, &mut first, ids);
             !ids.iter().any(|id| eos_ids.contains(id))
         },
     )?;
@@ -909,18 +919,21 @@ impl Qwen4ServeBackend {
         };
         let gen = {
             let Qwen4Runtime { engine, drafter, .. } = &mut *rt;
+            let eos_ids = engine.eos_token_ids().to_vec();
             if let Some(draft) = drafter.as_mut() {
                 let mut lookup = SuffixLookup::new(&prompt);
                 let mut collect = |ids: &[u32]| {
                     out_ids.extend_from_slice(ids);
-                    if first.is_none() {
-                        first = Some(Instant::now());
-                    }
-                    if let Ok(text) = self.text.decode(ids) {
-                        for ev in parser.push(&text) {
-                            emit_server_event(ev, on_event, &mut stats, &t_request);
-                        }
-                    }
+                    collect_events(
+                        ids,
+                        &eos_ids,
+                        &self.text,
+                        &mut parser,
+                        on_event,
+                        &mut stats,
+                        &t_request,
+                        &mut first,
+                    );
                     true
                 };
                 if let (Some(schema), Some(vocab)) = (schema.as_ref(), vocabulary.as_ref()) {
@@ -1002,11 +1015,10 @@ impl Qwen4ServeBackend {
                 };
                 GenOutput { token_ids: tokens, prefill_ms, decode_ms, decode_tok_s }
             } else {
-                let eos_ids = engine.eos_token_ids().to_vec();
                 let g = generate_stream(engine, &prompt[reuse..], max_new, &sampling, &mut |ids| {
                     out_ids.extend_from_slice(ids);
                     collect_events(
-                        ids, &self.text, &mut parser, on_event, &mut stats, &t_request, &mut first,
+                        ids, &eos_ids, &self.text, &mut parser, on_event, &mut stats, &t_request, &mut first,
                     );
                     !ids.iter().any(|id| eos_ids.contains(id))
                 })?;
@@ -1143,6 +1155,7 @@ fn emit_server_event(
 #[allow(clippy::too_many_arguments)]
 fn collect_events(
     ids: &[u32],
+    eos_ids: &[u32],
     text: &Qwen4Text,
     parser: &mut Qwen4StreamParser<'_>,
     on_event: &mut dyn FnMut(StreamEvent) -> bool,
@@ -1153,7 +1166,15 @@ fn collect_events(
     if first.is_none() {
         *first = Some(Instant::now());
     }
-    if let Ok(delta) = text.decode(ids) {
+    let visible: Vec<u32> = ids
+        .iter()
+        .copied()
+        .filter(|id| !eos_ids.contains(id))
+        .collect();
+    if visible.is_empty() {
+        return;
+    }
+    if let Ok(delta) = text.decode(&visible) {
         for ev in parser.push(&delta) {
             emit_server_event(ev, on_event, stats, t_request);
         }
@@ -1254,5 +1275,40 @@ mod tests {
             hash_tokens(&spec_output), hash_tokens(&plain_output),
             "speculative greedy drifted from plain greedy"
         );
+    }
+
+    #[test]
+    fn eos_tokens_are_stripped_from_decoded_stream() {
+        let dir = Path::new("/home/decapostos/Qwen4-35B-A3B");
+        let text = if dir.join("tiktoken.model").is_file() {
+            Qwen4Text::from_dir(dir, 248_320)
+        } else {
+            Qwen4Text::Byte { vocab: 248_320 }
+        };
+        let eos_ids = [248_046u32, 248_044u32];
+        let mut ids = text.encode("What do you need?").unwrap();
+        ids.push(248_046);
+        let mut parser = Qwen4StreamParser::new(&[], "test", false);
+        let mut rendered = String::new();
+        let mut first = None;
+        emit_ids(
+            &text,
+            &eos_ids,
+            &mut parser,
+            &mut |ev| {
+                if let Qwen4StreamEvent::Content(s) = ev {
+                    rendered.push_str(&s);
+                }
+            },
+            &mut first,
+            &ids,
+        );
+        for ev in parser.finish() {
+            if let Qwen4StreamEvent::Content(s) = ev {
+                rendered.push_str(&s);
+            }
+        }
+        assert!(!rendered.contains("<|im_end|>"), "leaked EOS: {rendered:?}");
+        assert!(!rendered.contains("t248046"), "leaked byte-fallback EOS: {rendered:?}");
     }
 }
