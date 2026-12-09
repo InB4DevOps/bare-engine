@@ -1,4 +1,4 @@
-# Recipe: `thinkingmachines/Inkling-2-Mini` on NVIDIA DGX Spark (BARE v0.4)
+# Recipe: `thinkingmachines/Inkling-2-Mini` on NVIDIA DGX Spark (BARE v0.5)
 
 Turnkey single-node playbook for serving **`thinkingmachines/Inkling-2-Mini`** (26B looped MoE, 3.4B active across 48 layer visits) with **`incoai/Inkling-2-Mini-DFlash2`** speculative decoding on 1× NVIDIA GB10 (`sm_121a`) with **100% lossless target verification**.
 
@@ -15,9 +15,9 @@ bare serve thinkingmachines/Inkling-2-Mini \
   --ssd-cache-gb 32 \
   --port 8080
 ```
-- **Cold Load:** ~2.2 s (auto-downloads model + `incoai/Inkling-2-Mini-DFlash2` on first run)
-- **2K Prefill:** **502–607 ms** (`3,872–3,989 tok/s`, native Blackwell `fouroversix_mae` FP4 + MXFP8 MMA)
-- **Decode (`temp=0`):** **140.3 tok/s** (copy/edit) · **128.9 tok/s** (raw code) · **90.8 tok/s** (chat Rust, `effort=none`) · **79.0 tok/s** (prose) · **72.6 tok/s** (strict `json_schema`)
+- **Cold Load:** ~2.2 s (auto-downloads model + `incoai/Inkling-2-Mini-DFlash2` on first run, prewarms CUDA graphs, attaches 128K 4-bit NVFP4 draft shortlist)
+- **Cold Prefill (`2K → 128K`):** **0.48 s** (`4,238.5 tok/s`) @ `2K` · **2.23 s** (`3,780.1 tok/s`) @ `8K` · **8.98 s** (`3,661.7 tok/s`) @ `32K` · **49.73 s** (`2,624.7 tok/s`) @ `128K` *(native Blackwell `fouroversix_mae` FP4 + MXFP8 MMA)*
+- **Decode (`temp=0`):** **142.3 tok/s** (copy/edit) · **129.7 tok/s** (raw code) · **99.2 tok/s** (chat Rust, `effort=none`) · **91.5 tok/s** (math reasoning, `thinking on`) · **79.0 tok/s** (prose) · **72.6 tok/s** (strict `json_schema`)
 - **Prefix Caching:** 2 L1 GPU conversation slots (on 128 GB) + zero-copy `O_DIRECT` NVMe SSD tier (`53.8 ms` restore for 260 MiB state vs. `357 ms` re-prefill, 0 differing bytes)
 
 ### Mode B: Multi-Agent Continuous Batching (`2–8` Concurrent Streams, `262K` Context)
@@ -29,8 +29,8 @@ bare serve thinkingmachines/Inkling-2-Mini \
   --ssd-cache-dir ~/.cache/bare/inkling-ssd \
   --port 8080
 ```
-- Solo requests automatically take the fast `DFlash2` single-stream path (`90–140 tok/s`).
-- Concurrent bursts and `n = 2..=8` multi-choice completions batch across up to **8 GPU lanes** backed by the shared **`262,144`-token (`8.00 GiB`) `PagedKvPool`**, delivering **109.9 tok/s** (8 distinct prompts) to **188.6 tok/s** (shared-routing / parallel choices).
+- Solo requests automatically take the fast `DFlash2` single-stream path (`91–142 tok/s`).
+- Concurrent bursts and `n = 2..=8` multi-choice completions batch across up to **8 GPU lanes** backed by the shared **`262,144`-token (`8.00 GiB`) `PagedKvPool`**, delivering **130.5 tok/s** (8 distinct prompts) to **188.6 tok/s** (shared-routing / parallel choices).
 
 ### Mode C: Coexisting With Other GPU Workloads (`64 GB` Memory Cap)
 ```bash

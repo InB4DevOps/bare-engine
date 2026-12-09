@@ -10,20 +10,28 @@
 
 **A single ARM64 Rust + native Blackwell CUDA (`sm_121a`) inference engine built exclusively for NVIDIA GB10 (DGX Spark & ASUS Ascent GX10, 64 GB & 128 GB).**
 
-Zero Python. Zero PyTorch. Zero cuBLAS/cuDNN. Zero Docker. One ~11 MB native binary with custom `sm_121a` Tensor-Core prefill, CUDA-graphed speculative decoding, a shared 262K paged KV pool, zero-copy `O_DIRECT` NVMe SSD prefix caching, and native OpenAI + Anthropic (`/v1/messages`) HTTP/SSE serving.
+Zero Python. Zero PyTorch. Zero cuBLAS/cuDNN. Zero Docker. One ~12 MB native binary with custom `sm_121a` Tensor-Core prefill, CUDA-graphed `DFlash2` / `DSpark` speculative decoding with lossless 64K/128K draft shortlists, a shared 262K paged KV pool, zero-copy `O_DIRECT` NVMe SSD prefix caching, and native OpenAI + Anthropic (`/v1/messages`) HTTP/SSE serving.
 
-![BARE v0.4 Benchmark Card](benchmarks/bare-v0.4-benchmark.png)
+<p align="center">
+  <img src="benchmarks/bare-qwen4-decode-benchmark.png" alt="BARE v0.5 Qwen4-35B-A3B Decode Benchmark" width="49%">
+  <img src="benchmarks/bare-decode-benchmark.png" alt="BARE v0.5 Inkling-2-Mini Decode Benchmark" width="49%">
+</p>
+<p align="center">
+  <img src="benchmarks/bare-qwen4-prefill-benchmark.png" alt="BARE v0.5 Qwen4-35B-A3B Prefill Benchmark" width="49%">
+  <img src="benchmarks/bare-prefill-benchmark.png" alt="BARE v0.5 Inkling-2-Mini Prefill Benchmark" width="49%">
+</p>
 
 ---
 
 ## Supported Models & Weight Formats
 
-- **Checkpoint format** — Standard Hugging Face `.safetensors` repositories or local directories with `config.json`, `hf_quant_config.json`, and `tokenizer.json`. BARE memory-maps the weights directly from disk and can download them from Hugging Face. Compatible vLLM and SGLang setups can use the same checkpoints with zero weight conversion.
+- **Checkpoint format** — Standard Hugging Face `.safetensors` repositories or local directories with `config.json`, `hf_quant_config.json`, and `tokenizer.json` / `tiktoken.model`. BARE streams or memory-maps weights directly from disk and can download them from Hugging Face. Compatible vLLM and SGLang setups can use the same checkpoints with zero weight conversion.
 - **Supported precisions** — Blackwell `NVFP4` (`e2m1` with `ue4m3` block scales), `MXFP8` (`e4m3` with `ue8m0` block scales), `FP8` (`e4m3`), and `BF16`. The available paths depend on the architecture and checkpoint layout.
 
 | Architecture (`model_type`) | Reference Checkpoint & Fine-Tunes | Weights & Quantization | Speculative Decoding | Recipe Guide |
 | :--- | :--- | :--- | :--- | :--- |
-| **`inkling2_loop`** | `thinkingmachines/Inkling-2-Mini` *(+ compatible fine-tunes, text + ViT vision)* | NVFP4 (L0–19) + MXFP8 (L20–23) MoE, BF16 or `--fp8-dense` trunk | `DFlash2` (`--drafter dflash2`), `DSpark` (`--drafter dspark`), Tree + Suffix Lookup | [recipes/inkling-2-mini.md](recipes/inkling-2-mini.md) |
+| **`qwen4_moe`** | `RadixArk/Qwen4-35B-A3B-NVFP4` *(+ `piconv/Qwen4-35B-A3B-NVFP4-DGX-Spark`, 30 Gated DeltaNet + 10 QSA Top-512 + PLE)* | NVFP4 group-16 experts (W4A4), FP8 PLE shards, BF16 or `--fp8-dense` trunk | Bundled `Dflash2/` (`--spec`), 64K FP8 shortlist, Suffix Lookup, fused `Seq::Accept` | [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.md) |
+| **`inkling2_loop`** | `thinkingmachines/Inkling-2-Mini` *(+ compatible fine-tunes, text + ViT vision)* | NVFP4 (L0–19) + MXFP8 (L20–23) MoE, BF16 or `--fp8-dense` trunk | `DFlash2` (`--drafter dflash2`, 128K NVFP4 shortlist), `DSpark` (`--drafter dspark`), Tree + Suffix Lookup | [recipes/inkling-2-mini.md](recipes/inkling-2-mini.md) |
 | **`qwen3_moe`** | `nvidia/Qwen3-30B-A3B-NVFP4` *(+ compatible ModelOpt NVFP4 Qwen3-MoE checkpoints)* | ModelOpt NVFP4 linears & MoE, BF16 or `--fp8-dense` LM head | Plain greedy / sampled (no drafter required) | [recipes/qwen3-30b-a3b.md](recipes/qwen3-30b-a3b.md) |
 
 > GGUF (`llama.cpp`) and MLX (Apple Silicon) weight files are unsupported. BARE rejects unregistered Hugging Face `model_type` families such as `llama`, `gemma3`, `mistral`, and `deepseek` at startup. See [CONTRIBUTING.md](CONTRIBUTING.md) for wiring an architecture into `BareModelEngine`.
@@ -57,7 +65,7 @@ HTTP mode connects to `http://127.0.0.1:8080` by default. For a different server
 
 Inside the REPL, enter `/help` for commands, `/clear` to restart the conversation, or `/exit` to quit. End a line with a backslash to continue the same prompt on the next line. Chat defaults to reasoning effort `none`, temperature `0`, top-p `1`, and at most `2048` completion tokens per turn. Run `bare chat --help` for flags.
 
-See turnkey model playbooks in [recipes/inkling-2-mini.md](recipes/inkling-2-mini.md) (also available as the standalone `inkling-2-mini-bare-dgx-spark` recipe) and [recipes/qwen3-30b-a3b.md](recipes/qwen3-30b-a3b.md).
+See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.md) (standalone repo: [`qwen4-35b-a3b-bare-dgx-spark`](https://github.com/thefullctx/qwen4-35b-a3b-bare-dgx-spark)), [recipes/inkling-2-mini.md](recipes/inkling-2-mini.md) (standalone repo: [`inkling-2-mini-bare-dgx-spark`](https://github.com/thefullctx/inkling-2-mini-bare-dgx-spark)), and [recipes/qwen3-30b-a3b.md](recipes/qwen3-30b-a3b.md).
 
 ---
 
@@ -83,7 +91,7 @@ See turnkey model playbooks in [recipes/inkling-2-mini.md](recipes/inkling-2-min
 | `bare serve <model>` | Run the OpenAI- and Anthropic-compatible HTTP/SSE server |
 | `bare chat` | Start an interactive chat with a running HTTP server |
 | `bare chat <model>` | Run an interactive chat with a locally loaded model |
-| `bare cache <status\|clear>` | Validate, inspect, or prune `.bssd` NVMe prefix-cache files |
+| `bare cache <status\|clear\|prune>` | Validate, inspect, clear, or fingerprint-prune `.bssd` NVMe prefix-cache files |
 
 ### `bare serve` / `bare run` / `bare bench` Flags
 
@@ -94,11 +102,12 @@ See turnkey model playbooks in [recipes/inkling-2-mini.md](recipes/inkling-2-min
 | `--api-key <key>` | `BARE_API_KEY` | `serve` | Require `Authorization: Bearer <key>` or `x-api-key: <key>` on `/v1/*` and `/metrics` (`/health` stays open) |
 | `--cors-origin <origin>` | `BARE_CORS_ORIGIN`, else off | `serve` | Send CORS headers for this origin (`'*'` or e.g. `http://localhost:3000`); off: no CORS headers and `OPTIONS` returns `405` |
 | `--max-queue <N>` | `32` | `serve` | Max queued HTTP requests before returning `429 Too Many Requests` |
-| `--drafter <dflash2\|dspark\|path>` | off | Inkling | Enable speculative decoding with `DFlash2` (HF or local dir) or bundled `DSpark` |
-| `--spec` | off | Inkling | Shorthand for `--drafter dspark` |
-| `--draft-steps <auto\|1..=7>` | `auto` | Inkling | Adaptive draft length controller (`auto`) or fixed draft length `K` |
-| `--fp8-dense` | off | Both | Quantize dense trunk projections (Inkling) or LM head (Qwen) to E4M3 FP8 at load |
-| `--batch-lanes <1..=8>` | `1` | `serve` (Inkling) | Enable multi-lane continuous batching backed by the shared `262K` paged KV pool |
+| `--drafter <dflash2\|dspark\|path>` | off | Inkling, Qwen4 | Enable speculative decoding with `DFlash2` (HF or local dir) or bundled `DSpark` |
+| `--spec` | off | Qwen4, Inkling | Enable bundled `Dflash2/` (Qwen4) or bundled `DSpark` (Inkling) |
+| `--draft-steps <auto\|1..=7>` | `auto` | Qwen4, Inkling | Adaptive draft length controller (`auto`) or fixed draft length `K` |
+| `--shortlist-len <N>` / `--no-shortlist` | `65536` (Qwen4) / `131072` (Inkling) | Qwen4, Inkling | Lossless `DFlash2` draft-head vocabulary shortlist cap (or disable shortlist) |
+| `--fp8-dense` | off | All | Quantize dense trunk projections & LM head to E4M3 FP8 at load |
+| `--batch-lanes <1..=8>` | `1` | `serve` | Enable multi-lane continuous batching / context budgeting (`262K`+ paged KV pool) |
 | `--max-seq-len <N>` | `auto` | Both | Max sequence context length (auto-sized by `MemoryGuard` when omitted) |
 | `--prefix-slots <auto\|0..N>` | `auto` (`2` on 128G, `1` on 64G) | `serve` | Retained L1 GPU prefix-cache conversations (`0` disables prefix reuse) |
 | `--ssd-cache-dir <path>` | `BARE_SSD_CACHE_DIR` | `serve` | Directory for zero-copy `O_DIRECT` NVMe SSD prefix cache tier |
@@ -179,7 +188,7 @@ cargo build --release --locked
 
 Kernels are compiled only for `sm_121a` (CUDA 12.9+, 13.0 recommended; 12.8 has no `sm_121`); the build fails loudly on toolkits without it. On a machine without the NVIDIA driver (CI), set `BARE_CUDA_STUBS=1` to link against the toolkit's `libcuda.so` stub. See [CONTRIBUTING.md](CONTRIBUTING.md) for adding recipes ([template](recipes/TEMPLATE.md)) or new architectures.
 
-Benchmark harness and historical progression (`v0.1` → `v0.4`): [benchmarks/README.md](benchmarks/README.md) and [benchmarks/v0.1-dgx-spark.md](benchmarks/v0.1-dgx-spark.md).
+Benchmark harness and historical progression (`v0.1` → `v0.5`): [benchmarks/README.md](benchmarks/README.md) and [benchmarks/v0.1-dgx-spark.md](benchmarks/v0.1-dgx-spark.md).
 
 ## License
 BARE is licensed under Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and [SECURITY.md](SECURITY.md). Model weights have their own licenses.

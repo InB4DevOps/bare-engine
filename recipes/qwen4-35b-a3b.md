@@ -1,4 +1,4 @@
-# Recipe: `RadixArk/Qwen4-35B-A3B-NVFP4` on NVIDIA DGX Spark (BARE v0.4)
+# Recipe: `RadixArk/Qwen4-35B-A3B-NVFP4` on NVIDIA DGX Spark (BARE v0.5)
 
 Qwen4-35B-A3B is a 35 B-parameter text MoE with ~3 B active parameters per token:
 40 layers (30 Gated DeltaNet `linear_attention` + 10 QSA `full_attention` at layers
