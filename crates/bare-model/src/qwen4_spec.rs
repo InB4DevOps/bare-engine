@@ -214,7 +214,11 @@ fn generate(
         target.reset_caches()?;
     }
     let top = prefill(target, drafter, &prompt[reuse..])?;
-    let first = policy.select(vocab, target.logits(), top, None)?;
+    let first = if policy.needs_logits() {
+        policy.select(vocab, target.logits(), top, None)?
+    } else {
+        top
+    };
     output.generation.prefill_ms = prefill_start.elapsed().as_secs_f64() * 1_000.0;
     output.generation.token_ids.push(first);
     if let Some(lookup) = lookup.as_deref_mut() {
@@ -223,6 +227,21 @@ fn generate(
     if !policy.emit(first)? || eos.contains(&first) {
         return Ok(output);
     }
+    let max_k = lengths
+        .possible_ks()
+        .into_iter()
+        .max()
+        .unwrap_or(1)
+        .min(drafter.cfg.block_size.saturating_sub(1))
+        .max(1);
+    if policy.needs_logits() {
+        let verify_ms: Vec<usize> = (1..=max_k + 1).collect();
+        target.prewarm_verify_graphs(&verify_ms)?;
+    } else {
+        let accept_ms: Vec<(usize, bool)> = (1..=max_k + 1).map(|m| (m, false)).collect();
+        target.prewarm_accept_graphs(&accept_ms)?;
+    }
+    drafter.prewarm_draft_graphs(target, 1..=max_k)?;
     let decode_start = Instant::now();
     let mut anchor = first;
     let mut keep_going = true;
@@ -230,8 +249,16 @@ fn generate(
         let base = target.pos();
         let remaining = limit - output.generation.token_ids.len();
         let max_draft = MAX_VERIFY_B.min(target.max_seq_len() - base).min(remaining) - 1;
-        let k = lengths
-            .current()
+        let raw_k = lengths.current();
+        let adapted_k = if options.draft_steps == 0
+            && raw_k <= 4
+            && target.model_type() == "qwen4_moe"
+        {
+            2
+        } else {
+            raw_k
+        };
+        let k = adapted_k
             .min(drafter.cfg.block_size - 1)
             .min(max_draft);
         let lookup_proposal = lookup
@@ -265,44 +292,65 @@ fn generate(
         let mut accepted = 0;
         let mut examined = 0;
         let mut emitted = Vec::new();
-        let verification = if draft.len() == 1 && policy.needs_logits() {
-            None
-        } else {
-            let (greedy, taps) = target.verify_block_argmax(&draft)?;
-            if greedy.len() != draft.len() {
-                return Err("target returned the wrong number of verify rows".into());
-            }
-            let has_rows = target.logits().len() == draft.len() * vocab;
-            (!policy.needs_logits() || has_rows).then_some((greedy, taps, has_rows))
-        };
-        if let Some((greedy, taps, has_rows)) = verification {
-            for (row, &top) in greedy.iter().enumerate() {
-                let logits = if has_rows {
-                    &target.logits()[row * vocab..(row + 1) * vocab]
-                } else {
-                    &[]
-                };
+        if !policy.needs_logits() {
+            let out = target.verify_accept_commit(&draft, None, remaining)?;
+            for (row, &token) in out.emitted.iter().enumerate() {
                 let candidate = draft.get(row + 1).copied();
-                let proposal = candidate.zip(q.get(row).map(Vec::as_slice));
-                let token = policy.select(vocab, logits, top, proposal)?;
                 let matched = candidate == Some(token);
                 examined += usize::from(candidate.is_some());
                 accepted += usize::from(matched);
                 keep_going = policy.emit(token)? && !eos.contains(&token);
                 emitted.push(token);
-                if !keep_going || !matched {
+                if !keep_going {
                     break;
                 }
             }
-            target.commit_verified(emitted.len())?;
-            drafter.commit_context(target, taps, base, emitted.len())?;
+            if out.hit_stop {
+                keep_going = false;
+            }
+            let final_step = !keep_going || output.generation.token_ids.len() + out.emitted.len() >= limit;
+            if final_step {
+                drafter.commit_context(target, out.taps, base, out.emitted.len())?;
+            } else if !out.emitted.is_empty() {
+                drafter.enqueue_context(target, out.taps, base, out.emitted.len())?;
+            }
         } else {
-            // Older targets can provide the committed token's logits without
-            // exposing their speculative rows to the model-agnostic driver.
-            let top = prefill(target, drafter, &[anchor])?;
-            let token = policy.select(vocab, target.logits(), top, None)?;
-            keep_going = policy.emit(token)? && !eos.contains(&token);
-            emitted.push(token);
+            let verification = if draft.len() == 1 {
+                None
+            } else {
+                let (greedy, taps) = target.verify_block_argmax(&draft)?;
+                if greedy.len() != draft.len() {
+                    return Err("target returned the wrong number of verify rows".into());
+                }
+                let has_rows = target.logits().len() == draft.len() * vocab;
+                has_rows.then_some((greedy, taps))
+            };
+            if let Some((greedy, taps)) = verification {
+                let all_logits = target.logits();
+                for (row, &top) in greedy.iter().enumerate() {
+                    let logits = &all_logits[row * vocab..(row + 1) * vocab];
+                    let candidate = draft.get(row + 1).copied();
+                    let proposal = candidate.zip(q.get(row).map(Vec::as_slice));
+                    let token = policy.select(vocab, logits, top, proposal)?;
+                    let matched = candidate == Some(token);
+                    examined += usize::from(candidate.is_some());
+                    accepted += usize::from(matched);
+                    keep_going = policy.emit(token)? && !eos.contains(&token);
+                    emitted.push(token);
+                    if !keep_going || !matched {
+                        break;
+                    }
+                }
+                target.commit_verified(emitted.len())?;
+                drafter.commit_context(target, taps, base, emitted.len())?;
+            } else {
+                // Older targets can provide the committed token's logits without
+                // exposing their speculative rows to the model-agnostic driver.
+                let top = prefill(target, drafter, &[anchor])?;
+                let token = policy.select(vocab, target.logits(), top, None)?;
+                keep_going = policy.emit(token)? && !eos.contains(&token);
+                emitted.push(token);
+            }
         }
         if let Some(index) = lookup.as_deref_mut() {
             index.push_tokens(&emitted);

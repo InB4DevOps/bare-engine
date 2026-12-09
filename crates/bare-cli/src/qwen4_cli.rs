@@ -228,12 +228,15 @@ impl Qwen4Text {
 }
 
 /// One loaded target (+ optional drafter) with all CLI state.
+///
+/// Field order matters: `drafter` and `shortlist` own CUDA executable graphs and device
+/// buffers allocated on `engine`'s primary `CudaContext`, so they must drop *before* `engine`.
 pub struct Qwen4Runtime {
-    pub engine: Qwen4Engine,
     pub drafter: Option<DFlash2Engine>,
     /// Draft head and memory guard stay live with the engine for the CUDA backend swap.
     #[allow(dead_code)]
     pub shortlist: Option<DraftShortlist>,
+    pub engine: Qwen4Engine,
     #[allow(dead_code)]
     pub guard: MemoryGuard,
     pub cfg: Qwen4Config,
@@ -254,12 +257,20 @@ pub fn load_qwen4_engine(model_dir: &Path, opts: &Qwen4CliOptions) -> Result<Qwe
     });
     let max_seq_len = plan_max_seq_len(&cfg, opts, &guard)?;
     let drafter_dir = resolve_drafter_dir(model_dir, opts)?;
-    let (tap_layers, tap_mode) = match &drafter_dir {
-        Some(dir) => {
-            let dcfg = DFlash2Config::from_dir(dir)?;
-            (dcfg.target_layer_ids.clone(), Qwen4TapMode::AttnHcMixInput)
+    let tap_mode = match std::env::var("BARE_QWEN4_TAP_MODE").ok().as_deref() {
+        Some("attn_hc_mix_input") => Qwen4TapMode::AttnHcMixInput,
+        Some("attn_hc_mix_next") | None => Qwen4TapMode::AttnHcMixNext,
+        Some("stream_mean") => Qwen4TapMode::StreamMean,
+        Some("stream0") => Qwen4TapMode::Stream0,
+        Some(other) => {
+            return Err(format!(
+                "invalid BARE_QWEN4_TAP_MODE {other:?} (expected attn_hc_mix_next, attn_hc_mix_input, stream_mean, or stream0)"
+            ));
         }
-        None => (Vec::new(), Qwen4TapMode::AttnHcMixInput),
+    };
+    let tap_layers = match &drafter_dir {
+        Some(dir) => DFlash2Config::from_dir(dir)?.target_layer_ids,
+        None => Vec::new(),
     };
     let mut engine = Qwen4Engine::load_cuda_on_device(
         model_dir,
@@ -285,12 +296,18 @@ pub fn load_qwen4_engine(model_dir: &Path, opts: &Qwen4CliOptions) -> Result<Qwe
             d.attach_shortlist(&engine, &sl)?;
             shortlist = Some(sl);
         }
+        let max_k = d.cfg.block_size.saturating_sub(1).max(1);
+        let accept_ms: Vec<(usize, bool)> = (1..=max_k + 1).map(|m| (m, false)).collect();
+        engine.prewarm_accept_graphs(&accept_ms)?;
+        d.prewarm_draft_graphs(&engine, 1..=max_k)?;
         drafter = Some(d);
+    } else {
+        engine.prewarm_verify_graphs(&[1])?;
     }
     Ok(Qwen4Runtime {
-        engine,
         drafter,
         shortlist,
+        engine,
         guard,
         cfg,
         max_seq_len,
@@ -737,11 +754,14 @@ fn parse_wire_messages_and_tools(
 }
 
 /// OpenAI/Anthropic backend used by both `bare serve` and direct `bare chat`.
+///
+/// `cache` drops before `rt` so any device-backed L1 snapshot buffers release while
+/// `rt.engine`'s `CudaContext` is still live.
 pub struct Qwen4ServeBackend {
+    cache: Mutex<Qwen4PrefixCache>,
     rt: Mutex<Qwen4Runtime>,
     text: Qwen4Text,
     model_id: String,
-    cache: Mutex<Qwen4PrefixCache>,
 }
 
 impl Qwen4ServeBackend {
@@ -762,10 +782,10 @@ impl Qwen4ServeBackend {
         let l1_bytes = 512 * 1024 * 1024;
         let cache = Qwen4PrefixCache::new(l1_bytes, meta, l2)?;
         Ok(Self {
+            cache: Mutex::new(cache),
             rt: Mutex::new(rt),
             text,
             model_id,
-            cache: Mutex::new(cache),
         })
     }
 
@@ -845,7 +865,6 @@ impl Qwen4ServeBackend {
         }
         let reuse = rt.engine.prefix_reuse_len(&prompt);
         cached = reuse;
-        let prefix = &prompt[..reuse];
 
         let mut stats = GenerateStats {
             prompt_tokens: prompt.len(),
@@ -891,7 +910,7 @@ impl Qwen4ServeBackend {
         let gen = {
             let Qwen4Runtime { engine, drafter, .. } = &mut *rt;
             if let Some(draft) = drafter.as_mut() {
-                let mut lookup = SuffixLookup::new(prefix);
+                let mut lookup = SuffixLookup::new(&prompt);
                 let mut collect = |ids: &[u32]| {
                     out_ids.extend_from_slice(ids);
                     if first.is_none() {
@@ -909,6 +928,9 @@ impl Qwen4ServeBackend {
                     let out = generate_dflash2_structured_stream(
                         engine, draft, &prompt, spec_opts, &sampling, &mut sampler,
                         &mut |event| {
+                            if first.is_none() {
+                                first = Some(Instant::now());
+                            }
                             let text = match event {
                                 StructuredEvent::Reasoning(t) => Qwen4StreamEvent::Reasoning(t),
                                 StructuredEvent::Content(t) => Qwen4StreamEvent::Content(t),
@@ -1000,24 +1022,36 @@ impl Qwen4ServeBackend {
             }
             emit_server_event(ev, on_event, &mut stats, &t_request);
         }
+        if let Some(t_first) = first {
+            stats
+                .ttft_ms
+                .get_or_insert_with(|| t_first.duration_since(t_request).as_secs_f64() * 1000.0);
+        }
         stats.completion_tokens = gen.token_ids.len();
         stats.decode_tok_s = (gen.decode_tok_s > 0.0).then_some(gen.decode_tok_s);
         stats.prefix_cache_hit = Some(cached > 0);
         stats.ssd_spilled = false;
 
-        // Capture the full 6-component committed GPU device state into L1 and `.bssd` L2.
-        if let Ok(meta) = cache_metadata(&rt) {
-            if let Ok(snap) = rt.engine.capture_snapshot(rt.drafter.as_ref(), meta) {
-                let mut cache = self.cache.lock().unwrap();
-                let want_l2 = cache.ssd_tier().is_some();
-                let _ = cache.put(snap);
-                if want_l2 {
-                    if let Ok(view) = rt.engine.state_view(rt.drafter.as_ref()) {
-                        let committed = rt.engine.tokens();
-                        stats.ssd_spilled = cache
-                            .spill_to_l2(&view, committed, committed.len())
-                            .unwrap_or(false);
-                    }
+        // Capture the full 6-component committed GPU device state into L1 (when within the
+        // 512 MiB L1 cap) and `.bssd` L2 (when configured).
+        let est_snap_bytes = 66 * 1024 * 1024 + rt.engine.pos() * 21_120;
+        let l1_cap_bytes = 512 * 1024 * 1024;
+        if est_snap_bytes <= l1_cap_bytes {
+            if let Ok(meta) = cache_metadata(&rt) {
+                if let Ok(snap) = rt.engine.capture_snapshot(rt.drafter.as_ref(), meta) {
+                    let mut cache = self.cache.lock().unwrap();
+                    let _ = cache.put(snap);
+                }
+            }
+        }
+        {
+            let mut cache = self.cache.lock().unwrap();
+            if cache.ssd_tier().is_some() {
+                if let Ok(view) = rt.engine.state_view(rt.drafter.as_ref()) {
+                    let committed = rt.engine.tokens();
+                    stats.ssd_spilled = cache
+                        .spill_to_l2(&view, committed, committed.len())
+                        .unwrap_or(false);
                 }
             }
         }

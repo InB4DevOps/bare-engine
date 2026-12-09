@@ -95,7 +95,7 @@ pub fn format_chat_prompt(system: Option<&str>, user: &str, reasoning_effort: f3
 /// Defaults to `0.9` per Inkling-2-Mini's official `chat_template.jinja`.
 pub fn parse_reasoning_effort_str(s: &str) -> Result<f32, String> {
     match s.trim() {
-        "none" => Ok(0.0),
+        "none" | "off" => Ok(0.0),
         "minimal" => Ok(0.1),
         "low" => Ok(0.2),
         "medium" => Ok(0.7),

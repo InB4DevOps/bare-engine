@@ -163,7 +163,7 @@ def full_bench(args: argparse.Namespace) -> dict:
             )
             rows.append({"workload": f"prefill {ctx} tok" + (" + spec" if spec else ""), **result})
     for name, prompt, *effort in CATEGORIES:
-        extra = ["--chat"]
+        extra = ["--chat", "--prompt", prompt]
         if effort:
             extra.extend(["--reasoning-effort", effort[0]])
         if name.startswith("JSON Schema"):

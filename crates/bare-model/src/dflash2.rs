@@ -538,7 +538,12 @@ impl DFlash2Engine {
             None
         };
 
+        let has_distinct_bf16_unembed = engine.unembed_ptr() != 0
+            && engine
+                .fp8_unembed()
+                .is_none_or(|(fp8_ptr, _)| fp8_ptr != engine.unembed_ptr());
         let nvfp4_head = if engine.fp8_unembed().is_some()
+            && has_distinct_bf16_unembed
             && std::env::var("BARE_DFLASH2_FP4_HEAD").as_deref() != Ok("0")
         {
             Some(Nvfp4Head::load(engine, &d2k, guard, valid_vocab_size, h)?)
@@ -921,6 +926,22 @@ impl DFlash2Engine {
         r
     }
 
+    pub fn prewarm_draft_graphs(
+        &mut self,
+        engine: &dyn SpecTargetEngine,
+        steps: impl IntoIterator<Item = usize>,
+    ) -> Result<(), String> {
+        if self.cfg.block_size <= 1 {
+            return Ok(());
+        }
+        engine.ctx().set_current().map_err(|e| e.to_string())?;
+        for k in steps {
+            let blk = k.clamp(1, self.cfg.block_size - 1) + 1;
+            self.ensure_draft_graph(engine, blk)?;
+        }
+        Ok(())
+    }
+
     pub fn commit_context(
         &mut self,
         engine: &dyn SpecTargetEngine,
@@ -935,7 +956,7 @@ impl DFlash2Engine {
         engine.stream().synchronize().map_err(|e| e.to_string())
     }
 
-    fn enqueue_context(
+    pub(crate) fn enqueue_context(
         &self,
         engine: &dyn SpecTargetEngine,
         taps_bf16: u64,

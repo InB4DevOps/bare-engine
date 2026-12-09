@@ -238,17 +238,26 @@ struct Net {
 }
 
 pub struct CudaQwen4Backend {
-    net: Net,
-    ik: InklingKernels,
-    fk: Option<Fp8DenseKernels>,
+    // Destroy executable graphs before releasing their modules and buffers.
     graphs: HashMap<(Seq, usize), CudaGraphExec>,
+    full: Option<DeviceBuffer>,
+    host_taps: Option<DeviceBuffer>,
+    fk: Option<Fp8DenseKernels>,
+    ik: InklingKernels,
+    net: Net,
     graphs_on: bool,
     pos: usize,
     max_seq_len: usize,
     last_verify: usize,
-    full: Option<DeviceBuffer>,
-    host_taps: Option<DeviceBuffer>,
     ctx: CudaContext,
+}
+
+impl Drop for CudaQwen4Backend {
+    fn drop(&mut self) {
+        let _ = self.ctx.set_current();
+        let _ = self.net.stream.synchronize();
+        self.graphs.clear();
+    }
 }
 
 impl CudaQwen4Backend {
@@ -1318,11 +1327,21 @@ impl Qwen4Backend for CudaQwen4Backend {
         self.net.stream.synchronize().map_err(e)
     }
 
+    fn configure_taps(&mut self, ptr: u64, layers: &[usize], mode: Qwen4TapMode) {
+        self.set_taps(ptr, layers, mode);
+    }
+
     fn prewarm_verify(&mut self, widths: &[usize]) -> Result<(), String> {
         if !self.graphs_on {
             return Ok(());
         }
         for &m in widths {
+            if m == 1 && !self.graphs.contains_key(&(Seq::Decode, 1)) {
+                let net = &self.net;
+                let graph =
+                    CudaGraphExec::capture(&net.stream, || net.seq(Seq::Decode, 1)).map_err(e)?;
+                self.graphs.insert((Seq::Decode, 1), graph);
+            }
             for seq in [Seq::Verify, Seq::Commit] {
                 if !self.graphs.contains_key(&(seq, m)) {
                     let net = &self.net;

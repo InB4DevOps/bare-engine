@@ -1503,6 +1503,7 @@ fn handle_generation(
         }
         let mut output: Vec<Choice> = (0..choices).map(|_| Choice::default()).collect();
         let (mut prompt, mut completion, mut cached, mut finished) = (0, 0, 0, 0);
+        let mut single_stats: Option<GenerateStats> = None;
         while finished < choices {
             match scheduler::receive(stream, rx) {
                 Some(ServerChunk::Event(index, event)) if index < choices => {
@@ -1522,13 +1523,16 @@ fn handle_generation(
                     choice.finish = if !choice.calls.is_empty() {
                         "tool_calls".into()
                     } else if !stats.finish_reason.is_empty() {
-                        stats.finish_reason
+                        stats.finish_reason.clone()
                     } else {
                         "stop".into()
                     };
                     prompt += stats.prompt_tokens;
                     cached += stats.cached_tokens;
                     completion += stats.completion_tokens;
+                    if choices == 1 {
+                        single_stats = Some(stats);
+                    }
                     finished += 1;
                 }
                 Some(ServerChunk::Finished(_, Err(e))) => {
@@ -1557,10 +1561,14 @@ fn handle_generation(
             }
             json!({"index":index,"message":msg,"finish_reason":c.finish})
         }).collect();
-        let body = json!({"id":id,"object":if is_chat { "chat.completion" } else { "text_completion" },
-            "model":model_id,"choices":output,"usage":{"prompt_tokens":prompt,
+        let mut usage = json!({"prompt_tokens":prompt,
             "prompt_tokens_details":{"cached_tokens":cached},
-            "completion_tokens":completion,"total_tokens":prompt+completion}});
+            "completion_tokens":completion,"total_tokens":prompt+completion});
+        if let Some(s) = single_stats.as_ref() {
+            add_generation_metrics(&mut usage, s);
+        }
+        let body = json!({"id":id,"object":if is_chat { "chat.completion" } else { "text_completion" },
+            "model":model_id,"choices":output,"usage":usage});
         write_json_response(stream, "200 OK", &body.to_string());
     }
 }

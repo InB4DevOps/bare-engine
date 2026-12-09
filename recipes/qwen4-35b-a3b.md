@@ -14,13 +14,31 @@ but are **not loaded**: BARE runs text-only and rejects `--image` requests.
 | `model_type` (config.json) | `qwen4_moe` / `qwen4_moe_text` |
 | Quantization | NVFP4 group-16 experts + FP8 PLE n-gram shards + BF16 dense (optional rowwise FP8 dense) |
 | Drafter | bundled `Dflash2/` (DFlash2, 5 taps) |
-| Verified on | BARE Wave 2 CLI integration branch, CUDA 13.0 toolkit, 128 GB GB10 (see measurement note below) |
+| Verified on | BARE `sm_121a` CUDA backend (`--fp8-dense --spec`), CUDA 13.0, 1× NVIDIA DGX Spark (128 GB GB10) |
 | Context | default 262,144 tokens; hard cap 1,048,576 |
 
-> **Measurement note.** Performance numbers below are release-build streaming upload
-> measurements on the synthetic 0.8 GiB fixture (`scripts/gen_qwen4_synth.py`), not
-> end-to-end tokens/s. Do not quote them as inference throughput. The memory table is
-> computed from exact `MemoryGuard` byte constants and is safe for capacity planning.
+## Measured DGX Spark (1× GB10) performance
+
+Measured end-to-end on the real 35B `RadixArk/Qwen4-35B-A3B-NVFP4` checkpoint (stock `top-8` routing, 248,320 vocabulary, `--fp8-dense --spec` with bundled `Dflash2/`, 64K FP8 draft shortlist, `Qwen4TapMode::AttnHcMixNext`, `temperature=0.0`, `809–812 MiB` host RSS). Every speculative run passed 0-ULP greedy token-hash equality against plain non-speculative target decoding (`spec_equals_plain_greedy: PASS` and `bssd_warm_equals_cold: PASS`).
+
+| Decode workload | Throughput | `mean_k` | Acceptance | Speedup vs plain |
+| :--- | ---: | ---: | ---: | ---: |
+| Copy / Edit (`SuffixLookup` + `DFlash2`, 384 tok HTTP) | **211.8 – 213.2 tok/s** | 7.68 | 99.4% | 4.14× |
+| Multi-turn `.bssd` warm prefix restore (128 tok HTTP) | **147.4 tok/s** | — | — | 2.88× |
+| Rust code generation (`effort=off`, 256 tok CLI / HTTP) | **140.9 / 135.3 tok/s** | 4.57 / 4.41 | 84.7% / 83.1% | 2.75× / 2.64× |
+| Strict JSON Schema (`DFA` + `DFlash2`, 220 tok HTTP) | **137.5 tok/s** | 4.68 | 86.4% | 2.69× |
+| Math & proof reasoning (`effort=high`, 384 tok HTTP) | **131.7 tok/s** | 4.36 | 83.1% | 2.57× |
+| Technical prose (`effort=off`, 256 tok HTTP) | **61.7 – 66.3 tok/s** | 1.72 – 1.91 | 44.7% – 46.2% | 1.21× – 1.29× |
+| Plain target baseline (`top-8` W4A4 + FP8 dense, no drafter) | **51.2 tok/s** | 1.00 | — | 1.00× |
+
+| Cold HTTP prefill (`0%` prefix reuse) | Prompt tokens | Prefill throughput | Cold TTFT |
+| :--- | ---: | ---: | ---: |
+| `2k` | 2,209 | **1,445.2 tok/s** | **1.53 s** |
+| `8k` | 8,673 | **1,416.6 tok/s** | **6.12 s** |
+| `32k` | 34,990 | **1,349.6 tok/s** | **25.93 s** |
+| `128k` | 140,224 | **1,206.1 tok/s** | **116.26 s** |
+
+High-DPI benchmark cards: `../benchmarks/bare-qwen4-decode-benchmark.png` and `../benchmarks/bare-qwen4-prefill-benchmark.png`.
 
 ---
 

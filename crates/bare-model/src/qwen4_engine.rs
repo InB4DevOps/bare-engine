@@ -21,8 +21,8 @@ use crate::safetensors::{DType, TensorView};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Qwen4TapMode {
-    #[default]
     AttnHcMixInput,
+    #[default]
     AttnHcMixNext,
     StreamMean,
     Stream0,
@@ -59,6 +59,7 @@ pub trait Qwen4Backend: Send {
     }
 
     fn reset(&mut self) -> Result<(), String>;
+    fn configure_taps(&mut self, _ptr: u64, _layers: &[usize], _mode: Qwen4TapMode) {}
     fn prewarm_verify(&mut self, _widths: &[usize]) -> Result<(), String> {
         Ok(())
     }
@@ -167,13 +168,14 @@ impl Logits {
             if self.dev == 0 || self.rows == 0 {
                 return Vec::new();
             }
-            let mut raw = vec![0u8; self.rows * vocab * 4];
-            bare_cuda::copy_from_device_sync(&mut raw, self.dev).expect("Qwen4 logits download");
-            raw.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect()
+            let len = self.rows * vocab;
+            let mut out = vec![0.0f32; len];
+            // SAFETY: `out` is contiguous `f32` storage of `len * 4` bytes on little-endian targets.
+            let raw = unsafe {
+                std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), len * 4)
+            };
+            bare_cuda::copy_from_device_sync(raw, self.dev).expect("Qwen4 logits download");
+            out
         })
     }
 }
@@ -201,7 +203,7 @@ pub struct Qwen4Engine {
 impl Qwen4Engine {
     pub fn from_backend(
         config: Qwen4Config,
-        backend: Box<dyn Qwen4Backend>,
+        mut backend: Box<dyn Qwen4Backend>,
         max_seq_len: usize,
         tap_layers: Vec<usize>,
         tap_mode: Qwen4TapMode,
@@ -224,9 +226,11 @@ impl Qwen4Engine {
         }
         backend.ctx().set_current().map_err(cuda_err)?;
         let bytes = max_seq_len.min(MAX_PREFILL_B) * tap_layers.len() * config.hidden_size * 2;
+        let taps = DeviceBuffer::alloc(bytes.max(16)).map_err(cuda_err)?;
+        backend.configure_taps(taps.as_device_ptr(), &tap_layers, tap_mode);
         let device = backend.device_resident();
         Ok(Self {
-            taps: DeviceBuffer::alloc(bytes.max(16)).map_err(cuda_err)?,
+            taps,
             backend,
             config,
             tap_layers,
@@ -581,6 +585,9 @@ impl SpecTargetEngine for Qwen4Engine {
         if ms.iter().any(|m| !(1..=MAX_VERIFY_B).contains(m)) {
             return Err("Qwen4 verify batch must be in 1..=8".into());
         }
+        self.backend.ctx().set_current().map_err(cuda_err)?;
+        self.backend
+            .configure_taps(self.taps.as_device_ptr(), &self.tap_layers, self.tap_mode);
         self.backend.prewarm_verify(ms)
     }
 
@@ -588,6 +595,9 @@ impl SpecTargetEngine for Qwen4Engine {
         if ms.iter().any(|(m, _)| !(1..=MAX_VERIFY_B).contains(m)) {
             return Err("Qwen4 verify batch must be in 1..=8".into());
         }
+        self.backend.ctx().set_current().map_err(cuda_err)?;
+        self.backend
+            .configure_taps(self.taps.as_device_ptr(), &self.tap_layers, self.tap_mode);
         self.backend.prewarm_accept(ms)
     }
 
