@@ -82,6 +82,9 @@ def bench(bare: str, model: str, adapter_dir: str, spec: bool, tokens: int) -> d
 
 
 def write_adapter(root: str, name: str, r: int, alpha: float, use_rslora: bool) -> str:
+    import math
+    import struct
+
     d = Path(root) / name
     d.mkdir(parents=True, exist_ok=True)
     cfg = {
@@ -92,24 +95,32 @@ def write_adapter(root: str, name: str, r: int, alpha: float, use_rslora: bool) 
         "use_rslora": use_rslora,
     }
     (d / "adapter_config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+    # Valid Qwen4 shapes across both /tmp/qwen4-synth (6L) and real Qwen4-35B-A3B (40L):
+    # - layer 0 DeltaNet q_proj: [2048, 2048]
+    # - layer 3 QSA q_proj (q+gate): [8192, 2048]
+    # - layer 0 shared_expert.down_proj: [2048, 512]
     tensors = {
-        "base_model.model.layers.0.self_attn.q_proj.lora_A.weight": ("F16", [r, 2]),
-        "base_model.model.layers.0.self_attn.q_proj.lora_B.weight": ("F16", [2, r]),
+        "base_model.model.layers.0.linear_attn.q_proj.lora_A.weight": ("F16", [r, 2048]),
+        "base_model.model.layers.0.linear_attn.q_proj.lora_B.weight": ("F16", [2048, r]),
+        "base_model.model.layers.3.self_attn.q_proj.lora_A.weight": ("F16", [r, 2048]),
+        "base_model.model.layers.3.self_attn.q_proj.lora_B.weight": ("F16", [8192, r]),
+        "base_model.model.layers.0.mlp.shared_expert.down_proj.lora_A.weight": ("F16", [r, 512]),
+        "base_model.model.layers.0.mlp.shared_expert.down_proj.lora_B.weight": ("F16", [2048, r]),
     }
+    seed_bias = sum(ord(c) * (idx + 1) for idx, c in enumerate(name))
     header: dict[str, object] = {}
     payload = bytearray()
-    sizes = {"F16": 2, "BF16": 2, "F32": 4}
     for tensor_name, (dtype, shape) in tensors.items():
         count = 1
         for dim in shape:
             count *= dim
         start = len(payload)
-        payload.extend(b"\x00" * (count * sizes[dtype]))
+        # Deterministic non-zero F16 values (~[-0.08, 0.08]) distinct per adapter name.
+        vals = [0.08 * math.sin((i + 1) * 0.137 + seed_bias) for i in range(count)]
+        payload.extend(struct.pack(f"<{count}e", *vals))
         header[tensor_name] = {"dtype": dtype, "shape": shape,
                                "data_offsets": [start, len(payload)]}
     encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    # Pure struct/json safetensors: [u64 LE header length][header][payload].
-    import struct
     (d / "adapter_model.safetensors").write_bytes(
         struct.pack("<Q", len(encoded)) + encoded + bytes(payload)
     )
@@ -170,8 +181,7 @@ def http_gate(url: str) -> tuple[bool | None, str]:
     ids = [entry.get("id") for entry in models.get("data", [])]
     detail = f"/v1/models -> {status} {ids}"
     if not {"a", "b"}.issubset(set(ids)):
-        return None, (detail + " | SKIP: this bare-server build does not expose LoRA "
-                      "entries yet (listed_models hook not wired into HTTP)")
+        return False, detail + " | FAIL: /v1/models missing loaded LoRA entries a/b"
     status, _ = http_json(base, "POST", "/v1/chat/completions", {
         "model": "nonexistent", "messages": [{"role": "user", "content": "hi"}],
         "max_tokens": 2,
@@ -182,13 +192,14 @@ def http_gate(url: str) -> tuple[bool | None, str]:
     for model_id in ["a", "b", "base", "a"]:
         status, payload = http_json(base, "POST", "/v1/chat/completions", {
             "model": model_id, "messages": [{"role": "user", "content": "The capital of France is"}],
-            "max_tokens": 8, "temperature": 0,
+            "max_tokens": 8, "temperature": 0, "reasoning_effort": "off",
         })
         if status != 200:
             return False, detail + f" | {model_id} returned HTTP {status}"
-        text = payload["choices"][0]["message"].get("content") or ""
+        msg = payload["choices"][0]["message"]
+        text = (msg.get("content") or "") + "|" + (msg.get("reasoning_content") or "")
         hashes.append(repr(text))
-    stable = hashes[0] == hashes[3] and len(set(hashes[1:3])) >= 1
+    stable = hashes[0] == hashes[3] and len(set(hashes[:3])) >= 2
     return stable, detail + " | a->b->base->a " + ",".join(hashes)
 
 

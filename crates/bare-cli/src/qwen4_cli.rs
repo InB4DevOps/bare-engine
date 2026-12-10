@@ -16,12 +16,12 @@ use bare_model::qwen4_spec::{
 };
 use bare_model::structured::{Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::{
-    checkpoint_fingerprint, compute_adapter_fingerprint, generate_stream, inspect_lora_dir,
+    checkpoint_fingerprint, generate_stream, inspect_lora_dir,
     AdapterFingerprint, BareModelEngine, DFlash2Config, DFlash2Engine, DraftShortlist,
     GenOutput, InklingEngine, LoraAdapterInfo, LoraAdapterSpec, Qwen4CacheMetadata,
     Qwen4CacheUse, Qwen4ChatEncoder, Qwen4Config, Qwen4PrefixCache, Qwen4Snapshot,
     Qwen4StreamEvent, Qwen4StreamParser, Qwen4Tokenizer, SamplingParams, SpecTargetEngine,
-    SuffixLookup, BASE_ADAPTER_FP,
+    SuffixLookup,
 };
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB};
 use bare_server::{
@@ -116,7 +116,7 @@ impl LoraCliConfig {
         let default_name = flags
             .default
             .clone()
-            .or_else(|| auto_default.then(|| specs.first().map(|s| s.name.clone())).flatten());
+            .or_else(|| (auto_default || flags.merge).then(|| specs.first().map(|s| s.name.clone())).flatten());
         if flags.merge && specs.len() != 1 {
             return Err(format!(
                 "--lora-merge requires exactly one --lora adapter, got {}",
@@ -139,20 +139,6 @@ impl LoraCliConfig {
 
     pub fn default_name(&self) -> Option<&str> {
         self.default_name.as_deref()
-    }
-
-    pub fn fingerprint_for(&self, name: Option<&str>) -> Result<AdapterFingerprint, String> {
-        match name {
-            None => Ok(BASE_ADAPTER_FP),
-            Some(name) => {
-                let spec = self
-                    .specs
-                    .iter()
-                    .find(|s| s.name == name)
-                    .ok_or_else(|| format!("{MODEL_NOT_FOUND_PREFIX} LoRA adapter {name:?}"))?;
-                compute_adapter_fingerprint(&spec.dir, spec.scale)
-            }
-        }
     }
 
     pub fn summary(&self) -> String {
@@ -333,29 +319,14 @@ impl LoraCapableEngine for InklingEngine {
     }
 }
 
-/// Calls `select_lora` and scopes the prefix cache to the resulting fingerprint.
-///
-/// Wave 1's engines expose the interface but do not yet register named adapters;
-/// in that case we use the content fingerprint computed from the validated adapter
-/// directory so CLI routing and cache scoping are still exercised end to end.
+/// Calls `select_lora` (`< 3 µs` device table swap, 0 graph recapture) and scopes the prefix cache.
 pub fn activate_lora<E: LoraCapableEngine>(
     engine: &mut E,
-    cfg: &LoraCliConfig,
+    _cfg: &LoraCliConfig,
     name: Option<&str>,
     mut scope_cache: impl FnMut(AdapterFingerprint, Option<&str>),
 ) -> Result<AdapterFingerprint, String> {
-    let fp = match engine.select_lora(name) {
-        Ok(fp) => fp,
-        Err(e) if e.starts_with(MODEL_NOT_FOUND_PREFIX) && name.is_some() => {
-            let computed = cfg.fingerprint_for(name)?;
-            eprintln!(
-                "note: Wave 1 engine LoRA selection is interface-only; scoping cache to computed adapter fingerprint {}",
-                adapter_hex(&computed)
-            );
-            computed
-        }
-        Err(e) => return Err(e),
-    };
+    let fp = engine.select_lora(name)?;
     scope_cache(fp, name);
     Ok(fp)
 }
@@ -445,7 +416,10 @@ pub fn plan_max_seq_len(
     opts: &Qwen4CliOptions,
     guard: &MemoryGuard,
 ) -> Result<usize, String> {
-    let weights = MemoryGuard::qwen4_active_text_weights_bytes(opts.fp8_dense);
+    let mut weights = MemoryGuard::qwen4_active_text_weights_bytes(opts.fp8_dense);
+    if cfg.num_hidden_layers < 40 {
+        weights = (weights * cfg.num_hidden_layers.max(1) as u64) / 40;
+    }
     let drafter = if opts.use_spec {
         MemoryGuard::qwen4_drafter_bytes(opts.fp8_dense)
     } else {
@@ -1132,8 +1106,27 @@ impl Qwen4ServeBackend {
         model_id: String,
         opts: &Qwen4CliOptions,
     ) -> Result<Self, String> {
-        let rt = load_qwen4_engine(model_dir, opts)?;
-        let lora = rt.lora.clone();
+        Self::load_with_default_policy(model_dir, model_id, opts, true)
+    }
+
+    pub fn load_for_http(
+        model_dir: &Path,
+        model_id: String,
+        opts: &Qwen4CliOptions,
+    ) -> Result<Self, String> {
+        Self::load_with_default_policy(model_dir, model_id, opts, false)
+    }
+
+    fn load_with_default_policy(
+        model_dir: &Path,
+        model_id: String,
+        opts: &Qwen4CliOptions,
+        auto_default: bool,
+    ) -> Result<Self, String> {
+        let mut rt = load_qwen4_engine(model_dir, opts)?;
+        let lora = LoraCliConfig::build(&opts.lora_flags, auto_default)?;
+        rt.lora_fp = activate_lora(&mut rt.engine, &lora, lora.default_name(), |_, _| {})?;
+        rt.lora = lora.clone();
         let text = Qwen4Text::from_dir(model_dir, rt.cfg.vocab_size);
         let meta = cache_metadata(&rt)?;
         let l2 = match &opts.ssd_cache {
@@ -1143,7 +1136,8 @@ impl Qwen4ServeBackend {
                 .transpose()?,
         };
         let l1_bytes = 512 * 1024 * 1024;
-        let cache = Qwen4PrefixCache::new(l1_bytes, meta, l2)?;
+        let mut cache = Qwen4PrefixCache::new(l1_bytes, meta, l2)?;
+        cache.set_active_adapter(rt.lora_fp, lora.default_name());
         Ok(Self {
             cache: Mutex::new(cache),
             rt: Mutex::new(rt),
@@ -1174,10 +1168,6 @@ impl Qwen4ServeBackend {
         let (active_lora, _echoed_model) =
             resolve_lora_request(&self.model_id, params.requested_model.as_deref(), &self.lora)?;
         let mut rt = self.rt.lock().unwrap();
-        let previous_lora = rt.lora.default_name().map(str::to_owned);
-        if active_lora != previous_lora {
-            rt.engine.reset_caches()?;
-        }
         {
             let mut cache = self.cache.lock().unwrap();
             activate_lora(&mut rt.engine, &self.lora, active_lora.as_deref(), |fp, tag| {
@@ -1569,6 +1559,17 @@ pub fn load_serve_backend(
     Ok((backend, max_seq_len))
 }
 
+/// Helper used by `bare serve` (`auto_default = false` unless `--default-lora` or `--lora-merge` is set).
+pub fn load_http_serve_backend(
+    model_dir: &Path,
+    model_id: String,
+    opts: &Qwen4CliOptions,
+) -> Result<(Qwen4ServeBackend, usize), String> {
+    let backend = Qwen4ServeBackend::load_for_http(model_dir, model_id, opts)?;
+    let max_seq_len = backend.max_seq_len();
+    Ok((backend, max_seq_len))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1793,6 +1794,6 @@ mod tests {
         assert!(models[0].root.is_none());
         assert_eq!(models[1].id, "a");
         assert_eq!(models[1].parent.as_deref(), Some("m"));
-        assert_eq!(adapter_hex(&BASE_ADAPTER_FP), "00000000000000000000000000000000");
+        assert_eq!(adapter_hex(&bare_model::BASE_ADAPTER_FP), "00000000000000000000000000000000");
     }
 }

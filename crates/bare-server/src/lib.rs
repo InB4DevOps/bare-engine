@@ -187,6 +187,17 @@ pub fn resolve_from_catalog(
     if name == model_id {
         return Ok(model_id.to_owned());
     }
+    if listed.len() > 1 {
+        let base_tag = format!("{model_id}:base");
+        if (name == "base" || name == base_tag) && listed.iter().any(|m| m.id == model_id) {
+            return Ok(model_id.to_owned());
+        }
+        if let Some(sub) = name.strip_prefix(&format!("{model_id}:")) {
+            if listed.iter().any(|m| m.id == sub && m.parent.is_some()) {
+                return Ok(name.to_owned());
+            }
+        }
+    }
     if let Some(entry) = listed
         .iter()
         .find(|m| m.id == name)

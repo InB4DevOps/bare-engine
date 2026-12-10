@@ -2165,9 +2165,6 @@ impl InferenceBackend for BareBackend {
             params.requested_model.as_deref(),
             &self.lora,
         )?;
-        if active_lora.as_deref() != self.lora.default_name() {
-            self.engine.reset_caches()?;
-        }
         let fp = activate_inkling_lora(&mut self.engine, &self.lora, active_lora.as_deref(), |_, _| {})?;
         self.prefix.set_active_adapter(fp, active_lora.as_deref());
         let ids = inkling_request_tokens(&self.tokenizer, params)?;
@@ -3079,7 +3076,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             .to_string_lossy()
             .trim_end_matches('/')
             .to_string();
-        let (backend, max_seq_len) = qwen4_cli::load_serve_backend(&dir, model_id, &opts)?;
+        let (backend, max_seq_len) = qwen4_cli::load_http_serve_backend(&dir, model_id, &opts)?;
         println!(
             "bare serve listening on http://{bind_addr} (qwen4_moe, max_seq_len={max_seq_len}, spec={}, shortlist={}, auth={})",
             engine_options.use_spec,
