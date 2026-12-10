@@ -81,7 +81,8 @@ def bench(bare: str, model: str, adapter_dir: str, spec: bool, tokens: int) -> d
     return data
 
 
-def write_adapter(root: str, name: str, r: int, alpha: float, use_rslora: bool) -> str:
+def write_adapter(root: str, name: str, r: int, alpha: float, use_rslora: bool,
+                  include_experts: bool = False, num_experts: int = 16) -> str:
     import math
     import struct
 
@@ -107,6 +108,12 @@ def write_adapter(root: str, name: str, r: int, alpha: float, use_rslora: bool) 
         "base_model.model.layers.0.mlp.shared_expert.down_proj.lora_A.weight": ("F16", [r, 512]),
         "base_model.model.layers.0.mlp.shared_expert.down_proj.lora_B.weight": ("F16", [2048, r]),
     }
+    if include_experts:
+        # Routed-expert PEFT 2D tensors: [E*r, inter] / [hidden, E*r].
+        tensors.update({
+            "base_model.model.layers.0.mlp.experts.lora_A.weight": ("F16", [num_experts * r, 512]),
+            "base_model.model.layers.0.mlp.experts.lora_B.weight": ("F16", [2048, num_experts * r]),
+        })
     seed_bias = sum(ord(c) * (idx + 1) for idx, c in enumerate(name))
     header: dict[str, object] = {}
     payload = bytearray()
@@ -143,11 +150,13 @@ def http_json(url: str, method: str, path: str, body: object | None = None) -> t
             return exc.code, {}
 
 
-def start_server(bare: str, model: str, a: str, b: str, url: str | None) -> subprocess.Popen | None:
+def start_server(bare: str, model: str, a: str, b: str, url: str | None,
+                 batch_lanes: int = 4) -> subprocess.Popen | None:
     if url:
         return None
     cmd = ["flock", GPU_LOCK, bare, "serve", model, "--host", "127.0.0.1",
            "--port", str(PORT), "--max-seq-len", "512", "--os-reserve-gb", "2",
+           "--batch-lanes", str(max(1, batch_lanes)),
            "--lora", f"a={a}", "--lora", f"b={b}"]
     log(f"$ {shlex.join(cmd)}")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -203,6 +212,47 @@ def http_gate(url: str) -> tuple[bool | None, str]:
     return stable, detail + " | a->b->base->a " + ",".join(hashes)
 
 
+def http_concurrent_gate(url: str) -> tuple[bool | None, str]:
+    """Four simultaneous heterogeneous requests: a -> b -> base -> a."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def post(model_id: str) -> tuple[int, str, str]:
+        status, payload = http_json(url.rstrip("/"), "POST", "/v1/chat/completions", {
+            "model": model_id,
+            "messages": [{"role": "user", "content": "The capital of France is"}],
+            "max_tokens": 8, "temperature": 0, "reasoning_effort": "off",
+        })
+        content = (payload.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+        return status, payload.get("model", ""), content
+
+    try:
+        solo_status, _, solo_text = post("a")
+        models = ["a", "b", "base", "a"]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(post, models))
+    except (urllib.error.URLError, ConnectionError, OSError, KeyError, IndexError) as exc:
+        return None, f"server not reachable: {exc} (SKIP)"
+    base_id = ""
+    try:
+        status, catalog = http_json(url.rstrip("/"), "GET", "/v1/models")
+        if status == 200 and catalog.get("data"):
+            base_id = catalog["data"][0].get("id", "")
+    except (urllib.error.URLError, ConnectionError, OSError):
+        pass
+    detail = "solo a=" + repr(solo_text[:40]) + " | " + ",".join(
+        f"{m}:{s}:{echo}" for (s, echo, _), m in zip(results, models)
+    )
+    if solo_status != 200 or any(status != 200 for status, _, _ in results):
+        return False, detail + " | non-200 response"
+    for requested, (_, echoed, _) in zip(models, results):
+        expected = { "a": "a", "b": "b", "base": base_id or "base" }[requested]
+        if echoed != expected:
+            return False, detail + f" | {requested} echoed {echoed!r}, expected {expected!r}"
+    a_texts = [text for requested, (_, _, text) in zip(models, results) if requested == "a"]
+    stable = solo_status == 200 and len(a_texts) == 2 and a_texts[0] == a_texts[1] == solo_text
+    return stable, detail + (" | a hashes stable" if stable else " | a drifted from solo")
+
+
 def write_summary(out: str, gates: dict[str, bool | None], rows: list[dict]) -> None:
     Path(out).mkdir(parents=True, exist_ok=True)
     (Path(out) / "bench.json").write_text(
@@ -234,6 +284,10 @@ def main() -> int:
     p.add_argument("--url", help="drive a running bare serve instead of launching one")
     p.add_argument("--a", help="adapter A directory (defaults to synthetic smoke adapter)")
     p.add_argument("--b", help="adapter B directory (defaults to synthetic smoke adapter)")
+    p.add_argument("--include-experts", action="store_true",
+                   help="also generate routed-expert LoRA tensors (E read from config.json)")
+    p.add_argument("--batch-lanes", type=int, default=4,
+                   help="--batch-lanes for the launched bare serve (default 4)")
     p.add_argument("--no-gate", action="store_true")
     args = p.parse_args()
 
@@ -260,6 +314,24 @@ def main() -> int:
     gates["inspect_lora_ok"] = rc == 0 and "LoRA Adapters" in out and len(fingerprints) >= 2
     log(f"inspect_lora_ok: rc={rc} fingerprints={fingerprints[:4]}")
 
+    if args.include_experts:
+        num_experts = 16
+        try:
+            model_cfg = json.loads(Path(model, "config.json").read_text())
+            num_experts = int(model_cfg.get("text_config", {}).get(
+                "num_experts", model_cfg.get("num_experts", num_experts)))
+        except (OSError, ValueError, TypeError):
+            pass
+        expert_dir = write_adapter("/tmp", "qwen4-lora-experts", 4, 8.0, False,
+                                   include_experts=True, num_experts=num_experts)
+        rc_expert, out_expert = gpu_cmd(
+            args.bare, "inspect", model, "--lora", f"expert={expert_dir}")
+        gates["routed_expert_inspect"] = rc_expert == 0 and "routed+dense" in out_expert
+        log(f"routed_expert_inspect: E={num_experts} rc={rc_expert} "
+            f"detected={'routed+dense' in out_expert}")
+    else:
+        gates["routed_expert_inspect"] = None
+
     if not args.url:
         plain = bench(args.bare, model, a, False, args.tokens)
         spec = bench(args.bare, model, a, True, args.tokens)
@@ -273,12 +345,15 @@ def main() -> int:
     else:
         gates["lora_spec_equals_plain_greedy"] = None
 
-    server = start_server(args.bare, model, a, b, args.url)
+    server = start_server(args.bare, model, a, b, args.url, args.batch_lanes)
     try:
         url = args.url or f"http://127.0.0.1:{PORT}"
         gate, detail = http_gate(url)
         gates["http_multi_lora_routing_and_404"] = gate
         log("http_multi_lora_routing_and_404: " + detail)
+        concurrent, detail = http_concurrent_gate(url)
+        gates["http_concurrent_multi_lora"] = concurrent
+        log("http_concurrent_multi_lora: " + detail)
     finally:
         stop_server(server)
     if server:

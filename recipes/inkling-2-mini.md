@@ -183,11 +183,28 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
   -d '{"model":"math","messages":[{"role":"user","content":"solve x^2=2"}],"max_tokens":128}'
 ```
 
-Wave 1 multi-LoRA serving clamps `--batch-lanes` to 1 (with a startup note) so
-the LoRA-capable single-lane speculative engine is used. In direct `bare chat`,
-`/model [id]` switches the active adapter mid-session and is sent as
-`requested_model`. Prefix caches (L1 and `.bssd` L2) are scoped by adapter
-fingerprint. `BARE_BENCH_JSON` reports `lora`, `lora_merge`, `lora_scale`.
+Wave 2 supports `--batch-lanes 2..=8` with LoRA: every admitted job resolves its
+own adapter and calls `admit_sampled_with_lora(..., lora_name)`, so concurrent
+requests for `coder`, `writer` and `base` share the paged KV pool while each lane
+carries its own `lora_slot` / `lora_fp`. Single-client traffic still takes the
+single-lane speculative path (DFlash2 + L1/`.bssd` prefix cache). In direct
+`bare chat`, `/model [id]` switches the active adapter mid-session and is sent as
+`requested_model`. Prefix caches are scoped by adapter fingerprint.
+`BARE_BENCH_JSON` reports `lora`, `lora_merge`, `lora_scale`. Wave 2 also
+recognises routed-expert LoRA naming (PEFT 2D `...mlp.experts.<id>.lora_{A,B}`,
+Tinker 3D, PEFT 0.22 `target_parameters`, Unsloth fused expert LoRAs) in
+`bare inspect`; actual expert-tensor GPU loading remains a later wave.
 
-Verify with `python3 -P scripts/bench_lora.py --smoke-synth --out /tmp/lora-smoke`.
-HTTP routing/404 checks are SKIP until `bare-server` wires its model resolver.
+Example:
+
+```bash
+target/release/bare serve ~/.cache/huggingface/hub/models--incoai--Inkling-2-Mini \
+  --port 8080 --batch-lanes 4 \
+  --lora agent=Asilarkness/blender-agent-inkling2-mini-lora-v2 \
+  --lora writer=org/writer-lora
+```
+
+Verify with `python3 -P scripts/bench_lora.py --smoke-synth --include-experts
+--out /tmp/lora-wave2-smoke`: the harness checks inspect fingerprints, routed-expert
+detection, plain-vs-spec greedy equality, HTTP model routing/404, and a 4-client
+concurrent heterogeneous gate on port `18091`.

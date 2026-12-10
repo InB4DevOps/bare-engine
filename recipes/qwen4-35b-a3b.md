@@ -243,7 +243,7 @@ For the synthetic fixture the byte-level tokenizer shim yields empty decoded
 content, so HTTP response hashes are equal but not meaningful; run the full gate
 against the real checkpoint with tokenizer files for a substantive comparison.
 
-## 10. Multi-LoRA Serving (Wave 1 interface)
+## 10. Multi-LoRA Serving (Wave 2, multi-lane)
 
 `--lora` is repeatable and accepts `[name=]path_or_hf_repo`. Names cannot contain
 whitespace and `"base"` is reserved; without `name=` the adapter name is derived
@@ -280,9 +280,30 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_MODEL=math
 ```
 
-Automated gates: `python3 -P scripts/bench_lora.py --smoke-synth --out /tmp/lora-smoke`.
-The harness writes synthetic PEFT adapters with pure `struct`/`json`, verifies
-`inspect_lora_ok` and `lora_spec_equals_plain_greedy`, and checks HTTP model
-routing/404 on port `18091`. On this Wave 1 interface branch the HTTP gate is
-reported as SKIP because `bare-server` has not yet wired `listed_models` /
-`resolve_requested_model` into its `/v1/models` and completion handlers.
+Wave 2 removes the single-lane clamp: `--batch-lanes 4` serves concurrent
+requests for `coder`, `writer`, `base` and `a` in one batch, each with its own
+LoRA slot / fingerprint. `bare inspect` flags routed-expert LoRAs as
+`experts=routed+dense` by inspecting tensor names (PEFT 2D
+`...mlp.experts.<id>.{lora_A,lora_B}.weight`, Tinker 3D fused expert tensors,
+and PEFT 0.22 `target_parameters` / Unsloth fused expert LoRAs are recognised by
+their `experts` module names; Wave 1 loaders still reject routed-expert tensors,
+so inspect-and-flag is the supported path until the CUDA pool lands).
+
+Real HF adapters work directly:
+
+```bash
+target/release/bare serve ~/Qwen4-35B-A3B --port 8080 --batch-lanes 4 --fp8-dense \
+  --lora concise=dymoo/Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA \
+  --lora anti=Sypher760/Qwen4-35B-A3B-AntiSlop-LoRA
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"concise","messages":[{"role":"user","content":"be brief"}],"max_tokens":128}'
+```
+
+Automated gates: `python3 -P scripts/bench_lora.py --smoke-synth --include-experts
+--out /tmp/lora-wave2-smoke`. The harness writes synthetic PEFT adapters with pure
+`struct`/`json`, verifies `inspect_lora_ok`, `routed_expert_inspect`,
+`lora_spec_equals_plain_greedy`, HTTP model routing/404, and a 4-client concurrent
+heterogeneous gate (`a -> b -> base -> a`) on port `18091`. The paged CUDA
+multi-lane Qwen4 loader is an interface contract on this branch; when it is not
+yet wired the server falls back to the single-lane Qwen4 backend with a note, and
+the smoke gates still run.
