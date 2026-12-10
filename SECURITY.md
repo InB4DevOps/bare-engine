@@ -11,7 +11,7 @@ Security fixes target the latest `0.4.x` release on `master`.
 ## In scope
 
 - The `bare serve` HTTP parser and resource caps, including the 8 KiB request line, 64 headers and 64 KiB header block, 64 MiB body limit before allocation, and rejection of `Transfer-Encoding`.
-- Constant-time API-key verification with `--api-key` or `BARE_API_KEY` on `/v1/*` and `/metrics` when configured.
+- Constant-time API-key verification with `--api-key` or `BARE_API_KEY` on `/v1/*`, `/metrics`, and `/telemetry/v1` when configured.
 - The default `127.0.0.1` bind and opt-in `--cors-origin` validation against header injection.
 - `.bssd` NVMe prefix-cache header, token, and payload checksums and bounds checking for memory-mapped safetensors.
 - Mandatory SHA-256 archive verification by `install.sh`.

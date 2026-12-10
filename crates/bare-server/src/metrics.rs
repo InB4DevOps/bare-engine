@@ -2,7 +2,9 @@
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
+use crate::monitor::Monitor;
 use crate::{GenerateParams, GenerateStats, InferenceBackend, StreamEvent};
 
 pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -22,6 +24,7 @@ impl GaugeF64 {
 
 #[derive(Default)]
 pub struct ServerMetrics {
+    pub(crate) monitor: Arc<Monitor>,
     requests_total: AtomicU64,
     request_errors_total: AtomicU64,
     tokens_generated_total: AtomicU64,
@@ -162,9 +165,13 @@ pub fn read_mem_available_bytes() -> Option<u64> {
 }
 
 fn parse_mem_available(text: &str) -> Option<u64> {
-    let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
-    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kb * 1024)
+    parse_meminfo_bytes(text, "MemAvailable:")
+}
+
+pub(crate) fn parse_meminfo_bytes(text: &str, key: &str) -> Option<u64> {
+    let value = text.lines().find_map(|line| line.strip_prefix(key))?;
+    let kb: u64 = value.split_whitespace().next()?.parse().ok()?;
+    kb.checked_mul(1024)
 }
 
 /// Forwards to a backend and records each request's stats.

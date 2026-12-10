@@ -95,6 +95,11 @@ pub trait SpecTargetEngine: BareModelEngine {
         tokens: &[u32],
         on_chunk: &mut TapSink<'_>,
     ) -> Result<u32, String>;
+
+    /// Commits a single decode token and reports its taps to the drafter.
+    fn decode_with_taps(&mut self, token: u32, on_chunk: &mut TapSink<'_>) -> Result<u32, String> {
+        self.prefill_with_taps(&[token], on_chunk)
+    }
 }
 
 /// Which backend a model directory needs.

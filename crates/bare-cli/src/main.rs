@@ -2,6 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
@@ -34,6 +35,7 @@ use bare_server::{
 };
 
 mod chat_cli;
+mod monitor_cli;
 mod qwen4_cli;
 mod qwen_cli;
 
@@ -43,7 +45,7 @@ fn print_help() {
     println!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Run prefill and decode throughput benchmark\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Run prefill and decode throughput benchmark\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    monitor  Watch live throughput, unified memory, and recent requests\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version"
     );
 }
@@ -1719,6 +1721,7 @@ fn decode_structured<E: BareModelEngine>(
     for step in 0..params.max_tokens {
         let token = sampler.next(logits, vocab, &sampling)?;
         stats.completion_tokens += 1;
+        on_event(StreamEvent::OutputTokens(1));
         let event = match sampler.accept(token)? {
             StructuredEvent::Boundary => None,
             StructuredEvent::Reasoning(text) if !text.is_empty() => {
@@ -1803,6 +1806,7 @@ impl MultiLaneBareBackend {
             lane.ttft_ms = Some(lane.t_req.elapsed().as_secs_f64() * 1000.0);
         }
         lane.emitted += 1;
+        job.event(lane.choice_idx, StreamEvent::OutputTokens(1));
         for ev in lane.parser.push_token(tok, tokenizer) {
             let mapped = match ev {
                 ParsedDelta::Reasoning(r) => StreamEvent::Reasoning(r),
@@ -1878,6 +1882,10 @@ impl MultiLaneBareBackend {
 }
 
 impl BatchInferenceBackend for MultiLaneBareBackend {
+    fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
+        InferenceBackend::set_prefill_counter(&mut self.inner, counter);
+    }
+
     fn model_id(&self) -> &str {
         InferenceBackend::model_id(&self.inner)
     }
@@ -2024,6 +2032,8 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                     let _ = self.batch.release(slot);
                     if keep_going || lane.stopped_by_seq {
                         Self::finish_lane(lane, job);
+                    } else {
+                        job.cancel_choice(lane.choice_idx);
                     }
                 } else {
                     lane.t_dec = Instant::now();
@@ -2036,6 +2046,7 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                 for lane in active {
                     if jobs[lane.job_idx].is_cancelled() {
                         let _ = self.batch.release(lane.slot);
+                        jobs[lane.job_idx].cancel_choice(lane.choice_idx);
                     } else {
                         kept.push(lane);
                     }
@@ -2065,6 +2076,8 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                         let _ = self.batch.release(lane.slot);
                         if keep_going || lane.stopped_by_seq {
                             Self::finish_lane(lane, job);
+                        } else {
+                            job.cancel_choice(lane.choice_idx);
                         }
                     } else {
                         next_active.push(lane);
@@ -2181,6 +2194,10 @@ fn expand_request_images<T>(
 }
 
 impl InferenceBackend for BareBackend {
+    fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
+        self.engine.set_prefill_counter(counter);
+    }
+
     fn validate_response_format(format: &ResponseFormat) -> Result<(), String> {
         response_schema(format).map(|_| ())
     }
@@ -2388,6 +2405,7 @@ impl InferenceBackend for BareBackend {
                     &sampling,
                     &mut sampler,
                     &mut |event| {
+                        on_event(StreamEvent::OutputTokens(1));
                         let event = match event {
                             StructuredEvent::Reasoning(text) if !text.is_empty() => {
                                 StreamEvent::Reasoning(text)
@@ -2460,6 +2478,7 @@ impl InferenceBackend for BareBackend {
         let mut ttft_ms: Option<f64> = None;
 
         let mut handle_toks = |new_toks: &[u32]| -> bool {
+            on_event(StreamEvent::OutputTokens(new_toks.len()));
             if ttft_ms.is_none() && !new_toks.is_empty() {
                 ttft_ms = Some(t_request.elapsed().as_secs_f64() * 1000.0);
             }
@@ -2595,6 +2614,10 @@ struct QwenServingBackend {
 }
 
 impl InferenceBackend for QwenServingBackend {
+    fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
+        self.q.engine.set_prefill_counter(counter);
+    }
+
     fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -2690,6 +2713,7 @@ impl InferenceBackend for QwenServingBackend {
             params.max_tokens,
             &sampling,
             &mut |tokens| {
+                on_event(StreamEvent::OutputTokens(tokens.len()));
                 ttft_ms.get_or_insert_with(|| t_request.elapsed().as_secs_f64() * 1000.0);
                 for &token in tokens {
                     if self.stop_ids.contains(&token) {
@@ -3502,6 +3526,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "monitor" => match monitor_cli::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         "serve" => {
             let _ = bare_runtime::affinity::pin_current_thread_to_p_cores();
             match run_serve(&args[1..]) {

@@ -346,7 +346,9 @@ fn generate(
             } else {
                 // Older targets can provide the committed token's logits without
                 // exposing their speculative rows to the model-agnostic driver.
-                let top = prefill(target, drafter, &[anchor])?;
+                let top = target.decode_with_taps(anchor, &mut |target, pos, taps, rows| {
+                    drafter.commit_context(target, taps, pos, rows)
+                })?;
                 let token = policy.select(vocab, target.logits(), top, None)?;
                 keep_going = policy.emit(token)? && !eos.contains(&token);
                 emitted.push(token);

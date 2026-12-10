@@ -75,6 +75,32 @@ fn engine(dir: &Path, mode: ExpertMode) -> Qwen4Engine {
     engine_with(dir, mode, false)
 }
 
+#[test]
+fn qwen4_sampled_speculative_tail_is_not_prefill() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let _gpu = GPU.lock().unwrap();
+    let dir = synthetic();
+    let mut target = engine(&dir, ExpertMode::W4A16);
+    let counter = Arc::new(AtomicU64::new(0));
+    target.set_prefill_counter(counter.clone());
+    let guard = MemoryGuard::new(Default::default());
+    let mut draft = DFlash2Engine::load(&dir.join("Dflash2"), &target, &guard, 512).unwrap();
+    let prompt = [1, 2, 3, 4];
+    let output = bare_model::qwen4_spec::generate_dflash2_sampled_stream(
+        &mut target,
+        &mut draft,
+        &prompt,
+        SpecOptions { max_new_tokens: 2, draft_steps: 1 },
+        &bare_model::SamplingParams { temperature: 0.6, seed: Some(0), ..Default::default() },
+        &mut |_| true,
+    )
+    .unwrap();
+    assert_eq!(output.generation.token_ids.len(), 2);
+    assert_eq!(counter.load(Ordering::Relaxed), 4);
+}
+
 fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }

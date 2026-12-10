@@ -475,6 +475,14 @@ pub struct CacheReuse {
 /// pool and fixed state at lane creation, then implement snapshot/restore
 /// hooks that also publish the restored position to their engine.
 pub trait Qwen4ServingLane: BareModelEngine + Send {
+    fn prefill_observed(
+        &mut self,
+        tokens: &[u32],
+        _on_chunk: &mut dyn FnMut(usize),
+    ) -> Result<u32, String> {
+        self.prefill(tokens)
+    }
+
     fn start(&mut self) -> Result<(), String> {
         self.reset_caches()
     }
@@ -561,6 +569,21 @@ impl<E: SpecTargetEngine> Qwen4SpecLane<E> {
             pending_taps: 0,
         })
     }
+
+    fn prefill_tapped(
+        &mut self,
+        tokens: &[u32],
+        on_chunk: &mut dyn FnMut(usize),
+    ) -> Result<u32, String> {
+        let drafter = &mut self.drafter;
+        self.engine.prefill_with_taps(tokens, &mut |target, start, taps, count| {
+            if let Some(drafter) = drafter {
+                drafter.commit_context(target, taps, start, count)?;
+            }
+            on_chunk(count);
+            Ok(())
+        })
+    }
 }
 
 impl<E: SpecTargetEngine> BareModelEngine for Qwen4SpecLane<E> {
@@ -586,11 +609,8 @@ impl<E: SpecTargetEngine> BareModelEngine for Qwen4SpecLane<E> {
         self.engine.prefix_reuse_len(prompt)
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
-        if let Some(drafter) = &mut self.drafter {
-            self.engine
-                .prefill_with_taps(tokens, &mut |target, start, taps, count| {
-                    drafter.commit_context(target, taps, start, count)
-                })
+        if self.drafter.is_some() {
+            self.prefill_tapped(tokens, &mut |_| {})
         } else {
             self.engine.prefill(tokens)
         }
@@ -604,6 +624,14 @@ impl<E: SpecTargetEngine> BareModelEngine for Qwen4SpecLane<E> {
 }
 
 impl<E: SpecTargetEngine + Send> Qwen4ServingLane for Qwen4SpecLane<E> {
+    fn prefill_observed(
+        &mut self,
+        tokens: &[u32],
+        on_chunk: &mut dyn FnMut(usize),
+    ) -> Result<u32, String> {
+        self.prefill_tapped(tokens, on_chunk)
+    }
+
     fn start(&mut self) -> Result<(), String> {
         self.engine.ctx().set_current().map_err(cuda_error)?;
         self.reset_caches()
@@ -689,6 +717,9 @@ pub enum Qwen4ServingEvent {
         prompt_tokens: usize,
         cached_tokens: usize,
     },
+    OutputTokens(usize),
+    PrefillTokens(usize),
+    Cancelled,
     Reasoning(String),
     Content(String),
     ToolCall {
@@ -816,6 +847,8 @@ impl Qwen4ServingBackend {
                                 prompt_tokens,
                                 cached_tokens,
                             }),
+                            TokenEvent::Output => (job.on_event)(Qwen4ServingEvent::OutputTokens(1)),
+                            TokenEvent::Prefill(count) => (job.on_event)(Qwen4ServingEvent::PrefillTokens(count)),
                             TokenEvent::Structured(event) => match event {
                                 StructuredEvent::Reasoning(text) if !text.is_empty() => {
                                     (job.on_event)(Qwen4ServingEvent::Reasoning(text))
@@ -847,6 +880,8 @@ impl Qwen4ServingBackend {
                         }
                         if result.finish_reason != "cancelled" {
                             writer.finish(job.on_event)?;
+                        } else {
+                            (job.on_event)(Qwen4ServingEvent::Cancelled);
                         }
                         if writer.has_tools && result.finish_reason != "cancelled" {
                             result.finish_reason = "tool_calls";
@@ -1076,6 +1111,8 @@ enum TokenEvent {
         prompt_tokens: usize,
         cached_tokens: usize,
     },
+    Output,
+    Prefill(usize),
     Structured(StructuredEvent),
     Token(u32),
 }
@@ -1212,11 +1249,14 @@ fn run_active_lane(
         return Ok(stats);
     }
     let start = stats.cached_tokens;
+    let mut on_chunk = |count| {
+        emit(TokenEvent::Prefill(count));
+    };
     if let Some((cache, &boundary)) = cache
         .zip(plan.boundaries.last())
         .filter(|(_, end)| **end > start && **end < prompt.len())
     {
-        lane.prefill(&prompt[start..boundary])?;
+        lane.prefill_observed(&prompt[start..boundary], &mut on_chunk)?;
         let mut cache = cache
             .lock()
             .map_err(|_| "Qwen4 prefix cache is unavailable")?;
@@ -1226,9 +1266,9 @@ fn run_active_lane(
             Ok(spilled) => stats.ssd_spilled = spilled,
             Err(error) => eprintln!("Qwen4 prefix store failed: {error}"),
         }
-        lane.prefill(&prompt[boundary..])?;
+        lane.prefill_observed(&prompt[boundary..], &mut on_chunk)?;
     } else {
-        lane.prefill(&prompt[start..])?;
+        lane.prefill_observed(&prompt[start..], &mut on_chunk)?;
     }
 
     let limit = request
@@ -1264,6 +1304,10 @@ fn run_active_lane(
      -> Result<bool, String> {
         stats.completion_tokens += 1;
         stats.token_ids.push(id);
+        if !emit(TokenEvent::Output) {
+            stats.finish_reason = "cancelled";
+            return Ok(false);
+        }
         if let Some(event) = selection.event(id)? {
             if !emit(event) {
                 stats.finish_reason = "cancelled";
@@ -1507,14 +1551,7 @@ impl<E: Qwen4PagedEngine> BareModelEngine for Qwen4PagedLane<E> {
         self.inner.prefix_reuse_len(prompt)
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
-        // Allocate only the next tile. Oversized prefill slices can be many
-        // QSA pages and would otherwise hold them before the backend uses them.
-        let mut last = None;
-        for chunk in tokens.chunks(crate::engine::MAX_PREFILL_B) {
-            self.reserve(self.pos() + chunk.len())?;
-            last = Some(self.inner.prefill(chunk)?);
-        }
-        last.ok_or_else(|| "Qwen4 prefill requires a nonempty suffix".into())
+        self.prefill_observed(tokens, &mut |_| {})
     }
     fn decode_step(&mut self, token: u32) -> Result<u32, String> {
         self.reserve(self.pos() + 1)?;
@@ -1526,6 +1563,20 @@ impl<E: Qwen4PagedEngine> BareModelEngine for Qwen4PagedLane<E> {
 }
 
 impl<E: Qwen4PagedEngine> Qwen4ServingLane for Qwen4PagedLane<E> {
+    fn prefill_observed(
+        &mut self,
+        tokens: &[u32],
+        on_chunk: &mut dyn FnMut(usize),
+    ) -> Result<u32, String> {
+        // Allocate only the next tile. Oversized prefill slices can be many
+        // QSA pages and would otherwise hold them before the backend uses them.
+        let mut last = None;
+        for chunk in tokens.chunks(crate::engine::MAX_PREFILL_B) {
+            self.reserve(self.pos() + chunk.len())?;
+            last = Some(self.inner.prefill_observed(chunk, on_chunk)?);
+        }
+        last.ok_or_else(|| "Qwen4 prefill requires a nonempty suffix".into())
+    }
     fn release(&mut self) -> Result<(), String> {
         self.trim(0)
     }

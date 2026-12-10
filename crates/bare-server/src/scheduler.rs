@@ -3,10 +3,11 @@
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 
+use crate::monitor::MonitoredRequest;
 use crate::{
     GenerateParams, GenerateStats, InferenceBackend, ResponseFormat, ServerMetrics, StreamEvent,
     WireChat,
@@ -21,6 +22,8 @@ pub enum ServerChunk {
 /// One HTTP request. A batch backend can interleave events from several requests
 /// and from the choices within each request.
 pub struct BatchRequest {
+    // Drop telemetry before closing the response channel on an unwind.
+    monitor: Option<MonitoredRequest>,
     pub params: GenerateParams,
     pub choices: usize,
     pub count_only: bool,
@@ -53,6 +56,7 @@ impl BatchRequest {
         };
         (
             Self {
+                monitor: (!count_only).then(|| metrics.monitor.request(choices, cancelled.clone())),
                 params,
                 choices,
                 count_only,
@@ -87,11 +91,34 @@ impl BatchRequest {
 
     /// Returns false when the connection stopped receiving events.
     pub fn event(&self, index: usize, event: StreamEvent) -> bool {
+        match event {
+            StreamEvent::OutputTokens(tokens) => {
+                if let Some(monitor) = &self.monitor {
+                    monitor.output(tokens);
+                }
+                return !self.is_cancelled();
+            }
+            StreamEvent::PrefillTokens(tokens) => {
+                if let Some(monitor) = &self.monitor {
+                    monitor.prefill(tokens);
+                }
+                return !self.is_cancelled();
+            }
+            StreamEvent::Start { prompt_tokens, cached_tokens } => {
+                if let Some(monitor) = &self.monitor {
+                    monitor.prompt(index, prompt_tokens, cached_tokens);
+                }
+            }
+            _ => {}
+        }
         !self.is_cancelled() && self.sender.send(ServerChunk::Event(index, event)).is_ok()
     }
 
     pub fn finish(&self, index: usize, result: Result<GenerateStats, String>) -> bool {
         self.metrics.record(&result);
+        if let Some(monitor) = &self.monitor {
+            monitor.finish(index, &result);
+        }
         self.sender
             .send(ServerChunk::Finished(index, result))
             .is_ok()
@@ -105,6 +132,19 @@ impl BatchRequest {
 
     pub fn finish_count(&self, result: Result<usize, String>) {
         let _ = self.sender.send(ServerChunk::Count(result));
+    }
+
+    pub(crate) fn reject(&self) {
+        if let Some(monitor) = &self.monitor {
+            monitor.reject();
+        }
+    }
+
+    /// A disconnected lane has stopped. No response or Prometheus completion is due.
+    pub fn cancel_choice(&self, index: usize) {
+        if let Some(monitor) = &self.monitor {
+            monitor.cancel(index);
+        }
     }
 }
 
@@ -164,6 +204,7 @@ pub trait BatchInferenceBackend {
     }
     fn max_batch_size(&self) -> usize;
     fn worker_start(&mut self) {}
+    fn set_prefill_counter(&mut self, _counter: Arc<AtomicU64>) {}
     fn multimodal_rejection(&self) -> Option<&'static str> {
         None
     }
@@ -204,6 +245,10 @@ impl<B: InferenceBackend> BatchInferenceBackend for B {
 
     fn worker_start(&mut self) {
         InferenceBackend::worker_start(self);
+    }
+
+    fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
+        InferenceBackend::set_prefill_counter(self, counter);
     }
 
     fn multimodal_rejection(&self) -> Option<&'static str> {
@@ -350,6 +395,11 @@ pub(crate) fn run(
     while let Some(batch) = next_batch(&backend, &rx, &mut pending) {
         let Some((_model, jobs)) = batch else { continue };
         let _active = metrics.active(jobs.len());
+        for job in &jobs {
+            if let Some(monitor) = &job.monitor {
+                monitor.activate();
+            }
+        }
         // A panicking backend must not take the worker down with it: the unwind drops
         // the in-flight jobs (closing their channels, so each waiting connection answers
         // 500) and the loop keeps serving later requests.
@@ -563,6 +613,8 @@ mod tests {
             }
             assert_eq!(jobs.len(), 2);
             for job in &jobs {
+                job.event(0, StreamEvent::PrefillTokens(10));
+                job.event(0, StreamEvent::OutputTokens(3));
                 job.event(
                     0,
                     StreamEvent::Content(format!("first {}", job.params.prompt)),
@@ -607,7 +659,7 @@ mod tests {
                 release,
                 disconnected,
             },
-            7,
+            10,
         );
         let mut hold = http(addr, "POST", OPENAI, chat("hold"));
         assert!(headers(&mut hold).starts_with("HTTP/1.1 200"));
@@ -637,9 +689,25 @@ mod tests {
         assert_eq!(error["type"], "error");
         assert_eq!(error["error"]["type"], "rate_limit_error");
 
+        let snapshot = || {
+            let mut response = http(addr, "GET", crate::monitor::MONITOR_PATH, Value::Null);
+            assert!(headers(&mut response).starts_with("HTTP/1.1 200"));
+            serde_json::from_reader::<_, crate::monitor::MonitorSnapshot>(response).unwrap()
+        };
+        let waiting = snapshot();
+        assert_eq!(waiting.active_requests, 1);
+        assert_eq!(waiting.queued_requests, 2);
+        assert_eq!(waiting.output_tokens_total, 0);
+
         unblock.send(()).unwrap();
         assert!(frame(&mut cancel).contains("first cancel"));
         assert!(frame(&mut keep).contains("first keep"));
+        let live = snapshot();
+        assert_eq!(live.active_requests, 2);
+        assert_eq!(live.queued_requests, 0);
+        assert_eq!(live.output_tokens_total, 6);
+        assert_eq!(live.prefill_tokens_total, Some(20));
+        assert_eq!(live.recent_requests.len(), 3); // hold plus the two rejected requests
         let mut metrics = http(addr, "GET", "/metrics", Value::Null);
         assert!(headers(&mut metrics).starts_with("HTTP/1.1 200"));
         let mut report = String::new();
@@ -657,9 +725,29 @@ mod tests {
         report.clear();
         metrics.read_to_string(&mut report).unwrap();
         assert!(report.contains("bare_prefix_cached_tokens_total 4\n"));
+        let finished = snapshot();
+        assert_eq!(finished.active_requests, 0);
+        assert_eq!(finished.output_tokens_total, 6);
+        assert_eq!(finished.recent_requests[1].status, crate::monitor::RequestStatus::Cancelled);
     }
 
     struct Choices;
+
+    #[test]
+    fn telemetry_preserves_inference_error_when_response_teardown_cancels_other_choices() {
+        let metrics = Arc::new(ServerMetrics::new());
+        let (job, response) = BatchRequest::channel(GenerateParams::default(), 2, false, metrics.clone());
+        assert!(job.finish(0, Err("fixture inference error".into())));
+        drop(response);
+        assert!(job.is_cancelled());
+        drop(job);
+
+        let snapshot = metrics.monitor.snapshot("fixture");
+        assert_eq!(snapshot.queued_requests, 0);
+        assert_eq!(snapshot.recent_requests.len(), 1);
+        assert_eq!(snapshot.recent_requests[0].status, crate::monitor::RequestStatus::Error);
+    }
+
     impl InferenceBackend for Choices {
         fn model_id(&self) -> &str {
             "single"

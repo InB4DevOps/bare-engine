@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use bare_cuda::fp8_kernels::Fp8DenseKernels;
 use bare_cuda::kernels::InklingKernels;
@@ -579,6 +581,7 @@ impl QwenSnapshot {
 }
 
 pub struct Qwen3MoeEngine {
+    prefill_counter: Option<Arc<AtomicU64>>,
     stream: CudaStream,
     ik: InklingKernels,
     qk: QwenKernels,
@@ -832,6 +835,7 @@ impl Qwen3MoeEngine {
 
         let alloc_managed = |bytes: usize| DeviceBuffer::alloc_managed(bytes).map_err(|e| e.to_string());
         Ok(Self {
+            prefill_counter: None,
             tok_ids: alloc_managed(mb * 4)?,
             base_pos: alloc_managed(4)?,
             tile_pos: alloc_managed(MAX_PREFILL_B.div_ceil(ATTN_TILE) * 4)?,
@@ -1106,6 +1110,10 @@ impl Qwen3MoeEngine {
         Ok(())
     }
 
+    pub fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
+        self.prefill_counter = Some(counter);
+    }
+
     /// Prefills `tokens` after the current position; returns the greedy next token.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
         if tokens.is_empty() {
@@ -1119,6 +1127,9 @@ impl Qwen3MoeEngine {
             self.stream.synchronize().map_err(|e| e.to_string())?;
             self.pos += chunk.len();
             self.resident_tokens.extend_from_slice(chunk);
+            if let Some(counter) = &self.prefill_counter {
+                counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
         }
         Ok(unsafe { self.argmax_ids.as_host_slice::<i32>()[0] as u32 })
     }

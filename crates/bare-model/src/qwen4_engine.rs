@@ -1,6 +1,7 @@
 //! Qwen4 target engine and a GPU-GEMM reference backend.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bare_cuda::fp8_kernels::Fp8DenseKernels;
@@ -218,6 +219,7 @@ impl Logits {
 }
 
 pub struct Qwen4Engine {
+    prefill_counter: Option<Arc<AtomicU64>>,
     taps: DeviceBuffer,
     backend: Box<dyn Qwen4Backend>,
     config: Qwen4Config,
@@ -336,6 +338,7 @@ impl Qwen4Engine {
         backend.configure_taps(taps.as_device_ptr(), &tap_layers, tap_mode);
         let device = backend.device_resident();
         Ok(Self {
+            prefill_counter: None,
             taps,
             backend,
             config,
@@ -824,7 +827,7 @@ impl BareModelEngine for Qwen4Engine {
 
     fn decode_step(&mut self, token: u32) -> Result<u32, String> {
         if !self.device {
-            return self.prefill(&[token]);
+            return self.prefill_impl(&[token], &mut |_, _, _, _| Ok(()), false);
         }
         self.pending.clear();
         let step = self.run_device(&[token], Qwen4StepKind::Decode)?;
@@ -1008,6 +1011,25 @@ impl SpecTargetEngine for Qwen4Engine {
     }
 
     fn prefill_with_taps(&mut self, tokens: &[u32], sink: &mut TapSink<'_>) -> Result<u32, String> {
+        self.prefill_impl(tokens, sink, true)
+    }
+
+    fn decode_with_taps(&mut self, token: u32, sink: &mut TapSink<'_>) -> Result<u32, String> {
+        self.prefill_impl(&[token], sink, false)
+    }
+}
+
+impl Qwen4Engine {
+    pub fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
+        self.prefill_counter = Some(counter);
+    }
+
+    fn prefill_impl(
+        &mut self,
+        tokens: &[u32],
+        sink: &mut TapSink<'_>,
+        count_prefill: bool,
+    ) -> Result<u32, String> {
         if tokens.is_empty()
             || tokens.len() > self.max_seq_len - self.pos()
             || tokens
@@ -1047,13 +1069,14 @@ impl SpecTargetEngine for Qwen4Engine {
             }
             self.track_lora_commit();
             self.prefix.extend_from_slice(chunk);
+            if let Some(counter) = self.prefill_counter.as_ref().filter(|_| count_prefill) {
+                counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
             sink(self, base, self.taps_ptr(), chunk.len())?;
         }
         Ok(next)
     }
-}
 
-impl Qwen4Engine {
     // Traverse the matched branch with tentative chain verification. This is a
     // reference path for backends that don't implement a native tree kernel.
     fn verify_tree(
