@@ -111,9 +111,14 @@ pub trait BatchInferenceBackend {
         }]
     }
     /// See `InferenceBackend::resolve_requested_model`; the scheduler calls it for every job
-    /// and only batches jobs that resolve to the same ID.
+    /// and only batches jobs that resolve to the same ID unless `supports_heterogeneous_models`
+    /// returns `true`.
     fn resolve_requested_model(&self, requested: Option<&str>) -> Result<String, String> {
         crate::resolve_from_catalog(&self.listed_models(), self.model_id(), requested)
+    }
+    /// When `true`, `run_batch` accepts jobs resolved to different model/LoRA IDs in one batch.
+    fn supports_heterogeneous_models(&self) -> bool {
+        false
     }
     fn max_batch_size(&self) -> usize;
     fn worker_start(&mut self) {}

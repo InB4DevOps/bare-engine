@@ -497,6 +497,26 @@ impl Qwen4Engine {
         self.backend.graph_captures()
     }
 
+    /// Constructs `lanes` (`1..=8`) paged CUDA Qwen4 serving lanes sharing a single
+    /// resident `Qwen4Weights` allocation and a shared `Qwen4PagedKvPool`, with independent
+    /// per-lane `select_lora` indirection and optional `DFlash2` drafters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_paged_cuda_lanes(
+        _dir: &Path,
+        _device_ordinal: i32,
+        _lanes: usize,
+        _max_seq_len: usize,
+        _fp8_dense: bool,
+        _experts: ExpertMode,
+        _drafter_dir: Option<&Path>,
+        _shortlist: Option<&crate::DraftShortlist>,
+        _lora_specs: &[crate::lora::LoraAdapterSpec],
+        _lora_merge: bool,
+        _guard: &MemoryGuard,
+    ) -> Result<Vec<Box<dyn crate::qwen4_batch::Qwen4ServingLane>>, String> {
+        Err("Qwen4 paged CUDA multi-lane loader not yet wired".into())
+    }
+
     /// Adapter the committed prefix was computed with.
     pub fn resident_lora_fingerprint(&self) -> crate::lora::AdapterFingerprint {
         self.resident_lora_fp

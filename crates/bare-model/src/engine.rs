@@ -208,6 +208,9 @@ pub struct InklingEngine {
     /// Descriptor tables of a multi-lane forward being captured: (host base, device base,
     /// capacity, used) of a host-visible buffer owned by the captured graph.
     lane_desc: std::cell::Cell<(u64, u64, usize, usize)>,
+    /// Device `[rows] u32` per-row adapter-slot table (`0` = base, `1..=K` = adapter `idx + 1`)
+    /// bound during multi-lane `InklingBatchEngine` forward/graph capture (`0` = single-slot mode).
+    pub(crate) batch_lora_rows_ptr: std::cell::Cell<u64>,
     /// Parents of the last verified tree (empty after a chain commit).
     last_tree_parents: Vec<i32>,
     pub graph_capture_ms: f64,
@@ -584,6 +587,7 @@ impl InklingEngine {
             fused_graphs: [(0..9).map(|_| None).collect(), (0..9).map(|_| None).collect()],
             lanes: None,
             lane_desc: std::cell::Cell::new((0, 0, 0, 0)),
+            batch_lora_rows_ptr: std::cell::Cell::new(0),
             last_tree_parents: Vec::new(),
             graph_capture_ms: 0.0,
             k_caches,
@@ -984,6 +988,39 @@ impl InklingEngine {
 
     pub fn loaded_loras(&self) -> &[LoraAdapterInfo] {
         self.lora.as_ref().map_or(&[], |b| b.infos())
+    }
+
+    pub fn batch_lora_rows_device_ptr(&self) -> u64 {
+        self.batch_lora_rows_ptr.get()
+    }
+
+    /// Resolves an adapter name (`None` = unadapted base) to `(slot_row_index, fingerprint)`
+    /// where `0` = unadapted base and `1..=K` = loaded adapter `idx + 1` (`0` under `--lora-merge`
+    /// since the merged weights live in the base store).
+    pub fn lora_adapter_slot(&self, name: Option<&str>) -> Result<(u32, AdapterFingerprint), String> {
+        match self.lora.as_ref() {
+            None => match name {
+                None => Ok((0, BASE_ADAPTER_FP)),
+                Some(other) => Err(format!("model_not_found: LoRA adapter {other:?} is not loaded")),
+            },
+            Some(bank) if bank.is_merged() => {
+                let info = &bank.infos()[0];
+                match name {
+                    Some(req) if req == info.name => Ok((0, info.fingerprint)),
+                    None => Err("model_not_found: unadapted base model is unavailable after --lora-merge".into()),
+                    Some(other) => Err(format!("model_not_found: LoRA adapter {other:?} is not loaded")),
+                }
+            }
+            Some(bank) => match name {
+                None => Ok((0, BASE_ADAPTER_FP)),
+                Some(req) => bank
+                    .infos()
+                    .iter()
+                    .position(|i| i.name == req)
+                    .map(|idx| ((idx + 1) as u32, bank.infos()[idx].fingerprint))
+                    .ok_or_else(|| format!("model_not_found: LoRA adapter {req:?} is not loaded")),
+            },
+        }
     }
 
     /// CUDA graphs this engine captured so far (adapter switches add none).

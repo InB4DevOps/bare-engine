@@ -460,6 +460,15 @@ pub trait Qwen4ServingLane: BareModelEngine + Send {
         Ok(())
     }
     fn eos_ids(&self) -> &[u32];
+    fn select_lora(
+        &mut self,
+        name: Option<&str>,
+    ) -> Result<crate::lora::AdapterFingerprint, String> {
+        match name {
+            None => Ok(crate::lora::BASE_ADAPTER_FP),
+            Some(other) => Err(format!("model_not_found: LoRA adapter {other:?} is not loaded")),
+        }
+    }
     fn restore_turn(
         &mut self,
         _cache: &mut Qwen4PrefixCache,
@@ -649,6 +658,7 @@ pub struct Qwen4ServeRequest<'a> {
     pub sampling: SamplingParams,
     pub draft_steps: usize,
     pub suffix_lookup: bool,
+    pub requested_adapter: Option<&'a str>,
 }
 
 #[derive(Debug)]
@@ -1851,6 +1861,7 @@ mod tests {
             sampling: SamplingParams::default(),
             draft_steps: 0,
             suffix_lookup: true,
+            requested_adapter: None,
         };
         let script = |index| {
             let text = match index {

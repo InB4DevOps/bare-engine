@@ -143,6 +143,9 @@ pub struct LaneSeq {
     pub generated: Vec<u32>,
     pub max_new: usize,
     pub done: bool,
+    /// Per-lane LoRA slot (`0` = base, `1..=K` = loaded adapter `idx + 1`) & fingerprint.
+    pub lora_slot: u32,
+    pub lora_fp: crate::lora::AdapterFingerprint,
     pages: Vec<i32>,
     /// Temperature / top-p sampling with the lane's own RNG (None: greedy).
     sampler: Option<(SamplingParams, Rng)>,
@@ -328,6 +331,20 @@ impl InklingBatchEngine {
         max_new: usize,
         sampling: SamplingParams,
     ) -> Result<usize, String> {
+        self.admit_sampled_with_lora(engine, prompt, max_new, sampling, None)
+    }
+
+    /// `admit_sampled` bound to a specific loaded LoRA adapter (`None` = unadapted base).
+    pub fn admit_sampled_with_lora(
+        &mut self,
+        engine: &mut InklingEngine,
+        prompt: &[u32],
+        max_new: usize,
+        sampling: SamplingParams,
+        lora_name: Option<&str>,
+    ) -> Result<usize, String> {
+        let (lora_slot, lora_fp) = engine.lora_adapter_slot(lora_name)?;
+        let _ = engine.select_lora(lora_name)?;
         let slot = self.lanes.iter().position(|l| l.is_none()).ok_or("no free lane")?;
         if prompt.is_empty() || max_new == 0 {
             return Err(String::from("admit: empty prompt or max_new == 0"));
@@ -373,7 +390,7 @@ impl InklingBatchEngine {
         st.synchronize().map_err(|e| e.to_string())?;
         engine.reset_caches()?;
         let done = first == self.eos || max_new <= 1;
-        self.lanes[slot] = Some(LaneSeq { pos, prompt_len: prompt.len(), generated: vec![first], max_new, done, pages, sampler });
+        self.lanes[slot] = Some(LaneSeq { pos, prompt_len: prompt.len(), generated: vec![first], max_new, done, lora_slot, lora_fp, pages, sampler });
         Ok(slot)
     }
 
