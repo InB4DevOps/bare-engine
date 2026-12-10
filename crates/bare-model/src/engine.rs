@@ -791,9 +791,22 @@ impl InklingEngine {
             }
             for (alias, name) in [
                 ("self_attn.q_proj", "attn.wq_du"),
+                ("self_attn.q_proj.linear", "attn.wq_du"),
                 ("self_attn.k_proj", "attn.wk_dv"),
+                ("self_attn.k_proj.linear", "attn.wk_dv"),
                 ("self_attn.v_proj", "attn.wv_dv"),
+                ("self_attn.v_proj.linear", "attn.wv_dv"),
                 ("self_attn.o_proj", "attn.wo_ud"),
+                ("self_attn.o_proj.linear", "attn.wo_ud"),
+                ("self_attn.o_proj.gate_proj", "attn.gate_attn"),
+                ("self_attn.gate_proj", "attn.gate_attn"),
+                ("self_attn.relative_position_bias", "attn.wr_du"),
+                ("self_attn.relative_position_bias.linear", "attn.wr_du"),
+                ("self_attn.r_proj", "attn.wr_du"),
+                ("self_attn.r_proj.linear", "attn.wr_du"),
+                ("self_attn.sink_proj", "attn.attn_sink_proj"),
+                ("self_attn.k_proj.sconv.weight_proj", "attn.k_sconv.weight_proj"),
+                ("self_attn.v_proj.sconv.weight_proj", "attn.v_sconv.weight_proj"),
                 ("mlp.router", "mlp.gate"),
             ] {
                 reg.alias(&format!("{pre}.{alias}"), &format!("{pre}.{name}"));
