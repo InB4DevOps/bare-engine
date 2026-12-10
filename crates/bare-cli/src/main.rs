@@ -386,6 +386,11 @@ fn download_hf_file(spec: &str, dir: &Path, fname: &str) -> Result<(), String> {
     let mut cmd = Command::new("curl");
     cmd.arg("-fL")
         .arg("--progress-bar")
+        .arg("--retry")
+        .arg("5")
+        .arg("--retry-all-errors")
+        .arg("--retry-delay")
+        .arg("2")
         .arg("-C")
         .arg("-")
         .arg("-o")

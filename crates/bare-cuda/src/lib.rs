@@ -254,6 +254,17 @@ impl CudaStream {
         Ok(Self { stream })
     }
 
+    /// Creates a non-blocking stream (`CU_STREAM_NON_BLOCKING`) so concurrent worker lanes
+    /// never implicitly synchronize with legacy default-stream operations on sibling threads.
+    pub fn new_non_blocking() -> Result<Self, CudaError> {
+        let mut stream: CUstream = ptr::null_mut();
+        check(
+            unsafe { cuStreamCreate(&mut stream, CU_STREAM_NON_BLOCKING) },
+            "cuStreamCreate(NON_BLOCKING)",
+        )?;
+        Ok(Self { stream })
+    }
+
     pub fn synchronize(&self) -> Result<(), CudaError> {
         check(
             unsafe { cuStreamSynchronize(self.stream) },
@@ -530,6 +541,22 @@ pub fn copy_from_device_sync(dst: &mut [u8], src: u64) -> Result<(), CudaError> 
         unsafe { cuMemcpyDtoH_v2(dst.as_mut_ptr() as *mut c_void, src, dst.len()) },
         "cuMemcpyDtoH_v2",
     )
+}
+
+/// Stream-ordered device->host copy followed by `stream.synchronize()` (avoids legacy stream 0).
+pub fn copy_from_device_on_stream(
+    dst: &mut [u8],
+    src: u64,
+    stream: &CudaStream,
+) -> Result<(), CudaError> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    check(
+        unsafe { cuMemcpyDtoHAsync_v2(dst.as_mut_ptr() as *mut c_void, src, dst.len(), stream.raw()) },
+        "cuMemcpyDtoHAsync_v2",
+    )?;
+    stream.synchronize()
 }
 
 pub struct DeviceBuffer {

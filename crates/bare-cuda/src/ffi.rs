@@ -30,6 +30,7 @@ pub const CU_MEM_ADVISE_SET_PREFERRED_LOCATION: c_int = 3;
 pub const CU_MEM_ADVISE_SET_ACCESSED_BY: c_int = 2;
 pub const CU_MEMHOSTREGISTER_READ_ONLY: c_uint = 0x08;
 pub const CU_STREAM_DEFAULT: c_uint = 0;
+pub const CU_STREAM_NON_BLOCKING: c_uint = 1;
 pub const CU_EVENT_DEFAULT: c_uint = 0;
 pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
 

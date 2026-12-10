@@ -198,18 +198,20 @@ impl Logits {
             rows,
         }
     }
-    fn get(&self, vocab: usize) -> &[f32] {
+    fn get(&self, vocab: usize, ctx: &CudaContext, stream: &CudaStream) -> &[f32] {
         self.host.get_or_init(|| {
             if self.dev == 0 || self.rows == 0 {
                 return Vec::new();
             }
+            let _ = ctx.set_current();
             let len = self.rows * vocab;
             let mut out = vec![0.0f32; len];
             // SAFETY: `out` is contiguous `f32` storage of `len * 4` bytes on little-endian targets.
             let raw = unsafe {
                 std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), len * 4)
             };
-            bare_cuda::copy_from_device_sync(raw, self.dev).expect("Qwen4 logits download");
+            bare_cuda::copy_from_device_on_stream(raw, self.dev, stream)
+                .expect("Qwen4 logits download");
             out
         })
     }
@@ -663,18 +665,15 @@ impl Qwen4Engine {
                 None => None,
             };
             let mut spec = Qwen4SpecLane::new(engine, drafter, shortlist)?;
-            let accept = match (&mut spec.drafter, &drafter_cfg) {
+            let (accept, verify) = match (&mut spec.drafter, &drafter_cfg) {
                 (Some(d), Some(c)) => {
                     let max_k = c.block_size.saturating_sub(1).max(1);
                     d.prewarm_draft_graphs(&spec.engine, 1..=max_k)?;
-                    (1..=max_k + 1).map(|m| (m, false)).collect()
+                    let accept = (1..=max_k + 1).map(|m| (m, false)).collect();
+                    let verify = (1..=max_k + 1).collect();
+                    (accept, verify)
                 }
-                _ => Vec::new(),
-            };
-            let verify = if accept.is_empty() {
-                vec![1]
-            } else {
-                Vec::new()
+                _ => (Vec::new(), vec![1]),
             };
             // target graphs read the lane's state: captured once it is bound
             spec.engine.paged_prewarm = Some((accept, verify));
@@ -708,10 +707,12 @@ impl Qwen4Engine {
     /// prefill row only with [`Self::set_full_prefill_logits`]).
     pub fn logits_rows(&self) -> &[f32] {
         let v = self.config.vocab_size;
+        let ctx = self.backend.ctx();
+        let stream = self.backend.stream();
         if !self.pending.is_empty() || self.rows_committed {
-            self.rows.get(v)
+            self.rows.get(v, ctx, stream)
         } else {
-            self.committed.get(v)
+            self.committed.get(v, ctx, stream)
         }
     }
 
@@ -837,11 +838,13 @@ impl BareModelEngine for Qwen4Engine {
 
     fn logits(&self) -> &[f32] {
         let v = self.config.vocab_size;
+        let ctx = self.backend.ctx();
+        let stream = self.backend.stream();
         if self.pending.is_empty() {
-            let rows = self.committed.get(v);
+            let rows = self.committed.get(v, ctx, stream);
             &rows[rows.len().saturating_sub(v)..]
         } else {
-            self.rows.get(v)
+            self.rows.get(v, ctx, stream)
         }
     }
 }
@@ -934,7 +937,7 @@ impl SpecTargetEngine for Qwen4Engine {
                 self.committed_from_device();
             } else {
                 let width = self.config.vocab_size;
-                let rows = self.rows.get(width);
+                let rows = self.rows.get(width, self.backend.ctx(), self.backend.stream());
                 self.committed = Logits::host(rows[(count - 1) * width..count * width].to_vec());
             }
             self.track_lora_commit();
@@ -2629,27 +2632,33 @@ impl BareModelEngine for CudaPagedQwen4Lane {
         self.lane.pos()
     }
     fn reset_caches(&mut self) -> Result<(), String> {
+        self._ctx.set_current().map_err(cuda_err)?;
         self.lane.reset_caches()
     }
     fn prefix_reuse_len(&self, prompt: &[u32]) -> usize {
         self.lane.prefix_reuse_len(prompt)
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
+        self._ctx.set_current().map_err(cuda_err)?;
         self.lane.prefill(tokens)
     }
     fn decode_step(&mut self, token: u32) -> Result<u32, String> {
+        self._ctx.set_current().map_err(cuda_err)?;
         self.lane.decode_step(token)
     }
     fn logits(&self) -> &[f32] {
+        let _ = self._ctx.set_current();
         self.lane.logits()
     }
 }
 
 impl crate::qwen4_batch::Qwen4ServingLane for CudaPagedQwen4Lane {
     fn start(&mut self) -> Result<(), String> {
+        self._ctx.set_current().map_err(cuda_err)?;
         self.lane.start()
     }
     fn release(&mut self) -> Result<(), String> {
+        self._ctx.set_current().map_err(cuda_err)?;
         self.lane.release()
     }
     fn eos_ids(&self) -> &[u32] {
@@ -2659,6 +2668,7 @@ impl crate::qwen4_batch::Qwen4ServingLane for CudaPagedQwen4Lane {
         &mut self,
         name: Option<&str>,
     ) -> Result<crate::lora::AdapterFingerprint, String> {
+        self._ctx.set_current().map_err(cuda_err)?;
         self.lora.request(name)
     }
     fn restore_turn(
@@ -2666,6 +2676,7 @@ impl crate::qwen4_batch::Qwen4ServingLane for CudaPagedQwen4Lane {
         cache: &mut crate::qwen4_cache::Qwen4PrefixCache,
         prompt: &[u32],
     ) -> Result<Option<crate::qwen4_batch::CacheReuse>, String> {
+        self._ctx.set_current().map_err(cuda_err)?;
         self.lane.restore_turn(cache, prompt)
     }
     fn store_turn(
@@ -2673,6 +2684,7 @@ impl crate::qwen4_batch::Qwen4ServingLane for CudaPagedQwen4Lane {
         cache: &mut crate::qwen4_cache::Qwen4PrefixCache,
         tokens: &[u32],
     ) -> Result<bool, String> {
+        self._ctx.set_current().map_err(cuda_err)?;
         self.lane.store_turn(cache, tokens)
     }
     fn supports_suffix_lookup(&self) -> bool {
@@ -2688,12 +2700,15 @@ impl crate::qwen4_batch::Qwen4ServingLane for CudaPagedQwen4Lane {
         sampling: &crate::sampling::SamplingParams,
         rng: &mut crate::sampling::Rng,
     ) -> Result<crate::qwen4_batch::ServingDraft, String> {
+        self._ctx.set_current().map_err(cuda_err)?;
         self.lane.draft(anchor, count, sampling, rng)
     }
     fn verify(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self._ctx.set_current().map_err(cuda_err)?;
         self.lane.verify(tokens)
     }
     fn commit(&mut self, count: usize) -> Result<(), String> {
+        self._ctx.set_current().map_err(cuda_err)?;
         self.lane.commit(count)
     }
 }

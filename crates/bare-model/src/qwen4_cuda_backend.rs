@@ -406,7 +406,12 @@ impl CudaQwen4Backend {
             return Err(format!("Qwen4 max_seq_len {max_seq_len} out of range"));
         }
         let k = Qwen4Kernels::load().map_err(e)?;
-        let stream = CudaStream::new().map_err(e)?;
+        let stream = if external_state {
+            CudaStream::new_non_blocking()
+        } else {
+            CudaStream::new()
+        }
+        .map_err(e)?;
         let ik = InklingKernels::load().map_err(e)?;
         let fk = if w.fp8_dense {
             Some(Fp8DenseKernels::load().map_err(e)?)
