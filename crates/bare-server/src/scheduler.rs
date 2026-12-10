@@ -1,5 +1,6 @@
 //! Connection-independent inference scheduling.
 
+use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +25,9 @@ pub struct BatchRequest {
     pub choices: usize,
     pub count_only: bool,
     pub wire: Option<WireChat>,
+    /// Canonical model / adapter ID from `resolve_requested_model`, set by the scheduler
+    /// before `run_batch`; every job in one batch shares it.
+    pub resolved_model: Option<String>,
     sender: mpsc::Sender<ServerChunk>,
     metrics: Arc<ServerMetrics>,
     cancelled: Arc<AtomicBool>,
@@ -48,6 +52,7 @@ impl BatchRequest {
                 choices,
                 count_only,
                 wire: None,
+                resolved_model: None,
                 sender,
                 metrics,
                 cancelled,
@@ -105,12 +110,10 @@ pub trait BatchInferenceBackend {
             parent: None,
         }]
     }
+    /// See `InferenceBackend::resolve_requested_model`; the scheduler calls it for every job
+    /// and only batches jobs that resolve to the same ID.
     fn resolve_requested_model(&self, requested: Option<&str>) -> Result<String, String> {
-        Ok(requested
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.model_id())
-            .to_owned())
+        crate::resolve_from_catalog(&self.listed_models(), self.model_id(), requested)
     }
     fn max_batch_size(&self) -> usize;
     fn worker_start(&mut self) {}
@@ -188,6 +191,99 @@ impl<B: InferenceBackend> BatchInferenceBackend for B {
     }
 }
 
+/// Resolves a job's requested model with the backend. Unknown models fail the job with
+/// the backend's `model_not_found:` error (HTTP 404 on the connection) and yield `None`.
+fn admit(backend: &impl BatchInferenceBackend, mut job: BatchRequest) -> Option<(String, BatchRequest)> {
+    if job.is_cancelled() {
+        return None;
+    }
+    match backend.resolve_requested_model(job.params.requested_model.as_deref()) {
+        Ok(model) => {
+            job.resolved_model = Some(model.clone());
+            Some((model, job))
+        }
+        Err(e) => {
+            if job.count_only {
+                job.finish_count(Err(e));
+            } else {
+                job.finish(0, Err(e));
+            }
+            None
+        }
+    }
+}
+
+/// Jobs taken off the channel that resolved to a different model than the batch being
+/// formed. They keep their arrival order and are served before newer channel jobs.
+struct Pending {
+    jobs: VecDeque<(String, BatchRequest)>,
+}
+
+impl Pending {
+    /// Moves queued jobs for `model` into `batch` (up to `capacity`), dropping cancelled ones.
+    fn take_matching(&mut self, model: &str, batch: &mut Vec<BatchRequest>, capacity: usize) {
+        let mut i = 0;
+        while batch.len() < capacity && i < self.jobs.len() {
+            if self.jobs[i].1.is_cancelled() {
+                self.jobs.remove(i);
+            } else if self.jobs[i].0 == model {
+                batch.push(self.jobs.remove(i).unwrap().1);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Selects the next batch: the head-of-line job (oldest deferred job, else the next one
+/// on the channel) plus up to `capacity - 1` later jobs that resolved to the same model /
+/// adapter, so a multi-lane step never mixes adapters. Mismatched jobs are deferred.
+fn next_batch(
+    backend: &impl BatchInferenceBackend,
+    rx: &mpsc::Receiver<BatchRequest>,
+    pending: &mut Pending,
+) -> Option<Option<(String, Vec<BatchRequest>)>> {
+    let head = match pending.jobs.pop_front() {
+        Some(head) => Some(head),
+        None => admit(backend, rx.recv().ok()?),
+    };
+    let Some((model, head)) = head.filter(|(_, job)| !job.is_cancelled()) else {
+        return Some(None);
+    };
+    let capacity = backend.max_batch_size().max(1);
+    let mut jobs = Vec::with_capacity(capacity);
+    jobs.push(head);
+    pending.take_matching(&model, &mut jobs, capacity);
+    // Bound how many mismatched jobs are pulled off the channel ahead of their turn, so
+    // the channel's `max_queue` back-pressure still applies.
+    let offer = |next: BatchRequest, jobs: &mut Vec<BatchRequest>, pending: &mut Pending| {
+        if let Some((m, job)) = admit(backend, next) {
+            if m == model {
+                jobs.push(job);
+            } else {
+                pending.jobs.push_back((m, job));
+            }
+        }
+    };
+    if capacity > 1 {
+        let deadline = std::time::Instant::now() + Duration::from_millis(2);
+        while jobs.len() < capacity && pending.jobs.len() < capacity {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            match rx.recv_timeout(rem) {
+                Ok(next) => offer(next, &mut jobs, pending),
+                Err(_) => break,
+            }
+        }
+        while jobs.len() < capacity && pending.jobs.len() < capacity {
+            let Ok(next) = rx.try_recv() else { break };
+            offer(next, &mut jobs, pending);
+        }
+    }
+    Some(Some((model, jobs)))
+}
+
 pub(crate) fn run(
     mut backend: impl BatchInferenceBackend,
     rx: mpsc::Receiver<BatchRequest>,
@@ -195,37 +291,9 @@ pub(crate) fn run(
 ) {
     let _ = crate::affinity::pin_current_thread_to_p_cores();
     backend.worker_start();
-    while let Ok(first) = rx.recv() {
-        let capacity = backend.max_batch_size().max(1);
-        let mut jobs = Vec::with_capacity(capacity);
-        if !first.is_cancelled() {
-            jobs.push(first);
-        }
-        if capacity > 1 {
-            let deadline = std::time::Instant::now() + Duration::from_millis(2);
-            while jobs.len() < capacity {
-                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
-                    break;
-                };
-                match rx.recv_timeout(rem) {
-                    Ok(next) => {
-                        if !next.is_cancelled() {
-                            jobs.push(next);
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-        while jobs.len() < capacity {
-            let Ok(next) = rx.try_recv() else { break };
-            if !next.is_cancelled() {
-                jobs.push(next);
-            }
-        }
-        if jobs.is_empty() {
-            continue;
-        }
+    let mut pending = Pending { jobs: VecDeque::new() };
+    while let Some(batch) = next_batch(&backend, &rx, &mut pending) {
+        let Some((_model, jobs)) = batch else { continue };
         let _active = metrics.active(jobs.len());
         // A panicking backend must not take the worker down with it: the unwind drops
         // the in-flight jobs (closing their channels, so each waiting connection answers
@@ -904,5 +972,106 @@ mod tests {
             assert!(frame(&mut client).contains("[DONE]"));
         }
         server.join().unwrap();
+    }
+    type BatchLog = Arc<std::sync::Mutex<Vec<Vec<(String, String)>>>>;
+
+    /// Records each batch as `(resolved model, prompt)` pairs; a `hold` prompt blocks the
+    /// worker so later requests queue up behind it.
+    struct AffinityBackend {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+        batches: BatchLog,
+    }
+
+    impl BatchInferenceBackend for AffinityBackend {
+        fn model_id(&self) -> &str {
+            "base-model"
+        }
+        fn listed_models(&self) -> Vec<crate::ServedModelInfo> {
+            ["base-model", "coder", "writer"]
+                .iter()
+                .map(|id| crate::ServedModelInfo { id: (*id).into(), root: None, parent: None })
+                .collect()
+        }
+        fn max_batch_size(&self) -> usize {
+            4
+        }
+        fn run_batch(&mut self, jobs: Vec<BatchRequest>) {
+            let batch: Vec<(String, String)> = jobs
+                .iter()
+                .map(|j| (j.resolved_model.clone().unwrap(), j.params.prompt.clone()))
+                .collect();
+            self.batches.lock().unwrap().push(batch);
+            if jobs[0].params.prompt == "hold" {
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            for job in &jobs {
+                job.event(0, StreamEvent::Content(format!("done {}", job.params.prompt)));
+                job.finish(0, Ok(GenerateStats::default()));
+            }
+        }
+    }
+
+    #[test]
+    fn batches_only_group_jobs_resolved_to_the_same_model() {
+        let (entered, started) = mpsc::channel();
+        let (unblock, release) = mpsc::channel();
+        let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = AffinityBackend { entered, release, batches: batches.clone() };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            serve_connections(
+                listener.incoming().take(7),
+                backend,
+                ServeConfig { max_queue: 8, ..Default::default() },
+            )
+            .unwrap();
+        });
+        let request = |prompt: &str, model: Option<&str>| {
+            let mut body = chat(prompt);
+            if let Some(m) = model {
+                body["model"] = json!(m);
+            }
+            let mut r = http(addr, "POST", OPENAI, body);
+            // SSE headers are written once the job is queued, so arrival order is fixed.
+            assert!(headers(&mut r).starts_with("HTTP/1.1 200"));
+            r
+        };
+        let hold = request("hold", None);
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        let queued = [
+            request("c1", Some("coder")),
+            request("w1", Some("writer")),
+            request("c2", Some("coder")),
+            request("b1", None),
+            request("w2", Some("writer")),
+        ];
+        // An unknown model fails up front and never occupies a lane.
+        let mut ghost = http(addr, "POST", OPENAI, {
+            let mut b = chat("g");
+            b["model"] = json!("ghost");
+            b
+        });
+        assert!(headers(&mut ghost).starts_with("HTTP/1.1 404"));
+        unblock.send(()).unwrap();
+        for mut r in std::iter::once(hold).chain(queued) {
+            let mut rest = String::new();
+            r.read_to_string(&mut rest).unwrap();
+            assert!(rest.contains("done ") && rest.ends_with("data: [DONE]\n\n"), "{rest}");
+        }
+        let pair = |m: &str, p: &str| (m.to_owned(), p.to_owned());
+        assert_eq!(
+            *batches.lock().unwrap(),
+            vec![
+                vec![pair("base-model", "hold")],
+                // Head of line (c1) keeps its turn and takes the later c2 with it.
+                vec![pair("coder", "c1"), pair("coder", "c2")],
+                // w1 arrived before b1, so it leads the next batch.
+                vec![pair("writer", "w1"), pair("writer", "w2")],
+                vec![pair("base-model", "b1")],
+            ]
+        );
     }
 }

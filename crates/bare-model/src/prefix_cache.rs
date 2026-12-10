@@ -5,6 +5,13 @@
 //! newest on ties). Switching exchanges buffer contents between the live state and a
 //! snapshot, so captured CUDA graphs keep pointing at valid live buffers and no temporary
 //! copy is needed: the previous live conversation simply becomes the stored one.
+//!
+//! LoRA adapters: every conversation (live state, stored slot, prompt checkpoint, SSD
+//! entry) is tagged with the fingerprint of the adapter it was computed under, and only
+//! the active adapter's conversations are reused. When the active adapter changes, the
+//! live state is evicted under its own (old) adapter's fingerprint by the next `prepare`.
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bare_cuda::ffi::memory::RegisteredStagingBuffer;
 use bare_runtime::mem_guard::MemoryGuard;
@@ -15,6 +22,7 @@ pub mod ssd_cache;
 use crate::dflash2::{SpecDrafter, SpecSnapshot};
 use ssd_cache::{SsdCacheConfig, SsdPrefixTier, SsdStateSource};
 use crate::engine::{EngineSnapshot, InklingEngine};
+use crate::lora::{AdapterFingerprint, BASE_ADAPTER_FP};
 use crate::qwen3_moe::{Qwen3MoeEngine, QwenSnapshot};
 
 /// The state operations the LRU policy needs; implemented for the real engines and by a
@@ -40,6 +48,11 @@ pub trait PrefixStore {
     /// Best effort: returns whether it was stored.
     fn spill_live(&mut self) -> bool {
         false
+    }
+    /// Like `spill_live`, tagging the SSD entry with `adapter` (the LoRA adapter the live
+    /// state was computed under). Stores without adapter support ignore the tag.
+    fn spill_live_as(&mut self, _adapter: AdapterFingerprint) -> bool {
+        self.spill_live()
     }
     /// Prompt tokens the best SSD-tier entry could skip.
     fn ssd_reuse(&self, _prompt: &[u32], _has_visual: bool) -> usize {
@@ -183,18 +196,154 @@ impl PrefixLru {
     }
 }
 
+/// An adapter fingerprint that can be updated through `&self` (for `restore_prompt`)
+/// while keeping the caches `Send + Sync`.
+#[derive(Debug)]
+struct AdapterCell([AtomicU64; 2]);
+
+impl AdapterCell {
+    fn new(fp: AdapterFingerprint) -> Self {
+        let cell = Self([AtomicU64::new(0), AtomicU64::new(0)]);
+        cell.set(fp);
+        cell
+    }
+
+    fn get(&self) -> AdapterFingerprint {
+        let mut fp = [0u8; 16];
+        fp[..8].copy_from_slice(&self.0[0].load(Ordering::Relaxed).to_le_bytes());
+        fp[8..].copy_from_slice(&self.0[1].load(Ordering::Relaxed).to_le_bytes());
+        fp
+    }
+
+    fn set(&self, fp: AdapterFingerprint) {
+        self.0[0].store(u64::from_le_bytes(fp[..8].try_into().unwrap()), Ordering::Relaxed);
+        self.0[1].store(u64::from_le_bytes(fp[8..].try_into().unwrap()), Ordering::Relaxed);
+    }
+
+    fn replace(&self, fp: AdapterFingerprint) -> AdapterFingerprint {
+        let old = self.get();
+        self.set(fp);
+        old
+    }
+}
+
+/// Scopes a `PrefixStore` to one LoRA adapter. Every conversation (live, stored slot,
+/// prompt checkpoint) carries the fingerprint of the adapter it was computed under; only
+/// those of the `active` adapter can be reused. Tags travel with the state on swaps, and
+/// a conversation leaving for the SSD tier is written under its own tag, so switching
+/// adapters evicts the old adapter's live state under the old adapter's fingerprint.
+/// The store's SSD lookups must already be scoped to `active`.
+struct AdapterScopedStore<'s> {
+    inner: &'s mut dyn PrefixStore,
+    active: AdapterFingerprint,
+    live: &'s AdapterCell,
+    slots: &'s mut [AdapterFingerprint],
+    checkpoint: Option<AdapterFingerprint>,
+}
+
+impl PrefixStore for AdapterScopedStore<'_> {
+    fn live_reuse(&self, prompt: &[u32], has_visual: bool) -> usize {
+        if self.live.get() == self.active {
+            self.inner.live_reuse(prompt, has_visual)
+        } else {
+            0
+        }
+    }
+
+    fn live_nonempty(&self) -> bool {
+        self.inner.live_nonempty()
+    }
+
+    fn slot_reuse(&self, i: usize, prompt: &[u32], has_visual: bool) -> usize {
+        if self.slots[i] == self.active {
+            self.inner.slot_reuse(i, prompt, has_visual)
+        } else {
+            0
+        }
+    }
+
+    fn swap(&mut self, i: usize) -> Result<(), String> {
+        self.inner.swap(i)?;
+        let live = self.live.replace(self.slots[i]);
+        self.slots[i] = live;
+        Ok(())
+    }
+
+    fn reset_live(&mut self) -> Result<(), String> {
+        self.inner.reset_live()?;
+        self.live.set(self.active);
+        Ok(())
+    }
+
+    fn checkpoint_reuse(&self, prompt: &[u32], has_visual: bool) -> usize {
+        if self.checkpoint == Some(self.active) {
+            self.inner.checkpoint_reuse(prompt, has_visual)
+        } else {
+            0
+        }
+    }
+
+    fn restore_checkpoint(&mut self) -> Result<(), String> {
+        self.inner.restore_checkpoint()?;
+        self.live.set(self.active);
+        Ok(())
+    }
+
+    fn spill_live(&mut self) -> bool {
+        self.inner.spill_live_as(self.live.get())
+    }
+
+    fn spill_live_as(&mut self, adapter: AdapterFingerprint) -> bool {
+        self.inner.spill_live_as(adapter)
+    }
+
+    fn ssd_reuse(&self, prompt: &[u32], has_visual: bool) -> usize {
+        self.inner.ssd_reuse(prompt, has_visual)
+    }
+
+    fn ssd_restore(&mut self, prompt: &[u32], has_visual: bool) -> Result<usize, String> {
+        let reuse = self.inner.ssd_restore(prompt, has_visual)?;
+        if reuse > 0 {
+            self.live.set(self.active);
+        }
+        Ok(reuse)
+    }
+}
+
+/// Runs `lru.prepare` with `store` scoped to `active`, keeping the live / slot adapter
+/// tags in step with the swaps it performs. Afterwards the live state belongs to `active`.
+#[allow(clippy::too_many_arguments)]
+fn prepare_scoped(
+    lru: &mut PrefixLru,
+    store: &mut dyn PrefixStore,
+    active: AdapterFingerprint,
+    live: &AdapterCell,
+    slots: &mut [AdapterFingerprint],
+    checkpoint: Option<AdapterFingerprint>,
+    prompt: &[u32],
+    has_visual: bool,
+) -> Result<PrefixPick, String> {
+    let mut scoped = AdapterScopedStore { inner: store, active, live, slots, checkpoint };
+    let pick = lru.prepare(&mut scoped, prompt, has_visual)?;
+    debug_assert!(pick.reuse == 0 || live.get() == active);
+    live.set(active);
+    Ok(pick)
+}
+
 /// One request's reusable prompt state, stored in registered host memory. A
 /// single retained buffer bounds the memory cost independently of LRU slots.
 struct PromptCheckpoint {
     buffer: RegisteredStagingBuffer,
     tokens: Vec<u32>,
     visual: bool,
+    /// LoRA adapter the checkpointed state was computed under.
+    adapter_fp: AdapterFingerprint,
 }
 
 impl PromptCheckpoint {
-    fn save(slot: &mut Option<Self>, src: &dyn SsdStateSource) -> Result<(), String> {
+    fn save(slot: &mut Option<Self>, src: &dyn SsdStateSource, adapter_fp: AdapterFingerprint) -> Result<(), String> {
         let Some((_, tokens)) = src.ssd_live() else { return Ok(()) };
-        Self::save_state(slot, src, tokens, false)
+        Self::save_state(slot, src, tokens, false, adapter_fp)
     }
 
     fn save_state(
@@ -202,6 +351,7 @@ impl PromptCheckpoint {
         src: &dyn SsdStateSource,
         tokens: Vec<u32>,
         visual: bool,
+        adapter_fp: AdapterFingerprint,
     ) -> Result<(), String> {
         let bytes = src.ssd_payload_bytes(tokens.len());
         let existing = slot.take();
@@ -210,7 +360,7 @@ impl PromptCheckpoint {
             _ => RegisteredStagingBuffer::new(bytes).map_err(|e| e.to_string())?,
         };
         src.ssd_gather(buffer.device_ptr())?;
-        *slot = Some(Self { buffer, tokens, visual });
+        *slot = Some(Self { buffer, tokens, visual, adapter_fp });
         Ok(())
     }
 
@@ -239,19 +389,19 @@ fn record_ssd_limit(config: &SsdCacheConfig) {
     }
 }
 
-fn on_disk(tier: &SsdPrefixTier, tokens: &[u32]) -> bool {
+fn on_disk(tier: &SsdPrefixTier, adapter: AdapterFingerprint, tokens: &[u32]) -> bool {
     // Disk lookup requires a strict extension. No stored history can extend
     // this probe, so a match of exactly this length proves the entry exists.
     let mut probe = tokens.to_vec();
     probe.push(u32::MAX);
-    tier.best_reuse(&probe, false) == tokens.len()
+    tier.best_reuse_for_adapter(adapter, &probe, false) == tokens.len()
 }
 
-fn checkpoint_to_disk(tier: Option<&mut SsdPrefixTier>, src: &dyn SsdStateSource) -> bool {
+fn checkpoint_to_disk(tier: Option<&mut SsdPrefixTier>, src: &dyn SsdStateSource, adapter: AdapterFingerprint) -> bool {
     let Some(tier) = tier else { return false };
     let Some((_, tokens)) = src.ssd_live() else { return false };
-    if on_disk(tier, &tokens) { return false; }
-    match tier.spill(src) {
+    if on_disk(tier, adapter, &tokens) { return false; }
+    match tier.spill_for_adapter(src, adapter) {
         Ok(stored) => stored,
         Err(e) => {
             eprintln!("[prefix-cache] SSD checkpoint failed: {e}");
@@ -263,6 +413,8 @@ fn checkpoint_to_disk(tier: Option<&mut SsdPrefixTier>, src: &dyn SsdStateSource
 struct Slot {
     eng: EngineSnapshot,
     ds: Option<SpecSnapshot>,
+    /// LoRA adapter the stored conversation was computed under.
+    adapter_fp: AdapterFingerprint,
 }
 
 /// GPU-backed prefix cache for an `InklingEngine` (+ optional drafter context KV), with
@@ -273,6 +425,11 @@ pub struct PrefixCache {
     drafter_ssd_geom: Option<String>,
     ssd: Option<SsdPrefixTier>,
     checkpoint: Option<PromptCheckpoint>,
+    active_adapter_fp: AdapterFingerprint,
+    active_adapter_tag: Option<String>,
+    /// Adapter the live engine state was computed under (may lag `active_adapter_fp`
+    /// until the next `prepare`, which evicts it under this fingerprint).
+    live_adapter_fp: AdapterCell,
 }
 
 fn combined_inkling_fingerprint(engine: &InklingEngine, drafter_geom: Option<&str>) -> ssd_cache::SsdFingerprint {
@@ -409,10 +566,19 @@ impl PrefixCache {
                 Some(d) => Some(d.alloc_ctx_snapshot(engine, guard)?),
                 None => None,
             };
-            slots.push(Slot { eng, ds });
+            slots.push(Slot { eng, ds, adapter_fp: BASE_ADAPTER_FP });
         }
         let drafter_ssd_geom = dspark.map(|d| d.ssd_ctx_geom());
-        let mut cache = Self { lru, slots, drafter_ssd_geom, ssd: None, checkpoint: None };
+        let mut cache = Self {
+            lru,
+            slots,
+            drafter_ssd_geom,
+            ssd: None,
+            checkpoint: None,
+            active_adapter_fp: BASE_ADAPTER_FP,
+            active_adapter_tag: None,
+            live_adapter_fp: AdapterCell::new(BASE_ADAPTER_FP),
+        };
         if let Some(cfg) = explicit {
             return if total > 0 { cache.with_ssd_tier(cfg, engine) } else { Ok(cache) };
         }
@@ -434,7 +600,8 @@ impl PrefixCache {
     fn attach_ssd(&mut self, cfg: SsdCacheConfig, engine: &InklingEngine) -> Result<(), String> {
         engine.ctx().set_current().map_err(|e| e.to_string())?;
         let fp = combined_inkling_fingerprint(engine, self.drafter_ssd_geom.as_deref());
-        let tier = SsdPrefixTier::open(cfg, fp)?;
+        let mut tier = SsdPrefixTier::open(cfg, fp)?;
+        tier.set_active_adapter(self.active_adapter_fp, self.active_adapter_tag.as_deref());
         eprintln!(
             "[prefix-cache] SSD tier: {} ({} entries, {:.1} / {:.1} GiB)",
             tier.config().dir.display(),
@@ -456,18 +623,31 @@ impl PrefixCache {
     }
 
     /// Scopes subsequent L1 / `.bssd` L2 lookups and checkpoints to the active LoRA adapter.
-    pub fn set_active_adapter(&mut self, _fp: crate::lora::AdapterFingerprint, _tag: Option<&str>) {}
+    /// The live engine state keeps its own tag until the next `prepare`, which evicts it
+    /// (to a GPU slot or the SSD tier) under that tag instead of reusing it.
+    pub fn set_active_adapter(&mut self, fp: AdapterFingerprint, tag: Option<&str>) {
+        self.active_adapter_fp = fp;
+        self.active_adapter_tag = tag.map(str::to_owned);
+        if let Some(tier) = self.ssd.as_mut() {
+            tier.set_active_adapter(fp, tag);
+        }
+    }
 
-    pub fn active_adapter(&self) -> crate::lora::AdapterFingerprint {
-        crate::lora::BASE_ADAPTER_FP
+    pub fn active_adapter(&self) -> AdapterFingerprint {
+        self.active_adapter_fp
+    }
+
+    /// Adapter the live engine state was computed under.
+    pub fn live_adapter(&self) -> AdapterFingerprint {
+        self.live_adapter_fp.get()
     }
 
     pub fn needs_checkpoint(&self, tokens: &[u32]) -> bool {
-        self.ssd.as_ref().is_some_and(|tier| !on_disk(tier, tokens))
+        self.ssd.as_ref().is_some_and(|tier| !on_disk(tier, self.live_adapter_fp.get(), tokens))
     }
 
     pub fn checkpoint_prefix(&mut self, engine: &InklingEngine, drafter: Option<&SpecDrafter>) -> bool {
-        checkpoint_to_disk(self.ssd.as_mut(), &InklingDrafterSsdRef { engine, dspark: drafter })
+        checkpoint_to_disk(self.ssd.as_mut(), &InklingDrafterSsdRef { engine, dspark: drafter }, self.live_adapter_fp.get())
     }
 
     pub fn retains_prefixes(&self) -> bool {
@@ -482,9 +662,9 @@ impl PrefixCache {
             if tokens.len() != engine.pos {
                 return Err("visual checkpoint does not match the committed position".into());
             }
-            return PromptCheckpoint::save_state(&mut self.checkpoint, &src, tokens.to_vec(), true);
+            return PromptCheckpoint::save_state(&mut self.checkpoint, &src, tokens.to_vec(), true, self.live_adapter_fp.get());
         }
-        PromptCheckpoint::save(&mut self.checkpoint, &src)
+        PromptCheckpoint::save(&mut self.checkpoint, &src, self.live_adapter_fp.get())
     }
 
     /// A visual checkpoint may only be restored by a later choice of the same
@@ -492,10 +672,15 @@ impl PrefixCache {
     pub fn restore_prompt(
         &self, engine: &mut InklingEngine, drafter: Option<&SpecDrafter>, prompt: &[u32], visual: bool,
     ) -> Result<Option<usize>, String> {
-        let Some(saved) = self.checkpoint.as_ref().filter(|s| s.visual == visual && s.reuse(prompt) > 0) else {
+        let Some(saved) = self
+            .checkpoint
+            .as_ref()
+            .filter(|s| s.adapter_fp == self.active_adapter_fp && s.visual == visual && s.reuse(prompt) > 0)
+        else {
             return Ok(None);
         };
         saved.restore(&mut InklingDrafterSsdMut { engine, dspark: drafter })?;
+        self.live_adapter_fp.set(saved.adapter_fp);
         engine.record_committed_tokens(&[], visual);
         Ok(Some(saved.tokens.len()))
     }
@@ -507,8 +692,28 @@ impl PrefixCache {
         prompt: &[u32],
         has_visual: bool,
     ) -> Result<PrefixPick, String> {
+        if let Some(tier) = self.ssd.as_mut() {
+            if tier.active_adapter() != self.active_adapter_fp {
+                tier.set_active_adapter(self.active_adapter_fp, self.active_adapter_tag.as_deref());
+            }
+        }
+        let checkpoint = self.checkpoint.as_ref().map(|c| c.adapter_fp);
+        let mut slot_fps: Vec<AdapterFingerprint> = self.slots.iter().map(|s| s.adapter_fp).collect();
         let mut store = GpuStore { engine, dspark, slots: &mut self.slots, ssd: self.ssd.as_mut(), checkpoint: self.checkpoint.as_ref() };
-        self.lru.prepare(&mut store, prompt, has_visual)
+        let pick = prepare_scoped(
+            &mut self.lru,
+            &mut store,
+            self.active_adapter_fp,
+            &self.live_adapter_fp,
+            &mut slot_fps,
+            checkpoint,
+            prompt,
+            has_visual,
+        );
+        for (slot, fp) in self.slots.iter_mut().zip(slot_fps) {
+            slot.adapter_fp = fp;
+        }
+        pick
     }
 }
 
@@ -557,12 +762,17 @@ impl PrefixStore for GpuStore<'_> {
     }
 
     fn spill_live(&mut self) -> bool {
+        let adapter = self.ssd.as_deref().map_or(BASE_ADAPTER_FP, SsdPrefixTier::active_adapter);
+        self.spill_live_as(adapter)
+    }
+
+    fn spill_live_as(&mut self, adapter: AdapterFingerprint) -> bool {
         let Some(tier) = self.ssd.as_deref_mut() else { return false };
         let src = InklingDrafterSsdRef {
             engine: &*self.engine,
             dspark: self.dspark.as_deref(),
         };
-        match tier.spill(&src) {
+        match tier.spill_for_adapter(&src, adapter) {
             Ok(stored) => stored,
             Err(e) => {
                 eprintln!("[prefix-cache] SSD spill failed: {e}");
@@ -593,6 +803,10 @@ pub struct QwenPrefixCache {
     slots: Vec<QwenSnapshot>,
     ssd: Option<SsdPrefixTier>,
     checkpoint: Option<PromptCheckpoint>,
+    active_adapter_fp: AdapterFingerprint,
+    active_adapter_tag: Option<String>,
+    live_adapter_fp: AdapterCell,
+    slot_adapter_fps: Vec<AdapterFingerprint>,
 }
 
 impl QwenPrefixCache {
@@ -626,7 +840,17 @@ impl QwenPrefixCache {
         }
         let slots = (0..stored).map(|_| engine.alloc_snapshot(guard))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut cache = Self { lru: PrefixLru::new(total), slots, ssd: None, checkpoint: None };
+        let slot_adapter_fps = vec![BASE_ADAPTER_FP; slots.len()];
+        let mut cache = Self {
+            lru: PrefixLru::new(total),
+            slots,
+            ssd: None,
+            checkpoint: None,
+            active_adapter_fp: BASE_ADAPTER_FP,
+            active_adapter_tag: None,
+            live_adapter_fp: AdapterCell::new(BASE_ADAPTER_FP),
+            slot_adapter_fps,
+        };
         if let Some(cfg) = explicit {
             return if total > 0 { cache.with_ssd_tier(cfg, engine) } else { Ok(cache) };
         }
@@ -646,7 +870,8 @@ impl QwenPrefixCache {
 
     fn attach_ssd(&mut self, cfg: SsdCacheConfig, engine: &Qwen3MoeEngine) -> Result<(), String> {
         engine.ctx().set_current().map_err(|e| e.to_string())?;
-        let tier = SsdPrefixTier::open(cfg, engine.ssd_fingerprint())?;
+        let mut tier = SsdPrefixTier::open(cfg, engine.ssd_fingerprint())?;
+        tier.set_active_adapter(self.active_adapter_fp, self.active_adapter_tag.as_deref());
         eprintln!(
             "[prefix-cache] Qwen SSD tier: {} ({} entries, {:.1} / {:.1} GiB)",
             tier.config().dir.display(),
@@ -668,18 +893,31 @@ impl QwenPrefixCache {
     }
 
     /// Scopes subsequent L1 / `.bssd` L2 lookups and checkpoints to the active LoRA adapter.
-    pub fn set_active_adapter(&mut self, _fp: crate::lora::AdapterFingerprint, _tag: Option<&str>) {}
+    /// The live engine state keeps its own tag until the next `prepare`, which evicts it
+    /// (to a GPU slot or the SSD tier) under that tag instead of reusing it.
+    pub fn set_active_adapter(&mut self, fp: AdapterFingerprint, tag: Option<&str>) {
+        self.active_adapter_fp = fp;
+        self.active_adapter_tag = tag.map(str::to_owned);
+        if let Some(tier) = self.ssd.as_mut() {
+            tier.set_active_adapter(fp, tag);
+        }
+    }
 
-    pub fn active_adapter(&self) -> crate::lora::AdapterFingerprint {
-        crate::lora::BASE_ADAPTER_FP
+    pub fn active_adapter(&self) -> AdapterFingerprint {
+        self.active_adapter_fp
+    }
+
+    /// Adapter the live engine state was computed under.
+    pub fn live_adapter(&self) -> AdapterFingerprint {
+        self.live_adapter_fp.get()
     }
 
     pub fn needs_checkpoint(&self, tokens: &[u32]) -> bool {
-        self.ssd.as_ref().is_some_and(|tier| !on_disk(tier, tokens))
+        self.ssd.as_ref().is_some_and(|tier| !on_disk(tier, self.live_adapter_fp.get(), tokens))
     }
 
     pub fn checkpoint_prefix(&mut self, engine: &Qwen3MoeEngine) -> bool {
-        checkpoint_to_disk(self.ssd.as_mut(), engine)
+        checkpoint_to_disk(self.ssd.as_mut(), engine, self.live_adapter_fp.get())
     }
 
     pub fn retains_prefixes(&self) -> bool {
@@ -687,12 +925,19 @@ impl QwenPrefixCache {
     }
 
     pub fn save_prompt(&mut self, engine: &Qwen3MoeEngine) -> Result<(), String> {
-        PromptCheckpoint::save(&mut self.checkpoint, engine)
+        PromptCheckpoint::save(&mut self.checkpoint, engine, self.live_adapter_fp.get())
     }
 
     pub fn restore_prompt(&self, engine: &mut Qwen3MoeEngine, prompt: &[u32]) -> Result<Option<usize>, String> {
-        let Some(saved) = self.checkpoint.as_ref().filter(|s| s.reuse(prompt) > 0) else { return Ok(None) };
+        let Some(saved) = self
+            .checkpoint
+            .as_ref()
+            .filter(|s| s.adapter_fp == self.active_adapter_fp && s.reuse(prompt) > 0)
+        else {
+            return Ok(None);
+        };
         saved.restore(engine)?;
+        self.live_adapter_fp.set(saved.adapter_fp);
         Ok(Some(saved.tokens.len()))
     }
 
@@ -701,8 +946,23 @@ impl QwenPrefixCache {
         engine: &mut Qwen3MoeEngine,
         prompt: &[u32],
     ) -> Result<PrefixPick, String> {
+        if let Some(tier) = self.ssd.as_mut() {
+            if tier.active_adapter() != self.active_adapter_fp {
+                tier.set_active_adapter(self.active_adapter_fp, self.active_adapter_tag.as_deref());
+            }
+        }
+        let checkpoint = self.checkpoint.as_ref().map(|c| c.adapter_fp);
         let mut store = QwenStore { engine, slots: &mut self.slots, ssd: self.ssd.as_mut(), checkpoint: self.checkpoint.as_ref() };
-        self.lru.prepare(&mut store, prompt, false)
+        prepare_scoped(
+            &mut self.lru,
+            &mut store,
+            self.active_adapter_fp,
+            &self.live_adapter_fp,
+            &mut self.slot_adapter_fps,
+            checkpoint,
+            prompt,
+            false,
+        )
     }
 }
 
@@ -745,8 +1005,13 @@ impl PrefixStore for QwenStore<'_> {
     }
 
     fn spill_live(&mut self) -> bool {
+        let adapter = self.ssd.as_deref().map_or(BASE_ADAPTER_FP, SsdPrefixTier::active_adapter);
+        self.spill_live_as(adapter)
+    }
+
+    fn spill_live_as(&mut self, adapter: AdapterFingerprint) -> bool {
         let Some(tier) = self.ssd.as_deref_mut() else { return false };
-        match tier.spill(&*self.engine) {
+        match tier.spill_for_adapter(&*self.engine, adapter) {
             Ok(stored) => stored,
             Err(e) => {
                 eprintln!("[prefix-cache] Qwen SSD spill failed: {e}");
@@ -956,6 +1221,169 @@ mod tests {
         let mut off = PrefixLru::new(0);
         let mut st = FakeStore { disk: Some(vec![vec![1, 2]]), ..Default::default() };
         assert_eq!(request(&mut off, &mut st, &[1, 2, 3], &[]).reuse, 0);
+    }
+
+    #[test]
+    fn caches_stay_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<AdapterCell>();
+        let c = AdapterCell::new([7; 16]);
+        assert_eq!(c.replace([9; 16]), [7; 16]);
+        assert_eq!(c.get(), [9; 16]);
+    }
+
+    const ADAPTER_A: AdapterFingerprint = [0xA1; 16];
+    const ADAPTER_B: AdapterFingerprint = [0xB2; 16];
+
+    /// A conversation plus the adapter whose weights actually produced its state.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Conv {
+        tokens: Vec<u32>,
+        made_by: Option<AdapterFingerprint>,
+    }
+
+    /// Host-only store whose SSD tier is scoped to `active` like `SsdPrefixTier`.
+    #[derive(Default)]
+    struct AdapterFake {
+        live: Conv,
+        slots: Vec<Conv>,
+        disk: Vec<(AdapterFingerprint, Conv)>,
+        active: AdapterFingerprint,
+    }
+
+    impl PrefixStore for AdapterFake {
+        fn live_reuse(&self, prompt: &[u32], _: bool) -> usize {
+            reuse(&self.live.tokens, prompt)
+        }
+        fn live_nonempty(&self) -> bool {
+            !self.live.tokens.is_empty()
+        }
+        fn slot_reuse(&self, i: usize, prompt: &[u32], _: bool) -> usize {
+            reuse(&self.slots[i].tokens, prompt)
+        }
+        fn swap(&mut self, i: usize) -> Result<(), String> {
+            std::mem::swap(&mut self.live, &mut self.slots[i]);
+            Ok(())
+        }
+        fn reset_live(&mut self) -> Result<(), String> {
+            self.live = Conv::default();
+            Ok(())
+        }
+        fn spill_live(&mut self) -> bool {
+            panic!("adapter-scoped stores must spill with an explicit adapter tag")
+        }
+        fn spill_live_as(&mut self, adapter: AdapterFingerprint) -> bool {
+            if self.live.tokens.is_empty() {
+                return false;
+            }
+            let live = self.live.clone();
+            self.disk.retain(|(fp, c)| !(*fp == adapter && c.tokens == live.tokens));
+            self.disk.push((adapter, live));
+            true
+        }
+        fn ssd_reuse(&self, prompt: &[u32], _: bool) -> usize {
+            self.disk.iter().filter(|(fp, _)| *fp == self.active).map(|(_, c)| reuse(&c.tokens, prompt)).max().unwrap_or(0)
+        }
+        fn ssd_restore(&mut self, prompt: &[u32], _: bool) -> Result<usize, String> {
+            let best = self
+                .disk
+                .iter()
+                .filter(|(fp, _)| *fp == self.active)
+                .max_by_key(|(_, c)| reuse(&c.tokens, prompt))
+                .map(|(_, c)| c.clone());
+            let Some(best) = best else { return Ok(0) };
+            let r = reuse(&best.tokens, prompt);
+            if r > 0 {
+                self.live = best;
+            }
+            Ok(r)
+        }
+    }
+
+    /// Adapter bookkeeping as `PrefixCache` keeps it.
+    struct Tags {
+        live: AdapterCell,
+        slots: Vec<AdapterFingerprint>,
+    }
+
+    /// One turn under `adapter`: prepare (through the same `prepare_scoped` the GPU caches
+    /// use), check that any reused state really was produced by `adapter`, then "prefill +
+    /// decode" under `adapter`.
+    fn adapter_turn(
+        lru: &mut PrefixLru,
+        st: &mut AdapterFake,
+        tags: &mut Tags,
+        adapter: AdapterFingerprint,
+        prompt: &[u32],
+        reply: &[u32],
+    ) -> PrefixPick {
+        st.active = adapter; // set_active_adapter forwards to the SSD tier
+        let pick = prepare_scoped(lru, st, adapter, &tags.live, &mut tags.slots, None, prompt, false).unwrap();
+        if pick.reuse > 0 {
+            assert_eq!(st.live.made_by, Some(adapter), "reused state computed under another adapter: {pick:?}");
+        }
+        assert_eq!(tags.live.get(), adapter);
+        st.live.tokens.truncate(pick.reuse);
+        st.live.tokens.extend_from_slice(&prompt[pick.reuse..]);
+        st.live.tokens.extend_from_slice(reply);
+        st.live.made_by = Some(adapter);
+        // Stored tags always describe who produced the stored state.
+        for (conv, tag) in st.slots.iter().zip(&tags.slots) {
+            if let Some(made_by) = conv.made_by {
+                assert_eq!(made_by, *tag, "slot tag disagrees with its content");
+            }
+        }
+        for (tag, conv) in &st.disk {
+            assert_eq!(Some(*tag), conv.made_by, "SSD entry tagged with the wrong adapter");
+        }
+        pick
+    }
+
+    /// Turn 1 (A) -> Turn 2 (B, same prefix) -> Turn 3 (A, extends turn 1): B runs cold,
+    /// A's live state is evicted to a GPU slot under A's fingerprint and restored intact.
+    #[test]
+    fn adapter_switch_evicts_live_state_under_its_own_adapter_l1() {
+        let mut lru = PrefixLru::new(2);
+        let mut st = AdapterFake { slots: vec![Conv::default()], ..Default::default() };
+        let mut tags = Tags { live: AdapterCell::new(BASE_ADAPTER_FP), slots: vec![BASE_ADAPTER_FP] };
+        let p = adapter_turn(&mut lru, &mut st, &mut tags, ADAPTER_A, &[1, 2, 3, 4], &[5]);
+        assert_eq!(p.reuse, 0);
+        // Same prefix under B: live state is A's, so no reuse; A moves to the slot as A.
+        let p = adapter_turn(&mut lru, &mut st, &mut tags, ADAPTER_B, &[1, 2, 3, 4, 5, 6], &[7]);
+        assert_eq!((p.reuse, p.restored_slot, p.evicted_slot), (0, None, Some(0)));
+        assert_eq!(tags.slots[0], ADAPTER_A);
+        assert_eq!(st.slots[0], Conv { tokens: vec![1, 2, 3, 4, 5], made_by: Some(ADAPTER_A) });
+        // Back to A, extending turn 1: restored from the slot; B's state is stored as B.
+        let p = adapter_turn(&mut lru, &mut st, &mut tags, ADAPTER_A, &[1, 2, 3, 4, 5, 8], &[9]);
+        assert_eq!((p.reuse, p.restored_slot), (5, Some(0)));
+        assert_eq!(tags.slots[0], ADAPTER_B);
+        assert_eq!(st.slots[0], Conv { tokens: vec![1, 2, 3, 4, 5, 6, 7], made_by: Some(ADAPTER_B) });
+        // B again, extending turn 2: B's own slot entry, never A's live state.
+        let p = adapter_turn(&mut lru, &mut st, &mut tags, ADAPTER_B, &[1, 2, 3, 4, 5, 6, 7, 1], &[]);
+        assert_eq!((p.reuse, p.restored_slot), (7, Some(0)));
+        // Base never reuses adapter state even for an identical prefix.
+        let p = adapter_turn(&mut lru, &mut st, &mut tags, BASE_ADAPTER_FP, &[1, 2, 3, 4, 5, 8, 9, 1], &[]);
+        assert_eq!(p.reuse, 0);
+    }
+
+    /// Same scenario with no stored GPU slots: the eviction goes to the SSD tier, which
+    /// must tag A's state with A (not the newly active B) so turn 3 restores it from disk.
+    #[test]
+    fn adapter_switch_evicts_live_state_under_its_own_adapter_ssd() {
+        let mut lru = PrefixLru::new(1);
+        let mut st = AdapterFake::default();
+        let mut tags = Tags { live: AdapterCell::new(BASE_ADAPTER_FP), slots: Vec::new() };
+        adapter_turn(&mut lru, &mut st, &mut tags, ADAPTER_A, &[1, 2, 3, 4], &[5]);
+        let p = adapter_turn(&mut lru, &mut st, &mut tags, ADAPTER_B, &[1, 2, 3, 4, 5, 6], &[7]);
+        assert_eq!((p.reuse, p.ssd_spilled, p.ssd_restored), (0, true, false));
+        assert_eq!(st.disk, vec![(ADAPTER_A, Conv { tokens: vec![1, 2, 3, 4, 5], made_by: Some(ADAPTER_A) })]);
+        let p = adapter_turn(&mut lru, &mut st, &mut tags, ADAPTER_A, &[1, 2, 3, 4, 5, 8], &[9]);
+        assert_eq!((p.reuse, p.ssd_restored, p.ssd_spilled), (5, true, true));
+        assert!(st.disk.contains(&(ADAPTER_B, Conv { tokens: vec![1, 2, 3, 4, 5, 6, 7], made_by: Some(ADAPTER_B) })));
+        let p = adapter_turn(&mut lru, &mut st, &mut tags, ADAPTER_B, &[1, 2, 3, 4, 5, 6, 7, 1], &[]);
+        assert_eq!((p.reuse, p.ssd_restored), (7, true));
+        // A's turn-3 state went to disk under A when B took over.
+        assert!(st.disk.iter().any(|(fp, c)| *fp == ADAPTER_A && c.tokens == [1, 2, 3, 4, 5, 8, 9]));
     }
 
     #[test]

@@ -545,6 +545,11 @@ pub(crate) fn generate(
                 );
                 crate::write_json_response(stream, "200 OK", &body.to_string());
             }
+            Err(e) if crate::is_model_not_found(&e) => crate::write_json_response(
+                stream,
+                "404 Not Found",
+                &error("not_found_error", crate::model_not_found_message(&e)).to_string(),
+            ),
             Err(e) => crate::write_json_response(
                 stream,
                 "500 Internal Server Error",
@@ -608,6 +613,10 @@ pub(crate) fn generate(
     }
     let stats = match res {
         Ok(stats) => stats,
+        Err(e) if crate::is_model_not_found(&e) => {
+            send_event(stream, "error", error("not_found_error", crate::model_not_found_message(&e)));
+            return;
+        }
         Err(e) => {
             send_event(stream, "error", error("api_error", &e));
             return;
@@ -877,5 +886,65 @@ mod tests {
             serde_json::from_str::<Value>(&bypass).unwrap()["stop_reason"],
             "tool_use"
         );
+    }
+    #[test]
+    fn messages_and_count_tokens_route_echo_and_404_the_model() {
+        use crate::test_support::{exchange, lora, StrictSingle};
+        let msg = |model: &str, stream: bool| {
+            json!({"model":model,"max_tokens":8,"stream":stream,"messages":[{"role":"user","content":"hi"}]}).to_string()
+        };
+        // Non-streaming on an adapter: threaded to the backend and echoed.
+        let (backend, seen) = lora();
+        let (status, body) = exchange(backend, "POST", "/v1/messages", &msg("coder", false));
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["model"], "coder");
+        assert_eq!(v["content"][0]["text"], "ran coder");
+        assert_eq!(*seen.lock().unwrap(), vec![Some("coder".to_owned())]);
+        // Streaming: message_start echoes the adapter.
+        let (backend, seen) = lora();
+        let (status, body) = exchange(backend, "POST", "/v1/messages", &msg("writer", true));
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let start = body.lines().find(|l| l.starts_with("data: ") && l.contains("message_start")).unwrap();
+        let start: Value = serde_json::from_str(start.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(start["message"]["model"], "writer");
+        assert!(body.contains("ran writer") && body.contains("message_stop"));
+        assert_eq!(*seen.lock().unwrap(), vec![Some("writer".to_owned())]);
+        // The base model by its own name.
+        let (backend, _) = lora();
+        let (_, body) = exchange(backend, "POST", "/v1/messages", &msg("base-model", false));
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["model"], "base-model");
+        // count_tokens.
+        let (backend, seen) = lora();
+        let (status, body) = exchange(backend, "POST", "/v1/messages/count_tokens", &msg("coder", false));
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["input_tokens"], 5);
+        assert_eq!(*seen.lock().unwrap(), vec![Some("coder".to_owned())]);
+
+        // Unknown adapter: 404 not_found_error on every route, streaming included.
+        for (path, body) in [
+            ("/v1/messages", msg("ghost", false)),
+            ("/v1/messages", msg("ghost", true)),
+            ("/v1/messages/count_tokens", msg("ghost", false)),
+        ] {
+            let (backend, seen) = lora();
+            let (status, resp) = exchange(backend, "POST", path, &body);
+            assert_eq!(status, "HTTP/1.1 404 Not Found", "{path} {body}");
+            let v: Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!((v["type"].as_str(), v["error"]["type"].as_str()), (Some("error"), Some("not_found_error")));
+            assert!(v["error"]["message"].as_str().unwrap().contains("ghost"));
+            assert!(seen.lock().unwrap().is_empty());
+        }
+
+        // Worker-side rejection (catalog let it through) still maps to 404 when no
+        // header has been written yet, and to an SSE error event otherwise.
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let (status, resp) = exchange(StrictSingle, "POST", path, &msg("ghost", false));
+            assert_eq!(status, "HTTP/1.1 404 Not Found", "{path}");
+            assert_eq!(serde_json::from_str::<Value>(&resp).unwrap()["error"]["type"], "not_found_error");
+        }
+        let (status, resp) = exchange(StrictSingle, "POST", "/v1/messages", &msg("ghost", true));
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert!(resp.contains("event: error") && resp.contains("not_found_error"), "{resp}");
     }
 }

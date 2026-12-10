@@ -170,6 +170,92 @@ pub struct ServedModelInfo {
     pub parent: Option<String>,
 }
 
+/// Resolves a request's `"model"` against a served-model catalog (`listed[0]` = base).
+///
+/// A missing or blank name selects the base model. A name equal to a listed `id` (or its
+/// `root` directory) selects that entry. A single-model server accepts any other name as
+/// the base model, as in v0.5 (clients often send their own model names); a multi-model
+/// server rejects it with a `MODEL_NOT_FOUND_PREFIX` error (HTTP 404).
+pub fn resolve_from_catalog(
+    listed: &[ServedModelInfo],
+    model_id: &str,
+    requested: Option<&str>,
+) -> Result<String, String> {
+    let Some(name) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(model_id.to_owned());
+    };
+    if name == model_id {
+        return Ok(model_id.to_owned());
+    }
+    if let Some(entry) = listed
+        .iter()
+        .find(|m| m.id == name)
+        .or_else(|| listed.iter().find(|m| m.root.as_deref() == Some(name)))
+    {
+        return Ok(entry.id.clone());
+    }
+    if listed.len() <= 1 {
+        return Ok(model_id.to_owned());
+    }
+    let available: Vec<&str> = listed.iter().map(|m| m.id.as_str()).collect();
+    Err(format!(
+        "{MODEL_NOT_FOUND_PREFIX} the model {name:?} does not exist (available: {})",
+        available.join(", ")
+    ))
+}
+
+/// True for errors that map to HTTP 404 `model_not_found`.
+pub(crate) fn is_model_not_found(error: &str) -> bool {
+    error.starts_with(MODEL_NOT_FOUND_PREFIX)
+}
+
+/// Client-facing text of a `model_not_found` error (without the routing prefix).
+pub(crate) fn model_not_found_message(error: &str) -> &str {
+    error.strip_prefix(MODEL_NOT_FOUND_PREFIX).unwrap_or(error).trim()
+}
+
+/// Served-model catalog captured before the backend moves onto the scheduler thread, so
+/// connection threads can list models and reject unknown names before any response
+/// header (including `200 OK` SSE headers) is written. The worker re-resolves every job
+/// with the backend's own `resolve_requested_model`, which stays authoritative.
+#[derive(Debug, Clone)]
+pub(crate) struct ModelCatalog {
+    model_id: Arc<str>,
+    listed: Arc<[ServedModelInfo]>,
+}
+
+impl ModelCatalog {
+    pub(crate) fn new(model_id: &str, mut listed: Vec<ServedModelInfo>) -> Self {
+        if listed.is_empty() {
+            listed.push(ServedModelInfo { id: model_id.to_owned(), root: None, parent: None });
+        }
+        Self { model_id: Arc::from(model_id), listed: Arc::from(listed) }
+    }
+
+    pub(crate) fn resolve(&self, requested: Option<&str>) -> Result<String, String> {
+        resolve_from_catalog(&self.listed, &self.model_id, requested)
+    }
+
+    /// OpenAI `GET /v1/models` body; `root` / `parent` only appear when set.
+    pub(crate) fn models_json(&self) -> Value {
+        let data: Vec<Value> = self
+            .listed
+            .iter()
+            .map(|m| {
+                let mut entry = json!({"id": m.id, "object": "model", "owned_by": "bare"});
+                if let Some(root) = &m.root {
+                    entry["root"] = json!(root);
+                }
+                if let Some(parent) = &m.parent {
+                    entry["parent"] = json!(parent);
+                }
+                entry
+            })
+            .collect();
+        json!({"object": "list", "data": data})
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GenerateParams {
     pub requested_model: Option<String>,
@@ -462,12 +548,9 @@ pub trait InferenceBackend {
 
     /// Validates `requested` (`"model"` in request JSON) and returns the canonical model ID to echo.
     /// Return `Err(format!("{MODEL_NOT_FOUND_PREFIX} ..."))` for HTTP 404.
+    /// The default resolves against `listed_models` (see `resolve_from_catalog`).
     fn resolve_requested_model(&self, requested: Option<&str>) -> Result<String, String> {
-        Ok(requested
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.model_id())
-            .to_owned())
+        resolve_from_catalog(&self.listed_models(), self.model_id(), requested)
     }
 
     /// Run on the scheduler thread before accepting jobs.
@@ -521,6 +604,8 @@ pub trait InferenceBackend {
 
 #[derive(Debug, Deserialize)]
 struct CompletionReq {
+    #[serde(default)]
+    model: Option<String>,
     prompt: String,
     #[serde(default = "default_max_tokens")]
     max_tokens: usize,
@@ -540,6 +625,8 @@ struct CompletionReq {
 
 #[derive(Debug, Deserialize)]
 struct ChatCompletionReq {
+    #[serde(default)]
+    model: Option<String>,
     messages: Vec<Value>,
     enable_thinking: Option<bool>,
     chat_template_kwargs: Option<ChatTemplateKwargs>,
@@ -617,7 +704,7 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
     let (_, prompt, image_urls) = extract_chat_multimodal(&parsed.messages).unwrap_or_default();
     Ok((
         GenerateParams {
-            requested_model: None,
+            requested_model: parsed.model,
             prompt,
             messages: parsed.messages,
             tools: parsed.tools,
@@ -1113,7 +1200,7 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     if let Some(origin) = config.cors_origin.as_deref() {
         validate_cors_origin(origin)?;
     }
-    let model_id: Arc<str> = Arc::from(backend.model_id());
+    let catalog = ModelCatalog::new(backend.model_id(), backend.listed_models());
     let multimodal_rejection = backend.multimodal_rejection();
     let ordered_chat = backend.uses_ordered_chat();
     let (tx, rx) = mpsc::sync_channel(config.max_queue.max(1));
@@ -1123,8 +1210,8 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
 
     let config = Arc::new(config);
     for stream in connections.into_iter().flatten() {
-        let (model_id, config, tx, metrics) = (
-            model_id.clone(),
+        let (catalog, config, tx, metrics) = (
+            catalog.clone(),
             config.clone(),
             tx.clone(),
             metrics.clone(),
@@ -1135,7 +1222,7 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
                 &tx,
                 &metrics,
                 &config,
-                &model_id,
+                &catalog,
                 multimodal_rejection,
                 ordered_chat,
             )
@@ -1149,7 +1236,7 @@ fn handle_connection<B: BatchInferenceBackend>(
     tx: &mpsc::SyncSender<BatchRequest>,
     metrics: &Arc<ServerMetrics>,
     config: &ServeConfig,
-    model_id: &str,
+    catalog: &ModelCatalog,
     multimodal_rejection: Option<&str>,
     ordered_chat: bool,
 ) {
@@ -1194,16 +1281,7 @@ fn handle_connection<B: BatchInferenceBackend>(
             write_text_response(&mut stream, "200 OK", metrics::METRICS_CONTENT_TYPE, &metrics.render());
         }
         ("GET", "/v1/models") => {
-            let body = json!({
-                "object": "list",
-                "data": [{
-                    "id": model_id,
-                    "object": "model",
-                    "owned_by": "bare"
-                }]
-            })
-            .to_string();
-            write_json_response(&mut stream, "200 OK", &body);
+            write_json_response(&mut stream, "200 OK", &catalog.models_json().to_string());
         }
         ("POST", "/v1/completions") => {
             let parsed: CompletionReq = match serde_json::from_slice(&req.body) {
@@ -1222,7 +1300,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 return;
             }
             let params = GenerateParams {
-                requested_model: None,
+                requested_model: parsed.model,
                 prompt: parsed.prompt,
                 messages: Vec::new(),
                 tools: None,
@@ -1241,11 +1319,12 @@ fn handle_connection<B: BatchInferenceBackend>(
                 choice_count: parsed.n,
                 retain_prompt: true,
             };
+            let Some(model_id) = preflight_model(&mut stream, catalog, &params, Protocol::OpenAi) else { return };
             deliver(
                 &mut stream,
                 tx,
                 metrics,
-                model_id,
+                &model_id,
                 params,
                 None,
                 Protocol::OpenAi,
@@ -1272,11 +1351,12 @@ fn handle_connection<B: BatchInferenceBackend>(
                     return;
                 }
             };
+            let Some(model_id) = preflight_model(&mut stream, catalog, &params, Protocol::OpenAi) else { return };
             deliver(
                 &mut stream,
                 tx,
                 metrics,
-                model_id,
+                &model_id,
                 params,
                 wire,
                 Protocol::OpenAi,
@@ -1309,11 +1389,12 @@ fn handle_connection<B: BatchInferenceBackend>(
             } else {
                 Protocol::Anthropic
             };
+            let Some(model_id) = preflight_model(&mut stream, catalog, &parsed.params, protocol) else { return };
             deliver(
                 &mut stream,
                 tx,
                 metrics,
-                model_id,
+                &model_id,
                 parsed.params,
                 wire,
                 protocol,
@@ -1341,6 +1422,34 @@ fn linger_close(stream: &mut TcpStream) {
 
 fn write_openai_error(stream: &mut TcpStream, status: &str, kind: &str, message: &str) {
     write_json_response(stream, status, &json!({"error":{"type":kind,"message":message}}).to_string());
+}
+
+/// Writes the protocol's `404 Not Found` body for an unknown `"model"`.
+fn write_model_not_found(stream: &mut TcpStream, protocol: Protocol, error: &str) {
+    let message = model_not_found_message(error);
+    if protocol == Protocol::OpenAi {
+        let body = json!({"error":{"type":"model_not_found","code":"model_not_found","message":message}});
+        write_json_response(stream, "404 Not Found", &body.to_string());
+    } else {
+        write_json_response(stream, "404 Not Found", &anthropic::error("not_found_error", message).to_string());
+    }
+}
+
+/// Resolves the request's `"model"` before anything is queued or written, answering 404
+/// for unknown names. Returns the canonical model ID to echo in the response.
+fn preflight_model(
+    stream: &mut TcpStream,
+    catalog: &ModelCatalog,
+    params: &GenerateParams,
+    protocol: Protocol,
+) -> Option<String> {
+    match catalog.resolve(params.requested_model.as_deref()) {
+        Ok(model) => Some(model),
+        Err(e) => {
+            write_model_not_found(stream, protocol, &e);
+            None
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1404,6 +1513,9 @@ fn deliver(
             let Some(ServerChunk::Count(res)) = scheduler::receive(stream, rx) else { return };
             let (status, body) = match res {
                 Ok(input_tokens) => ("200 OK", json!({"input_tokens":input_tokens})),
+                Err(e) if is_model_not_found(&e) => {
+                    ("404 Not Found", anthropic::error("not_found_error", model_not_found_message(&e)))
+                }
                 Err(e) => ("400 Bad Request", anthropic::error("invalid_request_error", &e)),
             };
             write_json_response(stream, status, &body.to_string());
@@ -1490,7 +1602,12 @@ fn handle_generation(
             let stats = match res {
                 Ok(stats) => stats,
                 Err(e) => {
-                    let payload = json!({"error": {"message": e, "type": "server_error"}}).to_string();
+                    let payload = if is_model_not_found(&e) {
+                        json!({"error": {"message": model_not_found_message(&e), "type": "model_not_found", "code": "model_not_found"}})
+                    } else {
+                        json!({"error": {"message": e, "type": "server_error"}})
+                    }
+                    .to_string();
                     let _ = stream.write_all(format_sse_data(&payload).as_bytes());
                     let _ = stream.write_all(format_sse_data("[DONE]").as_bytes());
                     let _ = stream.flush();
@@ -1569,7 +1686,11 @@ fn handle_generation(
                     finished += 1;
                 }
                 Some(ServerChunk::Finished(_, Err(e))) => {
-                    write_openai_error(stream, "500 Internal Server Error", "server_error", &e);
+                    if is_model_not_found(&e) {
+                        write_model_not_found(stream, Protocol::OpenAi, &e);
+                    } else {
+                        write_openai_error(stream, "500 Internal Server Error", "server_error", &e);
+                    }
                     return;
                 }
                 _ => {
@@ -1782,7 +1903,7 @@ mod tests {
                     &tx,
                     &Arc::new(ServerMetrics::new()),
                     &ServeConfig::default(),
-                    "fixture",
+                    &ModelCatalog::new("fixture", Vec::new()),
                     None,
                     false,
                 );
@@ -2170,5 +2291,263 @@ mod tests {
         assert!(r[1].starts_with("HTTP/1.1 200 OK"), "{}", r[1]);
         let body: Value = serde_json::from_str(r[1].split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(body["choices"][0]["message"]["content"], "pong");
+    }
+}
+
+/// Multi-model fixtures shared by the routing tests in this crate.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// `requested_model` of every request a fixture ran, in order.
+    pub(crate) type SeenModels = Arc<Mutex<Vec<Option<String>>>>;
+
+    /// Base model plus two LoRA adapters; records each request's `requested_model` and
+    /// streams it back as content.
+    pub(crate) struct LoraFixture {
+        pub seen: SeenModels,
+    }
+
+    impl InferenceBackend for LoraFixture {
+        fn model_id(&self) -> &str {
+            "base-model"
+        }
+        fn listed_models(&self) -> Vec<ServedModelInfo> {
+            vec![
+                ServedModelInfo { id: "base-model".into(), root: None, parent: None },
+                ServedModelInfo {
+                    id: "coder".into(),
+                    root: Some("/loras/coder".into()),
+                    parent: Some("base-model".into()),
+                },
+                ServedModelInfo {
+                    id: "writer".into(),
+                    root: Some("/loras/writer".into()),
+                    parent: Some("base-model".into()),
+                },
+            ]
+        }
+        fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {
+            self.seen.lock().unwrap().push(params.requested_model.clone());
+            Ok(5)
+        }
+        fn generate_stream(
+            &mut self,
+            params: &GenerateParams,
+            on_event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            self.seen.lock().unwrap().push(params.requested_model.clone());
+            let echo = params.requested_model.clone().unwrap_or_else(|| "<none>".into());
+            on_event(StreamEvent::Start { prompt_tokens: 3, cached_tokens: 0 });
+            on_event(StreamEvent::Content(format!("ran {echo}")));
+            Ok(GenerateStats { prompt_tokens: 3, completion_tokens: 2, ..Default::default() })
+        }
+    }
+
+    /// Single listed model whose own resolver is stricter than the connection-side
+    /// catalog: exercises the worker's authoritative `resolve_requested_model` check.
+    pub(crate) struct StrictSingle;
+
+    impl InferenceBackend for StrictSingle {
+        fn model_id(&self) -> &str {
+            "only"
+        }
+        fn resolve_requested_model(&self, requested: Option<&str>) -> Result<String, String> {
+            match requested.map(str::trim).filter(|s| !s.is_empty()) {
+                None | Some("only") => Ok("only".into()),
+                Some(other) => Err(format!("{MODEL_NOT_FOUND_PREFIX} LoRA adapter {other:?} is not loaded")),
+            }
+        }
+        fn count_tokens(&mut self, _params: &GenerateParams) -> Result<usize, String> {
+            panic!("count_tokens must not run for an unknown model");
+        }
+        fn generate_stream(
+            &mut self,
+            params: &GenerateParams,
+            on_event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            assert_ne!(params.requested_model.as_deref(), Some("ghost"), "unknown model reached the backend");
+            on_event(StreamEvent::Content("ok".into()));
+            Ok(GenerateStats::default())
+        }
+    }
+
+    /// Serves one raw HTTP request on an ephemeral port and returns (status line, body).
+    pub(crate) fn exchange(
+        backend: impl BatchInferenceBackend + Send + 'static,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> (String, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            serve_connections(listener.incoming().take(1), backend, ServeConfig::default()).unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        write!(client, "{method} {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        server.join().unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        (head.lines().next().unwrap().to_owned(), body.to_owned())
+    }
+
+    pub(crate) fn lora() -> (LoraFixture, SeenModels) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        (LoraFixture { seen: seen.clone() }, seen)
+    }
+
+    /// JSON payloads of the `data:` lines of an SSE body (excluding `[DONE]`).
+    pub(crate) fn sse_payloads(body: &str) -> Vec<Value> {
+        body.lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|d| *d != "[DONE]")
+            .map(|d| serde_json::from_str(d).unwrap())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::test_support::*;
+    use super::*;
+
+    struct Single;
+    impl InferenceBackend for Single {
+        fn model_id(&self) -> &str {
+            "fixture"
+        }
+        fn generate_stream(
+            &mut self,
+            _params: &GenerateParams,
+            on_event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            on_event(StreamEvent::Content("hi".into()));
+            Ok(GenerateStats::default())
+        }
+    }
+
+    #[test]
+    fn models_list_is_unchanged_for_one_model_and_lists_loras() {
+        let (status, body) = exchange(Single, "GET", "/v1/models", "");
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        // Byte-for-byte the v0.5 body.
+        let v05 = json!({
+            "object": "list",
+            "data": [{"id": "fixture", "object": "model", "owned_by": "bare"}]
+        })
+        .to_string();
+        assert_eq!(body, v05);
+
+        let (status, body) = exchange(lora().0, "GET", "/v1/models", "");
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["object"], "list");
+        assert_eq!(v["data"][0], json!({"id":"base-model","object":"model","owned_by":"bare"}));
+        assert_eq!(
+            v["data"][1],
+            json!({"id":"coder","object":"model","owned_by":"bare","root":"/loras/coder","parent":"base-model"})
+        );
+        assert_eq!(v["data"][2]["id"], "writer");
+        assert_eq!(v["data"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn catalog_resolution_rules() {
+        let (fixture, _) = lora();
+        let listed = InferenceBackend::listed_models(&fixture);
+        let r = |m: Option<&str>| resolve_from_catalog(&listed, "base-model", m);
+        assert_eq!(r(None).unwrap(), "base-model");
+        assert_eq!(r(Some("  ")).unwrap(), "base-model");
+        assert_eq!(r(Some("coder")).unwrap(), "coder");
+        assert_eq!(r(Some(" writer ")).unwrap(), "writer");
+        assert_eq!(r(Some("/loras/coder")).unwrap(), "coder");
+        let err = r(Some("ghost")).unwrap_err();
+        assert!(err.starts_with(MODEL_NOT_FOUND_PREFIX), "{err}");
+        // The trait default goes through the same catalog.
+        assert!(InferenceBackend::resolve_requested_model(&fixture, Some("ghost")).is_err());
+        assert_eq!(InferenceBackend::resolve_requested_model(&fixture, Some("coder")).unwrap(), "coder");
+        // One model: any client-chosen name maps to it (v0.5 behaviour).
+        assert_eq!(InferenceBackend::resolve_requested_model(&Single, Some("gpt-4o")).unwrap(), "fixture");
+        assert_eq!(BatchInferenceBackend::resolve_requested_model(&Single, None).unwrap(), "fixture");
+    }
+
+    #[test]
+    fn openai_routes_thread_echo_and_404_the_model() {
+        // Non-streaming chat on an adapter.
+        let (backend, seen) = lora();
+        let body = json!({"model":"coder","messages":[{"role":"user","content":"x"}]}).to_string();
+        let (status, resp) = exchange(backend, "POST", "/v1/chat/completions", &body);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!((v["object"].as_str(), v["model"].as_str()), (Some("chat.completion"), Some("coder")));
+        assert_eq!(v["choices"][0]["message"]["content"], "ran coder");
+        assert_eq!(*seen.lock().unwrap(), vec![Some("coder".to_owned())]);
+
+        // Streaming chat: every chunk echoes the adapter.
+        let (backend, seen) = lora();
+        let body = json!({"model":"writer","stream":true,"messages":[{"role":"user","content":"x"}]}).to_string();
+        let (status, resp) = exchange(backend, "POST", "/v1/chat/completions", &body);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let chunks = sse_payloads(&resp);
+        assert!(!chunks.is_empty());
+        assert!(chunks.iter().all(|c| c["model"] == "writer" && c["object"] == "chat.completion.chunk"), "{resp}");
+        assert!(resp.contains("ran writer") && resp.ends_with("data: [DONE]\n\n"));
+        assert_eq!(*seen.lock().unwrap(), vec![Some("writer".to_owned())]);
+
+        // Completions: adapter, and no model -> base.
+        let (backend, seen) = lora();
+        let (status, resp) = exchange(backend, "POST", "/v1/completions", r#"{"model":"coder","prompt":"p"}"#);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!((v["object"].as_str(), v["model"].as_str()), (Some("text_completion"), Some("coder")));
+        assert_eq!(*seen.lock().unwrap(), vec![Some("coder".to_owned())]);
+        let (backend, seen) = lora();
+        let (_, resp) = exchange(backend, "POST", "/v1/completions", r#"{"prompt":"p","stream":true}"#);
+        assert!(sse_payloads(&resp).iter().all(|c| c["model"] == "base-model"), "{resp}");
+        assert_eq!(*seen.lock().unwrap(), vec![None]);
+
+        // Unknown adapter: 404 on every OpenAI route, streaming included (before any
+        // SSE header), and the backend never runs.
+        for (path, body) in [
+            ("/v1/chat/completions", json!({"model":"ghost","messages":[{"role":"user","content":"x"}]})),
+            ("/v1/chat/completions", json!({"model":"ghost","stream":true,"messages":[{"role":"user","content":"x"}]})),
+            ("/v1/completions", json!({"model":"ghost","prompt":"p"})),
+            ("/v1/completions", json!({"model":"ghost","prompt":"p","stream":true})),
+        ] {
+            let (backend, seen) = lora();
+            let (status, resp) = exchange(backend, "POST", path, &body.to_string());
+            assert_eq!(status, "HTTP/1.1 404 Not Found", "{path} {body}");
+            let v: Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(v["error"]["type"], "model_not_found");
+            assert_eq!(v["error"]["code"], "model_not_found");
+            assert!(v["error"]["message"].as_str().unwrap().contains("ghost"));
+            assert!(seen.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn worker_side_resolution_is_authoritative() {
+        // The single-model catalog lets "ghost" through; the backend's resolver rejects it
+        // on the worker, which still yields 404 for a non-streaming request.
+        let body = json!({"model":"ghost","messages":[{"role":"user","content":"x"}]}).to_string();
+        let (status, resp) = exchange(StrictSingle, "POST", "/v1/chat/completions", &body);
+        assert_eq!(status, "HTTP/1.1 404 Not Found");
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v["error"]["type"], "model_not_found");
+        // Streaming: headers are already out, so the error arrives as an SSE event.
+        let body = json!({"model":"ghost","stream":true,"messages":[{"role":"user","content":"x"}]}).to_string();
+        let (status, resp) = exchange(StrictSingle, "POST", "/v1/chat/completions", &body);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        let events = sse_payloads(&resp);
+        assert_eq!(events.last().unwrap()["error"]["type"], "model_not_found", "{resp}");
+        // A known name still works.
+        let body = json!({"model":"only","messages":[{"role":"user","content":"x"}]}).to_string();
+        let (status, resp) = exchange(StrictSingle, "POST", "/v1/chat/completions", &body);
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(serde_json::from_str::<Value>(&resp).unwrap()["model"], "only");
     }
 }

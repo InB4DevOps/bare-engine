@@ -11,6 +11,7 @@ use std::path::Path;
 use bare_cuda::{copy_from_device_sync, copy_to_device_sync};
 
 use crate::dflash2::SpecSnapshot;
+use crate::lora::{AdapterFingerprint, BASE_ADAPTER_FP};
 use crate::prefix_cache::ssd_cache::{SsdFingerprint, SsdPrefixTier, SsdStateSource};
 
 /// Raw device addresses of the live Qwen4 state. The Wave 3 engine fills this view once
@@ -230,9 +231,21 @@ pub struct Qwen4Snapshot {
     pub w4a4_experts: bool,
     pub tap_layer_ids: Vec<usize>,
     pub tap_mode: u8,
+    /// LoRA adapter the state was computed under (`BASE_ADAPTER_FP` = base model).
+    adapter_fp: AdapterFingerprint,
 }
 
 impl Qwen4Snapshot {
+    /// Tags the snapshot with the LoRA adapter its state was computed under.
+    pub fn with_adapter(mut self, fp: AdapterFingerprint) -> Self {
+        self.adapter_fp = fp;
+        self
+    }
+
+    pub fn adapter_fingerprint(&self) -> AdapterFingerprint {
+        self.adapter_fp
+    }
+
     /// Captures the live device state into host vectors. `drafter` is the engine's opaque
     /// L1 snapshot; the ring bytes are captured separately for `.bssd` persistence.
     pub fn capture_from_device(
@@ -330,6 +343,7 @@ impl Qwen4Snapshot {
             w4a4_experts: metadata.w4a4_experts,
             tap_layer_ids: metadata.tap_layer_ids.clone(),
             tap_mode: metadata.tap_mode,
+            adapter_fp: BASE_ADAPTER_FP,
         })
     }
 
@@ -457,6 +471,8 @@ pub struct Qwen4PrefixCache {
     metadata: Qwen4CacheMetadata,
     l2: Option<SsdPrefixTier>,
     stats: Qwen4CacheStats,
+    active_adapter_fp: AdapterFingerprint,
+    active_adapter_tag: Option<String>,
 }
 
 impl Qwen4PrefixCache {
@@ -477,6 +493,8 @@ impl Qwen4PrefixCache {
             metadata,
             l2,
             stats: Qwen4CacheStats::default(),
+            active_adapter_fp: BASE_ADAPTER_FP,
+            active_adapter_tag: None,
         })
     }
 
@@ -497,14 +515,30 @@ impl Qwen4PrefixCache {
     }
 
     /// Scopes subsequent L1 / `.bssd` L2 lookups, puts, and spills to the active LoRA adapter.
-    pub fn set_active_adapter(&mut self, _fp: crate::lora::AdapterFingerprint, _tag: Option<&str>) {}
+    /// Snapshots and `.bssd` entries of other adapters stay stored but never match.
+    pub fn set_active_adapter(&mut self, fp: AdapterFingerprint, tag: Option<&str>) {
+        self.active_adapter_fp = fp;
+        self.active_adapter_tag = tag.map(str::to_owned);
+        if let Some(tier) = self.l2.as_mut() {
+            tier.set_active_adapter(fp, tag);
+        }
+    }
 
-    pub fn active_adapter(&self) -> crate::lora::AdapterFingerprint {
-        crate::lora::BASE_ADAPTER_FP
+    pub fn active_adapter(&self) -> AdapterFingerprint {
+        self.active_adapter_fp
+    }
+
+    /// Operator-facing name of the active adapter, if one was given.
+    pub fn active_adapter_tag(&self) -> Option<&str> {
+        self.active_adapter_tag.as_deref()
     }
 
     /// Stores a captured state, evicting least-recently-used entries until it fits.
-    pub fn put(&mut self, snapshot: Qwen4Snapshot) -> Result<(), String> {
+    /// An untagged (base) snapshot is stamped with the active adapter.
+    pub fn put(&mut self, mut snapshot: Qwen4Snapshot) -> Result<(), String> {
+        if snapshot.adapter_fp == BASE_ADAPTER_FP && self.active_adapter_fp != BASE_ADAPTER_FP {
+            snapshot.adapter_fp = self.active_adapter_fp;
+        }
         let meta = snapshot.metadata();
         if !self.metadata.compatible(&meta) {
             return Err(String::from(
@@ -529,11 +563,13 @@ impl Qwen4PrefixCache {
         Ok(())
     }
 
-    /// `(entry index, reusable tokens)` for the longest strict token prefix.
+    /// `(entry index, reusable tokens)` for the longest strict token prefix among the
+    /// active adapter's snapshots.
     pub fn best(&self, prompt: &[u32], use_: Qwen4CacheUse) -> Option<(usize, usize)> {
         let mut best: Option<(usize, usize)> = None;
         for (i, entry) in self.entries.iter().enumerate() {
-            if entry.tokens.is_empty()
+            if entry.adapter_fp != self.active_adapter_fp
+                || entry.tokens.is_empty()
                 || entry.pos != entry.tokens.len()
                 || prompt.len() <= entry.tokens.len()
                 || !prompt.starts_with(&entry.tokens)
@@ -557,6 +593,10 @@ impl Qwen4PrefixCache {
         index: usize,
         view: &mut Qwen4DeviceStateView,
     ) -> Result<(Vec<u32>, usize), String> {
+        if self.entries.get(index).is_some_and(|e| e.adapter_fp != self.active_adapter_fp) {
+            self.stats.rejected += 1;
+            return Err(format!("L1 Qwen4 snapshot {index} belongs to a different LoRA adapter"));
+        }
         let Some(snapshot) = self.entries.remove(index) else {
             self.stats.rejected += 1;
             return Err(format!("no L1 Qwen4 snapshot at index {index}"));
@@ -569,8 +609,8 @@ impl Qwen4PrefixCache {
         Ok((tokens, pos))
     }
 
-    /// Spills the live device state into the `.bssd` tier. `Ok(false)` when there is no
-    /// usable conversation or no L2 configured.
+    /// Spills the live device state into the `.bssd` tier, tagged with the active adapter.
+    /// `Ok(false)` when there is no usable conversation or no L2 configured.
     pub fn spill_to_l2(
         &mut self,
         view: &Qwen4DeviceStateView,
@@ -586,15 +626,15 @@ impl Qwen4PrefixCache {
             metadata: self.metadata.clone(),
             restored: None,
         };
-        let spilled = tier.spill(&source)?;
+        let spilled = tier.spill_for_adapter(&source, self.active_adapter_fp)?;
         if spilled {
             self.stats.l2_spills += 1;
         }
         Ok(spilled)
     }
 
-    /// Restores the best `.bssd` entry. `use_.min_trailing == 0` also accepts an exact
-    /// prefix hit by matching against a sentinel extension token.
+    /// Restores the active adapter's best `.bssd` entry. `use_.min_trailing == 0` also
+    /// accepts an exact prefix hit by matching against a sentinel extension token.
     pub fn restore_from_l2(
         &mut self,
         view: &mut Qwen4DeviceStateView,
@@ -602,6 +642,10 @@ impl Qwen4PrefixCache {
         use_: Qwen4CacheUse,
     ) -> Result<Option<(Vec<u32>, usize)>, String> {
         let Some(tier) = self.l2.as_mut() else { return Ok(None) };
+        // Keep the tier scoped even if it was swapped in after `set_active_adapter`.
+        if tier.active_adapter() != self.active_adapter_fp {
+            tier.set_active_adapter(self.active_adapter_fp, self.active_adapter_tag.as_deref());
+        }
         let mut query = prompt.to_vec();
         if use_.min_trailing == 0 && !query.is_empty() {
             query.push(u32::MAX);
@@ -869,6 +913,97 @@ mod tests {
             .expect("L2 restore");
         assert_eq!(got, (tokens, view.pos));
         read(&buffers, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn snapshot_bytes(s: &Qwen4Snapshot) -> Vec<u8> {
+        let mut out: Vec<u8> = s.tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        out.extend(s.logits.iter().flat_map(|v| v.to_le_bytes()));
+        for group in [
+            &s.linear_conv_bf16,
+            &s.linear_ssm_f32,
+            &s.qsa_k_bf16,
+            &s.qsa_v_bf16,
+            &s.qsa_indexer_block_keys_bf16,
+            &s.qsa_indexer_raw_tail_bf16,
+            &s.ple_token_hist_u32,
+            &s.ple_conv_hist_bf16,
+        ] {
+            for v in group {
+                out.extend_from_slice(v);
+            }
+        }
+        out.extend_from_slice(s.drafter_payload.as_deref().unwrap_or(&[]));
+        out
+    }
+
+    /// The same tokens `[1, 2, 3, 4]` captured under base, adapter A and adapter B never
+    /// collide in L1 or in the `.bssd` L2 tier: each adapter restores exactly its own bytes.
+    #[test]
+    fn adapters_are_isolated_in_l1_and_l2() {
+        if CudaDevice::count().unwrap_or(0) <= 0 {
+            return;
+        }
+        let device = CudaDevice::get(0).unwrap();
+        let _ctx = CudaContext::primary(&device).unwrap();
+        let (mut view, buffers) = view();
+        view.pos = 4;
+        let tokens = vec![1u32, 2, 3, 4];
+        let prompt = vec![1u32, 2, 3, 4, 5];
+        let adapters: [AdapterFingerprint; 3] = [BASE_ADAPTER_FP, [0xA1; 16], [0xB2; 16]];
+        let dir = std::env::temp_dir().join(format!("qwen4-adapter-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tier = SsdPrefixTier::open(SsdCacheConfig::new(dir.clone(), 64 << 20), metadata(false).fingerprint()).unwrap();
+        let mut cache = Qwen4PrefixCache::new(64 << 20, metadata(false), Some(tier)).unwrap();
+        let use_ = Qwen4CacheUse { min_trailing: 1, has_visual: false };
+
+        let mut want = Vec::new();
+        for (k, fp) in adapters.iter().enumerate() {
+            cache.set_active_adapter(*fp, Some("t"));
+            assert_eq!(cache.ssd_tier().unwrap().active_adapter(), *fp);
+            assert!(cache.best(&prompt, use_).is_none(), "adapter {k} must not see other adapters' L1 entries");
+            fill(&buffers, 10 + 40 * k as u8);
+            let snap = Qwen4Snapshot::capture_from_device(&view, &tokens, &metadata(false), None).unwrap();
+            assert_eq!(snap.adapter_fingerprint(), BASE_ADAPTER_FP);
+            want.push(snapshot_bytes(&snap));
+            cache.put(snap).unwrap();
+            assert_eq!(cache.entries.back().unwrap().adapter_fingerprint(), *fp, "put stamps the active adapter");
+            assert!(cache.spill_to_l2(&view, &tokens, 4).unwrap());
+        }
+        assert_eq!(cache.stored_slots(), 3);
+        assert_eq!(cache.ssd_tier().unwrap().len(), 3, ".bssd entries must coexist");
+        assert_ne!(want[0], want[1]);
+        assert_ne!(want[1], want[2]);
+
+        for (k, fp) in adapters.iter().enumerate() {
+            cache.set_active_adapter(*fp, None);
+            // L1.
+            let (idx, reuse) = cache.best(&prompt, use_).expect("L1 hit");
+            assert_eq!(reuse, 4);
+            assert_eq!(cache.entries[idx].adapter_fingerprint(), *fp);
+            fill(&buffers, 250);
+            assert_eq!(cache.restore(idx, &mut view).unwrap(), (tokens.clone(), 4));
+            let got = Qwen4Snapshot::capture_from_device(&view, &tokens, &metadata(false), None).unwrap();
+            let l1 = snapshot_bytes(&got);
+            assert_eq!(l1.iter().zip(&want[k]).filter(|(a, b)| a != b).count(), 0, "L1 adapter {k}");
+            assert_eq!(l1.len(), want[k].len());
+            // L2.
+            fill(&buffers, 251);
+            let got = cache.restore_from_l2(&mut view, &prompt, use_).unwrap().expect("L2 hit");
+            assert_eq!(got, (tokens.clone(), 4));
+            let snap = Qwen4Snapshot::capture_from_device(&view, &tokens, &metadata(false), None).unwrap();
+            let l2 = snapshot_bytes(&snap);
+            assert_eq!(l2.iter().zip(&want[k]).filter(|(a, b)| a != b).count(), 0, "L2 adapter {k}");
+            assert_eq!(l2.len(), want[k].len());
+        }
+
+        // A restore index for another adapter's entry is refused.
+        cache.set_active_adapter(adapters[1], None);
+        cache.put(Qwen4Snapshot::capture_from_device(&view, &tokens, &metadata(false), None).unwrap()).unwrap();
+        cache.set_active_adapter([0x33; 16], None);
+        assert!(cache.best(&prompt, use_).is_none());
+        assert!(cache.restore(0, &mut view).is_err());
+        assert!(cache.restore_from_l2(&mut view, &prompt, use_).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
