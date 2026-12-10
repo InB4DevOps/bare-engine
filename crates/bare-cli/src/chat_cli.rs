@@ -260,6 +260,7 @@ impl Transport {
                 max_seq_len,
             } => backend.generate_stream(
                 &GenerateParams {
+                    requested_model: None,
                     prompt: history
                         .last()
                         .and_then(|m| m["content"].as_str())

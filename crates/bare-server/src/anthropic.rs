@@ -304,6 +304,7 @@ pub(crate) fn parse(body: &[u8], count_only: bool) -> Result<Parsed, String> {
     }
     Ok(Parsed {
         params: GenerateParams {
+            requested_model: Some(req.model),
             prompt,
             messages,
             tools,

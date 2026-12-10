@@ -4,6 +4,7 @@ pub mod dspark;
 pub mod engine;
 pub mod gpu_weights;
 pub mod lookup;
+pub mod lora;
 pub mod model_engine;
 pub mod prefix_cache;
 pub mod qwen3_moe;
@@ -39,6 +40,10 @@ pub use dspark::{
 pub use engine::paged_batch::{InklingBatchEngine, PagedKvPool, DEFAULT_POOL_TOKENS, MAX_LANES};
 pub use engine::{EngineSnapshot, GenOutput, InklingEngine, DEFAULT_PREFILL_B, MAX_PREFILL_B, MAX_VERIFY_B};
 pub use lookup::SuffixLookup;
+pub use lora::{
+    compute_adapter_fingerprint, inspect_lora_dir, AdapterFingerprint, LoraAdapterInfo,
+    LoraAdapterSpec, BASE_ADAPTER_FP, MAX_LORA_RANK,
+};
 pub use model_engine::{generate_stream, BareModelEngine, ModelKind, SpecTargetEngine, TapSink};
 pub use prefix_cache::{PrefixCache, PrefixLru, PrefixPick, PrefixStore, QwenPrefixCache};
 pub use qwen3_moe::{

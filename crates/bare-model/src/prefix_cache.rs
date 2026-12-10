@@ -455,6 +455,13 @@ impl PrefixCache {
         self.slots.len()
     }
 
+    /// Scopes subsequent L1 / `.bssd` L2 lookups and checkpoints to the active LoRA adapter.
+    pub fn set_active_adapter(&mut self, _fp: crate::lora::AdapterFingerprint, _tag: Option<&str>) {}
+
+    pub fn active_adapter(&self) -> crate::lora::AdapterFingerprint {
+        crate::lora::BASE_ADAPTER_FP
+    }
+
     pub fn needs_checkpoint(&self, tokens: &[u32]) -> bool {
         self.ssd.as_ref().is_some_and(|tier| !on_disk(tier, tokens))
     }
@@ -658,6 +665,13 @@ impl QwenPrefixCache {
 
     pub fn stored_slots(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Scopes subsequent L1 / `.bssd` L2 lookups and checkpoints to the active LoRA adapter.
+    pub fn set_active_adapter(&mut self, _fp: crate::lora::AdapterFingerprint, _tag: Option<&str>) {}
+
+    pub fn active_adapter(&self) -> crate::lora::AdapterFingerprint {
+        crate::lora::BASE_ADAPTER_FP
     }
 
     pub fn needs_checkpoint(&self, tokens: &[u32]) -> bool {

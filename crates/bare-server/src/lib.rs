@@ -159,8 +159,20 @@ impl<'de> Deserialize<'de> for ResponseFormat {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Error prefix recognized by HTTP handlers to emit `404 Not Found` (`model_not_found`).
+pub const MODEL_NOT_FOUND_PREFIX: &str = "model_not_found:";
+
+/// Entry advertised by `GET /v1/models` (base checkpoint or a loaded LoRA adapter).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServedModelInfo {
+    pub id: String,
+    pub root: Option<String>,
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct GenerateParams {
+    pub requested_model: Option<String>,
     pub prompt: String,
     pub messages: Vec<Value>,
     pub tools: Option<Vec<Value>>,
@@ -439,6 +451,25 @@ pub(crate) fn add_generation_metrics(usage: &mut Value, stats: &GenerateStats) {
 pub trait InferenceBackend {
     fn model_id(&self) -> &str;
 
+    /// Base model plus any loaded LoRA adapters exposed on `GET /v1/models`.
+    fn listed_models(&self) -> Vec<ServedModelInfo> {
+        vec![ServedModelInfo {
+            id: self.model_id().to_owned(),
+            root: None,
+            parent: None,
+        }]
+    }
+
+    /// Validates `requested` (`"model"` in request JSON) and returns the canonical model ID to echo.
+    /// Return `Err(format!("{MODEL_NOT_FOUND_PREFIX} ..."))` for HTTP 404.
+    fn resolve_requested_model(&self, requested: Option<&str>) -> Result<String, String> {
+        Ok(requested
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.model_id())
+            .to_owned())
+    }
+
     /// Run on the scheduler thread before accepting jobs.
     fn worker_start(&mut self) {}
 
@@ -586,6 +617,7 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
     let (_, prompt, image_urls) = extract_chat_multimodal(&parsed.messages).unwrap_or_default();
     Ok((
         GenerateParams {
+            requested_model: None,
             prompt,
             messages: parsed.messages,
             tools: parsed.tools,
@@ -1190,6 +1222,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 return;
             }
             let params = GenerateParams {
+                requested_model: None,
                 prompt: parsed.prompt,
                 messages: Vec::new(),
                 tools: None,

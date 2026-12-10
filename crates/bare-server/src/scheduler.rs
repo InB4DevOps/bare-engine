@@ -98,6 +98,20 @@ impl Drop for ConnectionEvents {
 
 pub trait BatchInferenceBackend {
     fn model_id(&self) -> &str;
+    fn listed_models(&self) -> Vec<crate::ServedModelInfo> {
+        vec![crate::ServedModelInfo {
+            id: self.model_id().to_owned(),
+            root: None,
+            parent: None,
+        }]
+    }
+    fn resolve_requested_model(&self, requested: Option<&str>) -> Result<String, String> {
+        Ok(requested
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.model_id())
+            .to_owned())
+    }
     fn max_batch_size(&self) -> usize;
     fn worker_start(&mut self) {}
     fn multimodal_rejection(&self) -> Option<&'static str> {
@@ -124,6 +138,12 @@ pub trait BatchInferenceBackend {
 impl<B: InferenceBackend> BatchInferenceBackend for B {
     fn model_id(&self) -> &str {
         InferenceBackend::model_id(self)
+    }
+    fn listed_models(&self) -> Vec<crate::ServedModelInfo> {
+        InferenceBackend::listed_models(self)
+    }
+    fn resolve_requested_model(&self, requested: Option<&str>) -> Result<String, String> {
+        InferenceBackend::resolve_requested_model(self, requested)
     }
     fn max_batch_size(&self) -> usize {
         1

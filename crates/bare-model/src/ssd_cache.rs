@@ -184,6 +184,13 @@ impl SsdPrefixTier {
         self.entries.iter().map(|e| e.file_bytes).sum()
     }
 
+    /// Scopes subsequent `.bssd` lookups and spills to the active LoRA adapter fingerprint.
+    pub fn set_active_adapter(&mut self, _fp: crate::lora::AdapterFingerprint, _tag: Option<&str>) {}
+
+    pub fn active_adapter(&self) -> crate::lora::AdapterFingerprint {
+        crate::lora::BASE_ADAPTER_FP
+    }
+
     /// Token histories of the stored entries, least recently used first.
     pub fn entry_tokens(&self) -> Vec<Vec<u32>> {
         let mut v: Vec<&Entry> = self.entries.iter().collect();

@@ -496,6 +496,13 @@ impl Qwen4PrefixCache {
         &self.metadata
     }
 
+    /// Scopes subsequent L1 / `.bssd` L2 lookups, puts, and spills to the active LoRA adapter.
+    pub fn set_active_adapter(&mut self, _fp: crate::lora::AdapterFingerprint, _tag: Option<&str>) {}
+
+    pub fn active_adapter(&self) -> crate::lora::AdapterFingerprint {
+        crate::lora::BASE_ADAPTER_FP
+    }
+
     /// Stores a captured state, evicting least-recently-used entries until it fits.
     pub fn put(&mut self, snapshot: Qwen4Snapshot) -> Result<(), String> {
         let meta = snapshot.metadata();

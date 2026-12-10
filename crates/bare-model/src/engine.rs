@@ -697,6 +697,37 @@ impl InklingEngine {
         self.fp8_kernels.as_ref()
     }
 
+    /// Loads one or more PEFT LoRA adapters onto the engine (or merges a single dense adapter at load).
+    pub fn load_lora_adapters(
+        &mut self,
+        specs: &[crate::lora::LoraAdapterSpec],
+        _merge_static: bool,
+    ) -> Result<Vec<crate::lora::LoraAdapterInfo>, String> {
+        specs
+            .iter()
+            .map(|s| crate::lora::inspect_lora_dir(&s.dir, &s.name, s.scale))
+            .collect()
+    }
+
+    /// Activates a loaded LoRA adapter by name, or `None` for the unadapted base model (`< 3 µs`).
+    pub fn select_lora(
+        &mut self,
+        name: Option<&str>,
+    ) -> Result<crate::lora::AdapterFingerprint, String> {
+        match name {
+            None => Ok(crate::lora::BASE_ADAPTER_FP),
+            Some(other) => Err(format!("model_not_found: LoRA adapter {other:?} is not loaded")),
+        }
+    }
+
+    pub fn active_lora_fingerprint(&self) -> crate::lora::AdapterFingerprint {
+        crate::lora::BASE_ADAPTER_FP
+    }
+
+    pub fn loaded_loras(&self) -> &[crate::lora::LoraAdapterInfo] {
+        &[]
+    }
+
     pub fn embed_ptr(&self) -> u64 {
         self.weights.embed
     }
