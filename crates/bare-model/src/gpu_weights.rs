@@ -505,4 +505,49 @@ impl GpuFp8DenseStore {
             layers,
         })
     }
+
+    /// Re-quantizes every matrix in place from the (modified) BF16 `weights`, e.g. after a
+    /// statically merged LoRA: the result equals `quantize_from` of the merged weights.
+    pub fn requantize_from(
+        &self,
+        weights: &GpuWeightStore,
+        cfg: &InklingModelConfig,
+        fp8k: &Fp8DenseKernels,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let tc = &cfg.text_config;
+        let h = tc.hidden_size;
+        let q_dim = tc.num_attention_heads * tc.head_dim;
+        let kv_dim = tc.num_key_value_heads * tc.head_dim;
+        let r_dim = tc.num_attention_heads * tc.d_rel;
+        let dyn_rows = tc.num_key_value_heads * tc.sconv_kernel_size;
+        let ctrl_rank = tc.loop_config.gate_rank;
+        let q = |src_bf16: u64, dst: &GpuFp8Mat, n: usize, k: usize| -> Result<(), String> {
+            fp8k.quantize_bf16_to_fp8_rowwise(stream, src_bf16, n as i32, k as i32, dst.weight, dst.scale)
+                .map_err(|e| e.to_string())
+        };
+        q(weights.unembed, &self.unembed, tc.vocab_size, h)?;
+        for (l, f) in weights.layers.iter().zip(&self.layers) {
+            q(l.wq_du, &f.wq_du, q_dim, h)?;
+            q(l.wk_dv, &f.wk_dv, kv_dim, h)?;
+            q(l.wv_dv, &f.wv_dv, kv_dim, h)?;
+            q(l.wr_du, &f.wr_du, r_dim, h)?;
+            q(l.gate_attn, &f.gate_attn, q_dim, h)?;
+            q(l.attn_sink_proj, &f.attn_sink_proj, tc.num_attention_heads, h)?;
+            q(l.wo_ud, &f.wo_ud, h, q_dim)?;
+            if let (GpuSconv::Dynamic { weight_proj, .. }, Some(m)) = (l.k_sconv, &f.k_sconv_dyn) {
+                q(weight_proj, m, dyn_rows, h)?;
+            }
+            if let (GpuSconv::Dynamic { weight_proj, .. }, Some(m)) = (l.v_sconv, &f.v_sconv_dyn) {
+                q(weight_proj, m, dyn_rows, h)?;
+            }
+            if let (Some(c), Some(fc)) = (l.controllers.as_ref(), f.controllers.as_ref()) {
+                q(c.attn.down, &fc.attn_down, ctrl_rank, 2 * h)?;
+                q(c.k.down, &fc.k_down, ctrl_rank, 2 * h)?;
+                q(c.v.down, &fc.v_down, ctrl_rank, 2 * h)?;
+                q(c.mlp.down, &fc.mlp_down, ctrl_rank, 2 * h)?;
+            }
+        }
+        stream.synchronize().map_err(|e| e.to_string())
+    }
 }

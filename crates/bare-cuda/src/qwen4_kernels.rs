@@ -1218,6 +1218,34 @@ impl Qwen4Kernels {
         routing: &MoeRouting,
         probs: u64,
     ) -> Result<(), CudaError> {
+        self.moe_router_with(
+            stream,
+            x,
+            router_w,
+            m,
+            n_experts,
+            topk,
+            routing,
+            probs,
+            &|_| Ok(()),
+        )
+    }
+
+    /// [`Self::moe_router`] with a hook run on the precomputed BF16 router logits
+    /// (`routing.logits [M, E]`, required non-zero when the hook does anything) before top-k:
+    /// the LoRA router delta.
+    pub fn moe_router_with(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        router_w: u64,
+        m: usize,
+        n_experts: usize,
+        topk: usize,
+        routing: &MoeRouting,
+        probs: u64,
+        logits_hook: &dyn Fn(u64) -> Result<(), CudaError>,
+    ) -> Result<(), CudaError> {
         ensure(
             n_experts <= 512 && (1..=8).contains(&topk) && topk <= n_experts,
             || format!("router E {n_experts} topk {topk}"),
@@ -1234,6 +1262,7 @@ impl Qwen4Kernels {
                 n_experts,
                 HIDDEN,
             )?;
+            logits_hook(routing.logits)?;
         }
         self.launch(
             self.router,
@@ -1439,6 +1468,23 @@ impl Qwen4Kernels {
         scratch: &MoeScratch,
         m: usize,
     ) -> Result<(), CudaError> {
+        self.shared_expert_with(stream, x, sh, scratch, m, 0, &|_, _| Ok(()))
+    }
+
+    /// [`Self::shared_expert`] with LoRA pre-activation deltas: for `M <= 8`, `delta_gu`
+    /// (`[M, 2 I]` BF16, gate | up; 0 = none) is added to the gate / up projections inside
+    /// the fused kernel before `silu(gate) * up`; for prefill, `gu_hook(gate, up)` runs on the
+    /// `[M, I]` BF16 gate / up projections before the silu-mul.
+    pub fn shared_expert_with(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        sh: &SharedExpert,
+        scratch: &MoeScratch,
+        m: usize,
+        delta_gu: u64,
+        gu_hook: &dyn Fn(u64, u64) -> Result<(), CudaError>,
+    ) -> Result<(), CudaError> {
         let it = sh.inter as usize;
         let down = Dense {
             w: sh.down,
@@ -1476,6 +1522,7 @@ impl Qwen4Kernels {
                 HIDDEN,
                 false,
             )?;
+            gu_hook(g, u)?;
             let n = m * it;
             self.launch(
                 self.silu_mul,
@@ -1533,6 +1580,7 @@ impl Qwen4Kernels {
                     Arg::I(m as i32),
                     Arg::I(HIDDEN as i32),
                     Arg::I(it as i32),
+                    Arg::P(delta_gu),
                 ],
             )?;
         } else {
@@ -1552,6 +1600,7 @@ impl Qwen4Kernels {
                     Arg::I(m as i32),
                     Arg::I(HIDDEN as i32),
                     Arg::I(it as i32),
+                    Arg::P(delta_gu),
                 ],
             )?;
         }

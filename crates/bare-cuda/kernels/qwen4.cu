@@ -2041,7 +2041,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w2_w4a4(
 extern "C" __global__ void qwen4_shared_gate_up_bf16(const bf16* __restrict__ x, const bf16* __restrict__ wg,
                                                      const bf16* __restrict__ wu, const bf16* __restrict__ wsg,
                                                      bf16* __restrict__ h, bf16* __restrict__ sg, int M, int H,
-                                                     int I) {
+                                                     int I, const bf16* __restrict__ delta_gu) {
     const int r0 = blockIdx.y * 8;
     if (r0 >= M) return;
     const int nr = min(8, M - r0);
@@ -2061,7 +2061,15 @@ extern "C" __global__ void qwen4_shared_gate_up_bf16(const bf16* __restrict__ x,
     warp_dot_rows<8>(wg + (long long)j * H, xr, H, nr, H, ag);
     warp_dot_rows<8>(wu + (long long)j * H, xr, H, nr, H, au);
     if (lane == 0)
-        for (int r = 0; r < nr; ++r) h[(long long)(r0 + r) * I + j] = f2bf(rbf(silu_f(rbf(ag[r]))) * rbf(au[r]));
+        for (int r = 0; r < nr; ++r) {
+            float g = rbf(ag[r]), u = rbf(au[r]);
+            if (delta_gu) {  // LoRA pre-activation deltas [M, 2 I] (gate | up)
+                const bf16* d = delta_gu + (long long)(r0 + r) * 2 * I;
+                g = rbf(g + bf(d[j]));
+                u = rbf(u + bf(d[I + j]));
+            }
+            h[(long long)(r0 + r) * I + j] = f2bf(rbf(silu_f(g)) * u);
+        }
 }
 
 // =======================================================================================
@@ -2307,7 +2315,8 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_dense_gemm_mma(const bf1
 extern "C" __global__ void qwen4_shared_gate_up_fp8(const bf16* __restrict__ x, const uint8_t* __restrict__ wg,
                                                     const float* __restrict__ sgs, const uint8_t* __restrict__ wu,
                                                     const float* __restrict__ sus, const bf16* __restrict__ wsg,
-                                                    bf16* __restrict__ h, bf16* __restrict__ sg, int M, int H, int I) {
+                                                    bf16* __restrict__ h, bf16* __restrict__ sg, int M, int H, int I,
+                                                    const bf16* __restrict__ delta_gu) {
     const int r0 = blockIdx.y * 8;
     if (r0 >= M) return;
     const int nr = min(8, M - r0);
@@ -2328,8 +2337,15 @@ extern "C" __global__ void qwen4_shared_gate_up_fp8(const bf16* __restrict__ x, 
     warp_dot_rows_fp8<8>(wu + (long long)j * H, xr, H, nr, H, au);
     const float s_g = __ldg(sgs + j), s_u = __ldg(sus + j);
     if (lane == 0)
-        for (int r = 0; r < nr; ++r)
-            h[(long long)(r0 + r) * I + j] = f2bf(rbf(silu_f(rbf(ag[r] * s_g))) * rbf(au[r] * s_u));
+        for (int r = 0; r < nr; ++r) {
+            float g = rbf(ag[r] * s_g), u = rbf(au[r] * s_u);
+            if (delta_gu) {  // LoRA pre-activation deltas [M, 2 I] (gate | up)
+                const bf16* d = delta_gu + (long long)(r0 + r) * 2 * I;
+                g = rbf(g + bf(d[j]));
+                u = rbf(u + bf(d[I + j]));
+            }
+            h[(long long)(r0 + r) * I + j] = f2bf(rbf(silu_f(g)) * u);
+        }
 }
 
 // h = bf16(bf16(silu(g)) * u) over n BF16 elements (prefill shared expert after MMA).

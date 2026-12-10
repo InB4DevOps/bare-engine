@@ -19,6 +19,7 @@ use std::path::Path;
 
 use bare_cuda::fp8_kernels::Fp8DenseKernels;
 use bare_cuda::kernels::InklingKernels;
+use bare_cuda::lora_kernels::LoraOut;
 use bare_cuda::qwen4_kernels::{
     DeltaNetIn, Dense, MoeMode, MoeRouting, MoeScratch, NvFp4Experts, PleTable, Pos, QsaCache,
     QsaIndexer, QsaSelection, Qwen4Kernels, Rows, SharedExpert, DN_CONV_DIM, DN_HEAD_DIM,
@@ -29,6 +30,10 @@ use bare_cuda::{CudaContext, CudaError, CudaGraphExec, CudaStream, DeviceBuffer}
 use bare_runtime::mem_guard::MemoryGuard;
 
 use crate::engine::{MAX_PREFILL_B, MAX_VERIFY_B};
+use crate::lora::{
+    AdapterFingerprint, LoraAdapterInfo, LoraAdapterSpec, LoraBank, LoraHookDesc, LoraHookRegistry,
+    LoraMergeTarget,
+};
 use crate::qwen4_cache::Qwen4DeviceStateView;
 use crate::qwen4_config::Qwen4Config;
 use crate::qwen4_engine::{
@@ -234,6 +239,12 @@ struct Net {
     s: Scratch,
     io: Io,
     taps: TapCfg,
+    /// LoRA adapters (dynamic side branches through `d_active_lora`, or merged weights).
+    lora: Option<LoraBank>,
+    /// Hook ids per layer (index `layers.len()`: global hooks such as `lm_head`).
+    hooks: Vec<HashMap<&'static str, usize>>,
+    /// `[8, 2 * sh_inter]` BF16 shared-expert gate | up LoRA deltas (decode / verify).
+    delta_gu: Option<DeviceBuffer>,
     _scratch: Vec<DeviceBuffer>,
 }
 
@@ -249,6 +260,7 @@ pub struct CudaQwen4Backend {
     pos: usize,
     max_seq_len: usize,
     last_verify: usize,
+    captures: usize,
     ctx: CudaContext,
 }
 
@@ -464,6 +476,9 @@ impl CudaQwen4Backend {
                     layers: Vec::new(),
                     mode: Qwen4TapMode::default(),
                 },
+                lora: None,
+                hooks: Vec::new(),
+                delta_gu: None,
                 _scratch: keep,
             },
             ik,
@@ -473,6 +488,7 @@ impl CudaQwen4Backend {
             pos: 0,
             max_seq_len,
             last_verify: 0,
+            captures: 0,
             full: None,
             host_taps: None,
             ctx,
@@ -508,6 +524,7 @@ impl CudaQwen4Backend {
         if !self.graphs.contains_key(&(seq, m)) {
             let net = &self.net;
             let graph = CudaGraphExec::capture(&net.stream, || net.seq(seq, m)).map_err(e)?;
+            self.captures += 1;
             self.graphs.insert((seq, m), graph);
         }
         self.graphs[&(seq, m)].launch(&self.net.stream).map_err(e)
@@ -661,7 +678,331 @@ fn check_config(c: &Qwen4Config, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn dense_target(m: &DenseMatrix) -> Option<LoraMergeTarget> {
+    Some(LoraMergeTarget {
+        weight: m.weight_ptr(),
+        fp8_scale: m.scale_ptr().unwrap_or(0),
+        rows_total: m.shape().0,
+        row_offset: 0,
+    })
+}
+
+fn bf16_target(b: &DeviceBuffer, rows: usize) -> Option<LoraMergeTarget> {
+    Some(LoraMergeTarget {
+        weight: p(b),
+        fp8_scale: 0,
+        rows_total: rows,
+        row_offset: 0,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hook(
+    key: String,
+    k: usize,
+    out: usize,
+    off: usize,
+    ld: usize,
+    dynamic: bool,
+    merge: Option<LoraMergeTarget>,
+) -> LoraHookDesc {
+    LoraHookDesc {
+        key,
+        in_features: k,
+        out_rows: out,
+        row_offset: off,
+        ld_out: ld,
+        dynamic,
+        merge,
+    }
+}
+
 impl Net {
+    /// Every adaptable linear of the checkpoint (canonical PEFT keys) and its hook ids.
+    fn lora_registry(&self) -> (LoraHookRegistry, Vec<HashMap<&'static str, usize>>) {
+        let mut reg = LoraHookRegistry::new();
+        let mut ids = Vec::with_capacity(self.w.layers.len() + 1);
+        let hc = |reg: &mut LoraHookRegistry, pre: &str, w: &Qwen4HcWeights| {
+            let low = w.mix_down_bf16.len_bytes() / 2 / RESID;
+            reg.add(hook(
+                format!("{pre}.input_mix_weight_down"),
+                RESID,
+                low,
+                0,
+                low,
+                false,
+                bf16_target(&w.mix_down_bf16, low),
+            ));
+            reg.add(hook(
+                format!("{pre}.input_mix_weight_up"),
+                low,
+                RESID,
+                0,
+                RESID,
+                false,
+                bf16_target(&w.mix_up_bf16, RESID),
+            ));
+        };
+        let (e_n, si) = (self.d.experts, self.d.sh_inter);
+        for (l, lw) in self.w.layers.iter().enumerate() {
+            let mut m: HashMap<&'static str, usize> = HashMap::new();
+            let pre = format!("layers.{l}");
+            hc(
+                &mut reg,
+                &format!("{pre}.attn_hyper_connection"),
+                &lw.attn_hc,
+            );
+            hc(&mut reg, &format!("{pre}.mlp_hyper_connection"), &lw.mlp_hc);
+            match &lw.stage {
+                Qwen4StageWeights::Linear {
+                    in_proj_qkv,
+                    in_proj_z,
+                    in_proj_a_bf16,
+                    in_proj_b_bf16,
+                    out_proj,
+                    ..
+                } => {
+                    let a = format!("{pre}.linear_attn");
+                    let qk = DN_QK_HEADS * DN_HEAD_DIM;
+                    let t = dense_target(in_proj_qkv);
+                    for (name, key, off, out) in [
+                        ("qkv", "in_proj_qkv", 0, DN_CONV_DIM),
+                        ("q", "q_proj", 0, qk),
+                        ("k", "k_proj", qk, qk),
+                        ("v", "v_proj", 2 * qk, DN_O),
+                    ] {
+                        let t = t.map(|t| LoraMergeTarget {
+                            row_offset: off,
+                            ..t
+                        });
+                        let id = reg.add(hook(
+                            format!("{a}.{key}"),
+                            HIDDEN,
+                            out,
+                            off,
+                            DN_CONV_DIM,
+                            true,
+                            t,
+                        ));
+                        m.insert(name, id);
+                    }
+                    let z = reg.add(hook(
+                        format!("{a}.in_proj_z"),
+                        HIDDEN,
+                        DN_O,
+                        0,
+                        DN_O,
+                        true,
+                        dense_target(in_proj_z),
+                    ));
+                    m.insert("z", z);
+                    for (name, key, buf) in [
+                        ("a", "in_proj_a", in_proj_a_bf16),
+                        ("b", "in_proj_b", in_proj_b_bf16),
+                    ] {
+                        let id = reg.add(hook(
+                            format!("{a}.{key}"),
+                            HIDDEN,
+                            DN_V_HEADS,
+                            0,
+                            DN_V_HEADS,
+                            true,
+                            bf16_target(buf, DN_V_HEADS),
+                        ));
+                        m.insert(name, id);
+                    }
+                    let o = reg.add(hook(
+                        format!("{a}.out_proj"),
+                        DN_O,
+                        HIDDEN,
+                        0,
+                        HIDDEN,
+                        true,
+                        dense_target(out_proj),
+                    ));
+                    m.insert("dn_out", o);
+                }
+                Qwen4StageWeights::FullQsa {
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    o_proj,
+                    index_qk_proj_bf16,
+                    ..
+                } => {
+                    let a = format!("{pre}.self_attn");
+                    for (name, key, out, t) in [
+                        ("qg", "q_proj", QG_W, dense_target(q_proj)),
+                        ("kp", "k_proj", KV_W, dense_target(k_proj)),
+                        ("vp", "v_proj", KV_W, dense_target(v_proj)),
+                    ] {
+                        let id = reg.add(hook(format!("{a}.{key}"), HIDDEN, out, 0, out, true, t));
+                        m.insert(name, id);
+                    }
+                    let o = reg.add(hook(
+                        format!("{a}.o_proj"),
+                        ATTN_OUT,
+                        HIDDEN,
+                        0,
+                        HIDDEN,
+                        true,
+                        dense_target(o_proj),
+                    ));
+                    m.insert("qsa_out", o);
+                    let ix = reg.add(hook(
+                        format!("{a}.indexer.index_qk_proj"),
+                        HIDDEN,
+                        IQK_W,
+                        0,
+                        IQK_W,
+                        true,
+                        bf16_target(index_qk_proj_bf16, IQK_W),
+                    ));
+                    m.insert("iqk", ix);
+                }
+            }
+            if let Some(pw) = &lw.ple {
+                let kp = reg.add(hook(
+                    format!("{pre}.ple.key_proj"),
+                    HIDDEN,
+                    RESID,
+                    0,
+                    RESID,
+                    true,
+                    dense_target(&pw.key_proj),
+                ));
+                m.insert("ple_k", kp);
+                let vp = reg.add(hook(
+                    format!("{pre}.ple.value_proj"),
+                    HIDDEN,
+                    HIDDEN,
+                    0,
+                    HIDDEN,
+                    true,
+                    dense_target(&pw.value_proj),
+                ));
+                m.insert("ple_v", vp);
+            }
+            let mw = &lw.moe;
+            let mlp = format!("{pre}.mlp");
+            let r = reg.add(hook(
+                format!("{mlp}.gate"),
+                HIDDEN,
+                e_n,
+                0,
+                e_n,
+                true,
+                bf16_target(&mw.router_gate_bf16, e_n),
+            ));
+            m.insert("router", r);
+            // gate / up: primary = decode delta scratch [8, 2 I]; twin = prefill [M, I] buffer
+            for (name, pre_name, key, off, t) in [
+                (
+                    "sh_g",
+                    "sh_g_pre",
+                    "gate_proj",
+                    0,
+                    dense_target(&mw.shared_gate),
+                ),
+                (
+                    "sh_u",
+                    "sh_u_pre",
+                    "up_proj",
+                    si,
+                    dense_target(&mw.shared_up),
+                ),
+            ] {
+                let id = reg.add(hook(
+                    format!("{mlp}.shared_expert.{key}"),
+                    HIDDEN,
+                    si,
+                    off,
+                    2 * si,
+                    true,
+                    t,
+                ));
+                let twin = reg.add_twin(
+                    id,
+                    hook(
+                        format!("{mlp}.shared_expert.{key}#prefill"),
+                        HIDDEN,
+                        si,
+                        0,
+                        si,
+                        true,
+                        None,
+                    ),
+                );
+                m.insert(name, id);
+                m.insert(pre_name, twin);
+            }
+            let dn = reg.add(hook(
+                format!("{mlp}.shared_expert.down_proj"),
+                si,
+                HIDDEN,
+                0,
+                HIDDEN,
+                true,
+                dense_target(&mw.shared_down),
+            ));
+            m.insert("sh_down", dn);
+            let sg = reg.add(hook(
+                format!("{mlp}.shared_expert_gate"),
+                HIDDEN,
+                1,
+                0,
+                1,
+                true,
+                bf16_target(&mw.shared_expert_gate_bf16, 1),
+            ));
+            m.insert("sh_sg", sg);
+            ids.push(m);
+        }
+        let mut g: HashMap<&'static str, usize> = HashMap::new();
+        hc(&mut reg, "hyper_connection_mixer", &self.w.final_hc);
+        let v = self.d.vocab;
+        let lm = reg.add(hook(
+            "lm_head".into(),
+            HIDDEN,
+            v,
+            0,
+            v,
+            true,
+            dense_target(&self.w.lm_head),
+        ));
+        g.insert("lm_head", lm);
+        ids.push(g);
+        (reg, ids)
+    }
+
+    /// LoRA side branch of hook `name` of layer `l` (`self.w.layers.len()` = global).
+    #[allow(clippy::too_many_arguments)]
+    fn lora(
+        &self,
+        l: usize,
+        name: &str,
+        x: u64,
+        ldx: usize,
+        y: u64,
+        m: usize,
+        out: LoraOut,
+    ) -> Result<(), CudaError> {
+        let Some(bank) = &self.lora else {
+            return Ok(());
+        };
+        match self.hooks.get(l).and_then(|h| h.get(name)) {
+            Some(&id) => bank.apply(&self.stream, id, x, ldx, y, m, out),
+            None => Ok(()),
+        }
+    }
+
+    fn lora_hooked(&self, l: usize, name: &str) -> bool {
+        match (&self.lora, self.hooks.get(l).and_then(|h| h.get(name))) {
+            (Some(bank), Some(&id)) => bank.is_hooked(id),
+            _ => false,
+        }
+    }
+
     fn ntaps(&self) -> usize {
         self.taps.layers.len()
     }
@@ -735,7 +1076,7 @@ impl Net {
             let lw = &self.w.layers[l];
             let rt = &self.layers[l];
             if let (Some(pw), Some(pr)) = (&lw.ple, &rt.ple) {
-                self.ple(pw, pr, st, ids)?;
+                self.ple(l, pw, pr, st, ids)?;
             }
             self.mix(&lw.attn_hc, st.m)?;
             match self.taps.mode {
@@ -747,15 +1088,15 @@ impl Net {
             }
             match &lw.stage {
                 Qwen4StageWeights::Linear { .. } => {
-                    self.deltanet(&lw.stage, rt.dn.as_ref().expect("DeltaNet state"), st)?
+                    self.deltanet(l, &lw.stage, rt.dn.as_ref().expect("DeltaNet state"), st)?
                 }
                 Qwen4StageWeights::FullQsa { .. } => {
-                    self.qsa(&lw.stage, rt.qsa.as_ref().expect("QSA state"), st)?
+                    self.qsa(l, &lw.stage, rt.qsa.as_ref().expect("QSA state"), st)?
                 }
             }
             self.combine(&lw.attn_hc, sc.block_out, st.m)?;
             self.mix(&lw.mlp_hc, st.m)?;
-            self.moe(&lw.moe, st.m)?;
+            self.moe(l, &lw.moe, st.m)?;
             self.combine(&lw.mlp_hc, sc.moe_out, st.m)?;
             match self.taps.mode {
                 Qwen4TapMode::Stream0 => self.tap(st, l, sc.x, RESID, false)?,
@@ -783,6 +1124,15 @@ impl Net {
                 HIDDEN,
                 true,
             )?;
+            self.lora(
+                n_layers,
+                "lm_head",
+                x,
+                HIDDEN,
+                st.logits,
+                rows,
+                LoraOut::F32Add,
+            )?;
             let out = p(&self.io.out);
             if st.argmax_all {
                 k.argmax_rows(s, st.logits, v, v, rows, out)?;
@@ -793,7 +1143,14 @@ impl Net {
         Ok(())
     }
 
-    fn ple(&self, pw: &Qwen4PleWeights, pr: &PleRt, st: &Step, ids: u64) -> Result<(), CudaError> {
+    fn ple(
+        &self,
+        l: usize,
+        pw: &Qwen4PleWeights,
+        pr: &PleRt,
+        st: &Step,
+        ids: u64,
+    ) -> Result<(), CudaError> {
         let (k, s, sc, m, eps) = (&self.k, &self.stream, &self.s, st.m, self.d.eps);
         let table = PleTable {
             shard_ptrs: p(&pw.d_shard_ptrs),
@@ -817,6 +1174,15 @@ impl Net {
             RESID,
             HIDDEN,
             false,
+        )?;
+        self.lora(
+            l,
+            "ple_k",
+            sc.ple_emb,
+            HIDDEN,
+            sc.ple_kp,
+            m,
+            LoraOut::Bf16Add,
         )?;
         let wl = |b: &DeviceBuffer| b.len_bytes() / 2;
         k.rmsnorm_1pw_grouped(
@@ -843,6 +1209,15 @@ impl Net {
             HIDDEN,
             HIDDEN,
             false,
+        )?;
+        self.lora(
+            l,
+            "ple_v",
+            sc.ple_emb,
+            HIDDEN,
+            sc.ple_v,
+            m,
+            LoraOut::Bf16Add,
         )?;
         k.rmsnorm_1pw_grouped(
             s,
@@ -900,7 +1275,13 @@ impl Net {
         }
     }
 
-    fn deltanet(&self, stage: &Qwen4StageWeights, dn: &DnRt, st: &Step) -> Result<(), CudaError> {
+    fn deltanet(
+        &self,
+        l: usize,
+        stage: &Qwen4StageWeights,
+        dn: &DnRt,
+        st: &Step,
+    ) -> Result<(), CudaError> {
         let Qwen4StageWeights::Linear {
             in_proj_qkv,
             in_proj_z,
@@ -933,6 +1314,9 @@ impl Net {
             HIDDEN,
             false,
         )?;
+        for name in ["qkv", "q", "k", "v"] {
+            self.lora(l, name, sc.mixed, HIDDEN, pre, m, LoraOut::Bf16Add)?;
+        }
         k.dense_linear(
             s,
             sc.mixed,
@@ -945,6 +1329,7 @@ impl Net {
             HIDDEN,
             false,
         )?;
+        self.lora(l, "z", sc.mixed, HIDDEN, sc.dn_z, m, LoraOut::Bf16Add)?;
         k.dense_linear(
             s,
             sc.mixed,
@@ -969,6 +1354,8 @@ impl Net {
             HIDDEN,
             false,
         )?;
+        self.lora(l, "a", sc.mixed, HIDDEN, a, m, LoraOut::Bf16Add)?;
+        self.lora(l, "b", sc.mixed, HIDDEN, b, m, LoraOut::Bf16Add)?;
         let commit = (!verify).then_some(Rows::Host(m as i32));
         k.deltanet_conv_silu(s, pre, post, p(&dn.conv), p(conv1d_bf16), m, commit)?;
         let inp = self.dn_in(stage, post, a, b);
@@ -989,10 +1376,25 @@ impl Net {
             HIDDEN,
             DN_O,
             false,
+        )?;
+        self.lora(
+            l,
+            "dn_out",
+            sc.dn_y,
+            DN_O,
+            sc.block_out,
+            m,
+            LoraOut::Bf16Add,
         )
     }
 
-    fn qsa(&self, stage: &Qwen4StageWeights, q: &QsaRt, st: &Step) -> Result<(), CudaError> {
+    fn qsa(
+        &self,
+        l: usize,
+        stage: &Qwen4StageWeights,
+        q: &QsaRt,
+        st: &Step,
+    ) -> Result<(), CudaError> {
         let Qwen4StageWeights::FullQsa {
             q_proj,
             k_proj,
@@ -1056,6 +1458,9 @@ impl Net {
             HIDDEN,
             false,
         )?;
+        for (name, y) in [("qg", sc.qg), ("kp", sc.kp), ("vp", sc.vp), ("iqk", sc.iqk)] {
+            self.lora(l, name, sc.mixed, HIDDEN, y, m, LoraOut::Bf16Add)?;
+        }
         let cache = QsaCache {
             k: p(&q.k),
             v: p(&q.v),
@@ -1146,10 +1551,19 @@ impl Net {
             HIDDEN,
             ATTN_OUT,
             false,
+        )?;
+        self.lora(
+            l,
+            "qsa_out",
+            sc.attn,
+            ATTN_OUT,
+            sc.block_out,
+            m,
+            LoraOut::Bf16Add,
         )
     }
 
-    fn moe(&self, mw: &Qwen4MoeWeights, m: usize) -> Result<(), CudaError> {
+    fn moe(&self, l: usize, mw: &Qwen4MoeWeights, m: usize) -> Result<(), CudaError> {
         let d = &self.d;
         let experts = NvFp4Experts {
             w13_packed: p(&mw.w13_packed),
@@ -1175,19 +1589,61 @@ impl Net {
             down_scale: mw.shared_down.scale_ptr().unwrap_or(0),
         };
         let sc = &self.s;
-        self.k.moe_forward(
-            &self.stream,
-            d.mode,
-            sc.mixed,
+        if !self.lora.as_ref().is_some_and(|b| b.any_hooked()) {
+            return self.k.moe_forward(
+                &self.stream,
+                d.mode,
+                sc.mixed,
+                p(&mw.router_gate_bf16),
+                &experts,
+                &shared,
+                &sc.routing,
+                &sc.moe,
+                sc.moe_out,
+                m,
+                d.topk,
+            );
+        }
+        // moe_forward with the LoRA router / shared-expert side branches
+        let (k, s) = (&self.k, &self.stream);
+        let x = sc.mixed;
+        k.moe_router_with(
+            s,
+            x,
             p(&mw.router_gate_bf16),
-            &experts,
-            &shared,
-            &sc.routing,
-            &sc.moe,
-            sc.moe_out,
             m,
+            d.experts,
             d.topk,
-        )
+            &sc.routing,
+            0,
+            &|logits| self.lora(l, "router", x, HIDDEN, logits, m, LoraOut::Bf16Add),
+        )?;
+        k.moe_align(s, &sc.routing, m, d.topk, d.experts)?;
+        k.moe_experts(s, d.mode, x, &experts, &sc.routing, &sc.moe, m, d.topk)?;
+        let gu = self.lora_hooked(l, "sh_g") || self.lora_hooked(l, "sh_u");
+        let delta = match (&self.delta_gu, gu && m <= MAX_VERIFY_B) {
+            (Some(buf), true) => {
+                self.lora(l, "sh_g", x, HIDDEN, p(buf), m, LoraOut::Bf16Write)?;
+                self.lora(l, "sh_u", x, HIDDEN, p(buf), m, LoraOut::Bf16Write)?;
+                p(buf)
+            }
+            _ => 0,
+        };
+        k.shared_expert_with(s, x, &shared, &sc.moe, m, delta, &|g, u| {
+            self.lora(l, "sh_g_pre", x, HIDDEN, g, m, LoraOut::Bf16Add)?;
+            self.lora(l, "sh_u_pre", x, HIDDEN, u, m, LoraOut::Bf16Add)
+        })?;
+        self.lora(
+            l,
+            "sh_down",
+            sc.moe.sh_h,
+            d.sh_inter,
+            sc.moe.sh_y,
+            m,
+            LoraOut::Bf16Add,
+        )?;
+        self.lora(l, "sh_sg", x, HIDDEN, sc.moe.sh_gate, m, LoraOut::Bf16Add)?;
+        k.moe_combine(s, &sc.routing, &sc.moe, true, sc.moe_out, m, d.topk)
     }
 
     /// Replays the stateful part of the last `m`-row verify for `acc` accepted rows, copies
@@ -1340,6 +1796,7 @@ impl Qwen4Backend for CudaQwen4Backend {
                 let net = &self.net;
                 let graph =
                     CudaGraphExec::capture(&net.stream, || net.seq(Seq::Decode, 1)).map_err(e)?;
+                self.captures += 1;
                 self.graphs.insert((Seq::Decode, 1), graph);
             }
             for seq in [Seq::Verify, Seq::Commit] {
@@ -1347,6 +1804,7 @@ impl Qwen4Backend for CudaQwen4Backend {
                     let net = &self.net;
                     let graph =
                         CudaGraphExec::capture(&net.stream, || net.seq(seq, m)).map_err(e)?;
+                    self.captures += 1;
                     self.graphs.insert((seq, m), graph);
                 }
             }
@@ -1363,6 +1821,7 @@ impl Qwen4Backend for CudaQwen4Backend {
                 let net = &self.net;
                 let graph =
                     CudaGraphExec::capture(&net.stream, || net.seq(Seq::Accept, m)).map_err(e)?;
+                self.captures += 1;
                 self.graphs.insert((Seq::Accept, m), graph);
             }
         }
@@ -1563,7 +2022,573 @@ impl Qwen4Backend for CudaQwen4Backend {
         }
     }
 
+    fn load_lora(
+        &mut self,
+        specs: &[LoraAdapterSpec],
+        merge_static: bool,
+    ) -> Result<Vec<LoraAdapterInfo>, String> {
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.net.lora.is_some() {
+            return Err("LoRA adapters are already loaded on this Qwen4 engine".into());
+        }
+        self.ctx.set_current().map_err(e)?;
+        self.net.stream.synchronize().map_err(e)?;
+        let (reg, hooks) = self.net.lora_registry();
+        let bank = LoraBank::load(&reg, specs, merge_static, &self.net.stream, PREFILL_ROWS)?;
+        if bank.any_hooked() {
+            let mut buf =
+                DeviceBuffer::alloc(MAX_VERIFY_B * 2 * self.net.d.sh_inter * 2).map_err(e)?;
+            buf.memset_zero(&self.net.stream).map_err(e)?;
+            self.net.delta_gu = Some(buf);
+        }
+        // Graphs captured before now have no LoRA nodes (or read pre-merge weights through
+        // the same pointers): recapture once. Adapter switches never recapture.
+        self.graphs.clear();
+        let infos = bank.infos().to_vec();
+        self.net.hooks = hooks;
+        self.net.lora = Some(bank);
+        self.net.stream.synchronize().map_err(e)?;
+        Ok(infos)
+    }
+
+    fn select_lora(&mut self, name: Option<&str>) -> Result<AdapterFingerprint, String> {
+        match self.net.lora.as_mut() {
+            Some(bank) => bank.select(name, &self.net.stream),
+            None => match name {
+                None => Ok(crate::lora::BASE_ADAPTER_FP),
+                Some(n) => Err(format!("model_not_found: LoRA adapter {n:?} is not loaded")),
+            },
+        }
+    }
+
+    fn lora_bank(&self) -> Option<&LoraBank> {
+        self.net.lora.as_ref()
+    }
+
+    fn graph_captures(&self) -> usize {
+        self.captures
+    }
+
     fn sync(&self) -> Result<(), String> {
         self.net.stream.synchronize().map_err(e)
+    }
+}
+
+#[cfg(test)]
+mod lora_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use bare_runtime::mem_guard::MemoryGuard;
+
+    use crate::lora::test_util::{values, write_adapter};
+    use crate::lora::{LoraAdapterSpec, BASE_ADAPTER_FP};
+    use crate::model_engine::{BareModelEngine, SpecTargetEngine};
+    use crate::qwen4_engine::{ExpertMode, Qwen4Engine, Qwen4TapMode};
+    use crate::qwen4_spec::{generate_dflash2_greedy, SpecOptions};
+    use crate::{DFlash2Config, DFlash2Engine};
+
+    static GPU: Mutex<()> = Mutex::new(());
+
+    fn synthetic() -> Option<PathBuf> {
+        if bare_cuda::CudaDevice::count().unwrap_or(0) == 0 {
+            return None;
+        }
+        let path = PathBuf::from("/tmp/qwen4-synth");
+        if !path.join("model.safetensors.index.json").is_file()
+            || !path.join("Dflash2/model.safetensors").is_file()
+        {
+            let script =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/gen_qwen4_synth.py");
+            let ok = std::process::Command::new("python3")
+                .arg("-P")
+                .arg(script)
+                .arg("--out")
+                .arg(&path)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                eprintln!("SKIP: cannot generate /tmp/qwen4-synth");
+                return None;
+            }
+        }
+        Some(path)
+    }
+
+    /// `(name, [rows, cols])` LoRA A / B (and optional bias) tensors for one module.
+    fn module(
+        out: &mut Vec<(String, Vec<usize>, Vec<f32>)>,
+        seed: &mut u64,
+        name: &str,
+        k: usize,
+        n: usize,
+        r: usize,
+        bias: bool,
+    ) {
+        let pre = format!("base_model.model.{name}");
+        *seed += 1;
+        out.push((
+            format!("{pre}.lora_A.weight"),
+            vec![r, k],
+            values(*seed, r * k, 0.02),
+        ));
+        *seed += 1;
+        out.push((
+            format!("{pre}.lora_B.weight"),
+            vec![n, r],
+            values(*seed, n * r, 0.02),
+        ));
+        if bias {
+            *seed += 1;
+            out.push((
+                format!("{pre}.lora_B.bias"),
+                vec![n],
+                values(*seed, n, 0.05),
+            ));
+        }
+    }
+
+    /// Adapter "a" (r 8, lm_head r 16 via rank_pattern, split DeltaNet q/k/v, shared expert,
+    /// QSA, PLE) and adapter "b" (rsLoRA r 32: fused in_proj_qkv, fused shared gate_up,
+    /// router, lm_head with lora_B.bias).
+    fn adapters(cfg: &Qwen4Config) -> (LoraAdapterSpec, LoraAdapterSpec) {
+        let root = std::env::temp_dir().join(format!("bare-lora-qwen4-{}", std::process::id()));
+        let n_layers = cfg.num_hidden_layers;
+        let dn = cfg.linear_attention_layers();
+        let qsa = cfg.full_attention_layers();
+        let ple = cfg.ple_layers_zero_based();
+        let (h, si, v) = (HIDDEN, cfg.shared_expert_intermediate_size, cfg.vocab_size);
+        let lp = |l: usize| format!("model.language_model.layers.{l}");
+        let mut seed = 1u64;
+        let mut ta = Vec::new();
+        let l0 = lp(dn[0]);
+        let qk = DN_QK_HEADS * DN_HEAD_DIM;
+        module(
+            &mut ta,
+            &mut seed,
+            &format!("{l0}.linear_attn.q_proj"),
+            h,
+            qk,
+            8,
+            false,
+        );
+        module(
+            &mut ta,
+            &mut seed,
+            &format!("{l0}.linear_attn.k_proj"),
+            h,
+            qk,
+            8,
+            false,
+        );
+        module(
+            &mut ta,
+            &mut seed,
+            &format!("{l0}.linear_attn.v_proj"),
+            h,
+            DN_O,
+            8,
+            false,
+        );
+        module(
+            &mut ta,
+            &mut seed,
+            &format!("{l0}.linear_attn.in_proj_a"),
+            h,
+            DN_V_HEADS,
+            8,
+            false,
+        );
+        let q0 = lp(qsa[0]);
+        module(
+            &mut ta,
+            &mut seed,
+            &format!("{q0}.self_attn.q_proj"),
+            h,
+            QG_W,
+            8,
+            false,
+        );
+        module(
+            &mut ta,
+            &mut seed,
+            &format!("{q0}.self_attn.o_proj"),
+            ATTN_OUT,
+            h,
+            8,
+            false,
+        );
+        module(
+            &mut ta,
+            &mut seed,
+            &format!("{q0}.self_attn.indexer.index_qk_proj"),
+            h,
+            IQK_W,
+            8,
+            false,
+        );
+        for l in 0..n_layers {
+            let m = format!("{}.mlp.shared_expert", lp(l));
+            module(
+                &mut ta,
+                &mut seed,
+                &format!("{m}.gate_proj"),
+                h,
+                si,
+                8,
+                false,
+            );
+            module(&mut ta, &mut seed, &format!("{m}.up_proj"), h, si, 8, false);
+            module(
+                &mut ta,
+                &mut seed,
+                &format!("{m}.down_proj"),
+                si,
+                h,
+                8,
+                false,
+            );
+        }
+        if let Some(&p) = ple.first() {
+            module(
+                &mut ta,
+                &mut seed,
+                &format!("{}.ple.key_proj", lp(p)),
+                h,
+                RESID,
+                8,
+                false,
+            );
+        }
+        module(&mut ta, &mut seed, "lm_head", h, v, 16, false);
+        let dir_a = root.join("a");
+        write_adapter(
+            &dir_a,
+            r#"{"peft_type":"LORA","r":8,"lora_alpha":16,"use_rslora":false,
+                "rank_pattern":{"lm_head":16},"alpha_pattern":{"lm_head":8},
+                "base_model_name_or_path":"qwen4-synth"}"#,
+            &ta,
+        );
+        let mut tb = Vec::new();
+        let l1 = lp(dn[1 % dn.len()]);
+        module(
+            &mut tb,
+            &mut seed,
+            &format!("{l1}.linear_attn.in_proj_qkv"),
+            h,
+            DN_CONV_DIM,
+            32,
+            false,
+        );
+        module(
+            &mut tb,
+            &mut seed,
+            &format!("{l1}.linear_attn.in_proj_z"),
+            h,
+            DN_O,
+            32,
+            false,
+        );
+        module(
+            &mut tb,
+            &mut seed,
+            &format!("{l1}.linear_attn.out_proj"),
+            DN_O,
+            h,
+            32,
+            false,
+        );
+        let q1 = lp(*qsa.last().unwrap());
+        module(
+            &mut tb,
+            &mut seed,
+            &format!("{q1}.self_attn.k_proj"),
+            h,
+            KV_W,
+            32,
+            false,
+        );
+        module(
+            &mut tb,
+            &mut seed,
+            &format!("{q1}.self_attn.v_proj"),
+            h,
+            KV_W,
+            32,
+            false,
+        );
+        for l in 0..n_layers {
+            let m = format!("{}.mlp", lp(l));
+            module(
+                &mut tb,
+                &mut seed,
+                &format!("{m}.shared_expert.gate_up_proj"),
+                h,
+                2 * si,
+                32,
+                false,
+            );
+            module(
+                &mut tb,
+                &mut seed,
+                &format!("{m}.gate"),
+                h,
+                cfg.num_experts,
+                32,
+                false,
+            );
+            module(
+                &mut tb,
+                &mut seed,
+                &format!("{m}.shared_expert_gate"),
+                h,
+                1,
+                32,
+                false,
+            );
+        }
+        if let Some(&p) = ple.first() {
+            module(
+                &mut tb,
+                &mut seed,
+                &format!("{}.ple.value_proj", lp(p)),
+                h,
+                h,
+                32,
+                false,
+            );
+        }
+        module(&mut tb, &mut seed, "lm_head", h, v, 32, true);
+        let dir_b = root.join("b");
+        write_adapter(
+            &dir_b,
+            r#"{"peft_type":"LORA","r":32,"lora_alpha":16,"use_rslora":true,"bias":"lora_only","lora_bias":true}"#,
+            &tb,
+        );
+        (
+            LoraAdapterSpec {
+                name: "a".into(),
+                dir: dir_a,
+                scale: 1.0,
+            },
+            LoraAdapterSpec {
+                name: "b".into(),
+                dir: dir_b,
+                scale: 0.75,
+            },
+        )
+    }
+
+    fn engine(dir: &std::path::Path, fp8: bool) -> Qwen4Engine {
+        let taps = DFlash2Config::from_dir(&dir.join("Dflash2"))
+            .unwrap()
+            .target_layer_ids;
+        let mut e = Qwen4Engine::load_cuda_on_device(
+            dir,
+            0,
+            512,
+            fp8,
+            ExpertMode::W4A16,
+            taps,
+            Qwen4TapMode::AttnHcMixInput,
+            &MemoryGuard::new(Default::default()),
+        )
+        .unwrap();
+        e.set_full_prefill_logits(true);
+        e
+    }
+
+    fn prompt() -> Vec<u32> {
+        let mut p: Vec<u32> = (0..77u32).map(|i| (i * 977 + 31) % 8000).collect();
+        p[0] = 8188;
+        p
+    }
+
+    const FEED: [u32; 6] = [17, 4242, 999, 7, 3141, 2718];
+
+    /// Prefill logits (all rows), then decode logits for a fixed token feed.
+    fn run(e: &mut Qwen4Engine) -> (Vec<f32>, Vec<f32>) {
+        e.reset_caches().unwrap();
+        e.prefill(&prompt()).unwrap();
+        let pre = e.logits_rows().to_vec();
+        let mut dec = Vec::new();
+        for &t in &FEED {
+            e.decode_step(t).unwrap();
+            dec.extend_from_slice(e.logits());
+        }
+        (pre, dec)
+    }
+
+    fn cosine(a: &[f32], b: &[f32]) -> f64 {
+        let (mut d, mut na, mut nb) = (0f64, 0f64, 0f64);
+        for (&x, &y) in a.iter().zip(b) {
+            d += x as f64 * y as f64;
+            na += x as f64 * x as f64;
+            nb += y as f64 * y as f64;
+        }
+        d / (na.sqrt() * nb.sqrt()).max(1e-30)
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn qwen4_lora_dynamic_matches_merge() {
+        let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dir) = synthetic() else { return };
+        let cfg = Qwen4Config::from_dir(&dir).unwrap();
+        let (a, b) = adapters(&cfg);
+        for fp8 in [false, true] {
+            let mut base = engine(&dir, fp8);
+            let (base_pre, base_dec) = run(&mut base);
+            drop(base);
+            let mut dynamic = engine(&dir, fp8);
+            let infos = dynamic
+                .load_lora_adapters(&[a.clone(), b.clone()], false)
+                .unwrap();
+            assert_eq!(infos.len(), 2);
+            assert_eq!(dynamic.active_lora_fingerprint(), BASE_ADAPTER_FP);
+            dynamic.select_lora(Some("a")).unwrap();
+            let (dyn_pre, dyn_dec) = run(&mut dynamic);
+            drop(dynamic);
+            let mut merged = engine(&dir, fp8);
+            let info = merged
+                .load_lora_adapters(std::slice::from_ref(&a), true)
+                .unwrap();
+            assert_eq!(merged.active_lora_fingerprint(), info[0].fingerprint);
+            assert!(merged
+                .select_lora(None)
+                .unwrap_err()
+                .contains("cannot deselect"));
+            assert_eq!(merged.select_lora(Some("a")).unwrap(), info[0].fingerprint);
+            let (m_pre, m_dec) = run(&mut merged);
+            let (cp, cd) = (cosine(&dyn_pre, &m_pre), cosine(&dyn_dec, &m_dec));
+            let (bp, bd) = (cosine(&base_pre, &dyn_pre), cosine(&base_dec, &dyn_dec));
+            println!(
+                "qwen4 LoRA fp8={fp8}: dynamic vs merged logits cos prefill {cp:.7} decode {cd:.7} \
+                 (base vs adapter cos {bp:.5} / {bd:.5})"
+            );
+            assert!(bp < 0.9995 || bd < 0.9995, "adapter had no visible effect");
+            let tol = if fp8 { 0.998 } else { 0.9999 };
+            assert!(cp >= tol && cd >= tol, "dynamic vs merged cos {cp} / {cd}");
+        }
+    }
+
+    #[test]
+    fn qwen4_lora_switch_graphs_bitexact() {
+        let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dir) = synthetic() else { return };
+        let cfg = Qwen4Config::from_dir(&dir).unwrap();
+        let (a, b) = adapters(&cfg);
+        let mut plain = engine(&dir, false);
+        let base_ref = run(&mut plain);
+        drop(plain);
+        let mut e = engine(&dir, false);
+        e.load_lora_adapters(&[a.clone(), b.clone()], false)
+            .unwrap();
+        assert!(e
+            .select_lora(Some("nope"))
+            .unwrap_err()
+            .starts_with("model_not_found: LoRA adapter \"nope\" is not loaded"));
+        let base1 = run(&mut e);
+        assert_eq!(
+            bits(&base1.0),
+            bits(&base_ref.0),
+            "base (rank 0 slots) prefill != no-LoRA engine"
+        );
+        assert_eq!(
+            bits(&base1.1),
+            bits(&base_ref.1),
+            "base (rank 0 slots) decode != no-LoRA engine"
+        );
+        let captures = e.cuda_graph_captures();
+        assert!(captures > 0, "decode graph was not captured");
+        let fa = e.select_lora(Some("a")).unwrap();
+        let a1 = run(&mut e);
+        // prefix reuse is refused across adapters
+        let mut longer = prompt();
+        longer.extend_from_slice(&FEED);
+        longer.push(5);
+        assert!(e.prefix_reuse_len(&longer) > 0);
+        e.select_lora(None).unwrap();
+        assert_eq!(
+            e.prefix_reuse_len(&longer),
+            0,
+            "stale adapter state would be reused"
+        );
+        let base2 = run(&mut e);
+        e.select_lora(Some("b")).unwrap();
+        let b1 = run(&mut e);
+        assert_eq!(e.select_lora(Some("a")).unwrap(), fa);
+        let a2 = run(&mut e);
+        assert_eq!(bits(&a1.0), bits(&a2.0), "adapter a prefill not reproduced");
+        assert_eq!(bits(&a1.1), bits(&a2.1), "adapter a decode not reproduced");
+        assert_eq!(
+            bits(&base2.1),
+            bits(&base_ref.1),
+            "base decode not reproduced"
+        );
+        assert_ne!(bits(&a1.1), bits(&b1.1));
+        assert_ne!(bits(&a1.1), bits(&base_ref.1));
+        assert_eq!(
+            e.cuda_graph_captures(),
+            captures,
+            "adapter switches recaptured graphs"
+        );
+        println!(
+            "qwen4 LoRA a -> base -> b -> a with graphs: 0 ULP, {captures} captures, 0 recaptures"
+        );
+
+        // DFlash2 speculative greedy == plain greedy under an adapter, across switches
+        let mut draft = DFlash2Engine::load(
+            &dir.join("Dflash2"),
+            &e,
+            &MemoryGuard::new(Default::default()),
+            512,
+        )
+        .unwrap();
+        let options = SpecOptions {
+            max_new_tokens: 12,
+            draft_steps: 4,
+        };
+        let greedy = |e: &mut Qwen4Engine| {
+            e.reset_caches().unwrap();
+            let mut next = e.prefill(&prompt()).unwrap();
+            let mut out = vec![next];
+            while out.len() < options.max_new_tokens && !e.eos_token_ids().contains(&next) {
+                next = e.decode_step(next).unwrap();
+                out.push(next);
+            }
+            out
+        };
+        let mut results = Vec::new();
+        for name in [Some("a"), Some("b"), None, Some("a")] {
+            e.select_lora(name).unwrap();
+            let plain = greedy(&mut e);
+            let spec = generate_dflash2_greedy(&mut e, &mut draft, &prompt(), options, None)
+                .unwrap()
+                .generation
+                .token_ids;
+            assert_eq!(
+                spec, plain,
+                "{name:?}: DFlash2 greedy drifted from plain greedy"
+            );
+            results.push(plain);
+        }
+        assert_eq!(results[0], results[3]);
+        let after_spec = e.cuda_graph_captures();
+        e.select_lora(Some("b")).unwrap();
+        let again = generate_dflash2_greedy(&mut e, &mut draft, &prompt(), options, None).unwrap();
+        assert_eq!(again.generation.token_ids, results[1]);
+        assert_eq!(
+            e.cuda_graph_captures(),
+            after_spec,
+            "switching recaptured verify graphs"
+        );
+        println!("qwen4 LoRA DFlash2 == plain greedy under a / b / base (0 token drift)");
     }
 }

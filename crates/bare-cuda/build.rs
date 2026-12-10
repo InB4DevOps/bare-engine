@@ -73,6 +73,7 @@ fn main() {
     compile_kernel(&nvcc, "kernels/dflash2.cu", "dflash2.cubin", &out_dir);
     compile_kernel(&nvcc, "kernels/vision.cu", "vision.cubin", &out_dir);
     compile_kernel(&nvcc, "kernels/qwen4.cu", "qwen4.cubin", &out_dir);
+    compile_kernel(&nvcc, "kernels/lora.cu", "lora.cubin", &out_dir);
 
     // Headless CI (no GPU driver installed): link against the toolkit's libcuda.so stub.
     // The resulting binaries build and link but need a real driver to run.

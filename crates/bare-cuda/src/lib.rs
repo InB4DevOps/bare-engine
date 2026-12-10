@@ -8,6 +8,7 @@ pub mod dspark_kernels;
 pub mod ffi;
 pub mod fp8_kernels;
 pub mod kernels;
+pub mod lora_kernels;
 pub mod qwen4_kernels;
 pub mod qwen_kernels;
 pub mod vision_kernels;

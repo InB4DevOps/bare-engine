@@ -13,6 +13,7 @@ use bare_cuda::kernels::{
     AttnLaneDesc, ClipLaneDesc, KvWriteLaneDesc, ACC_EMITTED, ACC_HIT_STOP, ACC_INTS, ACC_N_COMMIT, ACC_N_EMIT,
     ACC_PATH, TREE_META_INTS,
 };
+use bare_cuda::lora_kernels::LoraOut;
 use bare_cuda::{CudaContext, CudaGraphExec, CudaStream, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::comm::Communicator;
@@ -22,8 +23,28 @@ use crate::config::InklingModelConfig;
 use crate::gpu_weights::{
     GpuAttnNorm, GpuExperts, GpuFp8DenseStore, GpuSconv, GpuWeightStore,
 };
+use crate::lora::{
+    AdapterFingerprint, LoraAdapterInfo, LoraAdapterSpec, LoraBank, LoraHookDesc, LoraHookRegistry, LoraMergeTarget,
+    BASE_ADAPTER_FP,
+};
 use crate::safetensors::SafetensorsArchive;
 use crate::weights::InklingTextWeights;
+
+// LoRA hook slots of one Inkling layer (`InklingEngine::lora_ids`).
+const LORA_Q: usize = 0;
+const LORA_K: usize = 1;
+const LORA_V: usize = 2;
+const LORA_R: usize = 3;
+const LORA_GATE: usize = 4;
+const LORA_SINK: usize = 5;
+const LORA_K_DYN: usize = 6;
+const LORA_V_DYN: usize = 7;
+const LORA_O: usize = 8;
+const LORA_ROUTER: usize = 9;
+const LORA_HOOKS: usize = 10;
+const LORA_NONE: usize = usize::MAX;
+/// Fingerprint of a resident prefix computed under more than one adapter.
+const LORA_MIXED_FP: AdapterFingerprint = [0xFF; 16];
 
 /// Largest speculative verify batch (K + 1 for K <= 7). Verify CUDA graphs, logits rows
 /// and argmax ids are sized for this.
@@ -72,11 +93,19 @@ pub struct EngineSnapshot {
     pos: usize,
     resident_tokens: Vec<u32>,
     resident_multimodal: bool,
+    /// LoRA adapter the stored KV was computed under.
+    lora_fp: AdapterFingerprint,
 }
 
 impl EngineSnapshot {
     pub fn pos(&self) -> usize {
         self.pos
+    }
+
+    /// Fingerprint of the LoRA adapter this stored conversation was computed under: reuse
+    /// its prefix only while the same adapter is active.
+    pub fn lora_fingerprint(&self) -> AdapterFingerprint {
+        self.lora_fp
     }
 
     /// Prompt tokens this stored conversation could skip (same rule as the live engine).
@@ -270,6 +299,15 @@ pub struct InklingEngine {
     prefill_logits_row: usize,
     /// Logits row of the last `BareModelEngine` call (None = prefill logits).
     trait_logits_row: Option<usize>,
+    /// CUDA graphs captured by this engine (decode, verify, tree, fused).
+    graph_captures: usize,
+    /// LoRA adapters (dropped after every graph above, before the context).
+    lora: Option<LoraBank>,
+    /// Registry hook id per layer and `LORA_*` slot (`LORA_NONE`: not adaptable).
+    lora_ids: Vec<[usize; LORA_HOOKS]>,
+    lora_unembed: usize,
+    /// Adapter the resident KV prefix was computed under (`LORA_MIXED_FP`: several).
+    resident_lora_fp: AdapterFingerprint,
     ctx: CudaContext,
 }
 
@@ -624,6 +662,11 @@ impl InklingEngine {
             arena_bytes,
             prefill_logits_row: 0,
             trait_logits_row: None,
+            graph_captures: 0,
+            lora: None,
+            lora_ids: Vec::new(),
+            lora_unembed: LORA_NONE,
+            resident_lora_fp: BASE_ADAPTER_FP,
         };
         engine.reset_caches()?;
         engine.fill_kv_ptrs()?;
@@ -697,35 +740,242 @@ impl InklingEngine {
         self.fp8_kernels.as_ref()
     }
 
-    /// Loads one or more PEFT LoRA adapters onto the engine (or merges a single dense adapter at load).
-    pub fn load_lora_adapters(
-        &mut self,
-        specs: &[crate::lora::LoraAdapterSpec],
-        _merge_static: bool,
-    ) -> Result<Vec<crate::lora::LoraAdapterInfo>, String> {
-        specs
-            .iter()
-            .map(|s| crate::lora::inspect_lora_dir(&s.dir, &s.name, s.scale))
-            .collect()
+    /// Adaptable linears of this checkpoint: every dense attention projection, the dynamic
+    /// sconv weight projections, the router and the unembed (dynamic + mergeable), and the
+    /// loop controllers (merge-only: they run inside the fused `controller_mix`).
+    fn lora_registry(&self) -> (LoraHookRegistry, Vec<[usize; LORA_HOOKS]>, usize) {
+        let tc = &self.cfg.text_config;
+        let h = tc.hidden_size;
+        let q_dim = tc.num_attention_heads * tc.head_dim;
+        let kv_dim = tc.num_key_value_heads * tc.head_dim;
+        let r_dim = tc.num_attention_heads * tc.d_rel;
+        let dyn_rows = tc.num_key_value_heads * tc.sconv_kernel_size;
+        let rank = tc.loop_config.gate_rank;
+        let desc = |key: String, k: usize, n: usize, w: u64, dynamic: bool| LoraHookDesc {
+            key,
+            in_features: k,
+            out_rows: n,
+            row_offset: 0,
+            ld_out: n,
+            dynamic,
+            merge: Some(LoraMergeTarget {
+                weight: w,
+                fp8_scale: 0,
+                rows_total: n,
+                row_offset: 0,
+            }),
+        };
+        let mut reg = LoraHookRegistry::new();
+        let mut ids = Vec::with_capacity(self.weights.layers.len());
+        for (l, lw) in self.weights.layers.iter().enumerate() {
+            let pre = format!("layers.{l}");
+            let mut slots = [LORA_NONE; LORA_HOOKS];
+            let mut dense = vec![
+                (LORA_Q, "attn.wq_du", h, q_dim, lw.wq_du),
+                (LORA_K, "attn.wk_dv", h, kv_dim, lw.wk_dv),
+                (LORA_V, "attn.wv_dv", h, kv_dim, lw.wv_dv),
+                (LORA_R, "attn.wr_du", h, r_dim, lw.wr_du),
+                (LORA_GATE, "attn.gate_attn", h, q_dim, lw.gate_attn),
+                (LORA_SINK, "attn.attn_sink_proj", h, tc.num_attention_heads, lw.attn_sink_proj),
+                (LORA_O, "attn.wo_ud", q_dim, h, lw.wo_ud),
+                (LORA_ROUTER, "mlp.gate", h, tc.n_routed_experts, lw.gate_weight),
+            ];
+            if let GpuSconv::Dynamic { weight_proj, .. } = lw.k_sconv {
+                dense.push((LORA_K_DYN, "attn.k_sconv.weight_proj", h, dyn_rows, weight_proj));
+            }
+            if let GpuSconv::Dynamic { weight_proj, .. } = lw.v_sconv {
+                dense.push((LORA_V_DYN, "attn.v_sconv.weight_proj", h, dyn_rows, weight_proj));
+            }
+            for (slot, name, k, n, w) in dense {
+                slots[slot] = reg.add(desc(format!("{pre}.{name}"), k, n, w, true));
+            }
+            for (alias, name) in [
+                ("self_attn.q_proj", "attn.wq_du"),
+                ("self_attn.k_proj", "attn.wk_dv"),
+                ("self_attn.v_proj", "attn.wv_dv"),
+                ("self_attn.o_proj", "attn.wo_ud"),
+                ("mlp.router", "mlp.gate"),
+            ] {
+                reg.alias(&format!("{pre}.{alias}"), &format!("{pre}.{name}"));
+            }
+            if let Some(c) = &lw.controllers {
+                for (cn, ctl) in [("attn", &c.attn), ("mlp", &c.mlp), ("k", &c.k), ("v", &c.v)] {
+                    for (wn, k, n, w) in [
+                        ("down", 2 * h, rank, ctl.down),
+                        ("gain", rank, h, ctl.gain),
+                        ("forget", rank, h, ctl.forget),
+                    ] {
+                        let key = format!("{pre}.controllers.{cn}.{wn}_weight");
+                        reg.add(desc(key.clone(), k, n, w, false));
+                        reg.alias(&format!("{pre}.controllers.{cn}.{wn}"), &key);
+                    }
+                }
+            }
+            ids.push(slots);
+        }
+        let unembed = reg.add(desc("unembed".into(), h, tc.vocab_size, self.weights.unembed, true));
+        reg.alias("lm_head", "unembed");
+        (reg, ids, unembed)
     }
 
-    /// Activates a loaded LoRA adapter by name, or `None` for the unadapted base model (`< 3 µs`).
-    pub fn select_lora(
-        &mut self,
-        name: Option<&str>,
-    ) -> Result<crate::lora::AdapterFingerprint, String> {
-        match name {
-            None => Ok(crate::lora::BASE_ADAPTER_FP),
-            Some(other) => Err(format!("model_not_found: LoRA adapter {other:?} is not loaded")),
+    /// LoRA side branch of `layers.{layer}` slot `which`: `y[m, n] (+)= scale B A x[m, k]`
+    /// (no launch without an adapter on this hook).
+    #[allow(clippy::too_many_arguments)]
+    fn lora_hook(
+        &self,
+        layer: usize,
+        which: usize,
+        x: u64,
+        ldx: i32,
+        y: u64,
+        m: usize,
+        out: LoraOut,
+    ) -> Result<(), String> {
+        let Some(bank) = &self.lora else {
+            return Ok(());
+        };
+        let id = self.lora_ids.get(layer).map_or(LORA_NONE, |s| s[which]);
+        if id == LORA_NONE {
+            return Ok(());
+        }
+        bank.apply(&self.stream, id, x, ldx as usize, y, m, out)
+            .map_err(|e| e.to_string())
+    }
+
+    /// LoRA branches of the k = hidden attention input projections (`with_dyn`: also the
+    /// dynamic sconv weight projections).
+    fn lora_attn_in(&self, layer: usize, m: usize, k_src: u64, v_src: u64, with_dyn: bool) -> Result<(), String> {
+        if self.lora.is_none() {
+            return Ok(());
+        }
+        let h = self.cfg.text_config.hidden_size as i32;
+        let q = self.q_src_bf16;
+        let mut hooks = vec![
+            (LORA_Q, q, self.q_bf16),
+            (LORA_K, k_src, self.k_bf16),
+            (LORA_V, v_src, self.v_bf16),
+            (LORA_R, q, self.r_bf16),
+            (LORA_GATE, q, self.gate_bf16),
+            (LORA_SINK, q, self.sinks_bf16),
+        ];
+        if with_dyn {
+            hooks.push((LORA_K_DYN, k_src, self.k_dyn_bf16));
+            hooks.push((LORA_V_DYN, v_src, self.v_dyn_bf16));
+        }
+        for (which, x, y) in hooks {
+            self.lora_hook(layer, which, x, h, y, m, LoraOut::Bf16Add)?;
+        }
+        Ok(())
+    }
+
+    /// LoRA branch of the unembed into f32 logits rows.
+    fn lora_unembed(&self, x: u64, logits: u64, rows: usize) -> Result<(), String> {
+        match &self.lora {
+            Some(bank) if self.lora_unembed != LORA_NONE => bank
+                .apply(
+                    &self.stream,
+                    self.lora_unembed,
+                    x,
+                    self.cfg.text_config.hidden_size,
+                    logits,
+                    rows,
+                    LoraOut::F32Add,
+                )
+                .map_err(|e| e.to_string()),
+            _ => Ok(()),
         }
     }
 
-    pub fn active_lora_fingerprint(&self) -> crate::lora::AdapterFingerprint {
-        crate::lora::BASE_ADAPTER_FP
+    fn clear_graphs(&mut self) {
+        self.decode_graph = None;
+        for g in self.verify_graphs.iter_mut().chain(self.tree_graphs.iter_mut()) {
+            *g = None;
+        }
+        for g in self.fused_graphs.iter_mut().flatten() {
+            *g = None;
+        }
     }
 
-    pub fn loaded_loras(&self) -> &[crate::lora::LoraAdapterInfo] {
-        &[]
+    /// Records that the next committed tokens are computed under the active adapter.
+    fn track_lora_commit(&mut self) {
+        let active = self.active_lora_fingerprint();
+        if self.resident_tokens.is_empty() {
+            self.resident_lora_fp = active;
+        } else if self.resident_lora_fp != active {
+            self.resident_lora_fp = LORA_MIXED_FP;
+        }
+    }
+
+    /// Loads one or more PEFT LoRA adapters onto the engine (or merges a single dense adapter at load).
+    ///
+    /// Dynamic mode uploads every adapter (active adapter afterwards: the base model) and
+    /// recaptures CUDA graphs once; `select_lora` then switches without recapture.
+    /// `merge_static` folds exactly one adapter into the BF16 weights (and re-quantizes the
+    /// FP8 dense copies) and keeps no side branch.
+    pub fn load_lora_adapters(
+        &mut self,
+        specs: &[LoraAdapterSpec],
+        merge_static: bool,
+    ) -> Result<Vec<LoraAdapterInfo>, String> {
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.lora.is_some() {
+            return Err("LoRA adapters are already loaded on this Inkling engine".into());
+        }
+        if self.comm.world_size() > 1 {
+            return Err(format!(
+                "LoRA adapters are not supported with tensor parallelism (world size {})",
+                self.comm.world_size()
+            ));
+        }
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        let (reg, ids, unembed) = self.lora_registry();
+        let rows = self.max_prefill_b.max(MAX_PREFILL_B);
+        let bank = LoraBank::load(&reg, specs, merge_static, &self.stream, rows)?;
+        if merge_static {
+            if let (Some(fp8k), Some(store)) = (self.fp8_kernels.as_ref(), self.fp8_dense.as_ref()) {
+                store.requantize_from(&self.weights, &self.cfg, fp8k, &self.stream)?;
+            }
+        }
+        // Graphs captured before now have no LoRA nodes (or read the merged weights through
+        // the same pointers anyway): recapture once. Adapter switches never recapture.
+        self.clear_graphs();
+        let infos = bank.infos().to_vec();
+        self.lora_ids = ids;
+        self.lora_unembed = unembed;
+        self.lora = Some(bank);
+        if merge_static {
+            // the resident KV was computed with the unmerged weights
+            self.reset_caches()?;
+        }
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        Ok(infos)
+    }
+
+    /// Activates a loaded LoRA adapter by name, or `None` for the unadapted base model (`< 3 µs`).
+    pub fn select_lora(&mut self, name: Option<&str>) -> Result<AdapterFingerprint, String> {
+        match self.lora.as_mut() {
+            Some(bank) => bank.select(name, &self.stream),
+            None => match name {
+                None => Ok(BASE_ADAPTER_FP),
+                Some(other) => Err(format!("model_not_found: LoRA adapter {other:?} is not loaded")),
+            },
+        }
+    }
+
+    pub fn active_lora_fingerprint(&self) -> AdapterFingerprint {
+        self.lora.as_ref().map_or(BASE_ADAPTER_FP, |b| b.active_fingerprint())
+    }
+
+    pub fn loaded_loras(&self) -> &[LoraAdapterInfo] {
+        self.lora.as_ref().map_or(&[], |b| b.infos())
+    }
+
+    /// CUDA graphs this engine captured so far (adapter switches add none).
+    pub fn cuda_graph_captures(&self) -> usize {
+        self.graph_captures
     }
 
     pub fn embed_ptr(&self) -> u64 {
@@ -744,6 +994,7 @@ impl InklingEngine {
         self.pos = 0;
         self.resident_tokens.clear();
         self.resident_multimodal = false;
+        self.resident_lora_fp = self.active_lora_fingerprint();
         let tc = &self.cfg.text_config;
         let kv_bytes = tc.num_key_value_heads * tc.head_dim * 2;
         let h_bytes = tc.hidden_size * 2;
@@ -1024,6 +1275,7 @@ impl InklingEngine {
                 self.sinks_bf16,
             )
             .map_err(|e| e.to_string())?;
+        self.lora_attn_in(layer_idx, 1, k_src, v_src, false)?;
 
         match lw.k_sconv {
             GpuSconv::Static { weight } => {
@@ -1049,6 +1301,7 @@ impl InklingEngine {
                 self.kernels
                     .linear_bf16(&self.stream, k_src, weight_proj, h, dyn_rows, self.k_dyn_bf16)
                     .map_err(|e| e.to_string())?;
+                self.lora_hook(layer_idx, LORA_K_DYN, k_src, h, self.k_dyn_bf16, 1, LoraOut::Bf16Add)?;
                 self.kernels
                     .sconv_dynamic(
                         &self.stream,
@@ -1088,6 +1341,7 @@ impl InklingEngine {
                 self.kernels
                     .linear_bf16(&self.stream, v_src, weight_proj, h, dyn_rows, self.v_dyn_bf16)
                     .map_err(|e| e.to_string())?;
+                self.lora_hook(layer_idx, LORA_V_DYN, v_src, h, self.v_dyn_bf16, 1, LoraOut::Bf16Add)?;
                 self.kernels
                     .sconv_dynamic(
                         &self.stream,
@@ -1229,6 +1483,7 @@ impl InklingEngine {
         self.kernels
             .linear_bf16(&self.stream, self.gated_bf16, lw.wo_ud, q_dim, h, self.attn_proj_bf16)
             .map_err(|e| e.to_string())?;
+        self.lora_hook(layer_idx, LORA_O, self.gated_bf16, q_dim, self.attn_proj_bf16, 1, LoraOut::Bf16Add)?;
         self.comm
             .all_reduce_bf16(self.attn_proj_bf16, tc.hidden_size, &self.stream)?;
         let h_sconv_scale = (tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
@@ -1315,6 +1570,7 @@ impl InklingEngine {
                 self.router_logits_f32,
             )
             .map_err(|e| e.to_string())?;
+        self.lora_hook(layer_idx, LORA_ROUTER, self.mlp_in_bf16, h, self.router_logits_f32, 1, LoraOut::F32Add)?;
         self.kernels
             .moe_route_topk8(
                 &self.stream,
@@ -1549,6 +1805,7 @@ impl InklingEngine {
                 self.logits_f32,
             )
             .map_err(|e| e.to_string())?;
+        self.lora_unembed(self.final_hidden_bf16, self.logits_f32, 1)?;
         self.kernels
             .softcap_mask_f32(
                 &self.stream,
@@ -1611,6 +1868,7 @@ impl InklingEngine {
             })
             .map_err(|e| capture_err.unwrap_or_else(|| e.to_string()))?;
             self.graph_capture_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
+            self.graph_captures += 1;
             self.decode_graph = Some(graph);
         }
 
@@ -2360,6 +2618,7 @@ impl InklingEngine {
                 }
             }
         }
+        self.lora_attn_in(layer_idx, m_tokens, k_src, v_src, true)?;
 
         let sconv_desc = |sc: &GpuSconv, x: u64, dyn_x: u64, cache: u64, out: u64, saved: u64| match *sc {
             GpuSconv::Static { weight } => SconvDesc {
@@ -2971,6 +3230,7 @@ impl InklingEngine {
                 .linear_bf16_batched(&self.stream, self.gated_bf16, lw.wo_ud, m, q_dim, h, self.attn_proj_bf16)
                 .map_err(|e| e.to_string())?;
         }
+        self.lora_hook(layer_idx, LORA_O, self.gated_bf16, q_dim, self.attn_proj_bf16, m_tokens, LoraOut::Bf16Add)?;
         self.comm
             .all_reduce_bf16(self.attn_proj_bf16, m_tokens * tc.hidden_size, &self.stream)?;
         let h_sconv_scale = (tc.sconv_kernel_size as f32 + 1.0).powf(-0.5);
@@ -3153,6 +3413,7 @@ impl InklingEngine {
                 self.router_logits_f32,
             )
             .map_err(|e| e.to_string())?;
+        self.lora_hook(layer_idx, LORA_ROUTER, self.mlp_in_bf16, h, self.router_logits_f32, m_tokens, LoraOut::F32Add)?;
         self.kernels
             .moe_route_topk8_batch(
                 &self.stream,
@@ -3622,6 +3883,7 @@ impl InklingEngine {
                 )
                 .map_err(|e| e.to_string())?;
         }
+        self.lora_unembed(lm_src, self.logits_f32, lm_rows as usize)?;
         self.kernels
             .softcap_mask_batch(
                 &self.stream,
@@ -3663,6 +3925,7 @@ impl InklingEngine {
             Ok(())
         })
         .map_err(|e| capture_err.unwrap_or_else(|| e.to_string()))?;
+        self.graph_captures += 1;
         self.verify_graphs[m_tokens] = Some(graph);
         Ok(())
     }
@@ -4072,6 +4335,7 @@ impl InklingEngine {
             Ok(())
         })
         .map_err(|e| capture_err.unwrap_or_else(|| e.to_string()))?;
+        self.graph_captures += 1;
         self.fused_graphs[k][m_tokens] = Some(graph);
         Ok(())
     }
@@ -4146,6 +4410,7 @@ impl InklingEngine {
         let committed: Vec<u32> = path.iter().map(|&j| tokens[j]).collect();
         self.last_tree_parents.clear();
         self.pos += n;
+        self.track_lora_commit();
         self.resident_tokens.extend_from_slice(&committed);
         Ok(AcceptOutcome { path, emitted, hit_stop: st[ACC_HIT_STOP] != 0, taps: self.taps_bf16 })
     }
@@ -4247,6 +4512,7 @@ impl InklingEngine {
             Ok(())
         })
         .map_err(|e| capture_err.unwrap_or_else(|| e.to_string()))?;
+        self.graph_captures += 1;
         self.tree_graphs[m_tokens] = Some(graph);
         Ok(())
     }
@@ -4388,6 +4654,7 @@ impl InklingEngine {
     }
 
     pub fn record_committed_tokens(&mut self, toks: &[u32], has_visual: bool) {
+        self.track_lora_commit();
         self.resident_tokens.extend_from_slice(toks);
         if has_visual {
             self.resident_multimodal = true;
@@ -4443,6 +4710,7 @@ impl InklingEngine {
             pos: 0,
             resident_tokens: Vec::new(),
             resident_multimodal: false,
+            lora_fp: BASE_ADAPTER_FP,
         })
     }
 
@@ -4473,12 +4741,17 @@ impl InklingEngine {
         std::mem::swap(&mut self.pos, &mut snap.pos);
         std::mem::swap(&mut self.resident_tokens, &mut snap.resident_tokens);
         std::mem::swap(&mut self.resident_multimodal, &mut snap.resident_multimodal);
+        std::mem::swap(&mut self.resident_lora_fp, &mut snap.lora_fp);
         Ok(())
     }
 
     /// Returns the number of prefix tokens already resident in the KV arena that can be skipped
     /// without re-prefilling (0 if reset is required).
     pub fn prefix_reuse_len(&self, prompt_ids: &[u32], has_visual: bool) -> usize {
+        // KV computed under another adapter (or several) is not this model's prefix.
+        if self.resident_lora_fp != self.active_lora_fingerprint() {
+            return 0;
+        }
         compute_prefix_reuse_len(
             &self.resident_tokens,
             self.resident_multimodal,
@@ -4544,6 +4817,7 @@ impl crate::prefix_cache::ssd_cache::SsdStateSource for InklingEngine {
         self.pos = pos;
         self.resident_tokens = tokens.to_vec();
         self.resident_multimodal = false;
+        self.resident_lora_fp = self.active_lora_fingerprint();
         Ok(())
     }
 }
@@ -5191,5 +5465,330 @@ mod native_moe_tests {
             ref_worst >= 0.9999,
             "prefill logits moved vs reference build: {ref_worst}"
         );
+    }
+}
+
+/// Inkling LoRA: dynamic side branches vs a statically merged adapter, adapter switching
+/// under CUDA graphs. Needs a GPU and Inkling-2-Mini weights (`$BARE_MODEL_DIR` or the
+/// Hugging Face cache):
+/// `cargo test --release -p bare-model --lib inkling_lora -- --ignored --nocapture`
+#[cfg(test)]
+mod inkling_lora_tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use bare_cuda::{CudaContext, CudaDevice};
+    use bare_runtime::comm::NoopCommunicator;
+    use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig};
+
+    use super::InklingEngine;
+    use crate::gpu_weights::GpuSconv;
+    use crate::lora::test_util::{values, write_adapter};
+    use crate::lora::{parse_lora_adapter, LoraAdapterSpec, BASE_ADAPTER_FP};
+    use crate::{InklingModelConfig, InklingTextWeights, QuantConfig, SafetensorsArchive, ShardConfig};
+
+    fn model_dir() -> Option<PathBuf> {
+        if let Ok(d) = std::env::var("BARE_MODEL_DIR") {
+            return Some(PathBuf::from(d));
+        }
+        let home = std::env::var("HOME").ok()?;
+        let snaps = PathBuf::from(home).join(".cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots");
+        let weights = |p: &PathBuf| std::fs::metadata(p.join("model-00001-of-00001.safetensors")).map_or(0, |m| m.len());
+        std::fs::read_dir(snaps)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("config.json").exists() && weights(p) > 0)
+            .max_by_key(weights)
+    }
+
+    type Tensors = Vec<(String, Vec<usize>, Vec<f32>)>;
+
+    fn module(out: &mut Tensors, seed: &mut u64, name: &str, k: usize, n: usize, r: usize) {
+        let pre = format!("base_model.model.{name}");
+        *seed += 1;
+        out.push((format!("{pre}.lora_A.weight"), vec![r, k], values(*seed, r * k, 0.02)));
+        *seed += 1;
+        out.push((format!("{pre}.lora_B.weight"), vec![n, r], values(*seed, n * r, 0.02)));
+    }
+
+    struct Fixture {
+        cfg: InklingModelConfig,
+        st: SafetensorsArchive,
+        quant: QuantConfig,
+        guard: MemoryGuard,
+    }
+
+    impl Fixture {
+        fn engine(&self) -> InklingEngine {
+            let tw = InklingTextWeights::bind(&self.st, &self.cfg, &self.quant, ShardConfig::default()).unwrap();
+            let ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+            let mut e =
+                InklingEngine::new(ctx, &self.st, &tw, self.cfg.clone(), &self.guard, Arc::new(NoopCommunicator), 2048)
+                    .unwrap();
+            if std::env::var("BARE_LORA_TEST_FP8").is_ok() {
+                e.enable_fp8_dense(&self.guard).unwrap();
+            }
+            e
+        }
+    }
+
+    /// "a": r 8 (lm_head r 16 via rank_pattern) on attention / router of early, middle and
+    /// last layers plus HF-style aliases; "b": rsLoRA r 32 incl. dynamic sconv projections
+    /// and the unembed; "c": loop-controller weights (merge-only); "last": like "a" on the
+    /// last layer and lm_head only.
+    fn adapters(e: &InklingEngine, root: &Path) -> [LoraAdapterSpec; 4] {
+        let tc = &e.cfg.text_config;
+        let h = tc.hidden_size;
+        let q_dim = tc.num_attention_heads * tc.head_dim;
+        let kv_dim = tc.num_key_value_heads * tc.head_dim;
+        let r_dim = tc.num_attention_heads * tc.d_rel;
+        let dyn_rows = tc.num_key_value_heads * tc.sconv_kernel_size;
+        let n = e.weights.layers.len();
+        let lp = |l: usize| format!("model.llm.layers.{l}");
+        let mut seed = 7u64;
+        let attn = |t: &mut Tensors, seed: &mut u64, layers: &[usize]| {
+            for &l in layers {
+                let p = lp(l);
+                module(t, seed, &format!("{p}.attn.wq_du"), h, q_dim, 8);
+                module(t, seed, &format!("{p}.attn.wk_dv"), h, kv_dim, 8);
+                module(t, seed, &format!("{p}.attn.gate_attn"), h, q_dim, 8);
+                module(t, seed, &format!("{p}.mlp.gate"), h, tc.n_routed_experts, 8);
+            }
+        };
+        let cfg_a = r#"{"peft_type":"LORA","r":8,"lora_alpha":16,"rank_pattern":{"lm_head":16},"alpha_pattern":{"lm_head":8}}"#;
+        let mut ta = Tensors::new();
+        attn(&mut ta, &mut seed, &[0, n / 2, n - 1]);
+        module(&mut ta, &mut seed, "model.layers.1.self_attn.o_proj", q_dim, h, 8);
+        module(&mut ta, &mut seed, "model.layers.1.self_attn.v_proj", h, kv_dim, 8);
+        module(&mut ta, &mut seed, "lm_head", h, tc.vocab_size, 16);
+        write_adapter(&root.join("a"), cfg_a, &ta);
+        let mut tl = Tensors::new();
+        attn(&mut tl, &mut seed, &[n - 1]);
+        module(&mut tl, &mut seed, "lm_head", h, tc.vocab_size, 16);
+        write_adapter(&root.join("last"), cfg_a, &tl);
+        let mut tb = Tensors::new();
+        let mut dyn_done = false;
+        for (l, lw) in e.weights.layers.iter().enumerate() {
+            if !dyn_done && matches!(lw.k_sconv, GpuSconv::Dynamic { .. }) {
+                module(&mut tb, &mut seed, &format!("{}.attn.k_sconv.weight_proj", lp(l)), h, dyn_rows, 32);
+                if matches!(lw.v_sconv, GpuSconv::Dynamic { .. }) {
+                    module(&mut tb, &mut seed, &format!("{}.attn.v_sconv.weight_proj", lp(l)), h, dyn_rows, 32);
+                }
+                dyn_done = true;
+            }
+            if l % 3 == 1 {
+                module(&mut tb, &mut seed, &format!("{}.attn.wr_du", lp(l)), h, r_dim, 32);
+                module(&mut tb, &mut seed, &format!("{}.attn.attn_sink_proj", lp(l)), h, tc.num_attention_heads, 32);
+                module(&mut tb, &mut seed, &format!("{}.attn.wv_dv", lp(l)), h, kv_dim, 32);
+            }
+        }
+        module(&mut tb, &mut seed, "model.llm.unembed", h, tc.vocab_size, 32);
+        write_adapter(&root.join("b"), r#"{"peft_type":"LORA","r":32,"lora_alpha":16,"use_rslora":true}"#, &tb);
+        let mut tcn = Tensors::new();
+        if let Some(l) = (0..n).find(|&l| e.weights.layers[l].controllers.is_some()) {
+            let rank = tc.loop_config.gate_rank;
+            module(&mut tcn, &mut seed, &format!("{}.controllers.attn.down_weight", lp(l)), 2 * h, rank, 8);
+            module(&mut tcn, &mut seed, &format!("{}.controllers.mlp.gain_weight", lp(l)), rank, h, 8);
+        }
+        module(&mut tcn, &mut seed, &format!("{}.attn.wq_du", lp(0)), h, q_dim, 8);
+        write_adapter(&root.join("c"), r#"{"peft_type":"LORA","r":8,"lora_alpha":8}"#, &tcn);
+        let spec = |name: &str| LoraAdapterSpec {
+            name: name.into(),
+            dir: root.join(name),
+            scale: 1.0,
+        };
+        [spec("a"), spec("b"), spec("c"), spec("last")]
+    }
+
+    fn prompt() -> Vec<u32> {
+        (0..300u32).map(|i| (i * 7919 + 13) % 50000 + 100).collect()
+    }
+
+    const FEED: [u32; 4] = [1017, 4242, 999, 3141];
+    const VERIFY: [u32; 4] = [271, 1828, 4590, 452];
+
+    type Logits = (Vec<f32>, Vec<f32>, Vec<f32>);
+
+    /// Prefill logits (batched M > 8), graph decode logits (M = 1) and verify-graph logits
+    /// and argmax (M = 4).
+    fn run(e: &mut InklingEngine) -> Logits {
+        e.reset_caches().unwrap();
+        e.prefill_chunked(&prompt(), &[], |_, _, _, _| Ok(())).unwrap();
+        let pre = e.prefill_logits().to_vec();
+        let mut dec = Vec::new();
+        for &t in &FEED {
+            dec.extend(e.forward_one_token(t).unwrap());
+        }
+        let (argmax, _) = e.verify_block_argmax(&VERIFY).unwrap();
+        let mut ver: Vec<f32> = argmax.iter().map(|&t| t as f32).collect();
+        for i in 0..VERIFY.len() {
+            ver.extend_from_slice(e.logits_row_slice(i));
+        }
+        (pre, dec, ver)
+    }
+
+    fn cosine(a: &[f32], b: &[f32]) -> f64 {
+        let (mut d, mut na, mut nb) = (0f64, 0f64, 0f64);
+        // masked (padded-vocab) logits are -inf in both
+        for (&x, &y) in a.iter().zip(b).filter(|(x, y)| x.is_finite() && y.is_finite()) {
+            d += x as f64 * y as f64;
+            na += x as f64 * x as f64;
+            nb += y as f64 * y as f64;
+        }
+        d / (na.sqrt() * nb.sqrt()).max(1e-30)
+    }
+
+    fn cosines(a: &Logits, b: &Logits) -> [f64; 3] {
+        [cosine(&a.0, &b.0), cosine(&a.1, &b.1), cosine(&a.2, &b.2)]
+    }
+
+    fn bits(r: &Logits) -> Vec<u32> {
+        r.0.iter().chain(&r.1).chain(&r.2).map(|x| x.to_bits()).collect()
+    }
+
+    fn bf(u: u16) -> f32 {
+        f32::from_bits((u as u32) << 16)
+    }
+
+    /// Merges `spec` statically and checks the first 64 rows of every merged BF16 weight
+    /// against `W + scale B A` computed on the host (within 1 BF16 ulp).
+    fn merge_checked(e: &mut InklingEngine, spec: &LoraAdapterSpec) {
+        let (reg, _, _) = e.lora_registry();
+        let parsed = parse_lora_adapter(spec, &reg, true).unwrap();
+        let read = |w: u64, n: usize| {
+            let mut v = vec![0u8; n * 2];
+            bare_cuda::copy_from_device_sync(&mut v, w).unwrap();
+            v.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect::<Vec<u16>>()
+        };
+        let targets: Vec<(u64, usize, usize)> = parsed
+            .modules
+            .iter()
+            .map(|m| {
+                let hd = &reg.hooks[m.hook];
+                (hd.merge.unwrap().weight, hd.in_features, m.out_rows.min(64))
+            })
+            .collect();
+        let before: Vec<Vec<u16>> = targets.iter().map(|&(w, k, rows)| read(w, rows * k)).collect();
+        e.load_lora_adapters(std::slice::from_ref(spec), true).unwrap();
+        for (mi, m) in parsed.modules.iter().enumerate() {
+            let (w, k, rows) = targets[mi];
+            let after = read(w, rows * k);
+            let rp = m.b.len() / m.out_rows;
+            let mut bad = 0;
+            for r in 0..rows {
+                for c in 0..k {
+                    let d: f32 = (0..m.rank).map(|j| bf(m.b[r * rp + j]) * bf(m.a[j * k + c])).sum();
+                    let want = bf(before[mi][r * k + c]) + m.scale * d;
+                    if (bf(after[r * k + c]) - want).abs() > want.abs().max(1e-20) / 128.0 {
+                        bad += 1;
+                    }
+                }
+            }
+            assert_eq!(bad, 0, "{}: {bad} merged weights off by more than 1 BF16 ulp", m.key);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs GPU + Inkling-2-Mini weights"]
+    fn inkling_lora_dynamic_switch_and_merge() {
+        let Some(dir) = model_dir() else {
+            eprintln!("skipping: no model directory");
+            return;
+        };
+        eprintln!("inkling LoRA test on {}", dir.display());
+        let fx = Fixture {
+            cfg: InklingModelConfig::from_file(dir.join("config.json")).unwrap(),
+            quant: QuantConfig::from_file(dir.join("hf_quant_config.json")).unwrap(),
+            st: SafetensorsArchive::open(dir.join("model-00001-of-00001.safetensors")).unwrap(),
+            guard: MemoryGuard::new(MemoryGuardConfig::default()),
+        };
+        let root = std::env::temp_dir().join(format!("bare-lora-inkling-{}", std::process::id()));
+        let mut e = fx.engine();
+        let fp8 = e.fp8_dense.is_some();
+        let specs = adapters(&e, &root);
+        let base = run(&mut e);
+
+        // controllers are fused into controller_mix: merge-only
+        let err = e.load_lora_adapters(std::slice::from_ref(&specs[2]), false).unwrap_err();
+        assert!(err.contains("--lora-merge"), "{err}");
+        assert!(e.loaded_loras().is_empty());
+
+        let dynamic = [specs[0].clone(), specs[1].clone(), specs[3].clone()];
+        assert_eq!(e.load_lora_adapters(&dynamic, false).unwrap().len(), 3);
+        assert_eq!(e.active_lora_fingerprint(), BASE_ADAPTER_FP);
+        assert!(e
+            .select_lora(Some("nope"))
+            .unwrap_err()
+            .starts_with("model_not_found: LoRA adapter \"nope\" is not loaded"));
+        let base1 = run(&mut e);
+        assert_eq!(bits(&base1), bits(&base), "base (rank 0 slots) != engine without LoRA");
+        let captures = e.cuda_graph_captures();
+        let fa = e.select_lora(Some("a")).unwrap();
+        {
+            // a prefix computed under one adapter is never reused under another
+            e.reset_caches().unwrap();
+            let ids = prompt();
+            e.prefill_chunked(&ids, &[], |_, _, _, _| Ok(())).unwrap();
+            let mut longer = ids.clone();
+            longer.push(5);
+            assert!(e.prefix_reuse_len(&longer, false) > 0);
+            e.select_lora(None).unwrap();
+            assert_eq!(e.prefix_reuse_len(&longer, false), 0, "KV of adapter a reused for base");
+            e.select_lora(Some("a")).unwrap();
+            assert!(e.prefix_reuse_len(&longer, false) > 0);
+        }
+        let a1 = run(&mut e);
+        e.select_lora(None).unwrap();
+        let base2 = run(&mut e);
+        e.select_lora(Some("b")).unwrap();
+        let b1 = run(&mut e);
+        assert_eq!(e.select_lora(Some("a")).unwrap(), fa);
+        let a2 = run(&mut e);
+        assert_eq!(bits(&a1), bits(&a2), "adapter a not reproduced after a -> base -> b -> a");
+        assert_eq!(bits(&base2), bits(&base), "base not reproduced");
+        assert_ne!(bits(&a1), bits(&b1));
+        e.select_lora(Some("last")).unwrap();
+        let last = run(&mut e);
+        assert_eq!(e.cuda_graph_captures(), captures, "adapter switches recaptured graphs");
+        println!(
+            "inkling LoRA a -> base -> b -> a with graphs: 0 ULP, {captures} captures, 0 recaptures \
+             (base vs a decode cos {:.5}, vs b {:.5})",
+            cosine(&base.1, &a1.1),
+            cosine(&base.1, &b1.1)
+        );
+        drop(e);
+
+        // merge: weights exact to 1 BF16 ulp; logits vs the dynamic branch
+        let mut m = fx.engine();
+        merge_checked(&mut m, &specs[3]);
+        assert!(m.select_lora(None).unwrap_err().contains("cannot deselect"));
+        let merged_last = run(&mut m);
+        let c_last = cosines(&last, &merged_last);
+        let c_base = cosines(&base, &merged_last);
+        println!(
+            "inkling LoRA dynamic vs merged (last layer + lm_head) cos prefill/decode/verify {c_last:.7?} \
+             (base vs merged {c_base:.7?})"
+        );
+        // FP8 dense: the merged rows are re-quantized (new rowwise scales)
+        let tol = if fp8 { 0.998 } else { 0.9999 };
+        assert!(c_last.iter().all(|&c| c >= tol), "{c_last:?}");
+        assert!(c_last.iter().zip(&c_base).all(|(l, b)| l > b), "merge not visible on some path");
+        drop(m);
+        let mut m = fx.engine();
+        merge_checked(&mut m, &specs[0]);
+        let c_a = cosines(&a1, &run(&mut m));
+        // BF16 rounding of the merged early-layer weights is amplified through the looped
+        // stack (the base model's own single-token vs batched logits agree at ~0.9998).
+        println!("inkling LoRA dynamic vs merged (adapter a, early layers) cos {c_a:.7?}");
+        assert!(c_a.iter().all(|&c| c >= 0.99), "{c_a:?}");
+        drop(m);
+
+        let mut c = fx.engine();
+        merge_checked(&mut c, &specs[2]);
+        let cc = cosine(&base.1, &run(&mut c).1);
+        println!("inkling LoRA merged controllers: base vs merged decode cos {cc:.5}");
+        assert!(cc < 0.99999, "controller merge had no effect");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

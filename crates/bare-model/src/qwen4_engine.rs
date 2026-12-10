@@ -106,6 +106,32 @@ pub trait Qwen4Backend: Send {
     }
     /// Enables or disables CUDA graph replay (eager launches are bit-identical).
     fn set_cuda_graphs(&mut self, _on: bool) {}
+    /// Loads PEFT LoRA adapters (dynamic, active = base) or merges exactly one.
+    fn load_lora(
+        &mut self,
+        specs: &[crate::lora::LoraAdapterSpec],
+        _merge_static: bool,
+    ) -> Result<Vec<crate::lora::LoraAdapterInfo>, String> {
+        if specs.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err("this Qwen4 backend does not support LoRA adapters (use the CUDA backend)".into())
+        }
+    }
+    /// Activates a loaded adapter (`None` = base) without recapturing graphs.
+    fn select_lora(&mut self, name: Option<&str>) -> Result<crate::lora::AdapterFingerprint, String> {
+        match name {
+            None => Ok(crate::lora::BASE_ADAPTER_FP),
+            Some(n) => Err(format!("model_not_found: LoRA adapter {n:?} is not loaded")),
+        }
+    }
+    fn lora_bank(&self) -> Option<&crate::lora::LoraBank> {
+        None
+    }
+    /// CUDA graphs captured so far (instrumentation: adapter switches must not add any).
+    fn graph_captures(&self) -> usize {
+        0
+    }
     /// Waits for all queued device work.
     fn sync(&self) -> Result<(), String> {
         self.stream().synchronize().map_err(cuda_err)
@@ -198,7 +224,13 @@ pub struct Qwen4Engine {
     max_attended: usize,
     device: bool,
     full_prefill_logits: bool,
+    /// Adapter the committed prefix was computed with ([`LORA_MIXED_FP`] when it changed
+    /// mid-sequence); prefix reuse requires it to equal the active adapter.
+    resident_lora_fp: crate::lora::AdapterFingerprint,
 }
+
+/// Resident-prefix marker for a sequence committed under more than one adapter.
+pub const LORA_MIXED_FP: crate::lora::AdapterFingerprint = [0xFF; 16];
 
 impl Qwen4Engine {
     pub fn from_backend(
@@ -244,6 +276,7 @@ impl Qwen4Engine {
             max_attended: 0,
             device,
             full_prefill_logits: false,
+            resident_lora_fp: crate::lora::BASE_ADAPTER_FP,
         })
     }
 
@@ -372,6 +405,7 @@ impl Qwen4Engine {
         }
         self.backend.restored(tokens.len())?;
         self.prefix = tokens;
+        self.resident_lora_fp = self.active_lora_fingerprint();
         self.pending.clear();
         self.committed = Logits::device(self.backend.committed_logits().unwrap_or(0), 1);
         self.rows = Logits::default();
@@ -419,34 +453,63 @@ impl Qwen4Engine {
     }
 
     /// Loads one or more PEFT LoRA adapters onto the engine (or merges a single dense adapter at load).
+    ///
+    /// Dynamic mode (`merge_static == false`) uploads every adapter, recaptures the CUDA
+    /// graphs once with the LoRA side branches, and leaves the **base** model active: call
+    /// [`Self::select_lora`] per request. `merge_static` fuses exactly one adapter into the
+    /// dense weights (BF16 or `--fp8-dense` E4M3 + scales) and makes it permanent.
     pub fn load_lora_adapters(
         &mut self,
         specs: &[crate::lora::LoraAdapterSpec],
-        _merge_static: bool,
+        merge_static: bool,
     ) -> Result<Vec<crate::lora::LoraAdapterInfo>, String> {
-        specs
-            .iter()
-            .map(|s| crate::lora::inspect_lora_dir(&s.dir, &s.name, s.scale))
-            .collect()
+        let infos = self.backend.load_lora(specs, merge_static)?;
+        if merge_static && !specs.is_empty() {
+            // the committed state was computed with the unmerged weights
+            self.reset_caches()?;
+            self.resident_lora_fp = self.active_lora_fingerprint();
+        }
+        Ok(infos)
     }
 
     /// Activates a loaded LoRA adapter by name, or `None` for the unadapted base model (`< 3 µs`).
+    /// Never recaptures CUDA graphs; switching does not touch the committed state (prefix
+    /// reuse is refused until the sequence is reset under the new adapter).
     pub fn select_lora(
         &mut self,
         name: Option<&str>,
     ) -> Result<crate::lora::AdapterFingerprint, String> {
-        match name {
-            None => Ok(crate::lora::BASE_ADAPTER_FP),
-            Some(other) => Err(format!("model_not_found: LoRA adapter {other:?} is not loaded")),
-        }
+        self.backend.select_lora(name)
     }
 
     pub fn active_lora_fingerprint(&self) -> crate::lora::AdapterFingerprint {
-        crate::lora::BASE_ADAPTER_FP
+        self.backend
+            .lora_bank()
+            .map_or(crate::lora::BASE_ADAPTER_FP, |b| b.active_fingerprint())
     }
 
     pub fn loaded_loras(&self) -> &[crate::lora::LoraAdapterInfo] {
-        &[]
+        self.backend.lora_bank().map_or(&[], |b| b.infos())
+    }
+
+    /// CUDA graphs the backend has captured so far.
+    pub fn cuda_graph_captures(&self) -> usize {
+        self.backend.graph_captures()
+    }
+
+    /// Adapter the committed prefix was computed with.
+    pub fn resident_lora_fingerprint(&self) -> crate::lora::AdapterFingerprint {
+        self.resident_lora_fp
+    }
+
+    /// Records that tokens are about to be committed under the active adapter.
+    fn track_lora_commit(&mut self) {
+        let active = self.active_lora_fingerprint();
+        if self.prefix.is_empty() {
+            self.resident_lora_fp = active;
+        } else if self.resident_lora_fp != active {
+            self.resident_lora_fp = LORA_MIXED_FP;
+        }
     }
 
     /// Full logits of the last forward block, in token order (device backends keep every
@@ -542,6 +605,10 @@ impl BareModelEngine for Qwen4Engine {
     }
 
     fn prefix_reuse_len(&self, prompt: &[u32]) -> usize {
+        // never reuse KV / DeltaNet state computed under another LoRA adapter
+        if self.active_lora_fingerprint() != self.resident_lora_fp {
+            return 0;
+        }
         if prompt.starts_with(&self.prefix) && prompt.len() > self.prefix.len() {
             self.prefix.len()
         } else {
@@ -559,6 +626,7 @@ impl BareModelEngine for Qwen4Engine {
         }
         self.pending.clear();
         let step = self.run_device(&[token], Qwen4StepKind::Decode)?;
+        self.track_lora_commit();
         self.prefix.push(token);
         self.committed_from_device();
         self.rows = Logits::default();
@@ -668,6 +736,7 @@ impl SpecTargetEngine for Qwen4Engine {
                 let rows = self.rows.get(width);
                 self.committed = Logits::host(rows[(count - 1) * width..count * width].to_vec());
             }
+            self.track_lora_commit();
             self.prefix.extend_from_slice(&self.pending[..count]);
         }
         self.pending.clear();
@@ -703,6 +772,7 @@ impl SpecTargetEngine for Qwen4Engine {
                 .last()
                 .ok_or("Qwen4 device acceptance emitted nothing")?;
             let hit_stop = self.eos_token_ids().contains(&last) || emitted.len() == budget;
+            self.track_lora_commit();
             self.prefix.extend_from_slice(&tokens[..emitted.len()]);
             self.committed_from_device();
             self.rows = Logits::default();
@@ -771,6 +841,7 @@ impl SpecTargetEngine for Qwen4Engine {
                 self.rows = Logits::host(logits);
                 self.rows_committed = true;
             }
+            self.track_lora_commit();
             self.prefix.extend_from_slice(chunk);
             sink(self, base, self.taps_ptr(), chunk.len())?;
         }
