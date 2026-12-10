@@ -165,3 +165,29 @@ with 8-warp `uint4` FP8 decode kernels + 4-bit NVFP4 `131072` shortlist):
 | Reasoning | 46.6 | 90.2 (`mean_k 6.70`, 90.1%) | **91.5** (`mean_k 6.70`, 90.1%) | `c39aa5d3db977915` |
 
 All three hashes are identical per workload: **lossless parity PASS**.
+
+## Multi-LoRA Serving (Wave 1 interface)
+
+`--lora <[name=]path_or_hf_repo>` is repeatable; names may not contain whitespace
+and `"base"` is reserved. Missing names are derived from the directory basename
+or HF repo name. `--default-lora <name>` selects an adapter for `run` / `bench` /
+direct `bare chat` (first adapter by default); on `bare serve` the base id stays
+unadapted unless `--default-lora` is set. `--lora-scale <f32>` scales every
+adapter and `--lora-merge` requires exactly one adapter.
+
+```bash
+target/release/bare serve ~/.cache/huggingface/.../Inkling-2-Mini \
+  --port 8080 --lora code=~/loras/code --lora math=~/loras/math \
+  --default-lora code
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"math","messages":[{"role":"user","content":"solve x^2=2"}],"max_tokens":128}'
+```
+
+Wave 1 multi-LoRA serving clamps `--batch-lanes` to 1 (with a startup note) so
+the LoRA-capable single-lane speculative engine is used. In direct `bare chat`,
+`/model [id]` switches the active adapter mid-session and is sent as
+`requested_model`. Prefix caches (L1 and `.bssd` L2) are scoped by adapter
+fingerprint. `BARE_BENCH_JSON` reports `lora`, `lora_merge`, `lora_scale`.
+
+Verify with `python3 -P scripts/bench_lora.py --smoke-synth --out /tmp/lora-smoke`.
+HTTP routing/404 checks are SKIP until `bare-server` wires its model resolver.

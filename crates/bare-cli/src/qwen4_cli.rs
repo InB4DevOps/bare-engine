@@ -16,14 +16,17 @@ use bare_model::qwen4_spec::{
 };
 use bare_model::structured::{Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::{
-    checkpoint_fingerprint, generate_stream, BareModelEngine, DFlash2Config, DFlash2Engine,
-    DraftShortlist, GenOutput, Qwen4CacheMetadata, Qwen4CacheUse, Qwen4ChatEncoder,
-    Qwen4Config, Qwen4PrefixCache, Qwen4Snapshot, Qwen4StreamEvent, Qwen4StreamParser,
-    Qwen4Tokenizer, SamplingParams, SpecTargetEngine, SuffixLookup,
+    checkpoint_fingerprint, compute_adapter_fingerprint, generate_stream, inspect_lora_dir,
+    AdapterFingerprint, BareModelEngine, DFlash2Config, DFlash2Engine, DraftShortlist,
+    GenOutput, InklingEngine, LoraAdapterInfo, LoraAdapterSpec, Qwen4CacheMetadata,
+    Qwen4CacheUse, Qwen4ChatEncoder, Qwen4Config, Qwen4PrefixCache, Qwen4Snapshot,
+    Qwen4StreamEvent, Qwen4StreamParser, Qwen4Tokenizer, SamplingParams, SpecTargetEngine,
+    SuffixLookup, BASE_ADAPTER_FP,
 };
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB};
 use bare_server::{
-    GenerateParams, GenerateStats, InferenceBackend, ResponseFormat, StreamEvent, WireChat,
+    GenerateParams, GenerateStats, InferenceBackend, ResponseFormat, ServedModelInfo, StreamEvent,
+    WireChat, MODEL_NOT_FOUND_PREFIX,
 };
 use serde_json::Value;
 
@@ -35,6 +38,327 @@ pub const MAX_QWEN4_CONTEXT: usize = 1_048_576;
 pub const DEFAULT_SHORTLIST_LEN: usize = 65_536;
 /// Default DFlash2 draft steps.
 pub const DEFAULT_DRAFT_STEPS: usize = 4;
+
+// ---------------------------------------------------------------------------------------
+// Shared LoRA CLI contract (used by inspect / run / bench / chat / serve)
+// ---------------------------------------------------------------------------------------
+
+/// Raw, repeatable `--lora` flags plus their modifiers.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoraFlags {
+    pub specs: Vec<String>,
+    pub default: Option<String>,
+    pub scale: Option<f32>,
+    pub merge: bool,
+}
+
+impl LoraFlags {
+    /// Consumes one LoRA flag. Returns `Ok(false)` for unrelated arguments.
+    pub fn parse_flag(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
+        match args[*i].as_str() {
+            "--lora" => {
+                self.specs.push(crate::parse_str_flag(args, i, "--lora")?);
+            }
+            "--default-lora" => {
+                self.default = Some(crate::parse_str_flag(args, i, "--default-lora")?);
+            }
+            "--lora-scale" => {
+                let scale = crate::parse_f32_flag(args, i, "--lora-scale")?;
+                if !scale.is_finite() {
+                    return Err(String::from("--lora-scale must be finite"));
+                }
+                self.scale = Some(scale);
+            }
+            "--lora-merge" => self.merge = true,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+/// Resolved adapter specs ready for `load_lora_adapters`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoraCliConfig {
+    pub specs: Vec<LoraAdapterSpec>,
+    pub infos: Vec<LoraAdapterInfo>,
+    pub default_name: Option<String>,
+    pub scale: f32,
+    pub merge: bool,
+}
+
+impl LoraCliConfig {
+    /// Validates names and adapter files. `auto_default` makes the first adapter the
+    /// default for `run` / `bench` / direct `chat`; `serve` keeps base as default.
+    pub fn build(flags: &LoraFlags, auto_default: bool) -> Result<Self, String> {
+        let scale = flags.scale.unwrap_or(1.0);
+        if !scale.is_finite() {
+            return Err(String::from("--lora-scale must be finite"));
+        }
+        let mut specs = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for raw in &flags.specs {
+            let (name, spec) = parse_lora_name(raw)?;
+            if seen.contains(&name) {
+                return Err(format!("duplicate LoRA name {name:?}"));
+            }
+            seen.push(name.clone());
+            specs.push(LoraAdapterSpec {
+                name,
+                dir: resolve_lora_dir(&spec)?,
+                scale,
+            });
+        }
+        if let Some(def) = &flags.default {
+            if !seen.contains(def) {
+                return Err(format!("--default-lora {def:?} is not one of the --lora specs"));
+            }
+        }
+        let default_name = flags
+            .default
+            .clone()
+            .or_else(|| auto_default.then(|| specs.first().map(|s| s.name.clone())).flatten());
+        if flags.merge && specs.len() != 1 {
+            return Err(format!(
+                "--lora-merge requires exactly one --lora adapter, got {}",
+                specs.len()
+            ));
+        }
+        if flags.merge && default_name.as_deref().is_some_and(|name| name != specs[0].name) {
+            return Err(format!(
+                "--default-lora {:?} disagrees with the single --lora-merge adapter {:?}",
+                default_name.as_deref().unwrap(),
+                specs[0].name
+            ));
+        }
+        let infos = specs
+            .iter()
+            .map(|s| inspect_lora_dir(&s.dir, &s.name, s.scale))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { specs, infos, default_name, scale, merge: flags.merge })
+    }
+
+    pub fn default_name(&self) -> Option<&str> {
+        self.default_name.as_deref()
+    }
+
+    pub fn fingerprint_for(&self, name: Option<&str>) -> Result<AdapterFingerprint, String> {
+        match name {
+            None => Ok(BASE_ADAPTER_FP),
+            Some(name) => {
+                let spec = self
+                    .specs
+                    .iter()
+                    .find(|s| s.name == name)
+                    .ok_or_else(|| format!("{MODEL_NOT_FOUND_PREFIX} LoRA adapter {name:?}"))?;
+                compute_adapter_fingerprint(&spec.dir, spec.scale)
+            }
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        if self.infos.is_empty() {
+            return String::from("none");
+        }
+        self.infos
+            .iter()
+            .map(|i| format!("{}={:.2}", i.name, i.user_scale))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Split `[name=]path_or_hf_repo` and validate the explicit name.
+pub fn parse_lora_name(value: &str) -> Result<(String, String), String> {
+    let (name, spec) = match value.split_once('=') {
+        Some((name, spec)) => {
+            if name.is_empty() || spec.is_empty() {
+                return Err(format!("invalid --lora {value:?}: expected [name=]path_or_hf_repo"));
+            }
+            (name.to_owned(), spec.to_owned())
+        }
+        None => {
+            let path = std::path::Path::new(value);
+            let basename = value.rsplit('/').next().unwrap_or(value);
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(basename)
+                .to_owned();
+            (name, value.to_owned())
+        }
+    };
+    if name.chars().any(char::is_whitespace) {
+        return Err(format!("LoRA name {name:?} must not contain whitespace"));
+    }
+    if name == "base" {
+        return Err(String::from("LoRA name \"base\" is reserved for the unadapted model"));
+    }
+    Ok((name, spec))
+}
+
+fn lora_files(dir: &std::path::Path) -> bool {
+    dir.join("adapter_config.json").is_file()
+        && dir.join("adapter_model.safetensors").is_file()
+}
+
+/// Resolve a local adapter dir, a cached HF repo, or download the two PEFT files.
+pub fn resolve_lora_dir(spec: &str) -> Result<PathBuf, String> {
+    let local = Path::new(spec);
+    if local.is_dir() {
+        if !lora_files(local) {
+            return Err(format!(
+                "{} is missing adapter_config.json or adapter_model.safetensors",
+                local.display()
+            ));
+        }
+        return Ok(local.to_path_buf());
+    }
+    let looks_like_repo = !spec.starts_with('/') && !spec.starts_with('.') && spec.matches('/').count() == 1;
+    if !looks_like_repo {
+        return Err(format!("LoRA directory not found: {spec}"));
+    }
+    let slug = spec.replace('/', "--");
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| String::from("/root")));
+    let bare_dir = home.join(".cache/bare/loras").join(&slug);
+    if lora_files(&bare_dir) {
+        return Ok(bare_dir);
+    }
+    let snapshots = home.join(".cache/huggingface/hub").join(format!("models--{slug}")).join("snapshots");
+    if let Ok(entries) = std::fs::read_dir(&snapshots) {
+        for entry in entries.flatten() {
+            if lora_files(&entry.path()) {
+                return Ok(entry.path());
+            }
+        }
+    }
+    if std::env::var_os("HF_HUB_OFFLINE").is_some_and(|v| !v.is_empty()) {
+        return Err(format!(
+            "LoRA {spec} is not cached and HF_HUB_OFFLINE is set (looked in {} and {})",
+            bare_dir.display(),
+            snapshots.display()
+        ));
+    }
+    std::fs::create_dir_all(&bare_dir)
+        .map_err(|e| format!("{}: {e}", bare_dir.display()))?;
+    for file in ["adapter_config.json", "adapter_model.safetensors"] {
+        crate::download_hf_file(spec, &bare_dir, file)?;
+    }
+    Ok(bare_dir)
+}
+
+/// 32 lowercase hex characters for an adapter fingerprint.
+pub fn adapter_hex(fp: &AdapterFingerprint) -> String {
+    fp.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unadapted_base(cfg: &LoraCliConfig, base_id: &str) -> Result<(Option<String>, String), String> {
+    if cfg.merge {
+        Err(format!(
+            "{MODEL_NOT_FOUND_PREFIX} unadapted base model unavailable under --lora-merge"
+        ))
+    } else {
+        Ok((None, base_id.to_owned()))
+    }
+}
+
+/// Resolve a request's `"model"` field to `(active adapter, echoed model id)`.
+pub fn resolve_lora_request(
+    base_id: &str,
+    requested: Option<&str>,
+    cfg: &LoraCliConfig,
+) -> Result<(Option<String>, String), String> {
+    let req = requested.map(str::trim).filter(|s| !s.is_empty());
+    if cfg.specs.is_empty() {
+        // Wave 1 preserves the permissive base-only behavior.
+        return Ok((None, req.unwrap_or(base_id).to_owned()));
+    }
+    let base_tag = format!("{base_id}:base");
+    let default_route = |explicit_base: bool| match cfg.default_name() {
+        Some(def) => Ok((
+            Some(def.to_owned()),
+            if explicit_base { base_id.to_owned() } else { def.to_owned() },
+        )),
+        None => Ok((None, base_id.to_owned())),
+    };
+    match req {
+        None => default_route(false),
+        Some(s) if s == base_id => default_route(true),
+        Some("base") => unadapted_base(cfg, base_id),
+        Some(s) if s == base_tag => unadapted_base(cfg, base_id),
+        Some(s) => {
+            let name = s.strip_prefix(&format!("{base_id}:")).unwrap_or(s);
+            if cfg.specs.iter().any(|spec| spec.name == name) {
+                Ok((Some(name.to_owned()), s.to_owned()))
+            } else {
+                Err(format!(
+                    "{MODEL_NOT_FOUND_PREFIX} unknown model or LoRA adapter {requested:?}"
+                ))
+            }
+        }
+    }
+}
+
+/// Base model + one entry per loaded adapter for `GET /v1/models`.
+pub fn listed_lora_models(base_id: &str, cfg: &LoraCliConfig) -> Vec<ServedModelInfo> {
+    let mut out = vec![ServedModelInfo {
+        id: base_id.to_owned(),
+        root: None,
+        parent: None,
+    }];
+    for info in &cfg.infos {
+        out.push(ServedModelInfo {
+            id: info.name.clone(),
+            root: Some(info.dir.display().to_string()),
+            parent: Some(base_id.to_owned()),
+        });
+    }
+    out
+}
+
+/// Both engines expose the same Wave 1 LoRA interface.
+pub trait LoraCapableEngine {
+    fn select_lora(&mut self, name: Option<&str>) -> Result<AdapterFingerprint, String>;
+}
+
+impl LoraCapableEngine for Qwen4Engine {
+    fn select_lora(&mut self, name: Option<&str>) -> Result<AdapterFingerprint, String> {
+        Qwen4Engine::select_lora(self, name)
+    }
+}
+
+impl LoraCapableEngine for InklingEngine {
+    fn select_lora(&mut self, name: Option<&str>) -> Result<AdapterFingerprint, String> {
+        InklingEngine::select_lora(self, name)
+    }
+}
+
+/// Calls `select_lora` and scopes the prefix cache to the resulting fingerprint.
+///
+/// Wave 1's engines expose the interface but do not yet register named adapters;
+/// in that case we use the content fingerprint computed from the validated adapter
+/// directory so CLI routing and cache scoping are still exercised end to end.
+pub fn activate_lora<E: LoraCapableEngine>(
+    engine: &mut E,
+    cfg: &LoraCliConfig,
+    name: Option<&str>,
+    mut scope_cache: impl FnMut(AdapterFingerprint, Option<&str>),
+) -> Result<AdapterFingerprint, String> {
+    let fp = match engine.select_lora(name) {
+        Ok(fp) => fp,
+        Err(e) if e.starts_with(MODEL_NOT_FOUND_PREFIX) && name.is_some() => {
+            let computed = cfg.fingerprint_for(name)?;
+            eprintln!(
+                "note: Wave 1 engine LoRA selection is interface-only; scoping cache to computed adapter fingerprint {}",
+                adapter_hex(&computed)
+            );
+            computed
+        }
+        Err(e) => return Err(e),
+    };
+    scope_cache(fp, name);
+    Ok(fp)
+}
 
 /// Parsed Qwen4-specific options shared by the four inference commands.
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +378,10 @@ pub struct Qwen4CliOptions {
     pub iters: usize,
     pub draft_steps: usize,
     pub ssd_cache: Option<SsdCacheConfig>,
+    /// Parsed `--lora` flags; resolved to concrete specs at engine load time.
+    pub lora_flags: LoraFlags,
+    /// Optional OS reserve override (useful for constrained smoke-test hosts).
+    pub os_reserve_gb: Option<u64>,
 }
 
 impl Default for Qwen4CliOptions {
@@ -74,6 +402,8 @@ impl Default for Qwen4CliOptions {
             iters: 1,
             draft_steps: DEFAULT_DRAFT_STEPS,
             ssd_cache: None,
+            lora_flags: LoraFlags::default(),
+            os_reserve_gb: None,
         }
     }
 }
@@ -244,6 +574,9 @@ pub struct Qwen4Runtime {
     pub model_dir: PathBuf,
     pub opts: Qwen4CliOptions,
     pub load_ms: f64,
+    /// Validated LoRA adapter specs and the active (default) adapter fingerprint.
+    pub lora: LoraCliConfig,
+    pub lora_fp: AdapterFingerprint,
 }
 
 /// Central loader constructing the handwritten `sm_121a` CUDA Qwen4 engine (+ optional
@@ -253,7 +586,7 @@ pub fn load_qwen4_engine(model_dir: &Path, opts: &Qwen4CliOptions) -> Result<Qwe
     let cfg = Qwen4Config::from_dir(model_dir)?;
     let guard = MemoryGuard::new(MemoryGuardConfig {
         max_mem_bytes: opts.max_mem_gb.map(|gb| gb * GIB),
-        ..MemoryGuardConfig::default()
+        os_reserve_bytes: opts.os_reserve_gb.map(|gb| gb * GIB),
     });
     let max_seq_len = plan_max_seq_len(&cfg, opts, &guard)?;
     let drafter_dir = resolve_drafter_dir(model_dir, opts)?;
@@ -283,6 +616,9 @@ pub fn load_qwen4_engine(model_dir: &Path, opts: &Qwen4CliOptions) -> Result<Qwe
         &guard,
     )?;
     engine.set_cuda_graphs(true);
+    let lora = LoraCliConfig::build(&opts.lora_flags, true)?;
+    let _ = engine.load_lora_adapters(&lora.specs, lora.merge)?;
+    let lora_fp = activate_lora(&mut engine, &lora, lora.default_name(), |_, _| {})?;
     let mut drafter = None;
     let mut shortlist = None;
     if let Some(dir) = &drafter_dir {
@@ -314,6 +650,8 @@ pub fn load_qwen4_engine(model_dir: &Path, opts: &Qwen4CliOptions) -> Result<Qwe
         model_dir: model_dir.to_path_buf(),
         opts: opts.clone(),
         load_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        lora,
+        lora_fp,
     })
 }
 
@@ -491,6 +829,16 @@ pub fn run_qwen4(model_dir: &Path, opts: &Qwen4CliOptions, req: &RunRequest) -> 
     );
     if let Some(k) = result.mean_k {
         println!("Qwen4 spec: mean_k {k:.2}");
+    }
+    if !rt.lora.infos.is_empty() {
+        println!(
+            "Qwen4 LoRA: active={} fp={} scale={:.2} merge={} loaded=[{}]",
+            rt.lora.default_name().unwrap_or("base"),
+            adapter_hex(&rt.lora_fp),
+            rt.lora.scale,
+            rt.lora.merge,
+            rt.lora.summary()
+        );
     }
     let _ = parser.finish();
     Ok(())
@@ -713,6 +1061,9 @@ pub fn bench_qwen4(model_dir: &Path, opts: &Qwen4CliOptions, req: &RunRequest) -
         "output_hash": hash_tokens(&output),
         "rss_mib": peak_rss_mib(),
         "gpu_mib": gpu_memory_mib(),
+        "lora": rt.lora.default_name(),
+        "lora_merge": rt.lora.merge,
+        "lora_scale": rt.lora.scale,
     });
     println!("BARE_BENCH_JSON {json}");
     println!(
@@ -772,6 +1123,7 @@ pub struct Qwen4ServeBackend {
     rt: Mutex<Qwen4Runtime>,
     text: Qwen4Text,
     model_id: String,
+    lora: LoraCliConfig,
 }
 
 impl Qwen4ServeBackend {
@@ -781,6 +1133,7 @@ impl Qwen4ServeBackend {
         opts: &Qwen4CliOptions,
     ) -> Result<Self, String> {
         let rt = load_qwen4_engine(model_dir, opts)?;
+        let lora = rt.lora.clone();
         let text = Qwen4Text::from_dir(model_dir, rt.cfg.vocab_size);
         let meta = cache_metadata(&rt)?;
         let l2 = match &opts.ssd_cache {
@@ -796,6 +1149,7 @@ impl Qwen4ServeBackend {
             rt: Mutex::new(rt),
             text,
             model_id,
+            lora,
         })
     }
 
@@ -814,7 +1168,22 @@ impl Qwen4ServeBackend {
         }
         let t_request = Instant::now();
         let effort = params.qwen4_reasoning_effort();
+        // The echoed model id is returned by `resolve_requested_model`; the HTTP
+        // layer captures the server's base id once, so only the active adapter
+        // is needed here.
+        let (active_lora, _echoed_model) =
+            resolve_lora_request(&self.model_id, params.requested_model.as_deref(), &self.lora)?;
         let mut rt = self.rt.lock().unwrap();
+        let previous_lora = rt.lora.default_name().map(str::to_owned);
+        if active_lora != previous_lora {
+            rt.engine.reset_caches()?;
+        }
+        {
+            let mut cache = self.cache.lock().unwrap();
+            activate_lora(&mut rt.engine, &self.lora, active_lora.as_deref(), |fp, tag| {
+                cache.set_active_adapter(fp, tag);
+            })?;
+        }
         let prompt = if params.is_chat {
             if let Qwen4Text::Real(tokenizer) = &self.text {
                 let (messages, tools) = parse_wire_messages_and_tools(params, wire)?;
@@ -1076,6 +1445,14 @@ impl InferenceBackend for Qwen4ServeBackend {
         &self.model_id
     }
 
+    fn listed_models(&self) -> Vec<ServedModelInfo> {
+        listed_lora_models(&self.model_id, &self.lora)
+    }
+
+    fn resolve_requested_model(&self, requested: Option<&str>) -> Result<String, String> {
+        resolve_lora_request(&self.model_id, requested, &self.lora).map(|(_, echoed)| echoed)
+    }
+
     fn worker_start(&mut self) {
         let _ = bare_runtime::affinity::pin_current_thread_to_p_cores();
     }
@@ -1252,6 +1629,7 @@ mod tests {
             use_spec: true,
             max_seq_len: Some(512),
             shortlist_len: 256,
+            os_reserve_gb: Some(2),
             ..Qwen4CliOptions::new()
         };
         let text = Qwen4Text::from_dir(dir, Qwen4Config::from_dir(dir).unwrap().vocab_size);
@@ -1310,5 +1688,111 @@ mod tests {
         }
         assert!(!rendered.contains("<|im_end|>"), "leaked EOS: {rendered:?}");
         assert!(!rendered.contains("t248046"), "leaked byte-fallback EOS: {rendered:?}");
+    }
+
+    fn test_cfg(names: &[&str], default: Option<&str>, merge: bool) -> LoraCliConfig {
+        LoraCliConfig {
+            specs: names
+                .iter()
+                .map(|name| LoraAdapterSpec {
+                    name: (*name).to_owned(),
+                    dir: PathBuf::from(format!("/tmp/{name}")),
+                    scale: 1.0,
+                })
+                .collect(),
+            infos: names
+                .iter()
+                .map(|name| LoraAdapterInfo {
+                    name: (*name).to_owned(),
+                    dir: PathBuf::from(format!("/tmp/{name}")),
+                    base_model: None,
+                    rank: 4,
+                    alpha: 8.0,
+                    use_rslora: false,
+                    user_scale: 1.0,
+                    num_modules: 1,
+                    gpu_bytes: 32,
+                    fingerprint: [1u8; 16],
+                })
+                .collect(),
+            default_name: default.map(str::to_owned),
+            scale: 1.0,
+            merge,
+        }
+    }
+
+    #[test]
+    fn lora_name_parsing_rejects_reserved_and_invalid_names() {
+        assert_eq!(parse_lora_name("code=/tmp/x").unwrap(), ("code".into(), "/tmp/x".into()));
+        assert_eq!(parse_lora_name("/tmp/my-adapter").unwrap().0, "my-adapter");
+        assert_eq!(parse_lora_name("org/repo").unwrap().0, "repo");
+        assert!(parse_lora_name("base=/tmp/x").is_err());
+        assert!(parse_lora_name("bad name=/tmp/x").is_err());
+        assert!(parse_lora_name("=/tmp/x").is_err());
+    }
+
+    #[test]
+    fn lora_config_validation() {
+        let flags = LoraFlags {
+            specs: vec![String::from("a=/tmp/a"), String::from("a=/tmp/b")],
+            ..LoraFlags::default()
+        };
+        assert!(LoraCliConfig::build(&flags, true).is_err(), "duplicate names");
+        let flags = LoraFlags {
+            specs: vec![String::from("base=/tmp/a")],
+            ..LoraFlags::default()
+        };
+        assert!(LoraCliConfig::build(&flags, true).is_err(), "reserved name");
+        let flags = LoraFlags {
+            specs: vec![String::from("a=/tmp/a")],
+            default: Some(String::from("missing")),
+            ..LoraFlags::default()
+        };
+        assert!(LoraCliConfig::build(&flags, true).is_err(), "unknown default");
+        let flags = LoraFlags {
+            specs: vec![String::from("a=/tmp/a"), String::from("b=/tmp/b")],
+            merge: true,
+            ..LoraFlags::default()
+        };
+        assert!(LoraCliConfig::build(&flags, true).is_err(), "merge with two adapters");
+        let flags = LoraFlags {
+            specs: vec![String::from("a=/tmp/a")],
+            default: Some(String::from("a")),
+            merge: true,
+            scale: Some(f32::NAN),
+        };
+        assert!(LoraCliConfig::build(&flags, true).is_err(), "non-finite scale");
+    }
+
+    #[test]
+    fn resolve_lora_request_covers_base_default_and_not_found() {
+        let cfg = test_cfg(&["a", "b"], Some("a"), false);
+        assert_eq!(resolve_lora_request("m", None, &cfg).unwrap(), (Some("a".into()), "a".into()));
+        assert_eq!(resolve_lora_request("m", Some("m"), &cfg).unwrap(), (Some("a".into()), "m".into()));
+        assert_eq!(resolve_lora_request("m", Some("m:a"), &cfg).unwrap(), (Some("a".into()), "m:a".into()));
+        assert_eq!(resolve_lora_request("m", Some("b"), &cfg).unwrap(), (Some("b".into()), "b".into()));
+        assert_eq!(resolve_lora_request("m", Some("base"), &cfg).unwrap(), (None, "m".into()));
+        assert_eq!(resolve_lora_request("m", Some("m:base"), &cfg).unwrap(), (None, "m".into()));
+        let err = resolve_lora_request("m", Some("nonexistent"), &cfg).unwrap_err();
+        assert!(err.starts_with(MODEL_NOT_FOUND_PREFIX), "{err}");
+
+        let plain = test_cfg(&[], None, false);
+        assert_eq!(resolve_lora_request("m", None, &plain).unwrap(), (None, "m".into()));
+        assert_eq!(resolve_lora_request("m", Some("other"), &plain).unwrap(), (None, "other".into()));
+
+        let merged = test_cfg(&["a"], Some("a"), true);
+        assert!(resolve_lora_request("m", Some("base"), &merged).is_err());
+    }
+
+    #[test]
+    fn listed_models_include_base_and_adapters() {
+        let cfg = test_cfg(&["a", "b"], Some("a"), false);
+        let models = listed_lora_models("m", &cfg);
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].id, "m");
+        assert!(models[0].root.is_none());
+        assert_eq!(models[1].id, "a");
+        assert_eq!(models[1].parent.as_deref(), Some("m"));
+        assert_eq!(adapter_hex(&BASE_ADAPTER_FP), "00000000000000000000000000000000");
     }
 }

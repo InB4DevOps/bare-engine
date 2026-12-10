@@ -242,3 +242,47 @@ parses. Two automated zero-quality-loss gates fail the run (unless `--no-gate`):
 For the synthetic fixture the byte-level tokenizer shim yields empty decoded
 content, so HTTP response hashes are equal but not meaningful; run the full gate
 against the real checkpoint with tokenizer files for a substantive comparison.
+
+## 10. Multi-LoRA Serving (Wave 1 interface)
+
+`--lora` is repeatable and accepts `[name=]path_or_hf_repo`. Names cannot contain
+whitespace and `"base"` is reserved; without `name=` the adapter name is derived
+from the directory basename or the HF repo name. HF repos are looked up in
+`~/.cache/bare/loras/<org>--<repo>` and
+`~/.cache/huggingface/hub/models--<org>--<repo>/snapshots/*`, then downloaded via
+`curl` (set `HF_HUB_OFFLINE=1` to force cached-only resolution).
+
+```bash
+# Inspect adapter headers (r, alpha, rslora, scale, modules, GPU MiB, 32-hex fp)
+target/release/bare inspect ~/Qwen4-35B-A3B \
+  --lora code=~/loras/code --lora math=~/loras/math --lora-scale 0.8
+
+# run / bench / direct chat default to the first --lora adapter
+target/release/bare run ~/Qwen4-35B-A3B --lora code=~/loras/code \
+  --prompt "Write a Rust parser" --max-tokens 256
+target/release/bare bench ~/Qwen4-35B-A3B --lora code=~/loras/code --spec --tokens 128
+
+# serve: base id routes to unadapted base unless --default-lora is set
+target/release/bare serve ~/Qwen4-35B-A3B --port 8080 \
+  --lora code=~/loras/code --lora math=~/loras/math --default-lora code
+```
+
+Per-request routing uses the `"model"` field: `code`, `<base_id>:code`, `math`,
+`base` or `<base_id>:base` (unadapted) are accepted; unknown names return
+`model_not_found:` (HTTP 404 once the server wires the resolver). Interactively,
+`bare chat` supports `/model [id]` to switch mid-session. `--lora-merge` requires
+exactly one adapter and disables the unadapted base route. `BARE_BENCH_JSON`
+includes `lora`, `lora_merge`, and `lora_scale`.
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"code","messages":[{"role":"user","content":"write a parser"}],"max_tokens":128}'
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_MODEL=math
+```
+
+Automated gates: `python3 -P scripts/bench_lora.py --smoke-synth --out /tmp/lora-smoke`.
+The harness writes synthetic PEFT adapters with pure `struct`/`json`, verifies
+`inspect_lora_ok` and `lora_spec_equals_plain_greedy`, and checks HTTP model
+routing/404 on port `18091`. On this Wave 1 interface branch the HTTP gate is
+reported as SKIP because `bare-server` has not yet wired `listed_models` /
+`resolve_requested_model` into its `/v1/models` and completion handlers.

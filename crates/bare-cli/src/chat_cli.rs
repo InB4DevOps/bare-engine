@@ -39,6 +39,8 @@ struct Settings {
     top_p: f32,
     max_tokens: usize,
     stats: bool,
+    /// Model / LoRA adapter selected with `/model` (also sent as `requested_model`).
+    model: Option<String>,
 }
 
 impl Default for Settings {
@@ -50,6 +52,7 @@ impl Default for Settings {
             top_p: 1.0,
             max_tokens: 2048,
             stats: true,
+            model: None,
         }
     }
 }
@@ -201,6 +204,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 q4_opts.shortlist_len = engine.shortlist_for_qwen4();
                 q4_opts.no_shortlist = engine.no_shortlist;
                 q4_opts.ssd_cache = ssd.clone();
+                q4_opts.lora_flags = engine.lora_flags.clone();
                 let (backend, max_len) =
                     crate::qwen4_cli::load_serve_backend(&dir, model.to_owned(), &q4_opts)?;
                 (Box::new(backend), max_len)
@@ -247,6 +251,15 @@ impl Transport {
         }
     }
 
+    fn set_model(&mut self, model: Option<&str>) {
+        if let Some(id) = model {
+            match self {
+                Self::Http(http) => http.model = id.to_owned(),
+                Self::Direct { .. } => {}
+            }
+        }
+    }
+
     fn turn(
         &mut self,
         history: &[Value],
@@ -260,7 +273,7 @@ impl Transport {
                 max_seq_len,
             } => backend.generate_stream(
                 &GenerateParams {
-                    requested_model: None,
+                    requested_model: settings.model.clone(),
                     prompt: history
                         .last()
                         .and_then(|m| m["content"].as_str())
@@ -335,13 +348,15 @@ fn command(
             "\
 /help  /effort [level]  /temp <float>  /max-tokens <N>
 /system <text|clear>  /clear (/reset)  /stats  /exit (/quit)
-Effort {} · temperature {} · top-p {} · max tokens {} · stats {} · system {}",
+/model [id]  (switch active model or LoRA adapter)
+Effort {} · temperature {} · top-p {} · max tokens {} · stats {} · system {} · model {}",
             settings.effort,
             settings.temperature,
             settings.top_p,
             settings.max_tokens,
             if settings.stats { "on" } else { "off" },
             settings.system.as_deref().unwrap_or("(unset)"),
+            settings.model.as_deref().unwrap_or("(base)"),
         )?,
         "/effort" => match if arg.is_empty() {
             Ok(settings.effort)
@@ -389,6 +404,14 @@ Effort {} · temperature {} · top-p {} · max tokens {} · stats {} · system {
         "/stats" => {
             settings.stats = !settings.stats;
             writeln!(out, "Stats {}", if settings.stats { "on" } else { "off" })?;
+        }
+        "/model" => {
+            if arg.is_empty() {
+                writeln!(out, "Active model {}", settings.model.as_deref().unwrap_or("(base)"))?;
+            } else {
+                settings.model = Some(arg.to_owned());
+                writeln!(out, "Switched to model {arg}")?;
+            }
         }
         _ => writeln!(out, "Unknown command {name}. Enter /help for commands.")?,
     }
@@ -442,6 +465,7 @@ fn repl(
             if !command(&prompt, &mut settings, &mut history, out)? {
                 break;
             }
+            transport.set_model(settings.model.as_deref());
             continue;
         }
 
@@ -1257,5 +1281,24 @@ mod tests {
             error.contains("Start bare serve <model>")
                 && error.contains("bare chat <model_dir_or_hf_repo>")
         );
+    }
+
+    #[test]
+    fn slash_model_switches_and_reports_the_active_adapter() {
+        let mut settings = Settings::default();
+        let mut history = Vec::new();
+        let mut out = Vec::new();
+        assert!(command("/model a", &mut settings, &mut history, &mut out).unwrap());
+        assert_eq!(settings.model.as_deref(), Some("a"));
+        assert!(String::from_utf8(out.clone()).unwrap().contains("Switched to model a"));
+
+        out.clear();
+        assert!(command("/model", &mut settings, &mut history, &mut out).unwrap());
+        let shown = String::from_utf8(out).unwrap();
+        assert!(shown.contains("Active model a"), "{shown}");
+
+        out = Vec::new();
+        assert!(command("/model base", &mut settings, &mut history, &mut out).unwrap());
+        assert_eq!(settings.model.as_deref(), Some("base"));
     }
 }

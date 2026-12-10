@@ -8,6 +8,7 @@ use std::time::Instant;
 use bare_cuda::{CudaContext, CudaDevice, DeviceBuffer};
 use bare_model::prefix_cache::{ssd_cache, ssd_cache::SsdCacheConfig, SSD_LIMIT_FILE};
 use bare_model::structured::{Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
+use bare_model::AdapterFingerprint;
 use bare_model::tokenizer::{
     history_before_last_input, render_chat_history, strict_token_prefix, TOK_CONTENT_TEXT,
     TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_END_SAMPLING, TOK_MSG_MODEL,
@@ -246,9 +247,44 @@ fn qwen4_cli_opts(
         max_seq_len,
         lanes,
         max_mem_gb: mem_cfg.max_mem_bytes.map(|bytes| bytes / GIB),
+        os_reserve_gb: mem_cfg.os_reserve_bytes.map(|bytes| bytes / GIB),
         reasoning_effort,
         ..qwen4_cli::Qwen4CliOptions::new()
     }
+}
+
+/// Resolves and prints the header-only summary used by `bare inspect --lora ...`.
+fn print_lora_inspect(flags: &qwen4_cli::LoraFlags) -> Result<(), String> {
+    let cfg = qwen4_cli::LoraCliConfig::build(flags, false)?;
+    if cfg.infos.is_empty() {
+        return Ok(());
+    }
+    println!("=== LoRA Adapters ===");
+    for info in &cfg.infos {
+        println!(
+            "{}  path={}  r={} alpha={:.2} rslora={} scale={:.2} modules={} gpu={:.2} MiB  fp={}",
+            info.name,
+            info.dir.display(),
+            info.rank,
+            info.alpha,
+            info.use_rslora,
+            info.user_scale,
+            info.num_modules,
+            info.gpu_bytes as f64 / (1 << 20) as f64,
+            qwen4_cli::adapter_hex(&info.fingerprint),
+        );
+    }
+    Ok(())
+}
+
+/// Applies the shared Wave 1 LoRA contract to the single-lane Inkling engine.
+fn activate_inkling_lora(
+    engine: &mut InklingEngine,
+    cfg: &qwen4_cli::LoraCliConfig,
+    name: Option<&str>,
+    scope_cache: impl FnMut(AdapterFingerprint, Option<&str>),
+) -> Result<AdapterFingerprint, String> {
+    qwen4_cli::activate_lora(engine, cfg, name, scope_cache)
 }
 
 fn warn_no_spec(use_spec: bool, draft_steps: usize) {
@@ -479,8 +515,13 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     let mut mem_cfg = MemoryGuardConfig::default();
     let mut drafter: Option<PathBuf> = None;
     let mut fp8_dense = false;
+    let mut lora_flags = qwen4_cli::LoraFlags::default();
     let mut i = 0;
     while i < args.len() {
+        if lora_flags.parse_flag(args, &mut i)? {
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--max-mem-gb" => {
                 let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
@@ -492,7 +533,7 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
             "--fp8-dense" => fp8_dense = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare inspect <model_dir> [--drafter <dflash2_dir>] [--fp8-dense] [--max-mem-gb <N>]"
+                    "USAGE: bare inspect <model_dir> [--drafter <dflash2_dir>] [--fp8-dense] [--max-mem-gb <N>] [--lora <[name=]path>] [--default-lora <name>] [--lora-scale <f32>] [--lora-merge]"
                 );
                 return Ok(());
             }
@@ -507,6 +548,9 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     let model_spec =
         model_dir.ok_or_else(|| String::from("usage: bare inspect <model_dir_or_hf_repo>"))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), true)?;
+    if !lora_flags.specs.is_empty() {
+        print_lora_inspect(&lora_flags)?;
+    }
     if Qwen4Config::is_qwen4_dir(&dir) {
         return run_inspect_qwen4(&dir, &mem_cfg, drafter.as_deref(), fp8_dense);
     }
@@ -904,12 +948,13 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut reasoning_effort: f32 = 0.0;
     let mut mem_cfg = MemoryGuardConfig::default();
     let mut shortlist = ShortlistFlags::default();
+    let mut lora_flags = qwen4_cli::LoraFlags::default();
     let mut system: Option<String> = None;
     let mut json_schema: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
-        if shortlist.parse_flag(args, &mut i)? {
+        if shortlist.parse_flag(args, &mut i)? || lora_flags.parse_flag(args, &mut i)? {
             i += 1;
             continue;
         }
@@ -945,6 +990,10 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--max-mem-gb" => {
                 let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
                 mem_cfg.max_mem_bytes = Some(gb.saturating_mul(GIB));
+            }
+            "--os-reserve-gb" => {
+                let gb = parse_u64_flag(args, &mut i, "--os-reserve-gb")?;
+                mem_cfg.os_reserve_bytes = Some(gb.saturating_mul(GIB));
             }
             "--raw" => raw_prompt = true,
             "--system" => system = Some(parse_str_flag(args, &mut i, "--system")?),
@@ -983,6 +1032,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         opts.system = system;
         opts.json_schema = json_schema;
         opts.draft_steps = draft_steps;
+        opts.lora_flags = lora_flags;
         opts.reasoning_effort = Some(reasoning_effort.to_string());
         let req = qwen4_cli::RunRequest {
             prompt: prompt.clone(),
@@ -1038,6 +1088,17 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         comm,
         eff_max_seq_len,
     )?;
+    let lora_cfg = qwen4_cli::LoraCliConfig::build(&lora_flags, true)?;
+    if !lora_cfg.specs.is_empty() {
+        let _ = engine.load_lora_adapters(&lora_cfg.specs, lora_cfg.merge)?;
+        let fp = activate_inkling_lora(&mut engine, &lora_cfg, lora_cfg.default_name(), |_, _| {})?;
+        println!(
+            "Inkling LoRA: active={} fp={} adapters=[{}]",
+            lora_cfg.default_name().unwrap_or("base"),
+            qwen4_cli::adapter_hex(&fp),
+            lora_cfg.summary()
+        );
+    }
     if fp8_dense {
         engine.enable_fp8_dense(&guard)?;
     }
@@ -1224,13 +1285,14 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let mut warmup: usize = 0;
     let mut iters: usize = 1;
     let mut shortlist = ShortlistFlags::default();
+    let mut lora_flags = qwen4_cli::LoraFlags::default();
     let mut json_schema: Option<String> = None;
     let mut ssd_dir: Option<PathBuf> = None;
     let mut verify_baseline = false;
 
     let mut i = 0;
     while i < args.len() {
-        if shortlist.parse_flag(args, &mut i)? {
+        if shortlist.parse_flag(args, &mut i)? || lora_flags.parse_flag(args, &mut i)? {
             i += 1;
             continue;
         }
@@ -1273,6 +1335,10 @@ fn run_bench(args: &[String]) -> Result<(), String> {
                 let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
                 mem_cfg.max_mem_bytes = Some(gb.saturating_mul(GIB));
             }
+            "--os-reserve-gb" => {
+                let gb = parse_u64_flag(args, &mut i, "--os-reserve-gb")?;
+                mem_cfg.os_reserve_bytes = Some(gb.saturating_mul(GIB));
+            }
             "-h" | "--help" => {
                 println!(
                     "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--warmup <N>] [--iters <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>] [--chat [--reasoning-effort <level>]] [--spec | --drafter <dflash2|dspark|path>] [--fp8-dense] [--shortlist-len <N>] [--no-shortlist] [--verify-baseline] [--json-schema <spec>]"
@@ -1310,6 +1376,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         opts.no_shortlist = shortlist.disabled;
         opts.json_schema = json_schema;
         opts.draft_steps = draft_steps;
+        opts.lora_flags = lora_flags;
         opts.reasoning_effort = Some(reasoning_effort.to_string());
         opts.ssd_cache = ssd_dir.map(|dir| SsdCacheConfig::new(dir, ssd_budget_from_env()));
         let req = qwen4_cli::RunRequest {
@@ -1366,6 +1433,17 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         comm,
         eff_max_seq_len,
     )?;
+    let lora_cfg = qwen4_cli::LoraCliConfig::build(&lora_flags, true)?;
+    if !lora_cfg.specs.is_empty() {
+        let _ = engine.load_lora_adapters(&lora_cfg.specs, lora_cfg.merge)?;
+        let fp = activate_inkling_lora(&mut engine, &lora_cfg, lora_cfg.default_name(), |_, _| {})?;
+        println!(
+            "Inkling LoRA: active={} fp={} adapters=[{}]",
+            lora_cfg.default_name().unwrap_or("base"),
+            qwen4_cli::adapter_hex(&fp),
+            lora_cfg.summary()
+        );
+    }
     if fp8_dense {
         engine.enable_fp8_dense(&guard)?;
     }
@@ -1562,6 +1640,9 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         "accept_rate_pct": accept_sum / n,
         "output_hash": output_hash,
         "deterministic": deterministic,
+        "lora": lora_cfg.default_name(),
+        "lora_merge": lora_cfg.merge,
+        "lora_scale": lora_cfg.scale,
     });
     println!("BARE_BENCH_JSON {json}");
     println!(
@@ -1664,6 +1745,7 @@ struct BareBackend {
     guard: MemoryGuard,
     draft_steps: usize,
     structured_vocab: std::sync::OnceLock<Result<TokenVocabulary, String>>,
+    lora: qwen4_cli::LoraCliConfig,
 }
 
 struct MultiLaneBareBackend {
@@ -1780,6 +1862,14 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
 
     fn max_batch_size(&self) -> usize {
         self.max_lanes
+    }
+
+    fn listed_models(&self) -> Vec<bare_server::ServedModelInfo> {
+        InferenceBackend::listed_models(&self.inner)
+    }
+
+    fn resolve_requested_model(&self, requested: Option<&str>) -> Result<String, String> {
+        InferenceBackend::resolve_requested_model(&self.inner, requested)
     }
 
     fn validate_response_format(format: &ResponseFormat) -> Result<(), String> {
@@ -2046,6 +2136,15 @@ impl InferenceBackend for BareBackend {
         &self.model_id
     }
 
+    fn listed_models(&self) -> Vec<bare_server::ServedModelInfo> {
+        qwen4_cli::listed_lora_models(&self.model_id, &self.lora)
+    }
+
+    fn resolve_requested_model(&self, requested: Option<&str>) -> Result<String, String> {
+        qwen4_cli::resolve_lora_request(&self.model_id, requested, &self.lora)
+            .map(|(_, echoed)| echoed)
+    }
+
     fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {
         let ids = inkling_request_tokens(&self.tokenizer, params)?;
         let (expanded, _) = expand_request_images(ids, &params.image_urls, |bytes| {
@@ -2061,6 +2160,16 @@ impl InferenceBackend for BareBackend {
         on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
         let t_request = Instant::now();
+        let (active_lora, _) = qwen4_cli::resolve_lora_request(
+            &self.model_id,
+            params.requested_model.as_deref(),
+            &self.lora,
+        )?;
+        if active_lora.as_deref() != self.lora.default_name() {
+            self.engine.reset_caches()?;
+        }
+        let fp = activate_inkling_lora(&mut self.engine, &self.lora, active_lora.as_deref(), |_, _| {})?;
+        self.prefix.set_active_adapter(fp, active_lora.as_deref());
         let ids = inkling_request_tokens(&self.tokenizer, params)?;
         if !params.image_urls.is_empty() && self.vision.is_none() {
             let config = self
@@ -2662,6 +2771,7 @@ struct EngineOptions {
     mem_cfg: MemoryGuardConfig,
     shortlist_len: Option<usize>,
     no_shortlist: bool,
+    lora_flags: qwen4_cli::LoraFlags,
 }
 
 impl Default for EngineOptions {
@@ -2678,6 +2788,7 @@ impl Default for EngineOptions {
             mem_cfg: MemoryGuardConfig::default(),
             shortlist_len: None,
             no_shortlist: false,
+            lora_flags: qwen4_cli::LoraFlags::default(),
         }
     }
 }
@@ -2702,6 +2813,9 @@ impl EngineOptions {
             self.no_shortlist = shortlist.disabled;
             return Ok(true);
         }
+        if self.lora_flags.parse_flag(args, i)? {
+            return Ok(true);
+        }
         match args[*i].as_str() {
             "--max-seq-len" => {
                 self.max_seq_len = Some(parse_u64_flag(args, i, "--max-seq-len")? as usize)
@@ -2723,6 +2837,10 @@ impl EngineOptions {
             "--max-mem-gb" => {
                 self.mem_cfg.max_mem_bytes =
                     Some(parse_u64_flag(args, i, "--max-mem-gb")?.saturating_mul(GIB));
+            }
+            "--os-reserve-gb" => {
+                self.mem_cfg.os_reserve_bytes =
+                    Some(parse_u64_flag(args, i, "--os-reserve-gb")?.saturating_mul(GIB));
             }
             _ => return Ok(false),
         }
@@ -2805,6 +2923,8 @@ fn load_inkling_backend(
         comm,
         eff_max_seq_len,
     )?;
+    let lora_cfg = qwen4_cli::LoraCliConfig::build(&options.lora_flags, false)?;
+    let _ = engine.load_lora_adapters(&lora_cfg.specs, lora_cfg.merge)?;
     if options.fp8_dense {
         engine.enable_fp8_dense(&guard)?;
     }
@@ -2831,7 +2951,7 @@ fn load_inkling_backend(
 
     let prefix =
         PrefixCache::new_with_ssd_config(prefix_slots, &engine, dspark.as_ref(), &guard, ssd)?;
-    let backend = BareBackend {
+    let mut backend = BareBackend {
         vision: None,
         dspark,
         engine,
@@ -2842,7 +2962,21 @@ fn load_inkling_backend(
         draft_steps: options.draft_steps,
         prefix,
         structured_vocab: std::sync::OnceLock::new(),
+        lora: lora_cfg.clone(),
     };
+    if !lora_cfg.specs.is_empty() {
+        let fp = activate_inkling_lora(
+            &mut backend.engine,
+            &lora_cfg,
+            lora_cfg.default_name(),
+            |fp, tag| backend.prefix.set_active_adapter(fp, tag),
+        )?;
+        eprintln!(
+            "Inkling LoRA loaded: {} adapters (initial {})",
+            lora_cfg.infos.len(),
+            qwen4_cli::adapter_hex(&fp)
+        );
+    }
     Ok((backend, prefix_slots))
 }
 
@@ -2919,6 +3053,10 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     }
 
     let ssd = engine_options.ssd_config()?;
+    if !engine_options.lora_flags.specs.is_empty() && batch_lanes > 1 {
+        eprintln!("note: Wave 1 multi-LoRA serves on 1 speculative lane; clamping --batch-lanes to 1");
+        batch_lanes = 1;
+    }
     let model_spec =
         model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec)?;
@@ -2936,6 +3074,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         opts.shortlist_len = engine_options.shortlist_for_qwen4();
         opts.no_shortlist = engine_options.no_shortlist;
         opts.ssd_cache = ssd.clone();
+        opts.lora_flags = engine_options.lora_flags.clone();
         let model_id = model_spec
             .to_string_lossy()
             .trim_end_matches('/')
@@ -3596,5 +3735,39 @@ mod inkling_cli_tests {
         assert_eq!(fnv1a_tokens(&[1, 2, 3]), fnv1a_tokens(&[1, 2, 3]));
         assert_ne!(fnv1a_tokens(&[1, 2, 3]), fnv1a_tokens(&[3, 2, 1]));
         assert_eq!(fnv1a_tokens(&[]), 0xcbf2_9ce4_8422_2325);
+    }
+
+    #[test]
+    fn lora_flags_parse_for_inspect_run_bench_chat_and_serve() {
+        let flags = [
+            "--lora", "a=/tmp/a", "--lora", "b=/tmp/b", "--default-lora", "b",
+            "--lora-scale", "2", "--lora-merge",
+        ]
+        .map(String::from);
+        // inspect / run / bench parse the same flag struct directly.
+        let mut parsed = qwen4_cli::LoraFlags::default();
+        let mut i = 0;
+        while i < flags.len() {
+            assert!(parsed.parse_flag(&flags, &mut i).unwrap());
+            i += 1;
+        }
+        assert_eq!(parsed.specs.len(), 2);
+        assert_eq!(parsed.default.as_deref(), Some("b"));
+        assert_eq!(parsed.scale, Some(2.0));
+        assert!(parsed.merge);
+        // serve / standalone chat parse through EngineOptions.
+        let mut options = EngineOptions::default();
+        let mut i = 0;
+        while i < flags.len() {
+            assert!(options.parse_flag(&flags, &mut i).unwrap());
+            i += 1;
+        }
+        assert_eq!(options.lora_flags, parsed);
+        // Missing values are rejected without touching the GPU.
+        assert!(run_inspect(&["--lora".into()]).is_err());
+        assert!(run_inference(&["--default-lora".into()]).is_err());
+        assert!(run_bench(&["--lora-scale".into()]).is_err());
+        assert!(run_serve(&["--lora".into()]).is_err());
+        assert!(crate::chat_cli::run(&["--lora".into()]).is_err());
     }
 }
