@@ -103,6 +103,7 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 | `--api-key <key>` | `BARE_API_KEY` | `serve` | Require `Authorization: Bearer <key>` or `x-api-key: <key>` on `/v1/*` and `/metrics` (`/health` stays open) |
 | `--cors-origin <origin>` | `BARE_CORS_ORIGIN`, else off | `serve` | Send CORS headers for this origin (`'*'` or e.g. `http://localhost:3000`); off: no CORS headers and `OPTIONS` returns `405` |
 | `--max-queue <N>` | `32` | `serve` | Max queued HTTP requests before returning `429 Too Many Requests` |
+| `--prefix-cache-ram-percent <0..=95>` | `95` | `serve` (paged Qwen4) | RAM prefix-cache ceiling as a percent of available memory after model and lane loading, subject to the OS reserve. `0` disables RAM snapshots. |
 | `--lora <[name=]path_or_hf_repo>` | off | Qwen4, Inkling | Load one or more PEFT / Unsloth / Tinker LoRA adapters (repeatable; auto-downloads HF repos into `~/.cache/bare/loras/`) |
 | `--default-lora <name>` | off (`serve`), 1st (`run`/`bench`/`chat`) | Qwen4, Inkling | Route requests naming the base model ID to `<name>` (`"base"` or `<base_id>:base` still routes to unadapted base unless `--lora-merge`) |
 | `--lora-scale <f32>` | `1.0` | Qwen4, Inkling | Global multiplier applied on top of each adapter's `lora_alpha / r` (or `lora_alpha / sqrt(r)` for `use_rslora`) |
