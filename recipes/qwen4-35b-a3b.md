@@ -1,4 +1,4 @@
-# Recipe: `RadixArk/Qwen4-35B-A3B-NVFP4` on NVIDIA DGX Spark (BARE v0.5)
+# Recipe: `RadixArk/Qwen4-35B-A3B-NVFP4` on NVIDIA DGX Spark (BARE v0.6)
 
 Qwen4-35B-A3B is a 35 B-parameter text MoE with ~3 B active parameters per token:
 40 layers (30 Gated DeltaNet `linear_attention` + 10 QSA `full_attention` at layers
@@ -243,67 +243,65 @@ For the synthetic fixture the byte-level tokenizer shim yields empty decoded
 content, so HTTP response hashes are equal but not meaningful; run the full gate
 against the real checkpoint with tokenizer files for a substantive comparison.
 
-## 10. Multi-LoRA Serving (Wave 2, multi-lane)
+## 10. Native Multi-LoRA Serving (Dense Trunk + 256-Expert Routed MoE, Multi-Lane)
 
 `--lora` is repeatable and accepts `[name=]path_or_hf_repo`. Names cannot contain
 whitespace and `"base"` is reserved; without `name=` the adapter name is derived
 from the directory basename or the HF repo name. HF repos are looked up in
 `~/.cache/bare/loras/<org>--<repo>` and
-`~/.cache/huggingface/hub/models--<org>--<repo>/snapshots/*`, then downloaded via
-`curl` (set `HF_HUB_OFFLINE=1` to force cached-only resolution).
+`~/.cache/huggingface/hub/models--<org>--<repo>/snapshots/*`, then auto-downloaded
+via `curl` (set `HF_HUB_OFFLINE=1` to force cached-only resolution).
+
+BARE v0.6 executes LoRA and `rsLoRA` (`use_rslora: true`) adapters directly on top
+of the frozen 4-bit `NVFP4` / `FP8` checkpoint — zero 4-bit merge quantization
+loss and zero 40 GB checkpoint duplication — across both **dense trunk projections**
+(DeltaNet `in_proj_qkv/z/a/b`, `out_proj`; QSA `q/k/v/o_proj`; `shared_expert`)
+and **all 256 routed MoE experts** (`gate_up_proj`, `gate_proj`, `up_proj`,
+`down_proj` across standard PEFT 2D per-expert tensors, Tinker 3D tensors, and
+PEFT 0.22 `ParamWrapper` / Unsloth `rank_major` fused 2D tensors). Active CUDA
+graphs read a device-resident adapter slot ID, so per-request `"model"` swaps cost
+`< 3 µs` with **0 CUDA-graph recaptures**, and `DFlash2` speculative verification
+remains **100% lossless (`0` token drift)**.
 
 ```bash
-# Inspect adapter headers (r, alpha, rslora, scale, modules, GPU MiB, 32-hex fp)
+# Inspect adapter headers (r, alpha, rslora, scale, experts=dense|routed+dense, GPU MiB, 32-hex fp)
 target/release/bare inspect ~/Qwen4-35B-A3B \
-  --lora code=~/loras/code --lora math=~/loras/math --lora-scale 0.8
+  --lora hermes=dymoo/Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA \
+  --lora uncensored=OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA
 
-# run / bench / direct chat default to the first --lora adapter
-target/release/bare run ~/Qwen4-35B-A3B --lora code=~/loras/code \
-  --prompt "Write a Rust parser" --max-tokens 256
-target/release/bare bench ~/Qwen4-35B-A3B --lora code=~/loras/code --spec --tokens 128
+# Maximum single-adapter speed (--lora-merge folds a dense-trunk LoRA into FP8/BF16 at load:
+# 121.4 tok/s @ effort=low vs 89.8 tok/s base, +35.2%, 0 µs runtime overhead)
+target/release/bare serve RadixArk/Qwen4-35B-A3B-NVFP4 --port 8080 \
+  --fp8-dense --spec \
+  --lora hermes=dymoo/Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA --lora-merge \
+  --ssd-cache-dir ~/.cache/bare/qwen4-ssd
 
-# serve: base id routes to unadapted base unless --default-lora is set
-target/release/bare serve ~/Qwen4-35B-A3B --port 8080 \
-  --lora code=~/loras/code --lora math=~/loras/math --default-lora code
+# Multi-LoRA hot-swapping + shared-weight multi-lane concurrent serving (--batch-lanes 2..=8)
+target/release/bare serve RadixArk/Qwen4-35B-A3B-NVFP4 --port 8080 \
+  --fp8-dense --spec --batch-lanes 2 \
+  --lora hermes=dymoo/Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA \
+  --lora antislop=Sypher760/Qwen4-35B-A3B-AntiSlop-LoRA \
+  --lora uncensored=OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA \
+  --default-lora hermes \
+  --ssd-cache-dir ~/.cache/bare/qwen4-ssd
 ```
 
-Per-request routing uses the `"model"` field: `code`, `<base_id>:code`, `math`,
-`base` or `<base_id>:base` (unadapted) are accepted; unknown names return
-`model_not_found:` (HTTP 404 once the server wires the resolver). Interactively,
-`bare chat` supports `/model [id]` to switch mid-session. `--lora-merge` requires
-exactly one adapter and disables the unadapted base route. `BARE_BENCH_JSON`
-includes `lora`, `lora_merge`, and `lora_scale`.
+Per-request routing uses the OpenAI or Anthropic `"model"` field (`GET /v1/models`
+lists the base ID plus every loaded adapter): `<name>`, `<base_id>:<name>`, and
+`"base"` / `<base_id>:base` (unadapted) are accepted; unknown names return HTTP
+`404` (`model_not_found`). Interactively, `bare chat` supports `/model [id]` to
+switch adapters mid-session. Every L1 GPU slot and `.bssd` NVMe prefix-cache entry
+mixes the active 128-bit `LoraFingerprint` into its header so distinct adapters
+never cross-contaminate DeltaNet/QSA states while v0.5 base `.bssd` files stay
+backward-compatible.
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"code","messages":[{"role":"user","content":"write a parser"}],"max_tokens":128}'
-export ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_MODEL=math
+  -d '{"model":"hermes","reasoning_effort":"low","messages":[{"role":"user","content":"be brief"}],"max_tokens":128}'
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_MODEL=uncensored
 ```
 
-Wave 2 removes the single-lane clamp: `--batch-lanes 4` serves concurrent
-requests for `coder`, `writer`, `base` and `a` in one batch, each with its own
-LoRA slot / fingerprint. `bare inspect` flags routed-expert LoRAs as
-`experts=routed+dense` by inspecting tensor names (PEFT 2D
-`...mlp.experts.<id>.{lora_A,lora_B}.weight`, Tinker 3D fused expert tensors,
-and PEFT 0.22 `target_parameters` / Unsloth fused expert LoRAs are recognised by
-their `experts` module names; Wave 1 loaders still reject routed-expert tensors,
-so inspect-and-flag is the supported path until the CUDA pool lands).
-
-Real HF adapters work directly:
-
-```bash
-target/release/bare serve ~/Qwen4-35B-A3B --port 8080 --batch-lanes 4 --fp8-dense \
-  --lora concise=dymoo/Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA \
-  --lora anti=Sypher760/Qwen4-35B-A3B-AntiSlop-LoRA
-curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"concise","messages":[{"role":"user","content":"be brief"}],"max_tokens":128}'
-```
-
-Automated gates: `python3 -P scripts/bench_lora.py --smoke-synth --include-experts
---out /tmp/lora-wave2-smoke`. The harness writes synthetic PEFT adapters with pure
-`struct`/`json`, verifies `inspect_lora_ok`, `routed_expert_inspect`,
-`lora_spec_equals_plain_greedy`, HTTP model routing/404, and a 4-client concurrent
-heterogeneous gate (`a -> b -> base -> a`) on port `18091`. The paged CUDA
-multi-lane Qwen4 loader is an interface contract on this branch; when it is not
-yet wired the server falls back to the single-lane Qwen4 backend with a note, and
-the smoke gates still run.
+Automated verification gates: `python3 -P scripts/bench_lora.py --smoke-synth
+--include-experts --out /tmp/lora-v06-smoke` verifies `inspect_lora_ok`,
+`routed_expert_inspect`, `lora_spec_equals_plain_greedy`, HTTP `"model"` routing
++ `404`, and concurrent multi-lane heterogeneous Multi-LoRA serving (`0 ULP`).

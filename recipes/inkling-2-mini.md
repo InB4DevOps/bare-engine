@@ -1,4 +1,4 @@
-# Recipe: `thinkingmachines/Inkling-2-Mini` on NVIDIA DGX Spark (BARE v0.5)
+# Recipe: `thinkingmachines/Inkling-2-Mini` on NVIDIA DGX Spark (BARE v0.6)
 
 Turnkey single-node playbook for serving **`thinkingmachines/Inkling-2-Mini`** (26B looped MoE, 3.4B active across 48 layer visits) with **`incoai/Inkling-2-Mini-DFlash2`** speculative decoding on 1× NVIDIA GB10 (`sm_121a`) with **100% lossless target verification**.
 
@@ -166,45 +166,49 @@ with 8-warp `uint4` FP8 decode kernels + 4-bit NVFP4 `131072` shortlist):
 
 All three hashes are identical per workload: **lossless parity PASS**.
 
-## Multi-LoRA Serving (Wave 1 interface)
+## 6. Native Multi-LoRA Serving (Dense Trunk + 128-Expert Routed MoE, 8-Lane Heterogeneous Batching)
 
-`--lora <[name=]path_or_hf_repo>` is repeatable; names may not contain whitespace
-and `"base"` is reserved. Missing names are derived from the directory basename
-or HF repo name. `--default-lora <name>` selects an adapter for `run` / `bench` /
-direct `bare chat` (first adapter by default); on `bare serve` the base id stays
-unadapted unless `--default-lora` is set. `--lora-scale <f32>` scales every
-adapter and `--lora-merge` requires exactly one adapter.
+`--lora <[name=]path_or_hf_repo>` is repeatable and auto-downloads public Hugging Face
+PEFT, Unsloth `rsLoRA`, and Tinker `.safetensors` adapters into `~/.cache/bare/loras/`.
+Both `transformers` `Inkling2Loop` module names (`self_attn.{q,k,v,o}_proj.linear`,
+`o_proj.gate_proj`, `relative_position_bias.linear`, `sink_proj`, `sconv.weight_proj`)
+and **all 128 routed MoE experts** (`mlp.experts.{gate_up_proj,down_proj}` across PEFT
+2D per-expert, Tinker 3D, and PEFT 0.22 `ParamWrapper` / Unsloth `rank_major` fused 2D
+layouts) execute natively on `sm_121a` over the frozen `NVFP4` + `MXFP8` base weights,
+including pre-softcap (`30.0 * tanh(x / 30.0)`) expert `gate_up` injection across all
+48 loop visits (`24` unique layers × `2` loop iterations).
+
+- **Zero CUDA-Graph Recapture:** Active single-token, `DFlash2` block-verify, and 8-lane
+  `StepGraph` captures read a device-resident per-row adapter slot array (`0` graph
+  recaptures across per-request `"model"` swaps, `< 3 µs` switch latency).
+- **100% Lossless with `DFlash2`:** Target verification checks the LoRA-adapted model
+  distribution (`0` token drift vs. plain non-speculative greedy; e.g. the 1.62 GB
+  128-expert Unsloth `rsLoRA` `svensziglevics/Inkling-2-Mini-LV-LoRA` decodes at
+  **`83.5 tok/s`** with `89.4%` DFlash2 acceptance vs. `39.8 tok/s` plain, `2.10×`).
+- **Heterogeneous Multi-LoRA Batching (`--batch-lanes 2..=8`):** Concurrent requests
+  naming different adapters (`blender`, `writer`, 128-expert `lv_moe`, and `base`) execute
+  together in the **same forward batch** (`0 ULP` vs. isolated runs), while solo requests
+  automatically take the single-stream `DFlash2` fast path.
+- **Scoped L1 & `.bssd` Prefix Cache:** Every GPU prefix slot and `.bssd` NVMe file mixes
+  the active 128-bit `LoraFingerprint` into its header (`v0.5` base `.bssd` files remain
+  backward-compatible).
 
 ```bash
-target/release/bare serve ~/.cache/huggingface/.../Inkling-2-Mini \
-  --port 8080 --lora code=~/loras/code --lora math=~/loras/math \
-  --default-lora code
+# Serve dense + 128-expert routed MoE LoRAs concurrently across 4 paged KV lanes
+bare serve thinkingmachines/Inkling-2-Mini \
+  --drafter dflash2 --fp8-dense --batch-lanes 4 --port 8080 \
+  --lora blender=Asilarkness/blender-agent-inkling2-mini-lora-v2 \
+  --lora writer=ian139/inkling-2-mini-grounded-writer-lora \
+  --lora lv_moe=svensziglevics/Inkling-2-Mini-LV-LoRA \
+  --default-lora blender \
+  --ssd-cache-dir ~/.cache/bare/inkling-ssd
+
+# Route per request via OpenAI or Anthropic "model" (or "/model <name>" in bare chat)
 curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"math","messages":[{"role":"user","content":"solve x^2=2"}],"max_tokens":128}'
+  -d '{"model":"lv_moe","messages":[{"role":"user","content":"Sveiki!"}],"max_tokens":128}'
 ```
 
-Wave 2 supports `--batch-lanes 2..=8` with LoRA: every admitted job resolves its
-own adapter and calls `admit_sampled_with_lora(..., lora_name)`, so concurrent
-requests for `coder`, `writer` and `base` share the paged KV pool while each lane
-carries its own `lora_slot` / `lora_fp`. Single-client traffic still takes the
-single-lane speculative path (DFlash2 + L1/`.bssd` prefix cache). In direct
-`bare chat`, `/model [id]` switches the active adapter mid-session and is sent as
-`requested_model`. Prefix caches are scoped by adapter fingerprint.
-`BARE_BENCH_JSON` reports `lora`, `lora_merge`, `lora_scale`. Wave 2 also
-recognises routed-expert LoRA naming (PEFT 2D `...mlp.experts.<id>.lora_{A,B}`,
-Tinker 3D, PEFT 0.22 `target_parameters`, Unsloth fused expert LoRAs) in
-`bare inspect`; actual expert-tensor GPU loading remains a later wave.
-
-Example:
-
-```bash
-target/release/bare serve ~/.cache/huggingface/hub/models--incoai--Inkling-2-Mini \
-  --port 8080 --batch-lanes 4 \
-  --lora agent=Asilarkness/blender-agent-inkling2-mini-lora-v2 \
-  --lora writer=org/writer-lora
-```
-
-Verify with `python3 -P scripts/bench_lora.py --smoke-synth --include-experts
---out /tmp/lora-wave2-smoke`: the harness checks inspect fingerprints, routed-expert
-detection, plain-vs-spec greedy equality, HTTP model routing/404, and a 4-client
-concurrent heterogeneous gate on port `18091`.
+Verify offline with `python3 -P scripts/bench_lora.py --smoke-synth --include-experts
+--out /tmp/lora-v06-smoke` (`5/5` gates: `inspect_lora_ok`, `routed_expert_inspect`,
+`lora_spec_equals_plain_greedy`, HTTP `"model"` routing + `404`, and 4-client concurrent
+heterogeneous Multi-LoRA batching).

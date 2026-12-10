@@ -10,15 +10,15 @@
 
 **A single ARM64 Rust + native Blackwell CUDA (`sm_121a`) inference engine built exclusively for NVIDIA GB10 (DGX Spark & ASUS Ascent GX10, 64 GB & 128 GB).**
 
-Zero Python. Zero PyTorch. Zero cuBLAS/cuDNN. Zero Docker. One ~12 MB native binary with custom `sm_121a` Tensor-Core prefill, CUDA-graphed `DFlash2` / `DSpark` speculative decoding with lossless 64K/128K draft shortlists, a shared 262K paged KV pool, zero-copy `O_DIRECT` NVMe SSD prefix caching, and native OpenAI + Anthropic (`/v1/messages`) HTTP/SSE serving.
+Zero Python. Zero PyTorch. Zero cuBLAS/cuDNN. Zero Docker. One ~12 MB native binary with custom `sm_121a` Tensor-Core prefill, CUDA-graphed `DFlash2` / `DSpark` speculative decoding with lossless 64K/128K draft shortlists, native Multi-LoRA hot-swapping on frozen 4-bit `NVFP4`/`MXFP8` checkpoints (dense trunk + full routed MoE experts), a shared 262K paged KV pool, zero-copy `O_DIRECT` NVMe SSD prefix caching, and native OpenAI + Anthropic (`/v1/messages`) HTTP/SSE serving.
 
 <p align="center">
-  <img src="benchmarks/bare-qwen4-decode-benchmark.png" alt="BARE v0.5 Qwen4-35B-A3B Decode Benchmark" width="49%">
-  <img src="benchmarks/bare-decode-benchmark.png" alt="BARE v0.5 Inkling-2-Mini Decode Benchmark" width="49%">
+  <img src="benchmarks/bare-qwen4-decode-benchmark.png" alt="BARE v0.6 Qwen4-35B-A3B Decode Benchmark" width="49%">
+  <img src="benchmarks/bare-decode-benchmark.png" alt="BARE v0.6 Inkling-2-Mini Decode Benchmark" width="49%">
 </p>
 <p align="center">
-  <img src="benchmarks/bare-qwen4-prefill-benchmark.png" alt="BARE v0.5 Qwen4-35B-A3B Prefill Benchmark" width="49%">
-  <img src="benchmarks/bare-prefill-benchmark.png" alt="BARE v0.5 Inkling-2-Mini Prefill Benchmark" width="49%">
+  <img src="benchmarks/bare-qwen4-prefill-benchmark.png" alt="BARE v0.6 Qwen4-35B-A3B Prefill Benchmark" width="49%">
+  <img src="benchmarks/bare-prefill-benchmark.png" alt="BARE v0.6 Inkling-2-Mini Prefill Benchmark" width="49%">
 </p>
 
 ---
@@ -72,7 +72,8 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 ## Core Engine Capabilities
 
 - **Native Blackwell `sm_121a` Kernels:** Block-scaled `mma.sync.aligned.block_scale` (`m16n8k64` NVFP4 with `fouroversix_mae` activation quantization & `m16n8k32` MXFP8), double-buffered `cp.async` Split-K FlashDecoding v2, streaming `__ldcs` grouped MoE, and GB10 L1-preserving shared-memory carveouts.
-- **Lossless Speculative Decoding:** Position-pointer CUDA-graphed `DFlash2` and `DSpark` drafters, depth-1 runner-up token-tree verification, zero-VRAM 10-gram verbatim suffix lookup, fused on-device `verify_accept_commit` graphs, and exact speculative rejection sampling (`temperature > 0`).
+- **Native Multi-LoRA on Frozen 4-Bit Checkpoints:** Direct Hugging Face PEFT, Unsloth `rsLoRA`, and Tinker `.safetensors` loading (`--lora [name=]path_or_hf_repo`, dense trunk + full 128/256-expert routed MoE LoRAs), `< 3 µs` per-request `"model"` hot-swapping with **zero CUDA-graph recaptures**, optional `--lora-merge` zero-overhead folding, per-adapter L1 + `.bssd` NVMe cache isolation, and heterogeneous multi-lane Multi-LoRA batching (`0 ULP`).
+- **Lossless Speculative Decoding:** Position-pointer CUDA-graphed `DFlash2` and `DSpark` drafters, depth-1 runner-up token-tree verification, zero-VRAM 10-gram verbatim suffix lookup, fused on-device `verify_accept_commit` graphs, and exact speculative rejection sampling (`temperature > 0`) — 100% lossless (`0` token drift) across both base models and active LoRA adapters.
 - **Tiered Memory & 262K Paged KV Pool:** Anti-Zombie `MemoryGuard` (auto-sizing for 64 GB and 128 GB systems), shared 64-token paged global KV pool (`--batch-lanes 1..=8` up to `262,144` tokens), multi-slot L1 GPU LRU prefix cache, message-boundary & disconnect checkpoints, and zero-copy `O_DIRECT` NVMe SSD spill/restore (`DEVICEMAP` unified memory, 0 differing bytes).
 - **Agentic HTTP/SSE Server:** OpenAI (`/v1/chat/completions`, `/v1/completions`, `n = 1..=8`, `response_format` JSON Schema with GPU `argmax` fast-path, `tool_calls`, vision) + native Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), stateless tool-refusal loop guard, HTTP `429` queue backpressure, and Prometheus `/metrics`.
 
@@ -85,7 +86,7 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 | Command | Purpose |
 | :--- | :--- |
 | `bare diag` | Probe GB10 CUDA driver, unified memory headroom, and 64/128 GB `MemoryGuard` profile |
-| `bare inspect <model>` | Zero-copy `mmap` validation of checkpoint safetensors, quantization config, and tokenizer |
+| `bare inspect <model>` | Zero-copy `mmap` validation of checkpoint safetensors, quantization config, tokenizer, and `--lora` headers |
 | `bare run <model>` | Single-prompt CLI generation (chat or `--raw`, text or `--image`) |
 | `bare bench <model>` | Measure cold load, prefill `tok/s`, decode `tok/s`, TPOT, acceptance rate, and token hash |
 | `bare serve <model>` | Run the OpenAI- and Anthropic-compatible HTTP/SSE server |
@@ -102,12 +103,16 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 | `--api-key <key>` | `BARE_API_KEY` | `serve` | Require `Authorization: Bearer <key>` or `x-api-key: <key>` on `/v1/*` and `/metrics` (`/health` stays open) |
 | `--cors-origin <origin>` | `BARE_CORS_ORIGIN`, else off | `serve` | Send CORS headers for this origin (`'*'` or e.g. `http://localhost:3000`); off: no CORS headers and `OPTIONS` returns `405` |
 | `--max-queue <N>` | `32` | `serve` | Max queued HTTP requests before returning `429 Too Many Requests` |
+| `--lora <[name=]path_or_hf_repo>` | off | Qwen4, Inkling | Load one or more PEFT / Unsloth / Tinker LoRA adapters (repeatable; auto-downloads HF repos into `~/.cache/bare/loras/`) |
+| `--default-lora <name>` | off (`serve`), 1st (`run`/`bench`/`chat`) | Qwen4, Inkling | Route requests naming the base model ID to `<name>` (`"base"` or `<base_id>:base` still routes to unadapted base unless `--lora-merge`) |
+| `--lora-scale <f32>` | `1.0` | Qwen4, Inkling | Global multiplier applied on top of each adapter's `lora_alpha / r` (or `lora_alpha / sqrt(r)` for `use_rslora`) |
+| `--lora-merge` | off | Qwen4, Inkling | Fold a single dense-trunk `--lora` directly into weights at load (`0 µs` runtime overhead; disables unadapted `base` route) |
 | `--drafter <dflash2\|dspark\|path>` | off | Inkling, Qwen4 | Enable speculative decoding with `DFlash2` (HF or local dir) or bundled `DSpark` |
 | `--spec` | off | Qwen4, Inkling | Enable bundled `Dflash2/` (Qwen4) or bundled `DSpark` (Inkling) |
 | `--draft-steps <auto\|1..=7>` | `auto` | Qwen4, Inkling | Adaptive draft length controller (`auto`) or fixed draft length `K` |
 | `--shortlist-len <N>` / `--no-shortlist` | `65536` (Qwen4) / `131072` (Inkling) | Qwen4, Inkling | Lossless `DFlash2` draft-head vocabulary shortlist cap (or disable shortlist) |
 | `--fp8-dense` | off | All | Quantize dense trunk projections & LM head to E4M3 FP8 at load |
-| `--batch-lanes <1..=8>` | `1` | `serve` | Enable multi-lane continuous batching / context budgeting (`262K`+ paged KV pool) |
+| `--batch-lanes <1..=8>` | `1` | `serve` | Enable multi-lane continuous batching / heterogeneous Multi-LoRA serving (`262K`+ paged KV pool) |
 | `--max-seq-len <N>` | `auto` | Both | Max sequence context length (auto-sized by `MemoryGuard` when omitted) |
 | `--prefix-slots <auto\|0..N>` | `auto` (`2` on 128G, `1` on 64G) | `serve` | Retained L1 GPU prefix-cache conversations (`0` disables prefix reuse) |
 | `--ssd-cache-dir <path>` | `BARE_SSD_CACHE_DIR` | `serve` | Directory for zero-copy `O_DIRECT` NVMe SSD prefix cache tier |
@@ -115,7 +120,7 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 | `--prefill-chunk <1..=4096>` | `4096` (128G) / `2048` (64G) | `run`, `bench` | Max tokens per batched prefill chunk (`1024` when `--exact-prefill` is set) |
 | `--exact-prefill` | off | Both | Use CUDA-core prefill instead of Tensor-Core MMA prefill |
 | `--max-mem-gb <N>` | system RAM | All | Cap total unified memory budget in GiB (e.g. `64` to coexist with other workloads) |
-| `--os-reserve-gb <N>` | `12` (128G) / `8` (64G) | `diag` | Override OS unified-memory safety reserve |
+| `--os-reserve-gb <N>` | `12` (128G) / `8` (64G) | All | Override OS unified-memory safety reserve |
 | `--chat` / `--raw` | raw (`bench`), chat (`run`) | `bench`, `run` | Toggle chat template formatting on CLI prompts |
 | `--reasoning-effort <level>` | `0.0` (`run`), `0.9` (`bench --chat`) | `run`, `bench --chat` | `none` (`0.0`), `minimal` (`0.1`), `low` (`0.2`), `medium` (`0.7`), `high` (`0.9`), `xhigh`/`max` (`0.99`), or `0.0..=0.99` |
 
@@ -123,7 +128,7 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 
 | Variable | Default | Description |
 | :--- | :---: | :--- |
-| `HF_TOKEN` | unset | Hugging Face token for gated/private model auto-downloads |
+| `HF_TOKEN` | unset | Hugging Face token for gated/private model & LoRA auto-downloads |
 | `BARE_HOST` | `127.0.0.1` | Default `bare serve` bind address when `--host` is omitted |
 | `BARE_API_KEY` | unset | Default bearer / `x-api-key` secret for `bare serve` (also protects `/metrics`) |
 | `BARE_CORS_ORIGIN` | unset | Default `--cors-origin`; unset sends no CORS headers |
@@ -141,6 +146,7 @@ Supported dynamically per request without restarting `bare serve`:
 
 | Parameter | Endpoints | Description |
 | :--- | :--- | :--- |
+| `model` | All generation routes | Base model ID, `<adapter>`, `<base_id>:<adapter>`, or `"base"` / `<base_id>:base` (switches LoRA per request in `< 3 µs` with HTTP `404` on unknown adapters) |
 | `messages`, `system` | `/v1/chat/completions`, `/v1/messages` | Conversation turns (text, base64 images, tool calls, tool results, prior reasoning) |
 | `stream` | All generation routes | `true` for Server-Sent Events (OpenAI chunks or Anthropic `message_start`..`message_stop`) |
 | `max_tokens` / `max_completion_tokens` | All generation routes | Maximum generated tokens |
@@ -163,17 +169,17 @@ Supported dynamically per request without restarting `bare serve`:
 | `POST /v1/completions` | OpenAI Text Completions |
 | `POST /v1/messages` | Anthropic Messages API (Claude Code compatible) |
 | `POST /v1/messages/count_tokens` | Anthropic prompt token counter |
-| `GET /v1/models` | Active model metadata |
+| `GET /v1/models` | Active base model + all loaded LoRA adapter IDs |
 | `GET /health` | Readiness probe (`200 OK`, never requires a key) |
 | `GET /metrics` | Prometheus text metrics (requires the API key when one is set) |
 
 `bare serve` binds `127.0.0.1` by default. To expose it on a LAN, set a key and a host together, e.g. `BARE_API_KEY=$(openssl rand -hex 32) bare serve <model> --host 0.0.0.0`. Requests are bounded: request line ≤ 8 KiB, ≤ 64 headers / 64 KiB, body ≤ 64 MiB (`413` above that); `Transfer-Encoding` is rejected (`501`), so clients must send `Content-Length`.
 
 ```bash
-# Connect Claude Code directly to local BARE
+# Connect Claude Code directly to local BARE (base model or any loaded --lora name)
 ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \
 ANTHROPIC_API_KEY=bare-local \
-claude --model <served-model-id>
+claude --model <served-model-or-lora-id>
 ```
 
 ---
@@ -188,7 +194,7 @@ cargo build --release --locked
 
 Kernels are compiled only for `sm_121a` (CUDA 12.9+, 13.0 recommended; 12.8 has no `sm_121`); the build fails loudly on toolkits without it. On a machine without the NVIDIA driver (CI), set `BARE_CUDA_STUBS=1` to link against the toolkit's `libcuda.so` stub. See [CONTRIBUTING.md](CONTRIBUTING.md) for adding recipes ([template](recipes/TEMPLATE.md)) or new architectures.
 
-Benchmark harness and historical progression (`v0.1` → `v0.5`): [benchmarks/README.md](benchmarks/README.md) and [benchmarks/v0.1-dgx-spark.md](benchmarks/v0.1-dgx-spark.md).
+Benchmark harness and historical progression (`v0.1` → `v0.6`): [benchmarks/README.md](benchmarks/README.md) and [benchmarks/v0.1-dgx-spark.md](benchmarks/v0.1-dgx-spark.md).
 
 ## License
 BARE is licensed under Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and [SECURITY.md](SECURITY.md). Model weights have their own licenses.
