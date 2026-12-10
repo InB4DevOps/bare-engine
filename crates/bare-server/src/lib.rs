@@ -2,7 +2,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,6 +28,7 @@ pub fn server_banner() -> &'static str {
 
 /// Default cap on an HTTP request body: large enough for base64 multimodal requests.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 /// Longest accepted request line (method, target, version).
 pub const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
 /// Most header lines accepted in one request.
@@ -37,6 +40,10 @@ pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub struct ServeConfig {
     pub api_key: Option<String>,
     pub max_queue: usize,
+    /// At most this many connections can hold a handler thread.
+    pub max_connections: usize,
+    /// Total time allowed to receive the request line and headers.
+    pub header_timeout: Duration,
     /// Requests whose `Content-Length` exceeds this are answered `413` unread.
     pub max_body_bytes: usize,
     /// `Access-Control-Allow-Origin` value; `None` sends no CORS headers and answers
@@ -49,6 +56,8 @@ impl Default for ServeConfig {
         Self {
             api_key: None,
             max_queue: 32,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            header_timeout: Duration::from_secs(30),
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             cors_origin: None,
         }
@@ -618,8 +627,7 @@ struct CompletionReq {
     #[serde(default)]
     model: Option<String>,
     prompt: String,
-    #[serde(default = "default_max_tokens")]
-    max_tokens: usize,
+    max_tokens: Option<Value>,
     #[serde(default = "one_choice")]
     n: usize,
     #[serde(default)]
@@ -641,8 +649,8 @@ struct ChatCompletionReq {
     messages: Vec<Value>,
     enable_thinking: Option<bool>,
     chat_template_kwargs: Option<ChatTemplateKwargs>,
-    max_completion_tokens: Option<usize>,
-    max_tokens: Option<usize>,
+    max_completion_tokens: Option<Value>,
+    max_tokens: Option<Value>,
     #[serde(default = "one_choice")]
     n: usize,
     #[serde(default)]
@@ -683,11 +691,29 @@ fn validate_choices(n: usize, stream: bool, temperature: f32) -> Result<(), Stri
     Ok(())
 }
 
+fn parse_token_limit(value: Option<&Value>, field: &str) -> Result<usize, String> {
+    let Some(value) = value else {
+        return Ok(default_max_tokens());
+    };
+    value
+        .as_u64()
+        .and_then(|limit| usize::try_from(limit).ok())
+        .filter(|&limit| limit > 0)
+        .ok_or_else(|| format!("{field} must be a positive integer"))
+}
+
+fn parse_completion_request(body: &[u8]) -> Result<(CompletionReq, usize), String> {
+    let parsed: CompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let max_tokens = parse_token_limit(parsed.max_tokens.as_ref(), "max_tokens")?;
+    Ok((parsed, max_tokens))
+}
+
 fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(GenerateParams, bool), String> {
     let mut parsed: ChatCompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-    if parsed.max_completion_tokens == Some(0) {
-        return Err("max_completion_tokens must be a positive integer".into());
-    }
+    let max_tokens = match parsed.max_completion_tokens.as_ref() {
+        Some(value) => parse_token_limit(Some(value), "max_completion_tokens")?,
+        None => parse_token_limit(parsed.max_tokens.as_ref(), "max_tokens")?,
+    };
     validate_choices(parsed.n, parsed.stream, parsed.temperature.unwrap_or(0.0))?;
     let thinking = parsed.chat_template_kwargs.unwrap_or_default();
     let reasoning_effort = thinking.resolve(
@@ -724,10 +750,7 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
             tools: parsed.tools,
             tool_choice: parsed.tool_choice,
             is_chat: true,
-            max_tokens: parsed
-                .max_completion_tokens
-                .or(parsed.max_tokens)
-                .unwrap_or_else(default_max_tokens),
+            max_tokens,
             temperature: parsed.temperature.unwrap_or(0.0),
             top_p: parsed.top_p.unwrap_or(1.0),
             seed: parsed.seed,
@@ -923,11 +946,29 @@ pub fn extract_chat_prompt(messages: &[Value]) -> Result<(Option<String>, String
     Ok((sys, u))
 }
 
-struct HttpRequest {
+struct RequestHead {
     method: String,
     path: String,
     headers: HashMap<String, String>,
-    body: Vec<u8>,
+    content_len: usize,
+}
+
+struct DeadlineReader<'a> {
+    stream: &'a TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            self.stream.set_read_timeout(Some(remaining))?;
+        }
+        self.stream.read(buf)
+    }
 }
 
 /// A request rejected while reading it, with the status to answer.
@@ -944,6 +985,7 @@ impl HttpError {
 }
 
 const BAD_REQUEST: &str = "400 Bad Request";
+const REQUEST_TIMEOUT: &str = "408 Request Timeout";
 const HEADERS_TOO_LARGE: &str = "431 Request Header Fields Too Large";
 
 enum Line {
@@ -963,7 +1005,12 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> Result<Line, H
         .by_ref()
         .take(limit as u64 + 1)
         .read_until(b'\n', &mut buf)
-        .map_err(|e| HttpError::new(BAD_REQUEST, format!("failed to read request: {e}")))?;
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                HttpError::new(REQUEST_TIMEOUT, "request headers timed out")
+            }
+            _ => HttpError::new(BAD_REQUEST, format!("failed to read request: {e}")),
+        })?;
     Ok(if buf.last() == Some(&b'\n') && buf.len() <= limit {
         Line::Complete(buf)
     } else if buf.len() > limit {
@@ -978,7 +1025,7 @@ fn trim_line_end(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-fn read_http_request<R: BufRead>(reader: &mut R, max_body_bytes: usize) -> Result<HttpRequest, HttpError> {
+fn read_request_head(reader: &mut impl BufRead) -> Result<RequestHead, HttpError> {
     let req_line = match read_bounded_line(reader, MAX_REQUEST_LINE_BYTES)? {
         Line::Complete(line) => line,
         Line::TooLong => {
@@ -1060,7 +1107,19 @@ fn read_http_request<R: BufRead>(reader: &mut R, max_body_bytes: usize) -> Resul
         headers.insert(key, val);
     }
 
-    let content_len = content_len.unwrap_or(0);
+    Ok(RequestHead {
+        method,
+        path,
+        headers,
+        content_len: content_len.unwrap_or(0),
+    })
+}
+
+fn read_request_body(
+    reader: &mut impl Read,
+    content_len: usize,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, HttpError> {
     if content_len > max_body_bytes {
         return Err(HttpError::new(
             "413 Payload Too Large",
@@ -1071,12 +1130,7 @@ fn read_http_request<R: BufRead>(reader: &mut R, max_body_bytes: usize) -> Resul
     reader
         .read_exact(&mut body)
         .map_err(|e| HttpError::new(BAD_REQUEST, format!("failed to read body: {e}")))?;
-    Ok(HttpRequest {
-        method,
-        path,
-        headers,
-        body,
-    })
+    Ok(body)
 }
 
 thread_local! {
@@ -1208,6 +1262,25 @@ pub fn serve_http_with_config<B: BatchInferenceBackend + Send + 'static>(
     serve_connections(listener.incoming(), backend, config)
 }
 
+struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl ConnectionSlot {
+    fn acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        active
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < limit).then_some(count.saturating_add(1))
+            })
+            .ok()?;
+        Some(Self(Arc::clone(active)))
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Serves an externally supplied stream of accepted TCP connections.
 pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     connections: impl IntoIterator<Item = std::io::Result<TcpStream>>,
@@ -1226,7 +1299,23 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     std::thread::spawn(move || scheduler::run(backend, rx, &worker_metrics));
 
     let config = Arc::new(config);
-    for stream in connections.into_iter().flatten() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let cors = cors_header_block(config.cors_origin.as_deref());
+    for mut stream in connections.into_iter().flatten() {
+        let Some(slot) = ConnectionSlot::acquire(&active, config.max_connections) else {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+            CORS_HEADERS.with(|headers| {
+                let previous = headers.replace(cors.clone());
+                write_openai_error(&mut stream, "503 Service Unavailable", "server_error", "connection limit reached");
+                headers.replace(previous);
+            });
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            // Discard bytes already queued without waiting on the accept loop.
+            if stream.set_nonblocking(true).is_ok() {
+                let _ = stream.read(&mut [0; MAX_REQUEST_LINE_BYTES]);
+            }
+            continue;
+        };
         let (catalog, config, tx, metrics) = (
             catalog.clone(),
             config.clone(),
@@ -1234,6 +1323,7 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
             metrics.clone(),
         );
         std::thread::spawn(move || {
+            let _slot = slot;
             handle_connection::<B>(
                 stream,
                 &tx,
@@ -1257,19 +1347,49 @@ fn handle_connection<B: BatchInferenceBackend>(
     multimodal_rejection: Option<&str>,
     ordered_chat: bool,
 ) {
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     CORS_HEADERS.with(|h| *h.borrow_mut() = cors_header_block(config.cors_origin.as_deref()));
-    let req = match read_http_request(&mut BufReader::new(&mut stream), config.max_body_bytes) {
-        Ok(r) => r,
-        Err(e) => {
-            write_openai_error(&mut stream, e.status, "invalid_request_error", &e.message);
-            linger_close(&mut stream);
+    let deadline = Instant::now() + config.header_timeout;
+    let mut reader = BufReader::new(DeadlineReader { stream: &stream, deadline: Some(deadline) });
+    let head = match read_request_head(&mut reader) {
+        Ok(head) if Instant::now() < deadline => head,
+        result => {
+            let error = result.err().unwrap_or_else(|| {
+                HttpError::new(REQUEST_TIMEOUT, "request headers timed out")
+            });
+            write_openai_error(&mut stream, error.status, "invalid_request_error", &error.message);
+            linger_close(&stream);
             return;
         }
     };
 
-    if req.method == "OPTIONS" {
+    let needs_auth = head.method != "OPTIONS"
+        && (head.path.starts_with("/v1/") || head.path == "/metrics");
+    if needs_auth && !is_authorized(&head.headers, config.api_key.as_deref()) {
+        let message = "invalid or missing API key";
+        let body = if matches!(head.path.as_str(), "/v1/messages" | "/v1/messages/count_tokens") {
+            anthropic::error("authentication_error", message)
+        } else {
+            json!({"error":{"message":message,"type":"authentication_error"}})
+        };
+        write_json_response(&mut stream, "401 Unauthorized", &body.to_string());
+        linger_close(&stream);
+        return;
+    }
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    // Keep the same buffer for the body, using the regular socket timeout.
+    reader.get_mut().deadline = None;
+    let body = match read_request_body(&mut reader, head.content_len, config.max_body_bytes) {
+        Ok(body) => body,
+        Err(error) => {
+            write_openai_error(&mut stream, error.status, "invalid_request_error", &error.message);
+            linger_close(&stream);
+            return;
+        }
+    };
+
+    if head.method == "OPTIONS" {
         if config.cors_origin.is_some() {
             write_cors_preflight(&mut stream);
         } else {
@@ -1278,19 +1398,7 @@ fn handle_connection<B: BatchInferenceBackend>(
         return;
     }
 
-    let needs_auth = req.path.starts_with("/v1/") || req.path == "/metrics";
-    if needs_auth && !is_authorized(&req.headers, config.api_key.as_deref()) {
-        let message = "invalid or missing API key";
-        let body = if matches!(req.path.as_str(), "/v1/messages" | "/v1/messages/count_tokens") {
-            anthropic::error("authentication_error", message)
-        } else {
-            json!({"error":{"message":message,"type":"authentication_error"}})
-        };
-        write_json_response(&mut stream, "401 Unauthorized", &body.to_string());
-        return;
-    }
-
-    match (req.method.as_str(), req.path.as_str()) {
+    match (head.method.as_str(), head.path.as_str()) {
         ("GET", "/health") => {
             write_json_response(&mut stream, "200 OK", r#"{"status":"ok"}"#);
         }
@@ -1301,14 +1409,10 @@ fn handle_connection<B: BatchInferenceBackend>(
             write_json_response(&mut stream, "200 OK", &catalog.models_json().to_string());
         }
         ("POST", "/v1/completions") => {
-            let parsed: CompletionReq = match serde_json::from_slice(&req.body) {
+            let (parsed, max_tokens) = match parse_completion_request(&body) {
                 Ok(v) => v,
                 Err(e) => {
-                    write_json_response(
-                        &mut stream,
-                        "400 Bad Request",
-                        &json!({"error": e.to_string()}).to_string(),
-                    );
+                    write_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &e);
                     return;
                 }
             };
@@ -1323,7 +1427,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 tools: None,
                 tool_choice: None,
                 is_chat: false,
-                max_tokens: parsed.max_tokens,
+                max_tokens,
                 temperature: parsed.temperature.unwrap_or(0.0),
                 top_p: parsed.top_p.unwrap_or(1.0),
                 seed: parsed.seed,
@@ -1349,11 +1453,11 @@ fn handle_connection<B: BatchInferenceBackend>(
             );
         }
         ("POST", "/v1/chat/completions") => {
-            let parsed = reject_visual_request(&req.body, multimodal_rejection)
-                .and_then(|()| parse_chat_request::<B>(&req.body))
+            let parsed = reject_visual_request(&body, multimodal_rejection)
+                .and_then(|()| parse_chat_request::<B>(&body))
                 .and_then(|(params, streaming)| {
                     let wire = ordered_chat
-                        .then(|| WireChat::openai(&req.body, &params))
+                        .then(|| WireChat::openai(&body, &params))
                         .transpose()?;
                     Ok((params, streaming, wire))
                 });
@@ -1381,13 +1485,13 @@ fn handle_connection<B: BatchInferenceBackend>(
             );
         }
         ("POST", "/v1/messages" | "/v1/messages/count_tokens") => {
-            let count_only = req.path.ends_with("/count_tokens");
-            let parsed = match reject_visual_request(&req.body, multimodal_rejection)
-                .and_then(|()| anthropic::parse(&req.body, count_only))
+            let count_only = head.path.ends_with("/count_tokens");
+            let parsed = match reject_visual_request(&body, multimodal_rejection)
+                .and_then(|()| anthropic::parse(&body, count_only))
                 .and_then(|parsed| {
                     B::validate_response_format(&parsed.params.response_format)?;
                     let wire = ordered_chat
-                        .then(|| anthropic::wire_chat(&req.body, &parsed.params))
+                        .then(|| anthropic::wire_chat(&body, &parsed.params))
                         .transpose()?;
                     Ok((parsed, wire))
                 }) {
@@ -1431,10 +1535,11 @@ fn handle_connection<B: BatchInferenceBackend>(
 /// After rejecting a request whose bytes were not all read, half-close and discard a
 /// bounded amount of what the client is still sending, so the kernel does not reset
 /// the connection and destroy the error response before the client reads it.
-fn linger_close(stream: &mut TcpStream) {
+fn linger_close(stream: &TcpStream) {
     let _ = stream.shutdown(std::net::Shutdown::Write);
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(250)));
-    let _ = std::io::copy(&mut Read::by_ref(stream).take(1 << 20), &mut std::io::sink());
+    let deadline = Some(Instant::now() + Duration::from_millis(250));
+    let mut drain = DeadlineReader { stream, deadline }.take(1 << 20);
+    let _ = std::io::copy(&mut drain, &mut std::io::sink());
 }
 
 fn write_openai_error(stream: &mut TcpStream, status: &str, kind: &str, message: &str) {
@@ -1841,6 +1946,9 @@ mod tests {
             (json!({"max_tokens": 1024}), 1024),
             (json!({"max_completion_tokens": 4096, "max_tokens": 1024}), 4096),
             (json!({"max_completion_tokens": null, "max_tokens": 1024}), 1024),
+            (json!({"max_completion_tokens": 4096, "max_tokens": 0}), 4096),
+            (json!({"max_completion_tokens": null, "max_tokens": null}), 512),
+            (json!({"max_tokens": null}), 512),
             (json!({}), 512),
         ] {
             body["messages"] = json!([{"role":"user","content":"Hello"}]);
@@ -2018,8 +2126,11 @@ mod tests {
         assert!(!error.contains("\"finish_reason\":\"stop\""));
     }
 
-    fn parse_raw(raw: &[u8], max_body: usize) -> Result<HttpRequest, HttpError> {
-        read_http_request(&mut std::io::Cursor::new(raw), max_body)
+    fn parse_raw(raw: &[u8], max_body: usize) -> Result<(RequestHead, Vec<u8>), HttpError> {
+        let mut reader = std::io::Cursor::new(raw);
+        let head = read_request_head(&mut reader)?;
+        let body = read_request_body(&mut reader, head.content_len, max_body)?;
+        Ok((head, body))
     }
 
     fn status_of(raw: &[u8], max_body: usize) -> &'static str {
@@ -2036,8 +2147,8 @@ mod tests {
         let err = parse_raw(raw.as_bytes(), DEFAULT_MAX_BODY_BYTES).err().unwrap();
         assert_eq!(err.status, "413 Payload Too Large");
         assert_eq!(status_of(b"POST / HTTP/1.1\r\nContent-Length: 1025\r\n\r\n", 1024), "413 Payload Too Large");
-        let ok = parse_raw(b"POST /v1/x?q=1 HTTP/1.1\r\nContent-Length: 4\r\n\r\nbody", 4).ok().unwrap();
-        assert_eq!((ok.method.as_str(), ok.path.as_str(), ok.body.as_slice()), ("POST", "/v1/x", &b"body"[..]));
+        let (head, body) = parse_raw(b"POST /v1/x?q=1 HTTP/1.1\r\nContent-Length: 4\r\n\r\nbody", 4).ok().unwrap();
+        assert_eq!((head.method.as_str(), head.path.as_str(), body.as_slice()), ("POST", "/v1/x", &b"body"[..]));
     }
 
     #[test]
@@ -2290,13 +2401,13 @@ mod tests {
     }
 
     #[test]
-    fn oversized_body_gets_413_over_http_even_without_auth() {
+    fn oversized_authorized_body_gets_413_over_http() {
         let keyed = ServeConfig { api_key: Some("secret".into()), max_body_bytes: 1024, ..Default::default() };
         let r = serve_raw(
             keyed,
             PanicFixture { panics: 0 },
             &[
-                format!("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n", 1u64 << 40),
+                format!("POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer secret\r\nContent-Length: {}\r\n\r\n", 1u64 << 40),
                 format!("GET /health HTTP/1.1\r\nX-Big: {}\r\n\r\n", "a".repeat(MAX_HEADER_BYTES)),
                 String::from("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"),
             ],
@@ -2304,6 +2415,67 @@ mod tests {
         assert!(r[0].starts_with("HTTP/1.1 413 Payload Too Large"), "{}", r[0]);
         assert!(r[1].starts_with("HTTP/1.1 431 Request Header Fields Too Large"), "{}", r[1]);
         assert!(r[2].starts_with("HTTP/1.1 501 Not Implemented"), "{}", r[2]);
+    }
+
+    #[test]
+    fn connection_cap_returns_503() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let held = TcpStream::connect(addr).unwrap();
+        let mut rejected = TcpStream::connect(addr).unwrap();
+        rejected.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        rejected.write_all(get("/health", "").as_bytes()).unwrap();
+        let config = ServeConfig { max_connections: 1, ..Default::default() };
+        serve_connections(listener.incoming().take(2), PanicFixture { panics: 0 }, config).unwrap();
+
+        let mut response = String::new();
+        rejected.read_to_string(&mut response).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 503 Service Unavailable"), "{head}");
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["error"]["type"], "server_error");
+        assert_eq!(body["error"]["message"], "connection limit reached");
+        drop(held);
+    }
+
+    #[test]
+    fn trickled_headers_exceed_the_total_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let config = ServeConfig { header_timeout: Duration::from_millis(200), ..Default::default() };
+        serve_connections(listener.incoming().take(1), PanicFixture { panics: 0 }, config).unwrap();
+
+        client.write_all(b"GET /health HTTP/1.1\r\nX-Slow: ").unwrap();
+        let start = Instant::now();
+        let mut writer = client.try_clone().unwrap();
+        let trickle = std::thread::spawn(move || {
+            for _ in 0..40 {
+                std::thread::sleep(Duration::from_millis(25));
+                if writer.write_all(b"x").is_err() {
+                    break;
+                }
+            }
+        });
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 408 Request Timeout"), "{response}");
+        assert!(start.elapsed() < Duration::from_millis(800));
+        trickle.join().unwrap();
+    }
+
+    #[test]
+    fn unauthorized_request_gets_401_before_waiting_for_body() {
+        let config = ServeConfig { api_key: Some("secret".into()), ..Default::default() };
+        let requests = [
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 33554432\r\n\r\n".into(),
+            "POST /v1/completions HTTP/1.1\r\nContent-Length: 134217728\r\n\r\n".into(),
+        ];
+        for response in serve_raw(config, PanicFixture { panics: 0 }, &requests) {
+            assert!(response.starts_with("HTTP/1.1 401 Unauthorized"), "{response}");
+            assert!(response.contains("authentication_error"), "{response}");
+        }
     }
 
     #[test]
@@ -2520,28 +2692,49 @@ mod routing_tests {
     }
 
     #[test]
-    fn chat_completion_rejects_zero_max_completion_tokens() {
-        for stream in [false, true] {
-            let request = json!({
+    fn openai_routes_reject_invalid_token_limits() {
+        for (path, field, base) in [
+            ("/v1/chat/completions", "max_completion_tokens", json!({
                 "messages": [{"role": "user", "content": "Hello"}],
-                "max_completion_tokens": 0,
                 "max_tokens": 32,
-                "stream": stream,
-            });
-            let (status, body) = exchange(
-                Single,
-                "POST",
-                "/v1/chat/completions",
-                &request.to_string(),
-            );
-            assert_eq!(status, "HTTP/1.1 400 Bad Request", "{body}");
-            let error: Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(error["error"]["type"], "invalid_request_error");
-            assert_eq!(
-                error["error"]["message"],
-                "max_completion_tokens must be a positive integer"
-            );
+            })),
+            ("/v1/chat/completions", "max_tokens", json!({
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_completion_tokens": null,
+            })),
+            ("/v1/completions", "max_tokens", json!({"prompt": "Hello"})),
+        ] {
+            for value in [json!(0), json!(-1), json!(1.5)] {
+                for stream in [false, true] {
+                    let mut request = base.clone();
+                    request[field] = value.clone();
+                    request["stream"] = json!(stream);
+                    let (status, body) = exchange(Single, "POST", path, &request.to_string());
+                    assert_eq!(status, "HTTP/1.1 400 Bad Request", "{body}");
+                    let error: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(error["error"]["type"], "invalid_request_error");
+                    assert_eq!(error["error"]["message"], format!("{field} must be a positive integer"));
+                }
+            }
         }
+    }
+
+    #[test]
+    fn completion_accepts_null_token_limit_as_the_default() {
+        let body = r#"{"prompt":"Hello","max_tokens":null}"#;
+        let (_, max_tokens) = parse_completion_request(body.as_bytes()).unwrap();
+        assert_eq!(max_tokens, 512);
+        let (status, response) = exchange(Single, "POST", "/v1/completions", body);
+        assert_eq!(status, "HTTP/1.1 200 OK", "{response}");
+    }
+
+    #[test]
+    fn completion_parse_errors_use_the_openai_envelope() {
+        let (status, body) = exchange(Single, "POST", "/v1/completions", "{}");
+        assert_eq!(status, "HTTP/1.1 400 Bad Request", "{body}");
+        let error: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+        assert!(error["error"]["message"].as_str().unwrap().contains("prompt"));
     }
 
     #[test]
