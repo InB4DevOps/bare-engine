@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{metrics::parse_meminfo_bytes, GenerateStats};
@@ -60,6 +60,7 @@ pub struct RecentRequest {
     pub cached_tokens: Option<usize>,
     pub output_tokens: Option<usize>,
     pub decode_tok_s: Option<f64>,
+    /// Time from enqueue to the first observed output across all choices.
     pub ttft_ms: Option<f64>,
     pub duration_ms: u64,
 }
@@ -141,18 +142,16 @@ impl Monitor {
             monitor: self.clone(),
             started: Instant::now(),
             cancelled,
-            observed_output: AtomicU64::new(0),
-            first_output_ms: OnceLock::new(),
             state: Mutex::new(RequestState {
                 phase: Phase::Queued,
-                choices: vec![false; choices],
+                choices: vec![ChoiceState::default(); choices],
                 failed: false,
                 cancelled: false,
                 prompt: None,
                 cached: None,
                 output: None,
                 rate: None,
-                ttft: None,
+                first_output_ms: None,
             }),
         }
     }
@@ -165,35 +164,48 @@ enum Phase {
     Finished,
 }
 
+#[derive(Clone, Default)]
+struct ChoiceState {
+    finished: bool,
+    observed_output: usize,
+}
+
 struct RequestState {
     phase: Phase,
-    choices: Vec<bool>,
+    choices: Vec<ChoiceState>,
     failed: bool,
     cancelled: bool,
     prompt: Option<usize>,
     cached: Option<usize>,
     output: Option<usize>,
     rate: Option<f64>,
-    ttft: Option<f64>,
+    first_output_ms: Option<f64>,
 }
 
 pub(crate) struct MonitoredRequest {
     monitor: Arc<Monitor>,
     started: Instant,
     cancelled: Arc<AtomicBool>,
-    observed_output: AtomicU64,
-    first_output_ms: OnceLock<f64>,
     state: Mutex<RequestState>,
 }
 
 impl MonitoredRequest {
-    pub(crate) fn output(&self, tokens: usize) {
-        if tokens > 0 {
-            self.first_output_ms
-                .get_or_init(|| self.started.elapsed().as_secs_f64() * 1000.0);
+    pub(crate) fn output(&self, index: usize, tokens: Option<usize>) {
+        let mut state = self.state.lock().unwrap();
+        if tokens == Some(0) || state.phase == Phase::Finished {
+            return;
         }
-        self.observed_output.fetch_add(tokens as u64, Relaxed);
-        self.monitor.output_tokens.fetch_add(tokens as u64, Relaxed);
+        let Some(choice) = state.choices.get_mut(index).filter(|choice| !choice.finished) else {
+            return;
+        };
+        choice.observed_output += tokens.unwrap_or(0);
+        state
+            .first_output_ms
+            .get_or_insert_with(|| self.started.elapsed().as_secs_f64() * 1000.0);
+        if let Some(tokens) = tokens {
+            *state.output.get_or_insert(0) += tokens;
+            self.monitor.output_tokens.fetch_add(tokens as u64, Relaxed);
+        }
     }
 
     pub(crate) fn prefill(&self, tokens: usize) {
@@ -230,10 +242,14 @@ impl MonitoredRequest {
 
     fn finish_choice(&self, choice: usize, result: Option<&Result<GenerateStats, String>>) {
         let mut state = self.state.lock().unwrap();
-        if state.phase == Phase::Finished || state.choices.get(choice) != Some(&false) {
+        if state.phase == Phase::Finished {
             return;
         }
-        state.choices[choice] = true;
+        let Some(choice_state) = state.choices.get_mut(choice).filter(|choice| !choice.finished) else {
+            return;
+        };
+        choice_state.finished = true;
+        let observed = choice_state.observed_output;
         match result {
             Some(Ok(stats)) => {
                 // Later choices can internally reuse the first choice's prompt.
@@ -241,10 +257,13 @@ impl MonitoredRequest {
                     state.prompt = Some(stats.prompt_tokens);
                     state.cached = Some(stats.cached_tokens);
                 }
-                *state.output.get_or_insert(0) += stats.completion_tokens;
+                let unreported = stats.completion_tokens.saturating_sub(observed);
+                *state.output.get_or_insert(0) += unreported;
+                self.monitor.output_tokens.fetch_add(unreported as u64, Relaxed);
                 if state.choices.len() == 1 {
-                    state.ttft = stats.ttft_ms.filter(|v| v.is_finite() && *v >= 0.0);
-                    state.rate = stats.decode_tok_s.filter(|v| v.is_finite() && *v > 0.0);
+                    state.rate = stats.decode_tok_s.filter(|v| {
+                        stats.completion_tokens > 1 && v.is_finite() && *v > 0.0
+                    });
                 }
                 if stats.finish_reason == "cancelled" {
                     state.cancelled = true;
@@ -253,7 +272,7 @@ impl MonitoredRequest {
             Some(Err(_)) => state.failed = true,
             None => state.cancelled = true,
         }
-        if state.choices.iter().all(|&done| done) {
+        if state.choices.iter().all(|choice| choice.finished) {
             let status = if state.failed {
                 RequestStatus::Error
             } else if state.cancelled || self.cancelled.load(Relaxed) {
@@ -281,11 +300,6 @@ impl MonitoredRequest {
         if activity.recent.len() == RECENT_LIMIT {
             activity.recent.pop_front();
         }
-        let observed = self.observed_output.load(Relaxed) as usize;
-        let output = match state.output {
-            Some(finished) => Some(finished.max(observed)),
-            None => (observed > 0).then_some(observed),
-        };
         activity.recent.push_back(RecentRequest {
             finished_at_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -294,9 +308,9 @@ impl MonitoredRequest {
             status,
             prompt_tokens: state.prompt,
             cached_tokens: state.cached,
-            output_tokens: output,
+            output_tokens: state.output,
             decode_tok_s: state.rate,
-            ttft_ms: state.ttft.or_else(|| self.first_output_ms.get().copied()),
+            ttft_ms: state.first_output_ms,
             duration_ms: self.started.elapsed().as_millis() as u64,
         });
     }
@@ -313,6 +327,35 @@ impl Drop for MonitoredRequest {
                 RequestStatus::Error
             };
             self.publish(&mut state, status);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_ttft_includes_queue_time_for_single_and_multiple_choices() {
+        let monitor = Arc::new(Monitor::default());
+        for choices in [1, 2] {
+            let mut request = monitor.request(choices, Arc::default());
+            request.started -= std::time::Duration::from_secs(5);
+            request.activate();
+            for index in 0..choices {
+                request.output(index, Some(1));
+                request.finish(index, &Ok(GenerateStats {
+                    completion_tokens: 1,
+                    ttft_ms: Some(20.0),
+                    ..Default::default()
+                }));
+            }
+        }
+
+        let snapshot = monitor.snapshot("fixture");
+        assert_eq!(snapshot.recent_requests.len(), 2);
+        for request in &snapshot.recent_requests {
+            assert!(request.ttft_ms.unwrap() >= 5_000.0, "{request:?}");
         }
     }
 }

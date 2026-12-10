@@ -2621,6 +2621,7 @@ mod tests {
         assert_eq!(before["instance_id"], after["instance_id"]);
         assert_eq!(after["queued_requests"], 0);
         assert_eq!(after["active_requests"], 0);
+        assert_eq!(after["output_tokens_total"], 2);
         let rows = after["recent_requests"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["status"], "done");

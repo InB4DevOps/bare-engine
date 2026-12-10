@@ -802,6 +802,16 @@ impl Qwen4ServingBackend {
         &mut self,
         jobs: Vec<Qwen4ServeJob<'_>>,
     ) -> Result<Vec<Result<Qwen4ServingStats, String>>, String> {
+        self.serve_batch_with_completion(jobs, |_, result| result)
+    }
+
+    /// Runs `on_complete` on each lane's worker after the lane finishes, and
+    /// returns the callback results in job order once the batch has joined.
+    pub fn serve_batch_with_completion<T: Send>(
+        &mut self,
+        jobs: Vec<Qwen4ServeJob<'_>>,
+        on_complete: impl Fn(usize, Result<Qwen4ServingStats, String>) -> T + Sync,
+    ) -> Result<Vec<T>, String> {
         if jobs.len() > self.lanes.len() {
             return Err("Qwen4 batch exceeds configured lanes".into());
         }
@@ -809,13 +819,15 @@ impl Qwen4ServingBackend {
         let vocabulary = &self.vocabulary;
         let token_bytes = &self.token_bytes;
         let cache = self.cache.as_ref();
+        let on_complete = &on_complete;
         Ok(std::thread::scope(|scope| {
             let workers: Vec<_> = self
                 .lanes
                 .iter_mut()
                 .zip(jobs)
-                .map(|(lane, job)| {
-                    scope.spawn(move || {
+                .enumerate()
+                .map(|(index, (lane, job))| {
+                    let run = move || {
                         Self::pin_worker_to_performance_cores();
                         let started = Instant::now();
                         let plan = prompt_plan(tokenizer, &job.request)?;
@@ -889,16 +901,17 @@ impl Qwen4ServingBackend {
                             return Err("Qwen4 finished without the requested tool call".into());
                         }
                         Ok(result)
+                    };
+                    scope.spawn(move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+                            .unwrap_or_else(|_| Err("Qwen4 lane panicked".into()));
+                        on_complete(index, result)
                     })
                 })
                 .collect();
             workers
                 .into_iter()
-                .map(|worker| {
-                    worker
-                        .join()
-                        .unwrap_or_else(|_| Err("Qwen4 lane panicked".into()))
-                })
+                .map(|worker| worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
                 .collect()
         }))
     }
@@ -2006,6 +2019,11 @@ mod tests {
         let mut output = std::array::from_fn::<_, 4, _>(|_| Vec::new());
         let barrier = std::sync::Barrier::new(4);
         let barrier = &barrier;
+        let (completed, completion) = std::sync::mpsc::sync_channel(1);
+        let completion = Mutex::new(completion);
+        let completion = &completion;
+        let completed_while_peer_running = Mutex::new(None);
+        let completed_while_peer_running = &completed_while_peer_running;
         let mut callbacks: Vec<_> = output
             .iter_mut()
             .enumerate()
@@ -2013,6 +2031,14 @@ mod tests {
                 move |event| {
                     if matches!(&event, Qwen4ServingEvent::Start { .. }) {
                         barrier.wait();
+                        // Keep the first lane busy: completion must not wait for an earlier join.
+                        if index == 0 {
+                            *completed_while_peer_running.lock().unwrap() = completion
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(std::time::Duration::from_secs(2))
+                                .ok();
+                        }
                     }
                     let end = index == 3 && matches!(&event, Qwen4ServingEvent::Content(_));
                     events.push(event);
@@ -2029,7 +2055,12 @@ mod tests {
             })
             .collect();
         let stats: Vec<_> = backend
-            .serve_batch(jobs)
+            .serve_batch_with_completion(jobs, |index, result| {
+                if index == 2 {
+                    completed.send(result.as_ref().unwrap().completion_tokens).unwrap();
+                }
+                result
+            })
             .unwrap()
             .into_iter()
             .map(Result::unwrap)
@@ -2039,6 +2070,7 @@ mod tests {
         assert_eq!(stats[1].finish_reason, "stop");
         assert_eq!(stats[2].finish_reason, "stop");
         assert!(stats[2].cached_tokens > 0);
+        assert_eq!(*completed_while_peer_running.lock().unwrap(), Some(2));
         assert_eq!(stats[3].finish_reason, "cancelled");
         let output_text = |events: &[Qwen4ServingEvent]| {
             events

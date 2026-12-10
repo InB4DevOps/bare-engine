@@ -1845,9 +1845,13 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
         let mut emitters: Vec<Box<dyn FnMut(Qwen4ServingEvent) -> bool + Send + '_>> = Vec::new();
         let mut indices: Vec<(usize, usize)> = Vec::new();
         for (job_idx, job) in jobs.iter().enumerate() {
+            if job.count_only {
+                continue;
+            }
             for choice_idx in 0..job.choices {
-                if job.is_cancelled() || job.count_only {
-                    break;
+                if job.is_cancelled() {
+                    job.cancel_choice(choice_idx);
+                    continue;
                 }
                 let params = job.choice_params(choice_idx);
                 if !params.image_urls.is_empty() {
@@ -1906,10 +1910,7 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
                         }
                         Qwen4ServingEvent::OutputTokens(tokens) => StreamEvent::OutputTokens(tokens),
                         Qwen4ServingEvent::PrefillTokens(tokens) => StreamEvent::PrefillTokens(tokens),
-                        Qwen4ServingEvent::Cancelled => {
-                            job.cancel_choice(choice);
-                            return false;
-                        }
+                        Qwen4ServingEvent::Cancelled => return false,
                         Qwen4ServingEvent::Reasoning(text) => StreamEvent::Reasoning(text),
                         Qwen4ServingEvent::Content(text) => StreamEvent::Content(text),
                         Qwen4ServingEvent::ToolCall { index, id, name, arguments } => {
@@ -1945,7 +1946,12 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
         for (request, emitter) in requests.into_iter().zip(emitters.iter_mut()) {
             serve_jobs.push(Qwen4ServeJob { request, on_event: emitter });
         }
-        let results = match self.inner.serve_batch(serve_jobs) {
+        let results = match self.inner.serve_batch_with_completion(serve_jobs, |index, result| {
+            let (job_idx, choice_idx) = indices[index];
+            let result = result.map(qwen4_stats);
+            jobs[job_idx].finish_telemetry(choice_idx, &result);
+            result
+        }) {
             Ok(results) => results,
             Err(e) => {
                 for &(job_idx, choice_idx) in &indices {
@@ -1955,7 +1961,7 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
             }
         };
         for ((job_idx, choice_idx), result) in indices.into_iter().zip(results) {
-            let _ = jobs[job_idx].finish(choice_idx, result.map(qwen4_stats));
+            let _ = jobs[job_idx].finish(choice_idx, result);
         }
     }
 }

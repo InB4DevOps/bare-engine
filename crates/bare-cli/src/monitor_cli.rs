@@ -355,13 +355,24 @@ fn draw(frame: &mut Frame<'_>, dashboard: &Dashboard, url: &str) {
             fraction * 100.0
         )
     });
+    let output_graph_width = output.width.saturating_sub(3);
+    let output_caption = history
+        .and_then(|history| visible_samples(history, output_graph_width).next())
+        .filter(|first| first.at_ms < sample.at_ms)
+        .map_or_else(
+            || "Aggregate".to_owned(),
+            |first| {
+                let seconds = (sample.at_ms - first.at_ms) as f64 / 1000.0;
+                format!("Aggregate · {seconds:.0}s shown")
+            },
+        );
     tile(
         frame,
         output,
         "Live output",
         rate(sample.output),
-        &spark(history, |s| s.output, output.width.saturating_sub(3), None),
-        "Aggregate · last 60s",
+        &spark(history, |s| s.output, output_graph_width, None),
+        &output_caption,
     );
     let memory_caption = if area.width >= 84 && !available.is_empty() {
         let trend = spark(history, |sample| sample.memory, 12, Some(1.0));
@@ -468,6 +479,12 @@ fn tile<'a>(
     );
 }
 
+fn visible_samples(history: &VecDeque<Sample>, width: u16) -> impl Iterator<Item = &Sample> + Clone {
+    history
+        .iter()
+        .skip(history.len().saturating_sub(usize::from(width)))
+}
+
 fn spark(
     history: Option<&VecDeque<Sample>>,
     field: impl Fn(&Sample) -> Option<f64>,
@@ -477,9 +494,7 @@ fn spark(
     let Some(history) = history else {
         return String::new();
     };
-    let samples = history
-        .iter()
-        .skip(history.len().saturating_sub(usize::from(width)));
+    let samples = visible_samples(history, width);
     let max = max.unwrap_or_else(|| samples.clone().filter_map(&field).fold(1.0, f64::max));
     let ramp = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     samples
@@ -652,6 +667,23 @@ mod tests {
         }
         assert_eq!(dashboard.history.len(), 31);
         assert_eq!(dashboard.history.back().unwrap().output, Some(50.0));
+    }
+
+    #[test]
+    fn output_chart_labels_the_span_that_fits_on_screen() {
+        let mut dashboard = Dashboard::default();
+        for i in 0..=60 {
+            dashboard.update(Ok(snapshot("A", i * 1000, i * 100)));
+        }
+
+        for (width, caption) in [(80, "Aggregate · 36s shown"), (140, "Aggregate · 59s shown")] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &dashboard, DEFAULT_URL))
+                .unwrap();
+            let screen = terminal.backend().to_string();
+            assert!(screen.contains(caption), "{screen}");
+        }
     }
 
     #[test]

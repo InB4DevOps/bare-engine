@@ -2676,6 +2676,15 @@ impl BareModelEngine for CudaPagedQwen4Lane {
 }
 
 impl crate::qwen4_batch::Qwen4ServingLane for CudaPagedQwen4Lane {
+    fn prefill_observed(
+        &mut self,
+        tokens: &[u32],
+        on_chunk: &mut dyn FnMut(usize),
+    ) -> Result<u32, String> {
+        self._ctx.set_current().map_err(cuda_err)?;
+        self.lane.prefill_observed(tokens, on_chunk)
+    }
+
     fn start(&mut self) -> Result<(), String> {
         self._ctx.set_current().map_err(cuda_err)?;
         self.lane.start()

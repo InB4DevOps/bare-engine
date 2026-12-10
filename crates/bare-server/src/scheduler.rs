@@ -94,7 +94,7 @@ impl BatchRequest {
         match event {
             StreamEvent::OutputTokens(tokens) => {
                 if let Some(monitor) = &self.monitor {
-                    monitor.output(tokens);
+                    monitor.output(index, Some(tokens));
                 }
                 return !self.is_cancelled();
             }
@@ -111,14 +111,20 @@ impl BatchRequest {
             }
             _ => {}
         }
+        let output_delta = match &event {
+            StreamEvent::Content(text) | StreamEvent::Reasoning(text) => !text.is_empty(),
+            StreamEvent::ToolCall { .. } => true,
+            _ => false,
+        };
+        if let Some(monitor) = self.monitor.as_ref().filter(|_| output_delta) {
+            monitor.output(index, None);
+        }
         !self.is_cancelled() && self.sender.send(ServerChunk::Event(index, event)).is_ok()
     }
 
     pub fn finish(&self, index: usize, result: Result<GenerateStats, String>) -> bool {
         self.metrics.record(&result);
-        if let Some(monitor) = &self.monitor {
-            monitor.finish(index, &result);
-        }
+        self.finish_telemetry(index, &result);
         self.sender
             .send(ServerChunk::Finished(index, result))
             .is_ok()
@@ -127,6 +133,13 @@ impl BatchRequest {
     pub fn record_post_turn_spill(&self, spilled: bool) {
         if spilled {
             self.metrics.record_ssd_spill();
+        }
+    }
+
+    /// Records a lane's completion independently of when its HTTP result is sent.
+    pub fn finish_telemetry(&self, index: usize, result: &Result<GenerateStats, String>) {
+        if let Some(monitor) = &self.monitor {
+            monitor.finish(index, result);
         }
     }
 
@@ -732,6 +745,82 @@ mod tests {
     }
 
     struct Choices;
+
+    #[test]
+    fn telemetry_times_output_deltas_without_counting_them_as_tokens() {
+        let metrics = Arc::new(ServerMetrics::new());
+        let (job, _response) =
+            BatchRequest::channel(GenerateParams::default(), 1, false, metrics.clone());
+        assert!(job.event(0, StreamEvent::Content("first delta".into())));
+        assert_eq!(metrics.monitor.snapshot("fixture").output_tokens_total, 0);
+
+        assert!(job.finish(0, Ok(GenerateStats {
+            completion_tokens: 3,
+            ..Default::default()
+        })));
+        let snapshot = metrics.monitor.snapshot("fixture");
+        assert!(snapshot.recent_requests[0].ttft_ms.is_some());
+        assert_eq!(snapshot.output_tokens_total, 3);
+    }
+
+    #[test]
+    fn telemetry_reconciles_final_counts_per_choice() {
+        let metrics = Arc::new(ServerMetrics::new());
+        let (job, _response) =
+            BatchRequest::channel(GenerateParams::default(), 3, false, metrics.clone());
+        assert!(job.event(0, StreamEvent::OutputTokens(5)));
+        assert!(job.event(2, StreamEvent::OutputTokens(2)));
+        assert_eq!(metrics.monitor.snapshot("fixture").output_tokens_total, 7);
+
+        assert!(job.finish(0, Ok(GenerateStats { completion_tokens: 5, ..Default::default() })));
+        assert_eq!(metrics.monitor.snapshot("fixture").output_tokens_total, 7);
+        assert!(job.finish(1, Ok(GenerateStats { completion_tokens: 4, ..Default::default() })));
+        job.cancel_choice(2);
+
+        let snapshot = metrics.monitor.snapshot("fixture");
+        assert_eq!(snapshot.output_tokens_total, 11);
+        assert_eq!(snapshot.recent_requests[0].output_tokens, Some(11));
+    }
+
+    #[test]
+    fn telemetry_omits_decode_rate_for_one_token() {
+        let metrics = Arc::new(ServerMetrics::new());
+        for completion_tokens in [1, 2] {
+            let (job, _response) =
+                BatchRequest::channel(GenerateParams::default(), 1, false, metrics.clone());
+            assert!(job.finish(0, Ok(GenerateStats {
+                completion_tokens,
+                decode_tok_s: Some(125.0),
+                ..Default::default()
+            })));
+        }
+
+        let snapshot = metrics.monitor.snapshot("fixture");
+        assert_eq!(snapshot.output_tokens_total, 3);
+        assert_eq!(snapshot.recent_requests[0].decode_tok_s, Some(125.0));
+        assert_eq!(snapshot.recent_requests[1].decode_tok_s, None);
+    }
+
+    #[test]
+    fn telemetry_can_finish_before_sending_the_response() {
+        let metrics = Arc::new(ServerMetrics::new());
+        let (job, response) =
+            BatchRequest::channel(GenerateParams::default(), 1, false, metrics.clone());
+        job.monitor.as_ref().unwrap().activate();
+        let result = Ok(GenerateStats { completion_tokens: 4, ..Default::default() });
+
+        job.finish_telemetry(0, &result);
+        let snapshot = metrics.monitor.snapshot("fixture");
+        assert_eq!(snapshot.active_requests, 0);
+        assert_eq!(snapshot.recent_requests[0].output_tokens, Some(4));
+        assert!(matches!(response.receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        assert!(job.finish(0, result));
+        assert!(matches!(response.receiver.try_recv(), Ok(ServerChunk::Finished(0, Ok(_)))));
+        let snapshot = metrics.monitor.snapshot("fixture");
+        assert_eq!(snapshot.output_tokens_total, 4);
+        assert_eq!(snapshot.recent_requests.len(), 1);
+    }
 
     #[test]
     fn telemetry_preserves_inference_error_when_response_teardown_cancels_other_choices() {
