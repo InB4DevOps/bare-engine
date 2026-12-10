@@ -1068,9 +1068,12 @@ fn run_lane(
     started: Instant,
     emit: &mut dyn FnMut(TokenEvent) -> bool,
 ) -> Result<Qwen4ServingStats, String> {
+    // Activate this request's adapter on its own lane before any state is restored or
+    // computed; an unknown adapter fails the request without touching the lane.
+    let adapter = lane.select_lora(request.requested_adapter)?;
     let result = lane
         .start()
-        .and_then(|()| run_active_lane(lane, plan, request, cache, sampler, started, emit));
+        .and_then(|()| run_active_lane(lane, plan, request, adapter, cache, sampler, started, emit));
     let release = lane.release();
     match (result, release) {
         (Ok(stats), Ok(())) => Ok(stats),
@@ -1139,6 +1142,7 @@ fn run_active_lane(
     lane: &mut dyn Qwen4ServingLane,
     plan: &PromptPlan,
     request: &Qwen4ServeRequest<'_>,
+    adapter: crate::lora::AdapterFingerprint,
     cache: Option<&Mutex<Qwen4PrefixCache>>,
     sampler: Option<&mut StructuredSampler<'_>>,
     started: Instant,
@@ -1157,6 +1161,9 @@ fn run_active_lane(
         let mut cache = cache
             .lock()
             .map_err(|_| "Qwen4 prefix cache is unavailable")?;
+        // Lanes running other adapters share this cache: scope it to this lane's adapter
+        // inside the same critical section as the lookup.
+        cache.set_active_adapter(adapter, request.requested_adapter);
         match lane.restore_turn(&mut cache, prompt) {
             Ok(reuse) => reuse,
             Err(error) => {
@@ -1191,6 +1198,8 @@ fn run_active_lane(
         let mut cache = cache
             .lock()
             .map_err(|_| "Qwen4 prefix cache is unavailable")?;
+        // Re-scope under the lock: another lane may have switched the shared cache since.
+        cache.set_active_adapter(adapter, request.requested_adapter);
         match lane.store_turn(&mut cache, &prompt[..boundary]) {
             Ok(spilled) => stats.ssd_spilled = spilled,
             Err(error) => eprintln!("Qwen4 prefix store failed: {error}"),
@@ -1362,6 +1371,13 @@ pub trait Qwen4PagedEngine: SpecTargetEngine + Send {
         qsa: Vec<QsaCache>,
     ) -> Result<(), String>;
     fn publish_restored_prefix(&mut self, tokens: &[u32]) -> Result<(), String>;
+    /// Activates a loaded LoRA adapter for this lane's engine (`None` = base model).
+    fn select_lora(&mut self, name: Option<&str>) -> Result<crate::lora::AdapterFingerprint, String> {
+        match name {
+            None => Ok(crate::lora::BASE_ADAPTER_FP),
+            Some(other) => Err(format!("model_not_found: LoRA adapter {other:?} is not loaded")),
+        }
+    }
 }
 
 /// Wires reservation, rollback, snapshots, and draft-ring persistence around
@@ -1493,6 +1509,9 @@ impl<E: Qwen4PagedEngine> Qwen4ServingLane for Qwen4PagedLane<E> {
     }
     fn eos_ids(&self) -> &[u32] {
         self.inner.eos_ids()
+    }
+    fn select_lora(&mut self, name: Option<&str>) -> Result<crate::lora::AdapterFingerprint, String> {
+        Qwen4PagedEngine::select_lora(&mut self.inner.engine, name)
     }
 
     fn restore_turn(
@@ -2009,5 +2028,309 @@ mod tests {
                 assert_eq!(ids, script(index)[..script(index).len() - 1]);
             }
         }
+    }
+    fn script_adapter(name: Option<&str>) -> Result<crate::lora::AdapterFingerprint, String> {
+        match name {
+            None => Ok(crate::lora::BASE_ADAPTER_FP),
+            Some("a") => Ok([0xA1; 16]),
+            Some("b") => Ok([0xB2; 16]),
+            Some(other) => Err(format!("model_not_found: LoRA adapter {other:?} is not loaded")),
+        }
+    }
+
+    /// Writes bytes into every state buffer that identify (adapter, token history).
+    fn paint(buffers: &[DeviceBuffer], fp: &crate::lora::AdapterFingerprint, tokens: &[u32]) {
+        let mut seed = 0xcbf2_9ce4_8422_2325u64;
+        for b in fp.iter().copied().chain(tokens.iter().flat_map(|t| t.to_le_bytes())) {
+            seed = (seed ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        for (i, buf) in buffers.iter().enumerate() {
+            let s = seed ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let bytes: Vec<u8> = (0..buf.len_bytes())
+                .map(|j| (s.wrapping_add(j as u64).wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8)
+                .collect();
+            bare_cuda::copy_to_device_sync(buf.as_device_ptr(), &bytes).unwrap();
+        }
+    }
+
+    fn snapshot_bytes(s: &Qwen4Snapshot) -> Vec<u8> {
+        let mut out: Vec<u8> = s.tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        out.extend(s.logits.iter().flat_map(|v| v.to_le_bytes()));
+        for group in [
+            &s.linear_conv_bf16,
+            &s.linear_ssm_f32,
+            &s.qsa_k_bf16,
+            &s.qsa_v_bf16,
+            &s.qsa_indexer_block_keys_bf16,
+            &s.qsa_indexer_raw_tail_bf16,
+            &s.ple_token_hist_u32,
+            &s.ple_conv_hist_bf16,
+        ] {
+            for v in group {
+                out.extend_from_slice(v);
+            }
+        }
+        out
+    }
+
+    /// A scripted lane with real (tiny) device state that goes through the shared
+    /// `Qwen4PrefixCache` L1 and `.bssd` L2. Every restore is checked against the bytes
+    /// this lane's adapter would have produced for the restored tokens.
+    struct AdapterLane {
+        pos: usize,
+        input_len: usize,
+        generated: Vec<u32>,
+        logits: Vec<f32>,
+        fp: crate::lora::AdapterFingerprint,
+        view: Qwen4DeviceStateView,
+        buffers: Vec<DeviceBuffer>,
+        ctx: std::sync::Arc<bare_cuda::CudaContext>,
+        contamination: std::sync::Arc<Mutex<Vec<String>>>,
+    }
+
+    impl AdapterLane {
+        fn new(
+            ctx: std::sync::Arc<bare_cuda::CudaContext>,
+            input_len: usize,
+            generated: Vec<u32>,
+            contamination: std::sync::Arc<Mutex<Vec<String>>>,
+        ) -> Self {
+            ctx.set_current().unwrap();
+            let cap = 512usize;
+            let (conv, ssm_h, ssm_d, kv_heads, head_dim, idx_dim, ratio, vocab) = (4, 1, 2, 1, 4, 4, 4, 8);
+            let mut buffers = Vec::new();
+            let mut alloc = |bytes: usize| {
+                let b = DeviceBuffer::alloc(bytes).unwrap();
+                let ptr = b.as_device_ptr();
+                buffers.push(b);
+                ptr
+            };
+            let view = Qwen4DeviceStateView {
+                pos: 0,
+                vocab_size: vocab,
+                num_linear: 1,
+                num_qsa: 1,
+                num_ple: 1,
+                kv_heads,
+                head_dim,
+                indexer_head_dim: idx_dim,
+                indexer_compress_ratio: ratio,
+                conv_dim: conv,
+                ssm_heads: ssm_h,
+                ssm_dim: ssm_d,
+                linear_conv_bf16: vec![alloc(3 * conv * 2)],
+                linear_ssm_f32: vec![alloc(ssm_h * ssm_d * ssm_d * 4)],
+                qsa_k_bf16: vec![alloc(cap * kv_heads * head_dim * 2)],
+                qsa_v_bf16: vec![alloc(cap * kv_heads * head_dim * 2)],
+                qsa_indexer_block_keys_bf16: vec![alloc(cap.div_ceil(ratio) * idx_dim * 2)],
+                qsa_indexer_raw_tail_bf16: vec![alloc(ratio * idx_dim * 2)],
+                ple_token_hist_u32: vec![alloc(8)],
+                ple_conv_hist_bf16: vec![alloc(9 * conv * 2)],
+                logits_ptr: alloc(vocab * 4),
+                drafter: None,
+            };
+            Self {
+                pos: 0,
+                input_len,
+                generated,
+                logits: vec![f32::NEG_INFINITY; 248_320],
+                fp: crate::lora::BASE_ADAPTER_FP,
+                view,
+                buffers,
+                ctx,
+                contamination,
+            }
+        }
+    }
+
+    impl BareModelEngine for AdapterLane {
+        fn model_type(&self) -> &'static str {
+            "qwen4_moe"
+        }
+        fn eos_token_id(&self) -> u32 {
+            EOS_TOKEN_IDS[0]
+        }
+        fn vocab_size(&self) -> usize {
+            248_320
+        }
+        fn max_seq_len(&self) -> usize {
+            512
+        }
+        fn pos(&self) -> usize {
+            self.pos
+        }
+        fn reset_caches(&mut self) -> Result<(), String> {
+            self.pos = 0;
+            Ok(())
+        }
+        fn prefix_reuse_len(&self, _: &[u32]) -> usize {
+            0
+        }
+        fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
+            self.pos += tokens.len();
+            let token = self
+                .generated
+                .get(self.pos.saturating_sub(self.input_len))
+                .copied()
+                .unwrap_or(EOS_TOKEN_IDS[0]);
+            self.logits.fill(f32::NEG_INFINITY);
+            self.logits[token as usize] = 1.;
+            Ok(token)
+        }
+        fn decode_step(&mut self, token: u32) -> Result<u32, String> {
+            self.prefill(&[token])
+        }
+        fn logits(&self) -> &[f32] {
+            &self.logits
+        }
+    }
+
+    impl Qwen4ServingLane for AdapterLane {
+        fn eos_ids(&self) -> &[u32] {
+            &EOS_TOKEN_IDS
+        }
+        fn select_lora(&mut self, name: Option<&str>) -> Result<crate::lora::AdapterFingerprint, String> {
+            self.fp = script_adapter(name)?;
+            Ok(self.fp)
+        }
+        fn restore_turn(
+            &mut self,
+            cache: &mut Qwen4PrefixCache,
+            prompt: &[u32],
+        ) -> Result<Option<CacheReuse>, String> {
+            self.ctx.set_current().map_err(cuda_error)?;
+            let use_ = Qwen4CacheUse { min_trailing: 1, has_visual: false };
+            let l1 = cache.best(prompt, use_);
+            let l2 = cache.ssd_tier().map_or(0, |t| t.best_reuse(prompt, false));
+            let from_ssd = l2 > l1.map_or(0, |(_, rows)| rows);
+            let restored = if from_ssd {
+                cache.restore_from_l2(&mut self.view, prompt, use_)?
+            } else if let Some((index, _)) = l1 {
+                Some(cache.restore(index, &mut self.view)?)
+            } else {
+                None
+            };
+            let Some((tokens, pos)) = restored else { return Ok(None) };
+            let got = Qwen4Snapshot::capture_from_device(&self.view, &tokens, cache.metadata(), None)?;
+            paint(&self.buffers, &self.fp, &tokens);
+            let want = Qwen4Snapshot::capture_from_device(&self.view, &tokens, cache.metadata(), None)?;
+            if snapshot_bytes(&got) != snapshot_bytes(&want) {
+                let msg = format!("adapter {:02x} restored another adapter's state ({pos} tokens)", self.fp[0]);
+                self.contamination.lock().unwrap().push(msg.clone());
+                return Err(msg);
+            }
+            if !from_ssd {
+                // Restoring consumes the L1 entry; keep a copy for same-adapter lanes.
+                cache.put(want)?;
+            }
+            self.pos = pos;
+            Ok(Some(CacheReuse { tokens: pos, from_ssd }))
+        }
+        fn store_turn(&mut self, cache: &mut Qwen4PrefixCache, tokens: &[u32]) -> Result<bool, String> {
+            self.ctx.set_current().map_err(cuda_error)?;
+            paint(&self.buffers, &self.fp, tokens);
+            self.view.pos = tokens.len();
+            let spilled = cache.spill_to_l2(&self.view, tokens, tokens.len())?;
+            let snapshot = Qwen4Snapshot::capture_from_device(&self.view, tokens, cache.metadata(), None)?;
+            match cache.put(snapshot) {
+                Ok(()) => Ok(spilled),
+                Err(_) if spilled => Ok(true),
+                Err(error) => Err(error),
+            }
+        }
+    }
+
+    /// Four concurrent lanes on adapters `a`, `b`, base and `a` share one prefix cache and
+    /// `.bssd` tier while sending the very same prompt. Turn 1 stores each adapter's state;
+    /// turn 2 hits L1 and a cold cache over the same directory hits L2, every lane getting
+    /// its own adapter's bytes back.
+    #[test]
+    fn qwen4_batch_mixed_adapters_share_cache_without_contamination() {
+        let Ok(device) = bare_cuda::CudaDevice::get(0) else { return };
+        let ctx = std::sync::Arc::new(bare_cuda::CudaContext::primary(&device).unwrap());
+        let dir = Scratch::new();
+        tokenizer_fixture(&dir.0);
+        let tok = Qwen4Tokenizer::from_dir(&dir.0).unwrap();
+        let adapters = [Some("a"), Some("b"), None, Some("a")];
+        let request = |adapter: Option<&'static str>| Qwen4ServeRequest {
+            id: "adapter-test",
+            messages_json: r#"[{"role":"user","content":"Same question for everyone."}]"#,
+            tools_json: None,
+            tool_choice: None,
+            effort: "off",
+            schema: None,
+            max_new_tokens: 8,
+            sampling: SamplingParams::default(),
+            draft_steps: 0,
+            suffix_lookup: false,
+            requested_adapter: adapter,
+        };
+        let plan = prompt_plan(&tok, &request(None)).unwrap();
+        let boundary = *plan.boundaries.last().unwrap();
+        assert!(boundary > 0 && boundary < plan.tokens.len());
+        let mut reply = tok.tokenize_segment("ok", false).unwrap();
+        reply.push(EOS_TOKEN_IDS[0]);
+        let contamination = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let metadata = cache_metadata();
+        let l2 = SsdCacheConfig::new(dir.0.join("ssd"), 64 << 20);
+        let make_backend = |l1_bytes: usize| {
+            let tier = SsdPrefixTier::open(l2.clone(), metadata.fingerprint()).unwrap();
+            let cache = Qwen4PrefixCache::new(l1_bytes, metadata.clone(), Some(tier)).unwrap();
+            Qwen4ServingBackend::from_factory(&dir.0, 4, Some(cache), |_| {
+                Ok(Box::new(AdapterLane::new(ctx.clone(), plan.tokens.len(), reply.clone(), contamination.clone())))
+            })
+            .unwrap()
+        };
+        // One concurrent turn; the barrier holds every lane at `Start` (after its restore,
+        // before its store) so turn-1 lookups cannot see same-turn stores.
+        let turn = |backend: &mut Qwen4ServingBackend| -> Vec<Qwen4ServingStats> {
+            let barrier = std::sync::Barrier::new(4);
+            let barrier = &barrier;
+            let mut callbacks: Vec<_> = (0..4)
+                .map(|_| {
+                    move |event: Qwen4ServingEvent| {
+                        if matches!(event, Qwen4ServingEvent::Start { .. }) {
+                            barrier.wait();
+                        }
+                        true
+                    }
+                })
+                .collect();
+            let jobs = callbacks
+                .iter_mut()
+                .zip(adapters)
+                .map(|(emit, adapter)| Qwen4ServeJob { request: request(adapter), on_event: emit })
+                .collect();
+            backend.serve_batch(jobs).unwrap().into_iter().map(Result::unwrap).collect()
+        };
+
+        let mut backend = make_backend(64 << 20);
+        let first = turn(&mut backend);
+        assert!(first.iter().all(|s| s.cached_tokens == 0 && s.finish_reason == "stop"), "{first:?}");
+        {
+            let cache = backend.cache.as_ref().unwrap().lock().unwrap();
+            assert_eq!(cache.stored_slots(), 4);
+            // `a` was spilled twice for the same tokens (deduplicated); `b` and base once.
+            assert_eq!(cache.ssd_tier().unwrap().len(), 3);
+        }
+        let second = turn(&mut backend);
+        for (stats, adapter) in second.iter().zip(adapters) {
+            assert_eq!((stats.cached_tokens, stats.ssd_restored), (boundary, false), "{adapter:?}: {stats:?}");
+        }
+        drop(backend);
+
+        // Cold L1 over the same `.bssd` directory: every adapter restores from disk.
+        let mut cold = make_backend(0);
+        let third = turn(&mut cold);
+        for (stats, adapter) in third.iter().zip(adapters) {
+            assert_eq!((stats.cached_tokens, stats.ssd_restored), (boundary, true), "{adapter:?}: {stats:?}");
+        }
+        assert!(contamination.lock().unwrap().is_empty(), "{:?}", contamination.lock().unwrap());
+
+        // An adapter no lane has loaded fails its own request only.
+        let mut emit = |_: Qwen4ServingEvent| true;
+        let job = Qwen4ServeJob { request: request(Some("ghost")), on_event: &mut emit };
+        let err = cold.serve_batch(vec![job]).unwrap().remove(0).unwrap_err();
+        assert!(err.starts_with("model_not_found:"), "{err}");
     }
 }

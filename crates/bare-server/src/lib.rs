@@ -1517,9 +1517,20 @@ fn deliver(
         return;
     }
     let rx = &connection.receiver;
+    // Each connection echoes its own job's resolved model (never another batch member's):
+    // the scheduler records it when it admits the job, before the job's first event.
+    let model = connection.echo(model_id);
     match protocol {
-        Protocol::Anthropic => anthropic::generate(stream, model_id, thinking, streaming, ResponseEvents { rx }),
-        Protocol::OpenAi => handle_generation(stream, model_id, is_chat, streaming, choices, rx),
+        Protocol::Anthropic if !streaming => {
+            // Nothing is written before the reply is complete, so wait for the first chunk:
+            // by then the worker has resolved this job's model.
+            let first = scheduler::receive(stream, rx);
+            anthropic::generate(stream, model.get(), thinking, false, ResponseEvents::with_first(rx, first))
+        }
+        // SSE headers go out immediately; `message_start` carries this request's model as
+        // resolved so far (the worker's value once admitted, else the identical pre-flight).
+        Protocol::Anthropic => anthropic::generate(stream, model.get(), thinking, true, ResponseEvents::new(rx)),
+        Protocol::OpenAi => handle_generation(stream, model, is_chat, streaming, choices, rx),
         Protocol::CountTokens => {
             let Some(ServerChunk::Count(res)) = scheduler::receive(stream, rx) else { return };
             let (status, body) = match res {
@@ -1536,7 +1547,7 @@ fn deliver(
 
 fn handle_generation(
     stream: &mut TcpStream,
-    model_id: &str,
+    model: scheduler::ModelEcho<'_>,
     is_chat: bool,
     streaming: bool,
     choices: usize,
@@ -1555,7 +1566,7 @@ fn handle_generation(
         }
         let mut aborted = false;
         let mut has_tools = false;
-        let res = (ResponseEvents { rx }).choice(stream, |stream, ev| {
+        let res = ResponseEvents::new(rx).choice(stream, |stream, ev| {
             let payload = if is_chat {
                 let delta = match ev {
                     StreamEvent::Start { .. } => return true,
@@ -1581,7 +1592,7 @@ fn handle_generation(
                 json!({
                     "id": id,
                     "object": "chat.completion.chunk",
-                    "model": model_id,
+                    "model": model.get(),
                     "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
                 })
                 .to_string()
@@ -1596,7 +1607,7 @@ fn handle_generation(
                 json!({
                     "id": id,
                     "object": "text_completion",
-                    "model": model_id,
+                    "model": model.get(),
                     "choices": [{"index": 0, "text": txt, "finish_reason": null}]
                 })
                 .to_string()
@@ -1643,7 +1654,7 @@ fn handle_generation(
                 let end_payload = json!({
                     "id": id,
                     "object": "chat.completion.chunk",
-                    "model": model_id,
+                    "model": model.get(),
                     "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
                     "usage": usage
                 })
@@ -1733,7 +1744,7 @@ fn handle_generation(
             add_generation_metrics(&mut usage, s);
         }
         let body = json!({"id":id,"object":if is_chat { "chat.completion" } else { "text_completion" },
-            "model":model_id,"choices":output,"usage":usage});
+            "model":model.get(),"choices":output,"usage":usage});
         write_json_response(stream, "200 OK", &body.to_string());
     }
 }
