@@ -641,8 +641,8 @@ struct ChatCompletionReq {
     messages: Vec<Value>,
     enable_thinking: Option<bool>,
     chat_template_kwargs: Option<ChatTemplateKwargs>,
-    #[serde(default = "default_max_tokens")]
-    max_tokens: usize,
+    max_completion_tokens: Option<usize>,
+    max_tokens: Option<usize>,
     #[serde(default = "one_choice")]
     n: usize,
     #[serde(default)]
@@ -721,7 +721,10 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
             tools: parsed.tools,
             tool_choice: parsed.tool_choice,
             is_chat: true,
-            max_tokens: parsed.max_tokens,
+            max_tokens: parsed
+                .max_completion_tokens
+                .or(parsed.max_tokens)
+                .unwrap_or_else(default_max_tokens),
             temperature: parsed.temperature.unwrap_or(0.0),
             top_p: parsed.top_p.unwrap_or(1.0),
             seed: parsed.seed,
@@ -1826,6 +1829,22 @@ mod tests {
             "response_format":format,
             "stream":stream
         })
+    }
+
+    #[test]
+    fn chat_completion_token_limit_prefers_the_modern_field() {
+        for (mut body, expected) in [
+            (json!({"max_completion_tokens": 4096}), 4096),
+            (json!({"max_tokens": 1024}), 1024),
+            (json!({"max_completion_tokens": 4096, "max_tokens": 1024}), 4096),
+            (json!({"max_completion_tokens": null, "max_tokens": 1024}), 1024),
+            (json!({}), 512),
+        ] {
+            body["messages"] = json!([{"role":"user","content":"Hello"}]);
+            let (params, _) =
+                parse_chat_request::<StructuredFixture>(body.to_string().as_bytes()).unwrap();
+            assert_eq!(params.max_tokens, expected, "{body}");
+        }
     }
 
     #[test]

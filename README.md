@@ -149,7 +149,8 @@ Supported dynamically per request without restarting `bare serve`:
 | `model` | All generation routes | Base model ID, `<adapter>`, `<base_id>:<adapter>`, or `"base"` / `<base_id>:base` (switches LoRA per request in `< 3 µs` with HTTP `404` on unknown adapters) |
 | `messages`, `system` | `/v1/chat/completions`, `/v1/messages` | Conversation turns (text, base64 images, tool calls, tool results, prior reasoning) |
 | `stream` | All generation routes | `true` for Server-Sent Events (OpenAI chunks or Anthropic `message_start`..`message_stop`) |
-| `max_tokens` / `max_completion_tokens` | All generation routes | Maximum generated tokens |
+| `max_tokens` | All generation routes | Maximum generated tokens |
+| `max_completion_tokens` | `/v1/chat/completions` | Maximum generated tokens, including reasoning. Takes precedence over `max_tokens`; defaults to 512 if neither is supplied. |
 | `temperature`, `top_p`, `seed` | All generation routes | Greedy (`temperature: 0`) or exact sampled decoding |
 | `n` (`1..=8`) | `/v1/chat/completions`, `/v1/completions` | Parallel non-streaming completions reusing the prefilled prompt |
 | `stop` / `stop_sequences` | All generation routes | Custom string stop sequences |
