@@ -7,6 +7,9 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use bare_model::prefix_cache::ssd_cache::{SsdCacheConfig, SsdPrefixTier};
+use bare_model::qwen4_batch::{
+    Qwen4ServeJob, Qwen4ServeRequest, Qwen4ServingBackend, Qwen4ServingEvent, Qwen4ServingStats,
+};
 use bare_model::qwen4_config::{drafter_dir_for, MULTIMODAL_REJECT_MESSAGE};
 use bare_model::qwen4_engine::{ExpertMode, Qwen4Engine, Qwen4TapMode};
 use bare_model::qwen4_protocol::{ChatOptions, ChatValue};
@@ -23,10 +26,10 @@ use bare_model::{
     Qwen4StreamEvent, Qwen4StreamParser, Qwen4Tokenizer, SamplingParams, SpecTargetEngine,
     SuffixLookup,
 };
-use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB};
+use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB, MIB};
 use bare_server::{
-    GenerateParams, GenerateStats, InferenceBackend, ResponseFormat, ServedModelInfo, StreamEvent,
-    WireChat, MODEL_NOT_FOUND_PREFIX,
+    BatchInferenceBackend, BatchRequest, GenerateParams, GenerateStats, InferenceBackend,
+    ResponseFormat, ServedModelInfo, StreamEvent, WireChat, MODEL_NOT_FOUND_PREFIX,
 };
 use serde_json::Value;
 
@@ -1548,6 +1551,342 @@ fn collect_events(
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Wave 2: multi-lane, per-request LoRA Qwen4 HTTP backend
+// ---------------------------------------------------------------------------------------
+
+fn qwen4_schema(format: &ResponseFormat) -> Result<Option<Schema>, String> {
+    match format {
+        ResponseFormat::Text => Ok(None),
+        ResponseFormat::JsonObject => Ok(Some(Schema::object())),
+        ResponseFormat::JsonSchema(value) => Schema::compile(value).map(Some),
+    }
+}
+
+fn qwen4_messages_json(params: &GenerateParams, wire: Option<&WireChat>) -> String {
+    if let Some(wire) = wire {
+        return wire.messages_json.clone();
+    }
+    if !params.messages.is_empty() {
+        return Value::Array(params.messages.clone()).to_string();
+    }
+    serde_json::json!([{"role":"user","content":params.prompt}]).to_string()
+}
+
+fn qwen4_stats(stats: Qwen4ServingStats) -> GenerateStats {
+    GenerateStats {
+        prompt_tokens: stats.prompt_tokens,
+        cached_tokens: stats.cached_tokens,
+        ssd_spilled: stats.ssd_spilled,
+        ssd_restored: stats.ssd_restored,
+        completion_tokens: stats.completion_tokens,
+        finish_reason: stats.finish_reason.to_owned(),
+        ttft_ms: stats.ttft_ms,
+        decode_tok_s: stats.decode_tok_s,
+        accept_rate_pct: stats.accept_rate_pct,
+        mean_k: stats.mean_k,
+        prefix_cache_hit: Some(stats.cached_tokens > 0),
+    }
+}
+
+/// Wave 2 multi-lane Qwen4 backend: one paged lane per concurrent request, with
+/// `requested_adapter` resolved independently for every job.
+pub struct Qwen4MultiLaneServeBackend {
+    inner: Qwen4ServingBackend,
+    model_id: String,
+    lora: LoraCliConfig,
+    max_lanes: usize,
+    draft_steps: usize,
+}
+
+impl Qwen4MultiLaneServeBackend {
+    pub fn heterogeneous() -> bool {
+        true
+    }
+
+    /// `Ok(None)` means the caller should use the single-lane backend: synthetic
+    /// byte-tokenizer checkpoints and the Wave 2 interface-only paged loader
+    /// cannot supply real paged CUDA lanes yet.
+    pub fn load_http_multilane(
+        model_dir: &Path,
+        model_id: String,
+        opts: &Qwen4CliOptions,
+    ) -> Result<Option<Self>, String> {
+        if opts.lanes <= 1 {
+            return Ok(None);
+        }
+        let has_tokenizer = model_dir.join("tokenizer.json").is_file()
+            || model_dir.join("tiktoken.model").is_file()
+            || model_dir.join("tokenizer-compat/tokenizer.json").is_file();
+        if !has_tokenizer {
+            eprintln!("note: Qwen4 synthetic byte-tokenizer checkpoint; using single-lane backend");
+            return Ok(None);
+        }
+        let cfg = Qwen4Config::from_dir(model_dir)?;
+        let guard = MemoryGuard::new(MemoryGuardConfig {
+            max_mem_bytes: opts.max_mem_gb.map(|gb| gb * GIB),
+            os_reserve_bytes: opts.os_reserve_gb.map(|gb| gb * GIB),
+        });
+        let max_seq_len = plan_max_seq_len(&cfg, opts, &guard)?;
+        let lora = LoraCliConfig::build(&opts.lora_flags, false)?;
+        let drafter_dir = resolve_drafter_dir(model_dir, opts)?;
+        let shortlist = if opts.no_shortlist {
+            None
+        } else {
+            Some(DraftShortlist::for_qwen4(model_dir, opts.shortlist_len.min(cfg.vocab_size))?)
+        };
+        let lanes = match Qwen4Engine::load_paged_cuda_lanes(
+            model_dir,
+            0,
+            opts.lanes,
+            max_seq_len,
+            opts.fp8_dense,
+            ExpertMode::W4A4,
+            drafter_dir.as_deref(),
+            shortlist.as_ref(),
+            &lora.specs,
+            lora.merge,
+            &guard,
+        ) {
+            Ok(lanes) => lanes,
+            Err(e) => {
+                eprintln!("note: Qwen4 paged multi-lane backend unavailable ({e}); using single-lane backend");
+                return Ok(None);
+            }
+        };
+        let tap_layer_ids = match &drafter_dir {
+            Some(dir) => DFlash2Config::from_dir(dir)?.target_layer_ids,
+            None => Vec::new(),
+        };
+        let meta = Qwen4CacheMetadata {
+            checkpoint_fingerprint: checkpoint_fingerprint(model_dir)?,
+            fp8_dense: opts.fp8_dense,
+            w4a4_experts: true,
+            tap_layer_ids,
+            tap_mode: 0,
+        };
+        let l2 = match &opts.ssd_cache {
+            Some(cfg) => Some(SsdPrefixTier::open(cfg.clone(), meta.fingerprint())?),
+            None => SsdCacheConfig::from_env()
+                .map(|cfg| SsdPrefixTier::open(cfg, meta.fingerprint()))
+                .transpose()?,
+        };
+        let cache = Qwen4PrefixCache::new(512 * MIB as usize, meta, l2)?;
+        let mut factory_lanes = lanes.into_iter();
+        let inner = Qwen4ServingBackend::from_factory(model_dir, opts.lanes, Some(cache), |_| {
+            factory_lanes
+                .next()
+                .ok_or_else(|| String::from("Qwen4 lane factory exhausted"))
+        })?;
+        Ok(Some(Self {
+            inner,
+            model_id,
+            lora,
+            max_lanes: opts.lanes,
+            draft_steps: opts.draft_steps,
+        }))
+    }
+}
+
+impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn listed_models(&self) -> Vec<ServedModelInfo> {
+        listed_lora_models(&self.model_id, &self.lora)
+    }
+
+    fn resolve_requested_model(&self, requested: Option<&str>) -> Result<String, String> {
+        resolve_lora_request(&self.model_id, requested, &self.lora).map(|(_, echoed)| echoed)
+    }
+
+    fn supports_heterogeneous_models(&self) -> bool {
+        Self::heterogeneous()
+    }
+
+    fn uses_ordered_chat(&self) -> bool {
+        true
+    }
+
+    fn multimodal_rejection(&self) -> Option<&'static str> {
+        Some(MULTIMODAL_REJECT_MESSAGE)
+    }
+
+    fn validate_response_format(format: &ResponseFormat) -> Result<(), String> {
+        qwen4_schema(format).map(|_| ())
+    }
+
+    fn max_batch_size(&self) -> usize {
+        self.max_lanes
+    }
+
+    fn worker_start(&mut self) {
+        Qwen4ServingBackend::pin_worker_to_performance_cores();
+    }
+
+    fn run_batch(&mut self, jobs: Vec<BatchRequest>) {
+        struct OwnedRequest {
+            id: String,
+            messages_json: String,
+            tools_json: Option<String>,
+            tool_choice: Option<Value>,
+            effort: String,
+            adapter: Option<String>,
+            max_new_tokens: usize,
+            sampling: SamplingParams,
+            draft_steps: usize,
+        }
+
+        // Token counting is a cheap, single-token request; handle it up front.
+        for (job_idx, job) in jobs.iter().enumerate() {
+            if !job.count_only {
+                continue;
+            }
+            let parts = OwnedRequest {
+                id: format!("qwen4-count-{job_idx}"),
+                messages_json: qwen4_messages_json(&job.params, job.wire.as_ref()),
+                tools_json: None,
+                tool_choice: None,
+                effort: job.params.qwen4_reasoning_effort().to_owned(),
+                adapter: None,
+                max_new_tokens: 1,
+                sampling: SamplingParams::default(),
+                draft_steps: 1,
+            };
+            let request = Qwen4ServeRequest {
+                id: &parts.id,
+                messages_json: &parts.messages_json,
+                tools_json: parts.tools_json.as_deref(),
+                tool_choice: parts.tool_choice.as_ref(),
+                effort: &parts.effort,
+                schema: None,
+                max_new_tokens: parts.max_new_tokens,
+                sampling: parts.sampling.clone(),
+                draft_steps: parts.draft_steps,
+                suffix_lookup: false,
+                requested_adapter: None,
+            };
+            let counted = self.inner.count_tokens(&request);
+            job.finish_count(counted);
+        }
+
+        // `Box` keeps each request's owned strings at a stable address while the
+        // vectors grow, so the borrowed Qwen4ServeRequest fields stay valid.
+        let mut owned: Vec<Box<OwnedRequest>> = Vec::new();
+        let mut schemas: Vec<Box<Option<Schema>>> = Vec::new();
+        let mut emitters: Vec<Box<dyn FnMut(Qwen4ServingEvent) -> bool + Send + '_>> = Vec::new();
+        let mut indices: Vec<(usize, usize)> = Vec::new();
+        for (job_idx, job) in jobs.iter().enumerate() {
+            for choice_idx in 0..job.choices {
+                if job.is_cancelled() || job.count_only {
+                    break;
+                }
+                let params = job.choice_params(choice_idx);
+                if !params.image_urls.is_empty() {
+                    let _ = job.finish(choice_idx, Err(MULTIMODAL_REJECT_MESSAGE.to_string()));
+                    continue;
+                }
+                let (active_lora, _) = match resolve_lora_request(
+                    &self.model_id,
+                    params.requested_model.as_deref(),
+                    &self.lora,
+                ) {
+                    Ok(resolved) => resolved,
+                    Err(e) => {
+                        let _ = job.finish(choice_idx, Err(e));
+                        continue;
+                    }
+                };
+                let schema = match qwen4_schema(&params.response_format) {
+                    Ok(schema) => schema,
+                    Err(e) => {
+                        let _ = job.finish(choice_idx, Err(e));
+                        continue;
+                    }
+                };
+                owned.push(Box::new(OwnedRequest {
+                    id: format!("qwen4-{job_idx}-{choice_idx}"),
+                    messages_json: qwen4_messages_json(&params, job.wire.as_ref()),
+                    tools_json: job
+                        .wire
+                        .as_ref()
+                        .and_then(|wire| wire.tools_json.clone())
+                        .or_else(|| {
+                            params
+                                .tools
+                                .as_ref()
+                                .map(|tools| Value::Array(tools.clone()).to_string())
+                        }),
+                    tool_choice: params.tool_choice.clone(),
+                    effort: params.qwen4_reasoning_effort().to_owned(),
+                    adapter: active_lora,
+                    max_new_tokens: params.max_tokens.max(1),
+                    sampling: SamplingParams {
+                        temperature: params.temperature,
+                        top_p: params.top_p,
+                        seed: params.seed,
+                        stop: params.stop.clone(),
+                    },
+                    draft_steps: self.draft_steps,
+                }));
+                schemas.push(Box::new(schema));
+                let choice = choice_idx;
+                emitters.push(Box::new(move |event| {
+                    let mapped = match event {
+                        Qwen4ServingEvent::Start { prompt_tokens, cached_tokens } => {
+                            StreamEvent::Start { prompt_tokens, cached_tokens }
+                        }
+                        Qwen4ServingEvent::Reasoning(text) => StreamEvent::Reasoning(text),
+                        Qwen4ServingEvent::Content(text) => StreamEvent::Content(text),
+                        Qwen4ServingEvent::ToolCall { index, id, name, arguments } => {
+                            StreamEvent::ToolCall { index, id, name, arguments }
+                        }
+                    };
+                    job.event(choice, mapped)
+                }));
+                indices.push((job_idx, choice_idx));
+            }
+        }
+        if owned.is_empty() {
+            return;
+        }
+        let requests: Vec<Qwen4ServeRequest<'_>> = owned
+            .iter()
+            .zip(schemas.iter())
+            .map(|(parts, schema)| Qwen4ServeRequest {
+                id: &parts.id,
+                messages_json: &parts.messages_json,
+                tools_json: parts.tools_json.as_deref(),
+                tool_choice: parts.tool_choice.as_ref(),
+                effort: &parts.effort,
+                schema: schema.as_ref().as_ref(),
+                max_new_tokens: parts.max_new_tokens,
+                sampling: parts.sampling.clone(),
+                draft_steps: parts.draft_steps,
+                suffix_lookup: true,
+                requested_adapter: parts.adapter.as_deref(),
+            })
+            .collect();
+        let mut serve_jobs = Vec::with_capacity(requests.len());
+        for (request, emitter) in requests.into_iter().zip(emitters.iter_mut()) {
+            serve_jobs.push(Qwen4ServeJob { request, on_event: emitter });
+        }
+        let results = match self.inner.serve_batch(serve_jobs) {
+            Ok(results) => results,
+            Err(e) => {
+                for &(job_idx, choice_idx) in &indices {
+                    let _ = jobs[job_idx].finish(choice_idx, Err(e.clone()));
+                }
+                return;
+            }
+        };
+        for ((job_idx, choice_idx), result) in indices.into_iter().zip(results) {
+            let _ = jobs[job_idx].finish(choice_idx, result.map(qwen4_stats));
+        }
+    }
+}
+
 /// Helper used by chat_cli.rs to construct the direct (no HTTP) backend.
 pub fn load_serve_backend(
     model_dir: &Path,
@@ -1610,9 +1949,9 @@ mod tests {
 
     #[test]
     fn validate_response_formats() {
-        assert!(Qwen4ServeBackend::validate_response_format(&ResponseFormat::Text).is_ok());
-        assert!(Qwen4ServeBackend::validate_response_format(&ResponseFormat::JsonObject).is_ok());
-        assert!(Qwen4ServeBackend::validate_response_format(&ResponseFormat::JsonSchema(
+        assert!(<Qwen4ServeBackend as InferenceBackend>::validate_response_format(&ResponseFormat::Text).is_ok());
+        assert!(<Qwen4ServeBackend as InferenceBackend>::validate_response_format(&ResponseFormat::JsonObject).is_ok());
+        assert!(<Qwen4ServeBackend as InferenceBackend>::validate_response_format(&ResponseFormat::JsonSchema(
             serde_json::json!({"type": "object"})
         )).is_ok());
     }
@@ -1783,6 +2122,28 @@ mod tests {
 
         let merged = test_cfg(&["a"], Some("a"), true);
         assert!(resolve_lora_request("m", Some("base"), &merged).is_err());
+    }
+
+    #[test]
+    fn multilane_backend_builds_heterogeneous_requests() {
+        assert!(Qwen4MultiLaneServeBackend::heterogeneous());
+        let cfg = test_cfg(&["a", "b"], None, false);
+        assert_eq!(
+            resolve_lora_request("base", Some("a"), &cfg).unwrap(),
+            (Some("a".into()), "a".into())
+        );
+        assert_eq!(
+            resolve_lora_request("base", Some("base"), &cfg).unwrap(),
+            (None, "base".into())
+        );
+        let params = GenerateParams {
+            prompt: "hello".into(),
+            ..GenerateParams::default()
+        };
+        let messages = qwen4_messages_json(&params, None);
+        assert!(messages.contains("hello"), "{messages}");
+        assert!(qwen4_schema(&ResponseFormat::JsonObject).unwrap().is_some());
+        assert!(qwen4_schema(&ResponseFormat::Text).unwrap().is_none());
     }
 
     #[test]

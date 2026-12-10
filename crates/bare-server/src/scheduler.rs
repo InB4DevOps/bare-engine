@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 
 use crate::{
@@ -26,11 +26,14 @@ pub struct BatchRequest {
     pub count_only: bool,
     pub wire: Option<WireChat>,
     /// Canonical model / adapter ID from `resolve_requested_model`, set by the scheduler
-    /// before `run_batch`; every job in one batch shares it.
+    /// before `run_batch`. Every job in a batch shares it unless the backend
+    /// `supports_heterogeneous_models`; each response echoes its own job's value.
     pub resolved_model: Option<String>,
     sender: mpsc::Sender<ServerChunk>,
     metrics: Arc<ServerMetrics>,
     cancelled: Arc<AtomicBool>,
+    /// Shared with the connection so its response echoes this job's resolved model.
+    echo: Arc<OnceLock<String>>,
 }
 
 impl BatchRequest {
@@ -42,9 +45,11 @@ impl BatchRequest {
     ) -> (Self, ConnectionEvents) {
         let (sender, receiver) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let echo = Arc::new(OnceLock::new());
         let response = ConnectionEvents {
             receiver,
             cancelled: cancelled.clone(),
+            echo: echo.clone(),
         };
         (
             Self {
@@ -56,6 +61,7 @@ impl BatchRequest {
                 sender,
                 metrics,
                 cancelled,
+                echo,
             },
             response,
         )
@@ -63,6 +69,12 @@ impl BatchRequest {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Records the scheduler-resolved model for this job and its connection's echo.
+    fn set_resolved_model(&mut self, model: String) {
+        let _ = self.echo.set(model.clone());
+        self.resolved_model = Some(model);
     }
 
     pub fn choice_params(&self, index: usize) -> GenerateParams {
@@ -93,6 +105,30 @@ impl BatchRequest {
 pub(crate) struct ConnectionEvents {
     pub receiver: mpsc::Receiver<ServerChunk>,
     cancelled: Arc<AtomicBool>,
+    echo: Arc<OnceLock<String>>,
+}
+
+impl ConnectionEvents {
+    /// The `"model"` this connection's response echoes: its own job's scheduler-resolved
+    /// model once the worker admitted it, else `fallback` (the connection's pre-flight
+    /// resolution, e.g. for refusal-guard replies that never reach the worker).
+    pub(crate) fn echo<'a>(&'a self, fallback: &'a str) -> ModelEcho<'a> {
+        ModelEcho { resolved: &self.echo, fallback }
+    }
+}
+
+/// Lazily read response `"model"`: read when a chunk is formatted, which is always after
+/// the scheduler resolved the job (events only flow once the job is admitted).
+#[derive(Clone, Copy)]
+pub(crate) struct ModelEcho<'a> {
+    resolved: &'a OnceLock<String>,
+    fallback: &'a str,
+}
+
+impl ModelEcho<'_> {
+    pub(crate) fn get(&self) -> &str {
+        self.resolved.get().map_or(self.fallback, String::as_str)
+    }
 }
 
 impl Drop for ConnectionEvents {
@@ -204,7 +240,7 @@ fn admit(backend: &impl BatchInferenceBackend, mut job: BatchRequest) -> Option<
     }
     match backend.resolve_requested_model(job.params.requested_model.as_deref()) {
         Ok(model) => {
-            job.resolved_model = Some(model.clone());
+            job.set_resolved_model(model.clone());
             Some((model, job))
         }
         Err(e) => {
@@ -225,13 +261,14 @@ struct Pending {
 }
 
 impl Pending {
-    /// Moves queued jobs for `model` into `batch` (up to `capacity`), dropping cancelled ones.
-    fn take_matching(&mut self, model: &str, batch: &mut Vec<BatchRequest>, capacity: usize) {
+    /// Moves queued jobs for `model` (any model when `mixed`) into `batch` (up to
+    /// `capacity`) in arrival order, dropping cancelled ones.
+    fn take_matching(&mut self, model: &str, mixed: bool, batch: &mut Vec<BatchRequest>, capacity: usize) {
         let mut i = 0;
         while batch.len() < capacity && i < self.jobs.len() {
             if self.jobs[i].1.is_cancelled() {
                 self.jobs.remove(i);
-            } else if self.jobs[i].0 == model {
+            } else if mixed || self.jobs[i].0 == model {
                 batch.push(self.jobs.remove(i).unwrap().1);
             } else {
                 i += 1;
@@ -241,8 +278,10 @@ impl Pending {
 }
 
 /// Selects the next batch: the head-of-line job (oldest deferred job, else the next one
-/// on the channel) plus up to `capacity - 1` later jobs that resolved to the same model /
-/// adapter, so a multi-lane step never mixes adapters. Mismatched jobs are deferred.
+/// on the channel) plus up to `capacity - 1` later jobs. A homogeneous backend only gets
+/// jobs that resolved to the same model / adapter (mismatched jobs are deferred, so a
+/// multi-lane step never mixes adapters); a backend that `supports_heterogeneous_models`
+/// gets the waiting jobs in plain FIFO order whatever each one resolved to.
 fn next_batch(
     backend: &impl BatchInferenceBackend,
     rx: &mpsc::Receiver<BatchRequest>,
@@ -256,14 +295,15 @@ fn next_batch(
         return Some(None);
     };
     let capacity = backend.max_batch_size().max(1);
+    let mixed = backend.supports_heterogeneous_models();
     let mut jobs = Vec::with_capacity(capacity);
     jobs.push(head);
-    pending.take_matching(&model, &mut jobs, capacity);
+    pending.take_matching(&model, mixed, &mut jobs, capacity);
     // Bound how many mismatched jobs are pulled off the channel ahead of their turn, so
     // the channel's `max_queue` back-pressure still applies.
     let offer = |next: BatchRequest, jobs: &mut Vec<BatchRequest>, pending: &mut Pending| {
         if let Some((m, job)) = admit(backend, next) {
-            if m == model {
+            if mixed || m == model {
                 jobs.push(job);
             } else {
                 pending.jobs.push_back((m, job));
@@ -335,16 +375,31 @@ pub(crate) fn receive(stream: &TcpStream, rx: &mpsc::Receiver<ServerChunk>) -> O
 /// entirely on the connection thread and never calls into an inference backend.
 pub(crate) struct ResponseEvents<'a> {
     pub rx: &'a mpsc::Receiver<ServerChunk>,
+    /// A chunk already taken off `rx` (to learn the job's resolved model before writing
+    /// anything); replayed before reading the channel.
+    first: std::cell::Cell<Option<ServerChunk>>,
 }
 
-impl ResponseEvents<'_> {
+impl<'a> ResponseEvents<'a> {
+    pub(crate) fn new(rx: &'a mpsc::Receiver<ServerChunk>) -> Self {
+        Self { rx, first: std::cell::Cell::new(None) }
+    }
+
+    pub(crate) fn with_first(rx: &'a mpsc::Receiver<ServerChunk>, first: Option<ServerChunk>) -> Self {
+        Self { rx, first: std::cell::Cell::new(first) }
+    }
+
     pub(crate) fn choice(
         &self,
         stream: &mut TcpStream,
         mut event: impl FnMut(&mut TcpStream, StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
         loop {
-            match receive(stream, self.rx) {
+            let next = match self.first.take() {
+                Some(chunk) => Some(chunk),
+                None => receive(stream, self.rx),
+            };
+            match next {
                 Some(ServerChunk::Event(_, chunk)) => {
                     if !event(stream, chunk) {
                         break;
@@ -1078,5 +1133,180 @@ mod tests {
                 vec![pair("base-model", "b1")],
             ]
         );
+    }
+    /// Records each batch as `(resolved model, prompt)`; a `hold` prompt blocks the worker.
+    /// Accepts mixed models in one batch.
+    struct HeteroBackend {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+        batches: BatchLog,
+    }
+
+    impl BatchInferenceBackend for HeteroBackend {
+        fn model_id(&self) -> &str {
+            "base-model"
+        }
+        fn listed_models(&self) -> Vec<crate::ServedModelInfo> {
+            ["base-model", "coder", "writer"]
+                .iter()
+                .map(|id| crate::ServedModelInfo {
+                    id: (*id).into(),
+                    root: None,
+                    parent: (*id != "base-model").then(|| "base-model".into()),
+                })
+                .collect()
+        }
+        fn supports_heterogeneous_models(&self) -> bool {
+            true
+        }
+        fn max_batch_size(&self) -> usize {
+            4
+        }
+        fn run_batch(&mut self, jobs: Vec<BatchRequest>) {
+            let batch: Vec<(String, String)> = jobs
+                .iter()
+                .map(|j| (j.resolved_model.clone().unwrap(), j.params.prompt.clone()))
+                .collect();
+            self.batches.lock().unwrap().push(batch);
+            if jobs[0].params.prompt == "hold" {
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            // Every lane reports the model it ran under, so a wrong echo is visible.
+            for job in &jobs {
+                job.event(0, StreamEvent::Start { prompt_tokens: 1, cached_tokens: 0 });
+                job.event(0, StreamEvent::Content(format!("ran {}", job.resolved_model.as_deref().unwrap())));
+                job.finish(0, Ok(GenerateStats { prompt_tokens: 1, completion_tokens: 1, ..Default::default() }));
+            }
+        }
+    }
+
+    #[test]
+    fn heterogeneous_batch_runs_mixed_loras_together_and_echoes_each_model() {
+        let (entered, started) = mpsc::channel();
+        let (unblock, release) = mpsc::channel();
+        let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = HeteroBackend { entered, release, batches: batches.clone() };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            serve_connections(
+                listener.incoming().take(6),
+                backend,
+                ServeConfig { max_queue: 8, ..Default::default() },
+            )
+            .unwrap();
+        });
+        let mut hold = http(addr, "POST", OPENAI, chat("hold"));
+        assert!(headers(&mut hold).starts_with("HTTP/1.1 200"));
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        // Four requests for three different models across three routes, streaming and not.
+        let mut c1 = http(addr, "POST", OPENAI, json!({"model":"coder","stream":true,
+            "messages":[{"role":"user","content":"c1"}]}));
+        assert!(headers(&mut c1).starts_with("HTTP/1.1 200"));
+        let w1 = http(addr, "POST", "/v1/completions", json!({"model":"writer","prompt":"w1"}));
+        let mut b1 = http(addr, "POST", "/v1/messages", json!({"model":"base","max_tokens":4,"stream":true,
+            "messages":[{"role":"user","content":"b1"}]}));
+        assert!(headers(&mut b1).starts_with("HTTP/1.1 200"));
+        let c2 = http(addr, "POST", "/v1/messages", json!({"model":"coder","max_tokens":4,
+            "messages":[{"role":"user","content":"c2"}]}));
+        // An unknown adapter is refused up front and never joins a batch.
+        let mut ghost = http(addr, "POST", OPENAI, json!({"model":"ghost",
+            "messages":[{"role":"user","content":"g"}]}));
+        assert!(headers(&mut ghost).starts_with("HTTP/1.1 404"));
+        // The two non-streaming requests have no header to wait for; let them queue.
+        std::thread::sleep(Duration::from_millis(300));
+        unblock.send(()).unwrap();
+
+        let body = |mut r: BufReader<TcpStream>| {
+            let mut all = String::new();
+            r.read_to_string(&mut all).unwrap();
+            all
+        };
+        let json_body = |r: BufReader<TcpStream>| -> Value {
+            let all = body(r);
+            assert!(all.starts_with("HTTP/1.1 200"), "{all}");
+            serde_json::from_str(all.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        drop(body(hold));
+        // OpenAI chat SSE: every chunk echoes "coder".
+        let sse = body(c1);
+        let chunks: Vec<Value> = sse
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|d| *d != "[DONE]")
+            .map(|d| serde_json::from_str(d).unwrap())
+            .collect();
+        assert!(!chunks.is_empty() && chunks.iter().all(|c| c["model"] == "coder"), "{sse}");
+        assert!(sse.contains("ran coder"));
+        // OpenAI completions JSON: "writer".
+        let v = json_body(w1);
+        assert_eq!((v["model"].as_str(), v["choices"][0]["text"].as_str()), (Some("writer"), Some("ran writer")));
+        // Anthropic SSE: message_start echoes the base model the "base" alias resolved to.
+        let sse = body(b1);
+        let start = sse.lines().find(|l| l.starts_with("data: ") && l.contains("message_start")).unwrap();
+        let start: Value = serde_json::from_str(start.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(start["message"]["model"], "base-model");
+        assert!(sse.contains("ran base-model"));
+        // Anthropic JSON: "coder".
+        let v = json_body(c2);
+        assert_eq!((v["model"].as_str(), v["content"][0]["text"].as_str()), (Some("coder"), Some("ran coder")));
+
+        let batches = batches.lock().unwrap();
+        assert_eq!(batches.len(), 2, "{batches:?}");
+        assert_eq!(batches[0], vec![("base-model".to_owned(), "hold".to_owned())]);
+        // One run_batch call with all four lanes and three different adapters.
+        let mixed = &batches[1];
+        assert_eq!(mixed.len(), 4, "{mixed:?}");
+        let mut models: Vec<&str> = mixed.iter().map(|(m, _)| m.as_str()).collect();
+        models.sort_unstable();
+        assert_eq!(models, ["base-model", "coder", "coder", "writer"]);
+        // FIFO: the first streamed request leads the batch.
+        assert_eq!(mixed[0], ("coder".to_owned(), "c1".to_owned()));
+        assert!(!mixed.iter().any(|(m, _)| m == "ghost"));
+    }
+    /// Resolves names to a versioned canonical ID that the connection-side catalog cannot
+    /// know, so responses must take `job.resolved_model` from the worker.
+    struct VersionedIds;
+
+    impl BatchInferenceBackend for VersionedIds {
+        fn model_id(&self) -> &str {
+            "base-model"
+        }
+        fn resolve_requested_model(&self, requested: Option<&str>) -> Result<String, String> {
+            Ok(format!("{}@v2", requested.unwrap_or("base-model")))
+        }
+        fn supports_heterogeneous_models(&self) -> bool {
+            true
+        }
+        fn max_batch_size(&self) -> usize {
+            4
+        }
+        fn run_batch(&mut self, jobs: Vec<BatchRequest>) {
+            for job in &jobs {
+                job.event(0, StreamEvent::Content("x".into()));
+                job.finish(0, Ok(GenerateStats::default()));
+            }
+        }
+    }
+
+    #[test]
+    fn responses_echo_the_worker_resolved_model() {
+        let addr = start(VersionedIds, 4);
+        let read = |mut r: BufReader<TcpStream>| {
+            let mut all = String::new();
+            r.read_to_string(&mut all).unwrap();
+            all
+        };
+        let body = |all: &str| -> Value { serde_json::from_str(all.split_once("\r\n\r\n").unwrap().1).unwrap() };
+        let all = read(http(addr, "POST", OPENAI, json!({"model":"m1","messages":[{"role":"user","content":"x"}]})));
+        assert_eq!(body(&all)["model"], "m1@v2", "{all}");
+        let all = read(http(addr, "POST", OPENAI, json!({"model":"m2","stream":true,"messages":[{"role":"user","content":"x"}]})));
+        assert!(all.contains(r#""model":"m2@v2""#) && !all.contains(r#""model":"m2""#), "{all}");
+        let all = read(http(addr, "POST", "/v1/completions", json!({"model":"m3","prompt":"x"})));
+        assert_eq!(body(&all)["model"], "m3@v2", "{all}");
+        let all = read(http(addr, "POST", "/v1/messages", json!({"model":"m4","max_tokens":4,"messages":[{"role":"user","content":"x"}]})));
+        assert_eq!(body(&all)["model"], "m4@v2", "{all}");
     }
 }

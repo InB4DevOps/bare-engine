@@ -253,6 +253,12 @@ fn qwen4_cli_opts(
     }
 }
 
+/// Wave 2 removed the Wave 1 single-lane clamp: concurrent requests may carry
+/// different LoRA adapters and are admitted into separate paged lanes.
+fn resolve_serve_batch_lanes(_lora_adapters: usize, requested: usize) -> usize {
+    requested
+}
+
 /// Resolves and prints the header-only summary used by `bare inspect --lora ...`.
 fn print_lora_inspect(flags: &qwen4_cli::LoraFlags) -> Result<(), String> {
     let cfg = qwen4_cli::LoraCliConfig::build(flags, false)?;
@@ -261,8 +267,17 @@ fn print_lora_inspect(flags: &qwen4_cli::LoraFlags) -> Result<(), String> {
     }
     println!("=== LoRA Adapters ===");
     for info in &cfg.infos {
+        // Header-only routed-expert detection: PEFT / Tinker expert tensors carry
+        // `.mlp.experts.` (or a fused `gate_up_proj`) in their names.
+        let routed_expert = SafetensorsArchive::open(info.dir.join("adapter_model.safetensors"))
+            .ok()
+            .is_some_and(|archive| {
+                archive.names().any(|name| {
+                    name.contains(".mlp.experts.") || name.contains("experts.") && name.contains("lora_")
+                })
+            });
         println!(
-            "{}  path={}  r={} alpha={:.2} rslora={} scale={:.2} modules={} gpu={:.2} MiB  fp={}",
+            "{}  path={}  r={} alpha={:.2} rslora={} scale={:.2} modules={} experts={} gpu={:.2} MiB  fp={}",
             info.name,
             info.dir.display(),
             info.rank,
@@ -270,6 +285,7 @@ fn print_lora_inspect(flags: &qwen4_cli::LoraFlags) -> Result<(), String> {
             info.use_rslora,
             info.user_scale,
             info.num_modules,
+            if routed_expert { "routed+dense" } else { "dense" },
             info.gpu_bytes as f64 / (1 << 20) as f64,
             qwen4_cli::adapter_hex(&info.fingerprint),
         );
@@ -1872,6 +1888,12 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
         InferenceBackend::resolve_requested_model(&self.inner, requested)
     }
 
+    /// Wave 2: jobs resolving to different adapter IDs may share a batch step;
+    /// each lane carries its own `lora_slot` / `lora_fp`.
+    fn supports_heterogeneous_models(&self) -> bool {
+        true
+    }
+
     fn validate_response_format(format: &ResponseFormat) -> Result<(), String> {
         <BareBackend as InferenceBackend>::validate_response_format(format)
     }
@@ -1930,17 +1952,29 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                 ) {
                     continue;
                 }
+                let (active_lora, _) = match qwen4_cli::resolve_lora_request(
+                    &self.inner.model_id,
+                    params.requested_model.as_deref(),
+                    &self.inner.lora,
+                ) {
+                    Ok(resolved) => resolved,
+                    Err(e) => {
+                        let _ = job.finish(*choice_idx, Err(e));
+                        continue;
+                    }
+                };
                 let sampling = SamplingParams {
                     temperature: params.temperature,
                     top_p: params.top_p,
                     seed: params.seed,
                     stop: params.stop.clone(),
                 };
-                let slot = match self.batch.admit_sampled(
+                let slot = match self.batch.admit_sampled_with_lora(
                     &mut self.inner.engine,
                     &prompt_ids,
                     params.max_tokens.max(1),
                     sampling,
+                    active_lora.as_deref(),
                 ) {
                     Ok(s) => s,
                     Err(e) => {
@@ -3050,10 +3084,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     }
 
     let ssd = engine_options.ssd_config()?;
-    if !engine_options.lora_flags.specs.is_empty() && batch_lanes > 1 {
-        eprintln!("note: Wave 1 multi-LoRA serves on 1 speculative lane; clamping --batch-lanes to 1");
-        batch_lanes = 1;
-    }
+    // Wave 2: multi-lane batching is LoRA-aware for both Inkling and Qwen4.
+    batch_lanes = resolve_serve_batch_lanes(engine_options.lora_flags.specs.len(), batch_lanes);
     let model_spec =
         model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec)?;
@@ -3076,6 +3108,21 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             .to_string_lossy()
             .trim_end_matches('/')
             .to_string();
+        if batch_lanes > 1 {
+            if let Some(multi) = qwen4_cli::Qwen4MultiLaneServeBackend::load_http_multilane(
+                &dir,
+                model_id.clone(),
+                &opts,
+            )? {
+                println!(
+                    "bare serve listening on http://{bind_addr} (qwen4_moe multi-lane, batch_lanes={batch_lanes}, spec={}, shortlist={}, auth={})",
+                    engine_options.use_spec,
+                    if opts.no_shortlist { "off" } else { "on" },
+                    serve_config.api_key.is_some()
+                );
+                return serve_http_with_config(&bind_addr, multi, serve_config);
+            }
+        }
         let (backend, max_seq_len) = qwen4_cli::load_http_serve_backend(&dir, model_id, &opts)?;
         println!(
             "bare serve listening on http://{bind_addr} (qwen4_moe, max_seq_len={max_seq_len}, spec={}, shortlist={}, auth={})",
@@ -3732,6 +3779,29 @@ mod inkling_cli_tests {
         assert_eq!(fnv1a_tokens(&[1, 2, 3]), fnv1a_tokens(&[1, 2, 3]));
         assert_ne!(fnv1a_tokens(&[1, 2, 3]), fnv1a_tokens(&[3, 2, 1]));
         assert_eq!(fnv1a_tokens(&[]), 0xcbf2_9ce4_8422_2325);
+    }
+
+    #[test]
+    fn serve_accepts_multilane_lora_without_clamping() {
+        assert_eq!(resolve_serve_batch_lanes(2, 4), 4);
+        let args = [
+            "--batch-lanes", "4", "--lora", "a=/tmp/a", "--lora", "b=/tmp/b",
+        ]
+        .map(String::from);
+        let mut options = EngineOptions::default();
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--batch-lanes" {
+                assert_eq!(args[i + 1], "4");
+                i += 2;
+            } else {
+                // parse_flag advances `i` onto the value; skip it to the next flag.
+                assert!(options.parse_flag(&args, &mut i).unwrap());
+                i += 1;
+            }
+        }
+        assert_eq!(options.lora_flags.specs.len(), 2);
+        assert!(run_serve(&["--batch-lanes".into(), "9".into()]).is_err());
     }
 
     #[test]

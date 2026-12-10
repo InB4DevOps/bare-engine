@@ -159,6 +159,87 @@ pub struct BatchStepStats {
     pub ms: f64,
 }
 
+/// Per-row LoRA slot table (`[max_lanes] u32`, managed): row `r` of a batched step reads
+/// slot `table[r]` (`0` = unadapted base, `1..=K` = loaded adapter `idx + 1`). It lives at
+/// a fixed address, so step graphs capture its pointer once and every launch reads the
+/// slots the host wrote just before it: lanes swapping adapters never recapture.
+struct LoraRowTable {
+    buf: DeviceBuffer,
+    rows: usize,
+}
+
+impl LoraRowTable {
+    fn new(rows: usize) -> Result<Self, String> {
+        let mut buf = DeviceBuffer::alloc_managed(rows.max(1) * 4).map_err(|e| e.to_string())?;
+        unsafe { buf.as_host_slice_mut::<u32>()[..rows].fill(0) };
+        Ok(Self { buf, rows })
+    }
+
+    /// Writes one slot per row in order; rows past the end go back to base (`0`).
+    fn write(&mut self, slots: impl IntoIterator<Item = u32>) {
+        let host = unsafe { &mut self.buf.as_host_slice_mut::<u32>()[..self.rows] };
+        let mut n = 0;
+        for (dst, slot) in host.iter_mut().zip(slots) {
+            *dst = slot;
+            n += 1;
+        }
+        host[n..].fill(0);
+    }
+
+    fn slots(&self) -> &[u32] {
+        unsafe { &self.buf.as_host_slice::<u32>()[..self.rows] }
+    }
+
+    fn device_ptr(&self) -> u64 {
+        self.buf.as_device_ptr()
+    }
+}
+
+/// Where a batched forward finds its per-row LoRA slot table (`0`: none, every row uses
+/// the engine's active adapter).
+pub(crate) trait LoraRowsCell {
+    fn set_lora_rows_ptr(&self, ptr: u64);
+}
+
+impl LoraRowsCell for InklingEngine {
+    fn set_lora_rows_ptr(&self, ptr: u64) {
+        self.batch_lora_rows_ptr.set(ptr);
+    }
+}
+
+/// Binds a per-row LoRA table to the engine for its lifetime and unbinds it (back to `0`)
+/// on drop, so an early `?` return or a panic during capture / launch never leaves a stale
+/// table behind for the next standalone prefill or decode.
+struct LoraRowsBinding<'a, E: LoraRowsCell> {
+    engine: &'a mut E,
+}
+
+impl<'a, E: LoraRowsCell> LoraRowsBinding<'a, E> {
+    fn bind(engine: &'a mut E, ptr: u64) -> Self {
+        engine.set_lora_rows_ptr(ptr);
+        Self { engine }
+    }
+}
+
+impl<E: LoraRowsCell> std::ops::Deref for LoraRowsBinding<'_, E> {
+    type Target = E;
+    fn deref(&self) -> &E {
+        self.engine
+    }
+}
+
+impl<E: LoraRowsCell> std::ops::DerefMut for LoraRowsBinding<'_, E> {
+    fn deref_mut(&mut self) -> &mut E {
+        self.engine
+    }
+}
+
+impl<E: LoraRowsCell> Drop for LoraRowsBinding<'_, E> {
+    fn drop(&mut self) {
+        self.engine.set_lora_rows_ptr(0);
+    }
+}
+
 struct StepGraph {
     graph: CudaGraphExec,
     /// ConvCommitEntry table of this lane set, lane-major (kept alive for the graph).
@@ -179,7 +260,14 @@ pub struct InklingBatchEngine {
     lanes: Vec<Option<LaneSeq>>,
     base_pos: DeviceBuffer, // [max_lanes] i32
     commit_slots: DeviceBuffer, // [max_lanes] i32 (zeros: one-row steps commit save slot 0)
+    /// Step graphs keyed by lane set only: adapters are data (`row_adapters`), not topology.
     graphs: HashMap<Vec<usize>, StepGraph>,
+    /// Per-row LoRA slots of the current step (bound to the engine around capture / launch).
+    row_adapters: LoraRowTable,
+    /// `engine.loaded_loras().len()` the cached graphs were captured with.
+    captured_lora_count: usize,
+    /// Step graphs captured so far.
+    step_graph_captures: usize,
     lane_bytes: usize,
 }
 
@@ -293,6 +381,9 @@ impl InklingBatchEngine {
             base_pos,
             commit_slots,
             graphs: HashMap::new(),
+            row_adapters: LoraRowTable::new(max_lanes)?,
+            captured_lora_count: engine.loaded_loras().len(),
+            step_graph_captures: 0,
             lane_bytes,
         })
     }
@@ -312,6 +403,21 @@ impl InklingBatchEngine {
 
     pub fn active_lanes(&self) -> usize {
         self.lanes.iter().filter(|l| l.as_ref().is_some_and(|s| !s.done)).count()
+    }
+
+    /// Drops every captured step graph (the next step per lane set recaptures).
+    pub fn clear_graphs(&mut self) {
+        self.graphs.clear();
+    }
+
+    /// Step graphs captured so far (adapter swaps within a lane set add none).
+    pub fn step_graph_captures(&self) -> usize {
+        self.step_graph_captures
+    }
+
+    /// Per-row LoRA slots written for the most recent step (rows past its lanes: `0`).
+    pub fn row_adapter_slots(&self) -> &[u32] {
+        self.row_adapters.slots()
     }
 
     /// Prefills `prompt` on `engine` (its own conversation state is clobbered) and moves
@@ -334,7 +440,20 @@ impl InklingBatchEngine {
         self.admit_sampled_with_lora(engine, prompt, max_new, sampling, None)
     }
 
+    /// Greedy `admit` bound to a loaded LoRA adapter (`None` = unadapted base).
+    pub fn admit_with_lora(
+        &mut self,
+        engine: &mut InklingEngine,
+        prompt: &[u32],
+        max_new: usize,
+        lora_name: Option<&str>,
+    ) -> Result<usize, String> {
+        self.admit_sampled_with_lora(engine, prompt, max_new, SamplingParams::default(), lora_name)
+    }
+
     /// `admit_sampled` bound to a specific loaded LoRA adapter (`None` = unadapted base).
+    /// The prompt is prefilled with that adapter active; the lane then keeps its slot for
+    /// every batched step, whatever adapters the other lanes use.
     pub fn admit_sampled_with_lora(
         &mut self,
         engine: &mut InklingEngine,
@@ -344,11 +463,16 @@ impl InklingBatchEngine {
         lora_name: Option<&str>,
     ) -> Result<usize, String> {
         let (lora_slot, lora_fp) = engine.lora_adapter_slot(lora_name)?;
-        let _ = engine.select_lora(lora_name)?;
         let slot = self.lanes.iter().position(|l| l.is_none()).ok_or("no free lane")?;
         if prompt.is_empty() || max_new == 0 {
             return Err(String::from("admit: empty prompt or max_new == 0"));
         }
+        // The prefill is a single-sequence forward: no per-row table, the selected adapter
+        // applies to every row.
+        let mut bound = LoraRowsBinding::bind(engine, 0);
+        let engine = &mut *bound;
+        let selected = engine.select_lora(lora_name)?;
+        debug_assert_eq!(selected, lora_fp);
         engine.ctx.set_current().map_err(|e| e.to_string())?;
         engine.reset_caches()?;
         let greedy_first = engine.prefill_chunked(prompt, &[], |_, _, _, _| Ok(()))?;
@@ -412,6 +536,14 @@ impl InklingBatchEngine {
             return Ok(BatchStepStats::default());
         }
         engine.ctx.set_current().map_err(|e| e.to_string())?;
+        let loaded = engine.loaded_loras().len();
+        if loaded != self.captured_lora_count {
+            // Graphs captured before adapters were (un)loaded have no LoRA nodes.
+            self.clear_graphs();
+            self.captured_lora_count = loaded;
+        }
+        let lanes = &self.lanes;
+        self.row_adapters.write(active.iter().map(|&slot| lanes[slot].as_ref().unwrap().lora_slot));
         for (row, &slot) in active.iter().enumerate() {
             let lane = self.lanes[slot].as_mut().unwrap();
             let mut pages = std::mem::take(&mut lane.pages);
@@ -424,12 +556,16 @@ impl InklingBatchEngine {
                 self.base_pos.as_host_slice_mut::<i32>()[slot] = lane.pos as i32;
             }
         }
-        if !self.graphs.contains_key(&active) {
-            let g = self.capture(engine, &active)?;
-            self.graphs.insert(active.clone(), g);
+        {
+            let mut bound = LoraRowsBinding::bind(engine, self.row_adapters.device_ptr());
+            if !self.graphs.contains_key(&active) {
+                let g = self.capture(&mut bound, &active)?;
+                self.graphs.insert(active.clone(), g);
+                self.step_graph_captures += 1;
+            }
+            self.graphs[&active].graph.launch(&bound.stream).map_err(|e| e.to_string())?;
+            bound.stream.synchronize().map_err(|e| e.to_string())?;
         }
-        self.graphs[&active].graph.launch(&engine.stream).map_err(|e| e.to_string())?;
-        engine.stream.synchronize().map_err(|e| e.to_string())?;
         let argmax: Vec<u32> =
             unsafe { engine.batch_argmax_ids.as_host_slice::<i32>()[..active.len()].iter().map(|&v| v as u32).collect() };
         let unpadded = engine.cfg.text_config.unpadded_vocab_size;
@@ -735,5 +871,155 @@ mod tests {
             );
             assert_eq!(lane.generated, lref, "long-context lane differs from standalone");
         }
+    }
+    struct FakeEngine(std::cell::Cell<u64>);
+
+    impl super::LoraRowsCell for FakeEngine {
+        fn set_lora_rows_ptr(&self, ptr: u64) {
+            self.0.set(ptr);
+        }
+    }
+
+    /// The per-row table pointer is bound only while the guard lives and is reset to 0
+    /// on success, on an early `?` return and on unwinding.
+    #[test]
+    fn lora_rows_binding_always_resets_to_zero() {
+        use super::LoraRowsBinding;
+        let mut e = FakeEngine(std::cell::Cell::new(0));
+        let ok = |e: &mut FakeEngine| -> Result<u64, String> {
+            let bound = LoraRowsBinding::bind(e, 0xdead_0000);
+            Ok(bound.0.get())
+        };
+        assert_eq!(ok(&mut e), Ok(0xdead_0000));
+        assert_eq!(e.0.get(), 0);
+        let fail = |e: &mut FakeEngine| -> Result<(), String> {
+            let mut bound = LoraRowsBinding::bind(e, 0xbeef_0000);
+            assert_eq!(bound.0.get(), 0xbeef_0000);
+            let _: &mut FakeEngine = &mut bound;
+            Err::<(), String>(String::from("capture failed"))?;
+            unreachable!()
+        };
+        assert_eq!(fail(&mut e), Err(String::from("capture failed")));
+        assert_eq!(e.0.get(), 0);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _bound = LoraRowsBinding::bind(&mut e, 0xcafe_0000);
+            panic!("launch failed");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(e.0.get(), 0);
+    }
+
+    /// The row table is zeroed at creation, written in row order, and rows past the
+    /// active lanes fall back to base; its device address never changes.
+    #[test]
+    fn lora_row_table_writes_rows_in_order_at_a_fixed_address() {
+        let Ok(dev) = CudaDevice::get(0) else { return };
+        let ctx = CudaContext::primary(&dev).unwrap();
+        ctx.set_current().unwrap();
+        let mut table = super::LoraRowTable::new(MAX_LANES).unwrap();
+        assert_eq!(table.slots(), &[0; MAX_LANES]);
+        let ptr = table.device_ptr();
+        table.write([1, 2, 0, 1]);
+        assert_eq!(&table.slots()[..5], &[1, 2, 0, 1, 0]);
+        table.write([2, 0]);
+        assert_eq!(table.slots(), &[2, 0, 0, 0, 0, 0, 0, 0][..MAX_LANES]);
+        assert_eq!(table.device_ptr(), ptr);
+    }
+
+    /// Real Inkling-2-Mini with two synthetic dynamic adapters: admitting lanes per
+    /// adapter fills `row_adapters` with each lane's slot, `batch_lora_rows_ptr` is 0
+    /// outside every step / admit, loading adapters invalidates the cached step graphs
+    /// once, and the same lane set `[0, 1]` swapping slots (1, 2) -> (2, 0) recaptures
+    /// nothing.
+    #[test]
+    #[ignore = "needs GPU + Inkling-2-Mini weights"]
+    fn mixed_lora_lanes_share_step_graphs_without_recapture() {
+        use crate::lora::test_util::{values, write_adapter};
+        use crate::lora::{LoraAdapterSpec, BASE_ADAPTER_FP};
+        let Some(dir) = model_dir() else {
+            eprintln!("skipping: no model directory");
+            return;
+        };
+        let cfg = InklingModelConfig::from_file(dir.join("config.json")).unwrap();
+        let quant = QuantConfig::from_file(dir.join("hf_quant_config.json")).unwrap();
+        let st = SafetensorsArchive::open(dir.join("model-00001-of-00001.safetensors")).unwrap();
+        let tw = InklingTextWeights::bind(&st, &cfg, &quant, ShardConfig::default()).unwrap();
+        let guard = MemoryGuard::new(MemoryGuardConfig::default());
+        let ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+        let mut eng = InklingEngine::new(ctx, &st, &tw, cfg.clone(), &guard, Arc::new(NoopCommunicator), 2048).unwrap();
+        let mut be = InklingBatchEngine::new(&eng, &guard, 2, 4096).unwrap();
+        let prompt = |i: u32| -> Vec<u32> { (0..96u32).map(|j| (j * 7919 + 13 + i * 101) % 50000 + 100).collect() };
+        let ptr = |e: &InklingEngine| e.batch_lora_rows_device_ptr();
+
+        // Base-only engine: one capture for lane set [0, 1].
+        for i in 0..2 {
+            assert_eq!(be.admit(&mut eng, &prompt(i), 8).unwrap(), i as usize);
+        }
+        be.step(&mut eng).unwrap();
+        assert_eq!((be.step_graph_captures(), &be.row_adapter_slots()[..2], ptr(&eng)), (1, &[0, 0][..], 0));
+        be.release(0);
+        be.release(1);
+
+        // Two adapters touching attention of the first two layers.
+        let tc = &cfg.text_config;
+        let (h, q_dim) = (tc.hidden_size, tc.num_attention_heads * tc.head_dim);
+        let root = std::env::temp_dir().join(format!("bare-paged-lora-{}", std::process::id()));
+        let mut seed = 11u64;
+        for name in ["a", "b"] {
+            let mut t = Vec::new();
+            for l in 0..2 {
+                let pre = format!("base_model.model.model.llm.layers.{l}.attn.wq_du");
+                seed += 1;
+                t.push((format!("{pre}.lora_A.weight"), vec![8, h], values(seed, 8 * h, 0.02)));
+                seed += 1;
+                t.push((format!("{pre}.lora_B.weight"), vec![q_dim, 8], values(seed, q_dim * 8, 0.02)));
+            }
+            write_adapter(&root.join(name), r#"{"peft_type":"LORA","r":8,"lora_alpha":16}"#, &t);
+        }
+        let spec = |name: &str| LoraAdapterSpec { name: name.into(), dir: root.join(name), scale: 1.0 };
+        let infos = eng.load_lora_adapters(&[spec("a"), spec("b")], false).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(eng.loaded_loras().len(), 2);
+
+        // Lanes on (a, b): slots (1, 2); the adapter load invalidates the old graph once.
+        let s0 = be.admit_sampled_with_lora(&mut eng, &prompt(0), 8, Default::default(), Some("a")).unwrap();
+        assert_eq!(ptr(&eng), 0);
+        let s1 = be.admit_with_lora(&mut eng, &prompt(1), 8, Some("b")).unwrap();
+        assert_eq!((s0, s1), (0, 1));
+        assert_eq!((be.lane(0).unwrap().lora_slot, be.lane(0).unwrap().lora_fp), (1, infos[0].fingerprint));
+        assert_eq!((be.lane(1).unwrap().lora_slot, be.lane(1).unwrap().lora_fp), (2, infos[1].fingerprint));
+        be.step(&mut eng).unwrap();
+        assert_eq!((be.step_graph_captures(), &be.row_adapter_slots()[..2], ptr(&eng)), (2, &[1, 2][..], 0));
+        be.step(&mut eng).unwrap();
+        assert_eq!(be.step_graph_captures(), 2);
+        be.release(0);
+        be.release(1);
+
+        // Same lane set, slots (2, 0): zero recaptures.
+        assert_eq!(be.admit_with_lora(&mut eng, &prompt(2), 8, Some("b")).unwrap(), 0);
+        assert_eq!(be.admit_with_lora(&mut eng, &prompt(3), 8, None).unwrap(), 1);
+        assert_eq!((be.lane(1).unwrap().lora_slot, be.lane(1).unwrap().lora_fp), (0, BASE_ADAPTER_FP));
+        let before = eng.cuda_graph_captures();
+        be.step(&mut eng).unwrap();
+        assert_eq!((be.step_graph_captures(), &be.row_adapter_slots()[..2], ptr(&eng)), (2, &[2, 0][..], 0));
+        assert_eq!(eng.cuda_graph_captures(), before);
+        be.run(&mut eng).unwrap();
+        assert_eq!(be.step_graph_captures(), 2);
+        be.release(0);
+
+        // An unknown adapter or a bad request is refused without taking a lane or
+        // leaving a table bound.
+        let err = be.admit_with_lora(&mut eng, &prompt(4), 8, Some("ghost")).unwrap_err();
+        assert!(err.starts_with("model_not_found:"), "{err}");
+        assert!(be.admit_with_lora(&mut eng, &[], 8, Some("a")).is_err());
+        assert_eq!((be.lane(0).is_none(), ptr(&eng)), (true, 0));
+
+        // clear_graphs forces one recapture for the next step.
+        be.clear_graphs();
+        be.admit_with_lora(&mut eng, &prompt(5), 4, Some("a")).unwrap();
+        be.release(1);
+        be.admit_with_lora(&mut eng, &prompt(6), 4, Some("b")).unwrap();
+        be.step(&mut eng).unwrap();
+        assert_eq!(be.step_graph_captures(), 3);
     }
 }
