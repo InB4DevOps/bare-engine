@@ -685,6 +685,9 @@ fn validate_choices(n: usize, stream: bool, temperature: f32) -> Result<(), Stri
 
 fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(GenerateParams, bool), String> {
     let mut parsed: ChatCompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    if parsed.max_completion_tokens == Some(0) {
+        return Err("max_completion_tokens must be a positive integer".into());
+    }
     validate_choices(parsed.n, parsed.stream, parsed.temperature.unwrap_or(0.0))?;
     let thinking = parsed.chat_template_kwargs.unwrap_or_default();
     let reasoning_effort = thinking.resolve(
@@ -2514,6 +2517,31 @@ mod routing_tests {
         // One model: any client-chosen name maps to it (v0.5 behaviour).
         assert_eq!(InferenceBackend::resolve_requested_model(&Single, Some("gpt-4o")).unwrap(), "fixture");
         assert_eq!(BatchInferenceBackend::resolve_requested_model(&Single, None).unwrap(), "fixture");
+    }
+
+    #[test]
+    fn chat_completion_rejects_zero_max_completion_tokens() {
+        for stream in [false, true] {
+            let request = json!({
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_completion_tokens": 0,
+                "max_tokens": 32,
+                "stream": stream,
+            });
+            let (status, body) = exchange(
+                Single,
+                "POST",
+                "/v1/chat/completions",
+                &request.to_string(),
+            );
+            assert_eq!(status, "HTTP/1.1 400 Bad Request", "{body}");
+            let error: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+            assert_eq!(
+                error["error"]["message"],
+                "max_completion_tokens must be a positive integer"
+            );
+        }
     }
 
     #[test]
