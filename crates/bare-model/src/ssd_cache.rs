@@ -19,6 +19,15 @@
 //!             to a multiple of 4096
 //! ```
 //!
+//! LoRA adapters: bytes `[88, 96)` of the fixed header were always zero in v0.5. An entry
+//! produced under a non-base LoRA adapter stores the marker `ADP1` at `[88, 92)`, a 32-bit
+//! checksum of its 16-byte adapter fingerprint at `[92, 96)`, and the fingerprint itself
+//! right after the token ids (the header block grows by 16 bytes before page alignment).
+//! Its on-disk `quant` fingerprint is additionally mixed with the adapter so that v0.5
+//! readers see it as a foreign model and never restore it as base state. Every v0.5 file
+//! therefore decodes as `BASE_ADAPTER_FP` unchanged, and base / adapter entries for the
+//! same tokens coexist in one directory (the adapter is folded into the file name too).
+//!
 //! Entries whose header, fingerprint, length or checksums do not match are ignored and
 //! deleted (at startup and when a restore detects them). Disk usage is capped by evicting
 //! the least recently used entries.
@@ -30,12 +39,38 @@ use std::time::{Instant, SystemTime};
 
 use bare_cuda::ffi::memory::{RegisteredStagingBuffer, STAGING_ALIGN};
 
+use crate::lora::{AdapterFingerprint, BASE_ADAPTER_FP};
+
 const MAGIC: &[u8; 8] = b"BARESSD1";
 const VERSION: u32 = 1;
 /// Fixed header fields before the token ids.
 const FIXED_HEADER: usize = 96;
 const FILE_EXT: &str = "bssd";
 const DEFAULT_GB: f64 = 32.0;
+/// Marker at header bytes `[88, 92)` of entries produced under a non-base LoRA adapter.
+const ADAPTER_MARKER: &[u8; 4] = b"ADP1";
+const ADAPTER_BYTES: usize = 16;
+
+/// Value folded into the on-disk `quant` fingerprint and the file-name prefix of an
+/// adapter entry (0 for the base model, so v0.5 entries are unchanged).
+fn adapter_mix(adapter: &AdapterFingerprint) -> u64 {
+    if *adapter == BASE_ADAPTER_FP {
+        0
+    } else {
+        checksum(adapter) | 1
+    }
+}
+
+/// Bytes of the page-aligned header block for `n_tokens` tokens under `adapter`.
+fn header_block_bytes(n_tokens: usize, adapter: &AdapterFingerprint) -> usize {
+    let extra = if *adapter == BASE_ADAPTER_FP { 0 } else { ADAPTER_BYTES };
+    align_up(FIXED_HEADER + 4 * n_tokens + extra, STAGING_ALIGN)
+}
+
+/// Lowercase 32-hex-character form of an adapter fingerprint (all zeros = base model).
+pub fn adapter_fingerprint_hex(adapter: &AdapterFingerprint) -> String {
+    adapter.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// Where and how much: `BARE_SSD_CACHE_DIR` / `BARE_SSD_CACHE_GB` (default 32 GiB).
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +130,7 @@ struct Entry {
     pos: usize,
     tokens: Vec<u32>,
     last_used: u64,
+    adapter_fp: AdapterFingerprint,
 }
 
 /// Counters for logging and tests.
@@ -119,12 +155,16 @@ pub struct SsdPrefixTier {
     clock: u64,
     staging: Option<RegisteredStagingBuffer>,
     stats: SsdStats,
+    active_adapter_fp: AdapterFingerprint,
+    active_adapter_tag: Option<String>,
 }
 
 impl SsdPrefixTier {
     /// Opens (creating) `cfg.dir`, indexes the entries matching `fp` and deletes the ones
     /// with a bad header, length or checksum; entries of other fingerprints are left
     /// alone (another model may own them) but do not count toward this tier's budget.
+    /// Entries of every LoRA adapter of this model are indexed and share the budget;
+    /// lookups only see the active adapter's entries (base by default).
     pub fn open(cfg: SsdCacheConfig, fp: SsdFingerprint) -> Result<Self, String> {
         fs::create_dir_all(&cfg.dir).map_err(|e| format!("ssd cache dir {}: {e}", cfg.dir.display()))?;
         let mut found: Vec<(SystemTime, Entry)> = Vec::new();
@@ -158,7 +198,16 @@ impl SsdPrefixTier {
             entries.push(e);
         }
         let clock = entries.len() as u64;
-        let mut tier = Self { cfg, fp, entries, clock, staging: None, stats: SsdStats { rejected, ..Default::default() } };
+        let mut tier = Self {
+            cfg,
+            fp,
+            entries,
+            clock,
+            staging: None,
+            stats: SsdStats { rejected, ..Default::default() },
+            active_adapter_fp: BASE_ADAPTER_FP,
+            active_adapter_tag: None,
+        };
         tier.enforce_budget(None);
         Ok(tier)
     }
@@ -185,27 +234,54 @@ impl SsdPrefixTier {
     }
 
     /// Scopes subsequent `.bssd` lookups and spills to the active LoRA adapter fingerprint.
-    pub fn set_active_adapter(&mut self, _fp: crate::lora::AdapterFingerprint, _tag: Option<&str>) {}
-
-    pub fn active_adapter(&self) -> crate::lora::AdapterFingerprint {
-        crate::lora::BASE_ADAPTER_FP
+    pub fn set_active_adapter(&mut self, fp: AdapterFingerprint, tag: Option<&str>) {
+        self.active_adapter_fp = fp;
+        self.active_adapter_tag = tag.map(str::to_owned);
     }
 
-    /// Token histories of the stored entries, least recently used first.
+    pub fn active_adapter(&self) -> AdapterFingerprint {
+        self.active_adapter_fp
+    }
+
+    /// Operator-facing name of the active adapter (`None` for base or when untagged).
+    pub fn active_adapter_tag(&self) -> Option<&str> {
+        self.active_adapter_tag.as_deref()
+    }
+
+    /// Token histories of the active adapter's stored entries, least recently used first.
     pub fn entry_tokens(&self) -> Vec<Vec<u32>> {
-        let mut v: Vec<&Entry> = self.entries.iter().collect();
+        let mut v: Vec<&Entry> = self.entries.iter().filter(|e| e.adapter_fp == self.active_adapter_fp).collect();
         v.sort_by_key(|e| e.last_used);
         v.into_iter().map(|e| e.tokens.clone()).collect()
     }
 
-    /// Prompt tokens the best stored entry could skip (0 if none).
+    /// Adapter fingerprints of every indexed entry (all adapters), least recently used first.
+    pub fn entry_adapter_fingerprints(&self) -> Vec<AdapterFingerprint> {
+        let mut v: Vec<&Entry> = self.entries.iter().collect();
+        v.sort_by_key(|e| e.last_used);
+        v.into_iter().map(|e| e.adapter_fp).collect()
+    }
+
+    /// Prompt tokens the best stored entry of the active adapter could skip (0 if none).
     pub fn best_reuse(&self, prompt: &[u32], has_visual: bool) -> usize {
-        self.best(prompt, has_visual).map_or(0, |(_, r)| r)
+        self.best_reuse_for_adapter(self.active_adapter_fp, prompt, has_visual)
+    }
+
+    /// Prompt tokens the best stored entry of `adapter` could skip (0 if none).
+    pub fn best_reuse_for_adapter(&self, adapter: AdapterFingerprint, prompt: &[u32], has_visual: bool) -> usize {
+        self.best_for(adapter, prompt, has_visual).map_or(0, |(_, r)| r)
     }
 
     fn best(&self, prompt: &[u32], has_visual: bool) -> Option<(usize, usize)> {
+        self.best_for(self.active_adapter_fp, prompt, has_visual)
+    }
+
+    fn best_for(&self, adapter: AdapterFingerprint, prompt: &[u32], has_visual: bool) -> Option<(usize, usize)> {
         let mut best: Option<(usize, usize)> = None;
         for (i, e) in self.entries.iter().enumerate() {
+            if e.adapter_fp != adapter {
+                continue;
+            }
             let r = crate::engine::compute_prefix_reuse_len(&e.tokens, false, e.pos, prompt, has_visual);
             let better = match best {
                 None => r > 0,
@@ -226,17 +302,23 @@ impl SsdPrefixTier {
         Ok(self.staging.as_mut().unwrap())
     }
 
-    /// Writes the live conversation of `src` to disk (replacing an entry with the same
-    /// token history). Returns `Ok(false)` when there is nothing storable or it does not
-    /// fit the budget.
+    /// Writes the live conversation of `src` to disk under the active adapter (replacing
+    /// an entry of that adapter with the same token history). Returns `Ok(false)` when
+    /// there is nothing storable or it does not fit the budget.
     pub fn spill(&mut self, src: &dyn SsdStateSource) -> Result<bool, String> {
+        self.spill_for_adapter(src, self.active_adapter_fp)
+    }
+
+    /// Like `spill`, but tags the entry with `adapter`: the adapter the live state was
+    /// actually computed under, which may differ from the active one while switching.
+    pub fn spill_for_adapter(&mut self, src: &dyn SsdStateSource, adapter: AdapterFingerprint) -> Result<bool, String> {
         let t0 = Instant::now();
         let Some((pos, tokens)) = src.ssd_live() else { return Ok(false) };
         if pos == 0 || tokens.len() != pos {
             return Ok(false);
         }
         let payload = src.ssd_payload_bytes(pos);
-        let header = align_up(FIXED_HEADER + 4 * tokens.len(), STAGING_ALIGN);
+        let header = header_block_bytes(tokens.len(), &adapter);
         let file_bytes = (header + align_up(payload, STAGING_ALIGN)) as u64;
         if file_bytes > self.cfg.max_bytes {
             return Ok(false);
@@ -248,16 +330,21 @@ impl SsdPrefixTier {
         let bytes = buf.as_mut_slice();
         bytes[header + payload..file_bytes as usize].fill(0);
         let payload_sum = checksum(&bytes[header..header + payload]);
-        write_header(&mut bytes[..header], fp, pos, &tokens, payload as u64, payload_sum);
+        write_header(&mut bytes[..header], fp, &adapter, pos, &tokens, payload as u64, payload_sum);
 
-        // Same history already stored: replace it.
-        if let Some(i) = self.entries.iter().position(|e| e.tokens == tokens) {
+        // Same history already stored under the same adapter: replace it.
+        if let Some(i) = self.entries.iter().position(|e| e.adapter_fp == adapter && e.tokens == tokens) {
             let old = self.entries.swap_remove(i);
             let _ = fs::remove_file(&old.path);
         }
         // Make room first so the cap holds while the new file is written.
         self.enforce_budget(Some(file_bytes));
-        let name = format!("{:016x}-{:08x}-{}.{FILE_EXT}", checksum_u32s(&tokens), pos, unique_suffix());
+        let name = format!(
+            "{:016x}-{:08x}-{}.{FILE_EXT}",
+            checksum_u32s(&tokens) ^ adapter_mix(&adapter),
+            pos,
+            unique_suffix()
+        );
         let path = self.cfg.dir.join(&name);
         let tmp = self.cfg.dir.join(format!("{name}.tmp"));
         let data = &self.staging.as_ref().unwrap().as_slice()[..file_bytes as usize];
@@ -273,6 +360,7 @@ impl SsdPrefixTier {
             pos,
             tokens,
             last_used: self.clock,
+            adapter_fp: adapter,
         });
         self.stats.spills += 1;
         self.stats.bytes_written += file_bytes;
@@ -281,7 +369,7 @@ impl SsdPrefixTier {
         Ok(true)
     }
 
-    /// Restores the best entry for `prompt` into `dst`'s live state. Returns the reusable
+    /// Restores the active adapter's best entry for `prompt` into `dst`'s live state. Returns the reusable
     /// prompt length (0 when nothing matched or the entry was corrupt, in which case it is
     /// deleted and the live state is left untouched).
     pub fn restore(&mut self, dst: &mut dyn SsdStateSource, prompt: &[u32], has_visual: bool) -> Result<usize, String> {
@@ -297,8 +385,8 @@ impl SsdPrefixTier {
         let dev = buf.device_ptr();
         let bytes = buf.as_mut_slice();
         let ok = read_file(&e.path, &mut bytes[..e.file_bytes as usize]).is_ok()
-            && parse_header(&bytes[..e.header_bytes]).is_some_and(|(hfp, h)| {
-                hfp == fp && h.pos == e.pos && h.tokens == e.tokens && h.payload_bytes == e.payload_bytes
+            && parse_header(&bytes[..e.header_bytes]).is_some_and(|(hfp, hadapter, h)| {
+                hfp == fp && hadapter == e.adapter_fp && h.pos == e.pos && h.tokens == e.tokens && h.payload_bytes == e.payload_bytes
             })
             && checksum(&bytes[e.header_bytes..e.header_bytes + e.payload_bytes as usize]) == e.payload_sum;
         if !ok {
@@ -374,7 +462,15 @@ struct Header {
     payload_sum: u64,
 }
 
-fn write_header(h: &mut [u8], fp: SsdFingerprint, pos: usize, tokens: &[u32], payload_bytes: u64, payload_sum: u64) {
+fn write_header(
+    h: &mut [u8],
+    fp: SsdFingerprint,
+    adapter: &AdapterFingerprint,
+    pos: usize,
+    tokens: &[u32],
+    payload_bytes: u64,
+    payload_sum: u64,
+) {
     h.fill(0);
     let header_len = FIXED_HEADER + 4 * tokens.len();
     h[0..8].copy_from_slice(MAGIC);
@@ -382,7 +478,7 @@ fn write_header(h: &mut [u8], fp: SsdFingerprint, pos: usize, tokens: &[u32], pa
     h[12..16].copy_from_slice(&(header_len as u32).to_le_bytes());
     h[16..24].copy_from_slice(&fp.model.to_le_bytes());
     h[24..32].copy_from_slice(&fp.geometry.to_le_bytes());
-    h[32..40].copy_from_slice(&fp.quant.to_le_bytes());
+    h[32..40].copy_from_slice(&(fp.quant ^ adapter_mix(adapter)).to_le_bytes());
     h[40..48].copy_from_slice(&(pos as u64).to_le_bytes());
     h[48..56].copy_from_slice(&(tokens.len() as u64).to_le_bytes());
     h[56..64].copy_from_slice(&payload_bytes.to_le_bytes());
@@ -394,14 +490,20 @@ fn write_header(h: &mut [u8], fp: SsdFingerprint, pos: usize, tokens: &[u32], pa
     h[72..80].copy_from_slice(&tok_sum.to_le_bytes());
     let hdr_sum = checksum(&h[0..80]);
     h[80..88].copy_from_slice(&hdr_sum.to_le_bytes());
+    if *adapter != BASE_ADAPTER_FP {
+        h[88..92].copy_from_slice(ADAPTER_MARKER);
+        h[92..96].copy_from_slice(&(checksum(adapter) as u32).to_le_bytes());
+        h[header_len..header_len + ADAPTER_BYTES].copy_from_slice(adapter);
+    }
 }
 
 fn rd64(h: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(h[o..o + 8].try_into().unwrap())
 }
 
-/// Parses a header block; `None` on any inconsistency.
-fn parse_header(h: &[u8]) -> Option<(SsdFingerprint, Header)> {
+/// Parses a header block into (model fingerprint, adapter fingerprint, header); `None` on
+/// any inconsistency.
+fn parse_header(h: &[u8]) -> Option<(SsdFingerprint, AdapterFingerprint, Header)> {
     if h.len() < FIXED_HEADER || &h[0..8] != MAGIC {
         return None;
     }
@@ -419,11 +521,25 @@ fn parse_header(h: &[u8]) -> Option<(SsdFingerprint, Header)> {
     if checksum(&h[FIXED_HEADER..header_len]) != rd64(h, 72) {
         return None;
     }
-    let fp = SsdFingerprint { model: rd64(h, 16), geometry: rd64(h, 24), quant: rd64(h, 32) };
+    let adapter = if &h[88..92] == ADAPTER_MARKER {
+        if header_len + ADAPTER_BYTES > h.len() {
+            return None;
+        }
+        let adapter: AdapterFingerprint = h[header_len..header_len + ADAPTER_BYTES].try_into().unwrap();
+        if adapter == BASE_ADAPTER_FP || u32::from_le_bytes(h[92..96].try_into().unwrap()) != checksum(&adapter) as u32 {
+            return None;
+        }
+        adapter
+    } else if h[88..96].iter().any(|&b| b != 0) {
+        return None;
+    } else {
+        BASE_ADAPTER_FP
+    };
+    let fp = SsdFingerprint { model: rd64(h, 16), geometry: rd64(h, 24), quant: rd64(h, 32) ^ adapter_mix(&adapter) };
     let tokens = (0..n_tokens)
         .map(|i| u32::from_le_bytes(h[FIXED_HEADER + 4 * i..FIXED_HEADER + 4 * i + 4].try_into().unwrap()))
         .collect();
-    Some((fp, Header { pos: rd64(h, 40) as usize, tokens, payload_bytes: rd64(h, 56), payload_sum: rd64(h, 64) }))
+    Some((fp, adapter, Header { pos: rd64(h, 40) as usize, tokens, payload_bytes: rd64(h, 56), payload_sum: rd64(h, 64) }))
 }
 
 /// Reads and validates an entry's header and file length (payload checked on restore).
@@ -436,14 +552,15 @@ fn read_header(path: &Path) -> Result<(SsdFingerprint, Entry), String> {
         return Err(String::from("bad magic"));
     }
     let header_len = u32::from_le_bytes(first[12..16].try_into().unwrap()) as usize;
-    let header = align_up(header_len.max(FIXED_HEADER), STAGING_ALIGN);
+    let extra = if &first[88..92] == ADAPTER_MARKER { ADAPTER_BYTES } else { 0 };
+    let header = align_up(header_len.max(FIXED_HEADER) + extra, STAGING_ALIGN);
     if header as u64 > file_bytes {
         return Err(String::from("truncated header"));
     }
     let mut h = vec![0u8; header];
     h[..FIXED_HEADER].copy_from_slice(&first);
     f.read_exact(&mut h[FIXED_HEADER..]).map_err(|e| e.to_string())?;
-    let (fp, hd) = parse_header(&h).ok_or("bad header")?;
+    let (fp, adapter_fp, hd) = parse_header(&h).ok_or("bad header")?;
     if hd.tokens.len() != hd.pos || file_bytes != (header + align_up(hd.payload_bytes as usize, STAGING_ALIGN)) as u64 {
         return Err(String::from("length mismatch"));
     }
@@ -458,6 +575,7 @@ fn read_header(path: &Path) -> Result<(SsdFingerprint, Entry), String> {
             pos: hd.pos,
             tokens: hd.tokens,
             last_used: 0,
+            adapter_fp,
         },
     ))
 }
@@ -483,6 +601,12 @@ pub fn inspect_entry(path: &Path) -> Result<SsdEntryHeader, String> {
         payload_bytes: entry.payload_bytes,
         file_bytes: entry.file_bytes,
     })
+}
+
+/// LoRA adapter fingerprint a valid `.bssd` entry was produced under (`BASE_ADAPTER_FP`
+/// for base-model and all v0.5 entries).
+pub fn inspect_entry_adapter(path: &Path) -> Result<AdapterFingerprint, String> {
+    read_header(path).map(|(_, e)| e.adapter_fp)
 }
 
 /// True when `path` is a structurally valid `.bssd` entry (header checksums and length).
@@ -816,6 +940,7 @@ mod tests {
         write_header(
             &mut bytes[..header],
             fp,
+            &BASE_ADAPTER_FP,
             tokens.len(),
             tokens,
             payload as u64,
@@ -891,6 +1016,168 @@ mod tests {
         assert!(dir.join("a.bssd").exists());
         assert!(!dir.join("b.bssd").exists());
         assert!(dir.join("notes.txt").exists() && dir.join("scratch.bssd.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+    const ADAPTER_A_FP: AdapterFingerprint = [0xA1; 16];
+    const ADAPTER_B_FP: AdapterFingerprint = [
+        0xB2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+    ];
+
+    /// Verbatim copy of the v0.5 header writer: the on-disk format base entries must keep.
+    fn legacy_v05_write_header(h: &mut [u8], fp: SsdFingerprint, pos: usize, tokens: &[u32], payload_bytes: u64, payload_sum: u64) {
+        h.fill(0);
+        let header_len = FIXED_HEADER + 4 * tokens.len();
+        h[0..8].copy_from_slice(MAGIC);
+        h[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        h[12..16].copy_from_slice(&(header_len as u32).to_le_bytes());
+        h[16..24].copy_from_slice(&fp.model.to_le_bytes());
+        h[24..32].copy_from_slice(&fp.geometry.to_le_bytes());
+        h[32..40].copy_from_slice(&fp.quant.to_le_bytes());
+        h[40..48].copy_from_slice(&(pos as u64).to_le_bytes());
+        h[48..56].copy_from_slice(&(tokens.len() as u64).to_le_bytes());
+        h[56..64].copy_from_slice(&payload_bytes.to_le_bytes());
+        h[64..72].copy_from_slice(&payload_sum.to_le_bytes());
+        for (i, t) in tokens.iter().enumerate() {
+            h[FIXED_HEADER + 4 * i..FIXED_HEADER + 4 * i + 4].copy_from_slice(&t.to_le_bytes());
+        }
+        let tok_sum = checksum(&h[FIXED_HEADER..header_len]);
+        h[72..80].copy_from_slice(&tok_sum.to_le_bytes());
+        let hdr_sum = checksum(&h[0..80]);
+        h[80..88].copy_from_slice(&hdr_sum.to_le_bytes());
+    }
+
+    /// v0.5 parse rule for the model fingerprint (no adapter awareness).
+    fn legacy_v05_fingerprint(h: &[u8]) -> SsdFingerprint {
+        SsdFingerprint { model: rd64(h, 16), geometry: rd64(h, 24), quant: rd64(h, 32) }
+    }
+
+    #[test]
+    fn base_adapter_header_is_byte_identical_to_v05() {
+        let fp = SsdFingerprint { model: 11, geometry: 22, quant: 33 };
+        let tokens = [1u32, 2, 3, 4];
+        let header = header_block_bytes(tokens.len(), &BASE_ADAPTER_FP);
+        assert_eq!(header, align_up(FIXED_HEADER + 4 * tokens.len(), STAGING_ALIGN));
+        let mut legacy = vec![0u8; header];
+        legacy_v05_write_header(&mut legacy, fp, 4, &tokens, 8192, 77);
+        let mut ours = vec![0xEEu8; header];
+        write_header(&mut ours, fp, &BASE_ADAPTER_FP, 4, &tokens, 8192, 77);
+        assert_eq!(legacy, ours, "base header bytes changed vs v0.5");
+        let (pfp, adapter, h) = parse_header(&legacy).unwrap();
+        assert_eq!((pfp, adapter, h.pos, h.tokens), (fp, BASE_ADAPTER_FP, 4, tokens.to_vec()));
+
+        // A v0.5 file on disk decodes as base.
+        let dir = tmpdir("v05");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy.bssd");
+        let payload = 4096usize;
+        let mut bytes = vec![0u8; header + payload];
+        for (i, b) in bytes[header..].iter_mut().enumerate() {
+            *b = (i * 7) as u8;
+        }
+        let sum = checksum(&bytes[header..]);
+        legacy_v05_write_header(&mut bytes[..header], fp, 4, &tokens, payload as u64, sum);
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(inspect_entry(&path).unwrap().fingerprint, fp);
+        assert_eq!(inspect_entry_adapter(&path).unwrap(), BASE_ADAPTER_FP);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adapter_header_round_trips_and_is_foreign_to_v05_readers() {
+        let fp = SsdFingerprint { model: 11, geometry: 22, quant: 33 };
+        let tokens = [1u32, 2, 3, 4];
+        for adapter in [ADAPTER_A_FP, ADAPTER_B_FP] {
+            let header = header_block_bytes(tokens.len(), &adapter);
+            let mut h = vec![0u8; header];
+            write_header(&mut h, fp, &adapter, 4, &tokens, 4096, 5);
+            let (pfp, padapter, ph) = parse_header(&h).unwrap();
+            assert_eq!((pfp, padapter, ph.tokens), (fp, adapter, tokens.to_vec()));
+            // The v0.5 header checksum still validates, but the fingerprint looks foreign,
+            // so an old binary ignores (and keeps) the entry instead of restoring it as base.
+            assert_eq!(checksum(&h[0..80]), rd64(&h, 80));
+            assert_ne!(legacy_v05_fingerprint(&h), fp);
+            // A flipped adapter byte is detected.
+            let mut bad = h.clone();
+            bad[FIXED_HEADER + 4 * tokens.len()] ^= 0x10;
+            assert!(parse_header(&bad).is_none());
+        }
+        // Unknown data in the reserved bytes is rejected.
+        let mut h = vec![0u8; header_block_bytes(4, &BASE_ADAPTER_FP)];
+        write_header(&mut h, fp, &BASE_ADAPTER_FP, 4, &tokens, 4096, 5);
+        h[90] = 1;
+        assert!(parse_header(&h).is_none());
+        // Header growth crossing a page boundary is accounted for.
+        let n = (STAGING_ALIGN - FIXED_HEADER) / 4;
+        assert_eq!(header_block_bytes(n, &BASE_ADAPTER_FP), STAGING_ALIGN);
+        assert_eq!(header_block_bytes(n, &ADAPTER_A_FP), 2 * STAGING_ALIGN);
+        assert_eq!(adapter_fingerprint_hex(&ADAPTER_A_FP), "a1".repeat(16));
+    }
+
+    /// The same tokens spilled under base, adapter A and adapter B coexist in one
+    /// directory, survive a reopen, and each restores only its own payload bytes.
+    #[test]
+    fn adapters_coexist_and_restore_their_own_payloads() {
+        let Some(_ctx) = cuda() else { return };
+        let dir = tmpdir("adapters");
+        let row = 5000usize;
+        let tokens: Vec<u32> = vec![1, 2, 3, 4];
+        let mut prompt = tokens.clone();
+        prompt.push(5);
+        let adapters = [BASE_ADAPTER_FP, ADAPTER_A_FP, ADAPTER_B_FP];
+        let sources: Vec<FakeSource> = adapters
+            .iter()
+            .enumerate()
+            .map(|(k, _)| {
+                let mut s = FakeSource::new(tokens.clone(), row);
+                for (i, b) in s.state.iter_mut().enumerate() {
+                    *b = (i as u8).wrapping_mul(31).wrapping_add(17 * k as u8 + 3);
+                }
+                s
+            })
+            .collect();
+        let fp = sources[0].fp;
+        let mut tier = SsdPrefixTier::open(SsdCacheConfig::new(&dir, 1 << 30), fp).unwrap();
+        for (a, s) in adapters.iter().zip(&sources) {
+            tier.set_active_adapter(*a, Some("t"));
+            assert_eq!(tier.best_reuse(&prompt, false), 0, "no cross-adapter hit before spill");
+            assert!(tier.spill(s).unwrap());
+            assert_eq!(tier.best_reuse(&prompt, false), 4);
+        }
+        assert_eq!(tier.len(), 3);
+        let files = fs::read_dir(&dir).unwrap().flatten().filter(|d| d.path().extension().is_some_and(|e| e == FILE_EXT)).count();
+        assert_eq!(files, 3, "spills under different adapters must not overwrite each other");
+        drop(tier);
+
+        let mut tier = SsdPrefixTier::open(SsdCacheConfig::new(&dir, 1 << 30), fp).unwrap();
+        assert_eq!(tier.len(), 3);
+        let mut seen = tier.entry_adapter_fingerprints();
+        seen.sort();
+        let mut want = adapters.to_vec();
+        want.sort();
+        assert_eq!(seen, want);
+        for (a, s) in adapters.iter().zip(&sources) {
+            tier.set_active_adapter(*a, None);
+            assert_eq!(tier.entry_tokens(), vec![tokens.clone()]);
+            let mut blank = FakeSource::new(vec![9], row);
+            assert_eq!(tier.restore(&mut blank, &prompt, false).unwrap(), 4);
+            let diff = blank.state.iter().zip(&s.state).filter(|(x, y)| x != y).count();
+            assert_eq!((blank.state.len(), diff), (s.state.len(), 0), "adapter {a:?}");
+        }
+        // Re-spilling under A replaces only A's entry.
+        tier.set_active_adapter(ADAPTER_A_FP, None);
+        assert!(tier.spill(&sources[1]).unwrap());
+        assert_eq!(tier.len(), 3);
+        // An unknown adapter sees nothing.
+        tier.set_active_adapter([0x77; 16], None);
+        assert_eq!(tier.best_reuse(&prompt, false), 0);
+        let mut blank = FakeSource::new(vec![9], row);
+        assert_eq!(tier.restore(&mut blank, &prompt, false).unwrap(), 0);
+        // spill_for_adapter tags with the given adapter, not the active one.
+        let mut other = FakeSource::new(vec![50, 51], row);
+        other.state.fill(0x5A);
+        assert!(tier.spill_for_adapter(&other, ADAPTER_B_FP).unwrap());
+        assert_eq!(tier.best_reuse(&[50, 51, 52], false), 0);
+        assert_eq!(tier.best_reuse_for_adapter(ADAPTER_B_FP, &[50, 51, 52], false), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }
