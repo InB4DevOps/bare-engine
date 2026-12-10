@@ -77,6 +77,85 @@ pub fn slots_as_bytes(slots: &[GpuLoraLinearSlot]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(slots.as_ptr().cast(), std::mem::size_of_val(slots)) }
 }
 
+/// Device descriptor of one routed-expert LoRA hook (layout shared with `lora.cu`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuLoraMoeSlot {
+    /// `[E_a, r_pad, in_features]` BF16 (0 when inactive).
+    pub a_ptr: u64,
+    /// `[E_b, out_rows, r_pad]` BF16 (0 when inactive).
+    pub b_ptr: u64,
+    /// Elements between expert slices of `A` / `B` (0 = one slice broadcast to all experts).
+    pub a_expert_stride: i64,
+    pub b_expert_stride: i64,
+    pub rank: i32,
+    pub in_features: i32,
+    pub row_offset: i32,
+    pub out_rows: i32,
+    pub ld_out: i32,
+    pub topk: i32,
+    pub scale: f32,
+    pub _pad: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<GpuLoraMoeSlot>() == 64);
+
+impl GpuLoraMoeSlot {
+    pub fn inactive(
+        in_features: usize,
+        row_offset: usize,
+        out_rows: usize,
+        ld_out: usize,
+        topk: usize,
+    ) -> Self {
+        Self {
+            in_features: in_features as i32,
+            row_offset: row_offset as i32,
+            out_rows: out_rows as i32,
+            ld_out: ld_out as i32,
+            topk: topk as i32,
+            ..Self::default()
+        }
+    }
+}
+
+/// Raw bytes of a MoE slot table.
+pub fn moe_slots_as_bytes(slots: &[GpuLoraMoeSlot]) -> &[u8] {
+    // SAFETY: `GpuLoraMoeSlot` is `repr(C)`, 64 bytes of u64 / i64 / i32 / f32 without padding.
+    unsafe { std::slice::from_raw_parts(slots.as_ptr().cast(), std::mem::size_of_val(slots)) }
+}
+
+/// Per-row adapter indirection of a multi-lane batch: row `m` uses
+/// `all_slots[rows[m] * stride + hook]` (`rows`: device `[M] u32`, 0 = base).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowAdapters {
+    pub rows: u64,
+    pub all_slots: u64,
+    pub stride: usize,
+    pub hook: usize,
+}
+
+/// How a routed-expert LoRA expand writes `y`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoeOut {
+    /// `y[p] = bf16(y[p] + scale acc_p)` per `(token, k)` slot `p`.
+    PairAdd,
+    /// `y[p] = bf16(scale acc_p)` (zeros for inactive rows).
+    PairWrite,
+    /// `y[t] = bf16(y[t] + scale sum_k acc_{t topk + k})`, ascending `k`.
+    TopkSumAdd,
+}
+
+impl MoeOut {
+    fn code(self) -> i32 {
+        match self {
+            MoeOut::PairAdd => 0,
+            MoeOut::PairWrite => 2,
+            MoeOut::TopkSumAdd => 3,
+        }
+    }
+}
+
 /// How the expand stage writes `y`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoraOut {
@@ -155,6 +234,10 @@ pub struct LoraKernels {
     pre_expand: *mut c_void,
     merge_bf16: *mut c_void,
     merge_fp8: *mut c_void,
+    shrink_rows: *mut c_void,
+    expand_rows: *mut c_void,
+    moe_shrink: *mut c_void,
+    moe_expand: *mut c_void,
 }
 
 // SAFETY: the module is owned and immutable; function handles are looked up once and stay
@@ -173,6 +256,10 @@ impl LoraKernels {
             pre_expand: get("lora_prefill_expand_mma")?,
             merge_bf16: get("lora_merge_bf16")?,
             merge_fp8: get("lora_merge_fp8_rowwise")?,
+            shrink_rows: get("lora_shrink_gemv_rows_f32")?,
+            expand_rows: get("lora_expand_gemv_rows")?,
+            moe_shrink: get("lora_moe_shrink_f32")?,
+            moe_expand: get("lora_moe_expand")?,
             _module: module,
         })
     }
@@ -365,6 +452,163 @@ impl LoraKernels {
                 out,
             )
         }
+    }
+
+    /// [`Self::apply`] for a multi-lane batch (`M <= 8`): row `m` reads its own adapter slot
+    /// through `sel` (rank 0 rows add nothing; write mode writes zeros).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_rows(
+        &self,
+        stream: &CudaStream,
+        sel: &RowAdapters,
+        x: u64,
+        ldx: usize,
+        y: u64,
+        m: usize,
+        r_max: usize,
+        n_max: usize,
+        out: LoraOut,
+        scratch: &LoraScratch,
+    ) -> Result<(), CudaError> {
+        if m == 0 {
+            return Ok(());
+        }
+        if m > LORA_MAX_DECODE_M || r_max > LORA_MAX_RANK {
+            return Err(bad(format!(
+                "per-row LoRA takes M <= 8 / rank <= 128, got M {m} rank {r_max}"
+            )));
+        }
+        let head = [
+            Arg::P(sel.all_slots),
+            Arg::P(sel.rows),
+            Arg::I(sel.stride as i32),
+            Arg::I(sel.hook as i32),
+        ];
+        if r_max > 0 {
+            self.launch(
+                self.shrink_rows,
+                (cdiv(r_max, 8), m as u32, 1),
+                256,
+                stream,
+                [
+                    head[0],
+                    head[1],
+                    head[2],
+                    head[3],
+                    Arg::P(x),
+                    Arg::L(ldx as i64),
+                    Arg::P(scratch.tmp_f32),
+                    Arg::I(m as i32),
+                ],
+            )?;
+        }
+        self.launch(
+            self.expand_rows,
+            (cdiv(n_max, 256), m as u32, 1),
+            256,
+            stream,
+            [
+                head[0],
+                head[1],
+                head[2],
+                head[3],
+                Arg::P(scratch.tmp_f32),
+                Arg::P(y),
+                Arg::I(m as i32),
+                Arg::I(out.code()),
+            ],
+        )
+    }
+
+    /// Routed-expert LoRA over the `n_tok * topk` (token, k) slots of `topk_ids` (`[n_tok,
+    /// topk]` i32): `single` is the device slot (ignored when `sel` is given, whose `rows`
+    /// index tokens). `x_per_pair`: the input row is the slot (`[n_tok * topk, K]`) instead
+    /// of the token (`[n_tok, K]`). `tmp_f32` holds `[n_tok * topk, 128]` f32.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_apply(
+        &self,
+        stream: &CudaStream,
+        single: u64,
+        sel: Option<&RowAdapters>,
+        x: u64,
+        ldx: usize,
+        x_per_pair: bool,
+        topk_ids: u64,
+        topk: usize,
+        n_tok: usize,
+        y: u64,
+        r_max: usize,
+        n_max: usize,
+        out: MoeOut,
+        tmp_f32: u64,
+    ) -> Result<(), CudaError> {
+        if n_tok == 0 {
+            return Ok(());
+        }
+        if topk == 0 || topk > LORA_MAX_DECODE_M || r_max > LORA_MAX_RANK {
+            return Err(bad(format!(
+                "MoE LoRA takes topk 1..=8 / rank <= 128, got {topk} / {r_max}"
+            )));
+        }
+        let pairs = n_tok * topk;
+        if pairs > 65535 {
+            return Err(bad(format!(
+                "MoE LoRA launch of {pairs} slots exceeds the grid"
+            )));
+        }
+        let (all, rows, stride, hook) =
+            sel.map_or((0, 0, 0, 0), |s| (s.all_slots, s.rows, s.stride, s.hook));
+        let head = [
+            Arg::P(single),
+            Arg::P(all),
+            Arg::P(rows),
+            Arg::I(stride as i32),
+            Arg::I(hook as i32),
+        ];
+        if r_max > 0 {
+            self.launch(
+                self.moe_shrink,
+                (cdiv(r_max, 8), pairs as u32, 1),
+                256,
+                stream,
+                [
+                    head[0],
+                    head[1],
+                    head[2],
+                    head[3],
+                    head[4],
+                    Arg::P(x),
+                    Arg::L(ldx as i64),
+                    Arg::I(x_per_pair as i32),
+                    Arg::P(topk_ids),
+                    Arg::I(topk as i32),
+                    Arg::P(tmp_f32),
+                ],
+            )?;
+        }
+        let n_rows = if out == MoeOut::TopkSumAdd {
+            n_tok
+        } else {
+            pairs
+        };
+        self.launch(
+            self.moe_expand,
+            (cdiv(n_max, 256), n_rows as u32, 1),
+            256,
+            stream,
+            [
+                head[0],
+                head[1],
+                head[2],
+                head[3],
+                head[4],
+                Arg::P(topk_ids),
+                Arg::I(topk as i32),
+                Arg::P(tmp_f32),
+                Arg::P(y),
+                Arg::I(out.code()),
+            ],
+        )
     }
 
     /// `W[off + n, k] = bf16(W + scale * sum_j B[n, j] A[j, k])` (BF16 weights, row stride `ldw`).
@@ -930,5 +1174,476 @@ mod tests {
             }
         }
         assert!(max_err < 1e-2, "merge rel err {max_err}");
+    }
+
+    #[test]
+    fn lora_rows_mixed_adapters_match_solo() {
+        let Some(_ctx) = gpu() else { return };
+        let mut f = fixture(8);
+        let mut rng = Rng(0x5eed);
+        let (k, n) = (2304usize, 1536usize);
+        let a1 = adapter(&mut rng, 16, k, n, 0, n, 0.75, true);
+        let a2 = adapter(&mut rng, 40, k, n, 0, n, 1.5, false);
+        let base = GpuLoraLinearSlot::inactive(k, 0, n, n);
+        // table rows: 0 = base, 1 = a1, 2 = a2 (one hook)
+        let table = up(slots_as_bytes(&[base, a1.slot, a2.slot]));
+        let rows: Vec<u32> = vec![1, 0, 2, 1, 2, 0, 0, 1];
+        for m in [4usize, 8] {
+            let d_rows = up(&rows[..m]
+                .iter()
+                .flat_map(|r| r.to_le_bytes())
+                .collect::<Vec<_>>());
+            let sel = RowAdapters {
+                rows: d_rows.as_device_ptr(),
+                all_slots: table.as_device_ptr(),
+                stride: 1,
+                hook: 0,
+            };
+            let xs: Vec<u16> = (0..m * k).map(|_| f2bf(rng.f())).collect();
+            let x = up(&bf_bytes(&xs));
+            for out in [LoraOut::Bf16Add, LoraOut::Bf16Write] {
+                let y0 = bf_bytes(&(0..m * n).map(|_| f2bf(rng.f())).collect::<Vec<_>>());
+                let y = up(&y0);
+                f.k.apply_rows(
+                    &f.s,
+                    &sel,
+                    x.as_device_ptr(),
+                    k,
+                    y.as_device_ptr(),
+                    m,
+                    40,
+                    n,
+                    out,
+                    &f.sc,
+                )
+                .unwrap();
+                f.s.synchronize().unwrap();
+                let got = dl(y.as_device_ptr(), y0.len());
+                for (r, &ad) in rows[..m].iter().enumerate() {
+                    let slot = [&base, &a1.slot, &a2.slot][ad as usize];
+                    f.set(slot);
+                    let solo = f.run(
+                        x.as_device_ptr() + (r * k * 2) as u64,
+                        k,
+                        &y0[r * n * 2..(r + 1) * n * 2],
+                        1,
+                        40,
+                        n,
+                        out,
+                    );
+                    assert_eq!(
+                        &got[r * n * 2..(r + 1) * n * 2],
+                        &solo[..],
+                        "M={m} row {r} (adapter {ad}) {out:?}"
+                    );
+                }
+            }
+        }
+        println!(
+            "lora per-row adapters [1, 0, 2, 1, ...] == solo launches (0 ULP), base rows untouched"
+        );
+    }
+
+    /// Routed-expert adapter: per-expert `A [E, r_pad, K]`, `B [E, N, r_pad]` (or one shared
+    /// slice when `shared_*`).
+    struct MoeAdapter {
+        a: Vec<u16>,
+        b: Vec<u16>,
+        ea: usize,
+        eb: usize,
+        rank: usize,
+        k: usize,
+        n: usize,
+        scale: f32,
+        _bufs: Vec<DeviceBuffer>,
+        slot: GpuLoraMoeSlot,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_adapter(
+        rng: &mut Rng,
+        e: usize,
+        shared_a: bool,
+        shared_b: bool,
+        rank: usize,
+        k: usize,
+        n: usize,
+        off: usize,
+        ld: usize,
+        scale: f32,
+    ) -> MoeAdapter {
+        let rp = pad_rank(rank);
+        let (ea, eb) = (if shared_a { 1 } else { e }, if shared_b { 1 } else { e });
+        let mut a = vec![0u16; ea * rp * k];
+        for x in 0..ea {
+            for j in 0..rank {
+                for kk in 0..k {
+                    a[(x * rp + j) * k + kk] = f2bf(rng.f() * 0.1);
+                }
+            }
+        }
+        let mut b = vec![0u16; eb * n * rp];
+        for x in 0..eb {
+            for nn in 0..n {
+                for j in 0..rank {
+                    b[(x * n + nn) * rp + j] = f2bf(rng.f() * 0.1);
+                }
+            }
+        }
+        let (da, db) = (up(&bf_bytes(&a)), up(&bf_bytes(&b)));
+        let slot = GpuLoraMoeSlot {
+            a_ptr: da.as_device_ptr(),
+            b_ptr: db.as_device_ptr(),
+            a_expert_stride: if shared_a { 0 } else { (rp * k) as i64 },
+            b_expert_stride: if shared_b { 0 } else { (n * rp) as i64 },
+            rank: rank as i32,
+            in_features: k as i32,
+            row_offset: off as i32,
+            out_rows: n as i32,
+            ld_out: ld as i32,
+            topk: 8,
+            scale,
+            _pad: 0,
+        };
+        MoeAdapter {
+            a,
+            b,
+            ea,
+            eb,
+            rank,
+            k,
+            n,
+            scale,
+            _bufs: vec![da, db],
+            slot,
+        }
+    }
+
+    impl MoeAdapter {
+        /// The same adapter with every shared slice replicated to `[E, ...]`.
+        fn replicated(&self, e: usize) -> MoeAdapter {
+            let rp = pad_rank(self.rank);
+            let a: Vec<u16> = (0..e)
+                .flat_map(|x| {
+                    let s = if self.ea == 1 { 0 } else { x };
+                    self.a[s * rp * self.k..(s + 1) * rp * self.k].to_vec()
+                })
+                .collect();
+            let b: Vec<u16> = (0..e)
+                .flat_map(|x| {
+                    let s = if self.eb == 1 { 0 } else { x };
+                    self.b[s * self.n * rp..(s + 1) * self.n * rp].to_vec()
+                })
+                .collect();
+            let (da, db) = (up(&bf_bytes(&a)), up(&bf_bytes(&b)));
+            let slot = GpuLoraMoeSlot {
+                a_ptr: da.as_device_ptr(),
+                b_ptr: db.as_device_ptr(),
+                a_expert_stride: (rp * self.k) as i64,
+                b_expert_stride: (self.n * rp) as i64,
+                ..self.slot
+            };
+            MoeAdapter {
+                a,
+                b,
+                ea: e,
+                eb: e,
+                _bufs: vec![da, db],
+                slot,
+                ..*self
+            }
+        }
+
+        /// fp64 delta of expert `e` for input row `x`.
+        fn delta(&self, e: usize, x: &[u16]) -> Vec<f64> {
+            let rp = pad_rank(self.rank);
+            let (sa, sb) = (
+                if self.ea == 1 { 0 } else { e },
+                if self.eb == 1 { 0 } else { e },
+            );
+            let t: Vec<f64> = (0..self.rank)
+                .map(|j| {
+                    (0..self.k)
+                        .map(|kk| {
+                            bf2f(self.a[(sa * rp + j) * self.k + kk]) as f64 * bf2f(x[kk]) as f64
+                        })
+                        .sum()
+                })
+                .collect();
+            (0..self.n)
+                .map(|nn| {
+                    self.scale as f64
+                        * (0..self.rank)
+                            .map(|j| t[j] * bf2f(self.b[(sb * self.n + nn) * rp + j]) as f64)
+                            .sum::<f64>()
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn lora_moe_grouped_parity() {
+        let Some(_ctx) = gpu() else { return };
+        let f = fixture(8);
+        let mut rng = Rng(0xe7e7);
+        let (e, topk, h, inter) = (64usize, 8usize, 1024usize, 256usize);
+        let tmp = DeviceBuffer::alloc(64 * 8 * LORA_MAX_RANK * 4).unwrap();
+        // gate (off 0) / up (off I) into delta_gu [M * 8, 2 I]; down over per-slot rows into y [M, H]
+        let gate = moe_adapter(&mut rng, e, true, false, 16, h, inter, 0, 2 * inter, 0.5);
+        let up_ = moe_adapter(
+            &mut rng,
+            e,
+            false,
+            true,
+            16,
+            h,
+            inter,
+            inter,
+            2 * inter,
+            0.5,
+        );
+        let down = moe_adapter(&mut rng, e, false, false, 24, inter, h, 0, h, 1.25);
+        let m_max = 8usize;
+        let ids: Vec<i32> = (0..m_max * topk)
+            .map(|i| ((i * 37 + i / 8 * 11) % e) as i32)
+            .collect();
+        let d_ids = up(&ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let xs: Vec<u16> = (0..m_max * h).map(|_| f2bf(rng.f())).collect();
+        let acts: Vec<u16> = (0..m_max * topk * inter).map(|_| f2bf(rng.f())).collect();
+        let (x, act) = (up(&bf_bytes(&xs)), up(&bf_bytes(&acts)));
+        let y0: Vec<u16> = (0..m_max * h).map(|_| f2bf(rng.f())).collect();
+        let slot_buf = |ad: &MoeAdapter| up(moe_slots_as_bytes(std::slice::from_ref(&ad.slot)));
+        let run = |m: usize,
+                   g: &MoeAdapter,
+                   u: &MoeAdapter,
+                   d: &MoeAdapter,
+                   sel: Option<&RowAdapters>,
+                   hooks: [usize; 3]| {
+            let dgu = DeviceBuffer::alloc(m * topk * 2 * inter * 2).unwrap();
+            let y = up(&bf_bytes(&y0[..m * h]));
+            let (sg, su, sd) = (slot_buf(g), slot_buf(u), slot_buf(d));
+            for (ad, slot, hook) in [(g, &sg, hooks[0]), (u, &su, hooks[1])] {
+                let sel = sel.map(|s| RowAdapters { hook, ..*s });
+                f.k.moe_apply(
+                    &f.s,
+                    slot.as_device_ptr(),
+                    sel.as_ref(),
+                    x.as_device_ptr(),
+                    h,
+                    false,
+                    d_ids.as_device_ptr(),
+                    topk,
+                    m,
+                    dgu.as_device_ptr(),
+                    ad.rank.max(32),
+                    inter,
+                    MoeOut::PairWrite,
+                    tmp.as_device_ptr(),
+                )
+                .unwrap();
+            }
+            let sel = sel.map(|s| RowAdapters {
+                hook: hooks[2],
+                ..*s
+            });
+            f.k.moe_apply(
+                &f.s,
+                sd.as_device_ptr(),
+                sel.as_ref(),
+                act.as_device_ptr(),
+                inter,
+                true,
+                d_ids.as_device_ptr(),
+                topk,
+                m,
+                y.as_device_ptr(),
+                d.rank.max(32),
+                h,
+                MoeOut::TopkSumAdd,
+                tmp.as_device_ptr(),
+            )
+            .unwrap();
+            f.s.synchronize().unwrap();
+            (
+                dl(dgu.as_device_ptr(), m * topk * 2 * inter * 2),
+                dl(y.as_device_ptr(), m * h * 2),
+            )
+        };
+        let (g8, y8) = run(8, &gate, &up_, &down, None, [0, 0, 0]);
+        let (g1, y1) = run(1, &gate, &up_, &down, None, [0, 0, 0]);
+        assert_eq!(&g8[..g1.len()], &g1[..], "w13 delta: M=1 != row 0 of M=8");
+        assert_eq!(&y8[..y1.len()], &y1[..], "w2 delta: M=1 != row 0 of M=8");
+        // stride-0 broadcast == replicated slices
+        let (gr, ur) = (gate.replicated(e), up_.replicated(e));
+        let (g8r, y8r) = run(8, &gr, &ur, &down, None, [0, 0, 0]);
+        assert_eq!(
+            g8, g8r,
+            "shared-A / shared-B broadcast != replicated [E, ...]"
+        );
+        assert_eq!(y8, y8r);
+        // fp64 reference
+        let u16s = |v: &[u8]| {
+            v.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect::<Vec<u16>>()
+        };
+        let (gv, yv) = (u16s(&g8), u16s(&y8));
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        for p in 0..m_max * topk {
+            let (tok, ex) = (p / topk, ids[p] as usize);
+            let xr = &xs[tok * h..(tok + 1) * h];
+            for (ad, off) in [(&gate, 0), (&up_, inter)] {
+                for (nn, d) in ad.delta(ex, xr).into_iter().enumerate() {
+                    got.push(bf2f(gv[p * 2 * inter + off + nn]) as f64);
+                    want.push(d);
+                }
+            }
+        }
+        let c13 = cosine(&got, &want);
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        for t in 0..m_max {
+            let mut acc = vec![0f64; h];
+            for k in 0..topk {
+                let p = t * topk + k;
+                for (nn, d) in down
+                    .delta(ids[p] as usize, &acts[p * inter..(p + 1) * inter])
+                    .into_iter()
+                    .enumerate()
+                {
+                    acc[nn] += d;
+                }
+            }
+            for nn in 0..h {
+                got.push(bf2f(yv[t * h + nn]) as f64 - bf2f(y0[t * h + nn]) as f64);
+                want.push(acc[nn]);
+            }
+        }
+        let c2 = cosine(&got, &want);
+        println!("lora MoE w13 delta cos {c13:.8}, w2 top-k sum cos {c2:.8} (fp64 reference)");
+        assert!(c13 >= 0.9999 && c2 >= 0.9999, "{c13} {c2}");
+        // per-row adapters: rows [1, 0, 2, 1] -> table rows 0 = base, 1 = this, 2 = other
+        let gate2 = moe_adapter(&mut rng, e, false, false, 8, h, inter, 0, 2 * inter, 2.0);
+        let up2 = moe_adapter(
+            &mut rng,
+            e,
+            false,
+            false,
+            8,
+            h,
+            inter,
+            inter,
+            2 * inter,
+            2.0,
+        );
+        let down2 = moe_adapter(&mut rng, e, true, true, 32, inter, h, 0, h, 0.5);
+        let inact = |ad: &MoeAdapter| GpuLoraMoeSlot {
+            a_ptr: 0,
+            b_ptr: 0,
+            rank: 0,
+            ..ad.slot
+        };
+        // 3 hooks per table row: [gate, up, down]
+        let table: Vec<GpuLoraMoeSlot> = vec![
+            inact(&gate),
+            inact(&up_),
+            inact(&down),
+            gate.slot,
+            up_.slot,
+            down.slot,
+            gate2.slot,
+            up2.slot,
+            down2.slot,
+        ];
+        let d_table = up(moe_slots_as_bytes(&table));
+        let rows = [1u32, 0, 2, 1];
+        let d_rows = up(&rows
+            .iter()
+            .flat_map(|r| r.to_le_bytes())
+            .collect::<Vec<_>>());
+        let sel = RowAdapters {
+            rows: d_rows.as_device_ptr(),
+            all_slots: d_table.as_device_ptr(),
+            stride: 3,
+            hook: 0,
+        };
+        let (gm, ym) = run(4, &gate, &up_, &down, Some(&sel), [0, 1, 2]);
+        let base_g = moe_adapter(&mut rng, e, false, false, 8, h, inter, 0, 2 * inter, 0.0);
+        let mut base_ad = |o: &MoeAdapter| MoeAdapter {
+            slot: inact(o),
+            ..moe_adapter(&mut rng, 1, true, true, 1, o.k, o.n, 0, 1, 0.0)
+        };
+        let (bg, bu, bd) = (base_ad(&gate), base_ad(&up_), base_ad(&down));
+        let _ = base_g;
+        let row_g = 2 * inter * topk * 2;
+        for (r, &ad) in rows.iter().enumerate() {
+            let solo: [&MoeAdapter; 3] = match ad {
+                0 => [&bg, &bu, &bd],
+                1 => [&gate, &up_, &down],
+                _ => [&gate2, &up2, &down2],
+            };
+            // solo launch of token r alone: shift ids / inputs to row 0
+            let ids_r = up(&ids[r * topk..(r + 1) * topk]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>());
+            let x_r = up(&bf_bytes(&xs[r * h..(r + 1) * h]));
+            let a_r = up(&bf_bytes(&acts[r * topk * inter..(r + 1) * topk * inter]));
+            let dgu = DeviceBuffer::alloc(row_g).unwrap();
+            let y = up(&bf_bytes(&y0[r * h..(r + 1) * h]));
+            for (i, adp) in solo[..2].iter().enumerate() {
+                let sb = slot_buf(adp);
+                let _ = i;
+                f.k.moe_apply(
+                    &f.s,
+                    sb.as_device_ptr(),
+                    None,
+                    x_r.as_device_ptr(),
+                    h,
+                    false,
+                    ids_r.as_device_ptr(),
+                    topk,
+                    1,
+                    dgu.as_device_ptr(),
+                    32,
+                    inter,
+                    MoeOut::PairWrite,
+                    tmp.as_device_ptr(),
+                )
+                .unwrap();
+                f.s.synchronize().unwrap();
+            }
+            let sb = slot_buf(solo[2]);
+            f.k.moe_apply(
+                &f.s,
+                sb.as_device_ptr(),
+                None,
+                a_r.as_device_ptr(),
+                inter,
+                true,
+                ids_r.as_device_ptr(),
+                topk,
+                1,
+                y.as_device_ptr(),
+                32,
+                h,
+                MoeOut::TopkSumAdd,
+                tmp.as_device_ptr(),
+            )
+            .unwrap();
+            f.s.synchronize().unwrap();
+            assert_eq!(
+                &gm[r * row_g..(r + 1) * row_g],
+                &dl(dgu.as_device_ptr(), row_g)[..],
+                "row {r} (adapter {ad}) w13"
+            );
+            assert_eq!(
+                &ym[r * h * 2..(r + 1) * h * 2],
+                &dl(y.as_device_ptr(), h * 2)[..],
+                "row {r} (adapter {ad}) w2"
+            );
+        }
+        println!("lora MoE: M=1 == row 0 of M=8, stride-0 broadcast == replicated, per-row [1, 0, 2, 1] == solo (0 ULP)");
     }
 }

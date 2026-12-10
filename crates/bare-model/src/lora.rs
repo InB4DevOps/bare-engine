@@ -11,13 +11,31 @@
 //! Dynamic mode uploads each adapter's BF16 `A` / `B` slabs and a per-hook
 //! [`GpuLoraLinearSlot`] table; the engine's captured graphs read the device-resident
 //! `d_active_lora` table, and [`LoraBank::select`] only copies another table into it.
+//!
+//! Routed MoE experts ([`LoraMoeHookDesc`]) accept three HF layouts, all canonicalized to
+//! `A [E_a, r_pad, K]` / `B [E_b, N, r_pad]` (`E_a`, `E_b` in `{1, E}`; 1 = one slice
+//! broadcast to every expert through a zero expert stride):
+//! 1. per-expert 2D: `layers.L.mlp.experts.{e}.{gate_proj|up_proj|gate_up_proj|down_proj|w1|w2|w3}`
+//!    (`w1` = gate, `w3` = up, `w2` = down; experts without tensors get zero slices);
+//! 2. 3D: `layers.L.mlp.experts.{gate_up_proj|gate_proj|up_proj|down_proj|w1|w2|w3}` with
+//!    `A [E_a, r, K]`, `B [E_b, N, r]`;
+//! 3. PEFT `ParamWrapper` / Unsloth packed 2D: `experts.{gate_up_proj|down_proj}` or
+//!    `layers.L.mlp.experts{.base_layer}*` with `A [E r, K]` (grouped by expert) and
+//!    `B [N, E r]` (rank-major `j E + e` unless `lora_B_layout` is `expert_major` /
+//!    `grouped_by_expert`: `e r + j`); unnamed entries resolve by `(K, N)`: `(H, 2 I)` =
+//!    gate_up, `(I, H)` = down.
+//!
+//! A fused `gate_up` B is `[gate; up]` along N. Every adapter's slots also live in the
+//! static `all_linear_slots [adapters + 1, hooks]` / `all_moe_slots [adapters + 1, moe_hooks]`
+//! tables (row 0 = base) that per-row multi-adapter batches index by adapter row.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use bare_cuda::lora_kernels::{
-    pad_rank, slots_as_bytes, GpuLoraLinearSlot, LoraKernels, LoraOut, LoraScratch,
+    moe_slots_as_bytes, pad_rank, slots_as_bytes, GpuLoraLinearSlot, GpuLoraMoeSlot, LoraKernels,
+    LoraOut, LoraScratch, MoeOut, RowAdapters,
 };
 use bare_cuda::{CudaError, CudaStream, DeviceBuffer};
 use serde::Deserialize;
@@ -174,6 +192,12 @@ pub struct PeftConfig {
     pub bias: Option<String>,
     #[serde(default)]
     pub lora_bias: bool,
+    /// Column order of packed expert `lora_B` (`rank_major` default, `expert_major` /
+    /// `grouped_by_expert`).
+    #[serde(default, rename = "lora_B_layout")]
+    pub lora_b_layout: Option<String>,
+    #[serde(default)]
+    pub unsloth_fused_expert_lora: Option<serde_json::Value>,
 }
 
 impl PeftConfig {
@@ -203,7 +227,26 @@ impl PeftConfig {
     }
 
     pub fn rank_for(&self, module: &str) -> usize {
-        best_pattern(&self.rank_pattern, module).copied().unwrap_or(self.r)
+        best_pattern(&self.rank_pattern, module)
+            .copied()
+            .unwrap_or(self.r)
+    }
+
+    /// Packed expert `lora_B` columns are expert-major (`e r + j`) instead of PEFT's
+    /// rank-major (`j E + e`).
+    pub fn expert_major_b(&self) -> Result<bool, String> {
+        let nested = self
+            .unsloth_fused_expert_lora
+            .as_ref()
+            .and_then(|v| v.get("lora_B_layout"))
+            .and_then(|v| v.as_str());
+        match self.lora_b_layout.as_deref().or(nested) {
+            None | Some("rank_major") => Ok(false),
+            Some("expert_major" | "grouped_by_expert") => Ok(true),
+            Some(other) => Err(format!(
+                "unsupported lora_B_layout {other:?} (rank_major / expert_major / grouped_by_expert)"
+            )),
+        }
     }
 
     /// `user_scale * alpha / r` (or `/ sqrt(r)` with rsLoRA).
@@ -292,12 +335,8 @@ pub fn normalize_lora_tensor(name: &str) -> Result<(String, LoraPart), String> {
             break;
         }
     }
-    if key.contains(".mlp.experts.") || key.contains(".experts.") {
-        return Err(format!(
-            "routed MoE expert LoRA tensors are not supported in Wave 1 ({name:?})"
-        ));
-    }
-    Ok((key.to_string(), part))
+    // Mixtral-style `block_sparse_moe.experts.{e}.w1` -> `mlp.experts.{e}.w1`
+    Ok((key.replace(".block_sparse_moe.", ".mlp."), part))
 }
 
 // =========================================================================================
@@ -332,10 +371,26 @@ pub struct LoraHookDesc {
     pub merge: Option<LoraMergeTarget>,
 }
 
+/// One routed-expert projection of an engine (`layers.L.mlp.experts.{gate_proj|up_proj|down_proj}`).
+/// Gate / up write the pre-activation delta `delta_gu [pairs, 2 I]` (gate at offset 0, up at
+/// offset `I`); down adds into the per-token or per-pair MoE output.
+#[derive(Clone, Debug)]
+pub struct LoraMoeHookDesc {
+    pub key: String,
+    pub n_experts: usize,
+    pub topk: usize,
+    pub in_features: usize,
+    pub out_rows: usize,
+    pub row_offset: usize,
+    pub ld_out: usize,
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct LoraHookRegistry {
     pub hooks: Vec<LoraHookDesc>,
+    pub moe_hooks: Vec<LoraMoeHookDesc>,
     by_key: HashMap<String, usize>,
+    moe_by_key: HashMap<String, usize>,
     /// Extra launch geometries fed by the same adapter module (e.g. a decode delta scratch
     /// and a prefill activation buffer with different strides).
     twins: HashMap<usize, Vec<usize>>,
@@ -384,6 +439,27 @@ impl LoraHookRegistry {
         self.by_key.get(key).copied()
     }
 
+    /// Registers a routed-expert hook and returns its MoE hook id.
+    pub fn add_moe(&mut self, desc: LoraMoeHookDesc) -> usize {
+        let id = self.moe_hooks.len();
+        self.moe_by_key.insert(desc.key.clone(), id);
+        self.moe_hooks.push(desc);
+        id
+    }
+
+    /// Makes the expert group `alias` (`layers.L.<module>`) resolve to `group`'s expert hooks.
+    pub fn moe_alias(&mut self, alias: &str, group: &str) {
+        for p in ["gate_proj", "up_proj", "down_proj"] {
+            if let Some(&id) = self.moe_by_key.get(&format!("{group}.experts.{p}")) {
+                self.moe_by_key.insert(format!("{alias}.experts.{p}"), id);
+            }
+        }
+    }
+
+    pub fn find_moe(&self, key: &str) -> Option<usize> {
+        self.moe_by_key.get(key).copied()
+    }
+
     pub fn len(&self) -> usize {
         self.hooks.len()
     }
@@ -412,10 +488,28 @@ pub struct ParsedLoraModule {
     pub scale: f32,
 }
 
+/// One routed-expert projection in canonical padded BF16 layout.
+#[derive(Clone, Debug)]
+pub struct ParsedMoeModule {
+    pub key: String,
+    pub hook: usize,
+    pub rank: usize,
+    /// Expert slices of `a` / `b` (1 = shared by every expert).
+    pub ea: usize,
+    pub eb: usize,
+    /// `[ea, r_pad, in_features]`.
+    pub a: Vec<u16>,
+    /// `[eb, out_rows, r_pad]`.
+    pub b: Vec<u16>,
+    pub out_rows: usize,
+    pub scale: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct ParsedLoraAdapter {
     pub info: LoraAdapterInfo,
     pub modules: Vec<ParsedLoraModule>,
+    pub moe: Vec<ParsedMoeModule>,
 }
 
 fn f32_to_bf16_bits(v: f32) -> u16 {
@@ -521,6 +615,22 @@ pub fn parse_lora_adapter(
             LoraPart::BBias => m.bias = Some(bits),
         }
     }
+    let expert_keys: Vec<String> = raw
+        .keys()
+        .filter(|k| split_expert_key(k).is_some())
+        .cloned()
+        .collect();
+    if merge && !expert_keys.is_empty() {
+        return Err(MOE_MERGE_ERR.into());
+    }
+    let expert_raw: Vec<(String, RawModule)> = expert_keys
+        .into_iter()
+        .map(|k| {
+            let m = raw.remove(&k).expect("present");
+            (k, m)
+        })
+        .collect();
+    let moe = parse_expert_modules(expert_raw, registry, &cfg, spec)?;
     // fused shared-expert gate_up_proj -> gate_proj + up_proj (shared A, split B rows)
     let fused: Vec<String> = raw
         .keys()
@@ -637,8 +747,15 @@ pub fn parse_lora_adapter(
             out_rows,
         });
     }
-    if modules.is_empty() {
-        return Err(format!("LoRA adapter {:?} has no lora_A / lora_B tensors", spec.name));
+    if modules.is_empty() && moe.is_empty() {
+        return Err(format!(
+            "LoRA adapter {:?} has no lora_A / lora_B tensors",
+            spec.name
+        ));
+    }
+    for m in &moe {
+        max_rank = max_rank.max(m.rank);
+        gpu_bytes += (m.a.len() + m.b.len()) * 2;
     }
     let info = LoraAdapterInfo {
         name: spec.name.clone(),
@@ -648,11 +765,391 @@ pub fn parse_lora_adapter(
         alpha: cfg.lora_alpha,
         use_rslora: cfg.use_rslora,
         user_scale: spec.scale,
-        num_modules: modules.len(),
+        num_modules: modules.len() + moe.len(),
         gpu_bytes,
         fingerprint: compute_adapter_fingerprint(dir, spec.scale)?,
     };
-    Ok(ParsedLoraAdapter { info, modules })
+    Ok(ParsedLoraAdapter { info, modules, moe })
+}
+
+/// Error of `--lora-merge` on an adapter with routed-expert tensors.
+pub const MOE_MERGE_ERR: &str =
+    "--lora-merge cannot fuse routed 4-bit/MXFP8 MoE expert LoRAs; omit \
+     --lora-merge to run them via the dynamic BF16 side-branch";
+
+/// `layers.L.mlp.experts[.rest]` -> `("layers.L.mlp", "rest")`.
+fn split_expert_key(key: &str) -> Option<(&str, &str)> {
+    for (i, _) in key.match_indices(".experts") {
+        let rest = &key[i + ".experts".len()..];
+        if rest.is_empty() {
+            return Some((&key[..i], ""));
+        }
+        if let Some(r) = rest.strip_prefix('.') {
+            return Some((&key[..i], r));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum ExpertProj {
+    Gate,
+    Up,
+    Down,
+    GateUp,
+}
+
+impl ExpertProj {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "gate_proj" | "w1" => Self::Gate,
+            "up_proj" | "w3" => Self::Up,
+            "down_proj" | "w2" => Self::Down,
+            "gate_up_proj" => Self::GateUp,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Gate => "gate_proj",
+            Self::Up => "up_proj",
+            Self::Down => "down_proj",
+            Self::GateUp => "gate_up_proj",
+        }
+    }
+}
+
+/// Unpadded canonical expert LoRA: `a [ea, rank, k]`, `b [eb, n, rank]`.
+struct ExpertCanon {
+    ea: usize,
+    eb: usize,
+    rank: usize,
+    k: usize,
+    n: usize,
+    a: Vec<u16>,
+    b: Vec<u16>,
+}
+
+/// Geometry of one expert group: `(E, H, I)`.
+fn expert_geometry(
+    registry: &LoraHookRegistry,
+    group: &str,
+    key: &str,
+) -> Result<(usize, usize, usize), String> {
+    let find = |p: &str| {
+        registry
+            .find_moe(&format!("{group}.experts.{p}"))
+            .map(|i| &registry.moe_hooks[i])
+    };
+    match (find("gate_proj"), find("down_proj")) {
+        (Some(g), Some(d)) => Ok((g.n_experts, g.in_features, d.in_features)),
+        _ => Err(format!(
+            "LoRA target module {key:?} (routed experts) is not supported by this model"
+        )),
+    }
+}
+
+/// Expected `(K, N)` of a routed-expert projection.
+fn expert_kn(p: ExpertProj, h: usize, inter: usize) -> (usize, usize) {
+    match p {
+        ExpertProj::Gate | ExpertProj::Up => (h, inter),
+        ExpertProj::GateUp => (h, 2 * inter),
+        ExpertProj::Down => (inter, h),
+    }
+}
+
+/// Transposes each of `e` `[rows, cols]` slices.
+fn transpose_slices(v: &[u16], e: usize, rows: usize, cols: usize) -> Vec<u16> {
+    (0..e)
+        .flat_map(|x| transpose(&v[x * rows * cols..(x + 1) * rows * cols], rows, cols))
+        .collect()
+}
+
+fn parse_expert_modules(
+    raw: Vec<(String, RawModule)>,
+    registry: &LoraHookRegistry,
+    cfg: &PeftConfig,
+    spec: &LoraAdapterSpec,
+) -> Result<Vec<ParsedMoeModule>, String> {
+    use std::collections::BTreeMap;
+    type PerExpert = BTreeMap<usize, ((Vec<usize>, Vec<u16>), (Vec<usize>, Vec<u16>))>;
+    let mut per_expert: BTreeMap<(String, ExpertProj), PerExpert> = BTreeMap::new();
+    let mut canon: BTreeMap<(String, ExpertProj), ExpertCanon> = BTreeMap::new();
+    let put = |canon: &mut BTreeMap<(String, ExpertProj), ExpertCanon>,
+               group: &str,
+               p: ExpertProj,
+               c: ExpertCanon| {
+        if canon.insert((group.to_string(), p), c).is_some() {
+            return Err(format!(
+                "LoRA adapter {:?} has duplicate routed-expert tensors for {group}.experts.{}",
+                spec.name,
+                p.name()
+            ));
+        }
+        Ok(())
+    };
+    let expert_major = cfg.expert_major_b()?;
+    for (key, m) in raw {
+        let (group, rest) = split_expert_key(&key).expect("expert key");
+        if m.bias.is_some() {
+            return Err(format!(
+                "routed-expert LoRA module {key:?} has lora_B.bias (not supported)"
+            ));
+        }
+        let (Some(a), Some(b)) = (m.a, m.b) else {
+            return Err(format!("LoRA module {key:?} is missing lora_A or lora_B"));
+        };
+        let (e_n, h, inter) = expert_geometry(registry, group, &key)?;
+        let segs: Vec<&str> = if rest.is_empty() {
+            Vec::new()
+        } else {
+            rest.split('.').collect()
+        };
+        // (1) per-expert 2D
+        if let Some(Ok(e)) = segs.first().map(|s| s.parse::<usize>()) {
+            let p = (segs.len() == 2)
+                .then(|| ExpertProj::parse(segs[1]))
+                .flatten()
+                .ok_or_else(|| format!("unsupported routed-expert LoRA module {key:?}"))?;
+            if e >= e_n {
+                return Err(format!(
+                    "LoRA module {key:?}: expert {e} out of range (model has {e_n})"
+                ));
+            }
+            per_expert
+                .entry((group.to_string(), p))
+                .or_default()
+                .insert(e, (a, b));
+            continue;
+        }
+        let named = match segs.as_slice() {
+            [n] if *n != "base_layer" => Some(
+                ExpertProj::parse(n)
+                    .ok_or_else(|| format!("unsupported routed-expert LoRA module {key:?}"))?,
+            ),
+            s if s.iter().all(|x| *x == "base_layer") => None,
+            _ => return Err(format!("unsupported routed-expert LoRA module {key:?}")),
+        };
+        let ((ashape, a), (bshape, b)) = (a, b);
+        if ashape.len() == 3 && bshape.len() == 3 {
+            // (2) 3D [E_a, r, K] / [E_b, N, r] (or per-slice transposed [E, K, r] / [E, r, N])
+            let p = named
+                .ok_or_else(|| format!("3D routed-expert LoRA {key:?} needs a projection name"))?;
+            let (k, _) = expert_kn(p, h, inter);
+            let ea = ashape[0];
+            let (rank, a) = if ashape[2] == k {
+                (ashape[1], a)
+            } else if ashape[1] == k {
+                (ashape[2], transpose_slices(&a, ea, ashape[1], ashape[2]))
+            } else {
+                return Err(format!(
+                    "LoRA module {key:?} lora_A shape {ashape:?} does not match in_features {k}"
+                ));
+            };
+            let eb = bshape[0];
+            let (n, b) = if bshape[2] == rank {
+                (bshape[1], b)
+            } else if bshape[1] == rank {
+                (bshape[2], transpose_slices(&b, eb, bshape[1], bshape[2]))
+            } else {
+                return Err(format!(
+                    "LoRA module {key:?} lora_B shape {bshape:?} does not match rank {rank}"
+                ));
+            };
+            put(
+                &mut canon,
+                group,
+                p,
+                ExpertCanon {
+                    ea,
+                    eb,
+                    rank,
+                    k,
+                    n,
+                    a,
+                    b,
+                },
+            )?;
+        } else if ashape.len() == 2 && bshape.len() == 2 {
+            // (3) packed A [E r, K] (grouped by expert), B [N, E r]
+            let (k, n) = (ashape[1], bshape[0]);
+            let p = match named {
+                Some(p) => p,
+                None if (k, n) == (h, 2 * inter) => ExpertProj::GateUp,
+                None if (k, n) == (inter, h) => ExpertProj::Down,
+                None => {
+                    return Err(format!(
+                        "packed routed-expert LoRA {key:?}: (K, N) = ({k}, {n}) is neither gate_up ({h}, {}) nor down ({inter}, {h})",
+                        2 * inter
+                    ))
+                }
+            };
+            let er = ashape[0];
+            if er % e_n != 0 || bshape[1] != er {
+                return Err(format!(
+                    "packed routed-expert LoRA {key:?}: lora_A {ashape:?} / lora_B {bshape:?} are not [E r, K] / [N, E r] with E = {e_n}"
+                ));
+            }
+            let rank = er / e_n;
+            let mut bc = vec![0u16; e_n * n * rank];
+            for nn in 0..n {
+                for e in 0..e_n {
+                    for j in 0..rank {
+                        let src = if expert_major {
+                            nn * er + e * rank + j
+                        } else {
+                            nn * er + j * e_n + e
+                        };
+                        bc[(e * n + nn) * rank + j] = b[src];
+                    }
+                }
+            }
+            put(
+                &mut canon,
+                group,
+                p,
+                ExpertCanon {
+                    ea: e_n,
+                    eb: e_n,
+                    rank,
+                    k,
+                    n,
+                    a,
+                    b: bc,
+                },
+            )?;
+        } else {
+            return Err(format!("routed-expert LoRA {key:?}: lora_A {ashape:?} / lora_B {bshape:?} are neither 2D nor 3D"));
+        }
+    }
+    for ((group, p), experts) in per_expert {
+        let (e_n, _, _) = expert_geometry(registry, &group, &group)?;
+        let (_, ((ash, _), (bsh, _))) = experts.iter().next().expect("non-empty");
+        if ash.len() != 2 || bsh.len() != 2 {
+            return Err(format!(
+                "per-expert LoRA {group}.experts.*.{} must be 2D",
+                p.name()
+            ));
+        }
+        let (rank, k, n) = (ash[0], ash[1], bsh[0]);
+        let mut a = vec![0u16; e_n * rank * k];
+        let mut b = vec![0u16; e_n * n * rank];
+        for (&e, ((ashape, av), (bshape, bv))) in &experts {
+            if ashape[..] != [rank, k] || bshape[..] != [n, rank] {
+                return Err(format!(
+                    "per-expert LoRA {group}.experts.{e}.{}: shapes {ashape:?} / {bshape:?} differ from expert 0's [{rank}, {k}] / [{n}, {rank}]",
+                    p.name()
+                ));
+            }
+            a[e * rank * k..(e + 1) * rank * k].copy_from_slice(av);
+            b[e * n * rank..(e + 1) * n * rank].copy_from_slice(bv);
+        }
+        put(
+            &mut canon,
+            &group,
+            p,
+            ExpertCanon {
+                ea: e_n,
+                eb: e_n,
+                rank,
+                k,
+                n,
+                a,
+                b,
+            },
+        )?;
+    }
+    // fused gate_up: B rows [gate; up], A shared
+    let fused: Vec<(String, ExpertProj)> = canon
+        .keys()
+        .filter(|(_, p)| *p == ExpertProj::GateUp)
+        .cloned()
+        .collect();
+    for key in fused {
+        let c = canon.remove(&key).expect("present");
+        if !c.n.is_multiple_of(2) {
+            return Err(format!(
+                "fused {}.experts.gate_up_proj has odd N = {}",
+                key.0, c.n
+            ));
+        }
+        let half = c.n / 2;
+        for (i, p) in [ExpertProj::Gate, ExpertProj::Up].into_iter().enumerate() {
+            let mut b = Vec::with_capacity(c.eb * half * c.rank);
+            for e in 0..c.eb {
+                let base = (e * c.n + i * half) * c.rank;
+                b.extend_from_slice(&c.b[base..base + half * c.rank]);
+            }
+            put(
+                &mut canon,
+                &key.0,
+                p,
+                ExpertCanon {
+                    a: c.a.clone(),
+                    b,
+                    n: half,
+                    ..c
+                },
+            )?;
+        }
+    }
+    let mut out = Vec::with_capacity(canon.len());
+    for ((group, p), c) in canon {
+        let key = format!("{group}.experts.{}", p.name());
+        let hook = registry.find_moe(&key).ok_or_else(|| {
+            format!("LoRA target module {key:?} (routed experts) is not supported by this model")
+        })?;
+        let d = &registry.moe_hooks[hook];
+        if c.rank == 0 || c.rank > MAX_LORA_RANK {
+            return Err(format!(
+                "LoRA module {key:?} rank {} out of range 1..={MAX_LORA_RANK}",
+                c.rank
+            ));
+        }
+        if c.k != d.in_features {
+            return Err(format!(
+                "LoRA module {key:?} in_features {} != {}",
+                c.k, d.in_features
+            ));
+        }
+        if c.n == 0 || c.n > d.out_rows {
+            return Err(format!(
+                "LoRA module {key:?} has {} output rows (target allows {})",
+                c.n, d.out_rows
+            ));
+        }
+        for (what, ex) in [("lora_A", c.ea), ("lora_B", c.eb)] {
+            if ex != 1 && ex != d.n_experts {
+                return Err(format!(
+                    "LoRA module {key:?} {what} has {ex} expert slices (expected 1 or {})",
+                    d.n_experts
+                ));
+            }
+        }
+        let rp = pad_rank(c.rank);
+        let mut a = vec![0u16; c.ea * rp * c.k];
+        for e in 0..c.ea {
+            let src = &c.a[e * c.rank * c.k..(e + 1) * c.rank * c.k];
+            a[e * rp * c.k..e * rp * c.k + c.rank * c.k].copy_from_slice(src);
+        }
+        let mut b = vec![0u16; c.eb * c.n * rp];
+        for row in 0..c.eb * c.n {
+            b[row * rp..row * rp + c.rank].copy_from_slice(&c.b[row * c.rank..(row + 1) * c.rank]);
+        }
+        out.push(ParsedMoeModule {
+            scale: cfg.scale_for(&key, c.rank, spec.scale),
+            key,
+            hook,
+            rank: c.rank,
+            ea: c.ea,
+            eb: c.eb,
+            a,
+            b,
+            out_rows: c.n,
+        });
+    }
+    Ok(out)
 }
 
 // =========================================================================================
@@ -661,6 +1158,7 @@ pub fn parse_lora_adapter(
 
 struct LoadedAdapter {
     table: Vec<GpuLoraLinearSlot>,
+    moe_table: Vec<GpuLoraMoeSlot>,
     _slab: DeviceBuffer,
 }
 
@@ -680,6 +1178,17 @@ pub struct LoraBank {
     max_rows: usize,
     active_fp: AdapterFingerprint,
     merged: bool,
+    moe_hooks: Vec<LoraMoeHookDesc>,
+    base_moe: Vec<GpuLoraMoeSlot>,
+    /// `[moe_hooks]` active routed-expert slots.
+    active_moe: DeviceBuffer,
+    moe_rmax: Vec<usize>,
+    /// `[max_rows * topk, 128]` f32 shrink scratch of the routed-expert hooks.
+    moe_tmp: DeviceBuffer,
+    moe_rows: usize,
+    /// `[adapters + 1, hooks]` / `[adapters + 1, moe_hooks]` (row 0 = base), static after load.
+    all_linear: DeviceBuffer,
+    all_moe: DeviceBuffer,
 }
 
 fn ce(err: CudaError) -> String {
@@ -702,6 +1211,28 @@ impl LoraBank {
         stream: &CudaStream,
         max_rows: usize,
     ) -> Result<Self, String> {
+        Self::load_impl(registry, specs, merge_static, true, stream, max_rows)
+    }
+
+    /// The bank of an engine whose (shared) weights another engine already merged `specs[0]`
+    /// into with [`Self::load`] `merge_static`: validates the adapter and reports it as the
+    /// merged one, without merging again.
+    pub fn load_premerged(
+        registry: &LoraHookRegistry,
+        specs: &[LoraAdapterSpec],
+        stream: &CudaStream,
+    ) -> Result<Self, String> {
+        Self::load_impl(registry, specs, true, false, stream, 1)
+    }
+
+    fn load_impl(
+        registry: &LoraHookRegistry,
+        specs: &[LoraAdapterSpec],
+        merge_static: bool,
+        apply_merge: bool,
+        stream: &CudaStream,
+        max_rows: usize,
+    ) -> Result<Self, String> {
         if merge_static && specs.len() != 1 {
             return Err(format!(
                 "--lora-merge statically merges exactly one adapter ({} given)",
@@ -720,6 +1251,14 @@ impl LoraBank {
             .iter()
             .map(|h| GpuLoraLinearSlot::inactive(h.in_features, h.row_offset, h.out_rows, h.ld_out))
             .collect();
+        let moe_hooks = registry.moe_hooks.clone();
+        let base_moe: Vec<GpuLoraMoeSlot> = moe_hooks
+            .iter()
+            .map(|h| {
+                GpuLoraMoeSlot::inactive(h.in_features, h.row_offset, h.out_rows, h.ld_out, h.topk)
+            })
+            .collect();
+        let mut moe_rmax = vec![0usize; moe_hooks.len()];
         let parsed: Vec<ParsedLoraAdapter> = specs
             .iter()
             .map(|s| parse_lora_adapter(s, registry, merge_static))
@@ -730,7 +1269,7 @@ impl LoraBank {
         let mut active_fp = BASE_ADAPTER_FP;
         if merge_static {
             let p = &parsed[0];
-            for m in &p.modules {
+            for m in p.modules.iter().filter(|_| apply_merge) {
                 merge_module(&kernels, stream, &hooks[m.hook], m)?;
             }
             stream.synchronize().map_err(ce)?;
@@ -751,6 +1290,14 @@ impl LoraBank {
                     total = align(total + m.bias.as_ref().map_or(0, |v| v.len() * 2));
                     offs.push((a_off, b_off, bias_off));
                 }
+                let mut moe_offs = Vec::with_capacity(p.moe.len());
+                for m in &p.moe {
+                    let a_off = total;
+                    total = align(total + m.a.len() * 2);
+                    let b_off = total;
+                    total = align(total + m.b.len() * 2);
+                    moe_offs.push((a_off, b_off));
+                }
                 let mut host = vec![0u8; total.max(256)];
                 for (m, &(ao, bo, bio)) in p.modules.iter().zip(&offs) {
                     host[ao..ao + m.a.len() * 2].copy_from_slice(u16_bytes(&m.a));
@@ -758,6 +1305,10 @@ impl LoraBank {
                     if let Some(bias) = &m.bias {
                         host[bio..bio + bias.len() * 2].copy_from_slice(u16_bytes(bias));
                     }
+                }
+                for (m, &(ao, bo)) in p.moe.iter().zip(&moe_offs) {
+                    host[ao..ao + m.a.len() * 2].copy_from_slice(u16_bytes(&m.a));
+                    host[bo..bo + m.b.len() * 2].copy_from_slice(u16_bytes(&m.b));
                 }
                 let mut slab = DeviceBuffer::alloc(host.len()).map_err(ce)?;
                 slab.copy_from_host(&host, stream).map_err(ce)?;
@@ -781,7 +1332,39 @@ impl LoraBank {
                         hook_rmax[hid] = hook_rmax[hid].max(m.rank);
                     }
                 }
-                adapters.push(LoadedAdapter { table, _slab: slab });
+                let mut moe_table = base_moe.clone();
+                for (m, &(ao, bo)) in p.moe.iter().zip(&moe_offs) {
+                    let h = &moe_hooks[m.hook];
+                    let rp = pad_rank(m.rank);
+                    moe_table[m.hook] = GpuLoraMoeSlot {
+                        a_ptr: base + ao as u64,
+                        b_ptr: base + bo as u64,
+                        a_expert_stride: if m.ea == 1 {
+                            0
+                        } else {
+                            (rp * h.in_features) as i64
+                        },
+                        b_expert_stride: if m.eb == 1 {
+                            0
+                        } else {
+                            (m.out_rows * rp) as i64
+                        },
+                        rank: m.rank as i32,
+                        in_features: h.in_features as i32,
+                        row_offset: h.row_offset as i32,
+                        out_rows: m.out_rows as i32,
+                        ld_out: h.ld_out as i32,
+                        topk: h.topk as i32,
+                        scale: m.scale,
+                        _pad: 0,
+                    };
+                    moe_rmax[m.hook] = moe_rmax[m.hook].max(m.rank);
+                }
+                adapters.push(LoadedAdapter {
+                    table,
+                    moe_table,
+                    _slab: slab,
+                });
                 infos.push(p.info.clone());
             }
         }
@@ -793,6 +1376,30 @@ impl LoraBank {
         let tmp_f32 = DeviceBuffer::alloc(LoraScratch::f32_bytes()).map_err(ce)?;
         let rows = if any { max_rows } else { 1 };
         let tmp_bf16 = DeviceBuffer::alloc(LoraScratch::bf16_bytes(rows)).map_err(ce)?;
+        let upload = |bytes: &[u8]| -> Result<DeviceBuffer, String> {
+            let mut d = DeviceBuffer::alloc(bytes.len().max(64)).map_err(ce)?;
+            if !bytes.is_empty() {
+                d.copy_from_host(bytes, stream).map_err(ce)?;
+            }
+            Ok(d)
+        };
+        let mut all_lin = base_table.clone();
+        let mut all_moe = base_moe.clone();
+        for a in &adapters {
+            all_lin.extend_from_slice(&a.table);
+            all_moe.extend_from_slice(&a.moe_table);
+        }
+        let all_linear = upload(slots_as_bytes(&all_lin))?;
+        let all_moe = upload(moe_slots_as_bytes(&all_moe))?;
+        let active_moe = upload(moe_slots_as_bytes(&base_moe))?;
+        let moe_rows = if moe_rmax.iter().any(|&r| r > 0) {
+            max_rows
+        } else {
+            0
+        };
+        let topk_max = moe_hooks.iter().map(|h| h.topk).max().unwrap_or(0);
+        let moe_tmp =
+            DeviceBuffer::alloc((moe_rows * topk_max * MAX_LORA_RANK * 4).max(64)).map_err(ce)?;
         stream.synchronize().map_err(ce)?;
         Ok(Self {
             kernels,
@@ -807,7 +1414,152 @@ impl LoraBank {
             max_rows: rows,
             active_fp,
             merged: merge_static,
+            moe_hooks,
+            base_moe,
+            active_moe,
+            moe_rmax,
+            moe_tmp,
+            moe_rows,
+            all_linear,
+            all_moe,
         })
+    }
+
+    /// `[adapters + 1, num_linear_hooks]` slot table (row 0 = base, row `i + 1` = adapter `i`).
+    pub fn all_linear_slots_ptr(&self) -> u64 {
+        self.all_linear.as_device_ptr()
+    }
+
+    pub fn num_linear_hooks(&self) -> usize {
+        self.hooks.len()
+    }
+
+    /// `[adapters + 1, num_moe_hooks]` routed-expert slot table (row 0 = base).
+    pub fn all_moe_slots_ptr(&self) -> u64 {
+        self.all_moe.as_device_ptr()
+    }
+
+    pub fn num_moe_hooks(&self) -> usize {
+        self.moe_hooks.len()
+    }
+
+    /// Whether any loaded adapter adapts routed-expert hook `hook`.
+    pub fn moe_hooked(&self, hook: usize) -> bool {
+        self.moe_rmax.get(hook).is_some_and(|&r| r > 0)
+    }
+
+    pub fn any_moe_hooked(&self) -> bool {
+        self.moe_rmax.iter().any(|&r| r > 0)
+    }
+
+    /// Device address of routed-expert hook `hook`'s active slot.
+    pub fn moe_slot_ptr(&self, hook: usize) -> u64 {
+        self.active_moe.as_device_ptr() + (hook * std::mem::size_of::<GpuLoraMoeSlot>()) as u64
+    }
+
+    /// [`Self::apply`] with per-row adapters: `rows` is a device `[m] u32` adapter-row array
+    /// (0 = base, `i + 1` = adapter `i`); `rows == 0` uses the active slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_rows(
+        &self,
+        stream: &CudaStream,
+        hook: usize,
+        rows: u64,
+        x: u64,
+        ldx: usize,
+        y: u64,
+        m: usize,
+        out: LoraOut,
+    ) -> Result<(), String> {
+        if rows == 0 {
+            return self.apply(stream, hook, x, ldx, y, m, out).map_err(ce);
+        }
+        if !self.is_hooked(hook) {
+            return Ok(());
+        }
+        let h = &self.hooks[hook];
+        let sc = self.scratch();
+        let elem = if matches!(out, LoraOut::F32Add) { 4 } else { 2 };
+        let mut r0 = 0usize;
+        while r0 < m {
+            let c = (m - r0).min(8);
+            let sel = RowAdapters {
+                rows: rows + (r0 * 4) as u64,
+                all_slots: self.all_linear.as_device_ptr(),
+                stride: self.hooks.len(),
+                hook,
+            };
+            self.kernels
+                .apply_rows(
+                    stream,
+                    &sel,
+                    x + (r0 * ldx * 2) as u64,
+                    ldx,
+                    y + (r0 * h.ld_out * elem) as u64,
+                    c,
+                    self.hook_rmax[hook],
+                    h.out_rows,
+                    out,
+                    &sc,
+                )
+                .map_err(ce)?;
+            r0 += c;
+        }
+        Ok(())
+    }
+
+    /// Routed-expert LoRA of `hook` over the `n_tok * topk` slots of `topk_ids` (see
+    /// [`LoraKernels::moe_apply`]); `rows` (device `[n_tok] u32`, 0 = active slot) selects
+    /// per-token adapters. `PairWrite` always launches (it zero-fills inactive rows); other
+    /// modes launch only when an adapter adapts `hook`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_moe(
+        &self,
+        stream: &CudaStream,
+        hook: usize,
+        rows: u64,
+        x: u64,
+        ldx: usize,
+        x_per_pair: bool,
+        topk_ids: u64,
+        n_tok: usize,
+        y: u64,
+        out: MoeOut,
+    ) -> Result<(), String> {
+        if n_tok == 0 || (out != MoeOut::PairWrite && !self.moe_hooked(hook)) {
+            return Ok(());
+        }
+        if n_tok > self.moe_rows {
+            return Err(format!(
+                "MoE LoRA launch of {n_tok} tokens exceeds the bank's {} rows",
+                self.moe_rows
+            ));
+        }
+        let h = &self.moe_hooks[hook];
+        let sel = (rows != 0).then(|| RowAdapters {
+            rows,
+            all_slots: self.all_moe.as_device_ptr(),
+            stride: self.moe_hooks.len(),
+            hook,
+        });
+        self.kernels
+            .moe_apply(
+                stream,
+                self.moe_slot_ptr(hook),
+                sel.as_ref(),
+                x,
+                ldx,
+                x_per_pair,
+                topk_ids,
+                h.topk,
+                n_tok,
+                y,
+                self.moe_rmax[hook],
+                h.out_rows,
+                out,
+                self.moe_tmp.as_device_ptr(),
+            )
+            .map_err(ce)
     }
 
     pub fn kernels(&self) -> &LoraKernels {
@@ -891,19 +1643,25 @@ impl LoraBank {
                 Some(n) => Err(format!("model_not_found: LoRA adapter {n:?} is not loaded")),
             };
         }
-        let (table, fp) = match name {
-            None => (&self.base_table, BASE_ADAPTER_FP),
+        let (table, moe_table, fp) = match name {
+            None => (&self.base_table, &self.base_moe, BASE_ADAPTER_FP),
             Some(n) => {
                 let Some(i) = self.infos.iter().position(|a| a.name == n) else {
                     return Err(format!("model_not_found: LoRA adapter {n:?} is not loaded"));
                 };
-                (&self.adapters[i].table, self.infos[i].fingerprint)
+                let a = &self.adapters[i];
+                (&a.table, &a.moe_table, self.infos[i].fingerprint)
             }
         };
         if fp != self.active_fp {
             self.active
                 .copy_from_host(slots_as_bytes(table), stream)
                 .map_err(ce)?;
+            if !moe_table.is_empty() {
+                self.active_moe
+                    .copy_from_host(moe_slots_as_bytes(moe_table), stream)
+                    .map_err(ce)?;
+            }
             self.active_fp = fp;
         }
         Ok(fp)
@@ -1033,11 +1791,17 @@ mod tests {
         for (name, key, part) in cases {
             assert_eq!(normalize_lora_tensor(name).unwrap(), (key.to_string(), part), "{name}");
         }
-        let e = normalize_lora_tensor("base_model.model.model.layers.1.mlp.experts.3.up_proj.lora_A.weight")
-            .unwrap_err();
-        assert!(e.contains("routed MoE expert LoRA tensors are not supported in Wave 1"), "{e}");
-        let e = normalize_lora_tensor("base_model.model.model.layers.1.self_attn.q_proj.lora_magnitude_vector")
-            .unwrap_err();
+        assert_eq!(
+            normalize_lora_tensor(
+                "base_model.model.model.layers.1.block_sparse_moe.experts.3.w1.lora_A.weight"
+            )
+            .unwrap(),
+            ("layers.1.mlp.experts.3.w1".to_string(), LoraPart::A)
+        );
+        let e = normalize_lora_tensor(
+            "base_model.model.model.layers.1.self_attn.q_proj.lora_magnitude_vector",
+        )
+        .unwrap_err();
         assert!(e.contains("DoRA"), "{e}");
     }
 
@@ -1058,5 +1822,278 @@ mod tests {
         assert_eq!(f16_to_f32(0xC000), -2.0);
         assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24));
         assert_eq!(f32_to_bf16_bits(1.0), 0x3F80);
+    }
+
+    /// Rounds through BF16 so the file values are exact after the loader's conversion.
+    fn bfv(seed: u64, n: usize) -> Vec<f32> {
+        test_util::values(seed, n, 0.5)
+            .into_iter()
+            .map(|v| f32::from_bits((f32_to_bf16_bits(v) as u32) << 16))
+            .collect()
+    }
+
+    fn bf(b: u16) -> f64 {
+        f32::from_bits((b as u32) << 16) as f64
+    }
+
+    const E: usize = 4;
+    const H: usize = 16;
+    const I: usize = 8;
+    const R: usize = 4;
+
+    fn moe_registry() -> LoraHookRegistry {
+        let mut reg = LoraHookRegistry::new();
+        for (p, k, n, off, ld) in [
+            ("gate_proj", H, I, 0, 2 * I),
+            ("up_proj", H, I, I, 2 * I),
+            ("down_proj", I, H, 0, H),
+        ] {
+            reg.add_moe(LoraMoeHookDesc {
+                key: format!("layers.0.mlp.experts.{p}"),
+                n_experts: E,
+                topk: 2,
+                in_features: k,
+                out_rows: n,
+                row_offset: off,
+                ld_out: ld,
+            });
+        }
+        reg
+    }
+
+    /// Unscaled `B_e A_e` `[N, K]` of a parsed module.
+    fn moe_delta(m: &ParsedMoeModule, e: usize, k: usize) -> Vec<f64> {
+        let rp = pad_rank(m.rank);
+        let (sa, sb) = (if m.ea == 1 { 0 } else { e }, if m.eb == 1 { 0 } else { e });
+        let mut d = vec![0f64; m.out_rows * k];
+        for n in 0..m.out_rows {
+            for kk in 0..k {
+                d[n * k + kk] = (0..rp)
+                    .map(|j| {
+                        bf(m.b[(sb * m.out_rows + n) * rp + j]) * bf(m.a[(sa * rp + j) * k + kk])
+                    })
+                    .sum();
+            }
+        }
+        d
+    }
+
+    /// Reference `B[e] A[e]` from per-expert f32 (BF16-exact) `a [r, k]`, `b [n, r]`.
+    fn ref_delta(a: &[f32], b: &[f32], r: usize, k: usize, n: usize) -> Vec<f64> {
+        let mut d = vec![0f64; n * k];
+        for nn in 0..n {
+            for kk in 0..k {
+                d[nn * k + kk] = (0..pad_rank(r))
+                    .map(|j| {
+                        if j < r {
+                            b[nn * r + j] as f64 * a[j * k + kk] as f64
+                        } else {
+                            0.0
+                        }
+                    })
+                    .sum();
+            }
+        }
+        d
+    }
+
+    fn parse_dir(
+        name: &str,
+        cfg: &str,
+        tensors: &[(String, Vec<usize>, Vec<f32>)],
+        merge: bool,
+    ) -> Result<ParsedLoraAdapter, String> {
+        let dir = std::env::temp_dir().join(format!("bare_moe_lora_{}_{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        test_util::write_adapter(&dir, cfg, tensors);
+        let spec = LoraAdapterSpec {
+            name: name.into(),
+            dir: dir.clone(),
+            scale: 1.0,
+        };
+        let r = parse_lora_adapter(&spec, &moe_registry(), merge);
+        let _ = std::fs::remove_dir_all(&dir);
+        r
+    }
+
+    const CFG: &str = r#"{"peft_type":"LORA","r":4,"lora_alpha":8}"#;
+    const PRE: &str = "base_model.model.model.layers.0.mlp.experts";
+
+    /// Per-expert reference: fused gate_up `A [E][r, H]`, `B [E][2 I, r]`; down `A [E][r, I]`, `B [E][H, r]`.
+    struct Ref {
+        agu: Vec<Vec<f32>>,
+        bgu: Vec<Vec<f32>>,
+        ad: Vec<Vec<f32>>,
+        bd: Vec<Vec<f32>>,
+    }
+
+    fn reference() -> Ref {
+        Ref {
+            agu: (0..E).map(|e| bfv(10 + e as u64, R * H)).collect(),
+            bgu: (0..E).map(|e| bfv(20 + e as u64, 2 * I * R)).collect(),
+            ad: (0..E).map(|e| bfv(30 + e as u64, R * I)).collect(),
+            bd: (0..E).map(|e| bfv(40 + e as u64, H * R)).collect(),
+        }
+    }
+
+    /// Checks gate / up / down of `p` against `rf` for experts in `present` (others zero).
+    fn check(p: &ParsedLoraAdapter, rf: &Ref, present: &[usize], shared_down_a: bool) {
+        assert_eq!(
+            p.moe.len(),
+            3,
+            "{:?}",
+            p.moe.iter().map(|m| &m.key).collect::<Vec<_>>()
+        );
+        let get = |k: &str| {
+            p.moe
+                .iter()
+                .find(|m| m.key == format!("layers.0.mlp.experts.{k}"))
+                .unwrap()
+        };
+        let (g, u, d) = (get("gate_proj"), get("up_proj"), get("down_proj"));
+        assert_eq!((g.hook, u.hook, d.hook), (0, 1, 2));
+        assert!((g.scale - 2.0).abs() < 1e-6);
+        for e in 0..E {
+            let on = present.contains(&e);
+            let gu = ref_delta(&rf.agu[e], &rf.bgu[e], R, H, 2 * I);
+            let want_g: Vec<f64> = if on {
+                gu[..I * H].to_vec()
+            } else {
+                vec![0.0; I * H]
+            };
+            let want_u: Vec<f64> = if on {
+                gu[I * H..].to_vec()
+            } else {
+                vec![0.0; I * H]
+            };
+            let ad = if shared_down_a { &rf.ad[0] } else { &rf.ad[e] };
+            let want_d = if on {
+                ref_delta(ad, &rf.bd[e], R, I, H)
+            } else {
+                vec![0.0; H * I]
+            };
+            assert_eq!(moe_delta(g, e, H), want_g, "gate expert {e}");
+            assert_eq!(moe_delta(u, e, H), want_u, "up expert {e}");
+            assert_eq!(moe_delta(d, e, I), want_d, "down expert {e}");
+        }
+    }
+
+    #[test]
+    fn moe_expert_formats_per_expert_3d_and_packed() {
+        let rf = reference();
+        // (1) per-expert 2D (w1 / w3 / w2 names, expert 2 missing -> zero slice)
+        let mut t = Vec::new();
+        for e in [0usize, 1, 3] {
+            let (g_b, u_b) = rf.bgu[e].split_at(I * R);
+            for (nm, a, b, n, k) in [
+                ("w1", &rf.agu[e], g_b.to_vec(), I, H),
+                ("w3", &rf.agu[e], u_b.to_vec(), I, H),
+                ("w2", &rf.ad[e], rf.bd[e].clone(), H, I),
+            ] {
+                t.push((
+                    format!("{PRE}.{e}.{nm}.lora_A.weight"),
+                    vec![R, k],
+                    a.clone(),
+                ));
+                t.push((format!("{PRE}.{e}.{nm}.lora_B.weight"), vec![n, R], b));
+            }
+        }
+        let p = parse_dir("per_expert", CFG, &t, false).unwrap();
+        check(&p, &rf, &[0, 1, 3], false);
+        assert!(p.moe.iter().all(|m| m.ea == E && m.eb == E));
+        // (2) 3D fused gate_up [E, r, H] / [E, 2 I, r]; down with a shared A [1, r, I]
+        let t = vec![
+            (
+                format!("{PRE}.gate_up_proj.lora_A.weight"),
+                vec![E, R, H],
+                rf.agu.concat(),
+            ),
+            (
+                format!("{PRE}.gate_up_proj.lora_B.weight"),
+                vec![E, 2 * I, R],
+                rf.bgu.concat(),
+            ),
+            (
+                format!("{PRE}.down_proj.lora_A.weight"),
+                vec![1, R, I],
+                rf.ad[0].clone(),
+            ),
+            (
+                format!("{PRE}.down_proj.lora_B.weight"),
+                vec![E, H, R],
+                rf.bd.concat(),
+            ),
+        ];
+        let p = parse_dir("three_d", CFG, &t, false).unwrap();
+        check(&p, &rf, &[0, 1, 2, 3], true);
+        let d = p.moe.iter().find(|m| m.key.ends_with("down_proj")).unwrap();
+        assert_eq!(
+            (d.ea, d.eb),
+            (1, E),
+            "shared A uploads one slice (expert stride 0)"
+        );
+        // (3) packed ParamWrapper (unnamed, resolved by shape), rank-major and expert-major B
+        for (cfg, expert_major) in [
+            (CFG.to_string(), false),
+            (r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"unsloth_fused_expert_lora":{"lora_B_layout":"grouped_by_expert"}}"#.to_string(), true),
+            (r#"{"peft_type":"LORA","r":4,"lora_alpha":8,"lora_B_layout":"expert_major"}"#.to_string(), true),
+        ] {
+            let pack_b = |b: &[Vec<f32>], n: usize| {
+                let mut out = vec![0f32; n * E * R];
+                for (e, be) in b.iter().enumerate() {
+                    for nn in 0..n {
+                        for j in 0..R {
+                            let col = if expert_major { e * R + j } else { j * E + e };
+                            out[nn * E * R + col] = be[nn * R + j];
+                        }
+                    }
+                }
+                out
+            };
+            let t = vec![
+                (format!("{PRE}.lora_A.weight"), vec![E * R, H], rf.agu.concat()),
+                (format!("{PRE}.lora_B.weight"), vec![2 * I, E * R], pack_b(&rf.bgu, 2 * I)),
+                (format!("{PRE}.base_layer.lora_A.weight"), vec![E * R, I], rf.ad.concat()),
+                (format!("{PRE}.base_layer.lora_B.weight"), vec![H, E * R], pack_b(&rf.bd, H)),
+            ];
+            let p = parse_dir(if expert_major { "packed_em" } else { "packed_rm" }, &cfg, &t, false).unwrap();
+            check(&p, &rf, &[0, 1, 2, 3], false);
+            // named Unsloth keys
+            let t: Vec<_> = t
+                .into_iter()
+                .map(|(n, s, v)| (n.replace("experts.base_layer.", "experts.down_proj.").replace("experts.lora_", "experts.gate_up_proj.lora_"), s, v))
+                .collect();
+            let p = parse_dir(if expert_major { "named_em" } else { "named_rm" }, &cfg, &t, false).unwrap();
+            check(&p, &rf, &[0, 1, 2, 3], false);
+        }
+        // merge mode refuses routed-expert LoRA
+        let e = parse_dir("merge", CFG, &t_small(&rf), true).unwrap_err();
+        assert_eq!(e, MOE_MERGE_ERR);
+        assert!(e.starts_with(
+            "--lora-merge cannot fuse routed 4-bit/MXFP8 MoE expert LoRAs; omit --lora-merge"
+        ));
+        // unregistered expert group
+        let bad: Vec<_> = t_small(&rf)
+            .into_iter()
+            .map(|(n, s, v)| (n.replace("layers.0.", "layers.5."), s, v))
+            .collect();
+        assert!(parse_dir("unreg", CFG, &bad, false)
+            .unwrap_err()
+            .contains("not supported by this model"));
+    }
+
+    fn t_small(rf: &Ref) -> Vec<(String, Vec<usize>, Vec<f32>)> {
+        vec![
+            (
+                format!("{PRE}.0.w2.lora_A.weight"),
+                vec![R, I],
+                rf.ad[0].clone(),
+            ),
+            (
+                format!("{PRE}.0.w2.lora_B.weight"),
+                vec![H, R],
+                rf.bd[0].clone(),
+            ),
+        ]
     }
 }

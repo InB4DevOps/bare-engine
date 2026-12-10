@@ -1693,9 +1693,12 @@ __device__ __forceinline__ void w4a16_dot_k512(const uint8_t* const (&wrow)[NW],
 
 // h[p, j] = bf16(bf16(silu(bf16(x . Wg_j))) * bf16(x . Wu_j)). grid (I / 32, max_active),
 // block 256 (warp w: columns 4 w .. 4 w + 3 of the CTA's 32). smem: x rows [8][H] bf16.
+// delta_gu (optional): routed-expert LoRA pre-activation deltas [pairs, 2 I] (gate | up),
+// added as g = bf16(bf16(x . Wg) + d) before the SiLU.
 extern "C" __global__ void __launch_bounds__(256) qwen4_moe_w13_w4a16(
     const bf16* __restrict__ x, int topk, const int* __restrict__ expert_start, const int* __restrict__ pair_list,
-    const int* __restrict__ active, const int* __restrict__ n_active, MoeW13 w, bf16* __restrict__ h, int H, int I) {
+    const int* __restrict__ active, const int* __restrict__ n_active, MoeW13 w, bf16* __restrict__ h, int H, int I,
+    const bf16* __restrict__ delta_gu) {
     extern __shared__ __align__(16) unsigned char smem[];
     bf16* xs = reinterpret_cast<bf16*>(smem);
     if ((int)blockIdx.y >= *n_active) return;
@@ -1725,8 +1728,14 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_moe_w13_w4a16(
                            H, au);
             if (lane == 0) {
                 for (int rr = 0; rr < nr; ++rr) {
-                    const float hv = rbf(rbf(silu_f(rbf(ag[rr]))) * rbf(au[rr]));
-                    h[(long long)pair_list[q0 + rr] * I + jcol] = f2bf(hv);
+                    const int pair = pair_list[q0 + rr];
+                    float g = rbf(ag[rr]), u = rbf(au[rr]);
+                    if (delta_gu) {
+                        const bf16* d = delta_gu + (long long)pair * 2 * I;
+                        g = rbf(g + bf(d[jcol]));
+                        u = rbf(u + bf(d[I + jcol]));
+                    }
+                    h[(long long)pair * I + jcol] = f2bf(rbf(silu_f(g)) * u);
                 }
             }
         }
@@ -1829,7 +1838,8 @@ __device__ __forceinline__ void quant_group16(const bf16* src, float s, uint8_t*
 
 #define W4_ROWS 8  // activation rows per MMA pass (MMA rows 8..15 are zero)
 #define W4_BS (256 + 16)  // staged weight row: 8 K-chunks of 32 B + pad
-// h = W4A4 gate / up GEMM + silu-mul, emitted already quantized for the down projection:
+// h = W4A4 gate / up GEMM + silu-mul (optional pre-SiLU LoRA delta_gu [pairs, 2 I]; optional
+// BF16 copy h_out [pairs, I] for the routed-expert LoRA down), emitted already quantized for the down projection:
 // hq row p (stride 2 I bytes) = e2m1 packed [I / 2] then ue4m3 group scales [I / 16]
 // (w2 input scale w2_in[e]). grid (I / 32, max_active), block 128 (warp w: gate columns
 // 8 w .. 8 w + 7 and the matching up columns of the CTA's 32).
@@ -1838,7 +1848,7 @@ __device__ __forceinline__ void quant_group16(const bf16* src, float s, uint8_t*
 extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w13_w4a4(
     const bf16* __restrict__ x, int topk, const int* __restrict__ expert_start, const int* __restrict__ pair_list,
     const int* __restrict__ active, const int* __restrict__ n_active, MoeW13 w, const float* __restrict__ w2_in,
-    uint8_t* __restrict__ hq, int H, int I) {
+    uint8_t* __restrict__ hq, int H, int I, const bf16* __restrict__ delta_gu, bf16* __restrict__ h_out) {
     __shared__ __align__(16) uint8_t Aq[2][W4_ROWS * W13_AS];
     __shared__ __align__(16) bf16 Hs[W4_ROWS][32 + 8];
     __shared__ __align__(16) uint8_t As[2][W4_ROWS * 128];
@@ -1934,8 +1944,15 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w13_w4a4(
             const int rr = gid;
             const int col = jcol + 2 * tq + (q & 1);
             if (q < 2) {
-                const float hv = rbf(rbf(silu_f(rbf(cg[q] * fg))) * rbf(cu[q] * fu));
-                Hs[rr][col - blockIdx.x * 32] = f2bf(hv);
+                float g = rbf(cg[q] * fg), u = rbf(cu[q] * fu);
+                if (delta_gu && rr < nr) {  // LoRA pre-activation deltas [pairs, 2 I]
+                    const bf16* d = delta_gu + (long long)prow[rr] * 2 * I;
+                    g = rbf(g + bf(d[col]));
+                    u = rbf(u + bf(d[I + col]));
+                }
+                const bf16 hb = f2bf(rbf(silu_f(g)) * u);
+                Hs[rr][col - blockIdx.x * 32] = hb;
+                if (h_out && rr < nr) h_out[(long long)prow[rr] * I + col] = hb;  // BF16 h for the LoRA down
             }
         }
         // fused down-projection activation quantization: the CTA's 32 h columns are two

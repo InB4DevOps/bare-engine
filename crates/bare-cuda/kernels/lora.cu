@@ -372,3 +372,199 @@ extern "C" __global__ void __launch_bounds__(256) lora_merge_fp8_rowwise(uint8_t
     }
     if (threadIdx.x == 0) wscale[row] = amax > 0.0f ? amax / 448.0f : 1.0f;
 }
+
+// =======================================================================================
+// Per-row adapter indirection (multi-lane batches, M <= 8)
+// =======================================================================================
+// Row m resolves its descriptor as all_slots[row_adapters[m] * hook_stride + hook_id]
+// (row 0 of the table = base, rank 0). Each row runs exactly the per-row arithmetic of the
+// single-slot kernels above, so a row is bit-identical to the same adapter launched alone.
+
+__device__ __forceinline__ const GpuLoraLinearSlot* lora_row_slot(const GpuLoraLinearSlot* __restrict__ all,
+                                                                   const uint32_t* __restrict__ rows, int stride,
+                                                                   int hook, int r) {
+    return all + (long long)rows[r] * stride + hook;
+}
+
+// One row of lora_shrink_gemv_f32 (same lane order and xor tree).
+__device__ __forceinline__ float lora_row_dot(const bf16* __restrict__ arow, const bf16* __restrict__ xrow, int K,
+                                              bool vec, int lane) {
+    float acc = 0.0f;
+    int k_tail = 0;
+    if (vec) {
+        for (int k0 = lane * 8; k0 < K; k0 += 256) {
+            float w[8], xv[8];
+            unpack8(__ldg(reinterpret_cast<const uint4*>(arow + k0)), w);
+            unpack8(*reinterpret_cast<const uint4*>(xrow + k0), xv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc = fmaf(w[i], xv[i], acc);
+        }
+        k_tail = K;
+    }
+    for (int k = k_tail + lane; k < K; k += 32) acc = fmaf(bf(arow[k]), bf(xrow[k]), acc);
+    return warp_sum(acc);
+}
+
+// grid (ceil(r_max / 8), M), block 256: warp w of block (x, m) owns rank row 8 x + w of row m.
+extern "C" __global__ void __launch_bounds__(256) lora_shrink_gemv_rows_f32(
+    const GpuLoraLinearSlot* __restrict__ all, const uint32_t* __restrict__ rows, int stride, int hook,
+    const bf16* __restrict__ x, long long ldx, float* __restrict__ tmp, int M) {
+    const int r = blockIdx.y;
+    if (r >= M || r >= LORA_MAX_M) return;
+    const GpuLoraLinearSlot* s = lora_row_slot(all, rows, stride, hook, r);
+    const int rank = s->rank;
+    const int lane = threadIdx.x & 31, j = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (rank <= 0 || j >= rank) return;
+    const int K = s->in_features;
+    const bool vec = (K & 7) == 0 && (ldx & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0;
+    const float acc = lora_row_dot(s->a + (long long)j * K, x + r * ldx, K, vec, lane);
+    if (lane == 0) tmp[r * LORA_MAX_RANK + j] = acc;
+}
+
+// grid (ceil(n_max / 256), M), block 256: one row per block.y, thread per output column.
+extern "C" __global__ void __launch_bounds__(256) lora_expand_gemv_rows(
+    const GpuLoraLinearSlot* __restrict__ all, const uint32_t* __restrict__ rows, int stride, int hook,
+    const float* __restrict__ tmp, void* __restrict__ y, int M, int mode) {
+    __shared__ float ts[LORA_MAX_RANK];
+    const int r = blockIdx.y;
+    if (r >= M || r >= LORA_MAX_M) return;
+    const GpuLoraLinearSlot* s = lora_row_slot(all, rows, stride, hook, r);
+    const int rank = s->rank;
+    const int n = blockIdx.x * 256 + threadIdx.x;
+    if (rank <= 0) {
+        if (mode == LORA_OUT_BF16_WRITE && n < s->out_rows)
+            reinterpret_cast<bf16*>(y)[(long long)r * s->ld_out + s->row_offset + n] = f2bf(0.0f);
+        return;
+    }
+    const int rp = rpad(rank);
+    for (int j = threadIdx.x; j < rp; j += 256) ts[j] = j < rank ? tmp[r * LORA_MAX_RANK + j] : 0.0f;
+    __syncthreads();
+    if (n >= s->out_rows) return;
+    const bf16* brow = s->b + (long long)n * rp;
+    float acc = 0.0f;
+    for (int j0 = 0; j0 < rank; j0 += 8) {
+        float w[8];
+        unpack8(__ldg(reinterpret_cast<const uint4*>(brow + j0)), w);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc = fmaf(ts[j0 + i], w[i], acc);
+    }
+    const float bias = s->bias ? bf(s->bias[n]) : 0.0f;
+    store_out(y, mode, (long long)r * s->ld_out + s->row_offset + n, acc + bias, s->scale);
+}
+
+// =======================================================================================
+// Routed MoE expert LoRA (grouped by (token, k) slot, reusing the router's topk_ids)
+// =======================================================================================
+//   shrink: tmp[p, j]  = x_row(p) . A_{e(p)}[j]                       (fp32)
+//   expand: pair modes  y[p * ld + off + n] (+)= scale sum_j tmp[p, j] B_{e(p)}[n, j]
+//           topk-sum    y[t * ld + off + n]  = bf16(y + scale sum_{k = 0..topk-1} (...))
+// p = t * topk + k is the flat (token, k) slot and e(p) = topk_ids[p]. The input row is the
+// token (`x_per_pair == 0`, gate / up) or the slot itself (`x_per_pair == 1`, down over the
+// per-slot activations). A / B carry one expert slice per expert, or a single broadcast
+// slice when the expert stride is 0. Every slot is computed alone in a fixed order, so the
+// result of a slot does not depend on M or on the other slots of the launch.
+
+struct GpuLoraMoeSlot {
+    const bf16* a;               // [E_a, r_pad, in_features]
+    const bf16* b;               // [E_b, out_rows, r_pad]
+    long long a_expert_stride;   // elements (0 = shared slice)
+    long long b_expert_stride;   // elements (0 = shared slice)
+    int rank;                    // 0 = inactive
+    int in_features;
+    int row_offset;
+    int out_rows;
+    int ld_out;
+    int topk;
+    float scale;
+    int pad;
+};
+static_assert(sizeof(GpuLoraMoeSlot) == 64, "GpuLoraMoeSlot layout");
+
+#define LORA_MOE_PAIR_ADD 0
+#define LORA_MOE_PAIR_WRITE 2
+#define LORA_MOE_TOPK_SUM_ADD 3
+
+__device__ __forceinline__ const GpuLoraMoeSlot* lora_moe_slot(const GpuLoraMoeSlot* __restrict__ single,
+                                                               const GpuLoraMoeSlot* __restrict__ all,
+                                                               const uint32_t* __restrict__ rows, int stride,
+                                                               int hook, int tok) {
+    return rows ? all + (long long)rows[tok] * stride + hook : single;
+}
+
+// grid (ceil(r_max / 8), n_pairs), block 256: warp w of block (x, p) owns rank row 8 x + w.
+extern "C" __global__ void __launch_bounds__(256) lora_moe_shrink_f32(
+    const GpuLoraMoeSlot* __restrict__ single, const GpuLoraMoeSlot* __restrict__ all,
+    const uint32_t* __restrict__ rows, int stride, int hook, const bf16* __restrict__ x, long long ldx,
+    int x_per_pair, const int* __restrict__ topk_ids, int topk, float* __restrict__ tmp) {
+    const int p = blockIdx.y, tok = p / topk;
+    const GpuLoraMoeSlot* s = lora_moe_slot(single, all, rows, stride, hook, tok);
+    const int rank = s->rank;
+    const int lane = threadIdx.x & 31, j = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (rank <= 0 || j >= rank) return;
+    const int e = topk_ids[p];
+    if (e < 0) {
+        if (lane == 0) tmp[(long long)p * LORA_MAX_RANK + j] = 0.0f;
+        return;
+    }
+    const int K = s->in_features;
+    const bf16* arow = s->a + (long long)e * s->a_expert_stride + (long long)j * K;
+    const bf16* xrow = x + (long long)(x_per_pair ? p : tok) * ldx;
+    const bool vec = (K & 7) == 0 && (ldx & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0;
+    const float acc = lora_row_dot(arow, xrow, K, vec, lane);
+    if (lane == 0) tmp[(long long)p * LORA_MAX_RANK + j] = acc;
+}
+
+__device__ __forceinline__ float lora_moe_dot_b(const GpuLoraMoeSlot* s, int e, int n, const float* ts, int rank) {
+    const int rp = rpad(rank);
+    const bf16* brow = s->b + (long long)e * s->b_expert_stride + (long long)n * rp;
+    float acc = 0.0f;
+    for (int j0 = 0; j0 < rank; j0 += 8) {
+        float w[8];
+        unpack8(__ldg(reinterpret_cast<const uint4*>(brow + j0)), w);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc = fmaf(ts[j0 + i], w[i], acc);
+    }
+    return acc;
+}
+
+// grid (ceil(n_max / 256), n_rows), block 256. Pair modes: n_rows = pairs; topk-sum mode:
+// n_rows = tokens (topk <= 8), the slots of a token summed in ascending k.
+extern "C" __global__ void __launch_bounds__(256) lora_moe_expand(
+    const GpuLoraMoeSlot* __restrict__ single, const GpuLoraMoeSlot* __restrict__ all,
+    const uint32_t* __restrict__ rows, int stride, int hook, const int* __restrict__ topk_ids, int topk,
+    const float* __restrict__ tmp, bf16* __restrict__ y, int mode) {
+    __shared__ float ts[LORA_MAX_M][LORA_MAX_RANK];
+    const int row = blockIdx.y;
+    const int tok = mode == LORA_MOE_TOPK_SUM_ADD ? row : row / topk;
+    const GpuLoraMoeSlot* s = lora_moe_slot(single, all, rows, stride, hook, tok);
+    const int rank = s->rank;
+    const int n = blockIdx.x * 256 + threadIdx.x;
+    if (rank <= 0) {
+        if (mode == LORA_MOE_PAIR_WRITE && n < s->out_rows)
+            y[(long long)row * s->ld_out + s->row_offset + n] = f2bf(0.0f);
+        return;
+    }
+    const int rp = rpad(rank);
+    const int nk = mode == LORA_MOE_TOPK_SUM_ADD ? topk : 1;
+    const int p0 = mode == LORA_MOE_TOPK_SUM_ADD ? row * topk : row;
+    for (int i = threadIdx.x; i < nk * rp; i += 256) {
+        const int k = i / rp, j = i % rp;
+        ts[k][j] = j < rank ? tmp[(long long)(p0 + k) * LORA_MAX_RANK + j] : 0.0f;
+    }
+    __syncthreads();
+    if (n >= s->out_rows) return;
+    const long long idx = (long long)row * s->ld_out + s->row_offset + n;
+    if (mode == LORA_MOE_TOPK_SUM_ADD) {
+        float total = 0.0f;
+        for (int k = 0; k < nk; ++k) {
+            const int e = topk_ids[p0 + k];
+            if (e >= 0) total += lora_moe_dot_b(s, e, n, ts[k], rank);
+        }
+        y[idx] = f2bf(bf(y[idx]) + s->scale * total);
+        return;
+    }
+    const int e = topk_ids[p0];
+    const float acc = e >= 0 ? lora_moe_dot_b(s, e, n, ts[0], rank) : 0.0f;
+    if (mode == LORA_MOE_PAIR_WRITE) y[idx] = f2bf(s->scale * acc);
+    else y[idx] = f2bf(bf(y[idx]) + s->scale * acc);
+}

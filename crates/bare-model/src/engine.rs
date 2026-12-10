@@ -13,7 +13,7 @@ use bare_cuda::kernels::{
     AttnLaneDesc, ClipLaneDesc, KvWriteLaneDesc, ACC_EMITTED, ACC_HIT_STOP, ACC_INTS, ACC_N_COMMIT, ACC_N_EMIT,
     ACC_PATH, TREE_META_INTS,
 };
-use bare_cuda::lora_kernels::LoraOut;
+use bare_cuda::lora_kernels::{LoraOut, MoeOut};
 use bare_cuda::{CudaContext, CudaGraphExec, CudaStream, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::comm::Communicator;
@@ -24,8 +24,8 @@ use crate::gpu_weights::{
     GpuAttnNorm, GpuExperts, GpuFp8DenseStore, GpuSconv, GpuWeightStore,
 };
 use crate::lora::{
-    AdapterFingerprint, LoraAdapterInfo, LoraAdapterSpec, LoraBank, LoraHookDesc, LoraHookRegistry, LoraMergeTarget,
-    BASE_ADAPTER_FP,
+    AdapterFingerprint, LoraAdapterInfo, LoraAdapterSpec, LoraBank, LoraHookDesc, LoraHookRegistry,
+    LoraMergeTarget, LoraMoeHookDesc, BASE_ADAPTER_FP,
 };
 use crate::safetensors::SafetensorsArchive;
 use crate::weights::InklingTextWeights;
@@ -309,6 +309,10 @@ pub struct InklingEngine {
     /// Registry hook id per layer and `LORA_*` slot (`LORA_NONE`: not adaptable).
     lora_ids: Vec<[usize; LORA_HOOKS]>,
     lora_unembed: usize,
+    /// Routed-expert LoRA hook ids `[gate, up, down]` per layer.
+    lora_moe_ids: Vec<[usize; 3]>,
+    /// `[rows * 8, 2 inter]` BF16 routed-expert pre-activation deltas (gate | up).
+    lora_moe_dgu: Option<DeviceBuffer>,
     /// Adapter the resident KV prefix was computed under (`LORA_MIXED_FP`: several).
     resident_lora_fp: AdapterFingerprint,
     ctx: CudaContext,
@@ -670,6 +674,8 @@ impl InklingEngine {
             lora: None,
             lora_ids: Vec::new(),
             lora_unembed: LORA_NONE,
+            lora_moe_ids: Vec::new(),
+            lora_moe_dgu: None,
             resident_lora_fp: BASE_ADAPTER_FP,
         };
         engine.reset_caches()?;
@@ -747,7 +753,15 @@ impl InklingEngine {
     /// Adaptable linears of this checkpoint: every dense attention projection, the dynamic
     /// sconv weight projections, the router and the unembed (dynamic + mergeable), and the
     /// loop controllers (merge-only: they run inside the fused `controller_mix`).
-    fn lora_registry(&self) -> (LoraHookRegistry, Vec<[usize; LORA_HOOKS]>, usize) {
+    #[allow(clippy::type_complexity)]
+    fn lora_registry(
+        &self,
+    ) -> (
+        LoraHookRegistry,
+        Vec<[usize; LORA_HOOKS]>,
+        usize,
+        Vec<[usize; 3]>,
+    ) {
         let tc = &self.cfg.text_config;
         let h = tc.hidden_size;
         let q_dim = tc.num_attention_heads * tc.head_dim;
@@ -771,6 +785,8 @@ impl InklingEngine {
         };
         let mut reg = LoraHookRegistry::new();
         let mut ids = Vec::with_capacity(self.weights.layers.len());
+        let mut moe_ids = Vec::with_capacity(self.weights.layers.len());
+        let it = tc.intermediate_size;
         for (l, lw) in self.weights.layers.iter().enumerate() {
             let pre = format!("layers.{l}");
             let mut slots = [LORA_NONE; LORA_HOOKS];
@@ -829,10 +845,32 @@ impl InklingEngine {
                 }
             }
             ids.push(slots);
+            // routed experts (NVFP4 / MXFP8 base, dynamic BF16 side branch only): gate | up
+            // into delta_gu [slots, 2 I], down summed over the top-k into mlp_proj [m, H]
+            let mut ex = [0usize; 3];
+            for (i, (p, k, n, off, ld)) in [
+                ("gate_proj", h, it, 0, 2 * it),
+                ("up_proj", h, it, it, 2 * it),
+                ("down_proj", it, h, 0, h),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ex[i] = reg.add_moe(LoraMoeHookDesc {
+                    key: format!("{pre}.mlp.experts.{p}"),
+                    n_experts: tc.n_routed_experts,
+                    topk: 8,
+                    in_features: k,
+                    out_rows: n,
+                    row_offset: off,
+                    ld_out: ld,
+                });
+            }
+            moe_ids.push(ex);
         }
         let unembed = reg.add(desc("unembed".into(), h, tc.vocab_size, self.weights.unembed, true));
         reg.alias("lm_head", "unembed");
-        (reg, ids, unembed)
+        (reg, ids, unembed, moe_ids)
     }
 
     /// LoRA side branch of `layers.{layer}` slot `which`: `y[m, n] (+)= scale B A x[m, k]`
@@ -855,8 +893,81 @@ impl InklingEngine {
         if id == LORA_NONE {
             return Ok(());
         }
-        bank.apply(&self.stream, id, x, ldx as usize, y, m, out)
-            .map_err(|e| e.to_string())
+        // multi-lane batches: per-row adapters through the all-slots table
+        bank.apply_rows(
+            &self.stream,
+            id,
+            self.batch_lora_rows_ptr.get(),
+            x,
+            ldx as usize,
+            y,
+            m,
+            out,
+        )
+    }
+
+    /// Whether routed-expert hook `which` (0 gate, 1 up, 2 down) of `layer` is adapted.
+    fn lora_moe_hooked(&self, layer: usize, which: usize) -> bool {
+        match (&self.lora, self.lora_moe_ids.get(layer)) {
+            (Some(bank), Some(ids)) => bank.moe_hooked(ids[which]),
+            _ => false,
+        }
+    }
+
+    fn lora_moe_any(&self, layer: usize) -> bool {
+        (0..3).any(|w| self.lora_moe_hooked(layer, w))
+    }
+
+    /// Routed-expert LoRA gate | up deltas of the `m_tokens * 8` routed slots of
+    /// `topk_ids_i32` (input `mlp_in_bf16`) into `delta_gu`; returns its address (0 = none).
+    fn lora_moe_gu(&self, layer: usize, m_tokens: usize) -> Result<u64, String> {
+        if !(self.lora_moe_hooked(layer, 0) || self.lora_moe_hooked(layer, 1)) {
+            return Ok(0);
+        }
+        let (Some(bank), Some(buf)) = (&self.lora, &self.lora_moe_dgu) else {
+            return Ok(0);
+        };
+        let ids = self.lora_moe_ids[layer];
+        let rows = self.batch_lora_rows_ptr.get();
+        let h = self.cfg.text_config.hidden_size;
+        for hook in [ids[0], ids[1]] {
+            bank.apply_moe(
+                &self.stream,
+                hook,
+                rows,
+                self.mlp_in_bf16,
+                h,
+                false,
+                self.topk_ids_i32,
+                m_tokens,
+                buf.as_device_ptr(),
+                MoeOut::PairWrite,
+            )?;
+        }
+        Ok(buf.as_device_ptr())
+    }
+
+    /// Routed-expert LoRA down: `mlp_proj[t] += sum_k (ascending) scale B_e A_e act[t, k]`
+    /// over the gamma-weighted activations `moe_act_bf16 [m_tokens * 8, I]`.
+    fn lora_moe_down(&self, layer: usize, m_tokens: usize) -> Result<(), String> {
+        if !self.lora_moe_hooked(layer, 2) {
+            return Ok(());
+        }
+        let Some(bank) = &self.lora else {
+            return Ok(());
+        };
+        bank.apply_moe(
+            &self.stream,
+            self.lora_moe_ids[layer][2],
+            self.batch_lora_rows_ptr.get(),
+            self.moe_act_bf16,
+            self.cfg.text_config.intermediate_size,
+            true,
+            self.topk_ids_i32,
+            m_tokens,
+            self.mlp_proj_bf16,
+            MoeOut::TopkSumAdd,
+        )
     }
 
     /// LoRA branches of the k = hidden attention input projections (`with_dyn`: also the
@@ -886,19 +997,23 @@ impl InklingEngine {
     }
 
     /// LoRA branch of the unembed into f32 logits rows.
-    fn lora_unembed(&self, x: u64, logits: u64, rows: usize) -> Result<(), String> {
+    /// (`row0`: first batch row of `x`, for the per-row adapter table.)
+    fn lora_unembed(&self, x: u64, logits: u64, rows: usize, row0: usize) -> Result<(), String> {
+        let sel = match self.batch_lora_rows_ptr.get() {
+            0 => 0,
+            r => r + (row0 * 4) as u64,
+        };
         match &self.lora {
-            Some(bank) if self.lora_unembed != LORA_NONE => bank
-                .apply(
-                    &self.stream,
-                    self.lora_unembed,
-                    x,
-                    self.cfg.text_config.hidden_size,
-                    logits,
-                    rows,
-                    LoraOut::F32Add,
-                )
-                .map_err(|e| e.to_string()),
+            Some(bank) if self.lora_unembed != LORA_NONE => bank.apply_rows(
+                &self.stream,
+                self.lora_unembed,
+                sel,
+                x,
+                self.cfg.text_config.hidden_size,
+                logits,
+                rows,
+                LoraOut::F32Add,
+            ),
             _ => Ok(()),
         }
     }
@@ -948,9 +1063,16 @@ impl InklingEngine {
         }
         self.ctx.set_current().map_err(|e| e.to_string())?;
         self.stream.synchronize().map_err(|e| e.to_string())?;
-        let (reg, ids, unembed) = self.lora_registry();
+        let (reg, ids, unembed, moe_ids) = self.lora_registry();
         let rows = self.max_prefill_b.max(MAX_PREFILL_B);
         let bank = LoraBank::load(&reg, specs, merge_static, &self.stream, rows)?;
+        if bank.any_moe_hooked() {
+            let it = self.cfg.text_config.intermediate_size;
+            let mut buf = DeviceBuffer::alloc(rows * 8 * 2 * it * 2).map_err(|e| e.to_string())?;
+            buf.memset_zero(&self.stream).map_err(|e| e.to_string())?;
+            self.lora_moe_dgu = Some(buf);
+        }
+        self.lora_moe_ids = moe_ids;
         if merge_static {
             if let (Some(fp8k), Some(store)) = (self.fp8_kernels.as_ref(), self.fp8_dense.as_ref()) {
                 store.requantize_from(&self.weights, &self.cfg, fp8k, &self.stream)?;
@@ -1644,8 +1766,9 @@ impl InklingEngine {
                 w2_amax,
                 w2_outer_denom,
             } => {
+                let dgu = self.lora_moe_gu(layer_idx, 1)?;
                 self.kernels
-                    .moe_nvfp4_w13_swiglu(
+                    .moe_nvfp4_w13_swiglu_lora(
                         &self.stream,
                         self.mlp_in_bf16,
                         w13_weight,
@@ -1659,6 +1782,7 @@ impl InklingEngine {
                         tc.mlp_gate_softcap,
                         tc.mlp_up_softcap,
                         self.moe_act_bf16,
+                        dgu,
                     )
                     .map_err(|e| e.to_string())?;
                 self.kernels
@@ -1682,8 +1806,9 @@ impl InklingEngine {
                 w2_weight,
                 w2_scale,
             } => {
+                let dgu = self.lora_moe_gu(layer_idx, 1)?;
                 self.kernels
-                    .moe_mxfp8_w13_swiglu(
+                    .moe_mxfp8_w13_swiglu_lora(
                         &self.stream,
                         self.mlp_in_bf16,
                         w13_weight,
@@ -1695,6 +1820,7 @@ impl InklingEngine {
                         tc.mlp_gate_softcap,
                         tc.mlp_up_softcap,
                         self.moe_act_bf16,
+                        dgu,
                     )
                     .map_err(|e| e.to_string())?;
                 self.kernels
@@ -1711,6 +1837,7 @@ impl InklingEngine {
                     .map_err(|e| e.to_string())?;
             }
         }
+        self.lora_moe_down(layer_idx, 1)?;
 
         self.comm
             .all_reduce_bf16(self.mlp_proj_bf16, tc.hidden_size, &self.stream)?;
@@ -1855,7 +1982,7 @@ impl InklingEngine {
                 self.logits_f32,
             )
             .map_err(|e| e.to_string())?;
-        self.lora_unembed(self.final_hidden_bf16, self.logits_f32, 1)?;
+        self.lora_unembed(self.final_hidden_bf16, self.logits_f32, 1, 0)?;
         self.kernels
             .softcap_mask_f32(
                 &self.stream,
@@ -3477,7 +3604,15 @@ impl InklingEngine {
             )
             .map_err(|e| e.to_string())?;
 
-        if m_tokens > MAX_VERIFY_B && self.kernels.mma_prefill() && self.kernels.native_moe_prefill() {
+        // routed-expert LoRA rides the grouped kernels' pre-activation epilogue: no MMA /
+        // native expert prefill for adapted layers
+        let moe_lora = self.lora_moe_any(layer_idx);
+        let dgu = self.lora_moe_gu(layer_idx, m_tokens)?;
+        if m_tokens > MAX_VERIFY_B
+            && self.kernels.mma_prefill()
+            && self.kernels.native_moe_prefill()
+            && !moe_lora
+        {
             // Batched prefill on native block-scaled tensor cores with the checkpoint's
             // required activation quantization (BARE_BF16_MOE_PREFILL=1 opts out).
             self.enqueue_moe_native(m_tokens, lw.experts)?;
@@ -3493,8 +3628,9 @@ impl InklingEngine {
                     w2_amax,
                     w2_outer_denom,
                 } => {
-                    if m_tokens > MAX_VERIFY_B && self.kernels.mma_prefill() {
-                        let max_work = InklingKernels::moe_mma_max_work(tc.n_routed_experts, m_tokens) as u32;
+                    if m_tokens > MAX_VERIFY_B && self.kernels.mma_prefill() && !moe_lora {
+                        let max_work =
+                            InklingKernels::moe_mma_max_work(tc.n_routed_experts, m_tokens) as u32;
                         self.kernels
                             .moe_group_experts_mma(
                                 &self.stream,
@@ -3552,7 +3688,7 @@ impl InklingEngine {
                             && InklingKernels::moe_stage_fits(h)
                             && InklingKernels::moe_stage_fits(tc.intermediate_size as i32);
                         self.kernels
-                            .moe_nvfp4_w13_grouped(
+                            .moe_nvfp4_w13_grouped_lora(
                                 &self.stream,
                                 max_groups,
                                 stage_moe,
@@ -3571,6 +3707,7 @@ impl InklingEngine {
                                 tc.mlp_gate_softcap,
                                 tc.mlp_up_softcap,
                                 self.moe_act_bf16,
+                                dgu,
                             )
                             .map_err(|e| e.to_string())?;
                         self.kernels
@@ -3610,8 +3747,9 @@ impl InklingEngine {
                     w2_weight,
                     w2_scale,
                 } => {
-                    if m_tokens > MAX_VERIFY_B && self.kernels.mma_prefill() {
-                        let max_work = InklingKernels::moe_mma_max_work(tc.n_routed_experts, m_tokens) as u32;
+                    if m_tokens > MAX_VERIFY_B && self.kernels.mma_prefill() && !moe_lora {
+                        let max_work =
+                            InklingKernels::moe_mma_max_work(tc.n_routed_experts, m_tokens) as u32;
                         self.kernels
                             .moe_group_experts_mma(
                                 &self.stream,
@@ -3665,7 +3803,7 @@ impl InklingEngine {
                     } else {
                         let max_groups = self.enqueue_moe_grouping(m_tokens)?;
                         self.kernels
-                            .moe_mxfp8_w13_grouped(
+                            .moe_mxfp8_w13_grouped_lora(
                                 &self.stream,
                                 max_groups,
                                 self.mlp_in_bf16,
@@ -3681,6 +3819,7 @@ impl InklingEngine {
                                 tc.mlp_gate_softcap,
                                 tc.mlp_up_softcap,
                                 self.moe_act_bf16,
+                                dgu,
                             )
                             .map_err(|e| e.to_string())?;
                         self.kernels
@@ -3714,6 +3853,7 @@ impl InklingEngine {
             }
         }
 
+        self.lora_moe_down(layer_idx, m_tokens)?;
         self.comm
             .all_reduce_bf16(self.mlp_proj_bf16, m_tokens * tc.hidden_size, &self.stream)?;
         if multi {
@@ -3894,6 +4034,11 @@ impl InklingEngine {
             LmHead::LastRow => (self.final_hidden_bf16 + ((m_tokens - 1) * tc.hidden_size * 2) as u64, 1),
             LmHead::Skip => return Ok(()),
         };
+        let lm_row0 = if matches!(lm, LmHead::LastRow) {
+            m_tokens - 1
+        } else {
+            0
+        };
         if lm_rows <= 8 {
             if let (Some(fp8k), Some(fp8)) = (self.fp8_kernels.as_ref(), self.fp8_dense.as_ref()) {
                 fp8k.linear_fp8_batched_f32(
@@ -3933,7 +4078,7 @@ impl InklingEngine {
                 )
                 .map_err(|e| e.to_string())?;
         }
-        self.lora_unembed(lm_src, self.logits_f32, lm_rows as usize)?;
+        self.lora_unembed(lm_src, self.logits_f32, lm_rows as usize, lm_row0)?;
         self.kernels
             .softcap_mask_batch(
                 &self.stream,
@@ -5704,7 +5849,7 @@ mod inkling_lora_tests {
     /// Merges `spec` statically and checks the first 64 rows of every merged BF16 weight
     /// against `W + scale B A` computed on the host (within 1 BF16 ulp).
     fn merge_checked(e: &mut InklingEngine, spec: &LoraAdapterSpec) {
-        let (reg, _, _) = e.lora_registry();
+        let (reg, ..) = e.lora_registry();
         let parsed = parse_lora_adapter(spec, &reg, true).unwrap();
         let read = |w: u64, n: usize| {
             let mut v = vec![0u8; n * 2];
@@ -5840,5 +5985,405 @@ mod inkling_lora_tests {
         println!("inkling LoRA merged controllers: base vs merged decode cos {cc:.5}");
         assert!(cc < 0.99999, "controller merge had no effect");
         let _ = std::fs::remove_dir_all(&root);
+    }
+    /// Routed-expert adapter in three HF layouts on layers `[0, n / 2, n - 1]`: packed
+    /// ParamWrapper (layer 0), 3D with a shared `A` (middle), per-expert `w2` for experts
+    /// `0..16` (last layer).
+    fn expert_adapter(e: &InklingEngine, root: &Path) -> LoraAdapterSpec {
+        let tc = &e.cfg.text_config;
+        let (h, it, en, r) = (
+            tc.hidden_size,
+            tc.intermediate_size,
+            tc.n_routed_experts,
+            4usize,
+        );
+        let n = e.weights.layers.len();
+        let ex = |l: usize| format!("base_model.model.model.llm.layers.{l}.mlp.experts");
+        let mut t = Tensors::new();
+        let (p0, pm, pl) = (ex(0), ex(n / 2), ex(n - 1));
+        t.push((
+            format!("{p0}.lora_A.weight"),
+            vec![en * r, h],
+            values(501, en * r * h, 0.05),
+        ));
+        t.push((
+            format!("{p0}.lora_B.weight"),
+            vec![2 * it, en * r],
+            values(502, 2 * it * en * r, 0.05),
+        ));
+        t.push((
+            format!("{p0}.base_layer.lora_A.weight"),
+            vec![en * r, it],
+            values(503, en * r * it, 0.05),
+        ));
+        t.push((
+            format!("{p0}.base_layer.lora_B.weight"),
+            vec![h, en * r],
+            values(504, h * en * r, 0.05),
+        ));
+        t.push((
+            format!("{pm}.gate_up_proj.lora_A.weight"),
+            vec![1, r, h],
+            values(505, r * h, 0.05),
+        ));
+        t.push((
+            format!("{pm}.gate_up_proj.lora_B.weight"),
+            vec![en, 2 * it, r],
+            values(506, en * 2 * it * r, 0.05),
+        ));
+        for x in 0..16.min(en) {
+            t.push((
+                format!("{pl}.{x}.w2.lora_A.weight"),
+                vec![r, it],
+                values(600 + x as u64, r * it, 0.05),
+            ));
+            t.push((
+                format!("{pl}.{x}.w2.lora_B.weight"),
+                vec![h, r],
+                values(700 + x as u64, h * r, 0.05),
+            ));
+        }
+        write_adapter(
+            &root.join("ex"),
+            r#"{"peft_type":"LORA","r":4,"lora_alpha":8}"#,
+            &t,
+        );
+        LoraAdapterSpec {
+            name: "ex".into(),
+            dir: root.join("ex"),
+            scale: 1.0,
+        }
+    }
+
+    /// Multi-lane per-row adapter tables on the real checkpoint: an 8-row batch whose
+    /// `batch_lora_rows_ptr` rows all name adapter X (linear, routed-expert and unembed hooks)
+    /// reproduces `select_lora(X)` bit for bit, for X in {a, base, b, ex}; a mixed batch is
+    /// deterministic and differs from every uniform one.
+    #[test]
+    #[ignore = "needs GPU + Inkling-2-Mini weights"]
+    fn inkling_lora_batch_rows_ptr_matches_select() {
+        let Some(dir) = model_dir() else {
+            eprintln!("SKIP: Inkling-2-Mini weights not found");
+            return;
+        };
+        let fx = Fixture {
+            cfg: InklingModelConfig::from_file(dir.join("config.json")).unwrap(),
+            quant: QuantConfig::from_file(dir.join("hf_quant_config.json")).unwrap(),
+            st: SafetensorsArchive::open(dir.join("model-00001-of-00001.safetensors")).unwrap(),
+            guard: MemoryGuard::new(MemoryGuardConfig::default()),
+        };
+        let root =
+            std::env::temp_dir().join(format!("bare-lora-inkling-rows-{}", std::process::id()));
+        let mut e = fx.engine();
+        let [a, b, ..] = adapters(&e, &root);
+        let ex = expert_adapter(&e, &root);
+        assert!(e
+            .load_lora_adapters(std::slice::from_ref(&ex), true)
+            .unwrap_err()
+            .contains("--lora-merge cannot fuse routed"));
+        e.load_lora_adapters(&[a, b, ex], false).unwrap();
+        let prompt: Vec<u32> = prompt()[..8].to_vec();
+        let last = |e: &mut InklingEngine| -> Vec<u32> {
+            e.reset_caches().unwrap();
+            e.prefill_chunked(&prompt, &[], |_, _, _, _| Ok(()))
+                .unwrap();
+            e.prefill_logits().iter().map(|x| x.to_bits()).collect()
+        };
+        let names = [Some("a"), None, Some("b"), Some("ex")];
+        let mut solo = Vec::new();
+        for n in names {
+            e.select_lora(n).unwrap();
+            solo.push(last(&mut e));
+        }
+        e.select_lora(None).unwrap();
+        let rows_buf = bare_cuda::DeviceBuffer::alloc(8 * 4).unwrap();
+        let set_rows = |e: &mut InklingEngine, rows: &[u32]| {
+            let bytes: Vec<u8> = rows.iter().flat_map(|r| r.to_le_bytes()).collect();
+            bare_cuda::copy_to_device_sync(rows_buf.as_device_ptr(), &bytes).unwrap();
+            e.batch_lora_rows_ptr.set(rows_buf.as_device_ptr());
+            e.clear_graphs();
+        };
+        for (i, n) in names.iter().enumerate() {
+            let (slot, _) = e.lora_adapter_slot(*n).unwrap();
+            set_rows(&mut e, &[slot; 8]);
+            assert_eq!(last(&mut e), solo[i], "{n:?}: per-row table != select_lora");
+        }
+        let slots: Vec<u32> = names
+            .iter()
+            .map(|n| e.lora_adapter_slot(*n).unwrap().0)
+            .collect();
+        let mixed = [
+            slots[0], slots[1], slots[2], slots[3], slots[0], slots[1], slots[3], slots[2],
+        ];
+        set_rows(&mut e, &mixed);
+        let m1 = last(&mut e);
+        let m2 = last(&mut e);
+        assert_eq!(m1, m2, "mixed per-row batch is not deterministic");
+        assert!(
+            solo.iter().all(|s| *s != m1),
+            "mixed batch equals a uniform batch"
+        );
+        assert!(solo[3] != solo[1], "routed-expert adapter had no effect");
+        e.batch_lora_rows_ptr.set(0);
+        e.clear_graphs();
+        e.select_lora(Some("ex")).unwrap();
+        assert_eq!(
+            last(&mut e),
+            solo[3],
+            "single-slot path after per-row batches"
+        );
+        println!("inkling per-row LoRA tables (linear + routed experts + unembed) == select_lora for a / base / b / ex (0 ULP)");
+    }
+
+    /// Bank-level per-row routing with Inkling geometry (no checkpoint): rows `[a, base, b, a]`
+    /// through the all-slots tables equal per-row `select` + single-slot launches at 0 ULP,
+    /// for a linear hook and the routed-expert gate / up / down hooks.
+    #[test]
+    fn inkling_lora_rows_table_matches_select() {
+        use crate::lora::{LoraBank, LoraHookDesc, LoraHookRegistry, LoraMoeHookDesc};
+        use bare_cuda::lora_kernels::{LoraOut, MoeOut};
+        if bare_cuda::init().is_err() || CudaDevice::count().unwrap_or(0) == 0 {
+            return;
+        }
+        let ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+        ctx.set_current().unwrap();
+        let stream = bare_cuda::CudaStream::new().unwrap();
+        let (h, q, it, en) = (2304usize, 1024usize, 256usize, 32usize);
+        let mut reg = LoraHookRegistry::new();
+        let lin = reg.add(LoraHookDesc {
+            key: "layers.0.attn.wq_du".into(),
+            in_features: h,
+            out_rows: q,
+            row_offset: 0,
+            ld_out: q,
+            dynamic: true,
+            merge: None,
+        });
+        let mut moe = [0usize; 3];
+        for (i, (pn, k, n, off, ld)) in [
+            ("gate_proj", h, it, 0, 2 * it),
+            ("up_proj", h, it, it, 2 * it),
+            ("down_proj", it, h, 0, h),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            moe[i] = reg.add_moe(LoraMoeHookDesc {
+                key: format!("layers.0.mlp.experts.{pn}"),
+                n_experts: en,
+                topk: 8,
+                in_features: k,
+                out_rows: n,
+                row_offset: off,
+                ld_out: ld,
+            });
+        }
+        let root = std::env::temp_dir().join(format!("bare-lora-rows-unit-{}", std::process::id()));
+        let pre = "base_model.model.model.llm.layers.0";
+        let mk = |name: &str, seed: u64, r: usize| {
+            let t: Tensors = vec![
+                (
+                    format!("{pre}.attn.wq_du.lora_A.weight"),
+                    vec![r, h],
+                    values(seed, r * h, 0.05),
+                ),
+                (
+                    format!("{pre}.attn.wq_du.lora_B.weight"),
+                    vec![q, r],
+                    values(seed + 1, q * r, 0.05),
+                ),
+                (
+                    format!("{pre}.mlp.experts.gate_up_proj.lora_A.weight"),
+                    vec![en, r, h],
+                    values(seed + 2, en * r * h, 0.05),
+                ),
+                (
+                    format!("{pre}.mlp.experts.gate_up_proj.lora_B.weight"),
+                    vec![en, 2 * it, r],
+                    values(seed + 3, en * 2 * it * r, 0.05),
+                ),
+                (
+                    format!("{pre}.mlp.experts.down_proj.lora_A.weight"),
+                    vec![1, r, it],
+                    values(seed + 4, r * it, 0.05),
+                ),
+                (
+                    format!("{pre}.mlp.experts.down_proj.lora_B.weight"),
+                    vec![en, h, r],
+                    values(seed + 5, en * h * r, 0.05),
+                ),
+            ];
+            write_adapter(
+                &root.join(name),
+                r#"{"peft_type":"LORA","r":8,"lora_alpha":16}"#,
+                &t,
+            );
+            LoraAdapterSpec {
+                name: name.into(),
+                dir: root.join(name),
+                scale: 1.0,
+            }
+        };
+        let specs = [mk("a", 11, 8), mk("b", 21, 16)];
+        let mut bank = LoraBank::load(&reg, &specs, false, &stream, 64).unwrap();
+        assert_eq!((bank.num_linear_hooks(), bank.num_moe_hooks()), (1, 3));
+        let up = |bytes: &[u8]| {
+            let b = bare_cuda::DeviceBuffer::alloc(bytes.len().max(16)).unwrap();
+            bare_cuda::copy_to_device_sync(b.as_device_ptr(), bytes).unwrap();
+            b
+        };
+        let dl = |ptr: u64, n: usize| {
+            let mut v = vec![0u8; n];
+            bare_cuda::copy_from_device_sync(&mut v, ptr).unwrap();
+            v
+        };
+        let bf16 = |v: Vec<f32>| -> Vec<u8> {
+            v.into_iter()
+                .flat_map(|x| {
+                    let b = x.to_bits();
+                    (((b + 0x7FFF + ((b >> 16) & 1)) >> 16) as u16).to_le_bytes()
+                })
+                .collect()
+        };
+        let m = 4usize;
+        let rows = [1u32, 0, 2, 1];
+        let names = [None, Some("a"), Some("b")];
+        let d_rows = up(&rows
+            .iter()
+            .flat_map(|r| r.to_le_bytes())
+            .collect::<Vec<u8>>());
+        let x = bf16(values(91, m * h, 1.0));
+        let act = bf16(values(92, m * 8 * it, 1.0));
+        let ids: Vec<u8> = (0..m * 8)
+            .flat_map(|i| (((i * 13) % en) as i32).to_le_bytes())
+            .collect();
+        let (dx, dact, dids) = (up(&x), up(&act), up(&ids));
+        let y0 = bf16(values(93, m * q, 1.0));
+        let p0 = bf16(values(94, m * h, 1.0));
+        // batched, per-row
+        let (y, dgu, proj) = (up(&y0), up(&vec![0u8; m * 8 * 2 * it * 2]), up(&p0));
+        bank.select(Some("b"), &stream).unwrap(); // the active slot must not matter
+        bank.apply_rows(
+            &stream,
+            lin,
+            d_rows.as_device_ptr(),
+            dx.as_device_ptr(),
+            h,
+            y.as_device_ptr(),
+            m,
+            LoraOut::Bf16Add,
+        )
+        .unwrap();
+        for hk in [moe[0], moe[1]] {
+            bank.apply_moe(
+                &stream,
+                hk,
+                d_rows.as_device_ptr(),
+                dx.as_device_ptr(),
+                h,
+                false,
+                dids.as_device_ptr(),
+                m,
+                dgu.as_device_ptr(),
+                MoeOut::PairWrite,
+            )
+            .unwrap();
+        }
+        bank.apply_moe(
+            &stream,
+            moe[2],
+            d_rows.as_device_ptr(),
+            dact.as_device_ptr(),
+            it,
+            true,
+            dids.as_device_ptr(),
+            m,
+            proj.as_device_ptr(),
+            MoeOut::TopkSumAdd,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let (gy, ggu, gp) = (
+            dl(y.as_device_ptr(), m * q * 2),
+            dl(dgu.as_device_ptr(), m * 8 * 2 * it * 2),
+            dl(proj.as_device_ptr(), m * h * 2),
+        );
+        for (r, &ad) in rows.iter().enumerate() {
+            bank.select(names[ad as usize], &stream).unwrap();
+            let y1 = up(&y0[r * q * 2..(r + 1) * q * 2]);
+            let g1 = up(&vec![0u8; 8 * 2 * it * 2]);
+            let p1 = up(&p0[r * h * 2..(r + 1) * h * 2]);
+            let x1 = dx.as_device_ptr() + (r * h * 2) as u64;
+            let ids1 = dids.as_device_ptr() + (r * 8 * 4) as u64;
+            bank.apply_rows(
+                &stream,
+                lin,
+                0,
+                x1,
+                h,
+                y1.as_device_ptr(),
+                1,
+                LoraOut::Bf16Add,
+            )
+            .unwrap();
+            for hk in [moe[0], moe[1]] {
+                bank.apply_moe(
+                    &stream,
+                    hk,
+                    0,
+                    x1,
+                    h,
+                    false,
+                    ids1,
+                    1,
+                    g1.as_device_ptr(),
+                    MoeOut::PairWrite,
+                )
+                .unwrap();
+            }
+            let a1 = dact.as_device_ptr() + (r * 8 * it * 2) as u64;
+            bank.apply_moe(
+                &stream,
+                moe[2],
+                0,
+                a1,
+                it,
+                true,
+                ids1,
+                1,
+                p1.as_device_ptr(),
+                MoeOut::TopkSumAdd,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(
+                &gy[r * q * 2..(r + 1) * q * 2],
+                &dl(y1.as_device_ptr(), q * 2)[..],
+                "linear row {r}"
+            );
+            assert_eq!(
+                &ggu[r * 8 * 2 * it * 2..(r + 1) * 8 * 2 * it * 2],
+                &dl(g1.as_device_ptr(), 8 * 2 * it * 2)[..],
+                "gate/up row {r}"
+            );
+            assert_eq!(
+                &gp[r * h * 2..(r + 1) * h * 2],
+                &dl(p1.as_device_ptr(), h * 2)[..],
+                "down row {r}"
+            );
+        }
+        assert_eq!(
+            &gp[h * 2..2 * h * 2],
+            &p0[h * 2..2 * h * 2],
+            "base row must be untouched"
+        );
+        assert!(
+            ggu[8 * 2 * it * 2..2 * 8 * 2 * it * 2]
+                .iter()
+                .all(|&b| b == 0),
+            "base row delta_gu must be zero"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        println!("inkling per-row LoRA tables: rows [a, base, b, a] == select + single-slot launches (0 ULP)");
     }
 }

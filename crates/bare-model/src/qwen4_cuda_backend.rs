@@ -16,10 +16,11 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use bare_cuda::fp8_kernels::Fp8DenseKernels;
 use bare_cuda::kernels::InklingKernels;
-use bare_cuda::lora_kernels::LoraOut;
+use bare_cuda::lora_kernels::{LoraOut, MoeOut};
 use bare_cuda::qwen4_kernels::{
     DeltaNetIn, Dense, MoeMode, MoeRouting, MoeScratch, NvFp4Experts, PleTable, Pos, QsaCache,
     QsaIndexer, QsaSelection, Qwen4Kernels, Rows, SharedExpert, DN_CONV_DIM, DN_HEAD_DIM,
@@ -32,7 +33,7 @@ use bare_runtime::mem_guard::MemoryGuard;
 use crate::engine::{MAX_PREFILL_B, MAX_VERIFY_B};
 use crate::lora::{
     AdapterFingerprint, LoraAdapterInfo, LoraAdapterSpec, LoraBank, LoraHookDesc, LoraHookRegistry,
-    LoraMergeTarget,
+    LoraMergeTarget, LoraMoeHookDesc,
 };
 use crate::qwen4_cache::Qwen4DeviceStateView;
 use crate::qwen4_config::Qwen4Config;
@@ -58,8 +59,75 @@ fn e(err: CudaError) -> String {
     err.to_string()
 }
 
-fn p(b: &DeviceBuffer) -> u64 {
-    b.as_device_ptr()
+/// Device address of an owned buffer or of externally bound state.
+trait DevPtr {
+    fn dev(&self) -> u64;
+}
+
+impl DevPtr for DeviceBuffer {
+    fn dev(&self) -> u64 {
+        self.as_device_ptr()
+    }
+}
+
+/// Sequence state owned by the backend, or bound to a serving lane's external allocation
+/// ([`CudaQwen4Backend::bind_serving_state`]; `Ext { 0, 0 }` = not yet bound).
+enum Mem {
+    Own(DeviceBuffer),
+    Ext { ptr: u64, bytes: usize },
+}
+
+impl DevPtr for Mem {
+    fn dev(&self) -> u64 {
+        match self {
+            Mem::Own(b) => b.as_device_ptr(),
+            Mem::Ext { ptr, .. } => *ptr,
+        }
+    }
+}
+
+impl Mem {
+    fn unbound() -> Self {
+        Mem::Ext { ptr: 0, bytes: 0 }
+    }
+
+    fn memset_zero(&mut self, stream: &CudaStream) -> Result<(), CudaError> {
+        match self {
+            Mem::Own(b) => b.memset_zero(stream),
+            Mem::Ext { bytes: 0, .. } => Ok(()),
+            Mem::Ext { ptr, bytes } => {
+                // SAFETY: `ptr` is a live allocation of at least `bytes` bytes owned by the
+                // bound serving lane, which outlives this backend's use of it.
+                let code =
+                    unsafe { bare_cuda::ffi::cuMemsetD8Async(*ptr, 0, *bytes, stream.raw()) };
+                if code == bare_cuda::ffi::CUDA_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(CudaError {
+                        code,
+                        name: format!("CUresult({code})"),
+                        message: "memset of bound Qwen4 lane state failed".into(),
+                        op: "cuMemsetD8Async",
+                    })
+                }
+            }
+        }
+    }
+
+    fn copy_from_host(&mut self, src: &[u8], stream: &CudaStream) -> Result<(), CudaError> {
+        match self {
+            Mem::Own(b) => b.copy_from_host(src, stream),
+            Mem::Ext { bytes: 0, .. } => Ok(()),
+            Mem::Ext { ptr, .. } => {
+                stream.synchronize()?;
+                bare_cuda::copy_to_device_sync(*ptr, src)
+            }
+        }
+    }
+}
+
+fn p(b: &impl DevPtr) -> u64 {
+    b.dev()
 }
 
 fn dense(m: &DenseMatrix) -> Dense {
@@ -90,8 +158,8 @@ impl Alloc<'_> {
 }
 
 struct DnRt {
-    conv: DeviceBuffer,
-    ssm: DeviceBuffer,
+    conv: Mem,
+    ssm: Mem,
     /// Verify rows kept for the commit: pre-conv `[8, 8192]`, post-conv `[8, 8192]`, a / b `[8, 32]`.
     pre: DeviceBuffer,
     post: DeviceBuffer,
@@ -100,15 +168,18 @@ struct DnRt {
 }
 
 struct QsaRt {
-    k: DeviceBuffer,
-    v: DeviceBuffer,
-    block_keys: DeviceBuffer,
-    tail: DeviceBuffer,
+    k: Mem,
+    v: Mem,
+    block_keys: Mem,
+    tail: Mem,
+    /// Paged KV (bound serving lane): `[pages] i32` block table and rows per page (0 = contiguous).
+    block_table: u64,
+    page_size: i32,
 }
 
 struct PleRt {
-    hist: DeviceBuffer,
-    conv: DeviceBuffer,
+    hist: Mem,
+    conv: Mem,
     /// Normed verify rows `[8, 8192]` kept for the commit.
     nrows: DeviceBuffer,
 }
@@ -219,7 +290,7 @@ struct Io {
     eos: DeviceBuffer,
     /// `[MAX_VERIFY_B, vocab]` f32 verify logits, `[vocab]` f32 committed row.
     work: DeviceBuffer,
-    committed: DeviceBuffer,
+    committed: Mem,
 }
 
 #[derive(Clone, PartialEq)]
@@ -233,7 +304,7 @@ struct TapCfg {
 struct Net {
     k: Qwen4Kernels,
     stream: CudaStream,
-    w: Qwen4Weights,
+    w: Arc<Qwen4Weights>,
     d: Dims,
     layers: Vec<LayerRt>,
     s: Scratch,
@@ -245,6 +316,12 @@ struct Net {
     hooks: Vec<HashMap<&'static str, usize>>,
     /// `[8, 2 * sh_inter]` BF16 shared-expert gate | up LoRA deltas (decode / verify).
     delta_gu: Option<DeviceBuffer>,
+    /// Routed-expert LoRA hook ids `[gate, up, down]` per layer.
+    moe_ids: Vec<[usize; 3]>,
+    /// Routed-expert LoRA buffers: `[PREFILL_ROWS * topk, 2 I]` pre-SiLU deltas and (W4A4)
+    /// `[PREFILL_ROWS * topk, I]` BF16 activations for the LoRA down.
+    moe_delta_gu: Option<DeviceBuffer>,
+    moe_h_out: Option<DeviceBuffer>,
     _scratch: Vec<DeviceBuffer>,
 }
 
@@ -283,11 +360,23 @@ impl CudaQwen4Backend {
         experts: ExpertMode,
         guard: &MemoryGuard,
     ) -> Result<Self, String> {
+        let w = Self::load_weights(dir, &ctx, fp8_dense, guard)?;
+        Self::from_shared_weights(w, ctx, max_seq_len, experts, guard, false)
+    }
+
+    /// Validates the checkpoint and loads its weights once, for [`Self::from_shared_weights`].
+    pub fn load_weights(
+        dir: &Path,
+        ctx: &CudaContext,
+        fp8_dense: bool,
+        guard: &MemoryGuard,
+    ) -> Result<Arc<Qwen4Weights>, String> {
         ctx.set_current().map_err(e)?;
         let c = Qwen4Config::from_dir(dir)?;
         check_config(&c, dir)?;
-        let w = Qwen4Weights::from_dir(dir, &ctx, guard, fp8_dense)?;
-        Self::from_weights(w, ctx, max_seq_len, experts, guard)
+        Ok(Arc::new(Qwen4Weights::from_dir(
+            dir, ctx, guard, fp8_dense,
+        )?))
     }
 
     pub fn from_weights(
@@ -296,6 +385,20 @@ impl CudaQwen4Backend {
         max_seq_len: usize,
         experts: ExpertMode,
         guard: &MemoryGuard,
+    ) -> Result<Self, String> {
+        Self::from_shared_weights(Arc::new(w), ctx, max_seq_len, experts, guard, false)
+    }
+
+    /// A backend over resident weights shared with other backends (multi-lane serving).
+    /// `external_state`: allocate no sequence state (DeltaNet / QSA / PLE / committed
+    /// logits); [`Self::bind_serving_state`] must bind a serving lane's state before use.
+    pub fn from_shared_weights(
+        w: Arc<Qwen4Weights>,
+        ctx: CudaContext,
+        max_seq_len: usize,
+        experts: ExpertMode,
+        guard: &MemoryGuard,
+        external_state: bool,
     ) -> Result<Self, String> {
         ctx.set_current().map_err(e)?;
         let c = w.config.clone();
@@ -338,9 +441,10 @@ impl CudaQwen4Backend {
             .iter()
             .filter(|l| matches!(l.stage, Qwen4StageWeights::FullQsa { .. }))
             .count();
-        let state_bytes = qsa_layers * (2 * max_seq_len * KV_W * 2 + max_blocks * IDX_HEAD_DIM * 2)
+        let seq_state = qsa_layers * (2 * max_seq_len * KV_W * 2 + max_blocks * IDX_HEAD_DIM * 2)
             + (w.layers.len() - qsa_layers)
-                * (DN_V_HEADS * DN_HEAD_DIM * DN_HEAD_DIM * 4 + 3 * DN_CONV_DIM * 2)
+                * (DN_V_HEADS * DN_HEAD_DIM * DN_HEAD_DIM * 4 + 3 * DN_CONV_DIM * 2);
+        let state_bytes = if external_state { 0 } else { seq_state }
             + r * (RESID * 2 * 8 + c.num_experts_per_tok * (HIDDEN + c.moe_intermediate_size) * 2)
             + QSA_ROWS * (max_blocks * 4 + max_sel.div_ceil(64) * QSA_HEADS * QSA_HEAD_DIM * 4)
             + (MAX_VERIFY_B + 1) * c.vocab_size * 4;
@@ -413,6 +517,14 @@ impl CudaQwen4Backend {
             moe,
             moe_out: sbuf(&mut a, r * HIDDEN * 2)?,
         };
+        // sequence state: owned, or left unbound for an external serving lane
+        let own = |a: &mut Alloc<'_>, bytes: usize| -> Result<Mem, String> {
+            if external_state {
+                Ok(Mem::unbound())
+            } else {
+                a.buf(bytes).map(Mem::Own)
+            }
+        };
         let ple_layers = c.ple_layers_zero_based();
         let mut layers = Vec::with_capacity(w.layers.len());
         for (i, lw) in w.layers.iter().enumerate() {
@@ -420,8 +532,8 @@ impl CudaQwen4Backend {
             match lw.stage {
                 Qwen4StageWeights::Linear { .. } => {
                     rt.dn = Some(DnRt {
-                        conv: a.buf(3 * DN_CONV_DIM * 2)?,
-                        ssm: a.buf(DN_V_HEADS * DN_HEAD_DIM * DN_HEAD_DIM * 4)?,
+                        conv: own(&mut a, 3 * DN_CONV_DIM * 2)?,
+                        ssm: own(&mut a, DN_V_HEADS * DN_HEAD_DIM * DN_HEAD_DIM * 4)?,
                         pre: a.buf(MAX_VERIFY_B * DN_CONV_DIM * 2)?,
                         post: a.buf(MAX_VERIFY_B * DN_CONV_DIM * 2)?,
                         a: a.buf(MAX_VERIFY_B * DN_V_HEADS * 2)?,
@@ -430,10 +542,12 @@ impl CudaQwen4Backend {
                 }
                 Qwen4StageWeights::FullQsa { .. } => {
                     rt.qsa = Some(QsaRt {
-                        k: a.buf(max_seq_len * KV_W * 2)?,
-                        v: a.buf(max_seq_len * KV_W * 2)?,
-                        block_keys: a.buf(max_blocks * IDX_HEAD_DIM * 2)?,
-                        tail: a.buf(16 * IDX_HEAD_DIM * 2)?,
+                        k: own(&mut a, max_seq_len * KV_W * 2)?,
+                        v: own(&mut a, max_seq_len * KV_W * 2)?,
+                        block_keys: own(&mut a, max_blocks * IDX_HEAD_DIM * 2)?,
+                        tail: own(&mut a, 16 * IDX_HEAD_DIM * 2)?,
+                        block_table: 0,
+                        page_size: 0,
                     })
                 }
             }
@@ -442,8 +556,8 @@ impl CudaQwen4Backend {
             }
             if lw.ple.is_some() {
                 rt.ple = Some(PleRt {
-                    hist: a.buf(8)?,
-                    conv: a.buf(PLE_CONV_STATE * RESID * 2)?,
+                    hist: own(&mut a, 8)?,
+                    conv: own(&mut a, PLE_CONV_STATE * RESID * 2)?,
                     nrows: a.buf(MAX_VERIFY_B * RESID * 2)?,
                 });
             }
@@ -458,7 +572,7 @@ impl CudaQwen4Backend {
             out: a.buf((MAX_VERIFY_B + 1) * 4)?,
             eos: a.buf(eos.len() * 4)?,
             work: a.buf(MAX_VERIFY_B * c.vocab_size * 4)?,
-            committed: a.buf(c.vocab_size * 4)?,
+            committed: own(&mut a, c.vocab_size * 4)?,
         };
         io.eos.copy_from_host(bytes_of(&eos), &stream).map_err(e)?;
         stream.synchronize().map_err(e)?;
@@ -479,6 +593,9 @@ impl CudaQwen4Backend {
                 lora: None,
                 hooks: Vec::new(),
                 delta_gu: None,
+                moe_ids: Vec::new(),
+                moe_delta_gu: None,
+                moe_h_out: None,
                 _scratch: keep,
             },
             ik,
@@ -499,6 +616,111 @@ impl CudaQwen4Backend {
 
     pub fn weights(&self) -> &Qwen4Weights {
         &self.net.w
+    }
+
+    /// Registers `specs[0]` as statically merged into the shared weights by another backend
+    /// (its `load_lora(specs, true)`), without merging it again.
+    pub fn load_lora_premerged(
+        &mut self,
+        specs: &[LoraAdapterSpec],
+    ) -> Result<Vec<LoraAdapterInfo>, String> {
+        if self.net.lora.is_some() {
+            return Err("LoRA adapters are already loaded on this Qwen4 engine".into());
+        }
+        self.ctx.set_current().map_err(e)?;
+        let (reg, hooks, moe_ids) = self.net.lora_registry();
+        let bank = LoraBank::load_premerged(&reg, specs, &self.net.stream)?;
+        let infos = bank.infos().to_vec();
+        self.net.hooks = hooks;
+        self.net.moe_ids = moe_ids;
+        self.net.lora = Some(bank);
+        Ok(infos)
+    }
+
+    /// The resident weights, shareable with further lanes ([`Self::from_shared_weights`]).
+    pub fn shared_weights(&self) -> Arc<Qwen4Weights> {
+        Arc::clone(&self.net.w)
+    }
+
+    /// Rebinds the sequence state to a serving lane's allocations: DeltaNet conv / SSM, QSA
+    /// indexer keys / tail, PLE history, committed logits (`state`) and paged QSA K/V (`qsa`,
+    /// one per QSA layer, with block tables). Drops owned copies and every captured graph;
+    /// the position becomes `state.pos`.
+    pub fn bind_serving_state(
+        &mut self,
+        state: Qwen4DeviceStateView,
+        qsa: Vec<QsaCache>,
+    ) -> Result<(), String> {
+        self.ctx.set_current().map_err(e)?;
+        self.net.stream.synchronize().map_err(e)?;
+        let count = |f: fn(&LayerRt) -> bool| self.net.layers.iter().filter(|rt| f(rt)).count();
+        let (nl, nq, np) = (
+            count(|r| r.dn.is_some()),
+            count(|r| r.qsa.is_some()),
+            count(|r| r.ple.is_some()),
+        );
+        let v = &state;
+        let ok = v.num_linear == nl
+            && v.linear_conv_bf16.len() == nl
+            && v.linear_ssm_f32.len() == nl
+            && v.num_qsa == nq
+            && qsa.len() == nq
+            && v.qsa_indexer_block_keys_bf16.len() == nq
+            && v.qsa_indexer_raw_tail_bf16.len() == nq
+            && v.num_ple == np
+            && v.ple_token_hist_u32.len() == np
+            && v.ple_conv_hist_bf16.len() == np
+            && v.vocab_size == self.net.d.vocab
+            && v.conv_dim == DN_CONV_DIM
+            && v.kv_heads * v.head_dim == KV_W
+            && v.ssm_heads == DN_V_HEADS
+            && v.ssm_dim == DN_HEAD_DIM
+            && v.indexer_head_dim == IDX_HEAD_DIM
+            && v.indexer_compress_ratio == IDX_RATIO
+            && v.logits_ptr != 0
+            && v.pos <= self.max_seq_len
+            && qsa
+                .iter()
+                .all(|c| c.k != 0 && c.v != 0 && c.block_table != 0 && c.page_size > 0);
+        if !ok {
+            return Err("Qwen4 serving-lane state does not match this backend".into());
+        }
+        let blocks = self.max_seq_len.div_ceil(IDX_RATIO) * IDX_HEAD_DIM * 2;
+        let ext = |ptr: u64, bytes: usize| Mem::Ext { ptr, bytes };
+        let (mut li, mut qi, mut pi) = (0, 0, 0);
+        for rt in &mut self.net.layers {
+            if let Some(dn) = &mut rt.dn {
+                dn.conv = ext(v.linear_conv_bf16[li], 3 * DN_CONV_DIM * 2);
+                dn.ssm = ext(
+                    v.linear_ssm_f32[li],
+                    DN_V_HEADS * DN_HEAD_DIM * DN_HEAD_DIM * 4,
+                );
+                li += 1;
+            }
+            if let Some(q) = &mut rt.qsa {
+                let c = qsa[qi];
+                // paged K / V: never cleared (rows are written before they are attended)
+                q.k = ext(c.k, 0);
+                q.v = ext(c.v, 0);
+                q.block_table = c.block_table;
+                q.page_size = c.page_size;
+                q.block_keys = ext(v.qsa_indexer_block_keys_bf16[qi], blocks);
+                q.tail = ext(v.qsa_indexer_raw_tail_bf16[qi], 16 * IDX_HEAD_DIM * 2);
+                qi += 1;
+            }
+            if let Some(pr) = &mut rt.ple {
+                pr.hist = ext(v.ple_token_hist_u32[pi], 8);
+                pr.conv = ext(v.ple_conv_hist_bf16[pi], PLE_CONV_STATE * RESID * 2);
+                pi += 1;
+            }
+        }
+        self.net.io.committed = ext(v.logits_ptr, self.net.d.vocab * 4);
+        // captured graphs hold the previous state addresses
+        self.graphs.clear();
+        self.pos = v.pos;
+        self.last_verify = 0;
+        self.upload_i32(|io| &mut io.pos, v.pos as i32)?;
+        self.net.stream.synchronize().map_err(e)
     }
 
     pub fn moe_mode(&self) -> MoeMode {
@@ -719,9 +941,17 @@ fn hook(
 
 impl Net {
     /// Every adaptable linear of the checkpoint (canonical PEFT keys) and its hook ids.
-    fn lora_registry(&self) -> (LoraHookRegistry, Vec<HashMap<&'static str, usize>>) {
+    #[allow(clippy::type_complexity)]
+    fn lora_registry(
+        &self,
+    ) -> (
+        LoraHookRegistry,
+        Vec<HashMap<&'static str, usize>>,
+        Vec<[usize; 3]>,
+    ) {
         let mut reg = LoraHookRegistry::new();
         let mut ids = Vec::with_capacity(self.w.layers.len() + 1);
+        let mut moe_ids = Vec::with_capacity(self.w.layers.len());
         let hc = |reg: &mut LoraHookRegistry, pre: &str, w: &Qwen4HcWeights| {
             let low = w.mix_down_bf16.len_bytes() / 2 / RESID;
             reg.add(hook(
@@ -956,6 +1186,28 @@ impl Net {
                 bf16_target(&mw.shared_expert_gate_bf16, 1),
             ));
             m.insert("sh_sg", sg);
+            // routed experts: gate | up into delta_gu [pairs, 2 I], down into y [pairs, H]
+            let it = self.d.inter;
+            let mut ex = [0usize; 3];
+            for (i, (key, kin, out, off, ld)) in [
+                ("gate_proj", HIDDEN, it, 0, 2 * it),
+                ("up_proj", HIDDEN, it, it, 2 * it),
+                ("down_proj", it, HIDDEN, 0, HIDDEN),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ex[i] = reg.add_moe(LoraMoeHookDesc {
+                    key: format!("{mlp}.experts.{key}"),
+                    n_experts: e_n,
+                    topk: self.d.topk,
+                    in_features: kin,
+                    out_rows: out,
+                    row_offset: off,
+                    ld_out: ld,
+                });
+            }
+            moe_ids.push(ex);
             ids.push(m);
         }
         let mut g: HashMap<&'static str, usize> = HashMap::new();
@@ -972,7 +1224,15 @@ impl Net {
         ));
         g.insert("lm_head", lm);
         ids.push(g);
-        (reg, ids)
+        (reg, ids, moe_ids)
+    }
+
+    /// Whether routed-expert hook `which` (0 gate, 1 up, 2 down) of layer `l` is adapted.
+    fn moe_lora_hooked(&self, l: usize, which: usize) -> bool {
+        match (&self.lora, self.moe_ids.get(l)) {
+            (Some(bank), Some(ids)) => bank.moe_hooked(ids[which]),
+            _ => false,
+        }
     }
 
     /// LoRA side branch of hook `name` of layer `l` (`self.w.layers.len()` = global).
@@ -1464,8 +1724,8 @@ impl Net {
         let cache = QsaCache {
             k: p(&q.k),
             v: p(&q.v),
-            block_table: 0,
-            page_size: 0,
+            block_table: q.block_table,
+            page_size: q.page_size,
         };
         let sel = QsaSelection {
             idx: sc.sel_idx,
@@ -1589,7 +1849,11 @@ impl Net {
             down_scale: mw.shared_down.scale_ptr().unwrap_or(0),
         };
         let sc = &self.s;
-        if !self.lora.as_ref().is_some_and(|b| b.any_hooked()) {
+        if !self
+            .lora
+            .as_ref()
+            .is_some_and(|b| b.any_hooked() || b.any_moe_hooked())
+        {
             return self.k.moe_forward(
                 &self.stream,
                 d.mode,
@@ -1619,7 +1883,74 @@ impl Net {
             &|logits| self.lora(l, "router", x, HIDDEN, logits, m, LoraOut::Bf16Add),
         )?;
         k.moe_align(s, &sc.routing, m, d.topk, d.experts)?;
-        k.moe_experts(s, d.mode, x, &experts, &sc.routing, &sc.moe, m, d.topk)?;
+        // routed-expert LoRA: pre-SiLU gate | up deltas per (token, k) pair, and the down
+        // delta added into y [pairs, H] before the combine
+        let bank = self.lora.as_ref().expect("hooked");
+        let ex = self.moe_ids.get(l).copied();
+        let ex_gu = self.moe_lora_hooked(l, 0) || self.moe_lora_hooked(l, 1);
+        let ex_dn = self.moe_lora_hooked(l, 2);
+        let lerr = |m: String| CudaError {
+            code: 1,
+            name: "CUDA_ERROR_INVALID_VALUE".into(),
+            message: m,
+            op: "lora",
+        };
+        let dgu = match (&self.moe_delta_gu, ex, ex_gu) {
+            (Some(buf), Some(ids), true) => {
+                for h in [ids[0], ids[1]] {
+                    bank.apply_moe(
+                        s,
+                        h,
+                        0,
+                        x,
+                        HIDDEN,
+                        false,
+                        sc.routing.topk_ids,
+                        m,
+                        p(buf),
+                        MoeOut::PairWrite,
+                    )
+                    .map_err(lerr)?;
+                }
+                p(buf)
+            }
+            _ => 0,
+        };
+        let w4a4 = matches!(d.mode, MoeMode::W4A4);
+        let h_out = match (&self.moe_h_out, ex_dn && w4a4) {
+            (Some(buf), true) => p(buf),
+            _ => 0,
+        };
+        k.moe_stage_lora(
+            s,
+            d.mode,
+            x,
+            &experts,
+            &sc.routing,
+            &sc.moe,
+            m,
+            d.topk,
+            1,
+            dgu,
+            h_out,
+        )?;
+        k.moe_stage(s, d.mode, x, &experts, &sc.routing, &sc.moe, m, d.topk, 2)?;
+        if let (Some(ids), true) = (ex, ex_dn) {
+            let h = if w4a4 { h_out } else { sc.moe.h };
+            bank.apply_moe(
+                s,
+                ids[2],
+                0,
+                h,
+                d.inter,
+                true,
+                sc.routing.topk_ids,
+                m,
+                sc.moe.y,
+                MoeOut::PairAdd,
+            )
+            .map_err(lerr)?;
+        }
         let gu = self.lora_hooked(l, "sh_g") || self.lora_hooked(l, "sh_u");
         let delta = match (&self.delta_gu, gu && m <= MAX_VERIFY_B) {
             (Some(buf), true) => {
@@ -1970,6 +2301,14 @@ impl Qwen4Backend for CudaQwen4Backend {
 
     fn state_view(&self) -> Option<Qwen4DeviceStateView> {
         let n = &self.net;
+        // paged / lane-bound state is snapshotted by its serving lane
+        if n.layers
+            .iter()
+            .any(|rt| rt.qsa.as_ref().is_some_and(|q| q.page_size > 0))
+            || p(&n.io.committed) == 0
+        {
+            return None;
+        }
         let mut v = Qwen4DeviceStateView {
             pos: self.pos,
             vocab_size: n.d.vocab,
@@ -2022,6 +2361,14 @@ impl Qwen4Backend for CudaQwen4Backend {
         }
     }
 
+    fn bind_serving_state(
+        &mut self,
+        state: Qwen4DeviceStateView,
+        qsa: Vec<QsaCache>,
+    ) -> Result<(), String> {
+        CudaQwen4Backend::bind_serving_state(self, state, qsa)
+    }
+
     fn load_lora(
         &mut self,
         specs: &[LoraAdapterSpec],
@@ -2035,8 +2382,21 @@ impl Qwen4Backend for CudaQwen4Backend {
         }
         self.ctx.set_current().map_err(e)?;
         self.net.stream.synchronize().map_err(e)?;
-        let (reg, hooks) = self.net.lora_registry();
+        let (reg, hooks, moe_ids) = self.net.lora_registry();
         let bank = LoraBank::load(&reg, specs, merge_static, &self.net.stream, PREFILL_ROWS)?;
+        if bank.any_moe_hooked() {
+            let pairs = PREFILL_ROWS * self.net.d.topk;
+            let it = self.net.d.inter;
+            let mut dgu = DeviceBuffer::alloc(pairs * 2 * it * 2).map_err(e)?;
+            dgu.memset_zero(&self.net.stream).map_err(e)?;
+            self.net.moe_delta_gu = Some(dgu);
+            if matches!(self.net.d.mode, MoeMode::W4A4) {
+                let mut h = DeviceBuffer::alloc(pairs * it * 2).map_err(e)?;
+                h.memset_zero(&self.net.stream).map_err(e)?;
+                self.net.moe_h_out = Some(h);
+            }
+        }
+        self.net.moe_ids = moe_ids;
         if bank.any_hooked() {
             let mut buf =
                 DeviceBuffer::alloc(MAX_VERIFY_B * 2 * self.net.d.sh_inter * 2).map_err(e)?;
@@ -2054,6 +2414,7 @@ impl Qwen4Backend for CudaQwen4Backend {
     }
 
     fn select_lora(&mut self, name: Option<&str>) -> Result<AdapterFingerprint, String> {
+        self.ctx.set_current().map_err(e)?;
         match self.net.lora.as_mut() {
             Some(bank) => bank.select(name, &self.net.stream),
             None => match name {
@@ -2487,8 +2848,10 @@ mod lora_tests {
         let mut plain = engine(&dir, false);
         let base_ref = run(&mut plain);
         drop(plain);
+        // "c": routed-expert LoRA (shared-A 3D gate_up + per-expert w2) on layer 2
+        let (c, ..) = expert_adapter(&cfg, 2, "c");
         let mut e = engine(&dir, false);
-        e.load_lora_adapters(&[a.clone(), b.clone()], false)
+        e.load_lora_adapters(&[a.clone(), b.clone(), c.clone()], false)
             .unwrap();
         assert!(e
             .select_lora(Some("nope"))
@@ -2523,6 +2886,32 @@ mod lora_tests {
         let base2 = run(&mut e);
         e.select_lora(Some("b")).unwrap();
         let b1 = run(&mut e);
+        e.select_lora(Some("c")).unwrap();
+        let c1 = run(&mut e);
+        e.select_lora(None).unwrap();
+        let base3 = run(&mut e);
+        assert_eq!(
+            bits(&base3.1),
+            bits(&base_ref.1),
+            "base decode after routed-expert adapter"
+        );
+        e.select_lora(Some("c")).unwrap();
+        let c2 = run(&mut e);
+        assert_eq!(
+            bits(&c1.0),
+            bits(&c2.0),
+            "routed-expert adapter prefill not reproduced"
+        );
+        assert_eq!(
+            bits(&c1.1),
+            bits(&c2.1),
+            "routed-expert adapter decode not reproduced"
+        );
+        assert_ne!(
+            bits(&c1.1),
+            bits(&base_ref.1),
+            "routed-expert adapter had no effect"
+        );
         assert_eq!(e.select_lora(Some("a")).unwrap(), fa);
         let a2 = run(&mut e);
         assert_eq!(bits(&a1.0), bits(&a2.0), "adapter a prefill not reproduced");
@@ -2540,7 +2929,8 @@ mod lora_tests {
             "adapter switches recaptured graphs"
         );
         println!(
-            "qwen4 LoRA a -> base -> b -> a with graphs: 0 ULP, {captures} captures, 0 recaptures"
+            "qwen4 LoRA a -> base -> b -> c (routed experts) -> base -> c -> a with graphs: 0 ULP, \
+             {captures} captures, 0 recaptures"
         );
 
         // DFlash2 speculative greedy == plain greedy under an adapter, across switches
@@ -2566,7 +2956,7 @@ mod lora_tests {
             out
         };
         let mut results = Vec::new();
-        for name in [Some("a"), Some("b"), None, Some("a")] {
+        for name in [Some("a"), Some("b"), None, Some("a"), Some("c")] {
             e.select_lora(name).unwrap();
             let plain = greedy(&mut e);
             let spec = generate_dflash2_greedy(&mut e, &mut draft, &prompt(), options, None)
@@ -2589,6 +2979,394 @@ mod lora_tests {
             after_spec,
             "switching recaptured verify graphs"
         );
-        println!("qwen4 LoRA DFlash2 == plain greedy under a / b / base (0 token drift)");
+        println!("qwen4 LoRA DFlash2 == plain greedy under a / b / base / c (routed experts) (0 token drift)");
+    }
+    fn bfr(v: f32) -> f64 {
+        let b = v.to_bits();
+        f32::from_bits(((b + 0x7FFF + ((b >> 16) & 1)) >> 16) << 16) as f64
+    }
+
+    fn dl(ptr: u64, n: usize) -> Vec<u8> {
+        let mut v = vec![0u8; n];
+        bare_cuda::copy_from_device_sync(&mut v, ptr).unwrap();
+        v
+    }
+
+    fn bf16s(v: &[u8]) -> Vec<f64> {
+        v.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f32::from_bits((u16::from_le_bytes(c) as u32) << 16) as f64)
+            .collect()
+    }
+
+    fn e4m3(b: u8) -> f64 {
+        let (e, m) = (((b >> 3) & 0xF) as i32, (b & 7) as f64);
+        let v = if e == 0 {
+            m / 8.0 * 2f64.powi(-6)
+        } else {
+            (1.0 + m / 8.0) * 2f64.powi(e - 7)
+        };
+        if b & 0x80 != 0 {
+            -v
+        } else {
+            v
+        }
+    }
+
+    /// Dequantized NVFP4 rows `[rows, k]` (`packed [rows, k / 2]` low nibble = even column,
+    /// ue4m3 `[rows, k / 16]`, global `s2`).
+    fn dequant(packed: &[u8], scales: &[u8], s2: f64, rows: usize, k: usize) -> Vec<f64> {
+        const E2M1: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        let mut w = vec![0f64; rows * k];
+        for r in 0..rows {
+            for c in 0..k {
+                let byte = packed[r * k / 2 + c / 2];
+                let code = if c % 2 == 0 { byte & 0xF } else { byte >> 4 };
+                let v = E2M1[(code & 7) as usize] * if code & 8 != 0 { -1.0 } else { 1.0 };
+                w[r * k + c] = v * e4m3(scales[r * k / 16 + c / 16]) * s2;
+            }
+        }
+        w
+    }
+
+    fn dot(a: &[f64], b: &[f64]) -> f64 {
+        a.iter().zip(b).map(|(x, y)| x * y).sum()
+    }
+
+    fn cos64(a: &[f64], b: &[f64]) -> f64 {
+        dot(a, b) / (dot(a, a).sqrt() * dot(b, b).sqrt()).max(1e-30)
+    }
+
+    /// Routed-expert adapter on layer `l`: fused 3D `gate_up_proj` with one shared `A`
+    /// (`[1, r, H]`, expert stride 0) and per-expert `B [E, 2 I, r]`; per-expert 2D `w2`
+    /// (down) for every expert except expert 3 (zero slice). Returns the spec and
+    /// `(A_gu [r, H], B_gu [E][2 I, r], A_d [E][r, I], B_d [E][H, r], scale)` in BF16-exact f64.
+    #[allow(clippy::type_complexity)]
+    fn expert_adapter(
+        cfg: &Qwen4Config,
+        l: usize,
+        name: &str,
+    ) -> (
+        LoraAdapterSpec,
+        Vec<f64>,
+        Vec<Vec<f64>>,
+        Vec<Vec<f64>>,
+        Vec<Vec<f64>>,
+        f64,
+    ) {
+        let (e_n, h, it, r) = (cfg.num_experts, HIDDEN, cfg.moe_intermediate_size, 8usize);
+        let pre = format!("base_model.model.model.language_model.layers.{l}.mlp.experts");
+        let agu = values(901, r * h, 0.1);
+        let bgu: Vec<Vec<f32>> = (0..e_n)
+            .map(|e| values(910 + e as u64, 2 * it * r, 0.1))
+            .collect();
+        let ad: Vec<Vec<f32>> = (0..e_n)
+            .map(|e| values(950 + e as u64, r * it, 0.1))
+            .collect();
+        let bd: Vec<Vec<f32>> = (0..e_n)
+            .map(|e| values(990 + e as u64, h * r, 0.1))
+            .collect();
+        let mut t = vec![
+            (
+                format!("{pre}.gate_up_proj.lora_A.weight"),
+                vec![1, r, h],
+                agu.clone(),
+            ),
+            (
+                format!("{pre}.gate_up_proj.lora_B.weight"),
+                vec![e_n, 2 * it, r],
+                bgu.concat(),
+            ),
+        ];
+        for e in (0..e_n).filter(|&e| e != 3) {
+            t.push((
+                format!("{pre}.{e}.w2.lora_A.weight"),
+                vec![r, it],
+                ad[e].clone(),
+            ));
+            t.push((
+                format!("{pre}.{e}.w2.lora_B.weight"),
+                vec![h, r],
+                bd[e].clone(),
+            ));
+        }
+        let dir =
+            std::env::temp_dir().join(format!("bare-lora-qwen4-moe-{}-{name}", std::process::id()));
+        write_adapter(&dir, r#"{"peft_type":"LORA","r":8,"lora_alpha":16}"#, &t);
+        let f = |v: &[f32]| v.iter().map(|&x| bfr(x)).collect::<Vec<f64>>();
+        let mut adf: Vec<Vec<f64>> = ad.iter().map(|v| f(v)).collect();
+        adf[3] = vec![0.0; r * it];
+        let spec = LoraAdapterSpec {
+            name: name.into(),
+            dir,
+            scale: 1.0,
+        };
+        (
+            spec,
+            f(&agu),
+            bgu.iter().map(|v| f(v)).collect(),
+            adf,
+            bd.iter().map(|v| f(v)).collect(),
+            2.0,
+        )
+    }
+
+    #[test]
+    fn qwen4_moe_expert_lora_matches_fp32_reference() {
+        let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dir) = synthetic() else { return };
+        let cfg = Qwen4Config::from_dir(&dir).unwrap();
+        let (e_n, h, it, r, topk) = (
+            cfg.num_experts,
+            HIDDEN,
+            cfg.moe_intermediate_size,
+            8usize,
+            cfg.num_experts_per_tok,
+        );
+        let l = 1usize;
+        let (spec, agu, bgu, ad, bd, scale) = expert_adapter(&cfg, l, "ex");
+        let guard = MemoryGuard::new(Default::default());
+        for mode in [ExpertMode::W4A16, ExpertMode::W4A4] {
+            let device = bare_cuda::CudaDevice::get(0).unwrap();
+            let ctx = CudaContext::primary(&device).unwrap();
+            let mut be = CudaQwen4Backend::load(&dir, ctx, 512, false, mode, &guard).unwrap();
+            let infos = be.load_lora(std::slice::from_ref(&spec), false).unwrap();
+            assert_eq!(infos[0].num_modules, 3);
+            assert!(be.load_lora(std::slice::from_ref(&spec), true).is_err());
+            let mw = &be.net.w.layers[l].moe;
+            let w13p = dl(p(&mw.w13_packed), mw.w13_packed.len_bytes());
+            let w13s = dl(p(&mw.w13_scale), mw.w13_scale.len_bytes());
+            let w13s2 = dl(p(&mw.w13_scale2), mw.w13_scale2.len_bytes());
+            let w2p = dl(p(&mw.w2_packed), mw.w2_packed.len_bytes());
+            let w2s = dl(p(&mw.w2_scale), mw.w2_scale.len_bytes());
+            let w2s2 = dl(p(&mw.w2_scale2), mw.w2_scale2.len_bytes());
+            let f32s = |v: &[u8]| {
+                v.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f32::from_le_bytes(c) as f64)
+                    .collect::<Vec<f64>>()
+            };
+            let (s13, s2d) = (f32s(&w13s2), f32s(&w2s2));
+            let (w13_row, w13_srow) = (h / 2, h / 16);
+            let (w2_row, w2_srow) = (it / 2, it / 16);
+            let mut w13 = Vec::new();
+            let mut w2 = Vec::new();
+            for e in 0..e_n {
+                let g = dequant(
+                    &w13p[e * 2 * it * w13_row..(e * 2 * it + it) * w13_row],
+                    &w13s[e * 2 * it * w13_srow..(e * 2 * it + it) * w13_srow],
+                    s13[2 * e],
+                    it,
+                    h,
+                );
+                let u = dequant(
+                    &w13p[(e * 2 * it + it) * w13_row..(e + 1) * 2 * it * w13_row],
+                    &w13s[(e * 2 * it + it) * w13_srow..(e + 1) * 2 * it * w13_srow],
+                    s13[2 * e + 1],
+                    it,
+                    h,
+                );
+                w13.push((g, u));
+                w2.push(dequant(
+                    &w2p[e * h * w2_row..(e + 1) * h * w2_row],
+                    &w2s[e * h * w2_srow..(e + 1) * h * w2_srow],
+                    s2d[e],
+                    h,
+                    it,
+                ));
+            }
+            let lora = |a: &[f64], b: &[f64], x: &[f64], k: usize, n: usize| -> Vec<f64> {
+                let t: Vec<f64> = (0..r).map(|j| dot(&a[j * k..(j + 1) * k], x)).collect();
+                (0..n)
+                    .map(|nn| scale * dot(&b[nn * r..(nn + 1) * r], &t))
+                    .collect()
+            };
+            for (rng, m) in (77u64..).zip([1usize, 8, 37]) {
+                // W4A4 quantizes x to e2m1 with the static (synthetic) input scale
+                let amp = if matches!(mode, ExpertMode::W4A16) {
+                    2.0
+                } else {
+                    0.5
+                };
+                let xs: Vec<u16> = values(rng, m * h, amp)
+                    .iter()
+                    .map(|&v| {
+                        let b = v.to_bits();
+                        ((b + 0x7FFF + ((b >> 16) & 1)) >> 16) as u16
+                    })
+                    .collect();
+                let xb: Vec<u8> = xs.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let xf = bf16s(&xb);
+                let mut ys = Vec::new();
+                for name in [Some("ex"), None] {
+                    be.select_lora(name).unwrap();
+                    bare_cuda::copy_to_device_sync(be.net.s.mixed, &xb).unwrap();
+                    be.net.moe(l, &be.net.w.layers[l].moe, m).unwrap();
+                    be.net.stream.synchronize().unwrap();
+                    let ids: Vec<i32> = dl(be.net.s.routing.topk_ids, m * topk * 4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| i32::from_le_bytes(c))
+                        .collect();
+                    ys.push((ids, bf16s(&dl(be.net.s.moe.y, m * topk * h * 2))));
+                }
+                let ((ids, y_a), (ids_b, y_b)) = (&ys[0], &ys[1]);
+                assert_eq!(ids, ids_b, "routing must not depend on routed-expert LoRA");
+                let (mut ref_a, mut ref_b) = (Vec::new(), Vec::new());
+                for (pr, &id) in ids.iter().enumerate() {
+                    let (t, e) = (pr / topk, id as usize);
+                    let x = &xf[t * h..(t + 1) * h];
+                    let (wg, wu) = &w13[e];
+                    let gb: Vec<f64> = (0..it).map(|j| dot(&wg[j * h..(j + 1) * h], x)).collect();
+                    let ub: Vec<f64> = (0..it).map(|j| dot(&wu[j * h..(j + 1) * h], x)).collect();
+                    let dgu = lora(&agu, &bgu[e], x, h, 2 * it);
+                    for with in [true, false] {
+                        let hv: Vec<f64> = (0..it)
+                            .map(|j| {
+                                let (g, u) = if with {
+                                    (gb[j] + dgu[j], ub[j] + dgu[it + j])
+                                } else {
+                                    (gb[j], ub[j])
+                                };
+                                g / (1.0 + (-g).exp()) * u
+                            })
+                            .collect();
+                        let mut y: Vec<f64> = (0..h)
+                            .map(|n| dot(&w2[e][n * it..(n + 1) * it], &hv))
+                            .collect();
+                        if with {
+                            for (yy, d) in y.iter_mut().zip(lora(&ad[e], &bd[e], &hv, it, h)) {
+                                *yy += d;
+                            }
+                            ref_a.extend(y);
+                        } else {
+                            ref_b.extend(y);
+                        }
+                    }
+                }
+                let ca = cos64(y_a, &ref_a);
+                let cb = cos64(y_b, &ref_b);
+                let dg: Vec<f64> = y_a.iter().zip(y_b).map(|(a, b)| a - b).collect();
+                let dr: Vec<f64> = ref_a.iter().zip(&ref_b).map(|(a, b)| a - b).collect();
+                let cd = cos64(&dg, &dr);
+                let rel = (dot(&dr, &dr) / dot(&ref_b, &ref_b)).sqrt();
+                println!(
+                    "qwen4 routed-expert LoRA {mode:?} M={m}: y cos vs fp32 ref {ca:.7} (base {cb:.7}), \
+                     LoRA delta cos {cd:.7} (|delta| / |y| {rel:.3})"
+                );
+                // W4A4: FP4 activations alone put the base expert output at cos ~0.986
+                let tol = if matches!(mode, ExpertMode::W4A16) {
+                    0.9999
+                } else {
+                    0.98
+                };
+                assert!(
+                    ca >= tol && cd >= tol,
+                    "{mode:?} M={m}: cos {ca} / delta {cd}"
+                );
+            }
+        }
+    }
+    /// Greedy tokens and per-step logits bits.
+    type Trace = (Vec<u32>, Vec<Vec<u32>>);
+
+    const LANE_STEPS: usize = 10;
+
+    fn solo_trace(dir: &std::path::Path, specs: &[LoraAdapterSpec], name: Option<&str>) -> Trace {
+        let mut e = engine(dir, false);
+        e.set_full_prefill_logits(false);
+        e.load_lora_adapters(specs, false).unwrap();
+        e.select_lora(name).unwrap();
+        e.reset_caches().unwrap();
+        let mut t = e.prefill(&prompt()).unwrap();
+        let (mut toks, mut logits) = (vec![t], vec![bits(e.logits())]);
+        for _ in 0..LANE_STEPS {
+            t = e.decode_step(t).unwrap();
+            toks.push(t);
+            logits.push(bits(e.logits()));
+        }
+        (toks, logits)
+    }
+
+    #[test]
+    fn qwen4_paged_lanes_match_solo() {
+        let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dir) = synthetic() else { return };
+        let cfg = Qwen4Config::from_dir(&dir).unwrap();
+        let (a, b) = adapters(&cfg);
+        let (c, ..) = expert_adapter(&cfg, 2, "c");
+        let specs = [a, b, c];
+        let names = [Some("a"), Some("b"), Some("c"), None];
+        let solo: Vec<Trace> = names.iter().map(|n| solo_trace(&dir, &specs, *n)).collect();
+        let guard = MemoryGuard::new(Default::default());
+        let t0 = std::time::Instant::now();
+        let mut lanes = Qwen4Engine::load_paged_cuda_lanes(
+            &dir,
+            0,
+            2,
+            512,
+            false,
+            ExpertMode::W4A16,
+            Some(&dir.join("Dflash2")),
+            None,
+            &specs,
+            false,
+            &guard,
+        )
+        .unwrap();
+        let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(lanes.len(), 2);
+        assert!(lanes[0]
+            .select_lora(Some("zzz"))
+            .unwrap_err()
+            .starts_with("model_not_found"));
+        // rounds of (lane 0 adapter, lane 1 adapter), both lanes stepping interleaved
+        for (r, pair) in [[0usize, 1], [2, 3], [1, 0], [3, 2]].iter().enumerate() {
+            let mut traces: Vec<Trace> = Vec::new();
+            let mut next = Vec::new();
+            for (lane, &ad) in lanes.iter_mut().zip(pair) {
+                lane.select_lora(names[ad]).unwrap();
+                lane.reset_caches().unwrap();
+                let t = lane.prefill(&prompt()).unwrap();
+                traces.push((vec![t], vec![bits(lane.logits())]));
+                next.push(t);
+            }
+            for _ in 0..LANE_STEPS {
+                for (i, lane) in lanes.iter_mut().enumerate() {
+                    next[i] = lane.decode_step(next[i]).unwrap();
+                    traces[i].0.push(next[i]);
+                    traces[i].1.push(bits(lane.logits()));
+                }
+            }
+            for (i, &ad) in pair.iter().enumerate() {
+                assert_eq!(
+                    traces[i].0, solo[ad].0,
+                    "round {r} lane {i} ({:?}): greedy tokens != solo",
+                    names[ad]
+                );
+                assert!(
+                    traces[i].1 == solo[ad].1,
+                    "round {r} lane {i} ({:?}): logits != solo (bitwise)",
+                    names[ad]
+                );
+            }
+            for lane in lanes.iter_mut() {
+                lane.release().unwrap();
+            }
+        }
+        assert_ne!(solo[0].1, solo[1].1);
+        assert_ne!(solo[2].1, solo[3].1);
+        // the last lane releases the context, the shared weights and the page pool
+        while let Some(lane) = lanes.pop() {
+            drop(lane);
+        }
+        println!(
+            "qwen4 paged lanes: 2 shared-weight lanes (loaded in {load_ms:.0} ms) x adapters a / b / c (routed experts) / base, \
+             interleaved, == solo engines bit-for-bit ({} greedy tokens each)",
+            LANE_STEPS + 1
+        );
     }
 }

@@ -740,7 +740,8 @@ extern "C" __global__ void moe_nvfp4_w13_swiglu_bf16(
     int inter,
     float gate_cap,
     float up_cap,
-    uint16_t* __restrict__ act_out
+    uint16_t* __restrict__ act_out,
+    const uint16_t* __restrict__ delta_gu
 ) {
     __shared__ float sx[2304];
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
@@ -794,6 +795,11 @@ extern "C" __global__ void moe_nvfp4_w13_swiglu_bf16(
     acc_g = warp_reduce_sum(acc_g);
     acc_u = warp_reduce_sum(acc_u);
     if (lane == 0) {
+        if (delta_gu) {  // routed-expert LoRA pre-activation deltas [slots, 2 inter] (gate | up)
+            const uint16_t* dgu = delta_gu + (size_t)slot * 2 * inter;
+            acc_g += bf16_to_f32(dgu[warp]);
+            acc_u += bf16_to_f32(dgu[inter + warp]);
+        }
         float sig = sigmoidf(acc_g);
         float g_cap = (gate_cap > 0.0f) ? (gate_cap * tanhf(acc_g / gate_cap)) : acc_g;
         float u_cap = (up_cap > 0.0f) ? (up_cap * tanhf(acc_u / up_cap)) : acc_u;
@@ -872,7 +878,8 @@ extern "C" __global__ void moe_mxfp8_w13_swiglu_bf16(
     int inter,
     float gate_cap,
     float up_cap,
-    uint16_t* __restrict__ act_out
+    uint16_t* __restrict__ act_out,
+    const uint16_t* __restrict__ delta_gu
 ) {
     __shared__ float sx[2304];
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
@@ -922,6 +929,11 @@ extern "C" __global__ void moe_mxfp8_w13_swiglu_bf16(
     acc_g = warp_reduce_sum(acc_g);
     acc_u = warp_reduce_sum(acc_u);
     if (lane == 0) {
+        if (delta_gu) {  // routed-expert LoRA pre-activation deltas [slots, 2 inter] (gate | up)
+            const uint16_t* dgu = delta_gu + (size_t)slot * 2 * inter;
+            acc_g += bf16_to_f32(dgu[warp]);
+            acc_u += bf16_to_f32(dgu[inter + warp]);
+        }
         float sig = sigmoidf(acc_g);
         float g_cap = (gate_cap > 0.0f) ? (gate_cap * tanhf(acc_g / gate_cap)) : acc_g;
         float u_cap = (up_cap > 0.0f) ? (up_cap * tanhf(acc_u / up_cap)) : acc_u;
@@ -2381,7 +2393,8 @@ extern "C" __global__ void moe_nvfp4_w13_swiglu_batch_bf16(
     int inter,
     float gate_cap,
     float up_cap,
-    uint16_t* __restrict__ act_out
+    uint16_t* __restrict__ act_out,
+    const uint16_t* __restrict__ delta_gu
 ) {
     __shared__ float sx[2304];
     int t = blockIdx.y >> 3;
@@ -2436,6 +2449,11 @@ extern "C" __global__ void moe_nvfp4_w13_swiglu_batch_bf16(
     acc_g = warp_reduce_sum(acc_g);
     acc_u = warp_reduce_sum(acc_u);
     if (lane == 0) {
+        if (delta_gu) {  // routed-expert LoRA pre-activation deltas [slots, 2 inter] (gate | up)
+            const uint16_t* dgu = delta_gu + (size_t)flat_slot * 2 * inter;
+            acc_g += bf16_to_f32(dgu[warp]);
+            acc_u += bf16_to_f32(dgu[inter + warp]);
+        }
         float sig = sigmoidf(acc_g);
         float g_cap = (gate_cap > 0.0f) ? (gate_cap * tanhf(acc_g / gate_cap)) : acc_g;
         float u_cap = (up_cap > 0.0f) ? (up_cap * tanhf(acc_u / up_cap)) : acc_u;
@@ -2510,7 +2528,8 @@ extern "C" __global__ void moe_mxfp8_w13_swiglu_batch_bf16(
     int inter,
     float gate_cap,
     float up_cap,
-    uint16_t* __restrict__ act_out
+    uint16_t* __restrict__ act_out,
+    const uint16_t* __restrict__ delta_gu
 ) {
     __shared__ float sx[2304];
     int t = blockIdx.y >> 3;
@@ -2561,6 +2580,11 @@ extern "C" __global__ void moe_mxfp8_w13_swiglu_batch_bf16(
     acc_g = warp_reduce_sum(acc_g);
     acc_u = warp_reduce_sum(acc_u);
     if (lane == 0) {
+        if (delta_gu) {  // routed-expert LoRA pre-activation deltas [slots, 2 inter] (gate | up)
+            const uint16_t* dgu = delta_gu + (size_t)flat_slot * 2 * inter;
+            acc_g += bf16_to_f32(dgu[warp]);
+            acc_u += bf16_to_f32(dgu[inter + warp]);
+        }
         float sig = sigmoidf(acc_g);
         float g_cap = (gate_cap > 0.0f) ? (gate_cap * tanhf(acc_g / gate_cap)) : acc_g;
         float u_cap = (up_cap > 0.0f) ? (up_cap * tanhf(acc_u / up_cap)) : acc_u;
@@ -2971,7 +2995,8 @@ __device__ __forceinline__ void moe_nvfp4_w13_prefill_core(
     int inter,
     float gate_cap,
     float up_cap,
-    uint16_t* __restrict__ act_out
+    uint16_t* __restrict__ act_out,
+    const uint16_t* __restrict__ delta_gu
 ) {
     int k_packed = hidden >> 1;
     int k_blocks = hidden >> 4;
@@ -3099,6 +3124,11 @@ __device__ __forceinline__ void moe_nvfp4_w13_prefill_core(
         float g = warp_reduce_sum(acc_g[c]);
         float uval = warp_reduce_sum(acc_u[c]);
         if (lane == 0) {
+            if (delta_gu) {  // routed-expert LoRA pre-activation deltas [slots, 2 inter] (gate | up)
+                const uint16_t* dgu = delta_gu + (size_t)slots[c] * 2 * inter;
+                g += bf16_to_f32(dgu[warp]);
+                uval += bf16_to_f32(dgu[inter + warp]);
+            }
             float sig = sigmoidf(g);
             float g_cap = (gate_cap > 0.0f) ? (gate_cap * tanhf(g / gate_cap)) : g;
             float u_cap = (up_cap > 0.0f) ? (up_cap * tanhf(uval / up_cap)) : uval;
@@ -3122,7 +3152,8 @@ extern "C" __global__ void moe_nvfp4_w13_grouped_prefill_bf16(
     int inter,
     float gate_cap,
     float up_cap,
-    uint16_t* __restrict__ act_out
+    uint16_t* __restrict__ act_out,
+    const uint16_t* __restrict__ delta_gu
 ) {
     int u = blockIdx.y;
     if (u >= *num_unique) return;
@@ -3161,7 +3192,7 @@ extern "C" __global__ void moe_nvfp4_w13_grouped_prefill_bf16(
     if (warp >= inter) return;
 
 #define W13_CORE(N) moe_nvfp4_w13_prefill_core<N>(w13_weight, w13_scale, w13_amax, w13_outer_denom, \
-        xrow4, slots, gammas, e, warp, lane, hidden, inter, gate_cap, up_cap, act_out)
+        xrow4, slots, gammas, e, warp, lane, hidden, inter, gate_cap, up_cap, act_out, delta_gu)
     switch (cnt) {
         case 1: W13_CORE(1); break;
         case 2: W13_CORE(2); break;
@@ -3190,7 +3221,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void moe_nvfp4_w13_grouped_bf16(
     int inter,
     float gate_cap,
     float up_cap,
-    uint16_t* __restrict__ act_out
+    uint16_t* __restrict__ act_out,
+    const uint16_t* __restrict__ delta_gu
 ) {
     int u = blockIdx.y;
     if (u >= *num_unique) return;
@@ -3268,6 +3300,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void moe_nvfp4_w13_grouped_bf16(
         float g = warp_reduce_sum(acc_g0);
         float uval = warp_reduce_sum(acc_u0);
         if (lane == 0) {
+            if (delta_gu) {  // routed-expert LoRA pre-activation deltas [slots, 2 inter] (gate | up)
+                const uint16_t* dgu = delta_gu + (size_t)sl0 * 2 * inter;
+                g += bf16_to_f32(dgu[warp]);
+                uval += bf16_to_f32(dgu[inter + warp]);
+            }
             float sig = sigmoidf(g);
             float g_cap = (gate_cap > 0.0f) ? (gate_cap * tanhf(g / gate_cap)) : g;
             float u_cap = (up_cap > 0.0f) ? (up_cap * tanhf(uval / up_cap)) : uval;
@@ -3392,6 +3429,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void moe_nvfp4_w13_grouped_bf16(
         float g = warp_reduce_sum(acc_g[c]);
         float uval = warp_reduce_sum(acc_u[c]);
         if (lane == 0) {
+            if (delta_gu) {  // routed-expert LoRA pre-activation deltas [slots, 2 inter] (gate | up)
+                const uint16_t* dgu = delta_gu + (size_t)slots[c] * 2 * inter;
+                g += bf16_to_f32(dgu[warp]);
+                uval += bf16_to_f32(dgu[inter + warp]);
+            }
             float sig = sigmoidf(g);
             float g_cap = (gate_cap > 0.0f) ? (gate_cap * tanhf(g / gate_cap)) : g;
             float u_cap = (up_cap > 0.0f) ? (up_cap * tanhf(uval / up_cap)) : uval;
@@ -3817,7 +3859,8 @@ extern "C" __global__ void moe_mxfp8_w13_grouped_bf16(
     int inter,
     float gate_cap,
     float up_cap,
-    uint16_t* __restrict__ act_out
+    uint16_t* __restrict__ act_out,
+    const uint16_t* __restrict__ delta_gu
 ) {
     int u = blockIdx.y;
     if (u >= *num_unique) return;
@@ -3899,6 +3942,11 @@ extern "C" __global__ void moe_mxfp8_w13_grouped_bf16(
         float g = warp_reduce_sum(acc_g[c]);
         float uval = warp_reduce_sum(acc_u[c]);
         if (lane == 0) {
+            if (delta_gu) {  // routed-expert LoRA pre-activation deltas [slots, 2 inter] (gate | up)
+                const uint16_t* dgu = delta_gu + (size_t)slots[c] * 2 * inter;
+                g += bf16_to_f32(dgu[warp]);
+                uval += bf16_to_f32(dgu[inter + warp]);
+            }
             float sig = sigmoidf(g);
             float g_cap = (gate_cap > 0.0f) ? (gate_cap * tanhf(g / gate_cap)) : g;
             float u_cap = (up_cap > 0.0f) ? (up_cap * tanhf(uval / up_cap)) : uval;
@@ -4327,7 +4375,8 @@ __device__ __forceinline__ void dv_w13nv_compute(
     const DvW13NvRow& L, int cnt_dyn,
     const uint16_t* __restrict__ x, float global_scale, const int* __restrict__ gslots,
     const float* __restrict__ topk_weights, int row, int lane, int hidden, int inter,
-    float gate_cap, float up_cap, uint16_t* __restrict__ act_out
+    float gate_cap, float up_cap, uint16_t* __restrict__ act_out,
+    const uint16_t* __restrict__ delta_gu
 ) {
     constexpr int CAP = CNT ? CNT : 8;
     const int ncnt = CNT ? CNT : cnt_dyn;
@@ -4399,6 +4448,11 @@ __device__ __forceinline__ void dv_w13nv_compute(
         float g = warp_reduce_sum(acc_g[c]);
         float uval = warp_reduce_sum(acc_u[c]);
         if (lane == 0) {
+            if (delta_gu) {  // routed-expert LoRA pre-activation deltas [slots, 2 inter] (gate | up)
+                const uint16_t* dgu = delta_gu + (size_t)slots[c] * 2 * inter;
+                g += bf16_to_f32(dgu[row]);
+                uval += bf16_to_f32(dgu[inter + row]);
+            }
             float sig = sigmoidf(g);
             float g_cap = (gate_cap > 0.0f) ? (gate_cap * tanhf(g / gate_cap)) : g;
             float u_cap = (up_cap > 0.0f) ? (up_cap * tanhf(uval / up_cap)) : uval;
@@ -4423,7 +4477,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void moe_nvfp4_w13_grouped_bf16_
     int inter,
     float gate_cap,
     float up_cap,
-    uint16_t* __restrict__ act_out
+    uint16_t* __restrict__ act_out,
+    const uint16_t* __restrict__ delta_gu
 ) {
     int lane = threadIdx.x & 31;
     int wi = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -4451,9 +4506,9 @@ extern "C" __global__ __launch_bounds__(256, 1) void moe_nvfp4_w13_grouped_bf16_
         float gs = w13_amax[e] / w13_outer_denom[0];
         const int* gsl = group_slots + u * 8;
         if (cnt == 1) {
-            dv_w13nv_compute<1>(cur, 1, x, gs, gsl, topk_weights, row, lane, hidden, inter, gate_cap, up_cap, act_out);
+            dv_w13nv_compute<1>(cur, 1, x, gs, gsl, topk_weights, row, lane, hidden, inter, gate_cap, up_cap, act_out, delta_gu);
         } else {
-            dv_w13nv_compute<0>(cur, cnt, x, gs, gsl, topk_weights, row, lane, hidden, inter, gate_cap, up_cap, act_out);
+            dv_w13nv_compute<0>(cur, cnt, x, gs, gsl, topk_weights, row, lane, hidden, inter, gate_cap, up_cap, act_out, delta_gu);
         }
         if (!more) break;
         wi = nwi; u = nu; row = nrow; e = ne; cur = nxt;
@@ -4645,7 +4700,8 @@ template <int CNT>
 __device__ __forceinline__ void dv_w13mx_compute(
     const DvW13MxRow& L, int cnt_dyn,
     const uint16_t* __restrict__ x, const int* __restrict__ gslots, const float* __restrict__ topk_weights,
-    int row, int lane, int hidden, int inter, float gate_cap, float up_cap, uint16_t* __restrict__ act_out
+    int row, int lane, int hidden, int inter, float gate_cap, float up_cap, uint16_t* __restrict__ act_out,
+    const uint16_t* __restrict__ delta_gu
 ) {
     constexpr int CAP = CNT ? CNT : 8;
     const int ncnt = CNT ? CNT : cnt_dyn;
@@ -4711,6 +4767,11 @@ __device__ __forceinline__ void dv_w13mx_compute(
         float g = warp_reduce_sum(acc_g[c]);
         float uval = warp_reduce_sum(acc_u[c]);
         if (lane == 0) {
+            if (delta_gu) {  // routed-expert LoRA pre-activation deltas [slots, 2 inter] (gate | up)
+                const uint16_t* dgu = delta_gu + (size_t)slots[c] * 2 * inter;
+                g += bf16_to_f32(dgu[row]);
+                uval += bf16_to_f32(dgu[inter + row]);
+            }
             float sig = sigmoidf(g);
             float g_cap = (gate_cap > 0.0f) ? (gate_cap * tanhf(g / gate_cap)) : g;
             float u_cap = (up_cap > 0.0f) ? (up_cap * tanhf(uval / up_cap)) : uval;
@@ -4733,7 +4794,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void moe_mxfp8_w13_grouped_bf16_
     int inter,
     float gate_cap,
     float up_cap,
-    uint16_t* __restrict__ act_out
+    uint16_t* __restrict__ act_out,
+    const uint16_t* __restrict__ delta_gu
 ) {
     int lane = threadIdx.x & 31;
     int wi = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -4760,9 +4822,9 @@ extern "C" __global__ __launch_bounds__(256, 1) void moe_mxfp8_w13_grouped_bf16_
         if (cnt > 8) cnt = 8;
         const int* gsl = group_slots + u * 8;
         if (cnt == 1) {
-            dv_w13mx_compute<1>(cur, 1, x, gsl, topk_weights, row, lane, hidden, inter, gate_cap, up_cap, act_out);
+            dv_w13mx_compute<1>(cur, 1, x, gsl, topk_weights, row, lane, hidden, inter, gate_cap, up_cap, act_out, delta_gu);
         } else {
-            dv_w13mx_compute<0>(cur, cnt, x, gsl, topk_weights, row, lane, hidden, inter, gate_cap, up_cap, act_out);
+            dv_w13mx_compute<0>(cur, cnt, x, gsl, topk_weights, row, lane, hidden, inter, gate_cap, up_cap, act_out, delta_gu);
         }
         if (!more) break;
         wi = nwi; u = nu; row = nrow; e = ne; cur = nxt;

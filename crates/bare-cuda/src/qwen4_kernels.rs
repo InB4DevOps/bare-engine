@@ -1344,6 +1344,30 @@ impl Qwen4Kernels {
         topk: usize,
         stage: u8,
     ) -> Result<(), CudaError> {
+        self.moe_stage_lora(
+            stream, mode, x, experts, routing, scratch, m, topk, stage, 0, 0,
+        )
+    }
+
+    /// [`Self::moe_stage`] with routed-expert LoRA operands (stage 1 only, `0` = none):
+    /// `delta_gu` `[M * topk, 2 I]` BF16 pre-SiLU deltas (gate | up) indexed by pair, and
+    /// (W4A4) `h_out` `[M * topk, I]` BF16 copy of the activation for the LoRA down
+    /// (W4A16 already leaves BF16 `h` in `scratch.h`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_stage_lora(
+        &self,
+        stream: &CudaStream,
+        mode: MoeMode,
+        x: u64,
+        experts: &NvFp4Experts,
+        routing: &MoeRouting,
+        scratch: &MoeScratch,
+        m: usize,
+        topk: usize,
+        stage: u8,
+        delta_gu: u64,
+        h_out: u64,
+    ) -> Result<(), CudaError> {
         let (hd, it) = (experts.hidden as usize, experts.inter as usize);
         let max_active = (m * topk).min(experts.n_experts as usize) as u32;
         let w13 = Arg::W([
@@ -1387,6 +1411,7 @@ impl Qwen4Kernels {
                             Arg::P(scratch.h),
                             Arg::I(hd as i32),
                             Arg::I(it as i32),
+                            Arg::P(delta_gu),
                         ],
                     );
                 }
@@ -1432,6 +1457,8 @@ impl Qwen4Kernels {
                             Arg::P(scratch.h),
                             Arg::I(hd as i32),
                             Arg::I(it as i32),
+                            Arg::P(delta_gu),
+                            Arg::P(h_out),
                         ],
                     );
                 }

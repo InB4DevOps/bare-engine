@@ -1175,7 +1175,45 @@ impl InklingKernels {
         launch_raw(self.moe_route_topk8_f32, (1, 1, 1), (1, 1, 1), stream, &mut p)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn moe_nvfp4_w13_swiglu(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        w13_weight: u64,
+        w13_scale: u64,
+        w13_amax: u64,
+        w13_outer_denom: u64,
+        topk_ids: u64,
+        topk_weights: u64,
+        hidden: i32,
+        inter: i32,
+        gate_cap: f32,
+        up_cap: f32,
+        act_out: u64,
+    ) -> Result<(), CudaError> {
+        self.moe_nvfp4_w13_swiglu_lora(
+            stream,
+            x,
+            w13_weight,
+            w13_scale,
+            w13_amax,
+            w13_outer_denom,
+            topk_ids,
+            topk_weights,
+            hidden,
+            inter,
+            gate_cap,
+            up_cap,
+            act_out,
+            0,
+        )
+    }
+
+    /// [`Self::moe_nvfp4_w13_swiglu`] with optional routed-expert LoRA pre-activation deltas
+    /// `delta_gu [slots, 2 inter]` BF16 (gate | up; `0` = none), added before the softcap / sigmoid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_nvfp4_w13_swiglu_lora(
         &self,
         stream: &CudaStream,
         mut x: u64,
@@ -1190,6 +1228,7 @@ impl InklingKernels {
         mut gate_cap: f32,
         mut up_cap: f32,
         mut act_out: u64,
+        mut delta_gu: u64,
     ) -> Result<(), CudaError> {
         let grid_x = (inter as u32).div_ceil(8);
         let mut p = [
@@ -1205,6 +1244,7 @@ impl InklingKernels {
             &mut gate_cap as *mut _ as *mut c_void,
             &mut up_cap as *mut _ as *mut c_void,
             &mut act_out as *mut _ as *mut c_void,
+            &mut delta_gu as *mut _ as *mut c_void,
         ];
         launch_raw(
             self.moe_nvfp4_w13_swiglu_bf16,
@@ -1249,7 +1289,41 @@ impl InklingKernels {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn moe_mxfp8_w13_swiglu(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        w13_weight: u64,
+        w13_scale: u64,
+        topk_ids: u64,
+        topk_weights: u64,
+        hidden: i32,
+        inter: i32,
+        gate_cap: f32,
+        up_cap: f32,
+        act_out: u64,
+    ) -> Result<(), CudaError> {
+        self.moe_mxfp8_w13_swiglu_lora(
+            stream,
+            x,
+            w13_weight,
+            w13_scale,
+            topk_ids,
+            topk_weights,
+            hidden,
+            inter,
+            gate_cap,
+            up_cap,
+            act_out,
+            0,
+        )
+    }
+
+    /// [`Self::moe_mxfp8_w13_swiglu`] with optional routed-expert LoRA pre-activation deltas
+    /// `delta_gu [slots, 2 inter]` BF16 (gate | up; `0` = none), added before the softcap / sigmoid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_mxfp8_w13_swiglu_lora(
         &self,
         stream: &CudaStream,
         mut x: u64,
@@ -1262,6 +1336,7 @@ impl InklingKernels {
         mut gate_cap: f32,
         mut up_cap: f32,
         mut act_out: u64,
+        mut delta_gu: u64,
     ) -> Result<(), CudaError> {
         let grid_x = (inter as u32).div_ceil(8);
         let mut p = [
@@ -1275,6 +1350,7 @@ impl InklingKernels {
             &mut gate_cap as *mut _ as *mut c_void,
             &mut up_cap as *mut _ as *mut c_void,
             &mut act_out as *mut _ as *mut c_void,
+            &mut delta_gu as *mut _ as *mut c_void,
         ];
         launch_raw(
             self.moe_mxfp8_w13_swiglu_bf16,
@@ -2679,7 +2755,47 @@ impl InklingKernels {
         launch_raw(self.moe_route_topk8_batch, (m_tokens, 1, 1), (32, 1, 1), stream, &mut p)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn moe_nvfp4_w13_swiglu_batch(
+        &self,
+        stream: &CudaStream,
+        m_tokens: u32,
+        x: u64,
+        w13_weight: u64,
+        w13_scale: u64,
+        w13_amax: u64,
+        w13_outer_denom: u64,
+        topk_ids: u64,
+        topk_weights: u64,
+        hidden: i32,
+        inter: i32,
+        gate_cap: f32,
+        up_cap: f32,
+        act_out: u64,
+    ) -> Result<(), CudaError> {
+        self.moe_nvfp4_w13_swiglu_batch_lora(
+            stream,
+            m_tokens,
+            x,
+            w13_weight,
+            w13_scale,
+            w13_amax,
+            w13_outer_denom,
+            topk_ids,
+            topk_weights,
+            hidden,
+            inter,
+            gate_cap,
+            up_cap,
+            act_out,
+            0,
+        )
+    }
+
+    /// [`Self::moe_nvfp4_w13_swiglu_batch`] with optional routed-expert LoRA pre-activation deltas
+    /// `delta_gu [slots, 2 inter]` BF16 (gate | up; `0` = none), added before the softcap / sigmoid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_nvfp4_w13_swiglu_batch_lora(
         &self,
         stream: &CudaStream,
         m_tokens: u32,
@@ -2695,6 +2811,7 @@ impl InklingKernels {
         mut gate_cap: f32,
         mut up_cap: f32,
         mut act_out: u64,
+        mut delta_gu: u64,
     ) -> Result<(), CudaError> {
         let grid_x = (inter as u32).div_ceil(8);
         let mut p = [
@@ -2710,6 +2827,7 @@ impl InklingKernels {
             &mut gate_cap as *mut _ as *mut c_void,
             &mut up_cap as *mut _ as *mut c_void,
             &mut act_out as *mut _ as *mut c_void,
+            &mut delta_gu as *mut _ as *mut c_void,
         ];
         launch_raw(
             self.moe_nvfp4_w13_swiglu_batch,
@@ -2755,7 +2873,43 @@ impl InklingKernels {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn moe_mxfp8_w13_swiglu_batch(
+        &self,
+        stream: &CudaStream,
+        m_tokens: u32,
+        x: u64,
+        w13_weight: u64,
+        w13_scale: u64,
+        topk_ids: u64,
+        topk_weights: u64,
+        hidden: i32,
+        inter: i32,
+        gate_cap: f32,
+        up_cap: f32,
+        act_out: u64,
+    ) -> Result<(), CudaError> {
+        self.moe_mxfp8_w13_swiglu_batch_lora(
+            stream,
+            m_tokens,
+            x,
+            w13_weight,
+            w13_scale,
+            topk_ids,
+            topk_weights,
+            hidden,
+            inter,
+            gate_cap,
+            up_cap,
+            act_out,
+            0,
+        )
+    }
+
+    /// [`Self::moe_mxfp8_w13_swiglu_batch`] with optional routed-expert LoRA pre-activation deltas
+    /// `delta_gu [slots, 2 inter]` BF16 (gate | up; `0` = none), added before the softcap / sigmoid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_mxfp8_w13_swiglu_batch_lora(
         &self,
         stream: &CudaStream,
         m_tokens: u32,
@@ -2769,6 +2923,7 @@ impl InklingKernels {
         mut gate_cap: f32,
         mut up_cap: f32,
         mut act_out: u64,
+        mut delta_gu: u64,
     ) -> Result<(), CudaError> {
         let grid_x = (inter as u32).div_ceil(8);
         let mut p = [
@@ -2782,6 +2937,7 @@ impl InklingKernels {
             &mut gate_cap as *mut _ as *mut c_void,
             &mut up_cap as *mut _ as *mut c_void,
             &mut act_out as *mut _ as *mut c_void,
+            &mut delta_gu as *mut _ as *mut c_void,
         ];
         launch_raw(
             self.moe_mxfp8_w13_swiglu_batch,
@@ -3657,7 +3813,55 @@ impl InklingKernels {
         launch_raw(self.moe_w2_reduce, (grid, 1, 1), (256, 1, 1), stream, &mut p)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn moe_nvfp4_w13_grouped(
+        &self,
+        stream: &CudaStream,
+        max_groups: u32,
+        stage: bool,
+        x: u64,
+        w13_weight: u64,
+        w13_scale: u64,
+        w13_amax: u64,
+        w13_outer_denom: u64,
+        unique_e: u64,
+        group_counts: u64,
+        group_slots: u64,
+        num_unique: u64,
+        topk_weights: u64,
+        hidden: i32,
+        inter: i32,
+        gate_cap: f32,
+        up_cap: f32,
+        act_out: u64,
+    ) -> Result<(), CudaError> {
+        self.moe_nvfp4_w13_grouped_lora(
+            stream,
+            max_groups,
+            stage,
+            x,
+            w13_weight,
+            w13_scale,
+            w13_amax,
+            w13_outer_denom,
+            unique_e,
+            group_counts,
+            group_slots,
+            num_unique,
+            topk_weights,
+            hidden,
+            inter,
+            gate_cap,
+            up_cap,
+            act_out,
+            0,
+        )
+    }
+
+    /// [`Self::moe_nvfp4_w13_grouped`] with optional routed-expert LoRA pre-activation deltas
+    /// `delta_gu [slots, 2 inter]` BF16 (gate | up; `0` = none), added before the softcap / sigmoid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_nvfp4_w13_grouped_lora(
         &self,
         stream: &CudaStream,
         max_groups: u32,
@@ -3677,6 +3881,7 @@ impl InklingKernels {
         mut gate_cap: f32,
         mut up_cap: f32,
         mut act_out: u64,
+        mut delta_gu: u64,
     ) -> Result<(), CudaError> {
         let grid_x = (inter as u32).div_ceil(8);
         let mut p = [
@@ -3695,6 +3900,7 @@ impl InklingKernels {
             &mut gate_cap as *mut _ as *mut c_void,
             &mut up_cap as *mut _ as *mut c_void,
             &mut act_out as *mut _ as *mut c_void,
+            &mut delta_gu as *mut _ as *mut c_void,
         ];
         // `stage`: batched-prefill kernel sharing the group's input rows through
         // shared memory (8 * hidden * 2 bytes); identical results.
@@ -3754,7 +3960,49 @@ impl InklingKernels {
         launch_raw(self.moe_nvfp4_w2_grouped, (grid_x, max_groups, 1), (128, 1, 1), stream, &mut p)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn moe_mxfp8_w13_grouped(
+        &self,
+        stream: &CudaStream,
+        max_groups: u32,
+        x: u64,
+        w13_weight: u64,
+        w13_scale: u64,
+        unique_e: u64,
+        group_counts: u64,
+        group_slots: u64,
+        num_unique: u64,
+        topk_weights: u64,
+        hidden: i32,
+        inter: i32,
+        gate_cap: f32,
+        up_cap: f32,
+        act_out: u64,
+    ) -> Result<(), CudaError> {
+        self.moe_mxfp8_w13_grouped_lora(
+            stream,
+            max_groups,
+            x,
+            w13_weight,
+            w13_scale,
+            unique_e,
+            group_counts,
+            group_slots,
+            num_unique,
+            topk_weights,
+            hidden,
+            inter,
+            gate_cap,
+            up_cap,
+            act_out,
+            0,
+        )
+    }
+
+    /// [`Self::moe_mxfp8_w13_grouped`] with optional routed-expert LoRA pre-activation deltas
+    /// `delta_gu [slots, 2 inter]` BF16 (gate | up; `0` = none), added before the softcap / sigmoid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_mxfp8_w13_grouped_lora(
         &self,
         stream: &CudaStream,
         max_groups: u32,
@@ -3771,6 +4019,7 @@ impl InklingKernels {
         mut gate_cap: f32,
         mut up_cap: f32,
         mut act_out: u64,
+        mut delta_gu: u64,
     ) -> Result<(), CudaError> {
         let grid_x = (inter as u32).div_ceil(8);
         let mut p = [
@@ -3787,6 +4036,7 @@ impl InklingKernels {
             &mut gate_cap as *mut _ as *mut c_void,
             &mut up_cap as *mut _ as *mut c_void,
             &mut act_out as *mut _ as *mut c_void,
+            &mut delta_gu as *mut _ as *mut c_void,
         ];
         if self.verify_v2() && hidden % 32 == 0 && hidden <= DV_MAX_W13_K {
             let grid = self.sm_count * DV_W13_CTAS_PER_SM;

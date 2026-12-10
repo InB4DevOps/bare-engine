@@ -1,7 +1,7 @@
 //! Qwen4 target engine and a GPU-GEMM reference backend.
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bare_cuda::fp8_kernels::Fp8DenseKernels;
 use bare_cuda::kernels::InklingKernels;
@@ -106,6 +106,15 @@ pub trait Qwen4Backend: Send {
     }
     /// Enables or disables CUDA graph replay (eager launches are bit-identical).
     fn set_cuda_graphs(&mut self, _on: bool) {}
+    /// Rebinds the sequence state to a paged serving lane (see
+    /// [`crate::qwen4_batch::Qwen4PagedEngine`]).
+    fn bind_serving_state(
+        &mut self,
+        _state: Qwen4DeviceStateView,
+        _qsa: Vec<bare_cuda::qwen4_kernels::QsaCache>,
+    ) -> Result<(), String> {
+        Err("this Qwen4 backend cannot bind paged serving state".into())
+    }
     /// Loads PEFT LoRA adapters (dynamic, active = base) or merges exactly one.
     fn load_lora(
         &mut self,
@@ -227,6 +236,69 @@ pub struct Qwen4Engine {
     /// Adapter the committed prefix was computed with ([`LORA_MIXED_FP`] when it changed
     /// mid-sequence); prefix reuse requires it to equal the active adapter.
     resident_lora_fp: crate::lora::AdapterFingerprint,
+    /// Adapter requests of the paged serving lane wrapping this engine.
+    lora_switch: Option<Arc<LoraSwitch>>,
+    /// Graphs to capture once a paged lane binds its state: accept widths, verify widths.
+    paged_prewarm: Option<PagedPrewarm>,
+}
+
+/// Verify-accept `(width, tree)` and verify widths to capture once a paged lane is bound.
+type PagedPrewarm = (Vec<(usize, bool)>, Vec<usize>);
+
+/// Adapter selection of a paged serving lane, whose engine lives inside a
+/// [`crate::qwen4_batch::Qwen4PagedLane`]: the lane validates a request and answers with its
+/// fingerprint at once; the engine applies it (a slot-table copy, no graph recapture)
+/// before its next forward, and reports it as active meanwhile.
+pub struct LoraSwitch {
+    /// Loaded adapters (name, fingerprint) in load order.
+    catalog: Vec<(String, crate::lora::AdapterFingerprint)>,
+    merged: bool,
+    pending: Mutex<Option<(Option<String>, crate::lora::AdapterFingerprint)>>,
+}
+
+impl LoraSwitch {
+    fn new(infos: &[crate::lora::LoraAdapterInfo], merged: bool) -> Self {
+        Self {
+            catalog: infos
+                .iter()
+                .map(|i| (i.name.clone(), i.fingerprint))
+                .collect(),
+            merged,
+            pending: Mutex::new(None),
+        }
+    }
+
+    fn request(&self, name: Option<&str>) -> Result<crate::lora::AdapterFingerprint, String> {
+        let found = |n: &str| self.catalog.iter().find(|(c, _)| c == n).map(|(_, fp)| *fp);
+        let fp = match (name, self.merged) {
+            (None, true) => return Err("cannot deselect a statically merged LoRA".into()),
+            (None, false) => crate::lora::BASE_ADAPTER_FP,
+            (Some(n), _) => found(n)
+                .ok_or_else(|| format!("model_not_found: LoRA adapter {n:?} is not loaded"))?,
+        };
+        if !self.merged {
+            *self
+                .pending
+                .lock()
+                .map_err(|_| "Qwen4 LoRA switch poisoned")? = Some((name.map(str::to_owned), fp));
+        }
+        Ok(fp)
+    }
+
+    fn pending_fp(&self) -> Option<crate::lora::AdapterFingerprint> {
+        self.pending
+            .lock()
+            .ok()
+            .and_then(|p| p.as_ref().map(|(_, fp)| *fp))
+    }
+
+    fn take(&self) -> Option<Option<String>> {
+        self.pending
+            .lock()
+            .ok()
+            .and_then(|mut p| p.take())
+            .map(|(n, _)| n)
+    }
 }
 
 /// Resident-prefix marker for a sequence committed under more than one adapter.
@@ -277,6 +349,8 @@ impl Qwen4Engine {
             device,
             full_prefill_logits: false,
             resident_lora_fp: crate::lora::BASE_ADAPTER_FP,
+            lora_switch: None,
+            paged_prewarm: None,
         })
     }
 
@@ -483,6 +557,9 @@ impl Qwen4Engine {
     }
 
     pub fn active_lora_fingerprint(&self) -> crate::lora::AdapterFingerprint {
+        if let Some(fp) = self.lora_switch.as_ref().and_then(|s| s.pending_fp()) {
+            return fp;
+        }
         self.backend
             .lora_bank()
             .map_or(crate::lora::BASE_ADAPTER_FP, |b| b.active_fingerprint())
@@ -502,19 +579,114 @@ impl Qwen4Engine {
     /// per-lane `select_lora` indirection and optional `DFlash2` drafters.
     #[allow(clippy::too_many_arguments)]
     pub fn load_paged_cuda_lanes(
-        _dir: &Path,
-        _device_ordinal: i32,
-        _lanes: usize,
-        _max_seq_len: usize,
-        _fp8_dense: bool,
-        _experts: ExpertMode,
-        _drafter_dir: Option<&Path>,
-        _shortlist: Option<&crate::DraftShortlist>,
-        _lora_specs: &[crate::lora::LoraAdapterSpec],
-        _lora_merge: bool,
-        _guard: &MemoryGuard,
+        dir: &Path,
+        device_ordinal: i32,
+        lanes: usize,
+        max_seq_len: usize,
+        fp8_dense: bool,
+        experts: ExpertMode,
+        drafter_dir: Option<&Path>,
+        shortlist: Option<&crate::DraftShortlist>,
+        lora_specs: &[crate::lora::LoraAdapterSpec],
+        lora_merge: bool,
+        guard: &MemoryGuard,
     ) -> Result<Vec<Box<dyn crate::qwen4_batch::Qwen4ServingLane>>, String> {
-        Err("Qwen4 paged CUDA multi-lane loader not yet wired".into())
+        use crate::qwen4_batch::{
+            Qwen4PagedKvPool, Qwen4PagedLane, Qwen4SpecLane, MAX_QWEN4_LANES,
+        };
+        use crate::qwen4_cuda_backend::CudaQwen4Backend;
+        if !(1..=MAX_QWEN4_LANES).contains(&lanes) {
+            return Err(format!(
+                "Qwen4 paged lanes must be 1..={MAX_QWEN4_LANES}, got {lanes}"
+            ));
+        }
+        let device = CudaDevice::get(device_ordinal).map_err(cuda_err)?;
+        let ctx = CudaContext::primary(&device).map_err(cuda_err)?;
+        let weights = CudaQwen4Backend::load_weights(dir, &ctx, fp8_dense, guard)?;
+        let cfg = weights.config.clone();
+        let (tap_layers, drafter_cfg) = match drafter_dir {
+            Some(d) => {
+                let c = crate::DFlash2Config::from_dir(d)?;
+                (c.target_layer_ids.clone(), Some(c))
+            }
+            None => (Vec::new(), None),
+        };
+        // one physical KV page pool for every lane (sized so no lane can exhaust it)
+        let page_size = if max_seq_len >= 4096 { 256 } else { 64 };
+        let qsa_layers = cfg.full_attention_layers().len();
+        let pages = lanes * max_seq_len.div_ceil(page_size);
+        guard
+            .check_headroom((qsa_layers * pages * page_size * 2 * 1024) as u64)
+            .map_err(|err| format!("Qwen4 paged KV pool budget: {err}"))?;
+        ctx.set_current().map_err(cuda_err)?;
+        let pool = Arc::new(Mutex::new(Qwen4PagedKvPool::new(
+            qsa_layers,
+            pages,
+            page_size,
+            lanes,
+            max_seq_len,
+        )?));
+        let mut out: Vec<Box<dyn crate::qwen4_batch::Qwen4ServingLane>> = Vec::with_capacity(lanes);
+        for slot in 0..lanes {
+            let lane_ctx = CudaContext::primary(&device).map_err(cuda_err)?;
+            let mut backend = CudaQwen4Backend::from_shared_weights(
+                Arc::clone(&weights),
+                lane_ctx,
+                max_seq_len,
+                experts,
+                guard,
+                true,
+            )?;
+            // a static merge rewrites the shared weights once (lane 0)
+            let infos = if lora_specs.is_empty() {
+                Vec::new()
+            } else if lora_merge && slot > 0 {
+                backend.load_lora_premerged(lora_specs)?
+            } else {
+                backend.load_lora(lora_specs, lora_merge)?
+            };
+            backend.set_cuda_graphs(true);
+            let mut engine = Self::from_backend(
+                cfg.clone(),
+                Box::new(backend),
+                max_seq_len,
+                tap_layers.clone(),
+                Qwen4TapMode::default(),
+            )?;
+            let switch = Arc::new(LoraSwitch::new(&infos, lora_merge));
+            engine.lora_switch = Some(Arc::clone(&switch));
+            if lora_merge {
+                engine.resident_lora_fp = engine.active_lora_fingerprint();
+            }
+            let drafter = match drafter_dir {
+                Some(d) => Some(DFlash2Engine::load(d, &engine, guard, max_seq_len)?),
+                None => None,
+            };
+            let mut spec = Qwen4SpecLane::new(engine, drafter, shortlist)?;
+            let accept = match (&mut spec.drafter, &drafter_cfg) {
+                (Some(d), Some(c)) => {
+                    let max_k = c.block_size.saturating_sub(1).max(1);
+                    d.prewarm_draft_graphs(&spec.engine, 1..=max_k)?;
+                    (1..=max_k + 1).map(|m| (m, false)).collect()
+                }
+                _ => Vec::new(),
+            };
+            let verify = if accept.is_empty() {
+                vec![1]
+            } else {
+                Vec::new()
+            };
+            // target graphs read the lane's state: captured once it is bound
+            spec.engine.paged_prewarm = Some((accept, verify));
+            let lane = Qwen4PagedLane::new(spec, &cfg, Arc::clone(&pool), slot)?;
+            out.push(Box::new(CudaPagedQwen4Lane {
+                lane,
+                lora: switch,
+                _weights: Arc::clone(&weights),
+                _ctx: CudaContext::primary(&device).map_err(cuda_err)?,
+            }));
+        }
+        Ok(out)
     }
 
     /// Adapter the committed prefix was computed with.
@@ -583,12 +755,21 @@ impl Qwen4Engine {
     ) -> Result<Qwen4DeviceStep, String> {
         self.check_input(tokens)?;
         self.backend.ctx().set_current().map_err(cuda_err)?;
+        self.sync_lora()?;
         let taps = self.taps.as_device_ptr();
         let step =
             self.backend
                 .forward_device(tokens, &self.tap_layers, self.tap_mode, kind, taps)?;
         self.max_attended = self.max_attended.max(step.qsa_max_attended);
         Ok(step)
+    }
+
+    /// Applies a pending serving-lane adapter request.
+    fn sync_lora(&mut self) -> Result<(), String> {
+        if let Some(name) = self.lora_switch.as_ref().and_then(|s| s.take()) {
+            self.backend.select_lora(name.as_deref())?;
+        }
+        Ok(())
     }
 
     fn committed_from_device(&mut self) {
@@ -2376,5 +2557,143 @@ impl Qwen4Backend for ReferenceBackend {
         }
         self.pending.clear();
         Ok(())
+    }
+}
+
+impl crate::qwen4_batch::Qwen4PagedEngine for Qwen4Engine {
+    fn bind_serving_state(
+        &mut self,
+        state: Qwen4DeviceStateView,
+        qsa: Vec<bare_cuda::qwen4_kernels::QsaCache>,
+    ) -> Result<(), String> {
+        self.backend.ctx().set_current().map_err(cuda_err)?;
+        let pos = state.pos;
+        self.backend.bind_serving_state(state, qsa)?;
+        if pos != 0 {
+            return Err("a Qwen4 serving lane binds an empty sequence".into());
+        }
+        self.prefix.clear();
+        self.pending.clear();
+        self.committed = Logits::default();
+        self.rows = Logits::default();
+        self.rows_committed = false;
+        self.max_attended = 0;
+        if let Some((accept, verify)) = self.paged_prewarm.take() {
+            if !accept.is_empty() {
+                self.prewarm_accept_graphs(&accept)?;
+            }
+            if !verify.is_empty() {
+                self.prewarm_verify_graphs(&verify)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_restored_prefix(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.adopt_restored(tokens.to_vec())
+    }
+}
+
+/// One paged CUDA Qwen4 serving lane of [`Qwen4Engine::load_paged_cuda_lanes`]: the paged
+/// lane plus its adapter switch (per-lane `select_lora`).
+struct CudaPagedQwen4Lane {
+    lane: crate::qwen4_batch::Qwen4PagedLane<Qwen4Engine>,
+    lora: Arc<LoraSwitch>,
+    // Declared after `lane`: the context and the shared weights must outlive the drafter's
+    // graphs and buffers (the lane drops its engine first; releasing the last context
+    // reference before the drafter's CUDA graphs hangs the GB10 driver at teardown).
+    _weights: Arc<crate::qwen4_weights::Qwen4Weights>,
+    _ctx: CudaContext,
+}
+
+impl Drop for CudaPagedQwen4Lane {
+    fn drop(&mut self) {
+        let _ = self._ctx.set_current();
+    }
+}
+
+impl BareModelEngine for CudaPagedQwen4Lane {
+    fn model_type(&self) -> &'static str {
+        self.lane.model_type()
+    }
+    fn eos_token_id(&self) -> u32 {
+        self.lane.eos_token_id()
+    }
+    fn vocab_size(&self) -> usize {
+        self.lane.vocab_size()
+    }
+    fn max_seq_len(&self) -> usize {
+        self.lane.max_seq_len()
+    }
+    fn pos(&self) -> usize {
+        self.lane.pos()
+    }
+    fn reset_caches(&mut self) -> Result<(), String> {
+        self.lane.reset_caches()
+    }
+    fn prefix_reuse_len(&self, prompt: &[u32]) -> usize {
+        self.lane.prefix_reuse_len(prompt)
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
+        self.lane.prefill(tokens)
+    }
+    fn decode_step(&mut self, token: u32) -> Result<u32, String> {
+        self.lane.decode_step(token)
+    }
+    fn logits(&self) -> &[f32] {
+        self.lane.logits()
+    }
+}
+
+impl crate::qwen4_batch::Qwen4ServingLane for CudaPagedQwen4Lane {
+    fn start(&mut self) -> Result<(), String> {
+        self.lane.start()
+    }
+    fn release(&mut self) -> Result<(), String> {
+        self.lane.release()
+    }
+    fn eos_ids(&self) -> &[u32] {
+        self.lane.eos_ids()
+    }
+    fn select_lora(
+        &mut self,
+        name: Option<&str>,
+    ) -> Result<crate::lora::AdapterFingerprint, String> {
+        self.lora.request(name)
+    }
+    fn restore_turn(
+        &mut self,
+        cache: &mut crate::qwen4_cache::Qwen4PrefixCache,
+        prompt: &[u32],
+    ) -> Result<Option<crate::qwen4_batch::CacheReuse>, String> {
+        self.lane.restore_turn(cache, prompt)
+    }
+    fn store_turn(
+        &mut self,
+        cache: &mut crate::qwen4_cache::Qwen4PrefixCache,
+        tokens: &[u32],
+    ) -> Result<bool, String> {
+        self.lane.store_turn(cache, tokens)
+    }
+    fn supports_suffix_lookup(&self) -> bool {
+        self.lane.supports_suffix_lookup()
+    }
+    fn draft_limit(&self) -> usize {
+        self.lane.draft_limit()
+    }
+    fn draft(
+        &mut self,
+        anchor: u32,
+        count: usize,
+        sampling: &crate::sampling::SamplingParams,
+        rng: &mut crate::sampling::Rng,
+    ) -> Result<crate::qwen4_batch::ServingDraft, String> {
+        self.lane.draft(anchor, count, sampling, rng)
+    }
+    fn verify(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.lane.verify(tokens)
+    }
+    fn commit(&mut self, count: usize) -> Result<(), String> {
+        self.lane.commit(count)
     }
 }
