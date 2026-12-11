@@ -1975,10 +1975,23 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                     seed: params.seed,
                     stop: params.stop.clone(),
                 };
+                let max_new = params
+                    .max_tokens
+                    .min(self.inner.engine.max_seq_len.saturating_sub(prompt_tokens));
+                if max_new == 0 {
+                    let _ = job.finish(
+                        *choice_idx,
+                        Err(format!(
+                            "prompt of {prompt_tokens} tokens leaves no room in max_seq_len {}",
+                            self.inner.engine.max_seq_len
+                        )),
+                    );
+                    continue;
+                }
                 let slot = match self.batch.admit_sampled_with_lora(
                     &mut self.inner.engine,
                     &prompt_ids,
-                    params.max_tokens.max(1),
+                    max_new,
                     sampling,
                     active_lora.as_deref(),
                 ) {
@@ -1995,7 +2008,7 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                     job_idx: *job_idx,
                     choice_idx: *choice_idx,
                     prompt_tokens,
-                    max_tokens: params.max_tokens.max(1),
+                    max_tokens: max_new,
                     stops: params.stop.clone(),
                     parser: InklingStreamParser::for_prompt(params.is_chat, &prompt_ids),
                     content_tail: String::new(),
@@ -2229,6 +2242,16 @@ impl InferenceBackend for BareBackend {
             .collect();
         let prompt_tokens = prompt_ids.len();
 
+        let max_new = params
+            .max_tokens
+            .min(self.engine.max_seq_len.saturating_sub(prompt_tokens));
+        if max_new == 0 {
+            return Err(format!(
+                "prompt of {prompt_tokens} tokens leaves no room in max_seq_len {}",
+                self.engine.max_seq_len
+            ));
+        }
+
         let visual = !vis_spans.is_empty();
         let mut pick = if params.choice_index > 0 {
             let reuse = self
@@ -2360,7 +2383,7 @@ impl InferenceBackend for BareBackend {
                     active_prompt,
                     &prompt_ids,
                     active_visual,
-                    params.max_tokens,
+                    max_new,
                     self.draft_steps,
                     &sampling,
                     &mut sampler,
@@ -2503,7 +2526,7 @@ impl InferenceBackend for BareBackend {
                         active_prompt,
                         &prompt_ids,
                         active_visual,
-                        params.max_tokens,
+                        max_new,
                         self.draft_steps,
                         &mut handle_toks,
                     )?
@@ -2513,7 +2536,7 @@ impl InferenceBackend for BareBackend {
                         dspark,
                         active_prompt,
                         active_visual,
-                        params.max_tokens,
+                        max_new,
                         self.draft_steps,
                         &sampling,
                         &mut handle_toks,
@@ -2530,7 +2553,7 @@ impl InferenceBackend for BareBackend {
                 let gen = self.engine.generate_sampled_multimodal_stream(
                     active_prompt,
                     active_visual,
-                    params.max_tokens,
+                    max_new,
                     &sampling,
                     &mut handle_toks,
                 )?;
@@ -2539,7 +2562,7 @@ impl InferenceBackend for BareBackend {
 
         let finish_reason = if parser.saw_tool_call {
             String::from("tool_calls")
-        } else if completion_tokens >= params.max_tokens && !stopped_by_seq {
+        } else if completion_tokens >= max_new && !stopped_by_seq {
             String::from("length")
         } else {
             String::from("stop")

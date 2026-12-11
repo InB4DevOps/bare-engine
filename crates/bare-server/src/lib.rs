@@ -723,10 +723,7 @@ fn validate_choices(n: usize, stream: bool, temperature: f32) -> Result<(), Stri
     Ok(())
 }
 
-fn parse_token_limit(value: Option<&Value>, field: &str) -> Result<usize, String> {
-    let Some(value) = value else {
-        return Ok(default_max_tokens());
-    };
+fn parse_explicit_token_limit(value: &Value, field: &str) -> Result<usize, String> {
     value
         .as_u64()
         .and_then(|limit| usize::try_from(limit).ok())
@@ -734,9 +731,16 @@ fn parse_token_limit(value: Option<&Value>, field: &str) -> Result<usize, String
         .ok_or_else(|| format!("{field} must be a positive integer"))
 }
 
+fn parse_token_limit(value: Option<&Value>, field: &str, default: usize) -> Result<usize, String> {
+    match value.filter(|v| !v.is_null()) {
+        None => Ok(default),
+        Some(v) => parse_explicit_token_limit(v, field),
+    }
+}
+
 fn parse_completion_request(body: &[u8]) -> Result<(CompletionReq, usize), String> {
     let parsed: CompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-    let max_tokens = parse_token_limit(parsed.max_tokens.as_ref(), "max_tokens")?;
+    let max_tokens = parse_token_limit(parsed.max_tokens.as_ref(), "max_tokens", default_max_tokens())?;
     Ok((parsed, max_tokens))
 }
 
@@ -745,10 +749,18 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
     let max_completion_tokens = parsed
         .max_completion_tokens
         .as_ref()
-        .map(|value| parse_token_limit(Some(value), "max_completion_tokens"))
+        .filter(|v| !v.is_null())
+        .map(|value| parse_explicit_token_limit(value, "max_completion_tokens"))
         .transpose()?;
-    let legacy_max_tokens = parse_token_limit(parsed.max_tokens.as_ref(), "max_tokens")?;
-    let max_tokens = max_completion_tokens.unwrap_or(legacy_max_tokens);
+    let legacy_max_tokens = parsed
+        .max_tokens
+        .as_ref()
+        .filter(|v| !v.is_null())
+        .map(|value| parse_explicit_token_limit(value, "max_tokens"))
+        .transpose()?;
+    let max_tokens = max_completion_tokens
+        .or(legacy_max_tokens)
+        .unwrap_or_else(default_chat_max_tokens);
     validate_choices(parsed.n, parsed.stream, parsed.temperature.unwrap_or(0.0))?;
     let thinking = parsed.chat_template_kwargs.unwrap_or_default();
     let reasoning_effort = thinking.resolve(
@@ -804,6 +816,13 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
 
 fn default_max_tokens() -> usize {
     512
+}
+
+/// OpenAI `/v1/chat/completions` clients (Hermes, OpenAI SDK, OpenCode, etc.) omit
+/// `max_completion_tokens` / `max_tokens` when they want unrestricted generation up to the
+/// remaining context budget; every backend clamps against `max_seq_len - prompt_tokens`.
+fn default_chat_max_tokens() -> usize {
+    32_768
 }
 
 fn parse_stop_sequences(val: Option<&Value>) -> Vec<String> {
@@ -2082,9 +2101,9 @@ mod tests {
             (json!({"max_completion_tokens": 4096, "max_tokens": 1024}), 4096),
             (json!({"max_completion_tokens": null, "max_tokens": 1024}), 1024),
             (json!({"max_completion_tokens": 4096, "max_tokens": null}), 4096),
-            (json!({"max_completion_tokens": null, "max_tokens": null}), 512),
-            (json!({"max_tokens": null}), 512),
-            (json!({}), 512),
+            (json!({"max_completion_tokens": null, "max_tokens": null}), 32_768),
+            (json!({"max_tokens": null}), 32_768),
+            (json!({}), 32_768),
         ] {
             body["messages"] = json!([{"role":"user","content":"Hello"}]);
             let (params, _) =
