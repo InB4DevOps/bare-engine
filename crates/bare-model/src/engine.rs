@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Shared paged global-KV pool + multi-lane batched decode (lives here because the
@@ -175,6 +176,7 @@ pub struct GenOutput {
 }
 
 pub struct InklingEngine {
+    prefill_counter: Option<Arc<AtomicU64>>,
     stream: CudaStream,
     kernels: InklingKernels,
     cfg: InklingModelConfig,
@@ -565,6 +567,7 @@ impl InklingEngine {
         }
 
         let mut engine = Self {
+            prefill_counter: None,
             ctx,
             stream,
             kernels,
@@ -2151,6 +2154,7 @@ impl InklingEngine {
         let first_tok = if sampling.is_greedy() {
             if visual_spans.is_empty() && prompt_ids.len() <= 8 {
                 let logits = self.forward_tokens(prompt_ids)?;
+                self.record_prefill(prompt_ids.len());
                 argmax_f32(&logits) as u32
             } else {
                 self.prefill_chunked(prompt_ids, visual_spans, |_, _, _, _| Ok(()))?
@@ -4451,10 +4455,21 @@ impl InklingEngine {
                 self.pos += chunk.len();
             }
             self.record_committed_tokens(chunk, !visual_spans.is_empty());
+            self.record_prefill(chunk.len());
             on_chunk(self, base_pos, taps, chunk.len())?;
             offset += chunk.len();
         }
         Ok(last_tok)
+    }
+
+    pub fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
+        self.prefill_counter = Some(counter);
+    }
+
+    fn record_prefill(&self, tokens: usize) {
+        if let Some(counter) = &self.prefill_counter {
+            counter.fetch_add(tokens as u64, Ordering::Relaxed);
+        }
     }
 
     /// The live KV caches in the `KvPtrs` table the tree compaction kernels read.

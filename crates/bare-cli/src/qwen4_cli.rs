@@ -3,7 +3,7 @@
 //! benchmark instrumentation.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{atomic::AtomicU64, Arc, Mutex};
 use std::time::Instant;
 
 use bare_model::prefix_cache::ssd_cache::{SsdCacheConfig, SsdPrefixTier};
@@ -1336,14 +1336,17 @@ impl Qwen4ServeBackend {
                         &mut stats,
                         &t_request,
                         &mut first,
-                    );
-                    true
+                    )
                 };
                 if let (Some(schema), Some(vocab)) = (schema.as_ref(), vocabulary.as_ref()) {
                     let mut sampler = StructuredSampler::for_qwen4(schema, vocab, effort, sampling.seed)?;
                     let out = generate_dflash2_structured_stream(
                         engine, draft, &prompt, spec_opts, &sampling, &mut sampler,
                         &mut |event| {
+                            if !on_event(StreamEvent::OutputTokens(1)) {
+                                stats.finish_reason = "cancelled".into();
+                                return false;
+                            }
                             if first.is_none() {
                                 first = Some(Instant::now());
                             }
@@ -1356,8 +1359,7 @@ impl Qwen4ServeBackend {
                                 }
                                 StructuredEvent::Boundary => return true,
                             };
-                            emit_server_event(text, on_event, &mut stats, &t_request);
-                            true
+                            emit_server_event(text, on_event, &mut stats, &t_request)
                         },
                     )?;
                     out_ids.extend_from_slice(&out.generation.token_ids);
@@ -1374,7 +1376,9 @@ impl Qwen4ServeBackend {
                             engine, draft, &prompt, spec_opts, &sampling, &mut collect,
                         )?
                     };
-                    if out.generation.token_ids.last().is_some_and(|t| engine.eos_token_ids().contains(t)) {
+                    if stats.finish_reason != "cancelled"
+                        && out.generation.token_ids.last().is_some_and(|t| engine.eos_token_ids().contains(t))
+                    {
                         stats.finish_reason = "stop".into();
                     }
                     stats.accept_rate_pct = Some(out.accepted as f64 / out.examined.max(1) as f64 * 100.0);
@@ -1392,18 +1396,21 @@ impl Qwen4ServeBackend {
                     let token = sampler.next(engine.logits(), engine.vocab_size(), &sampling)?;
                     tokens.push(token);
                     out_ids.push(token);
-                    match sampler.accept(token)? {
-                        StructuredEvent::Reasoning(t) => {
-                            emit_server_event(Qwen4StreamEvent::Reasoning(t), on_event, &mut stats, &t_request);
-                        }
-                        StructuredEvent::Content(t) => {
-                            emit_server_event(Qwen4StreamEvent::Content(t), on_event, &mut stats, &t_request);
-                        }
+                    if !on_event(StreamEvent::OutputTokens(1)) {
+                        stats.finish_reason = "cancelled".into();
+                        break;
+                    }
+                    let delta = match sampler.accept(token)? {
+                        StructuredEvent::Reasoning(t) => Some(Qwen4StreamEvent::Reasoning(t)),
+                        StructuredEvent::Content(t) => Some(Qwen4StreamEvent::Content(t)),
                         StructuredEvent::End => {
                             stats.finish_reason = "stop".into();
                             break;
                         }
-                        StructuredEvent::Boundary => {}
+                        StructuredEvent::Boundary => None,
+                    };
+                    if delta.is_some_and(|ev| !emit_server_event(ev, on_event, &mut stats, &t_request)) {
+                        break;
                     }
                     if step + 1 >= max_new || engine.pos() + 1 > engine.max_seq_len() {
                         break;
@@ -1422,20 +1429,23 @@ impl Qwen4ServeBackend {
                     out_ids.extend_from_slice(ids);
                     collect_events(
                         ids, &eos_ids, &self.text, &mut parser, on_event, &mut stats, &t_request, &mut first,
-                    );
-                    !ids.iter().any(|id| eos_ids.contains(id))
+                    ) && !ids.iter().any(|id| eos_ids.contains(id))
                 })?;
-                if g.token_ids.last().is_some_and(|t| eos_ids.contains(t)) {
+                if stats.finish_reason != "cancelled" && g.token_ids.last().is_some_and(|t| eos_ids.contains(t)) {
                     stats.finish_reason = "stop".into();
                 }
                 g
             }
         };
-        for ev in parser.finish() {
-            if matches!(ev, Qwen4StreamEvent::ToolCall { .. }) {
-                stats.finish_reason = "tool_calls".into();
+        if stats.finish_reason != "cancelled" {
+            for ev in parser.finish() {
+                if matches!(ev, Qwen4StreamEvent::ToolCall { .. }) {
+                    stats.finish_reason = "tool_calls".into();
+                }
+                if !emit_server_event(ev, on_event, &mut stats, &t_request) {
+                    break;
+                }
             }
-            emit_server_event(ev, on_event, &mut stats, &t_request);
         }
         if let Some(t_first) = first {
             stats
@@ -1459,6 +1469,10 @@ impl Drop for Qwen4ServeBackend {
 }
 
 impl InferenceBackend for Qwen4ServeBackend {
+    fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
+        self.rt.get_mut().unwrap().engine.set_prefill_counter(counter);
+    }
+
     fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -1539,7 +1553,7 @@ fn emit_server_event(
     on_event: &mut dyn FnMut(StreamEvent) -> bool,
     stats: &mut GenerateStats,
     t_request: &Instant,
-) {
+) -> bool {
     let mapped = match event {
         Qwen4StreamEvent::Reasoning(text) => StreamEvent::Reasoning(text),
         Qwen4StreamEvent::Content(text) => StreamEvent::Content(text),
@@ -1548,7 +1562,12 @@ fn emit_server_event(
         }
     };
     stats.ttft_ms.get_or_insert_with(|| t_request.elapsed().as_secs_f64() * 1000.0);
-    let _ = on_event(mapped);
+    if on_event(mapped) {
+        true
+    } else {
+        stats.finish_reason = "cancelled".into();
+        false
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1561,7 +1580,11 @@ fn collect_events(
     stats: &mut GenerateStats,
     t_request: &Instant,
     first: &mut Option<Instant>,
-) {
+) -> bool {
+    if !on_event(StreamEvent::OutputTokens(ids.len())) {
+        stats.finish_reason = "cancelled".into();
+        return false;
+    }
     if first.is_none() {
         *first = Some(Instant::now());
     }
@@ -1571,13 +1594,16 @@ fn collect_events(
         .filter(|id| !eos_ids.contains(id))
         .collect();
     if visible.is_empty() {
-        return;
+        return true;
     }
     if let Ok(delta) = text.decode(&visible) {
         for ev in parser.push(&delta) {
-            emit_server_event(ev, on_event, stats, t_request);
+            if !emit_server_event(ev, on_event, stats, t_request) {
+                return false;
+            }
         }
     }
+    true
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1819,9 +1845,13 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
         let mut emitters: Vec<Box<dyn FnMut(Qwen4ServingEvent) -> bool + Send + '_>> = Vec::new();
         let mut indices: Vec<(usize, usize)> = Vec::new();
         for (job_idx, job) in jobs.iter().enumerate() {
+            if job.count_only {
+                continue;
+            }
             for choice_idx in 0..job.choices {
-                if job.is_cancelled() || job.count_only {
-                    break;
+                if job.is_cancelled() {
+                    job.cancel_choice(choice_idx);
+                    continue;
                 }
                 let params = job.choice_params(choice_idx);
                 if !params.image_urls.is_empty() {
@@ -1878,6 +1908,8 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
                         Qwen4ServingEvent::Start { prompt_tokens, cached_tokens } => {
                             StreamEvent::Start { prompt_tokens, cached_tokens }
                         }
+                        Qwen4ServingEvent::OutputTokens(tokens) => StreamEvent::OutputTokens(tokens),
+                        Qwen4ServingEvent::PrefillTokens(tokens) => StreamEvent::PrefillTokens(tokens),
                         Qwen4ServingEvent::Reasoning(text) => StreamEvent::Reasoning(text),
                         Qwen4ServingEvent::Content(text) => StreamEvent::Content(text),
                         Qwen4ServingEvent::ToolCall { index, id, name, arguments } => {
@@ -1913,7 +1945,12 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
         for (request, emitter) in requests.into_iter().zip(emitters.iter_mut()) {
             serve_jobs.push(Qwen4ServeJob { request, on_event: emitter });
         }
-        let results = match self.inner.serve_batch(serve_jobs) {
+        let results = match self.inner.serve_batch_with_completion(serve_jobs, |index, result| {
+            let (job_idx, choice_idx) = indices[index];
+            let result = result.map(qwen4_stats);
+            jobs[job_idx].finish_telemetry(choice_idx, &result);
+            result
+        }) {
             Ok(results) => results,
             Err(e) => {
                 for &(job_idx, choice_idx) in &indices {
@@ -1923,7 +1960,7 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
             }
         };
         for ((job_idx, choice_idx), result) in indices.into_iter().zip(results) {
-            let _ = jobs[job_idx].finish(choice_idx, result.map(qwen4_stats));
+            let _ = jobs[job_idx].finish(choice_idx, result);
         }
     }
 }
@@ -2050,6 +2087,30 @@ mod tests {
             hash_tokens(&spec_output), hash_tokens(&plain_output),
             "speculative greedy drifted from plain greedy"
         );
+    }
+
+    #[test]
+    fn single_stream_stops_when_the_receiver_disconnects() {
+        let dir = Path::new("/tmp/qwen4-synth");
+        if !dir.join("config.json").is_file() || bare_cuda::CudaDevice::count().unwrap_or(0) <= 0 {
+            return;
+        }
+        let opts = Qwen4CliOptions {
+            max_seq_len: Some(512),
+            os_reserve_gb: Some(2),
+            ..Qwen4CliOptions::new()
+        };
+        let mut backend = Qwen4ServeBackend::load_for_http(dir, "test-model".into(), &opts).unwrap();
+        let params = GenerateParams {
+            prompt: "Continue the sequence:".into(),
+            max_tokens: 8,
+            ..Default::default()
+        };
+        let stats = backend
+            .generate_stream(&params, &mut |event| !matches!(event, StreamEvent::OutputTokens(_)))
+            .unwrap();
+        assert_eq!(stats.completion_tokens, 1);
+        assert_eq!(stats.finish_reason, "cancelled");
     }
 
     #[test]

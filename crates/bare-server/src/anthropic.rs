@@ -438,7 +438,7 @@ struct Block {
 impl Block {
     fn from_event(event: StreamEvent, message_id: &str, thinking: bool) -> Option<Self> {
         let (kind, text, id, name) = match event {
-            StreamEvent::Start { .. } => return None,
+            StreamEvent::Start { .. } | StreamEvent::OutputTokens(_) | StreamEvent::PrefillTokens(_) => return None,
             StreamEvent::Reasoning(text) if thinking => {
                 (Kind::Thinking, text, String::new(), String::new())
             }

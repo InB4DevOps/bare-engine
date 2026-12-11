@@ -90,9 +90,21 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 | `bare run <model>` | Single-prompt CLI generation (chat or `--raw`, text or `--image`) |
 | `bare bench <model>` | Measure cold load, prefill `tok/s`, decode `tok/s`, TPOT, acceptance rate, and token hash |
 | `bare serve <model>` | Run the OpenAI- and Anthropic-compatible HTTP/SSE server |
+| `bare monitor [--url <url>]` | Open the live serving dashboard for throughput, unified memory, and recent request stats |
 | `bare chat` | Start an interactive chat with a running HTTP server |
 | `bare chat <model>` | Run an interactive chat with a locally loaded model |
 | `bare cache <status\|clear\|prune>` | Validate, inspect, clear, or fingerprint-prune `.bssd` NVMe prefix-cache files |
+
+Run `bare monitor` in a second terminal while `bare serve` is running. It polls
+`http://127.0.0.1:8080` once a second by default and uses `BARE_API_KEY` if set.
+Live output tok/s is the total across concurrent requests. Unified memory is
+system-wide; prefill speed appears when prompt chunks finish. Recent requests
+shows stats only, with up to 32 entries held in server memory. Press `q` to detach.
+The GPU Power tile shows the serving host's NVIDIA GPU draw in watts and a
+short history. It shows `—` if the driver doesn't report a fresh reading.
+Use the arrow keys to browse older rows and `Tab` for extra columns in narrow
+terminals. Recent request decode speed is shown when a request has a single
+measured decode rate; the headline always aggregates concurrent output.
 
 ### `bare serve` / `bare run` / `bare bench` Flags
 
@@ -100,7 +112,7 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 | :--- | :---: | :---: | :--- |
 | `--host <ip>` | `BARE_HOST`, else `127.0.0.1` | `serve` | Bind address. Loopback by default; a non-loopback host without an API key prints a startup warning |
 | `--port <port>` | `8080` | `serve` | TCP port for HTTP server |
-| `--api-key <key>` | `BARE_API_KEY` | `serve` | Require `Authorization: Bearer <key>` or `x-api-key: <key>` on `/v1/*` and `/metrics` (`/health` stays open) |
+| `--api-key <key>` | `BARE_API_KEY` | `serve` | Require `Authorization: Bearer <key>` or `x-api-key: <key>` on `/v1/*`, `/metrics`, and `/telemetry/v1` (`/health` stays open) |
 | `--cors-origin <origin>` | `BARE_CORS_ORIGIN`, else off | `serve` | Send CORS headers for this origin (`'*'` or e.g. `http://localhost:3000`); off: no CORS headers and `OPTIONS` returns `405` |
 | `--max-queue <N>` | `32` | `serve` | Max queued HTTP requests before returning `429 Too Many Requests` |
 | `--max-connections <N>` | `256` | `serve` | Max live HTTP connections. At capacity, the server returns `503 Service Unavailable` where possible. |
@@ -136,7 +148,7 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 | :--- | :---: | :--- |
 | `HF_TOKEN` | unset | Hugging Face token for gated/private model & LoRA auto-downloads |
 | `BARE_HOST` | `127.0.0.1` | Default `bare serve` bind address when `--host` is omitted |
-| `BARE_API_KEY` | unset | Default bearer / `x-api-key` secret for `bare serve` (also protects `/metrics`) |
+| `BARE_API_KEY` | unset | Default bearer / `x-api-key` secret for `bare serve`, and the key used by `bare monitor` and `bare chat` |
 | `BARE_CORS_ORIGIN` | unset | Default `--cors-origin`; unset sends no CORS headers |
 | `BARE_SSD_CACHE_DIR` | unset | Default NVMe SSD prefix-cache directory |
 | `BARE_SSD_CACHE_GB` | `32.0` | Default NVMe SSD cache capacity in GiB |
@@ -179,6 +191,7 @@ Supported dynamically per request without restarting `bare serve`:
 | `GET /v1/models` | Active base model + all loaded LoRA adapter IDs |
 | `GET /health` | Readiness probe (`200 OK`, never requires a key) |
 | `GET /metrics` | Prometheus text metrics (requires the API key when one is set) |
+| `GET /telemetry/v1` | Live serving snapshot and recent request stats for `bare monitor` (requires the API key when one is set) |
 
 `bare serve` binds `127.0.0.1` by default. To expose it on a LAN, set a key and a host together, e.g. `BARE_API_KEY=$(openssl rand -hex 32) bare serve <model> --host 0.0.0.0`. Requests are bounded: request line ≤ 8 KiB, ≤ 64 headers / 64 KiB, body ≤ 64 MiB (`413` above that); `Transfer-Encoding` is rejected (`501`), so clients must send `Content-Length`.
 

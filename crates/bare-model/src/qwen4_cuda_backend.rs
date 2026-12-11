@@ -3344,7 +3344,15 @@ mod lora_tests {
             for (lane, &ad) in lanes.iter_mut().zip(pair) {
                 lane.select_lora(names[ad]).unwrap();
                 lane.reset_caches().unwrap();
-                let t = lane.prefill(&prompt()).unwrap();
+                let prompt = prompt();
+                let mut prefilled = 0;
+                let t = lane
+                    .prefill_observed(&prompt, &mut |count| {
+                        prefilled += count;
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(prefilled, prompt.len(), "paged CUDA lane prefill progress");
                 traces.push((vec![t], vec![bits(lane.logits())]));
                 next.push(t);
             }

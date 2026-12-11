@@ -12,6 +12,9 @@ use serde_json::{json, Value};
 
 mod anthropic;
 pub mod metrics;
+pub mod monitor;
+#[cfg(target_os = "linux")]
+mod power;
 mod refusal_guard;
 // Share the runtime affinity implementation without changing workspace dependencies.
 #[path = "../../bare-runtime/src/affinity.rs"]
@@ -352,6 +355,10 @@ pub fn merge_stop_token_ids(eos: &[u32], stops: &[u32]) -> Vec<u32> {
 pub enum StreamEvent {
     /// Prompt accounting, sent before generated content when known.
     Start { prompt_tokens: usize, cached_tokens: usize },
+    /// Generated token count before detokenization. This event stays in the server.
+    OutputTokens(usize),
+    /// Newly computed prompt tokens; restored prefixes do not count.
+    PrefillTokens(usize),
     Reasoning(String),
     Content(String),
     ToolCall {
@@ -607,6 +614,9 @@ pub trait InferenceBackend {
     fn after_turn(&mut self) -> bool {
         false
     }
+
+    /// Optional counter for engines that can report completed prefill chunks directly.
+    fn set_prefill_counter(&mut self, _counter: Arc<std::sync::atomic::AtomicU64>) {}
 
     fn multimodal_rejection(&self) -> Option<&'static str> {
         None
@@ -1224,8 +1234,12 @@ fn validate_cors_origin(origin: &str) -> Result<(), String> {
 }
 
 fn write_json_response(stream: &mut TcpStream, status: &str, body: &str) {
+    write_json_response_with_headers(stream, status, "", body);
+}
+
+fn write_json_response_with_headers(stream: &mut TcpStream, status: &str, headers: &str, body: &str) {
     let resp = format!(
-        "HTTP/1.1 {status}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\n{}{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         cors_headers(),
         body.len()
     );
@@ -1394,7 +1408,7 @@ fn reject_connection(
 /// Serves an externally supplied stream of accepted TCP connections.
 pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     connections: impl IntoIterator<Item = std::io::Result<TcpStream>>,
-    backend: B,
+    mut backend: B,
     config: ServeConfig,
 ) -> Result<(), String> {
     if let Some(origin) = config.cors_origin.as_deref() {
@@ -1415,6 +1429,7 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     let ordered_chat = backend.uses_ordered_chat();
     let (tx, rx) = mpsc::sync_channel(config.max_queue.max(1));
     let metrics = Arc::new(ServerMetrics::new());
+    backend.set_prefill_counter(metrics.monitor.prefill_counter());
     let worker_metrics = metrics.clone();
     std::thread::spawn(move || scheduler::run(backend, rx, &worker_metrics));
 
@@ -1510,7 +1525,8 @@ fn handle_connection<B: BatchInferenceBackend>(
     };
 
     let needs_auth = head.method != "OPTIONS"
-        && (head.path.starts_with("/v1/") || head.path == "/metrics");
+        && (head.path.starts_with("/v1/")
+            || matches!(head.path.as_str(), "/metrics" | monitor::MONITOR_PATH));
     if needs_auth && !is_authorized(&head.headers, config.api_key.as_deref()) {
         let message = "invalid or missing API key";
         let body = if matches!(head.path.as_str(), "/v1/messages" | "/v1/messages/count_tokens") {
@@ -1542,6 +1558,14 @@ fn handle_connection<B: BatchInferenceBackend>(
                 ("GET", "/metrics") => write_text_response(
                     &mut stream, "200 OK", metrics::METRICS_CONTENT_TYPE, &metrics.render(),
                 ),
+                ("GET", monitor::MONITOR_PATH) => {
+                    let snapshot = metrics.monitor.snapshot(&catalog.model_id);
+                    let body = serde_json::to_string(&snapshot)
+                        .expect("monitor snapshot is serializable");
+                    write_json_response_with_headers(
+                        &mut stream, "200 OK", "Cache-Control: no-store\r\n", &body,
+                    );
+                }
                 ("GET", "/v1/models") => write_json_response(
                     &mut stream, "200 OK", &catalog.models_json().to_string(),
                 ),
@@ -1771,8 +1795,14 @@ fn deliver(
         }
     } else if let Err(e) = tx.try_send(job) {
         let (status, openai_kind, anthropic_kind, message) = match e {
-            mpsc::TrySendError::Full(_) => ("429 Too Many Requests", "rate_limit_error", "rate_limit_error", "request queue full"),
-            mpsc::TrySendError::Disconnected(_) => ("503 Service Unavailable", "server_error", "api_error", "inference worker unavailable"),
+            mpsc::TrySendError::Full(job) => {
+                job.reject();
+                ("429 Too Many Requests", "rate_limit_error", "rate_limit_error", "request queue full")
+            }
+            mpsc::TrySendError::Disconnected(job) => {
+                job.reject();
+                ("503 Service Unavailable", "server_error", "api_error", "inference worker unavailable")
+            }
         };
         if protocol == Protocol::OpenAi {
             write_openai_error(stream, status, openai_kind, message);
@@ -1834,7 +1864,7 @@ fn handle_generation(
         let res = ResponseEvents::new(rx).choice(stream, |stream, ev| {
             let payload = if is_chat {
                 let delta = match ev {
-                    StreamEvent::Start { .. } => return true,
+                    StreamEvent::Start { .. } | StreamEvent::OutputTokens(_) | StreamEvent::PrefillTokens(_) => return true,
                     StreamEvent::Reasoning(r) => json!({"reasoning_content": r}),
                     StreamEvent::Content(c) => json!({"content": c}),
                     StreamEvent::ToolCall {
@@ -1864,7 +1894,8 @@ fn handle_generation(
             } else {
                 let txt = match ev {
                     StreamEvent::Content(c) | StreamEvent::Reasoning(c) => c,
-                    StreamEvent::ToolCall { .. } | StreamEvent::Start { .. } => String::new(),
+                    StreamEvent::ToolCall { .. } | StreamEvent::Start { .. }
+                    | StreamEvent::OutputTokens(_) | StreamEvent::PrefillTokens(_) => String::new(),
                 };
                 if txt.is_empty() {
                     return true;
@@ -1946,7 +1977,7 @@ fn handle_generation(
                 Some(ServerChunk::Event(index, event)) if index < choices => {
                     let choice = &mut output[index];
                     match event {
-                        StreamEvent::Start { .. } => {}
+                        StreamEvent::Start { .. } | StreamEvent::OutputTokens(_) | StreamEvent::PrefillTokens(_) => {}
                         StreamEvent::Reasoning(r) => choice.reasoning.push_str(&r),
                         StreamEvent::Content(c) => choice.text.push_str(&c),
                         StreamEvent::ToolCall { id, name, arguments, .. } => {
@@ -2552,6 +2583,77 @@ mod tests {
         let r = serve_raw(ServeConfig::default(), PanicFixture { panics: 0 }, &[get("/metrics", ""), get("/health", "")]);
         assert!(r[0].starts_with("HTTP/1.1 200 OK"), "{}", r[0]);
         assert!(r[1].starts_with("HTTP/1.1 200 OK"), "{}", r[1]);
+    }
+
+    #[test]
+    fn telemetry_requires_auth_and_records_one_stats_only_row_per_request() {
+        let response = serve_raw(
+            ServeConfig { api_key: Some("secret".into()), ..Default::default() },
+            PanicFixture { panics: 0 },
+            &[
+                get("/telemetry/v1", ""),
+                get("/telemetry/v1", "x-api-key: wrong\r\n"),
+                get("/telemetry/v1", "Authorization: Bearer secret\r\n"),
+                {
+                    let body = r#"{"prompt":"private prompt","n":2,"temperature":0.7}"#;
+                    format!(
+                        "POST /v1/completions HTTP/1.1\r\nAuthorization: Bearer secret\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                },
+                get("/telemetry/v1", "x-api-key: secret\r\n"),
+            ],
+        );
+        assert!(response[0].starts_with("HTTP/1.1 401"), "{}", response[0]);
+        assert!(response[1].starts_with("HTTP/1.1 401"), "{}", response[1]);
+        assert!(response[2].starts_with("HTTP/1.1 200"), "{}", response[2]);
+        assert!(response[3].starts_with("HTTP/1.1 200"), "{}", response[3]);
+        assert!(response[4].starts_with("HTTP/1.1 200"), "{}", response[4]);
+        let snapshot = |response: &str| {
+            serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        let before = snapshot(&response[2]);
+        let after = snapshot(&response[4]);
+        assert_eq!(before["recent_requests"], json!([]));
+        let power = before.get("gpu_power_mw").expect("power is part of the telemetry schema");
+        assert!(power.is_null() || power.is_u64());
+        assert_eq!(after["model"], "panic-fixture");
+        assert_eq!(before["instance_id"], after["instance_id"]);
+        assert_eq!(after["queued_requests"], 0);
+        assert_eq!(after["active_requests"], 0);
+        assert_eq!(after["output_tokens_total"], 2);
+        let rows = after["recent_requests"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["status"], "done");
+        assert_eq!(rows[0]["prompt_tokens"], 1);
+        assert_eq!(rows[0]["output_tokens"], 2);
+        assert_eq!(rows[0]["decode_tok_s"], Value::Null);
+        assert!(!response[4].contains("private prompt") && !response[4].contains("pong"));
+    }
+
+    #[test]
+    fn telemetry_bounds_history_and_records_a_failed_worker() {
+        let mut requests = vec![chat_request(); 34];
+        requests.push(get("/telemetry/v1", ""));
+        let responses = serve_raw(ServeConfig::default(), PanicFixture { panics: 1 }, &requests);
+        assert!(responses[0].starts_with("HTTP/1.1 500"), "{}", responses[0]);
+        let response = responses.last().unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let snapshot: Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let recent = snapshot["recent_requests"].as_array().unwrap();
+        assert_eq!(recent.len(), 32);
+        assert!(recent.iter().all(|row| row["status"] == "done"));
+
+        let responses = serve_raw(
+            ServeConfig::default(),
+            PanicFixture { panics: 1 },
+            &[chat_request(), get("/telemetry/v1", "")],
+        );
+        let snapshot: Value =
+            serde_json::from_str(responses[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(snapshot["active_requests"], 0);
+        assert_eq!(snapshot["recent_requests"][0]["status"], "error");
     }
 
     #[test]

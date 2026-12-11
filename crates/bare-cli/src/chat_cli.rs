@@ -13,7 +13,7 @@ use crate::{
     load_inkling_backend, parse_str_flag, qwen_cli, resolve_model_dir, warn_no_spec, EngineOptions,
 };
 
-const DEFAULT_URL: &str = "http://127.0.0.1:8080";
+pub(crate) const DEFAULT_URL: &str = "http://127.0.0.1:8080";
 const HELP: &str = "\
 USAGE
     bare chat [--url <http://host:port[/v1]>] [--api-key <key>] [--model <id>] [chat options]
@@ -244,7 +244,7 @@ impl Transport {
         match self {
             Self::Http(http) => format!(
                 "Connected to {} · model: {}",
-                http.endpoint.url(),
+                http.connection.endpoint.url(),
                 http.model
             ),
             Self::Direct { backend, .. } => format!("Loaded {} · standalone", backend.model_id()),
@@ -669,14 +669,14 @@ impl Endpoint {
         format!("http://{}", self.authority)
     }
 
-    fn socket(&self) -> io::Result<TcpStream> {
+    fn socket(&self, read_timeout: Duration, write_timeout: Duration) -> io::Result<TcpStream> {
         let addresses = (self.host.as_str(), self.port).to_socket_addrs()?;
         let mut error = io::Error::new(io::ErrorKind::AddrNotAvailable, "host has no addresses");
         for addr in addresses {
-            match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+            match TcpStream::connect_timeout(&addr, read_timeout.min(Duration::from_secs(3))) {
                 Ok(socket) => {
-                    socket.set_read_timeout(Some(Duration::from_secs(120)))?;
-                    socket.set_write_timeout(Some(Duration::from_secs(15)))?;
+                    socket.set_read_timeout(Some(read_timeout))?;
+                    socket.set_write_timeout(Some(write_timeout))?;
                     return Ok(socket);
                 }
                 Err(e) => error = e,
@@ -686,45 +686,43 @@ impl Endpoint {
     }
 }
 
-struct HttpClient {
+pub(crate) struct HttpConnection {
     endpoint: Endpoint,
     api_key: Option<String>,
-    model: String,
+    read_timeout: Duration,
+    write_timeout: Duration,
 }
 
-impl HttpClient {
-    fn connect(url: &str, api_key: Option<String>, model: Option<String>) -> Result<Self, String> {
+impl HttpConnection {
+    pub(crate) fn new(
+        url: &str,
+        api_key: Option<String>,
+        read_timeout: Duration,
+        write_timeout: Duration,
+    ) -> Result<Self, String> {
         if api_key
             .as_ref()
             .is_some_and(|key| key.bytes().any(|c| c.is_ascii_control()))
         {
             return Err("API key contains an invalid HTTP header character".into());
         }
-        let mut client = Self {
+        Ok(Self {
             endpoint: Endpoint::parse(url)?,
             api_key: api_key.filter(|key| !key.is_empty()),
-            model: String::new(),
-        };
-        let mut response = client.request("GET", "/v1/models", None).map_err(|e| {
-            format!("Could not connect to {} ({e}). Start bare serve <model> or run bare chat <model_dir_or_hf_repo> directly.", client.endpoint.url())
-        })?;
-        let response = response.json()?;
-        client.model = model
-            .or_else(|| {
-                response["data"].as_array()?.iter().find_map(|model| {
-                    model["id"]
-                        .as_str()
-                        .filter(|id| !id.is_empty())
-                        .map(str::to_owned)
-                })
-            })
-            .filter(|id| !id.is_empty())
-            .ok_or("no model ID found at /v1/models; specify --model <id>")?;
-        Ok(client)
+            read_timeout,
+            write_timeout,
+        })
+    }
+
+    pub(crate) fn get_json(&self, path: &str) -> Result<Value, String> {
+        self.request("GET", path, None)?.json()
     }
 
     fn request(&self, method: &str, path: &str, json: Option<&Value>) -> Result<Body, String> {
-        let mut socket = self.endpoint.socket().map_err(|e| e.to_string())?;
+        let mut socket = self
+            .endpoint
+            .socket(self.read_timeout, self.write_timeout)
+            .map_err(|e| e.to_string())?;
         let body = json.map(Value::to_string);
         let write = (|| -> io::Result<()> {
             write!(
@@ -807,6 +805,38 @@ impl HttpClient {
         }
         Ok(body)
     }
+}
+
+struct HttpClient {
+    connection: HttpConnection,
+    model: String,
+}
+
+impl HttpClient {
+    fn connect(url: &str, api_key: Option<String>, model: Option<String>) -> Result<Self, String> {
+        let connection = HttpConnection::new(
+            url,
+            api_key,
+            Duration::from_secs(120),
+            Duration::from_secs(15),
+        )?;
+        let mut response = connection.request("GET", "/v1/models", None).map_err(|e| {
+            format!("Could not connect to {} ({e}). Start bare serve <model> or run bare chat <model_dir_or_hf_repo> directly.", connection.endpoint.url())
+        })?;
+        let response = response.json()?;
+        let model = model
+            .or_else(|| {
+                response["data"].as_array()?.iter().find_map(|model| {
+                    model["id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                })
+            })
+            .filter(|id| !id.is_empty())
+            .ok_or("no model ID found at /v1/models; specify --model <id>")?;
+        Ok(Self { connection, model })
+    }
 
     fn turn(
         &self,
@@ -820,7 +850,7 @@ impl HttpClient {
             "temperature":settings.temperature, "top_p":settings.top_p,
             "reasoning_effort":settings.effort, "max_tokens":settings.max_tokens,
         });
-        let body = self.request("POST", "/v1/chat/completions", Some(&request))?;
+        let body = self.connection.request("POST", "/v1/chat/completions", Some(&request))?;
         parse_sse(&mut BufReader::new(body), event)
     }
 }

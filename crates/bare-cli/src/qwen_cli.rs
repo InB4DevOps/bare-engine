@@ -1,6 +1,7 @@
 //! `run` / `bench` / `serve` for Qwen3-MoE checkpoints (`model_type: "qwen3_moe"`).
 
 use std::path::Path;
+use std::sync::{atomic::AtomicU64, Arc};
 use std::time::Instant;
 
 use bare_cuda::{CudaContext, CudaDevice};
@@ -267,6 +268,10 @@ pub fn request_tokens(q: &LoadedQwen, params: &GenerateParams) -> Result<Vec<u32
 }
 
 impl InferenceBackend for QwenBackend {
+    fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
+        self.q.engine.set_prefill_counter(counter);
+    }
+
     fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -306,6 +311,7 @@ impl InferenceBackend for QwenBackend {
         let tokenizer = &self.q.tokenizer;
         let stops = &params.stop;
         let mut on_tokens = |new: &[u32]| -> bool {
+            on_event(StreamEvent::OutputTokens(new.len()));
             if ttft_ms.is_none() {
                 ttft_ms = Some(t_request.elapsed().as_secs_f64() * 1000.0);
             }
