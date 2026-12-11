@@ -1920,6 +1920,7 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                 job.finish_count(self.inner.count_tokens(&job.params));
                 continue;
             }
+            job.defer_choices();
             for choice_idx in 0..job.choices {
                 if job.is_cancelled() {
                     break;
@@ -1941,7 +1942,7 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
             let mut active: Vec<ActiveHttpLane> = Vec::with_capacity(chunk.len());
             for (job_idx, choice_idx, params) in chunk {
                 let job = &jobs[*job_idx];
-                if job.is_cancelled() {
+                if !job.dispatch_choice(*choice_idx) {
                     continue;
                 }
                 let t_req = Instant::now();
@@ -1964,6 +1965,7 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                         cached_tokens: 0,
                     },
                 ) {
+                    job.cancel_choice(*choice_idx);
                     continue;
                 }
                 let (active_lora, _) = match qwen4_cli::resolve_lora_request(
@@ -2089,7 +2091,7 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
 
         for (job_idx, choice_idx, params) in solo {
             let job = &jobs[job_idx];
-            if job.is_cancelled() {
+            if !job.dispatch_choice(choice_idx) {
                 continue;
             }
             let result = self

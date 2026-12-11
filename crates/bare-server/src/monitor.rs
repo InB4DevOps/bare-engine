@@ -144,7 +144,14 @@ impl Monitor {
             cancelled,
             state: Mutex::new(RequestState {
                 phase: Phase::Queued,
-                choices: vec![ChoiceState::default(); choices],
+                choices: vec![
+                    ChoiceState {
+                        dispatched: true,
+                        finished: false,
+                        observed_output: 0,
+                    };
+                    choices
+                ],
                 failed: false,
                 cancelled: false,
                 prompt: None,
@@ -164,8 +171,9 @@ enum Phase {
     Finished,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct ChoiceState {
+    dispatched: bool,
     finished: bool,
     observed_output: usize,
 }
@@ -232,6 +240,42 @@ impl MonitoredRequest {
         }
     }
 
+    pub(crate) fn defer_choices(&self) {
+        let mut state = self.state.lock().unwrap();
+        for choice in &mut state.choices {
+            choice.dispatched = false;
+        }
+        if self.cancelled.load(Relaxed) {
+            self.retire_undispatched(&mut state);
+        }
+    }
+
+    pub(crate) fn dispatch_choice(&self, index: usize) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if self.cancelled.load(Relaxed) {
+            return false;
+        }
+        let Some(choice) = state.choices.get_mut(index).filter(|choice| !choice.finished) else {
+            return false;
+        };
+        choice.dispatched = true;
+        true
+    }
+
+    pub(crate) fn disconnect(&self) {
+        let mut state = self.state.lock().unwrap();
+        self.retire_undispatched(&mut state);
+    }
+
+    fn retire_undispatched(&self, state: &mut RequestState) {
+        for choice in &mut state.choices {
+            if !choice.dispatched {
+                choice.finished = true;
+            }
+        }
+        self.finish_if_complete(state);
+    }
+
     pub(crate) fn finish(&self, choice: usize, result: &Result<GenerateStats, String>) {
         self.finish_choice(choice, Some(result));
     }
@@ -272,7 +316,11 @@ impl MonitoredRequest {
             Some(Err(_)) => state.failed = true,
             None => state.cancelled = true,
         }
-        if state.choices.iter().all(|choice| choice.finished) {
+        self.finish_if_complete(&mut state);
+    }
+
+    fn finish_if_complete(&self, state: &mut RequestState) {
+        if state.phase != Phase::Finished && state.choices.iter().all(|choice| choice.finished) {
             let status = if state.failed {
                 RequestStatus::Error
             } else if state.cancelled || self.cancelled.load(Relaxed) {
@@ -280,7 +328,7 @@ impl MonitoredRequest {
             } else {
                 RequestStatus::Done
             };
-            self.publish(&mut state, status);
+            self.publish(state, status);
         }
     }
 
@@ -314,10 +362,7 @@ impl MonitoredRequest {
             duration_ms: self.started.elapsed().as_millis() as u64,
         });
     }
-}
-
-impl Drop for MonitoredRequest {
-    fn drop(&mut self) {
+    pub(crate) fn abandon(&self) {
         let mut state = self.state.lock().unwrap();
         if state.phase != Phase::Finished {
             let cancelled = state.cancelled || self.cancelled.load(Relaxed);

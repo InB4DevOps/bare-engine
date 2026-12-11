@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use crate::monitor::MonitoredRequest;
@@ -22,8 +22,7 @@ pub enum ServerChunk {
 /// One HTTP request. A batch backend can interleave events from several requests
 /// and from the choices within each request.
 pub struct BatchRequest {
-    // Drop telemetry before closing the response channel on an unwind.
-    monitor: Option<MonitoredRequest>,
+    monitor: Option<Arc<MonitoredRequest>>,
     pub params: GenerateParams,
     pub choices: usize,
     pub count_only: bool,
@@ -49,14 +48,17 @@ impl BatchRequest {
         let (sender, receiver) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let echo = Arc::new(OnceLock::new());
+        let monitor = (!count_only)
+            .then(|| Arc::new(metrics.monitor.request(choices, cancelled.clone())));
         let response = ConnectionEvents {
             receiver,
+            monitor: monitor.as_ref().map(Arc::downgrade).unwrap_or_default(),
             cancelled: cancelled.clone(),
             echo: echo.clone(),
         };
         (
             Self {
-                monitor: (!count_only).then(|| metrics.monitor.request(choices, cancelled.clone())),
+                monitor,
                 params,
                 choices,
                 count_only,
@@ -73,6 +75,20 @@ impl BatchRequest {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Call before dispatching any choices if the backend starts them in waves.
+    pub fn defer_choices(&self) {
+        if let Some(monitor) = &self.monitor {
+            monitor.defer_choices();
+        }
+    }
+
+    /// Claims a deferred choice before any work begins, unless the client left.
+    pub fn dispatch_choice(&self, index: usize) -> bool {
+        self.monitor
+            .as_ref()
+            .map_or_else(|| !self.is_cancelled(), |monitor| monitor.dispatch_choice(index))
     }
 
     /// Records the scheduler-resolved model for this job and its connection's echo.
@@ -161,8 +177,18 @@ impl BatchRequest {
     }
 }
 
+impl Drop for BatchRequest {
+    fn drop(&mut self) {
+        // Finalize telemetry before closing the response channel on an unwind.
+        if let Some(monitor) = &self.monitor {
+            monitor.abandon();
+        }
+    }
+}
+
 pub(crate) struct ConnectionEvents {
     pub receiver: mpsc::Receiver<ServerChunk>,
+    monitor: Weak<MonitoredRequest>,
     cancelled: Arc<AtomicBool>,
     echo: Arc<OnceLock<String>>,
 }
@@ -193,6 +219,9 @@ impl ModelEcho<'_> {
 impl Drop for ConnectionEvents {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        if let Some(monitor) = self.monitor.upgrade() {
+            monitor.disconnect();
+        }
     }
 }
 
@@ -780,6 +809,73 @@ mod tests {
         let snapshot = metrics.monitor.snapshot("fixture");
         assert_eq!(snapshot.output_tokens_total, 11);
         assert_eq!(snapshot.recent_requests[0].output_tokens, Some(11));
+    }
+
+    #[test]
+    fn telemetry_retires_unstarted_choices_when_a_disconnected_lane_releases() {
+        let metrics = Arc::new(ServerMetrics::new());
+        let (peer, _peer_response) =
+            BatchRequest::channel(GenerateParams::default(), 1, false, metrics.clone());
+        let (job, response) =
+            BatchRequest::channel(GenerateParams::default(), 3, false, metrics.clone());
+        peer.monitor.as_ref().unwrap().activate();
+        job.monitor.as_ref().unwrap().activate();
+        job.defer_choices();
+        for index in 0..2 {
+            assert!(job.dispatch_choice(index));
+            assert!(job.event(index, StreamEvent::Start {
+                prompt_tokens: 4,
+                cached_tokens: 0,
+            }));
+        }
+
+        drop(response);
+        job.cancel_choice(0);
+        assert_eq!(metrics.monitor.snapshot("fixture").active_requests, 2);
+
+        job.cancel_choice(1);
+        let snapshot = metrics.monitor.snapshot("fixture");
+        assert_eq!(snapshot.active_requests, 1);
+        assert_eq!(snapshot.recent_requests.len(), 1);
+        assert_eq!(snapshot.recent_requests[0].status, crate::monitor::RequestStatus::Cancelled);
+    }
+
+    #[test]
+    fn telemetry_disconnect_retires_pending_choices_after_a_lane_has_already_finished() {
+        let metrics = Arc::new(ServerMetrics::new());
+        for result in [Ok(GenerateStats::default()), Err("fixture error".into())] {
+            let (job, response) =
+                BatchRequest::channel(GenerateParams::default(), 2, false, metrics.clone());
+            job.monitor.as_ref().unwrap().activate();
+            job.defer_choices();
+            assert!(job.dispatch_choice(0));
+            assert!(job.finish(0, result));
+            assert_eq!(metrics.monitor.snapshot("fixture").active_requests, 1);
+            drop(response);
+            assert!(!job.dispatch_choice(1));
+            assert_eq!(metrics.monitor.snapshot("fixture").active_requests, 0);
+        }
+        let snapshot = metrics.monitor.snapshot("fixture");
+        assert_eq!(snapshot.recent_requests[0].status, crate::monitor::RequestStatus::Error);
+        assert_eq!(snapshot.recent_requests[1].status, crate::monitor::RequestStatus::Cancelled);
+    }
+
+    #[test]
+    fn telemetry_disconnect_waits_for_workers_that_have_not_emitted_start() {
+        let metrics = Arc::new(ServerMetrics::new());
+        let (job, response) =
+            BatchRequest::channel(GenerateParams::default(), 2, false, metrics.clone());
+        job.monitor.as_ref().unwrap().activate();
+        drop(response);
+
+        assert!(!job.finish(0, Ok(GenerateStats::default())));
+        assert_eq!(metrics.monitor.snapshot("fixture").active_requests, 1);
+        assert!(!job.finish(1, Err("fixture setup error".into())));
+
+        let snapshot = metrics.monitor.snapshot("fixture");
+        assert_eq!(snapshot.active_requests, 0);
+        assert_eq!(snapshot.recent_requests.len(), 1);
+        assert_eq!(snapshot.recent_requests[0].status, crate::monitor::RequestStatus::Error);
     }
 
     #[test]
