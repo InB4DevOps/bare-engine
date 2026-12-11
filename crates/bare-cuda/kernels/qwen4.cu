@@ -1936,14 +1936,18 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w13_w4a4(
         fetch(0);
         __syncthreads();
         if (tid < W4_ROWS) prow[tid] = tid < nr ? pair_list[q0 + tid] : -1;
-        // quantize: 8 rows x 128 groups x 2 scales
+        // Each thread owns both packed copies of its 16-value group.
         for (int i = tid; i < W4_ROWS * (H / 16); i += 128) {
             const int rr = i / (H / 16), gq = i % (H / 16);
 #pragma unroll
             for (int v = 0; v < 2; ++v) {
                 uint8_t* dst = Aq[v] + rr * W13_AS + gq * 8;
                 uint8_t* sd = As[v] + rr * 128 + gq;
-                if (rr < nr) {
+                if (v == 1 && __float_as_uint(s_in[0]) == __float_as_uint(s_in[1])) {
+                    *reinterpret_cast<uint2*>(dst) =
+                        *reinterpret_cast<const uint2*>(Aq[0] + rr * W13_AS + gq * 8);
+                    *sd = As[0][rr * 128 + gq];
+                } else if (rr < nr) {
                     const int xrow = pair_list[q0 + rr] / topk;
                     quant_group16(x + (long long)xrow * H + gq * 16, s_in[v], dst, sd);
                 } else {
