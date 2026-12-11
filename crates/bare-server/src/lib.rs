@@ -600,6 +600,14 @@ pub trait InferenceBackend {
     /// Run on the scheduler thread before accepting jobs.
     fn worker_start(&mut self) {}
 
+    /// Run on the scheduler thread immediately *after* the finished generation response
+    /// (`usage` + `[DONE]`) has been dispatched to the HTTP client, so post-turn L1 / `.bssd`
+    /// persistence never blocks the end of a streamed sentence. Returns `true` if a `.bssd`
+    /// SSD spill occurred.
+    fn after_turn(&mut self) -> bool {
+        false
+    }
+
     fn multimodal_rejection(&self) -> Option<&'static str> {
         None
     }

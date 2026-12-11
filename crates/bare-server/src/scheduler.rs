@@ -97,6 +97,12 @@ impl BatchRequest {
             .is_ok()
     }
 
+    pub fn record_post_turn_spill(&self, spilled: bool) {
+        if spilled {
+            self.metrics.record_ssd_spill();
+        }
+    }
+
     pub fn finish_count(&self, result: Result<usize, String>) {
         let _ = self.sender.send(ServerChunk::Count(result));
     }
@@ -224,7 +230,11 @@ impl<B: InferenceBackend> BatchInferenceBackend for B {
                     &mut |event| job.event(index, event),
                 );
                 let failed = result.is_err();
-                if !job.finish(index, result) || failed {
+                let delivered = job.finish(index, result);
+                if !failed {
+                    job.record_post_turn_spill(self.after_turn());
+                }
+                if !delivered || failed {
                     break;
                 }
             }
@@ -1308,5 +1318,71 @@ mod tests {
         assert_eq!(body(&all)["model"], "m3@v2", "{all}");
         let all = read(http(addr, "POST", "/v1/messages", json!({"model":"m4","max_tokens":4,"messages":[{"role":"user","content":"x"}]})));
         assert_eq!(body(&all)["model"], "m4@v2", "{all}");
+    }
+
+    struct DeferredSpill {
+        entered: mpsc::Sender<()>,
+        release: std::sync::Mutex<mpsc::Receiver<()>>,
+        done: mpsc::Sender<()>,
+    }
+
+    impl InferenceBackend for DeferredSpill {
+        fn model_id(&self) -> &str {
+            "deferred"
+        }
+        fn generate_stream(
+            &mut self,
+            _params: &GenerateParams,
+            on_event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            assert!(on_event(StreamEvent::Content("hello!".into())));
+            Ok(GenerateStats {
+                prompt_tokens: 4,
+                completion_tokens: 2,
+                finish_reason: "stop".into(),
+                ..Default::default()
+            })
+        }
+        fn after_turn(&mut self) -> bool {
+            let _ = self.entered.send(());
+            let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(3));
+            let _ = self.done.send(());
+            true
+        }
+    }
+
+    #[test]
+    fn after_turn_does_not_block_sse_done_and_records_spill() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let addr = start(
+            DeferredSpill {
+                entered: entered_tx,
+                release: std::sync::Mutex::new(release_rx),
+                done: done_tx,
+            },
+            4,
+        );
+        let mut resp = http(
+            addr,
+            "POST",
+            OPENAI,
+            json!({"stream": true, "stream_options": {"include_usage": true}, "messages": [{"role": "user", "content": "hi"}]}),
+        );
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        // While `after_turn` is still blocked on `release_rx`, the client must already receive
+        // the full SSE stream including usage and `data: [DONE]`.
+        let mut sse = String::new();
+        resp.read_to_string(&mut sse).unwrap();
+        assert!(sse.contains("hello!") && sse.ends_with("data: [DONE]\n\n"), "{sse}");
+
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut metrics = http(addr, "GET", "/metrics", Value::Null);
+        headers(&mut metrics);
+        let mut report = String::new();
+        metrics.read_to_string(&mut report).unwrap();
+        assert!(report.contains("bare_ssd_spills_total 1\n"), "{report}");
     }
 }

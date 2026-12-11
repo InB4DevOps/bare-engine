@@ -62,6 +62,11 @@ impl ServerMetrics {
         Self::default()
     }
 
+    /// Records an asynchronous / post-response `.bssd` L2 spill completed after `[DONE]`.
+    pub fn record_ssd_spill(&self) {
+        self.ssd_spills_total.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Records one finished generation request.
     pub fn record(&self, res: &Result<GenerateStats, String>) {
         self.requests_total.fetch_add(1, Ordering::Relaxed);

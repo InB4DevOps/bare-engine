@@ -1103,6 +1103,7 @@ pub struct Qwen4ServeBackend {
     text: Qwen4Text,
     model_id: String,
     lora: LoraCliConfig,
+    pending_checkpoint: bool,
 }
 
 impl Qwen4ServeBackend {
@@ -1149,11 +1150,46 @@ impl Qwen4ServeBackend {
             text,
             model_id,
             lora,
+            pending_checkpoint: false,
         })
     }
 
     pub fn max_seq_len(&self) -> usize {
         self.rt.lock().unwrap().max_seq_len
+    }
+
+    /// Persists the committed GPU device state into L1 (when within the L1 budget) and
+    /// `.bssd` L2 (when configured). Invoked via `InferenceBackend::after_turn` *after*
+    /// `usage` + `[DONE]` have already flushed to the client, so post-turn SSD/RAM copies
+    /// never delay the end of a streamed sentence.
+    fn checkpoint_committed_state(&mut self) -> bool {
+        if !std::mem::take(&mut self.pending_checkpoint) {
+            return false;
+        }
+        let rt = self.rt.lock().unwrap();
+        if rt.engine.pos() == 0 {
+            return false;
+        }
+        let est_snap_bytes = 66 * 1024 * 1024 + rt.engine.pos() * 21_120;
+        let l1_cap_bytes = self.cache.lock().unwrap().capacity_bytes();
+        if est_snap_bytes <= l1_cap_bytes {
+            if let Ok(meta) = cache_metadata(&rt) {
+                if let Ok(snap) = rt.engine.capture_snapshot(rt.drafter.as_ref(), meta) {
+                    let mut cache = self.cache.lock().unwrap();
+                    let _ = cache.put(snap);
+                }
+            }
+        }
+        let mut cache = self.cache.lock().unwrap();
+        if cache.ssd_tier().is_some() {
+            if let Ok(view) = rt.engine.state_view(rt.drafter.as_ref()) {
+                let committed = rt.engine.tokens();
+                return cache
+                    .spill_to_l2(&view, committed, committed.len())
+                    .unwrap_or(false);
+            }
+        }
+        false
     }
 
     fn run_wire_stream(
@@ -1165,6 +1201,9 @@ impl Qwen4ServeBackend {
         if !params.image_urls.is_empty() {
             return Err(MULTIMODAL_REJECT_MESSAGE.to_string());
         }
+        // Flush any uncheckpointed state from direct callers that did not invoke `after_turn`
+        // before potentially switching the active LoRA adapter.
+        let _ = self.checkpoint_committed_state();
         let t_request = Instant::now();
         let effort = params.qwen4_reasoning_effort();
         // The echoed model id is returned by `resolve_requested_model`; the HTTP
@@ -1407,31 +1446,15 @@ impl Qwen4ServeBackend {
         stats.decode_tok_s = (gen.decode_tok_s > 0.0).then_some(gen.decode_tok_s);
         stats.prefix_cache_hit = Some(cached > 0);
         stats.ssd_spilled = false;
-
-        // Capture the full 6-component committed GPU device state into L1 (when within the
-        // 512 MiB L1 cap) and `.bssd` L2 (when configured).
-        let est_snap_bytes = 66 * 1024 * 1024 + rt.engine.pos() * 21_120;
-        let l1_cap_bytes = 512 * 1024 * 1024;
-        if est_snap_bytes <= l1_cap_bytes {
-            if let Ok(meta) = cache_metadata(&rt) {
-                if let Ok(snap) = rt.engine.capture_snapshot(rt.drafter.as_ref(), meta) {
-                    let mut cache = self.cache.lock().unwrap();
-                    let _ = cache.put(snap);
-                }
-            }
-        }
-        {
-            let mut cache = self.cache.lock().unwrap();
-            if cache.ssd_tier().is_some() {
-                if let Ok(view) = rt.engine.state_view(rt.drafter.as_ref()) {
-                    let committed = rt.engine.tokens();
-                    stats.ssd_spilled = cache
-                        .spill_to_l2(&view, committed, committed.len())
-                        .unwrap_or(false);
-                }
-            }
-        }
+        drop(rt);
+        self.pending_checkpoint = true;
         Ok(stats)
+    }
+}
+
+impl Drop for Qwen4ServeBackend {
+    fn drop(&mut self) {
+        let _ = self.checkpoint_committed_state();
     }
 }
 
@@ -1450,6 +1473,10 @@ impl InferenceBackend for Qwen4ServeBackend {
 
     fn worker_start(&mut self) {
         let _ = bare_runtime::affinity::pin_current_thread_to_p_cores();
+    }
+
+    fn after_turn(&mut self) -> bool {
+        self.checkpoint_committed_state()
     }
 
     fn multimodal_rejection(&self) -> Option<&'static str> {

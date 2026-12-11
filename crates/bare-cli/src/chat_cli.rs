@@ -260,6 +260,12 @@ impl Transport {
         }
     }
 
+    fn finish_turn(&mut self) {
+        if let Self::Direct { backend, .. } = self {
+            let _ = backend.after_turn();
+        }
+    }
+
     fn turn(
         &mut self,
         history: &[Value],
@@ -423,6 +429,7 @@ fn read_prompt(
     input: &mut impl BufRead,
     out: &mut impl Write,
     prompt: bool,
+    on_prompt_visible: &mut dyn FnMut(),
 ) -> io::Result<Option<String>> {
     let mut text = String::new();
     let mut line = String::new();
@@ -430,6 +437,9 @@ fn read_prompt(
         if prompt {
             write!(out, "{}", if text.is_empty() { "You> " } else { "...> " })?;
             out.flush()?;
+        }
+        if text.is_empty() {
+            on_prompt_visible();
         }
         line.clear();
         if input.read_line(&mut line)? == 0 {
@@ -457,7 +467,9 @@ fn repl(
     out.flush()?;
     let mut history = Vec::new();
     reset_history(&mut history, &settings);
-    while let Some(prompt) = read_prompt(input, out, display.prompt)? {
+    while let Some(prompt) = read_prompt(input, out, display.prompt, &mut || {
+        transport.finish_turn();
+    })? {
         if prompt.trim().is_empty() {
             continue;
         }
@@ -551,6 +563,7 @@ fn repl(
         }
         out.flush()?;
     }
+    transport.finish_turn();
     Ok(())
 }
 
