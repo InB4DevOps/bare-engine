@@ -475,10 +475,11 @@ pub struct CacheReuse {
 /// pool and fixed state at lane creation, then implement snapshot/restore
 /// hooks that also publish the restored position to their engine.
 pub trait Qwen4ServingLane: BareModelEngine + Send {
+    /// An observer error stops prefill before another chunk is computed.
     fn prefill_observed(
         &mut self,
         tokens: &[u32],
-        _on_chunk: &mut dyn FnMut(usize),
+        _on_chunk: &mut dyn FnMut(usize) -> Result<(), String>,
     ) -> Result<u32, String> {
         self.prefill(tokens)
     }
@@ -573,15 +574,14 @@ impl<E: SpecTargetEngine> Qwen4SpecLane<E> {
     fn prefill_tapped(
         &mut self,
         tokens: &[u32],
-        on_chunk: &mut dyn FnMut(usize),
+        on_chunk: &mut dyn FnMut(usize) -> Result<(), String>,
     ) -> Result<u32, String> {
         let drafter = &mut self.drafter;
         self.engine.prefill_with_taps(tokens, &mut |target, start, taps, count| {
             if let Some(drafter) = drafter {
                 drafter.commit_context(target, taps, start, count)?;
             }
-            on_chunk(count);
-            Ok(())
+            on_chunk(count)
         })
     }
 }
@@ -610,7 +610,7 @@ impl<E: SpecTargetEngine> BareModelEngine for Qwen4SpecLane<E> {
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
         if self.drafter.is_some() {
-            self.prefill_tapped(tokens, &mut |_| {})
+            self.prefill_tapped(tokens, &mut |_| Ok(()))
         } else {
             self.engine.prefill(tokens)
         }
@@ -627,7 +627,7 @@ impl<E: SpecTargetEngine + Send> Qwen4ServingLane for Qwen4SpecLane<E> {
     fn prefill_observed(
         &mut self,
         tokens: &[u32],
-        on_chunk: &mut dyn FnMut(usize),
+        on_chunk: &mut dyn FnMut(usize) -> Result<(), String>,
     ) -> Result<u32, String> {
         self.prefill_tapped(tokens, on_chunk)
     }
@@ -719,7 +719,6 @@ pub enum Qwen4ServingEvent {
     },
     OutputTokens(usize),
     PrefillTokens(usize),
-    Cancelled,
     Reasoning(String),
     Content(String),
     ToolCall {
@@ -734,6 +733,7 @@ type Emit<'a> = dyn FnMut(Qwen4ServingEvent) -> bool + Send + 'a;
 
 pub struct Qwen4ServeJob<'a> {
     pub request: Qwen4ServeRequest<'a>,
+    /// Return false to stop receiving events.
     pub on_event: &'a mut Emit<'a>,
 }
 
@@ -892,8 +892,6 @@ impl Qwen4ServingBackend {
                         }
                         if result.finish_reason != "cancelled" {
                             writer.finish(job.on_event)?;
-                        } else {
-                            (job.on_event)(Qwen4ServingEvent::Cancelled);
                         }
                         if writer.has_tools && result.finish_reason != "cancelled" {
                             result.finish_reason = "tool_calls";
@@ -1261,15 +1259,31 @@ fn run_active_lane(
         stats.finish_reason = "cancelled";
         return Ok(stats);
     }
-    let start = stats.cached_tokens;
-    let mut on_chunk = |count| {
-        emit(TokenEvent::Prefill(count));
+    let mut prefill = |lane: &mut dyn Qwen4ServingLane, tokens: &[u32]| {
+        let mut cancelled = false;
+        let result = lane.prefill_observed(tokens, &mut |count| {
+            if emit(TokenEvent::Prefill(count)) {
+                Ok(())
+            } else {
+                cancelled = true;
+                Err("Qwen4 prefill cancelled".into())
+            }
+        });
+        if cancelled {
+            Ok(false)
+        } else {
+            result.map(|_| true)
+        }
     };
+    let mut start = stats.cached_tokens;
     if let Some((cache, &boundary)) = cache
         .zip(plan.boundaries.last())
         .filter(|(_, end)| **end > start && **end < prompt.len())
     {
-        lane.prefill_observed(&prompt[start..boundary], &mut on_chunk)?;
+        if !prefill(lane, &prompt[start..boundary])? {
+            stats.finish_reason = "cancelled";
+            return Ok(stats);
+        }
         let mut cache = cache
             .lock()
             .map_err(|_| "Qwen4 prefix cache is unavailable")?;
@@ -1279,9 +1293,11 @@ fn run_active_lane(
             Ok(spilled) => stats.ssd_spilled = spilled,
             Err(error) => eprintln!("Qwen4 prefix store failed: {error}"),
         }
-        lane.prefill_observed(&prompt[boundary..], &mut on_chunk)?;
-    } else {
-        lane.prefill_observed(&prompt[start..], &mut on_chunk)?;
+        start = boundary;
+    }
+    if !prefill(lane, &prompt[start..])? {
+        stats.finish_reason = "cancelled";
+        return Ok(stats);
     }
 
     let limit = request
@@ -1564,7 +1580,7 @@ impl<E: Qwen4PagedEngine> BareModelEngine for Qwen4PagedLane<E> {
         self.inner.prefix_reuse_len(prompt)
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
-        self.prefill_observed(tokens, &mut |_| {})
+        self.prefill_observed(tokens, &mut |_| Ok(()))
     }
     fn decode_step(&mut self, token: u32) -> Result<u32, String> {
         self.reserve(self.pos() + 1)?;
@@ -1579,7 +1595,7 @@ impl<E: Qwen4PagedEngine> Qwen4ServingLane for Qwen4PagedLane<E> {
     fn prefill_observed(
         &mut self,
         tokens: &[u32],
-        on_chunk: &mut dyn FnMut(usize),
+        on_chunk: &mut dyn FnMut(usize) -> Result<(), String>,
     ) -> Result<u32, String> {
         // Allocate only the next tile. Oversized prefill slices can be many
         // QSA pages and would otherwise hold them before the backend uses them.
@@ -1919,6 +1935,20 @@ mod tests {
     }
 
     impl Qwen4ServingLane for ScriptLane {
+        fn prefill_observed(
+            &mut self,
+            tokens: &[u32],
+            on_chunk: &mut dyn FnMut(usize) -> Result<(), String>,
+        ) -> Result<u32, String> {
+            let mut next = self.prefill(&tokens[..1])?;
+            on_chunk(1)?;
+            if tokens.len() > 1 {
+                next = self.prefill(&tokens[1..])?;
+                on_chunk(tokens.len() - 1)?;
+            }
+            Ok(next)
+        }
+
         fn eos_ids(&self) -> &[u32] {
             &EOS_TOKEN_IDS
         }
@@ -1943,6 +1973,70 @@ mod tests {
         fn store_turn(&mut self, _: &mut Qwen4PrefixCache, prompt: &[u32]) -> Result<bool, String> {
             *self.previous.lock().unwrap() = prompt.to_vec();
             Ok(false)
+        }
+    }
+
+    #[test]
+    fn qwen4_batch_stops_emitting_after_start_or_prefill_is_rejected() {
+        let dir = Scratch::new();
+        tokenizer_fixture(&dir.0);
+        let mut backend = Qwen4ServingBackend::from_factory(&dir.0, 1, None, |_| {
+            Ok(Box::new(ScriptLane {
+                pos: 0,
+                input_len: 0,
+                generated: vec![],
+                logits: vec![f32::NEG_INFINITY; 248_320],
+                previous: Default::default(),
+            }))
+        })
+        .unwrap();
+
+        for stop_on_prefill in [true, false] {
+            let mut events = Vec::new();
+            let mut on_event = |event| {
+                let accepted = stop_on_prefill && matches!(event, Qwen4ServingEvent::Start { .. });
+                events.push(event);
+                accepted
+            };
+            let mut results = backend
+                .serve_batch(vec![Qwen4ServeJob {
+                    request: Qwen4ServeRequest {
+                        id: "cancel",
+                        messages_json: r#"[{"role":"user","content":"Stop early."}]"#,
+                        tools_json: None,
+                        tool_choice: None,
+                        effort: "off",
+                        schema: None,
+                        max_new_tokens: 4,
+                        sampling: SamplingParams::default(),
+                        draft_steps: 0,
+                        suffix_lookup: false,
+                        requested_adapter: None,
+                    },
+                    on_event: &mut on_event,
+                }])
+                .unwrap();
+
+            if stop_on_prefill {
+                assert!(
+                    matches!(
+                        events.as_slice(),
+                        [
+                            Qwen4ServingEvent::Start { .. },
+                            Qwen4ServingEvent::PrefillTokens(1)
+                        ]
+                    ),
+                    "{events:?}"
+                );
+            } else {
+                assert!(
+                    matches!(events.as_slice(), [Qwen4ServingEvent::Start { .. }]),
+                    "{events:?}"
+                );
+            }
+            let stats = results.pop().unwrap().unwrap();
+            assert_eq!(stats.finish_reason, "cancelled");
+            assert_eq!(stats.completion_tokens, 0);
         }
     }
 

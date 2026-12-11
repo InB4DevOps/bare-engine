@@ -1910,7 +1910,6 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
                         }
                         Qwen4ServingEvent::OutputTokens(tokens) => StreamEvent::OutputTokens(tokens),
                         Qwen4ServingEvent::PrefillTokens(tokens) => StreamEvent::PrefillTokens(tokens),
-                        Qwen4ServingEvent::Cancelled => return false,
                         Qwen4ServingEvent::Reasoning(text) => StreamEvent::Reasoning(text),
                         Qwen4ServingEvent::Content(text) => StreamEvent::Content(text),
                         Qwen4ServingEvent::ToolCall { index, id, name, arguments } => {

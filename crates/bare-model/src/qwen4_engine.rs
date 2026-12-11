@@ -2679,7 +2679,7 @@ impl crate::qwen4_batch::Qwen4ServingLane for CudaPagedQwen4Lane {
     fn prefill_observed(
         &mut self,
         tokens: &[u32],
-        on_chunk: &mut dyn FnMut(usize),
+        on_chunk: &mut dyn FnMut(usize) -> Result<(), String>,
     ) -> Result<u32, String> {
         self._ctx.set_current().map_err(cuda_err)?;
         self.lane.prefill_observed(tokens, on_chunk)

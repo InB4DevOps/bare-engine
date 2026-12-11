@@ -3347,7 +3347,10 @@ mod lora_tests {
                 let prompt = prompt();
                 let mut prefilled = 0;
                 let t = lane
-                    .prefill_observed(&prompt, &mut |count| prefilled += count)
+                    .prefill_observed(&prompt, &mut |count| {
+                        prefilled += count;
+                        Ok(())
+                    })
                     .unwrap();
                 assert_eq!(prefilled, prompt.len(), "paged CUDA lane prefill progress");
                 traces.push((vec![t], vec![bits(lane.logits())]));
