@@ -1347,6 +1347,8 @@ impl Qwen4Kernels {
     }
 
     /// One routed-expert stage: 1 = gate / up + silu-mul (`h`), 2 = down (`y`).
+    /// At 512 rows, W4A4 stage 1 reads `routing.topk_ids` and uses `scratch.y` as
+    /// temporary storage. Both buffers must remain live until stage 1 finishes on `stream`.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_stage(
         &self,

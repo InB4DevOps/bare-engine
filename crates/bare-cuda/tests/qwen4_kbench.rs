@@ -1886,12 +1886,13 @@ fn qwen4_w13_full_prefill_tile_matches_split_batches_bitexact() {
         .map(|e| e as i32)
         .collect();
 
-    let run = |start: usize, rows: usize, lora: bool| {
+    let run = |start: usize, rows: usize, lora: bool, save_h: bool| {
         let b = moe_bufs(rows, TOPK, EXPERTS, INTER);
         let pairs = start * TOPK..(start + rows) * TOPK;
         copy_to_device_sync(b.routing.topk_ids, &as_bytes(&ids[pairs])).unwrap();
         g.k.moe_align(&g.s, &b.routing, rows, TOPK, EXPERTS).unwrap();
-        let h_out = zeros(rows * TOPK * INTER * 2);
+        let nbytes = rows * TOPK * INTER * 2;
+        let h_out = save_h.then(|| zeros(nbytes));
         let delta = if lora {
             p(&deltas) + (start * TOPK * 2 * INTER * 2) as u64
         } else {
@@ -1899,16 +1900,19 @@ fn qwen4_w13_full_prefill_tile_matches_split_batches_bitexact() {
         };
         g.k.moe_stage_lora(
             &g.s, MoeMode::W4A4, p(&x) + (start * HIDDEN * 2) as u64, &experts,
-            &b.routing, &b.scratch, rows, TOPK, 1, delta, p(&h_out),
+            &b.routing, &b.scratch, rows, TOPK, 1, delta, h_out.as_ref().map_or(0, p),
         ).unwrap();
-        let nbytes = rows * TOPK * INTER * 2;
-        [g.dl(b.scratch.h, nbytes), g.dl(p(&h_out), nbytes)]
+        let mut outputs = vec![g.dl(b.scratch.h, nbytes)];
+        if let Some(h) = h_out {
+            outputs.push(g.dl(p(&h), nbytes));
+        }
+        outputs
     };
 
-    for lora in [false, true] {
-        let full = run(0, ROWS, lora);
+    for (lora, save_h) in [(false, false), (false, true), (true, true)] {
+        let full = run(0, ROWS, lora, save_h);
         for start in [0, ROWS / 2] {
-            let half = run(start, ROWS / 2, lora);
+            let half = run(start, ROWS / 2, lora, save_h);
             for ((whole, part), label) in full.iter().zip(&half).zip(["packed W2 input", "BF16 h"]) {
                 let offset = start * TOPK * INTER * 2;
                 let actual = &whole[offset..offset + part.len()];
