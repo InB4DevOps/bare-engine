@@ -285,6 +285,55 @@ extern "C" __global__ void qwen4_hc_up_mix_bf16(const bf16* __restrict__ t, cons
     }
 }
 
+// Full prefill tile. Each warp still owns one column and uses the same FP32
+// FMA and reduction order. Reuse its input across the four stream projections,
+// then let the block process the gates and mix in row-major order.
+extern "C" __global__ void qwen4_hc_up_mix_prefill_bf16(
+    const bf16* __restrict__ t, const bf16* __restrict__ up,
+    const bf16* __restrict__ normed, bf16* __restrict__ mixed) {
+    constexpr int H = 2048, L = 256, HC = 4, ROWS = 16, COLS = 8;
+    __shared__ float dots[HC][ROWS][COLS];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int c0 = blockIdx.x * COLS;
+    const int c = c0 + warp;
+    const int r0 = blockIdx.y * ROWS;
+
+    float weights[HC][8];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        load8(up + (s * H + c) * L + lane * 8, weights[s]);
+    }
+#pragma unroll 2
+    for (int r = 0; r < ROWS; ++r) {
+        float input[8];
+        load8(t + (r0 + r) * L + lane * 8, input);
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            float dot = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                dot = fmaf(weights[s][k], input[k], dot);
+            }
+            dot = warp_sum(dot);
+            if (lane == 0) dots[s][r][warp] = dot;
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x < ROWS * COLS) {
+        const int col = threadIdx.x % COLS;
+        const int row = r0 + threadIdx.x / COLS;
+        float sum = 0.0f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            const float gate = rbf(sigmoid_f(rbf(dots[s][row - r0][col])));
+            sum += rbf(gate * bf(normed[(row * HC + s) * H + c0 + col]));
+        }
+        mixed[row * H + c0 + col] = f2bf(sum / float(HC));
+    }
+}
+
 // =======================================================================================
 // 4.3 Hyper-connection combine (in place):
 //   inj[s] = bf16(2 * bf16(sigmoid(bf16(bf16(normed . inject[s]) / hc))))

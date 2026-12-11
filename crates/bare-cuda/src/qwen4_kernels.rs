@@ -293,6 +293,7 @@ pub struct Qwen4Kernels {
     gemv: *mut c_void,
     hc_down: *mut c_void,
     hc_up_mix: *mut c_void,
+    hc_up_mix_prefill: *mut c_void,
     hc_combine: *mut c_void,
     ple_hash: *mut c_void,
     ple_gate_norm: *mut c_void,
@@ -346,6 +347,7 @@ impl Qwen4Kernels {
             gemv: get("qwen4_gemv_bf16")?,
             hc_down: get("qwen4_hc_down_silu_bf16")?,
             hc_up_mix: get("qwen4_hc_up_mix_bf16")?,
+            hc_up_mix_prefill: get("qwen4_hc_up_mix_prefill_bf16")?,
             hc_combine: get("qwen4_hc_combine_bf16")?,
             ple_hash: get("qwen4_ple_hash_gather_fp8_to_bf16")?,
             ple_gate_norm: get("qwen4_ple_gate_norm_bf16")?,
@@ -614,6 +616,16 @@ impl Qwen4Kernels {
                 Arg::F(1.0 / HC as f32),
             ],
         )?;
+        if m == 512 {
+            return self.launch(
+                self.hc_up_mix_prefill,
+                (cdiv(HIDDEN, 8), (m / 16) as u32, 1),
+                256,
+                0,
+                stream,
+                [Arg::P(scratch), Arg::P(up), Arg::P(normed), Arg::P(mixed)],
+            );
+        }
         self.launch(
             self.hc_up_mix,
             (cdiv(HIDDEN, 8), cdiv(m, 8), 1),
