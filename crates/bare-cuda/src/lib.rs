@@ -272,6 +272,14 @@ impl CudaStream {
         )
     }
 
+    /// Waits for copies submitted by the synchronous driver APIs on stream 0.
+    pub fn synchronize_default() -> Result<(), CudaError> {
+        check(
+            unsafe { cuStreamSynchronize(ptr::null_mut()) },
+            "cuStreamSynchronize(default)",
+        )
+    }
+
     pub fn raw(&self) -> CUstream {
         self.stream
     }
