@@ -1875,8 +1875,14 @@ fn qwen4_w13_full_prefill_tile_matches_split_batches_bitexact() {
     let mut rng = Rng(0x5713_0512);
     let mut bank = Vec::new();
     let mut experts = rand_experts(&mut rng, EXPERTS, &mut bank);
-    // Distinct per-expert gate and up scales expose swapped or accidentally shared packs.
-    let scales: Vec<f32> = (0..EXPERTS * 2).map(|i| 0.0013 * (1 + i) as f32).collect();
+    // Mix equal and distinct gate/up scales within the same launch.
+    let scales: Vec<f32> = (0..EXPERTS)
+        .flat_map(|e| {
+            let gate = 0.0013 * (2 * e + 1) as f32;
+            let up = if e % 2 == 0 { gate } else { 0.0013 * (2 * e + 2) as f32 };
+            [gate, up]
+        })
+        .collect();
     let scales = up(&as_bytes(&scales));
     experts.w13_input_scale = p(&scales);
     let x = up(&bf_bytes(&rng.bf_vec(ROWS * HIDDEN, 3.0)));

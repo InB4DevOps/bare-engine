@@ -1900,10 +1900,16 @@ extern "C" __global__ void qwen4_moe_pack_w13(const bf16* x, int topk, const int
                                                const float* scales, uint8_t* packed) {
     const int p = blockIdx.x, group = threadIdx.x, e = ids[p];
     const bf16* src = x + (p / topk) * 2048 + group * 16;
-#pragma unroll
-    for (int v = 0; v < 2; ++v) {
-        uint8_t* row = packed + (p * 2 + v) * 1152;
-        quant_group16(src, scales[2 * e + v], row + group * 8, row + 1024 + group);
+    uint8_t* gate = packed + p * 2 * 1152;
+    uint8_t* up = gate + 1152;
+    const float sg = scales[2 * e], su = scales[2 * e + 1];
+    quant_group16(src, sg, gate + group * 8, gate + 1024 + group);
+    if (__float_as_uint(sg) == __float_as_uint(su)) {
+        // Each thread owns both packed copies of its 16-value group.
+        reinterpret_cast<uint2*>(up)[group] = reinterpret_cast<const uint2*>(gate)[group];
+        up[1024 + group] = gate[1024 + group];
+    } else {
+        quant_group16(src, su, up + group * 8, up + 1024 + group);
     }
 }
 
@@ -1970,7 +1976,11 @@ __device__ __forceinline__ void w13_w4a4_impl(
             for (int v = 0; v < 2; ++v) {
                 uint8_t* dst = Aq[v] + rr * W13_AS + gq * 8;
                 uint8_t* sd = As[v] + rr * 128 + gq;
-                if (rr < nr) {
+                if (v == 1 && __float_as_uint(s_in[0]) == __float_as_uint(s_in[1])) {
+                    *reinterpret_cast<uint2*>(dst) =
+                        *reinterpret_cast<const uint2*>(Aq[0] + rr * W13_AS + gq * 8);
+                    *sd = As[0][rr * 128 + gq];
+                } else if (rr < nr) {
                     const int xrow = pair_list[q0 + rr] / topk;
                     quant_group16(static_cast<const bf16*>(input) + (long long)xrow * H + gq * 16, s_in[v], dst, sd);
                 } else {
