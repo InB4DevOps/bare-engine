@@ -1945,12 +1945,16 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
         for (request, emitter) in requests.into_iter().zip(emitters.iter_mut()) {
             serve_jobs.push(Qwen4ServeJob { request, on_event: emitter });
         }
-        let results = match self.inner.serve_batch_with_completion(serve_jobs, |index, result| {
-            let (job_idx, choice_idx) = indices[index];
-            let result = result.map(qwen4_stats);
-            jobs[job_idx].finish_telemetry(choice_idx, &result);
-            result
-        }) {
+        let results = match self.inner.serve_batch_with_cancellation(
+            serve_jobs,
+            |index| jobs[indices[index].0].is_cancelled(),
+            |index, result| {
+                let (job_idx, choice_idx) = indices[index];
+                let result = result.map(qwen4_stats);
+                jobs[job_idx].finish_telemetry(choice_idx, &result);
+                result
+            },
+        ) {
             Ok(results) => results,
             Err(e) => {
                 for &(job_idx, choice_idx) in &indices {

@@ -1822,6 +1822,50 @@ fn dn_warm(g: &Gpu, md: &Model, l: usize, n: usize, st: &DnState, seed: u64) {
 }
 
 #[test]
+fn qwen4_hc_full_prefill_tile_matches_split_batches_bitexact() {
+    let Some(g) = gpu() else { return };
+    const ROWS: usize = 512;
+    const HALF: usize = ROWS / 2;
+    const BF16_BYTES: usize = std::mem::size_of::<u16>();
+    let mut rng = Rng(0x4843_0512);
+    let normed = up(&bf_bytes(&rng.bf_vec(ROWS * RESID, 2.0)));
+    let down = up(&bf_bytes(&rng.bf_vec(HC_LOWRANK * RESID, 0.02)));
+    let up_weights = up(&bf_bytes(&rng.bf_vec(RESID * HC_LOWRANK, 0.15)));
+    let scratch = zeros(ROWS * HC_LOWRANK * BF16_BYTES);
+    let full = zeros(ROWS * HIDDEN * BF16_BYTES);
+    let split = zeros(ROWS * HIDDEN * BF16_BYTES);
+
+    g.k.hc_mix(
+        &g.s, p(&normed), p(&down), p(&up_weights), p(&scratch), p(&full), ROWS,
+    )
+    .unwrap();
+    // The smaller launches use the reference path on the same input rows.
+    for row in [0, HALF] {
+        g.k.hc_mix(
+            &g.s,
+            p(&normed) + (row * RESID * BF16_BYTES) as u64,
+            p(&down),
+            p(&up_weights),
+            p(&scratch),
+            p(&split) + (row * HIDDEN * BF16_BYTES) as u64,
+            HALF,
+        )
+        .unwrap();
+    }
+
+    let full = g.dl_u16(p(&full), ROWS * HIDDEN);
+    let split = g.dl_u16(p(&split), ROWS * HIDDEN);
+    if let Some((index, (got, want))) = full.iter().zip(&split).enumerate().find(|(_, (a, b))| a != b)
+    {
+        panic!(
+            "HC mix differs at row {}, column {}: {got:#06x} != {want:#06x}",
+            index / HIDDEN,
+            index % HIDDEN,
+        );
+    }
+}
+
+#[test]
 fn qwen4_m1_vs_m8_bitexact() {
     let Some((g, md)) = setup() else { return };
     let mut ex = Exact {
