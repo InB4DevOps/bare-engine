@@ -6,14 +6,43 @@
 //! dilated conv, the DFlash2 ring KV, and model/quantisation/tap metadata.
 
 use std::collections::VecDeque;
+use std::mem::ManuallyDrop;
 use std::path::Path;
 
-use bare_cuda::{copy_from_device_sync, copy_to_device_sync};
+use bare_cuda::ffi::memory::RegisteredStagingBuffer;
+use bare_cuda::{
+    copy_device_async, copy_from_device_on_stream, copy_from_device_sync, copy_to_device_sync,
+    CudaStream,
+};
 use bare_runtime::mem_guard::{HostMemInfo, MemoryGuard};
 
 use crate::dflash2::SpecSnapshot;
 use crate::lora::{AdapterFingerprint, BASE_ADAPTER_FP};
 use crate::prefix_cache::ssd_cache::{SsdFingerprint, SsdPrefixTier, SsdStateSource};
+
+pub(crate) fn checkpoint_transfer<T, R>(
+    staging: T,
+    queue: impl FnOnce(&mut T) -> Result<R, String>,
+    drain: impl FnOnce() -> Result<(), String>,
+) -> Result<(T, R), String> {
+    // Keep an allocation alive if CUDA cannot confirm completion. Freeing it
+    // on that error path could leave queued copies accessing reclaimed memory.
+    let mut staging = ManuallyDrop::new(staging);
+    let queued = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| queue(&mut staging)));
+    let drained = drain();
+    let queued = match queued {
+        Ok(queued) => queued,
+        Err(panic) => {
+            if drained.is_ok() {
+                drop(ManuallyDrop::into_inner(staging));
+            }
+            std::panic::resume_unwind(panic);
+        }
+    };
+    drained?;
+    let staging = ManuallyDrop::into_inner(staging);
+    Ok((staging, queued?))
+}
 
 /// Raw device addresses of the live Qwen4 state. The Wave 3 engine fills this view once
 /// per sequence; no engine internals are needed to capture or restore it.
@@ -67,8 +96,14 @@ pub struct Qwen4DeviceStateView {
     pub drafter: Option<Qwen4DrafterStateView>,
 }
 
+#[derive(Clone, Copy)]
+enum CheckpointSource {
+    Device(u64),
+    PagedKv { layer: usize, value: bool },
+}
+
 impl Qwen4DeviceStateView {
-    fn check_dims(&self) -> Result<(), String> {
+    fn check_dims(&self, paged: bool) -> Result<(), String> {
         let check = |label: &str, got: usize, want: usize| {
             if got == want {
                 Ok(())
@@ -78,8 +113,9 @@ impl Qwen4DeviceStateView {
         };
         check("linear_conv_bf16", self.linear_conv_bf16.len(), self.num_linear)?;
         check("linear_ssm_f32", self.linear_ssm_f32.len(), self.num_linear)?;
-        check("qsa_k_bf16", self.qsa_k_bf16.len(), self.num_qsa)?;
-        check("qsa_v_bf16", self.qsa_v_bf16.len(), self.num_qsa)?;
+        let kv_arrays = if paged { 0 } else { self.num_qsa };
+        check("qsa_k_bf16", self.qsa_k_bf16.len(), kv_arrays)?;
+        check("qsa_v_bf16", self.qsa_v_bf16.len(), kv_arrays)?;
         check(
             "qsa_indexer_block_keys_bf16",
             self.qsa_indexer_block_keys_bf16.len(),
@@ -102,45 +138,54 @@ impl Qwen4DeviceStateView {
     }
 
     /// Canonical order of device regions in a `.bssd` payload.
-    fn segments(&self, pos: usize) -> Vec<(u64, usize)> {
+    fn sources(&self, pos: usize) -> Vec<(CheckpointSource, usize)> {
+        use CheckpointSource::{Device, PagedKv};
+
         let mut out = Vec::new();
-        out.push((self.logits_ptr, self.vocab_size * 4));
+        out.push((Device(self.logits_ptr), self.vocab_size * 4));
         let conv = 3 * self.conv_dim * 2;
         let ssm = self.ssm_heads * self.ssm_dim * self.ssm_dim * 4;
         for i in 0..self.num_linear {
-            out.push((self.linear_conv_bf16[i], conv));
-            out.push((self.linear_ssm_f32[i], ssm));
+            out.push((Device(self.linear_conv_bf16[i]), conv));
+            out.push((Device(self.linear_ssm_f32[i]), ssm));
         }
         let kv = pos * self.kv_heads * self.head_dim * 2;
         let blocks = pos.div_ceil(self.indexer_compress_ratio.max(1));
         let block_keys = blocks * self.indexer_head_dim * 2;
         let tail = (pos % self.indexer_compress_ratio.max(1)) * self.indexer_head_dim * 2;
         for i in 0..self.num_qsa {
-            // Paged lanes size the payload before allocating contiguous K/V staging.
-            // Device transfers validate the pointer counts before using these addresses.
-            out.push((self.qsa_k_bf16.get(i).copied().unwrap_or(0), kv));
-            out.push((self.qsa_v_bf16.get(i).copied().unwrap_or(0), kv));
-            out.push((self.qsa_indexer_block_keys_bf16[i], block_keys));
-            out.push((self.qsa_indexer_raw_tail_bf16[i], tail));
+            let k = self.qsa_k_bf16.get(i).map_or(PagedKv { layer: i, value: false }, |&ptr| Device(ptr));
+            let v = self.qsa_v_bf16.get(i).map_or(PagedKv { layer: i, value: true }, |&ptr| Device(ptr));
+            out.push((k, kv));
+            out.push((v, kv));
+            out.push((Device(self.qsa_indexer_block_keys_bf16[i]), block_keys));
+            out.push((Device(self.qsa_indexer_raw_tail_bf16[i]), tail));
         }
         let hist = 2 * 4;
         let ple_conv = 9 * self.conv_dim * 2;
         for i in 0..self.num_ple {
-            out.push((self.ple_token_hist_u32[i], hist));
-            out.push((self.ple_conv_hist_bf16[i], ple_conv));
+            out.push((Device(self.ple_token_hist_u32[i]), hist));
+            out.push((Device(self.ple_conv_hist_bf16[i]), ple_conv));
         }
         if let Some(d) = &self.drafter {
             let ring = d.ring_len * d.row_bytes;
             for (&k, &v) in d.k_ptrs.iter().zip(&d.v_ptrs) {
-                out.push((k, ring));
-                out.push((v, ring));
+                out.push((Device(k), ring));
+                out.push((Device(v), ring));
             }
         }
         out
     }
 
     pub(crate) fn payload_bytes(&self, pos: usize) -> usize {
-        self.segments(pos).iter().map(|(_, n)| n).sum()
+        self.sources(pos).iter().map(|(_, n)| n).sum()
+    }
+
+    fn segments(&self, pos: usize) -> impl Iterator<Item = (u64, usize)> {
+        self.sources(pos).into_iter().map(|(src, len)| match src {
+            CheckpointSource::Device(ptr) => (ptr, len),
+            CheckpointSource::PagedKv { .. } => unreachable!("checked contiguous layout"),
+        })
     }
 }
 
@@ -257,7 +302,71 @@ impl Qwen4Snapshot {
         metadata: &Qwen4CacheMetadata,
         drafter: Option<SpecSnapshot>,
     ) -> Result<Self, String> {
-        view.check_dims()?;
+        view.check_dims(false)?;
+        Self::capture(view, tokens, metadata, drafter, |source, bytes| match source {
+            CheckpointSource::Device(ptr) => copy_from_device_sync(bytes, ptr).map_err(|e| e.to_string()),
+            CheckpointSource::PagedKv { .. } => unreachable!("checked contiguous layout"),
+        })
+    }
+
+    pub(crate) fn capture_paged_on_stream<I: IntoIterator<Item = (u64, usize, usize)>>(
+        view: &Qwen4DeviceStateView,
+        tokens: &[u32],
+        metadata: &Qwen4CacheMetadata,
+        stream: &CudaStream,
+        kv_runs: impl Fn(usize, bool) -> I,
+    ) -> Result<Self, String> {
+        view.check_dims(true)?;
+        Self::check_history(view, tokens)?;
+        let sources = view.sources(view.pos);
+        let payload_bytes = sources.iter().map(|(_, bytes)| bytes).sum();
+        let gather = |copy: &mut dyn FnMut(u64, usize, usize) -> Result<(), String>| {
+            let mut offset = 0;
+            for &(source, bytes) in &sources {
+                if bytes != 0 {
+                    match source {
+                        CheckpointSource::Device(ptr) => copy(ptr, offset, bytes)?,
+                        CheckpointSource::PagedKv { layer, value } => {
+                            for (ptr, logical, bytes) in kv_runs(layer, value) {
+                                copy(ptr, offset + logical, bytes)?;
+                            }
+                        }
+                    }
+                }
+                offset += bytes;
+            }
+            Ok(())
+        };
+        // A registered host buffer lets CUDA gather from the lane directly,
+        // without the slow pageable D2H copies or a sync per region.
+        if let Ok(staging) = RegisteredStagingBuffer::new(payload_bytes) {
+            let (staging, ()) = checkpoint_transfer(
+                staging,
+                |staging| gather(&mut |ptr, offset, bytes| {
+                    copy_device_async(staging.device_ptr() + offset as u64, ptr, bytes, stream)
+                        .map_err(|e| e.to_string())
+                }),
+                || stream.synchronize().map_err(|e| e.to_string()),
+            )?;
+            return Ok(Self::unpack(view, tokens, metadata, None, &staging.as_slice()[..payload_bytes]));
+        }
+
+        // Registration can fail under host memory pressure. Retain the same
+        // checkpoint and budget using the pageable, stream-ordered copy path.
+        let (payload, ()) = checkpoint_transfer(
+            vec![0; payload_bytes],
+            |payload| {
+                gather(&mut |ptr, offset, bytes| {
+                    copy_from_device_on_stream(&mut payload[offset..offset + bytes], ptr, stream)
+                        .map_err(|e| e.to_string())
+                })
+            },
+            || stream.synchronize().map_err(|e| e.to_string()),
+        )?;
+        Ok(Self::unpack(view, tokens, metadata, None, &payload))
+    }
+
+    fn check_history(view: &Qwen4DeviceStateView, tokens: &[u32]) -> Result<(), String> {
         if tokens.len() != view.pos {
             return Err(format!(
                 "token history {} does not match position {}",
@@ -265,15 +374,36 @@ impl Qwen4Snapshot {
                 view.pos
             ));
         }
-        let mut payload = vec![0u8; view.payload_bytes(view.pos)];
+        Ok(())
+    }
+
+    fn capture(
+        view: &Qwen4DeviceStateView,
+        tokens: &[u32],
+        metadata: &Qwen4CacheMetadata,
+        drafter: Option<SpecSnapshot>,
+        mut copy_from_device: impl FnMut(CheckpointSource, &mut [u8]) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        Self::check_history(view, tokens)?;
+        let sources = view.sources(view.pos);
+        let mut payload = vec![0u8; sources.iter().map(|(_, bytes)| bytes).sum()];
         let mut at = 0usize;
-        for &(ptr, bytes) in &view.segments(view.pos) {
+        for (source, bytes) in sources {
             if bytes > 0 {
-                copy_from_device_sync(&mut payload[at..at + bytes], ptr)
-                    .map_err(|e| e.to_string())?;
+                copy_from_device(source, &mut payload[at..at + bytes])?;
             }
             at += bytes;
         }
+        Ok(Self::unpack(view, tokens, metadata, drafter, &payload))
+    }
+
+    fn unpack(
+        view: &Qwen4DeviceStateView,
+        tokens: &[u32],
+        metadata: &Qwen4CacheMetadata,
+        drafter: Option<SpecSnapshot>,
+        payload: &[u8],
+    ) -> Self {
         let mut cursor = 0usize;
         let mut take = |bytes: usize| -> Vec<u8> {
             let out = payload[cursor..cursor + bytes].to_vec();
@@ -327,7 +457,7 @@ impl Qwen4Snapshot {
             cursor += ring * d.k_ptrs.len() * 2;
         }
         debug_assert_eq!(cursor, payload.len());
-        Ok(Self {
+        Self {
             tokens: tokens.to_vec(),
             pos: view.pos,
             logits,
@@ -347,7 +477,7 @@ impl Qwen4Snapshot {
             tap_layer_ids: metadata.tap_layer_ids.clone(),
             tap_mode: metadata.tap_mode,
             adapter_fp: BASE_ADAPTER_FP,
-        })
+        }
     }
 
     pub fn metadata(&self) -> Qwen4CacheMetadata {
@@ -367,7 +497,7 @@ impl Qwen4Snapshot {
 
     /// Restores every captured byte to the device and updates `view.pos`.
     pub fn restore_to_device(&self, view: &mut Qwen4DeviceStateView) -> Result<(), String> {
-        view.check_dims()?;
+        view.check_dims(false)?;
         if self.pos != view.pos || self.tokens.len() != self.pos {
             // The caller may be restoring into a fresh view; dimensions must still match.
             if self.logits.len() != view.vocab_size {
@@ -406,7 +536,7 @@ impl Qwen4Snapshot {
             ));
         }
         let mut at = 0usize;
-        for &(ptr, bytes) in &view.segments(self.pos) {
+        for (ptr, bytes) in view.segments(self.pos) {
             if bytes > 0 {
                 copy_to_device_sync(ptr, &payload[at..at + bytes]).map_err(|e| e.to_string())?;
             }
@@ -838,10 +968,10 @@ impl SsdStateSource for Qwen4SsdSource<'_> {
     }
 
     fn ssd_gather(&self, dst: u64) -> Result<(), String> {
-        self.view.check_dims()?;
+        self.view.check_dims(false)?;
         let mut payload = vec![0u8; self.view.payload_bytes(self.pos)];
         let mut at = 0usize;
-        for &(ptr, bytes) in &self.view.segments(self.pos) {
+        for (ptr, bytes) in self.view.segments(self.pos) {
             if bytes > 0 {
                 copy_from_device_sync(&mut payload[at..at + bytes], ptr)
                     .map_err(|e| e.to_string())?;
@@ -852,11 +982,11 @@ impl SsdStateSource for Qwen4SsdSource<'_> {
     }
 
     fn ssd_scatter(&mut self, src: u64, pos: usize, tokens: &[u32]) -> Result<(), String> {
-        self.view.check_dims()?;
+        self.view.check_dims(false)?;
         let mut payload = vec![0u8; self.view.payload_bytes(pos)];
         copy_from_device_sync(&mut payload, src).map_err(|e| e.to_string())?;
         let mut at = 0usize;
-        for &(ptr, bytes) in &self.view.segments(pos) {
+        for (ptr, bytes) in self.view.segments(pos) {
             if bytes > 0 {
                 copy_to_device_sync(ptr, &payload[at..at + bytes]).map_err(|e| e.to_string())?;
             }
@@ -1180,5 +1310,82 @@ mod tests {
         assert_ne!(a.fingerprint(), b.fingerprint());
         let fp = checkpoint_fingerprint("/tmp/qwen4-synth").unwrap();
         assert_ne!(fp, [0u8; 16]);
+    }
+
+    #[test]
+    fn checkpoint_transfer_drains_after_submission_unwinds() {
+        let queued = std::cell::Cell::new(false);
+        let drained = std::cell::Cell::new(false);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            checkpoint_transfer(
+                (),
+                |_| -> Result<(), String> {
+                    queued.set(true);
+                    panic!("submission unwound after queueing a copy");
+                },
+                || {
+                    assert!(queued.get());
+                    drained.set(true);
+                    Ok(())
+                },
+            )
+        }));
+        assert!(outcome.is_err());
+        assert!(drained.get(), "the unwinding copy was never drained");
+    }
+
+    #[test]
+    fn checkpoint_transfer_retains_staging_if_drain_fails() {
+        struct Staging<'a>(&'a std::cell::Cell<bool>);
+        impl Drop for Staging<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let queued = std::cell::Cell::new(false);
+        let released = std::cell::Cell::new(false);
+        let result = checkpoint_transfer(
+            Staging(&released),
+            |_| -> Result<(), String> {
+                queued.set(true);
+                Err("second copy was rejected".into())
+            },
+            || {
+                assert!(queued.get());
+                Err("CUDA could not drain the stream".into())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!released.get(), "in-flight staging memory was released");
+    }
+
+    #[test]
+    fn registered_checkpoint_transfer_drains_after_a_copy_was_queued() {
+        let Ok(device) = bare_cuda::CudaDevice::get(0) else {
+            return;
+        };
+        let _ctx = bare_cuda::CudaContext::primary(&device).unwrap();
+        let stream = CudaStream::new_non_blocking().unwrap();
+        let source = bare_cuda::DeviceBuffer::alloc(4).unwrap();
+        let Ok(staging) = RegisteredStagingBuffer::new(4) else {
+            return;
+        };
+        let drained = std::cell::Cell::new(false);
+        let result = checkpoint_transfer(
+            staging,
+            |staging| -> Result<(), String> {
+                copy_device_async(staging.device_ptr(), source.as_device_ptr(), 4, &stream)
+                    .unwrap();
+                Err("second region could not be queued".into())
+            },
+            || {
+                stream.synchronize().unwrap();
+                drained.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(result.err().as_deref(), Some("second region could not be queued"));
+        assert!(drained.get());
     }
 }
