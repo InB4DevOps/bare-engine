@@ -316,6 +316,8 @@ pub struct Qwen4Kernels {
     w13_w4a16: *mut c_void,
     w2_w4a16: *mut c_void,
     w13_w4a4: *mut c_void,
+    pack_w13: *mut c_void,
+    w13_prepacked: *mut c_void,
     w2_w4a4: *mut c_void,
     shared_gate_up: *mut c_void,
     moe_combine: *mut c_void,
@@ -370,6 +372,8 @@ impl Qwen4Kernels {
             w13_w4a16: get("qwen4_moe_w13_w4a16")?,
             w2_w4a16: get("qwen4_moe_w2_w4a16")?,
             w13_w4a4: get("qwen4_moe_w13_w4a4")?,
+            pack_w13: get("qwen4_moe_pack_w13")?,
+            w13_prepacked: get("qwen4_moe_w13_prepacked")?,
             w2_w4a4: get("qwen4_moe_w2_w4a4")?,
             shared_gate_up: get("qwen4_shared_gate_up_bf16")?,
             moe_combine: get("qwen4_moe_combine_bf16")?,
@@ -1451,14 +1455,34 @@ impl Qwen4Kernels {
                     format!("w4a4 kernels are built for H 2048 / I 512, got {hd} / {it}")
                 })?;
                 if stage == 1 {
+                    let (kernel, input) = if m == 512 {
+                        // The W2 output is dead until stage 2 on this stream.
+                        self.launch(
+                            self.pack_w13,
+                            ((m * topk) as u32, 1, 1),
+                            128,
+                            0,
+                            stream,
+                            [
+                                Arg::P(x),
+                                Arg::I(topk as i32),
+                                Arg::P(routing.topk_ids),
+                                Arg::P(experts.w13_input_scale),
+                                Arg::P(scratch.y),
+                            ],
+                        )?;
+                        (self.w13_prepacked, scratch.y)
+                    } else {
+                        (self.w13_w4a4, x)
+                    };
                     return self.launch(
-                        self.w13_w4a4,
+                        kernel,
                         (cdiv(it, 32), max_active, 1),
                         128,
                         0,
                         stream,
                         [
-                            Arg::P(x),
+                            Arg::P(input),
                             Arg::I(topk as i32),
                             route[0],
                             route[1],
