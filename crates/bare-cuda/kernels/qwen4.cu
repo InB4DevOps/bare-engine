@@ -1894,8 +1894,28 @@ __device__ __forceinline__ void quant_group16(const bf16* src, float s, uint8_t*
 // 8 w .. 8 w + 7 and the matching up columns of the CTA's 32).
 // smem: two quantized copies of up to 8 activation rows (gate / up input scale).
 #define W13_AS (1024 + 16)  // bytes per quantized row (H = 2048) + pad
-extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w13_w4a4(
-    const bf16* __restrict__ x, int topk, const int* __restrict__ expert_start, const int* __restrict__ pair_list,
+// Two packed rows per routed pair, one per expert input scale. Stage 1 borrows
+// the lane's W2 output buffer (2304 bytes per pair out of 4096 available).
+extern "C" __global__ void qwen4_moe_pack_w13(const bf16* x, int topk, const int* ids,
+                                               const float* scales, uint8_t* packed) {
+    const int p = blockIdx.x, group = threadIdx.x, e = ids[p];
+    const bf16* src = x + (p / topk) * 2048 + group * 16;
+    uint8_t* gate = packed + p * 2 * 1152;
+    uint8_t* up = gate + 1152;
+    const float sg = scales[2 * e], su = scales[2 * e + 1];
+    quant_group16(src, sg, gate + group * 8, gate + 1024 + group);
+    if (__float_as_uint(sg) == __float_as_uint(su)) {
+        // Each thread owns both packed copies of its 16-value group.
+        reinterpret_cast<uint2*>(up)[group] = reinterpret_cast<const uint2*>(gate)[group];
+        up[1024 + group] = gate[1024 + group];
+    } else {
+        quant_group16(src, su, up + group * 8, up + 1024 + group);
+    }
+}
+
+template<bool prepacked>
+__device__ __forceinline__ void w13_w4a4_impl(
+    const void* __restrict__ input, int topk, const int* __restrict__ expert_start, const int* __restrict__ pair_list,
     const int* __restrict__ active, const int* __restrict__ n_active, MoeW13 w, const float* __restrict__ w2_in,
     uint8_t* __restrict__ hq, int H, int I, const bf16* __restrict__ delta_gu, bf16* __restrict__ h_out) {
     __shared__ __align__(16) uint8_t Aq[2][W4_ROWS * W13_AS];
@@ -1936,8 +1956,21 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w13_w4a4(
         fetch(0);
         __syncthreads();
         if (tid < W4_ROWS) prow[tid] = tid < nr ? pair_list[q0 + tid] : -1;
-        // Each thread owns both packed copies of its 16-value group.
-        for (int i = tid; i < W4_ROWS * (H / 16); i += 128) {
+        if (prepacked) {
+            const int rr = tid / 16, seg = tid % 16;
+            const int pair = rr < nr ? pair_list[q0 + rr] : 0;
+#pragma unroll
+            for (int v = 0; v < 2; ++v) {
+                const uint8_t* row = static_cast<const uint8_t*>(input) + (pair * 2 + v) * 1152;
+                uint4* dst = reinterpret_cast<uint4*>(Aq[v] + rr * W13_AS);
+#pragma unroll
+                for (int s = seg; s < 64; s += 16) {
+                    dst[s] = rr < nr ? reinterpret_cast<const uint4*>(row)[s] : make_uint4(0,0,0,0);
+                }
+                reinterpret_cast<uint2*>(As[v] + rr * 128)[seg] =
+                    rr < nr ? reinterpret_cast<const uint2*>(row + 1024)[seg] : make_uint2(0,0);
+            }
+        } else for (int i = tid; i < W4_ROWS * (H / 16); i += 128) {
             const int rr = i / (H / 16), gq = i % (H / 16);
 #pragma unroll
             for (int v = 0; v < 2; ++v) {
@@ -1949,7 +1982,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w13_w4a4(
                     *sd = As[0][rr * 128 + gq];
                 } else if (rr < nr) {
                     const int xrow = pair_list[q0 + rr] / topk;
-                    quant_group16(x + (long long)xrow * H + gq * 16, s_in[v], dst, sd);
+                    quant_group16(static_cast<const bf16*>(input) + (long long)xrow * H + gq * 16, s_in[v], dst, sd);
                 } else {
                     *reinterpret_cast<uint2*>(dst) = make_uint2(0, 0);
                     *sd = 0;
@@ -2020,6 +2053,18 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w13_w4a4(
             }
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w13_w4a4(
+    const bf16* x, int topk, const int* starts, const int* pairs, const int* active, const int* n_active,
+    MoeW13 w, const float* w2_in, uint8_t* hq, int H, int I, const bf16* delta_gu, bf16* h_out) {
+    w13_w4a4_impl<false>(x, topk, starts, pairs, active, n_active, w, w2_in, hq, H, I, delta_gu, h_out);
+}
+
+extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w13_prepacked(
+    const uint8_t* x, int topk, const int* starts, const int* pairs, const int* active, const int* n_active,
+    MoeW13 w, const float* w2_in, uint8_t* hq, int H, int I, const bf16* delta_gu, bf16* h_out) {
+    w13_w4a4_impl<true>(x, topk, starts, pairs, active, n_active, w, w2_in, hq, H, I, delta_gu, h_out);
 }
 
 // y = W4A4 down GEMM over the pre-quantized hq rows (see qwen4_moe_w13_w4a4). grid
