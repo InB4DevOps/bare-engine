@@ -162,6 +162,7 @@ pub struct QsaSelection {
 #[derive(Clone, Copy, Debug)]
 pub struct NvFp4Experts {
     pub w13_packed: u64,
+    /// Gate/up group scales. W4A4 loads 16 bytes at a time; the base must be 16-byte aligned.
     pub w13_scale: u64,
     pub w13_scale2: u64,
     pub w13_input_scale: u64,
