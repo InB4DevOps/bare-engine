@@ -1083,6 +1083,7 @@ pub fn bench_qwen4(
             iterations: samples,
             cold_load_ms: rt.load_ms,
             output_hash: Some(output_hash),
+            provenance: crate::bench_cli::local_provenance(model_dir, opts.use_spec),
             json,
             presentation,
         },

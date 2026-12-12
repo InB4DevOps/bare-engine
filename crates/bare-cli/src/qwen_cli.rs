@@ -236,6 +236,7 @@ pub fn run_bench(
             }],
             cold_load_ms: q.load_ms,
             output_hash: Some(output_hash),
+            provenance: crate::bench_cli::local_provenance(dir, false),
             json,
             presentation,
         },

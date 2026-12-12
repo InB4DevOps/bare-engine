@@ -1303,7 +1303,8 @@ bare bench [<model>] — Benchmark a running HTTP server or a locally loaded mod
 USAGE
     bare bench [--url <http://host:port[/v1]>] [--api-key <key>] [--model <id>]
                [--tokens <N>] [--warmup <N>] [--iters <N>] [--prompt <text>]
-               [--reasoning-effort <level>] [--json] [--no-color]
+               [--ctx <2k,8k,32k,64k,128k>] [--max-ctx <N>]
+               [--reasoning-effort <level>] [--json [<file>]] [--json-out <file>] [--no-color]
     bare bench <model_dir_or_hf_repo> [--tokens <N>] [--warmup <N>] [--iters <N>]
                [--max-seq-len <N>] [--draft-steps <auto|1..=7>]
                [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>]
@@ -1318,7 +1319,12 @@ With no model path, benchmark the running HTTP server. The default URL is
 http://127.0.0.1:8080, or BARE_CHAT_URL, or --url. BARE_API_KEY or --api-key
 authenticates. The model id comes from GET /v1/models unless --model is set.
 Without --prompt, runs an uncached 2K prefill plus 256-token Code and Prose
-decode suite (--tokens overrides the decode length).
+decode suite (--tokens overrides the decode length). --ctx runs a cold,
+uncached context sweep at exact prompt token sizes (k = 1024; integers also
+accepted), decoding --tokens (default 256) at each size with 3 median iters
+unless --iters is given. Sizes that exceed the context limit are SKIPPED.
+Bare --json prints a BARE_BENCH_JSON line; --json <file> or --json-out <file>
+writes a pretty-printed report to a file for charting.
 
 Pass <model_dir_or_hf_repo> to load a standalone engine. --url, --api-key, and
 --model apply only to the live-server form. Engine load flags apply only when a
@@ -1382,6 +1388,10 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let mut mem_cfg = MemoryGuardConfig::default();
     let mut warmup: usize = 0;
     let mut iters: usize = 1;
+    let mut iters_set = false;
+    let mut ctx_sizes: Vec<usize> = Vec::new();
+    let mut max_ctx: Option<usize> = None;
+    let mut json_out: Option<String> = None;
     let mut shortlist = ShortlistFlags::default();
     let mut lora_flags = qwen4_cli::LoraFlags::default();
     let mut json_schema: Option<String> = None;
@@ -1403,6 +1413,9 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             i += 1;
             continue;
         }
+        if args[i] == "--iters" {
+            iters_set = true;
+        }
         if parse_bench_timing_flag(args, &mut i, &mut warmup, &mut iters)? {
             i += 1;
             continue;
@@ -1411,7 +1424,27 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             "--url" => url = Some(parse_str_flag(args, &mut i, "--url")?),
             "--api-key" => api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
             "--model" => requested_model = Some(parse_str_flag(args, &mut i, "--model")?),
-            "--json" => emit_json = true,
+            "--json" => {
+                emit_json = true;
+                // `--json <path>` writes a file; bare `--json` keeps the stdout JSON line.
+                if let Some(next) = args.get(i + 1) {
+                    let looks_like_model = Path::new(next).join("config.json").is_file();
+                    if !next.starts_with('-') && !next.is_empty() && !looks_like_model {
+                        json_out = Some(next.clone());
+                        i += 1;
+                    }
+                }
+            }
+            "--json-out" => {
+                json_out = Some(parse_str_flag(args, &mut i, "--json-out")?);
+            }
+            "--ctx" => {
+                let value = parse_str_flag(args, &mut i, "--ctx")?;
+                ctx_sizes.extend(bench_cli::parse_ctx_sizes(&value)?);
+            }
+            "--max-ctx" => {
+                max_ctx = Some(parse_u64_flag(args, &mut i, "--max-ctx")? as usize);
+            }
             "--no-color" => no_color = true,
             "--tokens" => {
                 tokens = parse_u64_flag(args, &mut i, "--tokens")? as usize;
@@ -1475,6 +1508,15 @@ fn bench_output(args: &[String]) -> Result<String, String> {
                 "usage: bare bench <model_dir_or_hf_repo> is required for {flag}. Live-server bare bench benchmarks the running server as configured; pass a model path to run a standalone engine benchmark."
             ));
         }
+        if !ctx_sizes.is_empty() && prompt_set {
+            return Err("--ctx cannot be combined with --prompt".to_owned());
+        }
+        // Sweeps default to 3 median iterations unless --iters was given explicitly.
+        let sweep_iters = if !ctx_sizes.is_empty() && !iters_set {
+            3
+        } else {
+            iters
+        };
         if !tokens_set {
             tokens = bench_cli::HTTP_DEFAULT_TOKENS;
         }
@@ -1502,11 +1544,14 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             api_key: resolved_key,
             model: requested_model.filter(|value| !value.is_empty()),
             prompt: prompt_set.then_some(prompt),
+            ctx_sizes,
+            max_ctx,
             tokens,
             warmup,
-            iters,
+            iters: sweep_iters,
             reasoning_effort,
             json: emit_json,
+            json_out,
         })?;
         return Ok(bench_cli::format_report(
             &view,
@@ -1524,6 +1569,16 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         };
         return Err(format!(
             "{flag} cannot be combined with <model_dir_or_hf_repo>. Omit the model path to benchmark the running server."
+        ));
+    }
+    if !ctx_sizes.is_empty() || max_ctx.is_some() {
+        let flag = if !ctx_sizes.is_empty() {
+            "--ctx"
+        } else {
+            "--max-ctx"
+        };
+        return Err(format!(
+            "{flag} requires the running-server form of bare bench (omit <model_dir_or_hf_repo>)."
         ));
     }
     if !chat && reasoning_raw.is_some() {
@@ -1790,12 +1845,14 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     } else if verify_baseline {
         tags.push("verify-baseline");
     }
+    let spec_on = use_spec && matches!(drafter_choice, DrafterChoice::Dflash2(_));
     Ok(bench_cli::render_local(bench_cli::LocalReport {
         model_id: bench_cli::path_label(&dir),
         mode_summary: bench_cli::join_mode("local", &tags, warmup, bench_iters),
         iterations: samples,
         cold_load_ms: load_ms,
         output_hash: Some(output_hash),
+        provenance: bench_cli::local_provenance(&dir, spec_on),
         json,
         presentation,
     }))
@@ -4070,6 +4127,7 @@ mod bench_http_tests {
     use super::*;
     use std::io::{IsTerminal, Read, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -4472,5 +4530,244 @@ mod bench_http_tests {
         assert_eq!(warmup["max_tokens"], serde_json::json!(16));
         assert_eq!(timed["max_tokens"], serde_json::json!(64));
         assert_ne!(timed["max_tokens"], serde_json::json!(256));
+    }
+
+    /// Loopback server exposing a deterministic tokenizer (chars / 4) where chat completions
+    /// add the 5-token chat-template framing, so exact `--ctx` calibration is testable.
+    fn spawn_ctx_mock(max_ctx: Option<usize>) -> (String, Arc<Mutex<Vec<Captured>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&captured);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let chat_calls = Arc::clone(&calls);
+        thread::spawn(move || {
+            let mut idle = Instant::now();
+            let mut seen = false;
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        seen = true;
+                        idle = Instant::now();
+                        handle_ctx_client(stream, &log, max_ctx, &chat_calls);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if seen && idle.elapsed() > Duration::from_secs(5) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{address}"), captured)
+    }
+
+    fn counted_tokens(body: &str) -> usize {
+        let request: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let prompt = request["messages"][0]["content"].as_str().unwrap_or("");
+        (prompt.len() / 4).max(1)
+    }
+
+    fn handle_ctx_client(
+        mut stream: TcpStream,
+        log: &Mutex<Vec<Captured>>,
+        max_ctx: Option<usize>,
+        calls: &AtomicUsize,
+    ) {
+        stream.set_nonblocking(false).ok();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        let Some((method, path, headers, body)) = read_request(&mut stream) else {
+            return;
+        };
+        log.lock().unwrap().push(Captured {
+            method: method.clone(),
+            path: path.clone(),
+            headers,
+            body: body.clone(),
+        });
+        let response = match (method.as_str(), path.as_str()) {
+            ("GET", "/v1/models") => {
+                http_ok("application/json", r#"{"data":[{"id":"ctx-live"}]}"#)
+            }
+            ("POST", "/v1/messages/count_tokens") => {
+                let count = counted_tokens(&body);
+                http_ok(
+                    "application/json",
+                    &format!(r#"{{"input_tokens":{count}}}"#),
+                )
+            }
+            ("POST", "/v1/chat/completions") => {
+                let prompt_tokens = counted_tokens(&body) + 5;
+                let max_tokens = serde_json::from_str::<serde_json::Value>(&body)
+                    .unwrap_or_default()["max_tokens"]
+                    .as_u64()
+                    .unwrap_or(256);
+                let call = calls.fetch_add(1, Ordering::Relaxed);
+                let decode = 100.0 + ((call % 3) as f64) * 10.0;
+                http_ok(
+                    "text/event-stream",
+                    &format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"text\"}}}}]}}\n\n\
+                         data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{max_tokens},\"prompt_tokens_details\":{{\"cached_tokens\":0}},\"ttft_ms\":100,\"decode_tok_s\":{decode},\"accept_rate_pct\":80,\"mean_k\":4}}}}\n\n\
+                         data: [DONE]\n\n"
+                    ),
+                )
+            }
+            ("GET", "/telemetry/v1") => {
+                let limit = max_ctx
+                    .map(|value| format!(r#","max_seq_len":{value}"#))
+                    .unwrap_or_default();
+                http_ok(
+                    "application/json",
+                    &format!(
+                        r#"{{"instance_id":"mock","sample_ms":1,"model":"ctx-live","output_tokens_total":0,"active_requests":0,"queued_requests":0{limit},"recent_requests":[]}}"#
+                    ),
+                )
+            }
+            _ => http_response(
+                "404 Not Found",
+                "application/json",
+                r#"{"error":{"message":"not found"}}"#,
+            ),
+        };
+        let _ = stream.write_all(&response);
+    }
+
+    #[test]
+    fn ctx_sweep_is_exact_cold_median_and_exports_valid_json() {
+        let (url, log) = spawn_ctx_mock(Some(200));
+        let path = std::env::temp_dir().join(format!("bare-ctx-sweep-{}.json", std::process::id()));
+        let path_text = path.to_string_lossy().into_owned();
+        let text = bench_output(&args(&[
+            "--url",
+            &url,
+            "--ctx",
+            "128,256",
+            "--tokens",
+            "1",
+            "--iters",
+            "3",
+            "--json-out",
+            &path_text,
+            "--no-color",
+        ]))
+        .unwrap();
+        assert!(text.contains("Context sweep"), "{text}");
+        assert!(text.contains("128 → 129"), "{text}");
+        assert!(text.contains("SKIPPED"), "{text}");
+        assert!(text.contains("exceeds max context 200"), "{text}");
+        assert!(text.contains("model ctx-live"), "{text}");
+        assert!(text.contains("quant unknown"), "{text}");
+        assert!(text.contains("DFlash2 / spec on"), "{text}");
+        assert!(text.contains("bare v0.7.0"), "{text}");
+        assert!(!text.contains("BARE_BENCH_JSON"));
+
+        let report: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(report["model"], serde_json::json!("ctx-live"));
+        assert_eq!(report["quant"], serde_json::json!("unknown"));
+        assert_eq!(report["spec"], serde_json::json!(true));
+        assert_eq!(report["bare_version"], serde_json::json!("0.7.0"));
+        assert_eq!(report["date"].as_str().unwrap().len(), 10);
+        assert_eq!(report["max_ctx"], serde_json::json!(200));
+        assert_eq!(report["iters"], serde_json::json!(3));
+        let rows = report["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["target_ctx"], serde_json::json!(128));
+        assert_eq!(rows[0]["ctx_start"], serde_json::json!(128));
+        assert_eq!(rows[0]["ctx_end"], serde_json::json!(129));
+        assert_eq!(rows[0]["iters"], serde_json::json!(3));
+        assert_eq!(rows[0]["decode_tok_s"], serde_json::json!(110.0));
+        assert_eq!(rows[0]["ttft_ms"], serde_json::json!(100.0));
+        assert_eq!(rows[0]["accept_rate_pct"], serde_json::json!(80.0));
+        assert_eq!(rows[0]["samples"].as_array().unwrap().len(), 3);
+        assert!(rows[1]["skipped_reason"]
+            .as_str()
+            .unwrap()
+            .contains("exceeds max context 200"));
+
+        let prompts: Vec<String> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|item| item.method == "POST" && item.path == "/v1/chat/completions")
+            .map(|item| {
+                serde_json::from_str::<serde_json::Value>(&item.body).unwrap()["messages"][0]
+                    ["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(prompts.len(), 4, "one probe plus three median iterations");
+        let nonces: Vec<&str> = prompts
+            .iter()
+            .map(|prompt| {
+                let first = prompt.lines().next().unwrap();
+                first
+                    .strip_prefix("// bench-")
+                    .or_else(|| {
+                        first
+                            .strip_prefix("[bench-")
+                            .and_then(|text| text.strip_suffix(']'))
+                    })
+                    .unwrap_or(first)
+            })
+            .collect();
+        for (index, nonce) in nonces.iter().enumerate() {
+            assert!(!nonce.is_empty(), "prompt must start with a nonce");
+            for earlier in &nonces[..index] {
+                assert_ne!(nonce, earlier, "every cold run needs a unique nonce");
+            }
+        }
+        std::fs::remove_file(&path).ok();
+
+        // Bare `--json` still emits the machine-readable stdout line for existing scripts.
+        let (url2, _) = spawn_ctx_mock(Some(100));
+        let json_text = bench_output(&args(&["--url", &url2, "--json", "--no-color"])).unwrap();
+        assert_eq!(json_line(&json_text)["model"], serde_json::json!("ctx-live"));
+
+        // `--json <path>` writes the file without polluting stdout.
+        let (url3, _) = spawn_ctx_mock(Some(100));
+        let path2 = std::env::temp_dir().join(format!("bare-ctx-json-{}.json", std::process::id()));
+        let path2_text = path2.to_string_lossy().into_owned();
+        let text2 = bench_output(&args(&["--url", &url3, "--json", &path2_text, "--no-color"]))
+            .unwrap();
+        assert!(!text2.contains("BARE_BENCH_JSON"), "{text2}");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path2).unwrap()).unwrap();
+        assert_eq!(saved["model"], serde_json::json!("ctx-live"));
+        std::fs::remove_file(&path2).ok();
+
+        // Sweeps default to three median iterations when --iters is omitted.
+        let (url4, _) = spawn_ctx_mock(Some(200));
+        let path3 = std::env::temp_dir().join(format!("bare-ctx-default-{}.json", std::process::id()));
+        let path3_text = path3.to_string_lossy().into_owned();
+        bench_output(&args(&[
+            "--url",
+            &url4,
+            "--ctx",
+            "128",
+            "--tokens",
+            "1",
+            "--json-out",
+            &path3_text,
+            "--no-color",
+        ]))
+        .unwrap();
+        let default_report: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path3).unwrap()).unwrap();
+        assert_eq!(default_report["iters"], serde_json::json!(3));
+        assert_eq!(
+            default_report["rows"][0]["samples"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        std::fs::remove_file(&path3).ok();
     }
 }

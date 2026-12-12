@@ -1,6 +1,6 @@
 //! Human-readable `bare bench` report, styled after `bare monitor`.
 
-use std::io::{self, BufRead, BufReader, IsTerminal};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,11 +35,143 @@ pub(crate) struct HttpBench {
     pub model: Option<String>,
     /// `None` runs the default 3-workload suite (`Prefill 2K`, `Code`, `Prose`).
     pub prompt: Option<String>,
+    /// Non-empty enables the cold `--ctx` sweep (one row per exact token target).
+    pub ctx_sizes: Vec<usize>,
+    /// Optional explicit context limit; otherwise detected from telemetry / `config.json`.
+    pub max_ctx: Option<usize>,
     pub tokens: usize,
     pub warmup: usize,
     pub iters: usize,
     pub reasoning_effort: String,
     pub json: bool,
+    /// When set, pretty-printed JSON is written here instead of a stdout JSON line.
+    pub json_out: Option<String>,
+}
+
+/// Report provenance printed in the header of every `bare bench` report.
+#[derive(Clone, Debug)]
+pub(crate) struct Provenance {
+    pub model: String,
+    pub quant: String,
+    pub spec: bool,
+    pub version: String,
+    pub date: String,
+    pub max_ctx: Option<usize>,
+}
+
+impl Provenance {
+    pub(crate) fn new(
+        model: String,
+        quant: String,
+        spec: bool,
+        max_ctx: Option<usize>,
+    ) -> Self {
+        Self {
+            model,
+            quant,
+            spec,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            date: utc_date(),
+            max_ctx,
+        }
+    }
+
+    fn spec_label(&self) -> &'static str {
+        if self.spec {
+            "DFlash2 / spec on"
+        } else {
+            "spec off"
+        }
+    }
+
+    fn line(&self) -> String {
+        let ctx = self
+            .max_ctx
+            .map(|n| format!(" · max ctx {}", group_count(n)))
+            .unwrap_or_default();
+        format!(
+            "model {} · quant {} · {} · bare v{} · {}{}",
+            self.model,
+            self.quant,
+            self.spec_label(),
+            self.version,
+            self.date,
+            ctx
+        )
+    }
+
+    fn as_json(&self) -> Value {
+        json!({
+            "model": self.model,
+            "quant": self.quant,
+            "spec": self.spec,
+            "bare_version": self.version,
+            "date": self.date,
+            "max_ctx": self.max_ctx,
+        })
+    }
+}
+
+/// A single aggregated row of the `--ctx` sweep. `skipped_reason` is always present in JSON
+/// (as `null` when the row ran) so charting tools can rely on a stable schema.
+#[derive(Clone, Debug)]
+pub(crate) struct CtxRow {
+    pub target_ctx: usize,
+    pub ctx_start: usize,
+    pub ctx_end: usize,
+    pub cached_tokens: usize,
+    pub prefill_tok_s: f64,
+    pub ttft_ms: f64,
+    pub decode_tok_s: f64,
+    pub accept_rate_pct: f64,
+    pub mean_k: f64,
+    pub iters: usize,
+    pub skipped_reason: Option<String>,
+    pub samples: Vec<IterStat>,
+}
+
+impl CtxRow {
+    fn skipped(target_ctx: usize, reason: String) -> Self {
+        Self {
+            target_ctx,
+            ctx_start: 0,
+            ctx_end: 0,
+            cached_tokens: 0,
+            prefill_tok_s: 0.0,
+            ttft_ms: 0.0,
+            decode_tok_s: 0.0,
+            accept_rate_pct: 0.0,
+            mean_k: 0.0,
+            iters: 0,
+            skipped_reason: Some(reason),
+            samples: Vec::new(),
+        }
+    }
+
+    fn as_json(&self) -> Value {
+        let samples: Vec<Value> = self.samples.iter().map(iter_json).collect();
+        json!({
+            "target_ctx": self.target_ctx,
+            "ctx_start": self.ctx_start,
+            "ctx_end": self.ctx_end,
+            "cached_tokens": self.cached_tokens,
+            "prefill_tok_s": self.prefill_tok_s,
+            "ttft_ms": self.ttft_ms,
+            "decode_tok_s": self.decode_tok_s,
+            "accept_rate_pct": self.accept_rate_pct,
+            "mean_k": self.mean_k,
+            "iters": self.iters,
+            "skipped_reason": self.skipped_reason,
+            "samples": samples,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SweepReport {
+    pub iters: usize,
+    pub decode_tokens: usize,
+    pub rows: Vec<CtxRow>,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +221,8 @@ pub(crate) struct BenchView {
     mode_summary: String,
     iterations: Vec<IterStat>,
     suite: Option<SuiteSummary>,
+    sweep: Option<SweepReport>,
+    provenance: Provenance,
     memory: Option<MemoryStats>,
     rss_mib: Option<u64>,
     gpu_power_mw: Option<u32>,
@@ -165,6 +299,7 @@ pub(crate) struct LocalReport {
     pub iterations: Vec<IterStat>,
     pub cold_load_ms: f64,
     pub output_hash: Option<String>,
+    pub provenance: Provenance,
     pub json: Value,
     pub presentation: Presentation,
 }
@@ -175,6 +310,8 @@ pub(crate) fn render_local(report: LocalReport) -> String {
         mode_summary: report.mode_summary,
         iterations: report.iterations,
         suite: None,
+        sweep: None,
+        provenance: report.provenance,
         memory: host_memory(),
         rss_mib: rss_mib(),
         gpu_power_mw: sample_gpu_power_mw(),
@@ -228,19 +365,685 @@ fn uncached_prompt(base: &str) -> String {
     format!("[bench-{}]\n{base}", next_nonce())
 }
 
-pub(crate) fn benchmark_http(opts: &HttpBench) -> Result<BenchView, String> {
+/// Parse a comma-separated `--ctx` list. `k`/`K` means 1024; plain integers are token counts.
+pub(crate) fn parse_ctx_sizes(input: &str) -> Result<Vec<usize>, String> {
+    let mut sizes = Vec::new();
+    for raw in input.split(',') {
+        let item = raw.trim();
+        if item.is_empty() {
+            return Err(format!("invalid --ctx list {input:?}: empty context size"));
+        }
+        let (digits, multiplier) = match item.strip_suffix(['k', 'K']) {
+            Some(rest) => (rest, 1024_usize),
+            None => (item, 1_usize),
+        };
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(format!(
+                "invalid --ctx item {item:?}: use sizes like 2k, 8k, 32k or exact integers"
+            ));
+        }
+        let value: usize = digits
+            .parse()
+            .map_err(|_| format!("invalid --ctx item {item:?}: size is too large"))?;
+        let value = value
+            .checked_mul(multiplier)
+            .filter(|value| *value > 0)
+            .ok_or_else(|| format!("invalid --ctx item {item:?}: size must be positive"))?;
+        if !sizes.contains(&value) {
+            sizes.push(value);
+        }
+    }
+    if sizes.is_empty() {
+        return Err("invalid --ctx list: no context sizes".to_owned());
+    }
+    Ok(sizes)
+}
+
+fn group_count(value: usize) -> String {
+    let text = value.to_string();
+    let mut out = String::with_capacity(text.len() + text.len() / 3);
+    for (index, ch) in text.chars().enumerate() {
+        if index > 0 && (text.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn median_f64(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1] + sorted[mid]) / 2.0
+    }
+}
+
+fn median_usize(values: &[usize]) -> usize {
+    if values.is_empty() {
+        return 0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1] + sorted[mid]) / 2
+    }
+}
+
+/// UTC calendar date (`YYYY-MM-DD`) derived from the system clock, no external crate needed.
+fn utc_date() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let days = seconds.div_euclid(86_400);
+    // Howard Hinnant's civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn progress(message: &str) {
+    if io::stderr().is_terminal() || std::env::var_os("BARE_BENCH_PROGRESS").is_some() {
+        eprintln!("bare bench: {message}");
+    }
+}
+
+fn is_context_length_error(error: &str) -> bool {
+    let text = error.to_ascii_lowercase();
+    [
+        "context length",
+        "context window",
+        "max_seq_len",
+        "max context",
+        "maximum context",
+        "sequence length",
+        "too long",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+fn count_tokens(connection: &HttpConnection, model: &str, prompt: &str) -> Result<usize, String> {
+    let request = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+    });
+    let mut body = connection.post("/v1/messages/count_tokens", &request)?;
+    let mut text = String::new();
+    body.read_to_string(&mut text).map_err(|e| e.to_string())?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("invalid count_tokens response: {error}"))?;
+    value["input_tokens"]
+        .as_u64()
+        .map(|count| count as usize)
+        .ok_or_else(|| "count_tokens response is missing input_tokens".to_owned())
+}
+
+fn workload_json(workload: &WorkloadAvg) -> Value {
+    json!({
+        "label": workload.label,
+        "is_prefill_only": workload.is_prefill_only,
+        "ctx_start": workload.prompt_tokens,
+        "ctx_end": workload.prompt_tokens + workload.output_tokens,
+        "prompt_tokens": workload.prompt_tokens,
+        "completion_tokens": workload.output_tokens,
+        "cached_tokens": workload.cached_tokens,
+        "prefill_tok_s": workload.prefill_tok_s,
+        "ttft_ms": workload.ttft_ms,
+        "decode_tok_s": workload.decode_tok_s,
+        "accept_rate_pct": workload.accept_rate_pct,
+        "mean_k": workload.mean_k,
+    })
+}
+
+fn merge_json(target: &mut Value, extra: Value) {
+    if let (Value::Object(map), Value::Object(other)) = (target, extra) {
+        for (key, value) in other {
+            map.insert(key, value);
+        }
+    }
+}
+
+fn iter_json(sample: &IterStat) -> Value {
+    json!({
+        "prompt_tokens": sample.prompt_tokens,
+        "cached_tokens": sample.cached_tokens,
+        "completion_tokens": sample.output_tokens,
+        "ctx_start": sample.prompt_tokens,
+        "ctx_end": sample.prompt_tokens + sample.output_tokens,
+        "prefill_tok_s": sample.prefill_tok_s,
+        "ttft_ms": sample.ttft_ms,
+        "decode_tok_s": sample.decode_tok_s,
+        "accept_rate_pct": sample.accept_rate_pct,
+        "mean_k": sample.mean_k,
+        "took_ms": sample.took_ms,
+    })
+}
+
+/// Varied deterministic synthetic Rust + systems prose. BPE compresses it naturally and
+/// DFlash2 sees realistic drafting material, unlike repeated filler strings.
+fn ctx_corpus(seed: u64) -> String {
+    const PROSE: &[&str] = &[
+        "A paged KV cache allocates fixed-size blocks on demand so a long request never reserves memory for tokens it may never generate.",
+        "Unified CPU-GPU memory lets the scheduler stage cold expert weights from NVMe while the target model keeps its hot path resident.",
+        "Speculative decoding proposes several draft tokens per target step; acceptance decides how many of them survive verification.",
+        "The ring buffer tracks outstanding lanes without locking the hot path, which keeps tail latency stable under mixed short and long requests.",
+        "Byte-level tokenizers preserve whitespace and punctuation exactly, so synthetic code compresses the way real repository snapshots do.",
+        "Prefix caching hashes whole blocks; changing a single leading byte invalidates every downstream block in both RAM and the SSD tier.",
+        "FP4 expert weights paired with FP8 dense projections trade a small accuracy budget for a substantial reduction in memory bandwidth.",
+        "The prefill chunk size bounds the largest attention kernel, trading extra launch overhead against peak working-set pressure.",
+    ];
+    let mut out = String::with_capacity(700_000);
+    let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+    let mut index = 0_usize;
+    while out.len() < 650_000 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let pick = (state >> 33) as usize;
+        match pick % 3 {
+            0 => out.push_str(&format!(
+                "// stage_{index:05} digest 0x{:012x} ring_slot {}\n",
+                pick & 0xffff_ffff_ffff,
+                pick % 97
+            )),
+            1 => out.push_str(&format!(
+                "pub fn transform_{index:05}(x: u64, k: u32) -> u64 {{ x.rotate_left(k & 63).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add({}) }}\n",
+                index * 17 + 3
+            )),
+            _ => {
+                out.push_str(PROSE[(pick >> 6) % PROSE.len()]);
+                out.push('\n');
+            }
+        }
+        index += 1;
+    }
+    out
+}
+
+fn build_ctx_prompt(nonce: &str, body: &str, decode_tokens: usize) -> String {
+    format!(
+        "// bench-{nonce}\n{body}\n\n\
+         TASK: Using the material above, write a detailed implementation note. \
+         Continue writing until you have produced exactly {decode_tokens} tokens. \
+         Do not stop early, do not ask questions, and do not summarise; output only the note."
+    )
+}
+
+/// Calibrates the chat-template framing difference between `/v1/messages/count_tokens` and
+/// the `usage.prompt_tokens` actually reported by `/v1/chat/completions`, then binary-searches
+/// a unique prompt to the exact requested wire token count.
+struct CtxCalibrator {
+    available: bool,
+    overhead: i64,
+}
+
+impl CtxCalibrator {
+    fn new(connection: &HttpConnection, model: &str, effort: &str) -> Self {
+        let probe = uncached_prompt("Reply with the single word OK.");
+        let counted = count_tokens(connection, model, &probe);
+        let actual = chat_once(connection, model, &probe, 1, effort).map(|stat| stat.prompt_tokens);
+        match (counted, actual) {
+            (Ok(count), Ok(prompt_tokens)) => Self {
+                available: true,
+                overhead: prompt_tokens as i64 - count as i64,
+            },
+            _ => Self {
+                available: false,
+                overhead: 0,
+            },
+        }
+    }
+
+    fn desired(&self, target: usize) -> usize {
+        (target as i64 - self.overhead).clamp(1, i64::MAX) as usize
+    }
+
+    fn calibrate(
+        &self,
+        connection: &HttpConnection,
+        model: &str,
+        target: usize,
+        decode_tokens: usize,
+        nonce: &str,
+        corpus: &str,
+    ) -> String {
+        // Character boundaries let us trim to a single byte without splitting a UTF-8 codepoint.
+        let mut boundaries: Vec<usize> = corpus.char_indices().map(|(index, _)| index).collect();
+        boundaries.push(corpus.len());
+        let desired = self.desired(target);
+        let count_at = |index: usize| -> usize {
+            let prompt = build_ctx_prompt(nonce, &corpus[..boundaries[index]], decode_tokens);
+            count_tokens(connection, model, &prompt).unwrap_or(usize::MAX)
+        };
+        if !self.available {
+            let estimate = desired.saturating_mul(3).clamp(64, boundaries.len() - 1);
+            return build_ctx_prompt(nonce, &corpus[..boundaries[estimate]], decode_tokens);
+        }
+        let mut low = 0_usize;
+        let mut high = boundaries.len() - 1;
+        let mut best_index = 0_usize;
+        let mut best_count = count_at(0);
+        while low <= high {
+            let middle = low + (high - low) / 2;
+            let count = count_at(middle);
+            if count <= desired {
+                best_index = middle;
+                best_count = count;
+                low = middle + 1;
+            } else if middle == 0 {
+                break;
+            } else {
+                high = middle - 1;
+            }
+        }
+        // One character at a time lands on the exact token count (or the closest achievable).
+        for _ in 0..16 {
+            if best_count == desired {
+                break;
+            }
+            if best_count < desired {
+                if best_index + 1 >= boundaries.len() {
+                    break;
+                }
+                let count = count_at(best_index + 1);
+                if count > desired {
+                    break;
+                }
+                best_index += 1;
+                best_count = count;
+            } else if best_index == 0 {
+                break;
+            } else {
+                let count = count_at(best_index - 1);
+                if count < desired {
+                    break;
+                }
+                best_index -= 1;
+                best_count = count;
+            }
+        }
+        build_ctx_prompt(nonce, &corpus[..boundaries[best_index]], decode_tokens)
+    }
+}
+
+struct ServerMeta {
+    max_ctx: Option<usize>,
+    quant: String,
+    spec_hint: bool,
+}
+
+fn quant_from_config(config: &Value) -> String {
+    let Some(quant) = config.get("quantization_config").filter(|v| v.is_object()) else {
+        return "unknown".to_owned();
+    };
+    let algorithm = quant["quant_algo"].as_str().unwrap_or_default();
+    let method = quant["quant_method"].as_str().unwrap_or_default();
+    let quant_type = quant["quant_type"].as_str().unwrap_or_default();
+    let bits = quant["config_groups"]["group_0"]["weights"]["num_bits"]
+        .as_u64()
+        .unwrap_or(0);
+    let weight_type = quant["config_groups"]["group_0"]["weights"]["type"]
+        .as_str()
+        .unwrap_or_default();
+    let label = format!("{algorithm} {method} {quant_type}").to_ascii_uppercase();
+    if label.contains("NVFP4")
+        || (method.eq_ignore_ascii_case("modelopt")
+            && bits == 4
+            && weight_type.eq_ignore_ascii_case("float"))
+    {
+        "NVFP4".to_owned()
+    } else if label.contains("FP8") {
+        "FP8".to_owned()
+    } else if label.contains("INT8") {
+        "INT8".to_owned()
+    } else if label.contains("INT4") {
+        "INT4".to_owned()
+    } else if method.is_empty() {
+        "unknown".to_owned()
+    } else {
+        method.to_ascii_uppercase()
+    }
+}
+
+fn config_max_ctx(config: &Value) -> Option<usize> {
+    config["max_seq_len"]
+        .as_u64()
+        .or_else(|| config["max_position_embeddings"].as_u64())
+        .or_else(|| config["text_config"]["max_position_embeddings"].as_u64())
+        .and_then(|value| (value > 0).then_some(value as usize))
+}
+
+/// Detects the context limit and quantization from server telemetry and from a local
+/// `config.json` reachable through the `/v1/models` `root` / `parent` / `id` fields.
+fn discover_server_meta(
+    connection: &HttpConnection,
+    models: &Value,
+    model: &str,
+    explicit_max: Option<usize>,
+) -> ServerMeta {
+    let telemetry = connection.get_json(MONITOR_PATH).ok();
+    let mut max_ctx = explicit_max.filter(|value| *value > 0);
+    let mut quant = String::new();
+    let mut spec_hint = false;
+    if let Some(shot) = &telemetry {
+        if max_ctx.is_none() {
+            for key in [
+                "max_seq_len",
+                "max_ctx",
+                "max_context_length",
+                "max_position_embeddings",
+            ] {
+                if let Some(value) = shot[key].as_u64().filter(|value| *value > 0) {
+                    max_ctx = Some(value as usize);
+                    break;
+                }
+            }
+        }
+        quant = shot["quant"]
+            .as_str()
+            .or_else(|| shot["quantization"].as_str())
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        spec_hint = shot["spec"].as_bool().unwrap_or(false)
+            || shot["dflash2"].as_bool().unwrap_or(false)
+            || shot["drafter"]
+                .as_str()
+                .is_some_and(|name| name.to_ascii_lowercase().contains("dflash"));
+    }
+    let entry = models["data"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"].as_str() == Some(model)));
+    let mut candidates = Vec::new();
+    for key in ["root", "parent", "id"] {
+        if let Some(value) = entry.and_then(|item| item[key].as_str()) {
+            candidates.push(value.to_owned());
+        }
+    }
+    candidates.push(model.to_owned());
+    for candidate in candidates {
+        let path = Path::new(&candidate);
+        let config_path = if path.join("config.json").is_file() {
+            path.join("config.json")
+        } else if candidate.ends_with("config.json") && path.is_file() {
+            path.to_path_buf()
+        } else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(&config_path) else {
+            continue;
+        };
+        let Ok(config) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if max_ctx.is_none() {
+            max_ctx = config_max_ctx(&config);
+        }
+        if quant.is_empty() || quant == "UNKNOWN" {
+            quant = quant_from_config(&config);
+        }
+        break;
+    }
+    ServerMeta {
+        max_ctx,
+        quant: if quant.is_empty() {
+            "unknown".to_owned()
+        } else {
+            quant
+        },
+        spec_hint,
+    }
+}
+
+fn write_json_file(path: &str, json: &Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(json)
+        .map_err(|error| format!("could not serialize bench JSON: {error}"))?;
+    std::fs::write(path, format!("{text}\n"))
+        .map_err(|error| format!("could not write bench JSON to {path}: {error}"))
+}
+
+/// Provenance for a local standalone-engine benchmark, read from `<model_dir>/config.json`.
+pub(crate) fn local_provenance(dir: &Path, spec: bool) -> Provenance {
+    let mut quant = "unknown".to_owned();
+    let mut max_ctx = None;
+    if let Ok(text) = std::fs::read_to_string(dir.join("config.json")) {
+        if let Ok(config) = serde_json::from_str::<Value>(&text) {
+            quant = quant_from_config(&config);
+            max_ctx = config_max_ctx(&config);
+        }
+    }
+    Provenance::new(path_label(dir), quant, spec, max_ctx)
+}
+
+pub(crate) fn benchmark_ctx_sweep(opts: &HttpBench) -> Result<BenchView, String> {
     let connection = HttpConnection::new(
         &opts.url,
         opts.api_key.clone(),
-        Duration::from_secs(300),
-        Duration::from_secs(15),
+        Duration::from_secs(600),
+        Duration::from_secs(30),
     )?;
     let endpoint = connection.endpoint_url();
-    let model = discover_model(&connection, &endpoint, opts.model.clone())?;
+    let (model, models) = discover_models(&connection, &endpoint, opts.model.clone())?;
+    let meta = discover_server_meta(&connection, &models, &model, opts.max_ctx);
+    progress(&format!(
+        "starting context sweep · model {} · quant {} · iters {}",
+        display_model(&model),
+        meta.quant,
+        opts.iters.max(1)
+    ));
+    let calibrator = CtxCalibrator::new(&connection, &model, &opts.reasoning_effort);
+    let corpus = ctx_corpus(0x5eed_1234_5678_9abc);
+    let iters = opts.iters.max(1);
+    let mut rows = Vec::with_capacity(opts.ctx_sizes.len());
+    let mut observed_spec = meta.spec_hint;
+    for (index, &target) in opts.ctx_sizes.iter().enumerate() {
+        progress(&format!(
+            "size {}/{} · target {} tokens",
+            index + 1,
+            opts.ctx_sizes.len(),
+            group_count(target)
+        ));
+        if let Some(max) = meta.max_ctx {
+            if target > max || target.saturating_add(opts.tokens) > max {
+                let reason = format!(
+                    "skipped: {} + {} exceeds max context {}",
+                    group_count(target),
+                    group_count(opts.tokens),
+                    group_count(max)
+                );
+                progress(&reason);
+                rows.push(CtxRow::skipped(target, reason));
+                continue;
+            }
+        }
+        let mut samples = Vec::with_capacity(iters);
+        let mut skip_reason = None;
+        for iter in 0..iters {
+            let nonce = next_nonce();
+            progress(&format!(
+                "size {} · iter {}/{} · calibrating exact prompt",
+                group_count(target),
+                iter + 1,
+                iters
+            ));
+            let prompt = calibrator.calibrate(
+                &connection,
+                &model,
+                target,
+                opts.tokens,
+                &nonce,
+                &corpus,
+            );
+            progress(&format!(
+                "size {} · iter {}/{} · prefill + decode",
+                group_count(target),
+                iter + 1,
+                iters
+            ));
+            match chat_once(&connection, &model, &prompt, opts.tokens, &opts.reasoning_effort) {
+                Ok(sample) => {
+                    observed_spec |= sample.mean_k > 0.0 || sample.accept_rate_pct > 0.0;
+                    samples.push(sample);
+                }
+                Err(error) if is_context_length_error(&error) => {
+                    skip_reason = Some(format!("skipped: {error}"));
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(reason) = skip_reason {
+            rows.push(CtxRow::skipped(target, reason));
+            continue;
+        }
+        let prompts: Vec<usize> = samples.iter().map(|s| s.prompt_tokens).collect();
+        let ends: Vec<usize> = samples
+            .iter()
+            .map(|s| s.prompt_tokens + s.output_tokens)
+            .collect();
+        let field = |pick: fn(&IterStat) -> f64| median_f64(&samples.iter().map(pick).collect::<Vec<_>>());
+        rows.push(CtxRow {
+            target_ctx: target,
+            ctx_start: median_usize(&prompts),
+            ctx_end: median_usize(&ends),
+            cached_tokens: median_usize(
+                &samples.iter().map(|s| s.cached_tokens).collect::<Vec<_>>(),
+            ),
+            prefill_tok_s: field(|s| s.prefill_tok_s),
+            ttft_ms: field(|s| s.ttft_ms),
+            decode_tok_s: field(|s| s.decode_tok_s),
+            accept_rate_pct: field(|s| s.accept_rate_pct),
+            mean_k: field(|s| s.mean_k),
+            iters: samples.len(),
+            skipped_reason: None,
+            samples,
+        });
+    }
+    let provenance = Provenance::new(
+        display_model(&model).to_owned(),
+        meta.quant,
+        observed_spec,
+        meta.max_ctx,
+    );
+    let json = sweep_json(&endpoint, opts, &provenance, &rows);
+    if let Some(path) = &opts.json_out {
+        write_json_file(path, &json)?;
+        progress(&format!("wrote JSON report to {path}"));
+    }
+    Ok(BenchView {
+        model_id: clean(display_model(&model)),
+        mode_summary: format!(
+            "{endpoint} · ctx sweep · {} · {} tok decode · median of {} {}",
+            opts.ctx_sizes
+                .iter()
+                .map(|size| group_count(*size))
+                .collect::<Vec<_>>()
+                .join(","),
+            group_count(opts.tokens),
+            iters,
+            if iters == 1 { "iter" } else { "iters" }
+        ),
+        iterations: Vec::new(),
+        suite: None,
+        sweep: Some(SweepReport {
+            iters,
+            decode_tokens: opts.tokens,
+            rows,
+        }),
+        provenance,
+        memory: connection
+            .get_json(MONITOR_PATH)
+            .ok()
+            .and_then(|value| serde_json::from_value::<MonitorSnapshot>(value).ok())
+            .as_ref()
+            .and_then(memory_from_snapshot),
+        rss_mib: None,
+        gpu_power_mw: None,
+        cold_load_ms: None,
+        output_hash: None,
+        endpoint_host: Some(endpoint_host(&endpoint)),
+        emit_json: opts.json && opts.json_out.is_none(),
+        json,
+    })
+}
+
+fn sweep_json(endpoint: &str, opts: &HttpBench, provenance: &Provenance, rows: &[CtxRow]) -> Value {
+    let mut report = provenance.as_json();
+    if let Value::Object(map) = &mut report {
+        map.insert("endpoint".to_owned(), json!(endpoint));
+        map.insert("iters".to_owned(), json!(opts.iters.max(1)));
+        map.insert("decode_tokens".to_owned(), json!(opts.tokens));
+        map.insert(
+            "target_ctx".to_owned(),
+            json!(opts.ctx_sizes.iter().sum::<usize>()),
+        );
+        map.insert(
+            "rows".to_owned(),
+            json!(rows.iter().map(CtxRow::as_json).collect::<Vec<_>>()),
+        );
+    }
+    report
+}
+
+fn display_model(model: &str) -> &str {
+    if model.contains('/') {
+        Path::new(model)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(model)
+    } else {
+        model
+    }
+}
+
+pub(crate) fn benchmark_http(opts: &HttpBench) -> Result<BenchView, String> {
+    let read_timeout = if opts.ctx_sizes.is_empty() {
+        Duration::from_secs(300)
+    } else {
+        Duration::from_secs(600)
+    };
+    let connection = HttpConnection::new(
+        &opts.url,
+        opts.api_key.clone(),
+        read_timeout,
+        Duration::from_secs(30),
+    )?;
+    if !opts.ctx_sizes.is_empty() {
+        return benchmark_ctx_sweep(opts);
+    }
+    let endpoint = connection.endpoint_url();
+    let (model, models) = discover_models(&connection, &endpoint, opts.model.clone())?;
+    let meta = discover_server_meta(&connection, &models, &model, opts.max_ctx);
+    let provenance = Provenance::new(
+        display_model(&model).to_owned(),
+        meta.quant,
+        meta.spec_hint,
+        meta.max_ctx,
+    );
     let iters = opts.iters.max(1);
     let warmup_tokens = opts.tokens.min(16);
 
-    if let Some(prompt) = &opts.prompt {
+    let view = if let Some(prompt) = &opts.prompt {
         for _ in 0..opts.warmup {
             let _ = chat_once(
                 &connection,
@@ -264,66 +1067,73 @@ pub(crate) fn benchmark_http(opts: &HttpBench) -> Result<BenchView, String> {
             .get_json(MONITOR_PATH)
             .ok()
             .and_then(|value| serde_json::from_value::<MonitorSnapshot>(value).ok());
-        return Ok(view_from_http(
+        view_from_http(
             opts,
             &endpoint,
             &model,
             samples,
             snapshot.as_ref(),
             iters,
-        ));
+            provenance,
+        )
+    } else {
+        for _ in 0..opts.warmup {
+            let _ = chat_once(
+                &connection,
+                &model,
+                &uncached_prompt(HTTP_CODE_PROMPT),
+                warmup_tokens,
+                &opts.reasoning_effort,
+            )?;
+        }
+        let mut prefill_runs = Vec::with_capacity(iters);
+        let mut code_runs = Vec::with_capacity(iters);
+        let mut prose_runs = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let prefill_prompt = build_prefill_2k_prompt(&next_nonce());
+            prefill_runs.push(chat_once(
+                &connection,
+                &model,
+                &prefill_prompt,
+                1,
+                &opts.reasoning_effort,
+            )?);
+            code_runs.push(chat_once(
+                &connection,
+                &model,
+                &uncached_prompt(HTTP_CODE_PROMPT),
+                opts.tokens,
+                &opts.reasoning_effort,
+            )?);
+            prose_runs.push(chat_once(
+                &connection,
+                &model,
+                &uncached_prompt(HTTP_PROSE_PROMPT),
+                opts.tokens,
+                &opts.reasoning_effort,
+            )?);
+        }
+        let snapshot = connection
+            .get_json(MONITOR_PATH)
+            .ok()
+            .and_then(|value| serde_json::from_value::<MonitorSnapshot>(value).ok());
+        view_from_http_suite(
+            opts,
+            &endpoint,
+            &model,
+            prefill_runs,
+            code_runs,
+            prose_runs,
+            snapshot.as_ref(),
+            iters,
+            provenance,
+        )
+    };
+    if let Some(path) = &opts.json_out {
+        write_json_file(path, &view.json)?;
+        progress(&format!("wrote JSON report to {path}"));
     }
-
-    for _ in 0..opts.warmup {
-        let _ = chat_once(
-            &connection,
-            &model,
-            &uncached_prompt(HTTP_CODE_PROMPT),
-            warmup_tokens,
-            &opts.reasoning_effort,
-        )?;
-    }
-    let mut prefill_runs = Vec::with_capacity(iters);
-    let mut code_runs = Vec::with_capacity(iters);
-    let mut prose_runs = Vec::with_capacity(iters);
-    for _ in 0..iters {
-        let prefill_prompt = build_prefill_2k_prompt(&next_nonce());
-        prefill_runs.push(chat_once(
-            &connection,
-            &model,
-            &prefill_prompt,
-            1,
-            &opts.reasoning_effort,
-        )?);
-        code_runs.push(chat_once(
-            &connection,
-            &model,
-            &uncached_prompt(HTTP_CODE_PROMPT),
-            opts.tokens,
-            &opts.reasoning_effort,
-        )?);
-        prose_runs.push(chat_once(
-            &connection,
-            &model,
-            &uncached_prompt(HTTP_PROSE_PROMPT),
-            opts.tokens,
-            &opts.reasoning_effort,
-        )?);
-    }
-    let snapshot = connection
-        .get_json(MONITOR_PATH)
-        .ok()
-        .and_then(|value| serde_json::from_value::<MonitorSnapshot>(value).ok());
-    Ok(view_from_http_suite(
-        opts,
-        &endpoint,
-        &model,
-        prefill_runs,
-        code_runs,
-        prose_runs,
-        snapshot.as_ref(),
-        iters,
-    ))
+    Ok(view)
 }
 
 pub(crate) fn format_report(view: &BenchView, color: bool, width: usize) -> String {
@@ -345,7 +1155,11 @@ pub(crate) fn format_report(view: &BenchView, color: bool, width: usize) -> Stri
         MUTED,
         color,
     ));
-    if let Some(suite) = &view.suite {
+    out.push_str(&paint(&view.provenance.line(), MUTED, color));
+    out.push('\n');
+    if let Some(sweep) = &view.sweep {
+        out.push_str(&render_context_sweep(sweep, color));
+    } else if let Some(suite) = &view.suite {
         let col_w = suite_column_widths(width);
         let inner_min = col_w
             .map(|(l, r)| l.min(r).saturating_sub(2))
@@ -364,17 +1178,17 @@ pub(crate) fn format_report(view: &BenchView, color: bool, width: usize) -> Stri
     out
 }
 
-fn discover_model(
+fn discover_models(
     connection: &HttpConnection,
     display_url: &str,
     prefer: Option<String>,
-) -> Result<String, String> {
+) -> Result<(String, Value), String> {
     let response = connection.get_json("/v1/models").map_err(|err| {
         format!(
             "Could not connect to {display_url} ({err}). Start bare serve <model> or run bare bench <model_dir_or_hf_repo> directly."
         )
     })?;
-    prefer
+    let model = prefer
         .filter(|id| !id.is_empty())
         .or_else(|| {
             response["data"].as_array().and_then(|models| {
@@ -386,7 +1200,8 @@ fn discover_model(
                 })
             })
         })
-        .ok_or_else(|| "no model ID found at /v1/models; specify --model <id>".to_owned())
+        .ok_or_else(|| "no model ID found at /v1/models; specify --model <id>".to_owned())?;
+    Ok((model, response))
 }
 
 fn chat_once(
@@ -534,6 +1349,7 @@ fn view_from_http_suite(
     prose_runs: Vec<IterStat>,
     snapshot: Option<&MonitorSnapshot>,
     iters: usize,
+    mut provenance: Provenance,
 ) -> BenchView {
     let prefill = average_workload("Prefill 2K", true, &prefill_runs);
     let code = average_workload("Code", false, &code_runs);
@@ -544,7 +1360,8 @@ fn view_from_http_suite(
         || prose.accept_rate_pct > 0.0;
     let took_ms = prefill.took_ms + code.took_ms + prose.took_ms;
     let tok_tag = format!("{} tok", opts.tokens);
-    let json = json!({
+    provenance.spec |= spec;
+    let mut json = json!({
         "model": model,
         "endpoint": endpoint,
         "spec": spec,
@@ -569,9 +1386,17 @@ fn view_from_http_suite(
         "mean_k": code.mean_k,
         "accept_rate_pct": code.accept_rate_pct,
         "took_ms": took_ms,
+        "ctx_start": prefill.prompt_tokens,
+        "ctx_end": prefill.prompt_tokens + prefill.output_tokens,
+        "workloads": json!([
+            workload_json(&prefill),
+            workload_json(&code),
+            workload_json(&prose),
+        ]),
     });
+    merge_json(&mut json, provenance.as_json());
     BenchView {
-        model_id: clean(model),
+        model_id: clean(display_model(model)),
         mode_summary: join_mode(endpoint, &[&tok_tag], opts.warmup, iters),
         iterations: Vec::new(),
         suite: Some(SuiteSummary {
@@ -580,13 +1405,15 @@ fn view_from_http_suite(
             prose,
             iters,
         }),
+        sweep: None,
+        provenance,
         memory: snapshot.and_then(memory_from_snapshot),
         rss_mib: None,
         gpu_power_mw: snapshot.and_then(|shot| shot.gpu_power_mw),
         cold_load_ms: None,
         output_hash: None,
         endpoint_host: Some(endpoint_host(endpoint)),
-        emit_json: opts.json,
+        emit_json: opts.json && opts.json_out.is_none(),
         json,
     }
 }
@@ -598,6 +1425,7 @@ fn view_from_http(
     samples: Vec<IterStat>,
     snapshot: Option<&MonitorSnapshot>,
     iters: usize,
+    mut provenance: Provenance,
 ) -> BenchView {
     let n = samples.len().max(1) as f64;
     let mean = |field: fn(&IterStat) -> f64| samples.iter().map(field).sum::<f64>() / n;
@@ -622,7 +1450,8 @@ fn view_from_http(
         .iter()
         .any(|sample| sample.mean_k > 0.0 || sample.accept_rate_pct > 0.0);
     let took_ms = samples.iter().map(|sample| sample.took_ms).sum::<f64>();
-    let json = json!({
+    provenance.spec |= spec;
+    let mut json = json!({
         "model": model,
         "endpoint": endpoint,
         "spec": spec,
@@ -638,19 +1467,25 @@ fn view_from_http(
         "mean_k": mean(|sample| sample.mean_k),
         "accept_rate_pct": mean(|sample| sample.accept_rate_pct),
         "took_ms": took_ms,
+        "ctx_start": prompt_tokens,
+        "ctx_end": prompt_tokens + completion_tokens,
+        "samples": samples.iter().map(iter_json).collect::<Vec<_>>(),
     });
+    merge_json(&mut json, provenance.as_json());
     BenchView {
-        model_id: clean(model),
+        model_id: clean(display_model(model)),
         mode_summary: join_mode(endpoint, &[], opts.warmup, iters),
         iterations: samples,
         suite: None,
+        sweep: None,
+        provenance,
         memory: snapshot.and_then(memory_from_snapshot),
         rss_mib: None,
         gpu_power_mw: snapshot.and_then(|shot| shot.gpu_power_mw),
         cold_load_ms: None,
         output_hash: None,
         endpoint_host: Some(endpoint_host(endpoint)),
-        emit_json: opts.json,
+        emit_json: opts.json && opts.json_out.is_none(),
         json,
     }
 }
@@ -1128,13 +1963,36 @@ fn content_line(text: &str, inner: usize, style: &str, color: bool) -> String {
     )
 }
 
+fn ctx_range(prompt_tokens: usize, completion_tokens: usize) -> String {
+    format!(
+        "{} → {}",
+        group_count(prompt_tokens),
+        group_count(prompt_tokens.saturating_add(completion_tokens))
+    )
+}
+
+fn rate_cell(rate: f64) -> String {
+    if rate > 0.0 {
+        format!("{rate:.1}")
+    } else {
+        "—".to_owned()
+    }
+}
+
 fn render_workloads(suite: &SuiteSummary, color: bool) -> String {
     let mut out = String::new();
     out.push_str(&paint(" Workloads", BLUE, color));
     out.push('\n');
     out.push_str(&paint(
-        &workload_row([
-            "Workload", "Status", "Prompt", "Reused", "Output", "Tok/s", "TTFT", "Took",
+        &result_row([
+            "Workload",
+            "Status",
+            "ctx start → end",
+            "Prefill/s",
+            "Decode/s",
+            "Reused",
+            "TTFT",
+            "Took",
         ]),
         MUTED,
         color,
@@ -1142,18 +2000,18 @@ fn render_workloads(suite: &SuiteSummary, color: bool) -> String {
     out.push('\n');
     let n = suite.iters.max(1) as f64;
     for w in [&suite.prefill, &suite.code, &suite.prose] {
-        let rate = if w.is_prefill_only {
-            w.prefill_tok_s
+        let decode = if w.output_tokens > 1 {
+            rate_cell(w.decode_tok_s)
         } else {
-            w.decode_tok_s
+            "—".to_owned()
         };
-        out.push_str(&workload_row([
+        out.push_str(&result_row([
             w.label,
             "Done",
-            &w.prompt_tokens.to_string(),
-            &w.cached_tokens.to_string(),
-            &w.output_tokens.to_string(),
-            &format!("{rate:.1}"),
+            &ctx_range(w.prompt_tokens, w.output_tokens),
+            &rate_cell(w.prefill_tok_s),
+            &decode,
+            &group_count(w.cached_tokens),
             &duration(w.ttft_ms),
             &duration(w.took_ms / n),
         ]));
@@ -1162,9 +2020,9 @@ fn render_workloads(suite: &SuiteSummary, color: bool) -> String {
     out
 }
 
-fn workload_row([name, status, prompt, reused, output, toks, ttft, took]: [&str; 8]) -> String {
+fn result_row([name, status, ctx, prefill, decode, reused, ttft, took]: [&str; 8]) -> String {
     format!(
-        "{name:<13}{status:<9}{prompt:>6}   {reused:>6}   {output:>6}   {toks:>6}    {ttft:>5}    {took:>5}"
+        "{name:<13}{status:<7}{ctx:>22}{prefill:>12}{decode:>11}{reused:>8}{ttft:>8}{took:>8}"
     )
 }
 
@@ -1174,20 +2032,32 @@ fn render_iterations(view: &BenchView, color: bool) -> String {
     out.push('\n');
     out.push_str(&paint(
         &iter_row([
-            "Iter", "Status", "Prompt", "Reused", "Output", "Tok/s", "TTFT", "Took",
+            "Iter",
+            "Status",
+            "ctx start → end",
+            "Prefill/s",
+            "Decode/s",
+            "Reused",
+            "TTFT",
+            "Took",
         ]),
         MUTED,
         color,
     ));
     out.push('\n');
     for (index, sample) in view.iterations.iter().enumerate() {
+        let decode = if sample.output_tokens > 1 {
+            rate_cell(sample.decode_tok_s)
+        } else {
+            "—".to_owned()
+        };
         out.push_str(&iter_row([
             &format!("#{}", index + 1),
             "Done",
-            &sample.prompt_tokens.to_string(),
-            &sample.cached_tokens.to_string(),
-            &sample.output_tokens.to_string(),
-            &format!("{:.1}", sample.decode_tok_s),
+            &ctx_range(sample.prompt_tokens, sample.output_tokens),
+            &rate_cell(sample.prefill_tok_s),
+            &decode,
+            &group_count(sample.cached_tokens),
             &duration(sample.ttft_ms),
             &duration(sample.took_ms),
         ]));
@@ -1196,10 +2066,82 @@ fn render_iterations(view: &BenchView, color: bool) -> String {
     out
 }
 
-fn iter_row([iter, status, prompt, reused, output, toks, ttft, took]: [&str; 8]) -> String {
+fn iter_row([iter, status, ctx, prefill, decode, reused, ttft, took]: [&str; 8]) -> String {
     format!(
-        "{iter:<7}{status:<11}{prompt:>6}   {reused:>6}   {output:>6}    {toks:>5}     {ttft:>4}     {took:>4}"
+        "{iter:<7}{status:<9}{ctx:>22}{prefill:>12}{decode:>11}{reused:>8}{ttft:>8}{took:>8}"
     )
+}
+
+fn render_context_sweep(sweep: &SweepReport, color: bool) -> String {
+    let mut out = String::new();
+    out.push_str(&paint(
+        &format!(
+            " Context sweep — median of {} iter{} · {} decode tokens",
+            sweep.iters,
+            if sweep.iters == 1 { "" } else { "s" },
+            group_count(sweep.decode_tokens)
+        ),
+        BLUE,
+        color,
+    ));
+    out.push('\n');
+    out.push_str(&paint(
+        &format!(
+            "{target:>9}  {ctx:>22}{prefill:>12}{decode:>11}{draft:>9}{reused:>9}{ttft:>8}  {status}",
+            target = "Target",
+            ctx = "ctx start → end",
+            prefill = "Prefill/s",
+            decode = "Decode/s",
+            draft = "Draft",
+            reused = "Reused",
+            ttft = "TTFT",
+            status = "Status",
+        ),
+        MUTED,
+        color,
+    ));
+    out.push('\n');
+    for row in &sweep.rows {
+        if let Some(reason) = &row.skipped_reason {
+            out.push_str(&format!(
+                "{:>9}  {:>22}{:>12}{:>11}{:>9}{:>9}{:>8}  SKIPPED {reason}",
+                group_count(row.target_ctx),
+                "—",
+                "—",
+                "—",
+                "—",
+                "—",
+                "—",
+            ));
+        } else {
+            let decode = if row.ctx_end > row.ctx_start {
+                rate_cell(row.decode_tok_s)
+            } else {
+                "—".to_owned()
+            };
+            out.push_str(&format!(
+                "{:>9}  {:>22}{:>12}{:>11}{:>9}{:>9}{:>8}  done{}",
+                group_count(row.target_ctx),
+                ctx_range(row.ctx_start, row.ctx_end.saturating_sub(row.ctx_start)),
+                rate_cell(row.prefill_tok_s),
+                decode,
+                if row.accept_rate_pct > 0.0 {
+                    format!("{:.1}%", row.accept_rate_pct)
+                } else {
+                    "—".to_owned()
+                },
+                group_count(row.cached_tokens),
+                duration(row.ttft_ms),
+                if row.cached_tokens > 0 {
+                    format!(" · {} cached tokens", group_count(row.cached_tokens))
+                } else {
+                    String::new()
+                },
+            ));
+        }
+        out.push('\n');
+    }
+    out
 }
 
 fn split_line(
@@ -1269,6 +2211,8 @@ mod tests {
             },
             iterations,
             suite: None,
+            sweep: None,
+            provenance: Provenance::new("fixture-model".into(), "NVFP4".into(), false, Some(262_144)),
             memory: Some(MemoryStats {
                 used_bytes: 76 << 30,
                 total_bytes: 128 << 30,
@@ -1290,13 +2234,17 @@ mod tests {
 
     #[test]
     fn iteration_table_matches_the_monitor_columns() {
-        let text = plain(&view(vec![sample(146.0, 0.0, 0.0, 0)], None, true), 80);
-        assert!(
-            text.contains("Iter   Status     Prompt   Reused   Output    Tok/s     TTFT     Took")
-        );
-        assert!(
-            text.contains("#1     Done           42        0      128    146.0     75ms     1.0s")
-        );
+        let text = plain(&view(vec![sample(146.0, 0.0, 0.0, 0)], None, true), 100);
+        assert!(text.contains("ctx start → end"), "{text}");
+        assert!(text.contains("Prefill/s"), "{text}");
+        assert!(text.contains("Decode/s"), "{text}");
+        assert!(text.contains("42 → 170"), "{text}");
+        assert!(text.contains("426.7"), "{text}");
+        assert!(text.contains("146.0"), "{text}");
+        assert!(text.contains("75ms"), "{text}");
+        assert!(text.contains("model fixture-model"), "{text}");
+        assert!(text.contains("quant NVFP4"), "{text}");
+        assert!(text.contains("bare v0.7.0"), "{text}");
         assert!(!text.contains('\u{1b}'));
         assert!(!text.contains("BARE_BENCH_JSON"));
     }
@@ -1308,11 +2256,14 @@ mod tests {
             api_key: None,
             model: None,
             prompt: None,
+            ctx_sizes: Vec::new(),
+            max_ctx: None,
             tokens: 256,
             warmup: 0,
             iters: 1,
             reasoning_effort: "off".into(),
             json: false,
+            json_out: None,
         };
         let prefill = vec![IterStat {
             prompt_tokens: 2088,
@@ -1356,6 +2307,7 @@ mod tests {
             prose,
             None,
             1,
+            Provenance::new("qwen4-live".into(), "NVFP4".into(), true, Some(262_144)),
         );
         report.memory = Some(MemoryStats {
             used_bytes: 57 << 30,
@@ -1375,6 +2327,117 @@ mod tests {
         assert!(text.contains("Prefill 2K"), "{text}");
         assert!(text.contains("Code"), "{text}");
         assert!(text.contains("Prose"), "{text}");
+        // Every result row states the exact measured context window.
+        assert!(text.contains("2,088 → 2,089"), "{text}");
+        assert!(text.contains("58 → 314"), "{text}");
+        assert!(text.contains("54 → 310"), "{text}");
+    }
+
+    #[test]
+    fn ctx_size_parsing_accepts_k_suffixes_and_exact_integers() {
+        assert_eq!(
+            parse_ctx_sizes("2k,8K,32k,64k,128k,4096").unwrap(),
+            vec![2048, 8192, 32768, 65536, 131072, 4096]
+        );
+        assert_eq!(parse_ctx_sizes("1k, 1k ,2048").unwrap(), vec![1024, 2048]);
+        for bad in ["", "0", "0k", "1.5k", "abc", "2k,,8k", "-1", "1kk"] {
+            assert!(
+                parse_ctx_sizes(bad).is_err(),
+                "{bad:?} should be rejected by --ctx"
+            );
+        }
+    }
+
+    #[test]
+    fn medians_use_the_middle_value_or_mean_of_two_middle_values() {
+        assert_eq!(median_f64(&[10.0, 100.0, 20.0]), 20.0);
+        assert_eq!(median_f64(&[10.0, 20.0, 100.0, 200.0]), 60.0);
+        assert_eq!(median_usize(&[3, 1, 2]), 2);
+        assert_eq!(median_usize(&[4, 1, 3, 2]), 2);
+        assert_eq!(median_f64(&[]), 0.0);
+    }
+
+    #[test]
+    fn context_rows_state_exact_ranges_and_explain_skips() {
+        let mut row = CtxRow {
+            target_ctx: 2048,
+            ctx_start: 2048,
+            ctx_end: 2304,
+            cached_tokens: 0,
+            prefill_tok_s: 1421.3,
+            ttft_ms: 1440.0,
+            decode_tok_s: 146.0,
+            accept_rate_pct: 92.1,
+            mean_k: 5.2,
+            iters: 3,
+            skipped_reason: None,
+            samples: Vec::new(),
+        };
+        let skipped = CtxRow::skipped(
+            262_144,
+            "skipped: 262,144 + 256 exceeds max context 262,144".into(),
+        );
+        let mut report = view(Vec::new(), None, false);
+        report.sweep = Some(SweepReport {
+            iters: 3,
+            decode_tokens: 256,
+            rows: vec![row.clone(), skipped],
+        });
+        let text = plain(&report, 120);
+        assert!(text.contains("Context sweep"), "{text}");
+        assert!(text.contains("ctx start → end"), "{text}");
+        assert!(text.contains("2,048 → 2,304"), "{text}");
+        assert!(text.contains("1421.3"), "{text}");
+        assert!(text.contains("146.0"), "{text}");
+        assert!(text.contains("92.1%"), "{text}");
+        assert!(text.contains("262,144 + 256 exceeds max context 262,144"), "{text}");
+        assert!(text.contains("SKIPPED"), "{text}");
+
+        let json = row.as_json();
+        assert_eq!(json["target_ctx"], json!(2048));
+        assert_eq!(json["ctx_start"], json!(2048));
+        assert_eq!(json["ctx_end"], json!(2304));
+        assert_eq!(json["iters"], json!(3));
+        assert!(json["skipped_reason"].is_null());
+        assert!(json["samples"].is_array());
+        row.cached_tokens = 7;
+        let json = row.as_json();
+        assert_eq!(json["cached_tokens"], json!(7));
+    }
+
+    #[test]
+    fn iter_json_uses_server_usage_not_text_estimates() {
+        let stat = IterStat {
+            prompt_tokens: 86,
+            cached_tokens: 0,
+            output_tokens: 256,
+            decode_tok_s: 100.0,
+            ttft_ms: 90.0,
+            took_ms: 2500.0,
+            prefill_tok_s: 955.5,
+            accept_rate_pct: 80.0,
+            mean_k: 4.0,
+        };
+        let json = iter_json(&stat);
+        assert_eq!(json["ctx_start"], json!(86));
+        assert_eq!(json["ctx_end"], json!(342));
+        assert_eq!(json["completion_tokens"], json!(256));
+    }
+
+    #[test]
+    fn json_report_writes_pretty_output() {
+        let path = std::env::temp_dir().join(format!(
+            "bare-bench-json-{}-{}.json",
+            std::process::id(),
+            next_nonce()
+        ));
+        let text = format!("{}\n", path.display());
+        let payload = json!({"hello": "world", "rows": [1, 2, 3]});
+        write_json_file(text.trim(), &payload).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("\n  \"hello\": \"world\""));
+        assert_eq!(serde_json::from_str::<Value>(&contents).unwrap(), payload);
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]
