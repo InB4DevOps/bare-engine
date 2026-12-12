@@ -106,6 +106,32 @@ Use the arrow keys to browse older rows and `Tab` for extra columns in narrow
 terminals. Recent request decode speed is shown when a request has a single
 measured decode rate; the headline always aggregates concurrent output.
 
+#### Benchmark & Energy Methodology
+
+`bare bench` reports what the server actually measured, not figures reconstructed from
+client-side wall-clock time:
+
+- **Context reporting.** Every `tok/s` row states the exact window it measured as
+  `ctx start → end`, taken from the wire `usage` (`prompt_tokens → prompt_tokens +
+  completion_tokens`). `--ctx` sweeps calibrate each prompt to the exact requested token
+  target and report the median of the requested number of iterations.
+- **`GPU tok/J (NVML)`.** Time-integrated energy efficiency. NVML samples GPU energy at the
+  first decoded token and again at finish; the server integrates the difference
+  `(E₁ − E₀)` strictly over the decode interval `[t_first_token, t_finish]` and divides the
+  decoded tokens (`completion_tokens − 1`) by the accumulated GPU Joules. Per-workload
+  energy (Code vs. Prose) is aggregated independently, so one workload never inherits
+  another's power sample. JSON exports include the integrated
+  `decode_gpu_joules` / `decode_gpu_watts` / `gpu_tok_per_j` and the normalized
+  `gpu_energy_method: "time_integrated"`.
+- **`GPU tok/J (snapshot)`.** Fallback for older servers that omit the integrated fields.
+  It divides decode throughput by a single 1 Hz `GET /telemetry/v1` `gpu_power_mw` sample;
+  it is a diagnostic estimate and is labelled `snapshot` so it is never confused with
+  time-integrated energy (`gpu_energy_method: "snapshot"`).
+- **Scope disclosure.** On NVIDIA GB10 (DGX Spark), NVML measures **GPU core power only**.
+  ARM CPU cores, LPDDR5X unified memory, NVMe storage, and PSU conversion losses are
+  excluded. JSON exports state this as `gpu_power_source: "NVML"` and
+  `gpu_power_scope: "gpu_only"`.
+
 ### `bare serve` / `bare run` / `bare bench` Flags
 
 | Flag | Default | Applies To | Description |

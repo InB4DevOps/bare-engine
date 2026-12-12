@@ -13,7 +13,6 @@ use serde_json::{json, Value};
 mod anthropic;
 pub mod metrics;
 pub mod monitor;
-#[cfg(target_os = "linux")]
 mod power;
 #[cfg(target_os = "linux")]
 pub use power::GpuPowerReader;
@@ -574,7 +573,11 @@ fn reject_visual_request(body: &[u8], rejection: Option<&str>) -> Result<(), Str
     Ok(())
 }
 
-pub(crate) fn add_generation_metrics(usage: &mut Value, stats: &GenerateStats) {
+pub(crate) fn add_generation_metrics(
+    usage: &mut Value,
+    stats: &GenerateStats,
+    energy: Option<&scheduler::DecodeGpuEnergy>,
+) {
     for (name, value) in [
         ("ttft_ms", stats.ttft_ms),
         ("decode_tok_s", stats.decode_tok_s),
@@ -584,6 +587,20 @@ pub(crate) fn add_generation_metrics(usage: &mut Value, stats: &GenerateStats) {
         if let Some(value) = value.filter(|value| value.is_finite()) {
             usage[name] = json!(value);
         }
+    }
+    let Some(energy) = energy else {
+        return;
+    };
+    let readings = [
+        energy.decode_gpu_joules,
+        energy.decode_gpu_watts,
+        energy.gpu_tok_per_j,
+    ];
+    if readings.iter().all(|value| value.is_finite() && *value > 0.0) {
+        usage["decode_gpu_joules"] = json!(energy.decode_gpu_joules);
+        usage["decode_gpu_watts"] = json!(energy.decode_gpu_watts);
+        usage["gpu_tok_per_j"] = json!(energy.gpu_tok_per_j);
+        usage["gpu_energy_method"] = json!(energy.method);
     }
 }
 
@@ -1426,11 +1443,14 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
             return Err(format!("{name} is too large"));
         }
     }
+    let metrics = Arc::new(ServerMetrics::new());
+    if let Some(meter) = power::take_energy_meter_override() {
+        metrics.set_energy_meter(meter);
+    }
     let catalog = ModelCatalog::new(backend.model_id(), backend.listed_models());
     let multimodal_rejection = backend.multimodal_rejection();
     let ordered_chat = backend.uses_ordered_chat();
     let (tx, rx) = mpsc::sync_channel(config.max_queue.max(1));
-    let metrics = Arc::new(ServerMetrics::new());
     backend.set_prefill_counter(metrics.monitor.prefill_counter());
     let worker_metrics = metrics.clone();
     std::thread::spawn(move || scheduler::run(backend, rx, &worker_metrics));
@@ -1919,8 +1939,8 @@ fn handle_generation(
         });
 
         if !aborted {
-            let stats = match res {
-                Ok(stats) => stats,
+            let (stats, energy) = match res {
+                Ok(finished) => finished,
                 Err(e) => {
                     let payload = if is_model_not_found(&e) {
                         json!({"error": {"message": model_not_found_message(&e), "type": "model_not_found", "code": "model_not_found"}})
@@ -1948,7 +1968,7 @@ fn handle_generation(
                     "completion_tokens": stats.completion_tokens,
                     "total_tokens": stats.prompt_tokens + stats.completion_tokens
                 });
-                add_generation_metrics(&mut usage, &stats);
+                add_generation_metrics(&mut usage, &stats, energy.as_ref());
                 let end_payload = json!({
                     "id": id,
                     "object": "chat.completion.chunk",
@@ -1974,6 +1994,7 @@ fn handle_generation(
         let mut output: Vec<Choice> = (0..choices).map(|_| Choice::default()).collect();
         let (mut prompt, mut completion, mut cached, mut finished) = (0, 0, 0, 0);
         let mut single_stats: Option<GenerateStats> = None;
+        let mut single_energy: Option<scheduler::DecodeGpuEnergy> = None;
         while finished < choices {
             match scheduler::receive(stream, rx) {
                 Some(ServerChunk::Event(index, event)) if index < choices => {
@@ -1988,7 +2009,7 @@ fn handle_generation(
                         }
                     }
                 }
-                Some(ServerChunk::Finished(index, Ok(stats))) if index < choices && output[index].finish.is_empty() => {
+                Some(ServerChunk::Finished(index, Ok(stats), energy)) if index < choices && output[index].finish.is_empty() => {
                     let choice = &mut output[index];
                     choice.finish = if !choice.calls.is_empty() {
                         "tool_calls".into()
@@ -2001,11 +2022,12 @@ fn handle_generation(
                     cached += stats.cached_tokens;
                     completion += stats.completion_tokens;
                     if choices == 1 {
+                        single_energy = energy;
                         single_stats = Some(stats);
                     }
                     finished += 1;
                 }
-                Some(ServerChunk::Finished(_, Err(e))) => {
+                Some(ServerChunk::Finished(_, Err(e), _)) => {
                     if is_model_not_found(&e) {
                         write_model_not_found(stream, Protocol::OpenAi, &e);
                     } else {
@@ -2039,7 +2061,7 @@ fn handle_generation(
             "prompt_tokens_details":{"cached_tokens":cached},
             "completion_tokens":completion,"total_tokens":prompt+completion});
         if let Some(s) = single_stats.as_ref() {
-            add_generation_metrics(&mut usage, s);
+            add_generation_metrics(&mut usage, s, single_energy.as_ref());
         }
         let body = json!({"id":id,"object":if is_chat { "chat.completion" } else { "text_completion" },
             "model":model.get(),"choices":output,"usage":usage});

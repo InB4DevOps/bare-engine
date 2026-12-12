@@ -1326,6 +1326,16 @@ unless --iters is given. Sizes that exceed the context limit are SKIPPED.
 Bare --json prints a BARE_BENCH_JSON line; --json <file> or --json-out <file>
 writes a pretty-printed report to a file for charting.
 
+BENCHMARK & ENERGY METHODOLOGY
+    Every tok/s row reports the exact context window measured, `ctx start → end`,
+    from the server's `usage` (prompt_tokens → prompt_tokens + completion_tokens).
+    `GPU tok/J (NVML)` integrates NVML GPU energy (E1 - E0) strictly over the decode
+    interval [t_first_token, t_finish] and divides decoded tokens by the accumulated
+    GPU Joules. `GPU tok/J (snapshot)` is the older 1 Hz /telemetry/v1 diagnostic
+    estimate, NOT time-integrated energy. Scope: on NVIDIA GB10 (DGX Spark), NVML
+    measures GPU core power only; ARM CPU cores, LPDDR5X unified memory, NVMe
+    storage, and PSU conversion losses are excluded.
+
 Pass <model_dir_or_hf_repo> to load a standalone engine. --url, --api-key, and
 --model apply only to the live-server form. Engine load flags apply only when a
 model path is given. --json prints a BARE_BENCH_JSON line. --no-color and
@@ -1766,6 +1776,10 @@ fn bench_output(args: &[String]) -> Result<String, String> {
                 prefill_tok_s,
                 accept_rate_pct: gen.accept_rate_pct,
                 mean_k: gen.mean_draft_steps,
+                decode_gpu_joules: None,
+                decode_gpu_watts: None,
+                gpu_tok_per_j: None,
+                gpu_energy_method: None,
             });
         }
     } else {
@@ -1803,6 +1817,10 @@ fn bench_output(args: &[String]) -> Result<String, String> {
                 prefill_tok_s,
                 accept_rate_pct: 0.0,
                 mean_k: 0.0,
+                decode_gpu_joules: None,
+                decode_gpu_watts: None,
+                gpu_tok_per_j: None,
+                gpu_energy_method: None,
             });
         }
     }
@@ -4139,7 +4157,7 @@ mod bench_http_tests {
     }
 
     /// Loopback stand-in for `bare serve`: `/v1/models`, SSE chat, and `/telemetry/v1`.
-    fn spawn_mock(monitor_ok: bool) -> (String, Arc<Mutex<Vec<Captured>>>) {
+    fn spawn_mock(monitor_ok: bool, integrated: bool) -> (String, Arc<Mutex<Vec<Captured>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -4154,7 +4172,7 @@ mod bench_http_tests {
                     Ok((stream, _)) => {
                         seen = true;
                         idle = Instant::now();
-                        handle_client(stream, &log, monitor_ok);
+                        handle_client(stream, &log, monitor_ok, integrated);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         if seen && idle.elapsed() > Duration::from_secs(5) {
@@ -4172,7 +4190,12 @@ mod bench_http_tests {
         (format!("http://{address}"), captured)
     }
 
-    fn handle_client(mut stream: TcpStream, log: &Mutex<Vec<Captured>>, monitor_ok: bool) {
+    fn handle_client(
+        mut stream: TcpStream,
+        log: &Mutex<Vec<Captured>>,
+        monitor_ok: bool,
+        integrated: bool,
+    ) {
         stream.set_nonblocking(false).ok();
         stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
         let Some((method, path, headers, body)) = read_request(&mut stream) else {
@@ -4189,7 +4212,9 @@ mod bench_http_tests {
                 "application/json",
                 r#"{"object":"list","data":[{"id":""},{"id":"hermes-live"}]}"#,
             ),
-            ("POST", "/v1/chat/completions") => http_ok("text/event-stream", &chat_sse(&body)),
+            ("POST", "/v1/chat/completions") => {
+                http_ok("text/event-stream", &chat_sse(&body, integrated))
+            }
             ("GET", "/telemetry/v1") if monitor_ok => http_ok(
                 "application/json",
                 r#"{"instance_id":"mock","sample_ms":1,"model":"hermes-live","output_tokens_total":513,"prefill_tokens_total":2160,"active_requests":0,"queued_requests":0,"memory":{"total_bytes":137438953472,"available_bytes":55834574848},"gpu_power_mw":36800,"recent_requests":[]}"#,
@@ -4203,10 +4228,22 @@ mod bench_http_tests {
         let _ = stream.write_all(&response);
     }
 
-    fn chat_sse(body: &str) -> String {
+    fn chat_sse(body: &str, integrated: bool) -> String {
         let req: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
         let max_tokens = req["max_tokens"].as_u64().unwrap_or(256);
         let prompt = req["messages"][0]["content"].as_str().unwrap_or("");
+        // The wire contract only reports decode energy when completion_tokens > 1, so the
+        // 1-token prefill probe always omits the four integrated fields.
+        let energy = |joules: f64, eff: f64| {
+            if integrated && max_tokens > 1 {
+                format!(
+                    ",\"decode_gpu_joules\":{joules},\"decode_gpu_watts\":36.8,\
+                     \"gpu_tok_per_j\":{eff},\"gpu_energy_method\":\"nvml_integrated\""
+                )
+            } else {
+                String::new()
+            }
+        };
         if max_tokens == 1 {
             "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n\
              data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2048,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":0},\"ttft_ms\":1422.2222222222222,\"decode_tok_s\":0.0,\"accept_rate_pct\":0,\"mean_k\":0}}\n\n\
@@ -4215,14 +4252,16 @@ mod bench_http_tests {
         } else if prompt.contains("technically grounded essay") {
             format!(
                 "data: {{\"choices\":[{{\"delta\":{{\"content\":\"prose\"}}}}]}}\n\n\
-                 data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":56,\"completion_tokens\":{max_tokens},\"prompt_tokens_details\":{{\"cached_tokens\":0}},\"ttft_ms\":80,\"decode_tok_s\":82.4,\"accept_rate_pct\":0,\"mean_k\":0}}}}\n\n\
-                 data: [DONE]\n\n"
+                 data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":56,\"completion_tokens\":{max_tokens},\"prompt_tokens_details\":{{\"cached_tokens\":0}},\"ttft_ms\":80,\"decode_tok_s\":82.4,\"accept_rate_pct\":0,\"mean_k\":0{}}}}}\n\n\
+                 data: [DONE]\n\n",
+                energy(114.0, 2.24)
             )
         } else {
             format!(
                 "data: {{\"choices\":[{{\"delta\":{{\"content\":\"hello\"}}}}]}}\n\n\
-                 data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":42,\"completion_tokens\":{max_tokens},\"prompt_tokens_details\":{{\"cached_tokens\":0}},\"ttft_ms\":75,\"decode_tok_s\":146.0,\"accept_rate_pct\":0,\"mean_k\":0}}}}\n\n\
-                 data: [DONE]\n\n"
+                 data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":42,\"completion_tokens\":{max_tokens},\"prompt_tokens_details\":{{\"cached_tokens\":0}},\"ttft_ms\":75,\"decode_tok_s\":146.0,\"accept_rate_pct\":0,\"mean_k\":0{}}}}}\n\n\
+                 data: [DONE]\n\n",
+                energy(64.3, 3.97)
             )
         }
     }
@@ -4388,7 +4427,7 @@ mod bench_http_tests {
 
     #[test]
     fn http_bench_discovers_the_server_and_renders_without_json_by_default() {
-        let (url, log) = spawn_mock(true);
+        let (url, log) = spawn_mock(true, false);
         let text = bench_output(&args(&["--url", &url, "--no-color"])).unwrap();
         assert!(text.contains("BARE / BENCHMARK"));
         assert!(text.contains("● COMPLETED"));
@@ -4405,6 +4444,8 @@ mod bench_http_tests {
         assert!(text.contains("Greedy target decode"));
         assert!(text.contains("76.0 / 128.0 GiB"));
         assert!(text.contains("36.8 W"));
+        assert!(text.contains("GPU tok/J (snapshot)"));
+        assert!(!text.contains("GPU tok/J (NVML)"));
         assert!(text.contains("Workloads"));
         assert!(text.contains("Prefill 2K"));
         assert!(text.contains("Code"));
@@ -4475,11 +4516,65 @@ mod bench_http_tests {
         assert_eq!(json["spec"], serde_json::json!(false));
         assert_eq!(json["warmup"], serde_json::json!(0));
         assert_eq!(json["iters"], serde_json::json!(1));
+        // Snapshot-only server: 1 Hz /telemetry/v1 power is labelled honestly.
+        assert_eq!(json["gpu_power_source"], serde_json::json!("NVML"));
+        assert_eq!(json["gpu_power_scope"], serde_json::json!("gpu_only"));
+        assert_eq!(json["gpu_energy_method"], serde_json::json!("snapshot"));
+        assert!(json["code_gpu_tok_per_j"].is_null());
+        assert!(json["prose_gpu_tok_per_j"].is_null());
+    }
+
+    #[test]
+    fn http_bench_integrated_energy_never_cross_contaminates_code_and_prose() {
+        let (url, _) = spawn_mock(true, true);
+        let text = bench_output(&args(&["--url", &url, "--json", "--no-color"])).unwrap();
+        assert!(text.contains("GPU energy (NVML)"), "{text}");
+        assert!(text.contains("3.97 GPU tok/J (NVML)"), "{text}");
+        assert!(text.contains("36.8 W"), "{text}");
+        assert!(!text.contains("(snapshot)"), "{text}");
+        // Every visible line of the energy tile fits inside its 80/92-column column.
+        let energy_line = text
+            .lines()
+            .find(|line| line.contains("GPU tok/J (NVML)"))
+            .unwrap();
+        assert!(energy_line.chars().count() <= 92);
+
+        let json = json_line(&text);
+        assert_eq!(json["gpu_power_source"], serde_json::json!("NVML"));
+        assert_eq!(json["gpu_power_scope"], serde_json::json!("gpu_only"));
+        assert_eq!(json["gpu_energy_method"], serde_json::json!("time_integrated"));
+        assert_eq!(json["code_decode_gpu_joules"], serde_json::json!(64.3));
+        assert_eq!(json["code_decode_gpu_watts"], serde_json::json!(36.8));
+        assert_eq!(json["code_gpu_tok_per_j"], serde_json::json!(3.97));
+        assert_eq!(json["prose_decode_gpu_joules"], serde_json::json!(114.0));
+        assert_eq!(json["prose_gpu_tok_per_j"], serde_json::json!(2.24));
+        assert_eq!(json["gpu_tok_per_j"], serde_json::json!(3.97));
+        assert_ne!(json["code_gpu_tok_per_j"], json["prose_gpu_tok_per_j"]);
+
+        // Single-prompt mode prefers integrated watts and shows integrated Joules.
+        let (url2, _) = spawn_mock(true, true);
+        let single = bench_output(&args(&[
+            "--url",
+            &url2,
+            "--prompt",
+            "Write a short greeting.",
+            "--json",
+            "--no-color",
+        ]))
+        .unwrap();
+        assert!(single.contains("GPU tok/J (NVML)"), "{single}");
+        assert!(single.contains("64.3 J decode"), "{single}");
+        assert!(single.contains("36.8 W"), "{single}");
+        assert!(!single.contains("(snapshot)"), "{single}");
+        let single_json = json_line(&single);
+        assert_eq!(single_json["gpu_energy_method"], serde_json::json!("time_integrated"));
+        assert_eq!(single_json["gpu_tok_per_j"], serde_json::json!(3.97));
+        assert_eq!(single_json["samples"][0]["decode_gpu_joules"], serde_json::json!(64.3));
     }
 
     #[test]
     fn http_bench_keeps_explicit_tokens_and_accepts_reasoning_without_chat() {
-        let (url, log) = spawn_mock(false);
+        let (url, log) = spawn_mock(false, false);
         let text = bench_output(&args(&[
             "--url",
             &url,
@@ -4607,11 +4702,24 @@ mod bench_http_tests {
                     .unwrap_or(256);
                 let call = calls.fetch_add(1, Ordering::Relaxed);
                 let decode = 100.0 + ((call % 3) as f64) * 10.0;
+                // Three timed iterations cycle through 2.0/2.5/3.0 J and 50/55/60 tok/J,
+                // so the reported median must be 2.5 J / 14.5 W / 55.0 tok/J.
+                let energy = if max_tokens > 1 {
+                    let joules = 2.0 + ((call % 3) as f64) * 0.5;
+                    let watts = 14.0 + ((call % 3) as f64) * 0.5;
+                    let tok_per_j = 50.0 + ((call % 3) as f64) * 5.0;
+                    format!(
+                        ",\"decode_gpu_joules\":{joules},\"decode_gpu_watts\":{watts},\
+                         \"gpu_tok_per_j\":{tok_per_j},\"gpu_energy_method\":\"nvml_integrated\""
+                    )
+                } else {
+                    String::new()
+                };
                 http_ok(
                     "text/event-stream",
                     &format!(
                         "data: {{\"choices\":[{{\"delta\":{{\"content\":\"text\"}}}}]}}\n\n\
-                         data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{max_tokens},\"prompt_tokens_details\":{{\"cached_tokens\":0}},\"ttft_ms\":100,\"decode_tok_s\":{decode},\"accept_rate_pct\":80,\"mean_k\":4}}}}\n\n\
+                         data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{max_tokens},\"prompt_tokens_details\":{{\"cached_tokens\":0}},\"ttft_ms\":100,\"decode_tok_s\":{decode},\"accept_rate_pct\":80,\"mean_k\":4{energy}}}}}\n\n\
                          data: [DONE]\n\n"
                     ),
                 )
@@ -4647,7 +4755,7 @@ mod bench_http_tests {
             "--ctx",
             "128,256",
             "--tokens",
-            "1",
+            "2",
             "--iters",
             "3",
             "--json-out",
@@ -4656,7 +4764,9 @@ mod bench_http_tests {
         ]))
         .unwrap();
         assert!(text.contains("Context sweep"), "{text}");
-        assert!(text.contains("128 → 129"), "{text}");
+        assert!(text.contains("128 → 130"), "{text}");
+        assert!(text.contains("GPU tok/J"), "{text}");
+        assert!(text.contains("55.00"), "{text}");
         assert!(text.contains("SKIPPED"), "{text}");
         assert!(text.contains("exceeds max context 200"), "{text}");
         assert!(text.contains("model ctx-live"), "{text}");
@@ -4674,16 +4784,29 @@ mod bench_http_tests {
         assert_eq!(report["date"].as_str().unwrap().len(), 10);
         assert_eq!(report["max_ctx"], serde_json::json!(200));
         assert_eq!(report["iters"], serde_json::json!(3));
+        assert_eq!(report["gpu_power_source"], serde_json::json!("NVML"));
+        assert_eq!(report["gpu_power_scope"], serde_json::json!("gpu_only"));
+        assert_eq!(report["gpu_energy_method"], serde_json::json!("time_integrated"));
         let rows = report["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["target_ctx"], serde_json::json!(128));
         assert_eq!(rows[0]["ctx_start"], serde_json::json!(128));
-        assert_eq!(rows[0]["ctx_end"], serde_json::json!(129));
+        assert_eq!(rows[0]["ctx_end"], serde_json::json!(130));
         assert_eq!(rows[0]["iters"], serde_json::json!(3));
         assert_eq!(rows[0]["decode_tok_s"], serde_json::json!(110.0));
         assert_eq!(rows[0]["ttft_ms"], serde_json::json!(100.0));
         assert_eq!(rows[0]["accept_rate_pct"], serde_json::json!(80.0));
-        assert_eq!(rows[0]["samples"].as_array().unwrap().len(), 3);
+        // Medians across the three cold iterations, not the first or last one.
+        assert_eq!(rows[0]["decode_gpu_joules"], serde_json::json!(2.5));
+        assert_eq!(rows[0]["decode_gpu_watts"], serde_json::json!(14.5));
+        assert_eq!(rows[0]["gpu_tok_per_j"], serde_json::json!(55.0));
+        let samples = rows[0]["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 3);
+        for sample in samples {
+            assert!(sample["decode_gpu_joules"].is_number());
+            assert!(sample["decode_gpu_watts"].is_number());
+            assert_eq!(sample["gpu_energy_method"], serde_json::json!("nvml_integrated"));
+        }
         assert!(rows[1]["skipped_reason"]
             .as_str()
             .unwrap()

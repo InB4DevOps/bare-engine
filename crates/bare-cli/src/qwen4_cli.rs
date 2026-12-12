@@ -1046,6 +1046,10 @@ pub fn bench_qwen4(
             prefill_tok_s,
             accept_rate_pct: accept_rate,
             mean_k: mean_k_i,
+            decode_gpu_joules: None,
+            decode_gpu_watts: None,
+            gpu_tok_per_j: None,
+            gpu_energy_method: None,
         });
     }
     let n = bench_iters as f64;
