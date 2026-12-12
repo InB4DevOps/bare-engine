@@ -125,6 +125,12 @@ pub(crate) struct CtxRow {
     pub decode_tok_s: f64,
     pub accept_rate_pct: f64,
     pub mean_k: f64,
+    /// Median NVML GPU energy integrated over decode, in Joules (`None` on old servers).
+    pub decode_gpu_joules: Option<f64>,
+    /// Median time-averaged NVML GPU power over decode, in Watts.
+    pub decode_gpu_watts: Option<f64>,
+    /// Median decoded tokens per GPU Joule.
+    pub gpu_tok_per_j: Option<f64>,
     pub iters: usize,
     pub skipped_reason: Option<String>,
     pub samples: Vec<IterStat>,
@@ -142,6 +148,9 @@ impl CtxRow {
             decode_tok_s: 0.0,
             accept_rate_pct: 0.0,
             mean_k: 0.0,
+            decode_gpu_joules: None,
+            decode_gpu_watts: None,
+            gpu_tok_per_j: None,
             iters: 0,
             skipped_reason: Some(reason),
             samples: Vec::new(),
@@ -160,6 +169,9 @@ impl CtxRow {
             "decode_tok_s": self.decode_tok_s,
             "accept_rate_pct": self.accept_rate_pct,
             "mean_k": self.mean_k,
+            "decode_gpu_joules": self.decode_gpu_joules,
+            "decode_gpu_watts": self.decode_gpu_watts,
+            "gpu_tok_per_j": self.gpu_tok_per_j,
             "iters": self.iters,
             "skipped_reason": self.skipped_reason,
             "samples": samples,
@@ -185,6 +197,14 @@ pub(crate) struct IterStat {
     pub prefill_tok_s: f64,
     pub accept_rate_pct: f64,
     pub mean_k: f64,
+    /// NVML GPU energy integrated over `[t_first_token, t_finish]`, in Joules.
+    pub decode_gpu_joules: Option<f64>,
+    /// Time-averaged NVML GPU power over the decode interval, in Watts.
+    pub decode_gpu_watts: Option<f64>,
+    /// Decoded tokens per integrated GPU Joule.
+    pub gpu_tok_per_j: Option<f64>,
+    /// Server-reported integration method (e.g. `nvml_integrated`), when provided.
+    pub gpu_energy_method: Option<String>,
 }
 
 struct SuiteSummary {
@@ -208,6 +228,10 @@ struct WorkloadAvg {
     took_ms: f64,
     accept_rate_pct: f64,
     mean_k: f64,
+    decode_gpu_joules: Option<f64>,
+    decode_gpu_watts: Option<f64>,
+    gpu_tok_per_j: Option<f64>,
+    gpu_energy_method: Option<String>,
 }
 
 struct MemoryStats {
@@ -243,6 +267,10 @@ struct Observation {
     server_decode_tok_s: Option<f64>,
     accept_rate_pct: Option<f64>,
     mean_k: Option<f64>,
+    decode_gpu_joules: Option<f64>,
+    decode_gpu_watts: Option<f64>,
+    gpu_tok_per_j: Option<f64>,
+    gpu_energy_method: Option<String>,
     first_token_ms: Option<f64>,
     last_token_ms: Option<f64>,
     took_ms: f64,
@@ -305,6 +333,10 @@ pub(crate) struct LocalReport {
 }
 
 pub(crate) fn render_local(report: LocalReport) -> String {
+    let integrated = runs_have_integrated(&report.iterations);
+    let snapshot_mw = sample_gpu_power_mw();
+    let mut json = report.json;
+    merge_json(&mut json, energy_provenance(integrated, snapshot_mw.is_some()));
     let view = BenchView {
         model_id: clean(&report.model_id),
         mode_summary: report.mode_summary,
@@ -314,12 +346,12 @@ pub(crate) fn render_local(report: LocalReport) -> String {
         provenance: report.provenance,
         memory: host_memory(),
         rss_mib: rss_mib(),
-        gpu_power_mw: sample_gpu_power_mw(),
+        gpu_power_mw: snapshot_mw,
         cold_load_ms: Some(report.cold_load_ms),
         output_hash: report.output_hash,
         endpoint_host: None,
         emit_json: report.presentation.json,
-        json: report.json,
+        json,
     };
     format_report(
         &view,
@@ -513,6 +545,10 @@ fn workload_json(workload: &WorkloadAvg) -> Value {
         "decode_tok_s": workload.decode_tok_s,
         "accept_rate_pct": workload.accept_rate_pct,
         "mean_k": workload.mean_k,
+        "decode_gpu_joules": workload.decode_gpu_joules,
+        "decode_gpu_watts": workload.decode_gpu_watts,
+        "gpu_tok_per_j": workload.gpu_tok_per_j,
+        "gpu_energy_method": workload.gpu_energy_method,
     })
 }
 
@@ -537,6 +573,10 @@ fn iter_json(sample: &IterStat) -> Value {
         "accept_rate_pct": sample.accept_rate_pct,
         "mean_k": sample.mean_k,
         "took_ms": sample.took_ms,
+        "decode_gpu_joules": sample.decode_gpu_joules,
+        "decode_gpu_watts": sample.decode_gpu_watts,
+        "gpu_tok_per_j": sample.gpu_tok_per_j,
+        "gpu_energy_method": sample.gpu_energy_method,
     })
 }
 
@@ -922,6 +962,10 @@ pub(crate) fn benchmark_ctx_sweep(opts: &HttpBench) -> Result<BenchView, String>
             .map(|s| s.prompt_tokens + s.output_tokens)
             .collect();
         let field = |pick: fn(&IterStat) -> f64| median_f64(&samples.iter().map(pick).collect::<Vec<_>>());
+        let energy_field = |pick: fn(&IterStat) -> Option<f64>| {
+            let values: Vec<f64> = samples.iter().filter_map(pick).collect();
+            (!values.is_empty()).then(|| median_f64(&values))
+        };
         rows.push(CtxRow {
             target_ctx: target,
             ctx_start: median_usize(&prompts),
@@ -934,6 +978,9 @@ pub(crate) fn benchmark_ctx_sweep(opts: &HttpBench) -> Result<BenchView, String>
             decode_tok_s: field(|s| s.decode_tok_s),
             accept_rate_pct: field(|s| s.accept_rate_pct),
             mean_k: field(|s| s.mean_k),
+            decode_gpu_joules: energy_field(|s| s.decode_gpu_joules),
+            decode_gpu_watts: energy_field(|s| s.decode_gpu_watts),
+            gpu_tok_per_j: energy_field(|s| s.gpu_tok_per_j),
             iters: samples.len(),
             skipped_reason: None,
             samples,
@@ -987,7 +1034,45 @@ pub(crate) fn benchmark_ctx_sweep(opts: &HttpBench) -> Result<BenchView, String>
     })
 }
 
+/// Self-describing NVML provenance shared by every JSON report. `integrated` means the
+/// server supplied time-integrated `usage` energy; `snapshot` means only a 1 Hz
+/// `/telemetry/v1` power sample was available.
+fn energy_provenance(integrated: bool, snapshot: bool) -> Value {
+    let has_nvml = integrated || snapshot;
+    let source: Value = if has_nvml { json!("NVML") } else { Value::Null };
+    let method: Value = if integrated {
+        json!("time_integrated")
+    } else if snapshot {
+        json!("snapshot")
+    } else {
+        Value::Null
+    };
+    json!({
+        "gpu_power_source": source,
+        "gpu_power_scope": "gpu_only",
+        "gpu_energy_method": method,
+    })
+}
+
+fn runs_have_integrated(runs: &[IterStat]) -> bool {
+    runs.iter().any(|sample| {
+        sample.decode_gpu_joules.is_some()
+            || sample.decode_gpu_watts.is_some()
+            || sample.gpu_tok_per_j.is_some()
+    })
+}
+
 fn sweep_json(endpoint: &str, opts: &HttpBench, provenance: &Provenance, rows: &[CtxRow]) -> Value {
+    let integrated = rows.iter().any(|row| {
+        row.decode_gpu_joules.is_some()
+            || row.decode_gpu_watts.is_some()
+            || row.gpu_tok_per_j.is_some()
+            || row.samples.iter().any(|sample| {
+                sample.decode_gpu_joules.is_some()
+                    || sample.decode_gpu_watts.is_some()
+                    || sample.gpu_tok_per_j.is_some()
+            })
+    });
     let mut report = provenance.as_json();
     if let Value::Object(map) = &mut report {
         map.insert("endpoint".to_owned(), json!(endpoint));
@@ -1002,6 +1087,7 @@ fn sweep_json(endpoint: &str, opts: &HttpBench, provenance: &Provenance, rows: &
             json!(rows.iter().map(CtxRow::as_json).collect::<Vec<_>>()),
         );
     }
+    merge_json(&mut report, energy_provenance(integrated, false));
     report
 }
 
@@ -1268,10 +1354,29 @@ fn apply_usage(usage: &Value, observation: &mut Observation) {
     if let Some(value) = finite(usage["mean_k"].as_f64()) {
         observation.mean_k = Some(value);
     }
+    // Time-integrated NVML energy from `bare serve`. All four fields travel together, but
+    // each is validated independently so a partial/old payload degrades to the snapshot
+    // path instead of mislabelling a diagnostic estimate as integrated energy.
+    if let Some(value) = finite_positive(usage["decode_gpu_joules"].as_f64()) {
+        observation.decode_gpu_joules = Some(value);
+    }
+    if let Some(value) = finite_positive(usage["decode_gpu_watts"].as_f64()) {
+        observation.decode_gpu_watts = Some(value);
+    }
+    if let Some(value) = finite_positive(usage["gpu_tok_per_j"].as_f64()) {
+        observation.gpu_tok_per_j = Some(value);
+    }
+    if let Some(method) = usage["gpu_energy_method"].as_str() {
+        observation.gpu_energy_method = Some(method.to_owned());
+    }
 }
 
 fn finite(value: Option<f64>) -> Option<f64> {
     value.filter(|number| number.is_finite())
+}
+
+fn finite_positive(value: Option<f64>) -> Option<f64> {
+    finite(value).filter(|number| *number > 0.0)
 }
 
 fn iter_from_observation(observation: &Observation) -> IterStat {
@@ -1296,6 +1401,10 @@ fn iter_from_observation(observation: &Observation) -> IterStat {
         ),
         accept_rate_pct: observation.accept_rate_pct.unwrap_or(0.0),
         mean_k: observation.mean_k.unwrap_or(0.0),
+        decode_gpu_joules: observation.decode_gpu_joules,
+        decode_gpu_watts: observation.decode_gpu_watts,
+        gpu_tok_per_j: observation.gpu_tok_per_j,
+        gpu_energy_method: observation.gpu_energy_method.clone(),
     }
 }
 
@@ -1316,6 +1425,45 @@ fn new_prompt_prefill(prompt: usize, cached: usize, ttft_ms: f64) -> f64 {
     }
 }
 
+/// Mean of the present values, or `None` when the server never reported the field.
+fn mean_opt(values: &[f64]) -> Option<f64> {
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.iter().sum::<f64>() / values.len() as f64)
+    }
+}
+
+/// Per-workload energy never borrows from another workload: only `runs` (Code or Prose,
+/// never both) contribute. Joules are summed into a workload total, watts and tok/J are
+/// means across that workload's iterations, and tok/J is cross-checked as total decoded
+/// tokens divided by total Joules.
+fn aggregate_energy(runs: &[IterStat]) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let joules: Vec<f64> = runs.iter().filter_map(|r| r.decode_gpu_joules).collect();
+    let watts: Vec<f64> = runs.iter().filter_map(|r| r.decode_gpu_watts).collect();
+    let tok_per_j: Vec<f64> = runs.iter().filter_map(|r| r.gpu_tok_per_j).collect();
+    let joules_total: f64 = joules.iter().sum();
+    let decoded: usize = runs
+        .iter()
+        .filter(|r| r.decode_gpu_joules.is_some())
+        .map(|r| r.output_tokens.saturating_sub(1))
+        .sum();
+    // Prefer the server's own per-request ratio; fall back to total decoded tokens over
+    // total Joules when an older server only supplied the two raw energy fields.
+    let efficiency = mean_opt(&tok_per_j).or_else(|| {
+        if joules_total > 0.0 && decoded > 0 {
+            Some(decoded as f64 / joules_total)
+        } else {
+            None
+        }
+    });
+    (
+        (!joules.is_empty()).then_some(joules_total),
+        mean_opt(&watts),
+        efficiency,
+    )
+}
+
 fn average_workload(
     label: &'static str,
     is_prefill_only: bool,
@@ -1323,6 +1471,17 @@ fn average_workload(
 ) -> WorkloadAvg {
     let n = runs.len().max(1) as f64;
     let mean = |field: fn(&IterStat) -> f64| runs.iter().map(field).sum::<f64>() / n;
+    let (decode_gpu_joules, decode_gpu_watts, gpu_tok_per_j) = aggregate_energy(runs);
+    let gpu_energy_method = runs
+        .iter()
+        .find_map(|r| r.gpu_energy_method.clone())
+        .or_else(|| {
+            if gpu_tok_per_j.is_some() {
+                Some("nvml_integrated".to_owned())
+            } else {
+                None
+            }
+        });
     WorkloadAvg {
         label,
         is_prefill_only,
@@ -1336,6 +1495,10 @@ fn average_workload(
         took_ms: runs.iter().map(|r| r.took_ms).sum::<f64>(),
         accept_rate_pct: mean(|r| r.accept_rate_pct),
         mean_k: mean(|r| r.mean_k),
+        decode_gpu_joules,
+        decode_gpu_watts,
+        gpu_tok_per_j,
+        gpu_energy_method,
     }
 }
 
@@ -1383,6 +1546,13 @@ fn view_from_http_suite(
         "prose_decode_tok_s": prose.decode_tok_s,
         "prose_mean_k": prose.mean_k,
         "prose_accept_rate_pct": prose.accept_rate_pct,
+        "code_decode_gpu_joules": code.decode_gpu_joules,
+        "code_decode_gpu_watts": code.decode_gpu_watts,
+        "code_gpu_tok_per_j": code.gpu_tok_per_j,
+        "prose_decode_gpu_joules": prose.decode_gpu_joules,
+        "prose_decode_gpu_watts": prose.decode_gpu_watts,
+        "prose_gpu_tok_per_j": prose.gpu_tok_per_j,
+        "gpu_tok_per_j": code.gpu_tok_per_j.or(prose.gpu_tok_per_j),
         "mean_k": code.mean_k,
         "accept_rate_pct": code.accept_rate_pct,
         "took_ms": took_ms,
@@ -1395,6 +1565,12 @@ fn view_from_http_suite(
         ]),
     });
     merge_json(&mut json, provenance.as_json());
+    let integrated = code.gpu_tok_per_j.is_some()
+        || code.decode_gpu_watts.is_some()
+        || prose.gpu_tok_per_j.is_some()
+        || prose.decode_gpu_watts.is_some();
+    let has_snapshot = snapshot.and_then(|shot| shot.gpu_power_mw).is_some();
+    merge_json(&mut json, energy_provenance(integrated, has_snapshot));
     BenchView {
         model_id: clean(display_model(model)),
         mode_summary: join_mode(endpoint, &[&tok_tag], opts.warmup, iters),
@@ -1450,6 +1626,12 @@ fn view_from_http(
         .iter()
         .any(|sample| sample.mean_k > 0.0 || sample.accept_rate_pct > 0.0);
     let took_ms = samples.iter().map(|sample| sample.took_ms).sum::<f64>();
+    let joules: Vec<f64> = samples.iter().filter_map(|s| s.decode_gpu_joules).collect();
+    let watts: Vec<f64> = samples.iter().filter_map(|s| s.decode_gpu_watts).collect();
+    let tok_per_j: Vec<f64> = samples.iter().filter_map(|s| s.gpu_tok_per_j).collect();
+    let mean_joules = mean_opt(&joules);
+    let mean_watts = mean_opt(&watts);
+    let mean_tok_per_j = mean_opt(&tok_per_j);
     provenance.spec |= spec;
     let mut json = json!({
         "model": model,
@@ -1469,9 +1651,15 @@ fn view_from_http(
         "took_ms": took_ms,
         "ctx_start": prompt_tokens,
         "ctx_end": prompt_tokens + completion_tokens,
+        "decode_gpu_joules": mean_joules,
+        "decode_gpu_watts": mean_watts,
+        "gpu_tok_per_j": mean_tok_per_j,
         "samples": samples.iter().map(iter_json).collect::<Vec<_>>(),
     });
     merge_json(&mut json, provenance.as_json());
+    let integrated = joules.len() + watts.len() + tok_per_j.len() > 0;
+    let has_snapshot = snapshot.and_then(|shot| shot.gpu_power_mw).is_some();
+    merge_json(&mut json, energy_provenance(integrated, has_snapshot));
     BenchView {
         model_id: clean(display_model(model)),
         mode_summary: join_mode(endpoint, &[], opts.warmup, iters),
@@ -1583,6 +1771,136 @@ fn decode_workload_tile(title: &str, w: &WorkloadAvg, iters: usize, inner_min: u
     }
 }
 
+/// One-decimal snapshot estimates are diagnostics only; integrated energy gets two decimals
+/// and an explicit `(NVML)` tag so the two can never be mistaken for each other.
+fn efficiency_label(eff: Option<f64>, decode_tok_s: f64, watts: Option<f64>) -> String {
+    if let Some(eff) = eff.filter(|value| *value > 0.0) {
+        format!("{eff:.2} GPU tok/J (NVML)")
+    } else if let Some(watts) = watts.filter(|value| *value > 0.0 && decode_tok_s > 0.0) {
+        format!("{:.1} GPU tok/J (snapshot)", decode_tok_s / watts)
+    } else {
+        String::new()
+    }
+}
+
+/// Aggregated energy for one workload or one single-prompt run.
+struct EnergyAgg {
+    joules: Option<f64>,
+    watts: Option<f64>,
+    tok_per_j: Option<f64>,
+}
+
+impl EnergyAgg {
+    fn from_iter<'a>(runs: impl Iterator<Item = &'a IterStat>) -> Self {
+        let runs: Vec<&IterStat> = runs.collect();
+        Self {
+            joules: mean_opt(
+                &runs
+                    .iter()
+                    .filter_map(|sample| sample.decode_gpu_joules)
+                    .collect::<Vec<_>>(),
+            ),
+            watts: mean_opt(
+                &runs
+                    .iter()
+                    .filter_map(|sample| sample.decode_gpu_watts)
+                    .collect::<Vec<_>>(),
+            ),
+            tok_per_j: mean_opt(
+                &runs
+                    .iter()
+                    .filter_map(|sample| sample.gpu_tok_per_j)
+                    .collect::<Vec<_>>(),
+            ),
+        }
+    }
+
+    fn is_integrated(&self) -> bool {
+        self.joules.is_some() || self.watts.is_some() || self.tok_per_j.is_some()
+    }
+}
+
+/// The fourth suite tile: unified memory plus GPU energy. Integrated NVML decode watts take
+/// precedence over the 1 Hz telemetry snapshot, and the efficiency label says exactly which
+/// measurement produced it. Every line is kept short enough for 80-column two-column tiles.
+fn system_tile(
+    view: &BenchView,
+    suite: &SuiteSummary,
+    took_total: f64,
+    output_total: usize,
+) -> Tile {
+    let snapshot_watts = view.gpu_power_mw.map(|mw| f64::from(mw) / 1000.0);
+    // Code and Prose are aggregated independently upstream; never mix their energy here.
+    let integrated_watts = suite.code.decode_gpu_watts.or(suite.prose.decode_gpu_watts);
+    let eff = suite.code.gpu_tok_per_j.or(suite.prose.gpu_tok_per_j);
+    let integrated = eff.is_some() || integrated_watts.is_some();
+    let watts = integrated_watts.or(snapshot_watts);
+    let label = efficiency_label(eff, suite.code.decode_tok_s, watts);
+    let title = if integrated {
+        "GPU energy (NVML)"
+    } else {
+        "Memory & GPU power"
+    };
+
+    if let Some(memory) = view.memory.as_ref().filter(|m| m.total_bytes > 0) {
+        let used = memory.used_bytes as f64 / GIB;
+        let total = memory.total_bytes as f64 / GIB;
+        let avail = memory.available_bytes as f64 / GIB;
+        let fraction = (memory.used_bytes as f64 / memory.total_bytes as f64).clamp(0.0, 1.0);
+        let blocks = ((fraction * 12.0).round() as usize).min(12);
+        let bar = format!(
+            "{}{} {:.0}%",
+            "█".repeat(blocks),
+            "░".repeat(12 - blocks),
+            fraction * 100.0
+        );
+        let value = match watts.filter(|value| *value > 0.0) {
+            Some(watts) if integrated => format!("{watts:.1} W"),
+            Some(watts) => format!("{used:.1} / {total:.1} GiB · {watts:.1} W"),
+            None => format!("{used:.1} / {total:.1} GiB"),
+        };
+        let (detail, caption) = if label.is_empty() {
+            (
+                bar,
+                format!("{avail:.1} GiB free · Took {}", duration(took_total)),
+            )
+        } else if integrated {
+            (
+                label,
+                format!("{used:.1}/{total:.1} GiB · {avail:.1} GiB free"),
+            )
+        } else {
+            (label, format!("{bar} · {avail:.1} GiB free"))
+        };
+        Tile {
+            title: title.into(),
+            value,
+            detail,
+            caption,
+        }
+    } else {
+        let energy = EnergyAgg {
+            joules: suite.code.decode_gpu_joules.or(suite.prose.decode_gpu_joules),
+            watts: integrated_watts,
+            tok_per_j: eff,
+        };
+        let (power_title, value, detail, caption) = power_tile(
+            view,
+            suite.code.decode_tok_s,
+            took_total,
+            suite.iters,
+            output_total,
+            &energy,
+        );
+        Tile {
+            title: if integrated { title.into() } else { power_title },
+            value,
+            detail,
+            caption,
+        }
+    }
+}
+
 fn suite_tiles(view: &BenchView, suite: &SuiteSummary, inner_min: usize) -> [Tile; 4] {
     let code_tile = decode_workload_tile("Code decode", &suite.code, suite.iters, inner_min);
     let prose_tile = decode_workload_tile("Prose decode", &suite.prose, suite.iters, inner_min);
@@ -1610,57 +1928,7 @@ fn suite_tiles(view: &BenchView, suite: &SuiteSummary, inner_min: usize) -> [Til
     let output_total =
         (suite.prefill.output_tokens + suite.code.output_tokens + suite.prose.output_tokens)
             * suite.iters.max(1);
-    let sys_tile = match (
-        view.memory.as_ref().filter(|m| m.total_bytes > 0),
-        view.gpu_power_mw,
-    ) {
-        (Some(mem), Some(mw)) => {
-            let used = mem.used_bytes as f64 / GIB;
-            let total = mem.total_bytes as f64 / GIB;
-            let avail = mem.available_bytes as f64 / GIB;
-            let fraction = (mem.used_bytes as f64 / mem.total_bytes as f64).clamp(0.0, 1.0);
-            let blocks = ((fraction * 12.0).round() as usize).min(12);
-            let bar = format!(
-                "{}{} {:.0}%",
-                "█".repeat(blocks),
-                "░".repeat(12 - blocks),
-                fraction * 100.0
-            );
-            let watts = f64::from(mw) / 1000.0;
-            let detail = if watts > 0.0 && suite.code.decode_tok_s > 0.0 {
-                format!("{bar} · {:.1} tok/J", suite.code.decode_tok_s / watts)
-            } else {
-                bar
-            };
-            Tile {
-                title: "Memory & GPU power".into(),
-                value: format!("{used:.1} / {total:.1} GiB · {watts:.1} W"),
-                detail,
-                caption: format!("{avail:.1} GiB free · Took {}", duration(took_total)),
-            }
-        }
-        (Some(_), None) => {
-            let mut tile = memory_tile(view);
-            tile.caption
-                .push_str(&format!(" · Took {}", duration(took_total)));
-            tile
-        }
-        (None, _) => {
-            let (title, value, detail, caption) = power_tile(
-                view,
-                suite.code.decode_tok_s,
-                took_total,
-                suite.iters,
-                output_total,
-            );
-            Tile {
-                title,
-                value,
-                detail,
-                caption,
-            }
-        }
-    };
+    let sys_tile = system_tile(view, suite, took_total, output_total);
     [code_tile, prose_tile, prefill_tile, sys_tile]
 }
 
@@ -1712,8 +1980,9 @@ fn summary_tiles(view: &BenchView) -> [Tile; 4] {
     } else {
         format!("{prompt} prompt · {cached} reused")
     };
+    let energy = EnergyAgg::from_iter(view.iterations.iter());
     let (power_title, power_value, power_detail, power_caption) =
-        power_tile(view, mean_decode, took_total, n, output_total);
+        power_tile(view, mean_decode, took_total, n, output_total, &energy);
     [
         Tile {
             title: "Decode throughput".into(),
@@ -1743,20 +2012,36 @@ fn power_tile(
     took_total: f64,
     iters: usize,
     output_total: usize,
+    energy: &EnergyAgg,
 ) -> (String, String, String, String) {
-    if let Some(milliwatts) = view.gpu_power_mw {
-        let watts = f64::from(milliwatts) / 1000.0;
-        let detail = if watts > 0.0 && mean_decode > 0.0 {
-            format!("{:.2} tok/J", mean_decode / watts)
+    let integrated = energy.is_integrated();
+    let watts = energy
+        .watts
+        .or_else(|| view.gpu_power_mw.map(|mw| f64::from(mw) / 1000.0));
+    if let Some(watts) = watts.filter(|value| *value > 0.0) {
+        let (title, detail, caption) = if integrated {
+            let detail = match energy.tok_per_j.filter(|value| *value > 0.0) {
+                Some(eff) => format!("{eff:.2} GPU tok/J (NVML)"),
+                None => String::new(),
+            };
+            let caption = match energy.joules {
+                Some(joules) => format!("{joules:.1} J decode · Took {}", duration(took_total)),
+                None => format!("Took {} · {}", duration(took_total), iter_phrase(iters)),
+            };
+            ("GPU power (NVML)".to_owned(), detail, caption)
         } else {
-            String::new()
+            let detail = if mean_decode > 0.0 {
+                format!("{:.2} GPU tok/J (snapshot)", mean_decode / watts)
+            } else {
+                String::new()
+            };
+            (
+                "GPU power".to_owned(),
+                detail,
+                format!("Took {} · {}", duration(took_total), iter_phrase(iters)),
+            )
         };
-        (
-            "GPU power".into(),
-            format!("{watts:.1} W"),
-            detail,
-            format!("Took {} · {}", duration(took_total), iter_phrase(iters)),
-        )
+        (title, format!("{watts:.1} W"), detail, caption)
     } else {
         let caption = if let Some(hash) = &view.output_hash {
             format!("Hash {}", short_hash(hash))
@@ -2087,11 +2372,12 @@ fn render_context_sweep(sweep: &SweepReport, color: bool) -> String {
     out.push('\n');
     out.push_str(&paint(
         &format!(
-            "{target:>9}  {ctx:>22}{prefill:>12}{decode:>11}{draft:>9}{reused:>9}{ttft:>8}  {status}",
+            "{target:>9}  {ctx:>22}{prefill:>12}{decode:>11}{tokj:>11}{draft:>9}{reused:>9}{ttft:>8}  {status}",
             target = "Target",
             ctx = "ctx start → end",
             prefill = "Prefill/s",
             decode = "Decode/s",
+            tokj = "GPU tok/J",
             draft = "Draft",
             reused = "Reused",
             ttft = "TTFT",
@@ -2104,8 +2390,9 @@ fn render_context_sweep(sweep: &SweepReport, color: bool) -> String {
     for row in &sweep.rows {
         if let Some(reason) = &row.skipped_reason {
             out.push_str(&format!(
-                "{:>9}  {:>22}{:>12}{:>11}{:>9}{:>9}{:>8}  SKIPPED {reason}",
+                "{:>9}  {:>22}{:>12}{:>11}{:>11}{:>9}{:>9}{:>8}  SKIPPED {reason}",
                 group_count(row.target_ctx),
+                "—",
                 "—",
                 "—",
                 "—",
@@ -2119,12 +2406,18 @@ fn render_context_sweep(sweep: &SweepReport, color: bool) -> String {
             } else {
                 "—".to_owned()
             };
+            let tok_per_j = row
+                .gpu_tok_per_j
+                .filter(|value| *value > 0.0)
+                .map(|value| format!("{value:.2}"))
+                .unwrap_or_else(|| "—".to_owned());
             out.push_str(&format!(
-                "{:>9}  {:>22}{:>12}{:>11}{:>9}{:>9}{:>8}  done{}",
+                "{:>9}  {:>22}{:>12}{:>11}{:>11}{:>9}{:>9}{:>8}  done{}",
                 group_count(row.target_ctx),
                 ctx_range(row.ctx_start, row.ctx_end.saturating_sub(row.ctx_start)),
                 rate_cell(row.prefill_tok_s),
                 decode,
+                tok_per_j,
                 if row.accept_rate_pct > 0.0 {
                     format!("{:.1}%", row.accept_rate_pct)
                 } else {
@@ -2198,6 +2491,10 @@ mod tests {
             prefill_tok_s: if cached >= 42 { 0.0 } else { 426.666 },
             accept_rate_pct: accept,
             mean_k,
+            decode_gpu_joules: None,
+            decode_gpu_watts: None,
+            gpu_tok_per_j: None,
+            gpu_energy_method: None,
         }
     }
 
@@ -2275,6 +2572,10 @@ mod tests {
             prefill_tok_s: 1440.0,
             accept_rate_pct: 0.0,
             mean_k: 0.0,
+            decode_gpu_joules: None,
+            decode_gpu_watts: None,
+            gpu_tok_per_j: None,
+            gpu_energy_method: None,
         }];
         let code = vec![IterStat {
             prompt_tokens: 58,
@@ -2286,6 +2587,10 @@ mod tests {
             prefill_tok_s: 644.4,
             accept_rate_pct: 90.1,
             mean_k: 5.24,
+            decode_gpu_joules: None,
+            decode_gpu_watts: None,
+            gpu_tok_per_j: None,
+            gpu_energy_method: None,
         }];
         let prose = vec![IterStat {
             prompt_tokens: 54,
@@ -2297,6 +2602,10 @@ mod tests {
             prefill_tok_s: 613.6,
             accept_rate_pct: 51.0,
             mean_k: 1.94,
+            decode_gpu_joules: None,
+            decode_gpu_watts: None,
+            gpu_tok_per_j: None,
+            gpu_energy_method: None,
         }];
         let mut report = view_from_http_suite(
             &opts,
@@ -2369,6 +2678,9 @@ mod tests {
             decode_tok_s: 146.0,
             accept_rate_pct: 92.1,
             mean_k: 5.2,
+            decode_gpu_joules: Some(64.3),
+            decode_gpu_watts: Some(36.8),
+            gpu_tok_per_j: Some(3.97),
             iters: 3,
             skipped_reason: None,
             samples: Vec::new(),
@@ -2417,11 +2729,19 @@ mod tests {
             prefill_tok_s: 955.5,
             accept_rate_pct: 80.0,
             mean_k: 4.0,
+            decode_gpu_joules: Some(2.55),
+            decode_gpu_watts: Some(14.5),
+            gpu_tok_per_j: Some(100.0),
+            gpu_energy_method: Some("nvml_integrated".into()),
         };
         let json = iter_json(&stat);
         assert_eq!(json["ctx_start"], json!(86));
         assert_eq!(json["ctx_end"], json!(342));
         assert_eq!(json["completion_tokens"], json!(256));
+        assert_eq!(json["decode_gpu_joules"], json!(2.55));
+        assert_eq!(json["decode_gpu_watts"], json!(14.5));
+        assert_eq!(json["gpu_tok_per_j"], json!(100.0));
+        assert_eq!(json["gpu_energy_method"], json!("nvml_integrated"));
     }
 
     #[test]
@@ -2545,6 +2865,10 @@ mod tests {
             server_decode_tok_s: Some(146.0),
             accept_rate_pct: Some(86.3),
             mean_k: Some(4.74),
+            decode_gpu_joules: None,
+            decode_gpu_watts: None,
+            gpu_tok_per_j: None,
+            gpu_energy_method: None,
             first_token_ms: Some(10.0),
             last_token_ms: Some(20.0),
             took_ms: 1000.0,
@@ -2561,6 +2885,10 @@ mod tests {
             server_decode_tok_s: None,
             accept_rate_pct: None,
             mean_k: None,
+            decode_gpu_joules: None,
+            decode_gpu_watts: None,
+            gpu_tok_per_j: None,
+            gpu_energy_method: None,
             first_token_ms: Some(100.0),
             last_token_ms: Some(200.0),
             took_ms: 250.0,
@@ -2578,6 +2906,199 @@ mod tests {
             ..Observation::default()
         });
         assert_eq!(cached.prefill_tok_s, 0.0);
+    }
+
+    /// The 3-workload result table is intentionally wider than 80 columns; the tile that
+    /// carries the energy label must not clip inside its column.
+    fn assert_label_line_fits(text: &str, needle: &str, width: usize) {
+        let line = text
+            .lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"));
+        assert!(
+            line.chars().count() <= width,
+            "energy label line exceeds {width} columns ({}): {line}",
+            line.chars().count()
+        );
+    }
+
+    fn integrated_suite(iterations: usize) -> BenchView {
+        let opts = HttpBench {
+            url: "http://127.0.0.1:8080".into(),
+            api_key: None,
+            model: None,
+            prompt: None,
+            ctx_sizes: Vec::new(),
+            max_ctx: None,
+            tokens: 256,
+            warmup: 0,
+            iters: iterations,
+            reasoning_effort: "off".into(),
+            json: false,
+            json_out: None,
+        };
+        let energy = |joules, watts, eff| IterStat {
+            prompt_tokens: 58,
+            cached_tokens: 0,
+            output_tokens: 256,
+            decode_tok_s: 146.0,
+            ttft_ms: 90.0,
+            took_ms: 1670.0,
+            prefill_tok_s: 644.4,
+            accept_rate_pct: 0.0,
+            mean_k: 0.0,
+            decode_gpu_joules: Some(joules),
+            decode_gpu_watts: Some(watts),
+            gpu_tok_per_j: Some(eff),
+            gpu_energy_method: Some("nvml_integrated".into()),
+        };
+        let prefill = vec![IterStat {
+            prompt_tokens: 2088,
+            cached_tokens: 0,
+            output_tokens: 1,
+            decode_tok_s: 0.0,
+            ttft_ms: 1450.0,
+            took_ms: 1460.0,
+            prefill_tok_s: 1440.0,
+            accept_rate_pct: 0.0,
+            mean_k: 0.0,
+            decode_gpu_joules: None,
+            decode_gpu_watts: None,
+            gpu_tok_per_j: None,
+            gpu_energy_method: None,
+        }];
+        // Code: 255 decoded tokens / 64.3 J ≈ 3.97 tok/J. Prose: 255 / 114 ≈ 2.24 tok/J.
+        // The two workloads deliberately carry different energy so cross-contamination shows.
+        let code: Vec<IterStat> = (0..iterations).map(|_| energy(64.3, 36.8, 3.97)).collect();
+        let prose: Vec<IterStat> = (0..iterations).map(|_| energy(114.0, 36.8, 2.24)).collect();
+        let mut report = view_from_http_suite(
+            &opts,
+            "http://127.0.0.1:8080",
+            "qwen4-live",
+            prefill,
+            code,
+            prose,
+            None,
+            iterations,
+            Provenance::new("qwen4-live".into(), "NVFP4".into(), false, Some(262_144)),
+        );
+        report.memory = Some(MemoryStats {
+            used_bytes: 57 << 30,
+            total_bytes: 121 << 30,
+            available_bytes: 64 << 30,
+        });
+        // A stale, higher 1 Hz snapshot must NOT override the integrated decode watts.
+        report.gpu_power_mw = Some(60_000);
+        report
+    }
+
+    #[test]
+    fn integrated_energy_is_per_workload_and_labelled_nvml_without_clipping() {
+        let report = integrated_suite(2);
+        for width in [80, 92] {
+            let text = plain(&report, width);
+            assert!(text.contains("GPU energy (NVML)"), "{text}");
+            assert!(text.contains("3.97 GPU tok/J (NVML)"), "{text}");
+            assert!(text.contains("36.8 W"), "{text}");
+            assert!(!text.contains("(snapshot)"), "{text}");
+            assert!(!text.contains("60.0 W"), "{text}");
+            assert_label_line_fits(&text, "GPU tok/J (NVML)", width);
+        }
+        let json = &report.json;
+        assert_eq!(json["code_gpu_tok_per_j"], json!(3.97));
+        assert_eq!(json["prose_gpu_tok_per_j"], json!(2.24));
+        assert_eq!(json["gpu_tok_per_j"], json!(3.97));
+        assert_eq!(json["code_decode_gpu_joules"], json!(128.6));
+        assert_eq!(json["prose_decode_gpu_joules"], json!(228.0));
+        assert_eq!(json["code_decode_gpu_watts"], json!(36.8));
+        assert_eq!(json["gpu_power_source"], json!("NVML"));
+        assert_eq!(json["gpu_power_scope"], json!("gpu_only"));
+        assert_eq!(json["gpu_energy_method"], json!("time_integrated"));
+    }
+
+    #[test]
+    fn integrated_usage_fields_are_parsed_and_bad_values_are_rejected() {
+        let usage = json!({
+            "decode_gpu_joules": 64.3,
+            "decode_gpu_watts": 36.8,
+            "gpu_tok_per_j": 3.97,
+            "gpu_energy_method": "nvml_trapezoidal",
+        });
+        let mut observation = Observation::default();
+        apply_usage(&usage, &mut observation);
+        let stat = iter_from_observation(&observation);
+        assert_eq!(stat.decode_gpu_joules, Some(64.3));
+        assert_eq!(stat.decode_gpu_watts, Some(36.8));
+        assert_eq!(stat.gpu_tok_per_j, Some(3.97));
+        assert_eq!(stat.gpu_energy_method.as_deref(), Some("nvml_trapezoidal"));
+
+        let mut bad = Observation::default();
+        apply_usage(
+            &json!({
+                "decode_gpu_joules": -1.0,
+                "decode_gpu_watts": f64::NAN,
+                "gpu_tok_per_j": 0.0,
+            }),
+            &mut bad,
+        );
+        assert!(bad.decode_gpu_joules.is_none());
+        assert!(bad.decode_gpu_watts.is_none());
+        assert!(bad.gpu_tok_per_j.is_none());
+        assert!(!runs_have_integrated(&[iter_from_observation(&bad)]));
+    }
+
+    #[test]
+    fn snapshot_only_suite_is_labelled_snapshot() {
+        let opts = HttpBench {
+            url: "http://127.0.0.1:8080".into(),
+            api_key: None,
+            model: None,
+            prompt: None,
+            ctx_sizes: Vec::new(),
+            max_ctx: None,
+            tokens: 256,
+            warmup: 0,
+            iters: 1,
+            reasoning_effort: "off".into(),
+            json: false,
+            json_out: None,
+        };
+        let run = IterStat {
+            prompt_tokens: 58,
+            cached_tokens: 0,
+            output_tokens: 256,
+            decode_tok_s: 146.0,
+            ttft_ms: 90.0,
+            took_ms: 1670.0,
+            prefill_tok_s: 644.4,
+            accept_rate_pct: 0.0,
+            mean_k: 0.0,
+            decode_gpu_joules: None,
+            decode_gpu_watts: None,
+            gpu_tok_per_j: None,
+            gpu_energy_method: None,
+        };
+        let mut report = view_from_http_suite(
+            &opts,
+            "http://127.0.0.1:8080",
+            "old-server",
+            vec![run.clone()],
+            vec![run.clone()],
+            vec![run],
+            None,
+            1,
+            Provenance::new("old-server".into(), "NVFP4".into(), false, None),
+        );
+        report.memory = Some(MemoryStats {
+            used_bytes: 57 << 30,
+            total_bytes: 121 << 30,
+            available_bytes: 64 << 30,
+        });
+        report.gpu_power_mw = Some(36_800);
+        let text = plain(&report, 80);
+        assert!(text.contains("GPU tok/J (snapshot)"), "{text}");
+        assert!(!text.contains("(NVML)"), "{text}");
+        assert_label_line_fits(&text, "GPU tok/J (snapshot)", 80);
     }
 
     fn strip_ansi(text: &str) -> String {
