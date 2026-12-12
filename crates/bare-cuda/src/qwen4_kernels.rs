@@ -316,9 +316,11 @@ pub struct Qwen4Kernels {
     w13_w4a16: *mut c_void,
     w2_w4a16: *mut c_void,
     w13_w4a4: *mut c_void,
+    w13_stream: *mut c_void,
     pack_w13: *mut c_void,
     w13_prepacked: *mut c_void,
     w2_w4a4: *mut c_void,
+    w2_stream: *mut c_void,
     shared_gate_up: *mut c_void,
     moe_combine: *mut c_void,
     dense_gemv: *mut c_void,
@@ -372,9 +374,11 @@ impl Qwen4Kernels {
             w13_w4a16: get("qwen4_moe_w13_w4a16")?,
             w2_w4a16: get("qwen4_moe_w2_w4a16")?,
             w13_w4a4: get("qwen4_moe_w13_w4a4")?,
+            w13_stream: get("qwen4_moe_w13_stream")?,
             pack_w13: get("qwen4_moe_pack_w13")?,
             w13_prepacked: get("qwen4_moe_w13_prepacked")?,
             w2_w4a4: get("qwen4_moe_w2_w4a4")?,
+            w2_stream: get("qwen4_moe_w2_stream")?,
             shared_gate_up: get("qwen4_shared_gate_up_bf16")?,
             moe_combine: get("qwen4_moe_combine_bf16")?,
             dense_gemv: get("qwen4_dense_gemv")?,
@@ -1474,6 +1478,8 @@ impl Qwen4Kernels {
                             ],
                         )?;
                         (self.w13_prepacked, scratch.y)
+                    } else if m <= 8 {
+                        (self.w13_stream, x)
                     } else {
                         (self.w13_w4a4, x)
                     };
@@ -1501,7 +1507,7 @@ impl Qwen4Kernels {
                     );
                 }
                 self.launch(
-                    self.w2_w4a4,
+                    if m <= 8 { self.w2_stream } else { self.w2_w4a4 },
                     (cdiv(hd, 64), max_active, 1),
                     128,
                     0,

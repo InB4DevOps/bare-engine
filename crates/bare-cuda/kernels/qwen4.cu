@@ -1913,7 +1913,16 @@ extern "C" __global__ void qwen4_moe_pack_w13(const bf16* x, int topk, const int
     }
 }
 
-template<bool prepacked>
+// A verification batch fits in one 8-row expert tile. Stream its packed
+// weights with evict-first priority. Larger batches can reuse the weights
+// across tiles and keep the ordinary read-only loads.
+template<bool streaming>
+__device__ __forceinline__ uint4 expert_weight(const uint8_t* p) {
+    const uint4* v = reinterpret_cast<const uint4*>(p);
+    return streaming ? __ldcs(v) : __ldg(v);
+}
+
+template<bool prepacked, bool streaming = false>
 __device__ __forceinline__ void w13_w4a4_impl(
     const void* __restrict__ input, int topk, const int* __restrict__ expert_start, const int* __restrict__ pair_list,
     const int* __restrict__ active, const int* __restrict__ n_active, MoeW13 w, const float* __restrict__ w2_in,
@@ -1945,8 +1954,8 @@ __device__ __forceinline__ void w13_w4a4_impl(
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int idx = lane + 32 * i, row = idx >> 4, seg = idx & 15;
-            rg[i] = __ldg(reinterpret_cast<const uint4*>(wp + (long long)(jcol + row) * (H / 2) + kc0 * 32 + seg * 16));
-            ru[i] = __ldg(reinterpret_cast<const uint4*>(wp + (long long)(I + jcol + row) * (H / 2) + kc0 * 32 + seg * 16));
+            rg[i] = expert_weight<streaming>(wp + (long long)(jcol + row) * (H / 2) + kc0 * 32 + seg * 16);
+            ru[i] = expert_weight<streaming>(wp + (long long)(I + jcol + row) * (H / 2) + kc0 * 32 + seg * 16);
         }
     };
     const float s_h = w2_in[e];
@@ -2061,6 +2070,12 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w13_w4a4(
     w13_w4a4_impl<false>(x, topk, starts, pairs, active, n_active, w, w2_in, hq, H, I, delta_gu, h_out);
 }
 
+extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w13_stream(
+    const bf16* x, int topk, const int* starts, const int* pairs, const int* active, const int* n_active,
+    MoeW13 w, const float* w2_in, uint8_t* hq, int H, int I, const bf16* delta_gu, bf16* h_out) {
+    w13_w4a4_impl<false, true>(x, topk, starts, pairs, active, n_active, w, w2_in, hq, H, I, delta_gu, h_out);
+}
+
 extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w13_prepacked(
     const uint8_t* x, int topk, const int* starts, const int* pairs, const int* active, const int* n_active,
     MoeW13 w, const float* w2_in, uint8_t* hq, int H, int I, const bf16* delta_gu, bf16* h_out) {
@@ -2071,7 +2086,8 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w13_prepacked(
 // (H / 64, max_active), block 128 (warp w: 16 columns, 2 MMA n-tiles, K = I = 512). The
 // warp's weights and block scales are loaded once into registers before the activations.
 #define W2_AS (256 + 16)
-extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w2_w4a4(
+template<bool streaming>
+__device__ __forceinline__ void w2_w4a4_impl(
     const uint8_t* __restrict__ hq, const int* __restrict__ expert_start, const int* __restrict__ pair_list,
     const int* __restrict__ active, const int* __restrict__ n_active, MoeW2 w, bf16* __restrict__ y, int H, int I) {
     __shared__ __align__(16) uint8_t Aq[W4_ROWS * W2_AS];
@@ -2089,7 +2105,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w2_w4a4(
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int idx = lane + 32 * i, row = idx >> 4, seg = idx & 15;
-        rb[i] = __ldg(reinterpret_cast<const uint4*>(wp + (long long)(n0 + row) * (I / 2) + seg * 16));
+        rb[i] = expert_weight<streaming>(wp + (long long)(n0 + row) * (I / 2) + seg * 16);
     }
     uint4 sbv[2][2];
 #pragma unroll
@@ -2146,6 +2162,18 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w2_w4a4(
                 if (rr < nr) y[(long long)prow[rr] * H + col] = f2bf(c[nt][q] * f);
             }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w2_w4a4(
+    const uint8_t* __restrict__ hq, const int* __restrict__ expert_start, const int* __restrict__ pair_list,
+    const int* __restrict__ active, const int* __restrict__ n_active, MoeW2 w, bf16* __restrict__ y, int H, int I) {
+    w2_w4a4_impl<false>(hq, expert_start, pair_list, active, n_active, w, y, H, I);
+}
+
+extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w2_stream(
+    const uint8_t* __restrict__ hq, const int* __restrict__ expert_start, const int* __restrict__ pair_list,
+    const int* __restrict__ active, const int* __restrict__ n_active, MoeW2 w, bf16* __restrict__ y, int H, int I) {
+    w2_w4a4_impl<true>(hq, expert_start, pair_list, active, n_active, w, y, H, I);
 }
 
 // =======================================================================================

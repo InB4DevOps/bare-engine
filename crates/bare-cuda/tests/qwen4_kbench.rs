@@ -1908,19 +1908,31 @@ fn qwen4_w13_full_prefill_tile_matches_split_batches_bitexact() {
             &g.s, MoeMode::W4A4, p(&x) + (start * HIDDEN * 2) as u64, &experts,
             &b.routing, &b.scratch, rows, TOPK, 1, delta, h_out.as_ref().map_or(0, p),
         ).unwrap();
-        let mut outputs = vec![g.dl(b.scratch.h, nbytes)];
+        g.k.moe_stage(
+            &g.s, MoeMode::W4A4, p(&x) + (start * HIDDEN * 2) as u64, &experts,
+            &b.routing, &b.scratch, rows, TOPK, 2,
+        ).unwrap();
+        let mut outputs = vec![
+            ("packed W2 input", INTER, g.dl(b.scratch.h, nbytes)),
+            ("BF16 W2 output", HIDDEN, g.dl(b.scratch.y, rows * TOPK * HIDDEN * 2)),
+        ];
         if let Some(h) = h_out {
-            outputs.push(g.dl(p(&h), nbytes));
+            outputs.push(("BF16 h", INTER, g.dl(p(&h), nbytes)));
         }
         outputs
     };
 
     for (lora, save_h) in [(false, false), (false, true), (true, true)] {
         let full = run(0, ROWS, lora, save_h);
-        for start in [0, ROWS / 2] {
-            let half = run(start, ROWS / 2, lora, save_h);
-            for ((whole, part), label) in full.iter().zip(&half).zip(["packed W2 input", "BF16 h"]) {
-                let offset = start * TOPK * INTER * 2;
+        // Compare both halves and every verification width, including the
+        // first batch above the small-batch dispatch boundary.
+        let splits = [(0, ROWS / 2), (ROWS / 2, ROWS / 2)]
+            .into_iter()
+            .chain((1..=9).map(|rows| (ROWS - rows, rows)));
+        for (start, rows) in splits {
+            let batch = run(start, rows, lora, save_h);
+            for ((label, width, whole), (_, _, part)) in full.iter().zip(&batch) {
+                let offset = start * TOPK * width * 2;
                 let actual = &whole[offset..offset + part.len()];
                 if let Some(byte) = actual.iter().zip(part).position(|(a, b)| a != b) {
                     panic!("{label}, LoRA={lora}, byte {}: {} != {}", offset + byte, actual[byte], part[byte]);
