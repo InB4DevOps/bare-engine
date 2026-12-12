@@ -1886,7 +1886,6 @@ __device__ __forceinline__ void quant_group16(const bf16* src, float s, uint8_t*
 }
 
 #define W4_ROWS 8  // activation rows per MMA pass (MMA rows 8..15 are zero)
-#define W4_BS (256 + 16)  // staged weight row: 8 K-chunks of 32 B + pad
 // h = W4A4 gate / up GEMM + silu-mul (optional pre-SiLU LoRA delta_gu [pairs, 2 I]; optional
 // BF16 copy h_out [pairs, I] for the routed-expert LoRA down), emitted already quantized for the down projection:
 // hq row p (stride 2 I bytes) = e2m1 packed [I / 2] then ue4m3 group scales [I / 16]
@@ -1930,7 +1929,13 @@ __device__ __forceinline__ void w13_w4a4_impl(
     __shared__ __align__(16) uint8_t Aq[2][W4_ROWS * W13_AS];
     __shared__ __align__(16) bf16 Hs[W4_ROWS][32 + 8];
     __shared__ __align__(16) uint8_t As[2][W4_ROWS * 128];
-    __shared__ __align__(16) uint8_t Bs[4][2][8 * W4_BS];
+    // Four K-chunks per stage keep the block below 32 KiB of shared memory,
+    // allowing three resident blocks per GB10 SM instead of two.
+    constexpr int CHUNKS = 4;  // one uint4 of scales per weight row
+    constexpr int W13_BS = CHUNKS * 32 + 16;  // 128 weight bytes per row + padding
+    constexpr int SEGMENTS = CHUNKS * 32 / 16;  // uint4 loads per row
+    constexpr int LOADS = 8 * SEGMENTS / 32;    // per lane, across eight rows
+    __shared__ __align__(16) uint8_t Bs[4][2][8 * W13_BS];
     __shared__ int prow[W4_ROWS];
     if ((int)blockIdx.y >= *n_active || H != 2048) return;
     const int e = active[blockIdx.y];
@@ -1944,16 +1949,16 @@ __device__ __forceinline__ void w13_w4a4_impl(
     const int jcol = blockIdx.x * 32 + wid * 8;  // first gate column of this warp
     const uint8_t* sgp = ws + (long long)(jcol + gid) * (H / 16);
     const uint8_t* sup = ws + (long long)(I + jcol + gid) * (H / 16);
-    // weights: each batch of 8 K-chunks is a contiguous 256 B per weight row; the warp
+    // weights: each batch of 4 K-chunks is a contiguous 128 B per weight row; the warp
     // loads its 8 gate + 8 up rows with coalesced 16 B loads (prefetched one batch ahead
     // in registers) into a per-warp staging tile, then reads MMA fragments from it.
     uint8_t* sg_t = Bs[wid][0];
     uint8_t* su_t = Bs[wid][1];
-    uint4 rg[4], ru[4];
+    uint4 rg[LOADS], ru[LOADS];
     auto fetch = [&](int kc0) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int idx = lane + 32 * i, row = idx >> 4, seg = idx & 15;
+        for (int i = 0; i < LOADS; ++i) {
+            const int idx = lane + 32 * i, row = idx / SEGMENTS, seg = idx % SEGMENTS;
             rg[i] = expert_weight<streaming>(wp + (long long)(jcol + row) * (H / 2) + kc0 * 32 + seg * 16);
             ru[i] = expert_weight<streaming>(wp + (long long)(I + jcol + row) * (H / 2) + kc0 * 32 + seg * 16);
         }
@@ -2000,24 +2005,23 @@ __device__ __forceinline__ void w13_w4a4_impl(
         }
         __syncthreads();
         float cg[4] = {0, 0, 0, 0}, cu[4] = {0, 0, 0, 0};
-        for (int kc0 = 0; kc0 < H / 64; kc0 += 8) {
+        for (int kc0 = 0; kc0 < H / 64; kc0 += CHUNKS) {
             __syncwarp();
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int idx = lane + 32 * i, row = idx >> 4, seg = idx & 15;
-                *reinterpret_cast<uint4*>(sg_t + row * W4_BS + seg * 16) = rg[i];
-                *reinterpret_cast<uint4*>(su_t + row * W4_BS + seg * 16) = ru[i];
+            for (int i = 0; i < LOADS; ++i) {
+                const int idx = lane + 32 * i, row = idx / SEGMENTS, seg = idx % SEGMENTS;
+                *reinterpret_cast<uint4*>(sg_t + row * W13_BS + seg * 16) = rg[i];
+                *reinterpret_cast<uint4*>(su_t + row * W13_BS + seg * 16) = ru[i];
             }
             __syncwarp();
-            if (kc0 + 8 < H / 64) fetch(kc0 + 8);
-            uint32_t sbg[8], sbu[8];
+            if (kc0 + CHUNKS < H / 64) fetch(kc0 + CHUNKS);
+            // Each stage consumes exactly one aligned vector of scales per weight row.
+            const uint4 sg = __ldg(reinterpret_cast<const uint4*>(sgp + kc0 * 4));
+            const uint4 su = __ldg(reinterpret_cast<const uint4*>(sup + kc0 * 4));
+            const uint32_t sbg[CHUNKS] = {sg.x, sg.y, sg.z, sg.w};
+            const uint32_t sbu[CHUNKS] = {su.x, su.y, su.z, su.w};
 #pragma unroll
-            for (int b = 0; b < 8; ++b) {
-                sbg[b] = __ldg(reinterpret_cast<const uint32_t*>(sgp + (kc0 + b) * 4));
-                sbu[b] = __ldg(reinterpret_cast<const uint32_t*>(sup + (kc0 + b) * 4));
-            }
-#pragma unroll
-            for (int b = 0; b < 8; ++b) {
+            for (int b = 0; b < CHUNKS; ++b) {
                 const int kc = kc0 + b, kb = kc * 32 + tq * 4, lb = b * 32 + tq * 4;
                 const uint32_t ag[4] = {*reinterpret_cast<const uint32_t*>(Aq[0] + gid * W13_AS + kb), 0u,
                                         *reinterpret_cast<const uint32_t*>(Aq[0] + gid * W13_AS + kb + 16), 0u};
@@ -2025,10 +2029,10 @@ __device__ __forceinline__ void w13_w4a4_impl(
                                         *reinterpret_cast<const uint32_t*>(Aq[1] + gid * W13_AS + kb + 16), 0u};
                 const uint32_t sag = (tq & 1) ? 0u : *reinterpret_cast<const uint32_t*>(As[0] + gid * 128 + kc * 4);
                 const uint32_t sau = (tq & 1) ? 0u : *reinterpret_cast<const uint32_t*>(As[1] + gid * 128 + kc * 4);
-                const uint32_t g0 = *reinterpret_cast<const uint32_t*>(sg_t + gid * W4_BS + lb);
-                const uint32_t g1 = *reinterpret_cast<const uint32_t*>(sg_t + gid * W4_BS + lb + 16);
-                const uint32_t u0 = *reinterpret_cast<const uint32_t*>(su_t + gid * W4_BS + lb);
-                const uint32_t u1 = *reinterpret_cast<const uint32_t*>(su_t + gid * W4_BS + lb + 16);
+                const uint32_t g0 = *reinterpret_cast<const uint32_t*>(sg_t + gid * W13_BS + lb);
+                const uint32_t g1 = *reinterpret_cast<const uint32_t*>(sg_t + gid * W13_BS + lb + 16);
+                const uint32_t u0 = *reinterpret_cast<const uint32_t*>(su_t + gid * W13_BS + lb);
+                const uint32_t u1 = *reinterpret_cast<const uint32_t*>(su_t + gid * W13_BS + lb + 16);
                 mma_nvfp4(cg, ag, g0, g1, sag, sbg[b]);
                 mma_nvfp4(cu, au, u0, u1, sau, sbu[b]);
             }
@@ -2092,6 +2096,7 @@ __device__ __forceinline__ void w2_w4a4_impl(
     const int* __restrict__ active, const int* __restrict__ n_active, MoeW2 w, bf16* __restrict__ y, int H, int I) {
     __shared__ __align__(16) uint8_t Aq[W4_ROWS * W2_AS];
     __shared__ __align__(16) uint8_t As[W4_ROWS * 32];
+    constexpr int W4_BS = 256 + 16;  // staged weight row: 8 K-chunks of 32 B + pad
     __shared__ __align__(16) uint8_t Bs[4][16 * W4_BS];
     __shared__ int prow[W4_ROWS];
     if ((int)blockIdx.y >= *n_active || I != 512) return;
