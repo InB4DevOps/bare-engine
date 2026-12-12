@@ -13,12 +13,12 @@
 Zero Python. Zero PyTorch. Zero cuBLAS/cuDNN. Zero Docker. One ~12 MB native binary with custom `sm_121a` Tensor-Core prefill, CUDA-graphed `DFlash2` / `DSpark` speculative decoding with lossless 64K/128K draft shortlists, native Multi-LoRA hot-swapping on frozen 4-bit `NVFP4`/`MXFP8` checkpoints (dense trunk + full routed MoE experts), a shared 262K paged KV pool, zero-copy `O_DIRECT` NVMe SSD prefix caching, and native OpenAI + Anthropic (`/v1/messages`) HTTP/SSE serving.
 
 <p align="center">
-  <img src="benchmarks/bare-qwen4-decode-benchmark.png" alt="BARE v0.6 Qwen4-35B-A3B Decode Benchmark" width="49%">
-  <img src="benchmarks/bare-decode-benchmark.png" alt="BARE v0.6 Inkling-2-Mini Decode Benchmark" width="49%">
+  <img src="benchmarks/bare-qwen4-decode-benchmark.png" alt="BARE v0.7 Qwen4-35B-A3B Decode Benchmark" width="49%">
+  <img src="benchmarks/bare-decode-benchmark.png" alt="BARE v0.7 Inkling-2-Mini Decode Benchmark" width="49%">
 </p>
 <p align="center">
-  <img src="benchmarks/bare-qwen4-prefill-benchmark.png" alt="BARE v0.6 Qwen4-35B-A3B Prefill Benchmark" width="49%">
-  <img src="benchmarks/bare-prefill-benchmark.png" alt="BARE v0.6 Inkling-2-Mini Prefill Benchmark" width="49%">
+  <img src="benchmarks/bare-qwen4-prefill-benchmark.png" alt="BARE v0.7 Qwen4-35B-A3B Prefill Benchmark" width="49%">
+  <img src="benchmarks/bare-prefill-benchmark.png" alt="BARE v0.7 Inkling-2-Mini Prefill Benchmark" width="49%">
 </p>
 
 ---
@@ -214,7 +214,7 @@ cargo build --release --locked
 
 Kernels are compiled only for `sm_121a` (CUDA 12.9+, 13.0 recommended; 12.8 has no `sm_121`); the build fails loudly on toolkits without it. On a machine without the NVIDIA driver (CI), set `BARE_CUDA_STUBS=1` to link against the toolkit's `libcuda.so` stub. See [CONTRIBUTING.md](CONTRIBUTING.md) for adding recipes ([template](recipes/TEMPLATE.md)) or new architectures.
 
-Benchmark harness and historical progression (`v0.1` → `v0.6`): [benchmarks/README.md](benchmarks/README.md) and [benchmarks/v0.1-dgx-spark.md](benchmarks/v0.1-dgx-spark.md).
+Benchmark harness and historical progression (`v0.1` → `v0.7`): [benchmarks/README.md](benchmarks/README.md) and [benchmarks/v0.1-dgx-spark.md](benchmarks/v0.1-dgx-spark.md).
 
 ## License
 BARE is licensed under Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and [SECURITY.md](SECURITY.md). Model weights have their own licenses.
