@@ -1,8 +1,12 @@
-//! Interactive HTTP and direct-engine chat.
+//! Interactive HTTP and direct-engine chat, styled in the BARE terminal housestyle.
 
+use std::borrow::Cow;
 use std::env;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{Ipv6Addr, TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bare_model::{parse_reasoning_effort_str, ModelKind};
@@ -14,6 +18,13 @@ use crate::{
 };
 
 pub(crate) const DEFAULT_URL: &str = "http://127.0.0.1:8080";
+const BLUE: &str = "38;2;100;207;235";
+const MUTED: &str = "90";
+const BOLD: &str = "1";
+const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPINNER_TICK: Duration = Duration::from_millis(75);
+const DEFAULT_WIDTH: usize = 76;
+
 const HELP: &str = "\
 USAGE
     bare chat [--url <http://host:port[/v1]>] [--api-key <key>] [--model <id>] [chat options]
@@ -21,7 +32,7 @@ USAGE
 
 Chat options
     --system <text>  --reasoning-effort <level>  --temperature <float>
-    --top-p <float>  --max-tokens <N>  --no-stats  --no-color
+    --top-p <float>  --max-tokens <N>  --show-thinking  --no-stats  --no-color
 
 Standalone engine options
     --spec  --drafter <dflash2|dspark|path>  --draft-steps <auto|1..=7>
@@ -39,6 +50,7 @@ struct Settings {
     top_p: f32,
     max_tokens: usize,
     stats: bool,
+    show_thinking: bool,
     /// Model / LoRA adapter selected with `/model` (also sent as `requested_model`).
     model: Option<String>,
 }
@@ -52,6 +64,7 @@ impl Default for Settings {
             top_p: 1.0,
             max_tokens: 2048,
             stats: true,
+            show_thinking: false,
             model: None,
         }
     }
@@ -93,6 +106,7 @@ impl Options {
                 "--max-tokens" => {
                     options.settings.max_tokens = max_tokens(&parse_str_flag(args, &mut i, flag)?)?
                 }
+                "--show-thinking" => options.settings.show_thinking = true,
                 "--no-stats" => options.settings.stats = false,
                 "--no-color" => options.no_color = true,
                 "-h" | "--help" => {
@@ -216,19 +230,34 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         }
     };
     let stdin = io::stdin();
-    let stdout = io::stdout();
+    let mut stdout = io::stdout();
+    let interactive = stdin.is_terminal() && stdout.is_terminal();
+    let color = stdout.is_terminal() && !options.no_color && env::var_os("NO_COLOR").is_none();
     let display = Display {
-        prompt: stdin.is_terminal() && stdout.is_terminal(),
-        color: stdout.is_terminal() && !options.no_color && env::var_os("NO_COLOR").is_none(),
+        prompt: interactive,
+        color,
+        animate: interactive && color,
+        width: chat_width(stdout.is_terminal()),
     };
     repl(
         mode,
         options.settings,
         &mut stdin.lock(),
-        &mut stdout.lock(),
+        &mut stdout,
         display,
     )
     .map_err(|e| e.to_string())
+}
+
+fn chat_width(is_tty: bool) -> usize {
+    if is_tty {
+        crossterm::terminal::size()
+            .map(|(w, _)| usize::from(w))
+            .unwrap_or(DEFAULT_WIDTH)
+            .clamp(48, 88)
+    } else {
+        DEFAULT_WIDTH
+    }
 }
 
 enum Transport {
@@ -240,22 +269,52 @@ enum Transport {
 }
 
 impl Transport {
-    fn banner(&self) -> String {
+    fn base_model_id(&self) -> &str {
         match self {
-            Self::Http(http) => format!(
-                "Connected to {} · model: {}",
-                http.connection.endpoint.url(),
-                http.model
-            ),
-            Self::Direct { backend, .. } => format!("Loaded {} · standalone", backend.model_id()),
+            Self::Http(http) => &http.base_model,
+            Self::Direct { backend, .. } => backend.model_id(),
+        }
+    }
+
+    fn active_model_label(&self, selected: Option<&str>) -> String {
+        let base = short_model_name(self.base_model_id());
+        match selected {
+            Some(sel) if !sel.is_empty() && sel != "base" && short_model_name(sel) != base => {
+                format!("{base} · {}", short_model_name(sel))
+            }
+            _ => base,
+        }
+    }
+
+    fn status_badge(&self) -> &'static str {
+        match self {
+            Self::Http(_) => "● CONNECTED",
+            Self::Direct { .. } => "● STANDALONE",
+        }
+    }
+
+    fn origin_label(&self) -> String {
+        match self {
+            Self::Http(http) => http.connection.endpoint.url(),
+            Self::Direct { .. } => "standalone".to_owned(),
+        }
+    }
+
+    fn available_models(&self) -> &[String] {
+        match self {
+            Self::Http(http) => &http.available_models,
+            Self::Direct { .. } => &[],
         }
     }
 
     fn set_model(&mut self, model: Option<&str>) {
         if let Some(id) = model {
-            match self {
-                Self::Http(http) => http.model = id.to_owned(),
-                Self::Direct { .. } => {}
+            if let Self::Http(http) = self {
+                if id == "base" {
+                    http.model = http.base_model.clone();
+                } else {
+                    http.model = id.to_owned();
+                }
             }
         }
     }
@@ -308,28 +367,268 @@ impl Transport {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Display {
     prompt: bool,
     color: bool,
+    animate: bool,
+    width: usize,
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Self {
+            prompt: false,
+            color: false,
+            animate: false,
+            width: DEFAULT_WIDTH,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LastThought {
+    text: String,
+    secs: f64,
+    tokens: usize,
+}
+
+fn short_model_name(raw: &str) -> String {
+    let cleaned = display_text(raw);
+    let trimmed = cleaned.trim_end_matches('/');
+    Path::new(trimmed)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| trimmed.to_owned())
+}
+
+fn effort_label(effort: f32) -> Cow<'static, str> {
+    if effort <= 0.0 {
+        Cow::Borrowed("off")
+    } else if (effort - 0.1).abs() < 1e-3 {
+        Cow::Borrowed("minimal")
+    } else if (effort - 0.2).abs() < 1e-3 {
+        Cow::Borrowed("low")
+    } else if (effort - 0.7).abs() < 1e-3 {
+        Cow::Borrowed("medium")
+    } else if (effort - 0.9).abs() < 1e-3 {
+        Cow::Borrowed("high")
+    } else if (effort - 0.99).abs() < 1e-3 {
+        Cow::Borrowed("max")
+    } else {
+        Cow::Owned(format!("{effort:.2}"))
+    }
 }
 
 // Model output can include terminal control characters. Keep the original
 // text in chat history while removing controls from the display.
-fn display_text(text: &str) -> std::borrow::Cow<'_, str> {
+fn display_text(text: &str) -> Cow<'_, str> {
     let unsafe_control = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
     if text.chars().any(unsafe_control) {
-        return std::borrow::Cow::Owned(text.chars().filter(|&c| !unsafe_control(c)).collect());
+        return Cow::Owned(text.chars().filter(|&c| !unsafe_control(c)).collect());
     }
-    std::borrow::Cow::Borrowed(text)
+    Cow::Borrowed(text)
+}
+
+fn paint(text: &str, code: &str, color: bool) -> String {
+    if !color || code.is_empty() || text.is_empty() {
+        text.to_owned()
+    } else {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    }
 }
 
 fn dim(out: &mut impl Write, color: bool, text: &str) -> io::Result<()> {
     if color {
-        write!(out, "\x1b[90m{text}\x1b[0m")
+        write!(out, "\x1b[{MUTED}m{text}\x1b[0m")
     } else {
         write!(out, "{text}")
     }
+}
+
+fn split_line(
+    width: usize,
+    left: &str,
+    right: &str,
+    left_code: &str,
+    right_code: &str,
+    color: bool,
+) -> String {
+    let left_len = left.chars().count();
+    let max_right = width.saturating_sub(left_len + 2);
+    let right_clipped = clip_str(right, max_right);
+    let right_len = right_clipped.chars().count();
+    let gap = width.saturating_sub(left_len + right_len).max(1);
+    format!(
+        "{}{}{}\n",
+        paint(left, left_code, color),
+        " ".repeat(gap),
+        paint(&right_clipped, right_code, color),
+    )
+}
+
+fn clip_str(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn pad_str(text: &str, width: usize) -> String {
+    let clipped = clip_str(text, width);
+    let pad = width.saturating_sub(clipped.chars().count());
+    format!("{clipped}{}", " ".repeat(pad))
+}
+
+fn box_lines(title: &str, rows: &[String], width: usize, row_count: usize, color: bool) -> Vec<String> {
+    let inner = width.saturating_sub(2).max(12);
+    let head = format!("─ {title} ");
+    let fill = inner.saturating_sub(head.chars().count());
+    let mut lines = Vec::with_capacity(row_count + 2);
+    lines.push(format!(
+        "{}{}{}{}",
+        paint("┌", MUTED, color),
+        paint(&head, BOLD, color),
+        paint(&"─".repeat(fill), MUTED, color),
+        paint("┐", MUTED, color),
+    ));
+    for idx in 0..row_count {
+        let row = rows.get(idx).map(String::as_str).unwrap_or("");
+        let padded = pad_str(row, inner.saturating_sub(2));
+        lines.push(format!(
+            "{} {padded} {}",
+            paint("│", MUTED, color),
+            paint("│", MUTED, color),
+        ));
+    }
+    lines.push(paint(&format!("└{}┘", "─".repeat(inner)), MUTED, color));
+    lines
+}
+
+fn render_box(title: &str, rows: &[String], width: usize, color: bool) -> String {
+    let box_w = width.saturating_sub(1).max(20);
+    let mut out = String::new();
+    for line in box_lines(title, rows, box_w, rows.len(), color) {
+        out.push(' ');
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+fn render_dual_boxes(
+    left_title: &str,
+    left_rows: &[String],
+    right_title: &str,
+    right_rows: &[String],
+    width: usize,
+    color: bool,
+) -> String {
+    let usable = width.saturating_sub(1);
+    if usable < 70 {
+        let mut out = render_box(left_title, left_rows, width, color);
+        out.push_str(&render_box(right_title, right_rows, width, color));
+        return out;
+    }
+    let left_w = (usable - 1) / 2;
+    let right_w = usable - 1 - left_w;
+    let count = left_rows.len().max(right_rows.len());
+    let left = box_lines(left_title, left_rows, left_w, count, color);
+    let right = box_lines(right_title, right_rows, right_w, count, color);
+    let mut out = String::new();
+    for (l, r) in left.iter().zip(right.iter()) {
+        out.push_str(&format!(" {l} {r}\n"));
+    }
+    out
+}
+
+fn render_banner(transport: &Transport, settings: &Settings, display: Display) -> String {
+    let width = display.width.max(48);
+    let model = transport.active_model_label(settings.model.as_deref());
+    let summary = format!(
+        "{} · effort {} · temp {} · max {}",
+        transport.origin_label(),
+        effort_label(settings.effort),
+        settings.temperature,
+        settings.max_tokens,
+    );
+    let mut out = String::new();
+    out.push_str(&split_line(
+        width,
+        " BARE / CHAT",
+        &model,
+        &format!("1;{BLUE}"),
+        BOLD,
+        display.color,
+    ));
+    out.push_str(&split_line(
+        width,
+        &format!(" {}", transport.status_badge()),
+        &summary,
+        BLUE,
+        MUTED,
+        display.color,
+    ));
+    out.push_str(&format!(
+        " {}\n",
+        paint(&"─".repeat(width.saturating_sub(1)), MUTED, display.color)
+    ));
+    out.push_str(&format!(
+        " {}\n",
+        paint(
+            "Type a message · \\ for multiline · /help for commands · /model switches LoRA",
+            MUTED,
+            display.color,
+        )
+    ));
+    out
+}
+
+fn render_thought_block(
+    out: &mut impl Write,
+    thought: &LastThought,
+    color: bool,
+) -> io::Result<()> {
+    let cleaned = display_text(&thought.text);
+    let head = format!(
+        "┌─ thinking · {:.1}s · {} tok",
+        thought.secs, thought.tokens
+    );
+    writeln!(out, " {}", paint(&head, MUTED, color))?;
+    for line in cleaned.trim_end_matches('\n').split('\n') {
+        writeln!(
+            out,
+            " {} {}",
+            paint("│", MUTED, color),
+            paint(line, MUTED, color)
+        )?;
+    }
+    writeln!(out, " {}", paint("└─", MUTED, color))
+}
+
+fn render_collapsed_thought(
+    out: &mut impl Write,
+    secs: f64,
+    tokens: usize,
+    color: bool,
+) -> io::Result<()> {
+    let arrow = paint("▸", BLUE, color);
+    let body = paint(
+        &format!("thought for {secs:.1}s · {tokens} tok  (/think to expand)"),
+        MUTED,
+        color,
+    );
+    writeln!(out, " {arrow} {body}")
 }
 
 fn reset_history(history: &mut Vec<Value>, settings: &Settings) {
@@ -339,31 +638,103 @@ fn reset_history(history: &mut Vec<Value>, settings: &Settings) {
     }
 }
 
+fn status_notice(out: &mut impl Write, color: bool, text: &str) -> io::Result<()> {
+    writeln!(
+        out,
+        " {} {}",
+        paint("●", BLUE, color),
+        paint(text, MUTED, color)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn command(
     text: &str,
     settings: &mut Settings,
     history: &mut Vec<Value>,
+    last_thought: Option<&LastThought>,
+    base_model: &str,
+    available_models: &[String],
+    display: Display,
     out: &mut impl Write,
 ) -> io::Result<bool> {
     let (name, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let arg = arg.trim();
     match name {
         "/exit" | "/quit" => return Ok(false),
-        "/help" => writeln!(
-            out,
-            "\
-/help  /effort [level]  /temp <float>  /max-tokens <N>
-/system <text|clear>  /clear (/reset)  /stats  /exit (/quit)
-/model [id]  (switch active model or LoRA adapter)
-Effort {} · temperature {} · top-p {} · max tokens {} · stats {} · system {} · model {}",
-            settings.effort,
-            settings.temperature,
-            settings.top_p,
-            settings.max_tokens,
-            if settings.stats { "on" } else { "off" },
-            settings.system.as_deref().unwrap_or("(unset)"),
-            settings.model.as_deref().unwrap_or("(base)"),
-        )?,
+        "/help" => {
+            let commands = vec![
+                "/model [id]    switch model/LoRA".to_owned(),
+                "/think [mode]  expand or toggle".to_owned(),
+                "/effort [lvl]  off|low|med|high".to_owned(),
+                "/temp <n>      sampling temp".to_owned(),
+                "/max-tokens    max output tokens".to_owned(),
+                "/system <txt>  set/clear system".to_owned(),
+                "/clear /stats  reset or toggle".to_owned(),
+                "/exit (/quit)  leave bare chat".to_owned(),
+            ];
+            let active_model = match settings.model.as_deref() {
+                Some(sel) if !sel.is_empty() && sel != "base" => {
+                    format!("{} ({})", short_model_name(base_model), short_model_name(sel))
+                }
+                _ => format!("{} (base)", short_model_name(base_model)),
+            };
+            let thinking_mode = if settings.show_thinking {
+                "expanded"
+            } else {
+                "collapsed"
+            };
+            let session = vec![
+                format!("Model       {active_model}"),
+                format!(
+                    "Effort      {} ({})",
+                    effort_label(settings.effort),
+                    settings.effort
+                ),
+                format!(
+                    "Temp / TopP {} / {}",
+                    settings.temperature, settings.top_p
+                ),
+                format!("Max tokens  {}", settings.max_tokens),
+                format!("Thinking    {thinking_mode}"),
+                format!(
+                    "Telemetry   {}",
+                    if settings.stats { "on" } else { "off" }
+                ),
+                format!(
+                    "System      {}",
+                    settings.system.as_deref().unwrap_or("(unset)")
+                ),
+            ];
+            let w = display.width.max(48);
+            write!(
+                out,
+                "{}",
+                render_dual_boxes("Commands", &commands, "Session", &session, w, display.color)
+            )?;
+        }
+        "/think" => match arg {
+            "" => {
+                if let Some(thought) = last_thought {
+                    render_thought_block(out, thought, display.color)?;
+                } else {
+                    status_notice(
+                        out,
+                        display.color,
+                        "No reasoning in the last turn (set /effort low|medium|high, or /think always).",
+                    )?;
+                }
+            }
+            "always" | "on" | "show" | "open" | "expand" => {
+                settings.show_thinking = true;
+                status_notice(out, display.color, "Thinking display expanded")?;
+            }
+            "collapse" | "collapsed" | "off" | "hide" => {
+                settings.show_thinking = false;
+                status_notice(out, display.color, "Thinking display collapsed")?;
+            }
+            _ => writeln!(out, "Usage /think [always|collapse]")?,
+        },
         "/effort" => match if arg.is_empty() {
             Ok(settings.effort)
         } else {
@@ -371,52 +742,90 @@ Effort {} · temperature {} · top-p {} · max tokens {} · stats {} · system {
         } {
             Ok(effort) => {
                 settings.effort = effort;
-                writeln!(out, "Reasoning effort {effort}")?;
+                status_notice(
+                    out,
+                    display.color,
+                    &format!("Reasoning effort {} ({effort})", effort_label(effort)),
+                )?;
             }
             Err(e) => writeln!(out, "{e}")?,
         },
         "/temp" => match temperature(arg) {
             Ok(n) => {
                 settings.temperature = n;
-                writeln!(out, "Temperature {n}")?;
+                status_notice(out, display.color, &format!("Temperature {n}"))?;
             }
             Err(e) => writeln!(out, "{e}")?,
         },
         "/max-tokens" => match max_tokens(arg) {
             Ok(n) => {
                 settings.max_tokens = n;
-                writeln!(out, "Max tokens {n}")?;
+                status_notice(out, display.color, &format!("Max tokens {n}"))?;
             }
             Err(e) => writeln!(out, "{e}")?,
         },
         "/system" if !arg.is_empty() => {
             settings.system = (arg != "clear").then(|| arg.to_owned());
             reset_history(history, settings);
-            writeln!(
+            status_notice(
                 out,
-                "System prompt {}. Conversation cleared.",
-                if settings.system.is_some() {
-                    "set"
-                } else {
-                    "cleared"
-                }
+                display.color,
+                &format!(
+                    "System prompt {}. Conversation cleared.",
+                    if settings.system.is_some() {
+                        "set"
+                    } else {
+                        "cleared"
+                    }
+                ),
             )?;
         }
         "/system" => writeln!(out, "Usage /system <text|clear>")?,
         "/clear" | "/reset" => {
             reset_history(history, settings);
-            writeln!(out, "Conversation cleared.")?;
+            status_notice(out, display.color, "Conversation cleared.")?;
         }
         "/stats" => {
             settings.stats = !settings.stats;
-            writeln!(out, "Stats {}", if settings.stats { "on" } else { "off" })?;
+            status_notice(
+                out,
+                display.color,
+                &format!("Stats {}", if settings.stats { "on" } else { "off" }),
+            )?;
         }
         "/model" => {
             if arg.is_empty() {
-                writeln!(out, "Active model {}", settings.model.as_deref().unwrap_or("(base)"))?;
+                let active_raw = settings.model.as_deref().unwrap_or("(base)");
+                if available_models.is_empty() {
+                    status_notice(out, display.color, &format!("Active model {active_raw}"))?;
+                } else {
+                    let active_effective = match settings.model.as_deref() {
+                        Some(m) if m != "base" => m,
+                        _ => base_model,
+                    };
+                    let rows: Vec<String> = available_models
+                        .iter()
+                        .map(|id| {
+                            let is_active = id == active_effective;
+                            let mark = if is_active { "●" } else { "○" };
+                            let role = if id == base_model { "base" } else { "LoRA" };
+                            format!("{mark} {:<32} {role}", short_model_name(id))
+                        })
+                        .collect();
+                    write!(
+                        out,
+                        "{}",
+                        render_box(
+                            &format!("Models & LoRA adapters (Active model {active_raw})"),
+                            &rows,
+                            display.width.max(48),
+                            display.color,
+                        )
+                    )?;
+                }
             } else {
                 settings.model = Some(arg.to_owned());
-                writeln!(out, "Switched to model {arg}")?;
+                status_notice(out, display.color, &format!("Switched to model {arg}"))?;
             }
         }
         _ => writeln!(out, "Unknown command {name}. Enter /help for commands.")?,
@@ -428,14 +837,18 @@ Effort {} · temperature {} · top-p {} · max tokens {} · stats {} · system {
 fn read_prompt(
     input: &mut impl BufRead,
     out: &mut impl Write,
-    prompt: bool,
+    display: Display,
     on_prompt_visible: &mut dyn FnMut(),
 ) -> io::Result<Option<String>> {
     let mut text = String::new();
     let mut line = String::new();
     loop {
-        if prompt {
-            write!(out, "{}", if text.is_empty() { "You> " } else { "...> " })?;
+        if display.prompt {
+            if text.is_empty() {
+                write!(out, "\n {} ", paint("❯", &format!("1;{BLUE}"), display.color))?;
+            } else {
+                write!(out, " {} ", paint("·", MUTED, display.color))?;
+            }
             out.flush()?;
         }
         if text.is_empty() {
@@ -456,6 +869,261 @@ fn read_prompt(
     }
 }
 
+#[derive(Clone, Copy)]
+enum SpinPhase {
+    Prefilling,
+    Thinking { started: Instant, tokens: usize },
+    Stopped,
+}
+
+struct SpinShared {
+    phase: SpinPhase,
+    turn_start: Instant,
+}
+
+struct TurnSpinner {
+    shared: Arc<(Mutex<SpinShared>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl TurnSpinner {
+    fn start(animate: bool, turn_start: Instant) -> Self {
+        let shared = Arc::new((
+            Mutex::new(SpinShared {
+                phase: if animate {
+                    SpinPhase::Prefilling
+                } else {
+                    SpinPhase::Stopped
+                },
+                turn_start,
+            }),
+            Condvar::new(),
+        ));
+        if !animate {
+            return Self {
+                shared,
+                worker: None,
+            };
+        }
+        let thread_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("bare-chat-spin".into())
+            .spawn(move || {
+                let (lock, cvar) = &*thread_shared;
+                let mut frame_idx = 0_usize;
+                let mut guard = lock.lock().unwrap();
+                loop {
+                    match guard.phase {
+                        SpinPhase::Stopped => break,
+                        SpinPhase::Prefilling => {
+                            let secs = guard.turn_start.elapsed().as_secs_f64();
+                            let glyph = SPINNER_FRAMES[frame_idx % SPINNER_FRAMES.len()];
+                            let mut stdout = io::stdout();
+                            let _ = write!(
+                                stdout,
+                                "\r\x1b[2K \x1b[{BLUE}m{glyph}\x1b[0m \x1b[{MUTED}mprefilling · {secs:.1}s\x1b[0m"
+                            );
+                            let _ = stdout.flush();
+                        }
+                        SpinPhase::Thinking { started, tokens } => {
+                            let secs = started.elapsed().as_secs_f64();
+                            let glyph = SPINNER_FRAMES[frame_idx % SPINNER_FRAMES.len()];
+                            let mut stdout = io::stdout();
+                            let _ = write!(
+                                stdout,
+                                "\r\x1b[2K \x1b[{BLUE}m{glyph}\x1b[0m \x1b[{MUTED}mthinking · {secs:.1}s · {tokens} tok\x1b[0m"
+                            );
+                            let _ = stdout.flush();
+                        }
+                    }
+                    frame_idx = frame_idx.wrapping_add(1);
+                    let (next, _) = cvar.wait_timeout(guard, SPINNER_TICK).unwrap();
+                    guard = next;
+                }
+            })
+            .ok();
+        Self { shared, worker }
+    }
+
+    fn set_thinking(&self, started: Instant, tokens: usize) {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap();
+        if !matches!(guard.phase, SpinPhase::Stopped) {
+            let was_prefill = matches!(guard.phase, SpinPhase::Prefilling);
+            guard.phase = SpinPhase::Thinking { started, tokens };
+            if was_prefill {
+                cvar.notify_one();
+            }
+        }
+    }
+
+    fn stop_and_clear(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let had_worker = self.worker.is_some();
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = lock.lock().unwrap();
+            guard.phase = SpinPhase::Stopped;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        if had_worker {
+            write!(out, "\r\x1b[2K")?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TurnSpinner {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.phase = SpinPhase::Stopped;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Default)]
+struct FenceStream {
+    at_line_start: bool,
+    in_code_block: bool,
+    pending: String,
+}
+
+impl FenceStream {
+    fn new() -> Self {
+        Self {
+            at_line_start: true,
+            in_code_block: false,
+            pending: String::new(),
+        }
+    }
+
+    fn push(&mut self, text: &str, width: usize, color: bool, out: &mut impl Write) -> io::Result<()> {
+        if !color {
+            return write!(out, "{text}");
+        }
+        for ch in text.chars() {
+            if !self.pending.is_empty() {
+                if ch == '\n' {
+                    if let Some(lang) = parse_fence_line(&self.pending) {
+                        if !self.in_code_block {
+                            self.in_code_block = true;
+                            write_fence_rule(out, lang, width)?;
+                        } else {
+                            self.in_code_block = false;
+                            write_fence_rule(out, "", width)?;
+                        }
+                    } else {
+                        writeln!(out, "{}", self.pending)?;
+                    }
+                    self.pending.clear();
+                    self.at_line_start = true;
+                } else {
+                    self.pending.push(ch);
+                    if !could_be_fence_prefix(&self.pending) {
+                        write!(out, "{}", self.pending)?;
+                        self.pending.clear();
+                        self.at_line_start = false;
+                    }
+                }
+            } else if self.at_line_start {
+                if ch == '\n' {
+                    writeln!(out)?;
+                } else if ch == ' ' || ch == '`' {
+                    self.pending.push(ch);
+                } else {
+                    write!(out, "{ch}")?;
+                    self.at_line_start = false;
+                }
+            } else {
+                write!(out, "{ch}")?;
+                if ch == '\n' {
+                    self.at_line_start = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, width: usize, color: bool, out: &mut impl Write) -> io::Result<()> {
+        if !color {
+            return Ok(());
+        }
+        if !self.pending.is_empty() {
+            if self.in_code_block && parse_fence_line(&self.pending).is_some() {
+                self.in_code_block = false;
+                write_fence_rule(out, "", width)?;
+                self.at_line_start = true;
+            } else {
+                write!(out, "{}", self.pending)?;
+                self.at_line_start = false;
+            }
+            self.pending.clear();
+        }
+        if self.in_code_block {
+            if !self.at_line_start {
+                writeln!(out)?;
+            }
+            self.in_code_block = false;
+            write_fence_rule(out, "", width)?;
+            self.at_line_start = true;
+        }
+        Ok(())
+    }
+}
+
+fn could_be_fence_prefix(s: &str) -> bool {
+    let leading_spaces = s.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let rest = &s[leading_spaces..];
+    if rest.is_empty() {
+        return true;
+    }
+    let ticks = rest.bytes().take_while(|&b| b == b'`').count();
+    if ticks == 0 {
+        return false;
+    }
+    let after = &rest[ticks..];
+    if ticks < 3 {
+        return after.is_empty();
+    }
+    after.len() <= 32 && !after.contains('`')
+}
+
+fn parse_fence_line(s: &str) -> Option<&str> {
+    let leading_spaces = s.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &s[leading_spaces..];
+    let ticks = rest.bytes().take_while(|&b| b == b'`').count();
+    if ticks < 3 {
+        return None;
+    }
+    let after = rest[ticks..].trim();
+    (!after.contains('`')).then_some(after)
+}
+
+fn write_fence_rule(out: &mut impl Write, lang: &str, width: usize) -> io::Result<()> {
+    let total = width.saturating_sub(2).max(20);
+    if lang.is_empty() {
+        writeln!(out, "\x1b[{MUTED}m{}\x1b[0m", "─".repeat(total))
+    } else {
+        let head = format!("── {lang} ");
+        let tail = total.saturating_sub(head.chars().count());
+        writeln!(out, "\x1b[{MUTED}m{head}{}\x1b[0m", "─".repeat(tail))
+    }
+}
+
 fn repl(
     mut transport: Transport,
     mut settings: Settings,
@@ -463,102 +1131,82 @@ fn repl(
     out: &mut impl Write,
     display: Display,
 ) -> io::Result<()> {
-    writeln!(out, "{}", display_text(&transport.banner()))?;
+    write!(out, "{}", render_banner(&transport, &settings, display))?;
     out.flush()?;
     let mut history = Vec::new();
+    let mut last_thought: Option<LastThought> = None;
     reset_history(&mut history, &settings);
-    while let Some(prompt) = read_prompt(input, out, display.prompt, &mut || {
+    while let Some(prompt) = read_prompt(input, out, display, &mut || {
         transport.finish_turn();
     })? {
         if prompt.trim().is_empty() {
             continue;
         }
         if prompt.starts_with('/') && !prompt.contains('\n') {
-            if !command(&prompt, &mut settings, &mut history, out)? {
+            let base = transport.base_model_id().to_owned();
+            let models = transport.available_models().to_vec();
+            if !command(
+                &prompt,
+                &mut settings,
+                &mut history,
+                last_thought.as_ref(),
+                &base,
+                &models,
+                display,
+                out,
+            )? {
                 break;
             }
             transport.set_model(settings.model.as_deref());
             continue;
         }
 
-        history.push(json!({"role":"user","content":prompt}));
-        let start = Instant::now();
-        let mut turn = TurnOutput::default();
-        let result = transport.turn(&history, &settings, &mut |event| match turn.event(
-            event,
-            out,
-            display.color,
-            start,
-        ) {
-            Ok(()) => true,
-            Err(e) => {
-                turn.error = Some(e);
-                false
-            }
-        });
-        if let Some(error) = turn.error {
-            return Err(error);
-        }
-        if turn.first_token_ms.is_some() {
+        if display.prompt {
             writeln!(out)?;
         }
+        history.push(json!({"role":"user","content":prompt}));
+        let start = Instant::now();
+        let model_badge = transport.active_model_label(settings.model.as_deref());
+        let mut spinner = TurnSpinner::start(display.animate, start);
+        let mut turn = TurnOutput::new(&model_badge, settings.show_thinking, display);
+        let result = transport.turn(&history, &settings, &mut |event| {
+            match turn.event(event, &mut spinner, out, start) {
+                Ok(()) => true,
+                Err(e) => {
+                    turn.error = Some(e);
+                    false
+                }
+            }
+        });
+        spinner.stop_and_clear(out)?;
+        if let Some(error) = turn.error.take() {
+            return Err(error);
+        }
+        turn.finish(out, start)?;
         match result {
             Ok(stats) => {
+                last_thought = (!turn.reasoning.is_empty()).then(|| LastThought {
+                    text: turn.reasoning.clone(),
+                    secs: turn.reasoning_secs(start),
+                    tokens: turn.approx_reasoning_tokens(),
+                });
                 let mut assistant = json!({"role":"assistant","content":turn.content});
                 if !turn.reasoning.is_empty() {
                     assistant["reasoning_content"] = json!(turn.reasoning);
                 }
                 history.push(assistant);
                 if settings.stats {
-                    let elapsed = start.elapsed();
-                    let elapsed_secs = elapsed.as_secs_f64();
-                    // Prefer the client's true wall-clock stopwatch to first visible token so
-                    // server queue wait or SSD restore latency is never hidden from TTFT.
-                    let client_ttft_ms = turn.first_token_ms.or(stats.ttft_ms);
-                    let queue_ms = match (turn.first_token_ms, stats.ttft_ms) {
-                        (Some(client_ms), Some(server_ms)) if client_ms - server_ms >= 50.0 => {
-                            Some(client_ms - server_ms)
-                        }
-                        _ => None,
-                    };
-                    let decode_speed = match (turn.first_token_ms, turn.last_token_ms) {
-                        (Some(first_ms), Some(last_ms))
-                            if stats.completion_tokens > 1 && last_ms > first_ms + 2.0 =>
-                        {
-                            Some(
-                                (stats.completion_tokens - 1) as f64
-                                    / ((last_ms - first_ms) * 1e-3),
-                            )
-                        }
-                        _ => stats.decode_tok_s,
-                    };
-                    let e2e_speed = stats.completion_tokens as f64 / elapsed_secs.max(f64::EPSILON);
-                    let speed_label = match decode_speed {
-                        Some(dec) if stats.completion_tokens > 1 => {
-                            format!("decode {dec:.1} tok/s · e2e {e2e_speed:.1} tok/s")
-                        }
-                        _ => format!("{e2e_speed:.1} tok/s"),
-                    };
-                    let ttft = match (client_ttft_ms, queue_ms) {
-                        (Some(ms), Some(q)) => format!("{ms:.0}ms (queued {q:.0}ms)"),
-                        (Some(ms), None) => format!("{ms:.0}ms"),
-                        (None, _) => "—".into(),
-                    };
-                    dim(
-                        out,
-                        display.color,
-                        &format!(
-                            "[{} tok · {elapsed_secs:.2}s · {speed_label} · ttft {ttft} · cached {} tok]",
-                            stats.completion_tokens,
-                            stats.cached_tokens,
-                        ),
-                    )?;
-                    writeln!(out)?;
+                    render_turn_stats(out, &turn, &stats, start.elapsed(), display.color)?;
                 }
             }
             Err(e) => {
                 history.pop();
-                writeln!(out, "Turn failed: {}", display_text(&e))?;
+                writeln!(
+                    out,
+                    " {} Turn failed: {}",
+                    paint("!", "31", display.color),
+                    display_text(&e)
+                )?;
             }
         }
         out.flush()?;
@@ -567,21 +1215,143 @@ fn repl(
     Ok(())
 }
 
-#[derive(Default)]
+fn render_turn_stats(
+    out: &mut impl Write,
+    turn: &TurnOutput,
+    stats: &GenerateStats,
+    elapsed: Duration,
+    color: bool,
+) -> io::Result<()> {
+    let elapsed_secs = elapsed.as_secs_f64();
+    // Prefer the client's true wall-clock stopwatch to first visible token so
+    // server queue wait or SSD restore latency is never hidden from TTFT.
+    let client_ttft_ms = turn.first_token_ms.or(stats.ttft_ms);
+    let queue_ms = match (turn.first_token_ms, stats.ttft_ms) {
+        (Some(client_ms), Some(server_ms)) if client_ms - server_ms >= 50.0 => {
+            Some(client_ms - server_ms)
+        }
+        _ => None,
+    };
+    let decode_speed = match (turn.first_token_ms, turn.last_token_ms) {
+        (Some(first_ms), Some(last_ms))
+            if stats.completion_tokens > 1 && last_ms > first_ms + 2.0 =>
+        {
+            Some((stats.completion_tokens - 1) as f64 / ((last_ms - first_ms) * 1e-3))
+        }
+        _ => stats.decode_tok_s,
+    };
+    let e2e_speed = stats.completion_tokens as f64 / elapsed_secs.max(f64::EPSILON);
+    let primary_speed = match decode_speed {
+        Some(dec) if stats.completion_tokens > 1 => format!("{dec:.1} tok/s"),
+        _ => format!("{e2e_speed:.1} tok/s"),
+    };
+    let ttft = match (client_ttft_ms, queue_ms) {
+        (Some(ms), Some(q)) => format!("{ms:.0}ms (queued {q:.0}ms)"),
+        (Some(ms), None) => format!("{ms:.0}ms"),
+        (None, _) => "—".into(),
+    };
+    let mut rest = format!(
+        " · {} tok · TTFT {ttft} · {} reused",
+        stats.completion_tokens, stats.cached_tokens
+    );
+    if let Some(accept) = stats.accept_rate_pct.filter(|v| v.is_finite() && *v > 0.0) {
+        rest.push_str(&format!(" · {accept:.1}% accept"));
+    }
+    rest.push_str(&format!(" · {elapsed_secs:.2}s"));
+
+    writeln!(
+        out,
+        " {}{}{}",
+        paint("── ", MUTED, color),
+        paint(&primary_speed, BLUE, color),
+        paint(&rest, MUTED, color),
+    )
+}
+
 struct TurnOutput {
+    model_badge: String,
+    show_thinking: bool,
+    display: Display,
     content: String,
     reasoning: String,
+    reasoning_chunks: usize,
+    reasoning_started: Option<Instant>,
+    reasoning_ended_ms: Option<f64>,
+    thought_header_printed: bool,
+    thought_closed: bool,
+    thought_at_line_start: bool,
+    assistant_header_printed: bool,
+    fences: FenceStream,
     first_token_ms: Option<f64>,
     last_token_ms: Option<f64>,
     error: Option<io::Error>,
 }
 
 impl TurnOutput {
+    fn new(model_badge: &str, show_thinking: bool, display: Display) -> Self {
+        Self {
+            model_badge: model_badge.to_owned(),
+            show_thinking,
+            display,
+            content: String::new(),
+            reasoning: String::new(),
+            reasoning_chunks: 0,
+            reasoning_started: None,
+            reasoning_ended_ms: None,
+            thought_header_printed: false,
+            thought_closed: false,
+            thought_at_line_start: true,
+            assistant_header_printed: false,
+            fences: FenceStream::new(),
+            first_token_ms: None,
+            last_token_ms: None,
+            error: None,
+        }
+    }
+
+    fn approx_reasoning_tokens(&self) -> usize {
+        let by_chars = self.reasoning.chars().count().div_ceil(4);
+        self.reasoning_chunks.max(by_chars)
+    }
+
+    fn reasoning_secs(&self, turn_start: Instant) -> f64 {
+        match (self.reasoning_started, self.reasoning_ended_ms) {
+            (Some(started), Some(end_ms)) => {
+                let start_ms = started.saturating_duration_since(turn_start).as_secs_f64() * 1e3;
+                ((end_ms - start_ms) * 1e-3).max(0.0)
+            }
+            (Some(started), None) => started.elapsed().as_secs_f64(),
+            _ => 0.0,
+        }
+    }
+
+    fn close_reasoning(&mut self, spinner: &mut TurnSpinner, out: &mut impl Write, start: Instant) -> io::Result<()> {
+        if self.reasoning.is_empty() || self.thought_closed {
+            return Ok(());
+        }
+        self.thought_closed = true;
+        spinner.stop_and_clear(out)?;
+        if self.show_thinking {
+            if !self.thought_at_line_start {
+                writeln!(out)?;
+            }
+            writeln!(out, " {}", paint("└─", MUTED, self.display.color))?;
+        } else {
+            render_collapsed_thought(
+                out,
+                self.reasoning_secs(start),
+                self.approx_reasoning_tokens(),
+                self.display.color,
+            )?;
+        }
+        writeln!(out)
+    }
+
     fn event(
         &mut self,
         event: StreamEvent,
+        spinner: &mut TurnSpinner,
         out: &mut impl Write,
-        color: bool,
         start: Instant,
     ) -> io::Result<()> {
         match event {
@@ -589,25 +1359,89 @@ impl TurnOutput {
                 let now_ms = start.elapsed().as_secs_f64() * 1e3;
                 self.first_token_ms.get_or_insert(now_ms);
                 self.last_token_ms = Some(now_ms);
-                if self.reasoning.is_empty() {
-                    dim(out, color, "[thinking] ")?;
-                }
+                self.reasoning_ended_ms = Some(now_ms);
+                let started = *self.reasoning_started.get_or_insert_with(Instant::now);
+                self.reasoning_chunks += 1;
                 self.reasoning.push_str(&chunk);
-                dim(out, color, &display_text(&chunk))?;
+                if self.show_thinking {
+                    spinner.stop_and_clear(out)?;
+                    if !self.thought_header_printed {
+                        self.thought_header_printed = true;
+                        writeln!(out, " {}", paint("┌─ thinking", MUTED, self.display.color))?;
+                        self.thought_at_line_start = true;
+                    }
+                    for ch in display_text(&chunk).chars() {
+                        if self.thought_at_line_start {
+                            write!(out, " {} ", paint("│", MUTED, self.display.color))?;
+                            self.thought_at_line_start = false;
+                        }
+                        if ch == '\n' {
+                            writeln!(out)?;
+                            self.thought_at_line_start = true;
+                        } else {
+                            dim(out, self.display.color, &ch.to_string())?;
+                        }
+                    }
+                    out.flush()?;
+                } else {
+                    spinner.set_thinking(started, self.approx_reasoning_tokens());
+                    return Ok(());
+                }
             }
             StreamEvent::Content(chunk) if !chunk.is_empty() => {
                 let now_ms = start.elapsed().as_secs_f64() * 1e3;
                 self.first_token_ms.get_or_insert(now_ms);
                 self.last_token_ms = Some(now_ms);
-                if self.content.is_empty() && !self.reasoning.is_empty() {
-                    writeln!(out, "\n")?;
+                spinner.stop_and_clear(out)?;
+                if !self.reasoning.is_empty() && !self.thought_closed {
+                    self.close_reasoning(spinner, out, start)?;
+                }
+                if !self.assistant_header_printed {
+                    self.assistant_header_printed = true;
+                    writeln!(
+                        out,
+                        " {} {}",
+                        paint("◆", BLUE, self.display.color),
+                        paint(&self.model_badge, BOLD, self.display.color)
+                    )?;
                 }
                 self.content.push_str(&chunk);
-                write!(out, "{}", display_text(&chunk))?;
+                let cleaned = display_text(&chunk);
+                self.fences
+                    .push(&cleaned, self.display.width, self.display.color, out)?;
+                out.flush()?;
             }
             _ => return Ok(()),
         }
-        out.flush()
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut impl Write, start: Instant) -> io::Result<()> {
+        if !self.reasoning.is_empty() && !self.thought_closed {
+            self.thought_closed = true;
+            if self.show_thinking {
+                if !self.thought_at_line_start {
+                    writeln!(out)?;
+                }
+                writeln!(out, " {}", paint("└─", MUTED, self.display.color))?;
+            } else {
+                // If no answer content arrived (e.g. max_tokens reached mid-thought or an
+                // adapter omitted `</think>`), show the reasoning block directly so the user
+                // is never left with an empty turn.
+                let thought = LastThought {
+                    text: self.reasoning.clone(),
+                    secs: self.reasoning_secs(start),
+                    tokens: self.approx_reasoning_tokens(),
+                };
+                render_thought_block(out, &thought, self.display.color)?;
+            }
+        }
+        self.fences
+            .finish(self.display.width, self.display.color, out)?;
+        if !self.content.is_empty() && !self.content.ends_with('\n') {
+            writeln!(out)?;
+        }
+        Ok(())
     }
 }
 
@@ -817,7 +1651,9 @@ impl HttpConnection {
 
 struct HttpClient {
     connection: HttpConnection,
+    base_model: String,
     model: String,
+    available_models: Vec<String>,
 }
 
 impl HttpClient {
@@ -832,18 +1668,31 @@ impl HttpClient {
             format!("Could not connect to {} ({e}). Start bare serve <model> or run bare chat <model_dir_or_hf_repo> directly.", connection.endpoint.url())
         })?;
         let response = response.json()?;
-        let model = model
-            .or_else(|| {
-                response["data"].as_array()?.iter().find_map(|model| {
-                    model["id"]
-                        .as_str()
-                        .filter(|id| !id.is_empty())
-                        .map(str::to_owned)
-                })
+        let available_models: Vec<String> = response["data"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        item["id"]
+                            .as_str()
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .collect()
             })
+            .unwrap_or_default();
+        let discovered = available_models.first().cloned();
+        let active = model
+            .or_else(|| discovered.clone())
             .filter(|id| !id.is_empty())
             .ok_or("no model ID found at /v1/models; specify --model <id>")?;
-        Ok(Self { connection, model })
+        let base_model = discovered.unwrap_or_else(|| active.clone());
+        Ok(Self {
+            connection,
+            base_model,
+            model: active,
+            available_models,
+        })
     }
 
     fn turn(
@@ -858,7 +1707,9 @@ impl HttpClient {
             "temperature":settings.temperature, "top_p":settings.top_p,
             "reasoning_effort":settings.effort, "max_tokens":settings.max_tokens,
         });
-        let body = self.connection.request("POST", "/v1/chat/completions", Some(&request))?;
+        let body = self
+            .connection
+            .request("POST", "/v1/chat/completions", Some(&request))?;
         parse_sse(&mut BufReader::new(body), event)
     }
 }
@@ -1062,6 +1913,12 @@ fn apply_sse_payload(
     if let Some(ttft) = usage["ttft_ms"].as_f64() {
         stats.ttft_ms = Some(ttft);
     }
+    if let Some(accept) = usage["accept_rate_pct"].as_f64() {
+        stats.accept_rate_pct = Some(accept);
+    }
+    if let Some(mean_k) = usage["mean_k"].as_f64() {
+        stats.mean_k = Some(mean_k);
+    }
     true
 }
 
@@ -1070,7 +1927,6 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::mpsc;
-    use std::thread;
 
     struct Mock(mpsc::Sender<GenerateParams>);
 
@@ -1101,6 +1957,7 @@ mod tests {
                 prompt_tokens: 100,
                 completion_tokens: 5,
                 cached_tokens: 18,
+                accept_rate_pct: Some(88.5),
                 finish_reason: "stop".into(),
                 ..Default::default()
             })
@@ -1127,7 +1984,7 @@ mod tests {
         let client =
             HttpClient::connect(&format!("{url}/v1/"), Some("fixture-secret".into()), None)
                 .unwrap();
-        let mut input = &b"/effort high\n/temp 0.5\n/temp NaN\n/max-tokens 23\nfirst line \\\n  second line\nfollow up\nfail this turn\nrecover\n/clear\n/stats\nfresh\n/system clear\nsystem gone\n/exit\nignored\n"[..];
+        let mut input = &b"/effort high\n/temp 0.5\n/temp NaN\n/max-tokens 23\nfirst line \\\n  second line\n/think\nfollow up\nfail this turn\nrecover\n/clear\n/stats\nfresh\n/system clear\nsystem gone\n/exit\nignored\n"[..];
         let mut output = Vec::new();
         repl(
             Transport::Http(client),
@@ -1176,23 +2033,25 @@ mod tests {
         );
 
         let output = String::from_utf8(output).unwrap();
-        assert!(output.starts_with(&format!("Connected to {url} · model: fixture-model\n")));
-        assert_eq!(
-            output
-                .matches("[thinking] Think it through.\n\nAnswer ✓")
-                .count(),
-            5
-        );
-        assert!(output.contains("partial\nTurn failed: fixture stream error"));
+        assert!(output.contains("BARE / CHAT"));
+        assert!(output.contains("● CONNECTED"));
+        assert!(output.contains(&url));
+        assert!(output.contains("fixture-model"));
+        // Thinking is collapsed by default across all 5 succeeding turns.
+        assert_eq!(output.matches("(/think to expand)").count(), 5);
+        // `/think` expanded the first turn's reasoning block on demand.
+        assert_eq!(output.matches("┌─ thinking").count(), 1);
+        assert!(output.contains("│ Think it through."));
+        assert!(output.contains("partial\n ! Turn failed: fixture stream error"));
         assert!(output.contains("temperature must be a finite number"));
         assert!(output.contains("Conversation cleared.") && output.contains("Stats off"));
-        assert_eq!(output.matches("cached 18 tok]").count(), 3);
-        assert!(output.contains("[5 tok · ") && output.contains(" · ttft "));
+        assert_eq!(output.matches("18 reused").count(), 3);
+        assert!(output.contains("5 tok · TTFT "));
         assert!(!output.contains('\x1b'));
     }
 
     #[test]
-    fn direct_runner_preserves_history_and_prints_ansi_when_selected() {
+    fn direct_runner_preserves_history_and_prints_ansi_and_expanded_thinking() {
         let (tx, requests) = mpsc::channel();
         let mut output = Vec::new();
         repl(
@@ -1200,12 +2059,17 @@ mod tests {
                 backend: Box::new(Mock(tx)),
                 max_seq_len: 64,
             },
-            Settings::default(),
+            Settings {
+                show_thinking: true,
+                ..Settings::default()
+            },
             &mut &b"/help\n/effort\nhello\nnext\n"[..],
             &mut output,
             Display {
                 color: true,
                 prompt: false,
+                animate: false,
+                width: 76,
             },
         )
         .unwrap();
@@ -1215,9 +2079,58 @@ mod tests {
         assert_eq!(turns[0].max_tokens, 64);
         assert_eq!(turns[1].messages[1]["content"], "Answer ✓");
         let output = String::from_utf8(output).unwrap();
-        assert!(output.starts_with("Loaded fixture-model · standalone"));
-        assert!(output.contains("\x1b[90m[thinking] \x1b[0m"));
-        assert!(output.contains("Reasoning effort 0"));
+        assert!(output.contains("BARE / CHAT"));
+        assert!(output.contains("● STANDALONE"));
+        assert!(output.contains("\x1b[90m┌─ thinking\x1b[0m"));
+        assert!(output.contains("Reasoning effort off (0)"));
+        assert!(output.contains("88.5% accept"));
+    }
+
+    #[test]
+    fn code_fences_render_clean_rules_while_keeping_code_lines_clipboard_safe() {
+        let mut fence = FenceStream::new();
+        let mut out = Vec::new();
+        fence
+            .push(
+                "Here is `inline` code:\n\n```rust\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n```\n",
+                60,
+                true,
+                &mut out,
+            )
+            .unwrap();
+        fence.finish(60, true, &mut out).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("Here is `inline` code:\n"));
+        assert!(rendered.contains("── rust ──"));
+        assert!(!rendered.contains("```"));
+        // Every code line remains flush with exact indentation (zero leading border chars).
+        assert!(rendered.contains("\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"));
+    }
+
+    #[test]
+    fn spinner_starts_switches_to_thinking_and_clears_cleanly() {
+        let mut spinner = TurnSpinner::start(false, Instant::now());
+        spinner.set_thinking(Instant::now(), 12);
+        let mut buf = Vec::new();
+        spinner.stop_and_clear(&mut buf).unwrap();
+        assert!(buf.is_empty());
+
+        // Reasoning-only turns (empty content) auto-expand so the user never sees a blank answer.
+        let start = Instant::now();
+        let mut spin = TurnSpinner::start(false, start);
+        let mut turn = TurnOutput::new("Qwen4", false, Display::default());
+        let mut rendered = Vec::new();
+        turn.event(
+            StreamEvent::Reasoning("truncated mid-thought".into()),
+            &mut spin,
+            &mut rendered,
+            start,
+        )
+        .unwrap();
+        turn.finish(&mut rendered, start).unwrap();
+        let text = String::from_utf8(rendered).unwrap();
+        assert!(text.contains("┌─ thinking"));
+        assert!(text.contains("│ truncated mid-thought"));
     }
 
     #[test]
@@ -1253,6 +2166,10 @@ mod tests {
         }
         let args = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
         assert!(Options::parse(&[]).unwrap().http_mode());
+        assert!(Options::parse(&args("--show-thinking"))
+            .unwrap()
+            .settings
+            .show_thinking);
         assert!(Options::parse(&args("unused --url http://localhost"))
             .unwrap()
             .http_mode());
@@ -1306,7 +2223,7 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
                     )
                     .unwrap();
-                    let body = b": comment\r\ndata: {\"choices\":\r\ndata: [{\"delta\":{\"content\":\"text\"}}]}\r\n\r\ndata: {\"usage\":{\"completion_tokens\":3,\"prompt_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":8}}}\n\ndata: [DONE]\n\n";
+                    let body = b": comment\r\ndata: {\"choices\":\r\ndata: [{\"delta\":{\"content\":\"text\"}}]}\r\n\r\ndata: {\"usage\":{\"completion_tokens\":3,\"prompt_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":8},\"accept_rate_pct\":91.2}}\n\ndata: [DONE]\n\n";
                     for chunk in body.chunks(11) {
                         write!(stream, "{:x};ext=yes\r\n", chunk.len()).unwrap();
                         stream.write_all(chunk).unwrap();
@@ -1334,9 +2251,10 @@ mod tests {
             (
                 stats.prompt_tokens,
                 stats.completion_tokens,
-                stats.cached_tokens
+                stats.cached_tokens,
+                stats.accept_rate_pct,
             ),
-            (9, 3, 8)
+            (9, 3, 8, Some(91.2))
         );
         server.join().unwrap();
     }
@@ -1365,17 +2283,55 @@ mod tests {
         let mut settings = Settings::default();
         let mut history = Vec::new();
         let mut out = Vec::new();
-        assert!(command("/model a", &mut settings, &mut history, &mut out).unwrap());
+        let models = vec![
+            "/home/user/Qwen4-35B-A3B".to_owned(),
+            "concise".to_owned(),
+        ];
+        assert!(command(
+            "/model a",
+            &mut settings,
+            &mut history,
+            None,
+            "/home/user/Qwen4-35B-A3B",
+            &models,
+            Display::default(),
+            &mut out,
+        )
+        .unwrap());
         assert_eq!(settings.model.as_deref(), Some("a"));
-        assert!(String::from_utf8(out.clone()).unwrap().contains("Switched to model a"));
+        assert!(String::from_utf8(out.clone())
+            .unwrap()
+            .contains("Switched to model a"));
 
         out.clear();
-        assert!(command("/model", &mut settings, &mut history, &mut out).unwrap());
+        assert!(command(
+            "/model",
+            &mut settings,
+            &mut history,
+            None,
+            "/home/user/Qwen4-35B-A3B",
+            &models,
+            Display::default(),
+            &mut out,
+        )
+        .unwrap());
         let shown = String::from_utf8(out).unwrap();
         assert!(shown.contains("Active model a"), "{shown}");
+        assert!(shown.contains("Qwen4-35B-A3B"), "{shown}");
+        assert!(shown.contains("concise"), "{shown}");
 
         out = Vec::new();
-        assert!(command("/model base", &mut settings, &mut history, &mut out).unwrap());
+        assert!(command(
+            "/model base",
+            &mut settings,
+            &mut history,
+            None,
+            "/home/user/Qwen4-35B-A3B",
+            &[],
+            Display::default(),
+            &mut out,
+        )
+        .unwrap());
         assert_eq!(settings.model.as_deref(), Some("base"));
     }
 }
