@@ -2,7 +2,8 @@
 
 use std::io::{self, BufRead, BufReader, IsTerminal};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bare_runtime::mem_guard::HostMemInfo;
 use bare_server::monitor::{MonitorSnapshot, MONITOR_PATH};
@@ -11,12 +12,16 @@ use serde_json::{json, Value};
 use crate::chat_cli::{next_sse_payload, HttpConnection};
 use crate::monitor_cli::duration;
 
-pub(crate) const HTTP_DEFAULT_TOKENS: usize = 128;
-pub(crate) const HTTP_DEFAULT_PROMPT: &str = "Write an idiomatic Rust function that merges two sorted slices into a Vec<i64>, explain its time and space complexity briefly, and include three unit tests.";
+pub(crate) const HTTP_DEFAULT_TOKENS: usize = 256;
+pub(crate) const HTTP_CODE_PROMPT: &str = "Write a clean, self-contained Rust implementation of a binary search tree and an LRU cache backed by a Vec arena, including insert, get, and unit tests. Output Rust code only, no prose.";
+pub(crate) const HTTP_PROSE_PROMPT: &str = "Write a detailed, technically grounded essay explaining how unified CPU-GPU memory architectures, speculative decoding, and paged KV caches work together in modern LLM inference engines.";
 
 const BLUE: &str = "38;2;100;207;235";
 const MUTED: &str = "90";
 const GIB: f64 = (1_u64 << 30) as f64;
+const PREFILL_2K_BLOCKS: usize = 21;
+
+static BENCH_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Presentation {
@@ -28,7 +33,8 @@ pub(crate) struct HttpBench {
     pub url: String,
     pub api_key: Option<String>,
     pub model: Option<String>,
-    pub prompt: String,
+    /// `None` runs the default 3-workload suite (`Prefill 2K`, `Code`, `Prose`).
+    pub prompt: Option<String>,
     pub tokens: usize,
     pub warmup: usize,
     pub iters: usize,
@@ -49,6 +55,29 @@ pub(crate) struct IterStat {
     pub mean_k: f64,
 }
 
+struct SuiteSummary {
+    prefill: WorkloadAvg,
+    code: WorkloadAvg,
+    prose: WorkloadAvg,
+    iters: usize,
+}
+
+#[derive(Clone, Debug)]
+struct WorkloadAvg {
+    label: &'static str,
+    is_prefill_only: bool,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    output_tokens: usize,
+    decode_tok_s: f64,
+    decode_best: f64,
+    prefill_tok_s: f64,
+    ttft_ms: f64,
+    took_ms: f64,
+    accept_rate_pct: f64,
+    mean_k: f64,
+}
+
 struct MemoryStats {
     used_bytes: u64,
     total_bytes: u64,
@@ -59,6 +88,7 @@ pub(crate) struct BenchView {
     model_id: String,
     mode_summary: String,
     iterations: Vec<IterStat>,
+    suite: Option<SuiteSummary>,
     memory: Option<MemoryStats>,
     rss_mib: Option<u64>,
     gpu_power_mw: Option<u32>,
@@ -122,10 +152,10 @@ pub(crate) fn terminal_cols() -> usize {
     if io::stdout().is_terminal() {
         crossterm::terminal::size()
             .map(|(width, _)| width as usize)
-            .unwrap_or(80)
+            .unwrap_or(92)
             .max(20)
     } else {
-        80
+        92
     }
 }
 
@@ -144,6 +174,7 @@ pub(crate) fn render_local(report: LocalReport) -> String {
         model_id: clean(&report.model_id),
         mode_summary: report.mode_summary,
         iterations: report.iterations,
+        suite: None,
         memory: host_memory(),
         rss_mib: rss_mib(),
         gpu_power_mw: sample_gpu_power_mw(),
@@ -160,32 +191,121 @@ pub(crate) fn render_local(report: LocalReport) -> String {
     )
 }
 
+fn next_nonce() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = BENCH_NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{nanos:x}-{seq}")
+}
+
+/// Deterministic ~2,048-token uncached technical Rust context prefixed with a unique nonce
+/// so `bare serve` L1 / `.bssd` prefix caches never short-circuit cold prefill measurement.
+fn build_prefill_2k_prompt(nonce: &str) -> String {
+    let mut out = String::with_capacity(9600);
+    out.push_str(&format!("// Benchmark session {nonce}\n"));
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ nonce.bytes().fold(0_u64, |acc, b| {
+        acc.wrapping_mul(0x100_0000_01b3) ^ u64::from(b)
+    });
+    for i in 0..PREFILL_2K_BLOCKS {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let digest = state & 0xffff_ffff_ffff;
+        out.push_str(&format!(
+            "// Module stage_{i:04} (digest 0x{digest:012x})\n\
+             pub fn transform_{i:04}(x: u64, k: u32) -> u64 {{ \
+             x.rotate_left(k & 63).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add({}) }}\n",
+            i * 17 + 3
+        ));
+    }
+    out.push_str("\nReply with the single word OK.");
+    out
+}
+
+fn uncached_prompt(base: &str) -> String {
+    format!("[bench-{}]\n{base}", next_nonce())
+}
+
 pub(crate) fn benchmark_http(opts: &HttpBench) -> Result<BenchView, String> {
     let connection = HttpConnection::new(
         &opts.url,
         opts.api_key.clone(),
-        Duration::from_secs(180),
+        Duration::from_secs(300),
         Duration::from_secs(15),
     )?;
     let endpoint = connection.endpoint_url();
     let model = discover_model(&connection, &endpoint, opts.model.clone())?;
     let iters = opts.iters.max(1);
     let warmup_tokens = opts.tokens.min(16);
+
+    if let Some(prompt) = &opts.prompt {
+        for _ in 0..opts.warmup {
+            let _ = chat_once(
+                &connection,
+                &model,
+                prompt,
+                warmup_tokens,
+                &opts.reasoning_effort,
+            )?;
+        }
+        let mut samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            samples.push(chat_once(
+                &connection,
+                &model,
+                prompt,
+                opts.tokens,
+                &opts.reasoning_effort,
+            )?);
+        }
+        let snapshot = connection
+            .get_json(MONITOR_PATH)
+            .ok()
+            .and_then(|value| serde_json::from_value::<MonitorSnapshot>(value).ok());
+        return Ok(view_from_http(
+            opts,
+            &endpoint,
+            &model,
+            samples,
+            snapshot.as_ref(),
+            iters,
+        ));
+    }
+
     for _ in 0..opts.warmup {
         let _ = chat_once(
             &connection,
             &model,
-            &opts.prompt,
+            &uncached_prompt(HTTP_CODE_PROMPT),
             warmup_tokens,
             &opts.reasoning_effort,
         )?;
     }
-    let mut samples = Vec::with_capacity(iters);
+    let mut prefill_runs = Vec::with_capacity(iters);
+    let mut code_runs = Vec::with_capacity(iters);
+    let mut prose_runs = Vec::with_capacity(iters);
     for _ in 0..iters {
-        samples.push(chat_once(
+        let prefill_prompt = build_prefill_2k_prompt(&next_nonce());
+        prefill_runs.push(chat_once(
             &connection,
             &model,
-            &opts.prompt,
+            &prefill_prompt,
+            1,
+            &opts.reasoning_effort,
+        )?);
+        code_runs.push(chat_once(
+            &connection,
+            &model,
+            &uncached_prompt(HTTP_CODE_PROMPT),
+            opts.tokens,
+            &opts.reasoning_effort,
+        )?);
+        prose_runs.push(chat_once(
+            &connection,
+            &model,
+            &uncached_prompt(HTTP_PROSE_PROMPT),
             opts.tokens,
             &opts.reasoning_effort,
         )?);
@@ -194,11 +314,13 @@ pub(crate) fn benchmark_http(opts: &HttpBench) -> Result<BenchView, String> {
         .get_json(MONITOR_PATH)
         .ok()
         .and_then(|value| serde_json::from_value::<MonitorSnapshot>(value).ok());
-    Ok(view_from_http(
+    Ok(view_from_http_suite(
         opts,
         &endpoint,
         &model,
-        samples,
+        prefill_runs,
+        code_runs,
+        prose_runs,
         snapshot.as_ref(),
         iters,
     ))
@@ -223,8 +345,19 @@ pub(crate) fn format_report(view: &BenchView, color: bool, width: usize) -> Stri
         MUTED,
         color,
     ));
-    out.push_str(&render_tiles(&summary_tiles(view), width, color));
-    out.push_str(&render_iterations(view, color));
+    if let Some(suite) = &view.suite {
+        let col_w = suite_column_widths(width);
+        let inner_min = col_w
+            .map(|(l, r)| l.min(r).saturating_sub(2))
+            .unwrap_or_else(|| width.saturating_sub(2));
+        let tiles = suite_tiles(view, suite, inner_min);
+        out.push_str(&render_tiles_with(&tiles, width, col_w, color));
+        out.push_str(&render_workloads(suite, color));
+    } else {
+        let col_w = column_widths(width);
+        out.push_str(&render_tiles_with(&summary_tiles(view), width, col_w, color));
+        out.push_str(&render_iterations(view, color));
+    }
     if view.emit_json {
         out.push_str(&format!("BARE_BENCH_JSON {}\n", view.json));
     }
@@ -368,6 +501,96 @@ fn new_prompt_prefill(prompt: usize, cached: usize, ttft_ms: f64) -> f64 {
     }
 }
 
+fn average_workload(
+    label: &'static str,
+    is_prefill_only: bool,
+    runs: &[IterStat],
+) -> WorkloadAvg {
+    let n = runs.len().max(1) as f64;
+    let mean = |field: fn(&IterStat) -> f64| runs.iter().map(field).sum::<f64>() / n;
+    WorkloadAvg {
+        label,
+        is_prefill_only,
+        prompt_tokens: shared_count(runs.iter().map(|r| r.prompt_tokens)),
+        cached_tokens: shared_count(runs.iter().map(|r| r.cached_tokens)),
+        output_tokens: shared_count(runs.iter().map(|r| r.output_tokens)),
+        decode_tok_s: mean(|r| r.decode_tok_s),
+        decode_best: runs.iter().map(|r| r.decode_tok_s).fold(0.0, f64::max),
+        prefill_tok_s: mean(|r| r.prefill_tok_s),
+        ttft_ms: mean(|r| r.ttft_ms),
+        took_ms: runs.iter().map(|r| r.took_ms).sum::<f64>(),
+        accept_rate_pct: mean(|r| r.accept_rate_pct),
+        mean_k: mean(|r| r.mean_k),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_from_http_suite(
+    opts: &HttpBench,
+    endpoint: &str,
+    model: &str,
+    prefill_runs: Vec<IterStat>,
+    code_runs: Vec<IterStat>,
+    prose_runs: Vec<IterStat>,
+    snapshot: Option<&MonitorSnapshot>,
+    iters: usize,
+) -> BenchView {
+    let prefill = average_workload("Prefill 2K", true, &prefill_runs);
+    let code = average_workload("Code", false, &code_runs);
+    let prose = average_workload("Prose", false, &prose_runs);
+    let spec = code.mean_k > 0.0
+        || code.accept_rate_pct > 0.0
+        || prose.mean_k > 0.0
+        || prose.accept_rate_pct > 0.0;
+    let took_ms = prefill.took_ms + code.took_ms + prose.took_ms;
+    let tok_tag = format!("{} tok", opts.tokens);
+    let json = json!({
+        "model": model,
+        "endpoint": endpoint,
+        "spec": spec,
+        "warmup": opts.warmup,
+        "iters": iters,
+        "prompt_tokens": prefill.prompt_tokens,
+        "cached_tokens": prefill.cached_tokens,
+        "completion_tokens": code.output_tokens,
+        "ttft_ms": prefill.ttft_ms,
+        "prefill_tok_s": prefill.prefill_tok_s,
+        "prefill_2k_tok_s": prefill.prefill_tok_s,
+        "prefill_2k_ttft_ms": prefill.ttft_ms,
+        "prefill_2k_tokens": prefill.prompt_tokens,
+        "decode_tok_s": code.decode_tok_s,
+        "decode_tok_s_best": code.decode_best,
+        "code_decode_tok_s": code.decode_tok_s,
+        "code_mean_k": code.mean_k,
+        "code_accept_rate_pct": code.accept_rate_pct,
+        "prose_decode_tok_s": prose.decode_tok_s,
+        "prose_mean_k": prose.mean_k,
+        "prose_accept_rate_pct": prose.accept_rate_pct,
+        "mean_k": code.mean_k,
+        "accept_rate_pct": code.accept_rate_pct,
+        "took_ms": took_ms,
+    });
+    BenchView {
+        model_id: clean(model),
+        mode_summary: join_mode(endpoint, &[&tok_tag], opts.warmup, iters),
+        iterations: Vec::new(),
+        suite: Some(SuiteSummary {
+            prefill,
+            code,
+            prose,
+            iters,
+        }),
+        memory: snapshot.and_then(memory_from_snapshot),
+        rss_mib: None,
+        gpu_power_mw: snapshot.and_then(|shot| shot.gpu_power_mw),
+        cold_load_ms: None,
+        output_hash: None,
+        endpoint_host: Some(endpoint_host(endpoint)),
+        emit_json: opts.json,
+        json,
+    }
+}
+
 fn view_from_http(
     opts: &HttpBench,
     endpoint: &str,
@@ -420,6 +643,7 @@ fn view_from_http(
         model_id: clean(model),
         mode_summary: join_mode(endpoint, &[], opts.warmup, iters),
         iterations: samples,
+        suite: None,
         memory: snapshot.and_then(memory_from_snapshot),
         rss_mib: None,
         gpu_power_mw: snapshot.and_then(|shot| shot.gpu_power_mw),
@@ -444,13 +668,13 @@ fn memory_from_snapshot(snapshot: &MonitorSnapshot) -> Option<MemoryStats> {
     })
 }
 
-fn endpoint_host(url: &str) -> String {
-    let rest = url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    let authority = rest.split('/').next().unwrap_or(rest);
-    if let Some(host) = authority.strip_prefix('[') {
-        host.split(']').next().unwrap_or(host).to_owned()
+fn endpoint_host(endpoint: &str) -> String {
+    let authority = endpoint.strip_prefix("http://").unwrap_or(endpoint);
+    if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']')
+            .next()
+            .map(|host| format!("[{host}]"))
+            .unwrap_or_else(|| authority.to_owned())
     } else {
         authority.split(':').next().unwrap_or(authority).to_owned()
     }
@@ -491,6 +715,118 @@ fn sample_gpu_power_mw() -> Option<u32> {
     {
         None
     }
+}
+
+fn decode_workload_tile(title: &str, w: &WorkloadAvg, iters: usize, inner_min: usize) -> Tile {
+    let tpot = if w.decode_tok_s > 0.0 {
+        1000.0 / w.decode_tok_s
+    } else {
+        0.0
+    };
+    let detail = if iters > 1 {
+        format!("best {:.1} tok/s · TPOT {tpot:.1} ms", w.decode_best)
+    } else {
+        format!("TPOT {tpot:.1} ms · {} tokens", w.output_tokens)
+    };
+    let caption = if w.mean_k > 0.0 || w.accept_rate_pct > 0.0 {
+        if inner_min >= 43 {
+            format!(
+                "Speculative · {:.2} tok/step · {:.1}% accept",
+                w.mean_k, w.accept_rate_pct
+            )
+        } else {
+            format!("Spec · {:.2} tok/step · {:.1}%", w.mean_k, w.accept_rate_pct)
+        }
+    } else {
+        "Greedy target decode".to_owned()
+    };
+    Tile {
+        title: title.into(),
+        value: format!("{:.1} tok/s", w.decode_tok_s),
+        detail,
+        caption,
+    }
+}
+
+fn suite_tiles(view: &BenchView, suite: &SuiteSummary, inner_min: usize) -> [Tile; 4] {
+    let code_tile = decode_workload_tile("Code decode", &suite.code, suite.iters, inner_min);
+    let prose_tile = decode_workload_tile("Prose decode", &suite.prose, suite.iters, inner_min);
+    let prefill_value = if suite
+        .prefill
+        .prompt_tokens
+        .saturating_sub(suite.prefill.cached_tokens)
+        == 0
+    {
+        "Prefix cached".to_owned()
+    } else {
+        format!("{:.1} tok/s", suite.prefill.prefill_tok_s)
+    };
+    let prefill_tile = Tile {
+        title: "Prompt processing (2K)".into(),
+        value: prefill_value,
+        detail: format!(
+            "TTFT {} · {} tokens",
+            duration(suite.prefill.ttft_ms),
+            suite.prefill.prompt_tokens
+        ),
+        caption: format!("Cold prefill · {} reused", suite.prefill.cached_tokens),
+    };
+    let took_total = suite.prefill.took_ms + suite.code.took_ms + suite.prose.took_ms;
+    let output_total =
+        (suite.prefill.output_tokens + suite.code.output_tokens + suite.prose.output_tokens)
+            * suite.iters.max(1);
+    let sys_tile = match (
+        view.memory.as_ref().filter(|m| m.total_bytes > 0),
+        view.gpu_power_mw,
+    ) {
+        (Some(mem), Some(mw)) => {
+            let used = mem.used_bytes as f64 / GIB;
+            let total = mem.total_bytes as f64 / GIB;
+            let avail = mem.available_bytes as f64 / GIB;
+            let fraction = (mem.used_bytes as f64 / mem.total_bytes as f64).clamp(0.0, 1.0);
+            let blocks = ((fraction * 12.0).round() as usize).min(12);
+            let bar = format!(
+                "{}{} {:.0}%",
+                "█".repeat(blocks),
+                "░".repeat(12 - blocks),
+                fraction * 100.0
+            );
+            let watts = f64::from(mw) / 1000.0;
+            let detail = if watts > 0.0 && suite.code.decode_tok_s > 0.0 {
+                format!("{bar} · {:.1} tok/J", suite.code.decode_tok_s / watts)
+            } else {
+                bar
+            };
+            Tile {
+                title: "Memory & GPU power".into(),
+                value: format!("{used:.1} / {total:.1} GiB · {watts:.1} W"),
+                detail,
+                caption: format!("{avail:.1} GiB free · Took {}", duration(took_total)),
+            }
+        }
+        (Some(_), None) => {
+            let mut tile = memory_tile(view);
+            tile.caption
+                .push_str(&format!(" · Took {}", duration(took_total)));
+            tile
+        }
+        (None, _) => {
+            let (title, value, detail, caption) = power_tile(
+                view,
+                suite.code.decode_tok_s,
+                took_total,
+                suite.iters,
+                output_total,
+            );
+            Tile {
+                title,
+                value,
+                detail,
+                caption,
+            }
+        }
+    };
+    [code_tile, prose_tile, prefill_tile, sys_tile]
 }
 
 fn summary_tiles(view: &BenchView) -> [Tile; 4] {
@@ -664,9 +1000,14 @@ fn short_hash(hash: &str) -> &str {
     &hash[..end]
 }
 
-fn render_tiles(tiles: &[Tile; 4], width: usize, color: bool) -> String {
+fn render_tiles_with(
+    tiles: &[Tile; 4],
+    width: usize,
+    columns: Option<(usize, usize)>,
+    color: bool,
+) -> String {
     let mut out = String::new();
-    if let Some((left, right)) = column_widths(width) {
+    if let Some((left, right)) = columns {
         out.push_str(&side_by_side(&tiles[0], &tiles[1], left, right, color));
         out.push_str(&side_by_side(&tiles[2], &tiles[3], left, right, color));
     } else {
@@ -680,8 +1021,18 @@ fn render_tiles(tiles: &[Tile; 4], width: usize, color: bool) -> String {
     out
 }
 
-/// Outer widths of the two tile columns. The left column stays wide enough for
-/// `Speculative · 4.74 tok/step · 86.3% accept` once the terminal is 80 columns.
+/// Balanced 50/50 columns for the 3-workload (`Code` / `Prose` / `Prefill 2K` / `System`) suite.
+fn suite_column_widths(width: usize) -> Option<(usize, usize)> {
+    if width < 68 {
+        return None;
+    }
+    let gap = 1;
+    let left = (width - gap) / 2;
+    Some((left, width - gap - left))
+}
+
+/// Outer widths of the two tile columns for single-prompt runs. The left column stays wide
+/// enough for `Speculative · 4.74 tok/step · 86.3% accept` once the terminal is 80 columns.
 fn column_widths(width: usize) -> Option<(usize, usize)> {
     if width < 68 {
         return None;
@@ -774,6 +1125,46 @@ fn content_line(text: &str, inner: usize, style: &str, color: bool) -> String {
         paint("│", MUTED, color),
         paint(&fit(text, inner), style, color),
         paint("│", MUTED, color),
+    )
+}
+
+fn render_workloads(suite: &SuiteSummary, color: bool) -> String {
+    let mut out = String::new();
+    out.push_str(&paint(" Workloads", BLUE, color));
+    out.push('\n');
+    out.push_str(&paint(
+        &workload_row([
+            "Workload", "Status", "Prompt", "Reused", "Output", "Tok/s", "TTFT", "Took",
+        ]),
+        MUTED,
+        color,
+    ));
+    out.push('\n');
+    let n = suite.iters.max(1) as f64;
+    for w in [&suite.prefill, &suite.code, &suite.prose] {
+        let rate = if w.is_prefill_only {
+            w.prefill_tok_s
+        } else {
+            w.decode_tok_s
+        };
+        out.push_str(&workload_row([
+            w.label,
+            "Done",
+            &w.prompt_tokens.to_string(),
+            &w.cached_tokens.to_string(),
+            &w.output_tokens.to_string(),
+            &format!("{rate:.1}"),
+            &duration(w.ttft_ms),
+            &duration(w.took_ms / n),
+        ]));
+        out.push('\n');
+    }
+    out
+}
+
+fn workload_row([name, status, prompt, reused, output, toks, ttft, took]: [&str; 8]) -> String {
+    format!(
+        "{name:<13}{status:<9}{prompt:>6}   {reused:>6}   {output:>6}   {toks:>6}    {ttft:>5}    {took:>5}"
     )
 }
 
@@ -877,6 +1268,7 @@ mod tests {
                 "http://127.0.0.1:8080 · warmup 0 · 1 iter".into()
             },
             iterations,
+            suite: None,
             memory: Some(MemoryStats {
                 used_bytes: 76 << 30,
                 total_bytes: 128 << 30,
@@ -907,6 +1299,82 @@ mod tests {
         );
         assert!(!text.contains('\u{1b}'));
         assert!(!text.contains("BARE_BENCH_JSON"));
+    }
+
+    #[test]
+    fn suite_renders_code_prose_and_2k_prefill_tiles_and_table() {
+        let opts = HttpBench {
+            url: "http://127.0.0.1:8080".into(),
+            api_key: None,
+            model: None,
+            prompt: None,
+            tokens: 256,
+            warmup: 0,
+            iters: 1,
+            reasoning_effort: "off".into(),
+            json: false,
+        };
+        let prefill = vec![IterStat {
+            prompt_tokens: 2088,
+            cached_tokens: 0,
+            output_tokens: 1,
+            decode_tok_s: 0.0,
+            ttft_ms: 1450.0,
+            took_ms: 1460.0,
+            prefill_tok_s: 1440.0,
+            accept_rate_pct: 0.0,
+            mean_k: 0.0,
+        }];
+        let code = vec![IterStat {
+            prompt_tokens: 58,
+            cached_tokens: 0,
+            output_tokens: 256,
+            decode_tok_s: 162.1,
+            ttft_ms: 90.0,
+            took_ms: 1670.0,
+            prefill_tok_s: 644.4,
+            accept_rate_pct: 90.1,
+            mean_k: 5.24,
+        }];
+        let prose = vec![IterStat {
+            prompt_tokens: 54,
+            cached_tokens: 0,
+            output_tokens: 256,
+            decode_tok_s: 67.4,
+            ttft_ms: 88.0,
+            took_ms: 3880.0,
+            prefill_tok_s: 613.6,
+            accept_rate_pct: 51.0,
+            mean_k: 1.94,
+        }];
+        let mut report = view_from_http_suite(
+            &opts,
+            "http://127.0.0.1:8080",
+            "qwen4-live",
+            prefill,
+            code,
+            prose,
+            None,
+            1,
+        );
+        report.memory = Some(MemoryStats {
+            used_bytes: 57 << 30,
+            total_bytes: 121 << 30,
+            available_bytes: 64 << 30,
+        });
+        report.gpu_power_mw = Some(11_200);
+        let text = plain(&report, 92);
+        assert!(text.contains("Code decode"), "{text}");
+        assert!(text.contains("Prose decode"), "{text}");
+        assert!(text.contains("Prompt processing (2K)"), "{text}");
+        assert!(text.contains("Memory & GPU power"), "{text}");
+        assert!(text.contains("162.1 tok/s"), "{text}");
+        assert!(text.contains("67.4 tok/s"), "{text}");
+        assert!(text.contains("1440.0 tok/s"), "{text}");
+        assert!(text.contains("Workloads"), "{text}");
+        assert!(text.contains("Prefill 2K"), "{text}");
+        assert!(text.contains("Code"), "{text}");
+        assert!(text.contains("Prose"), "{text}");
     }
 
     #[test]

@@ -1317,6 +1317,8 @@ USAGE
 With no model path, benchmark the running HTTP server. The default URL is
 http://127.0.0.1:8080, or BARE_CHAT_URL, or --url. BARE_API_KEY or --api-key
 authenticates. The model id comes from GET /v1/models unless --model is set.
+Without --prompt, runs an uncached 2K prefill plus 256-token Code and Prose
+decode suite (--tokens overrides the decode length).
 
 Pass <model_dir_or_hf_repo> to load a standalone engine. --url, --api-key, and
 --model apply only to the live-server form. Engine load flags apply only when a
@@ -1473,9 +1475,6 @@ fn bench_output(args: &[String]) -> Result<String, String> {
                 "usage: bare bench <model_dir_or_hf_repo> is required for {flag}. Live-server bare bench benchmarks the running server as configured; pass a model path to run a standalone engine benchmark."
             ));
         }
-        if !prompt_set {
-            prompt = bench_cli::HTTP_DEFAULT_PROMPT.to_owned();
-        }
         if !tokens_set {
             tokens = bench_cli::HTTP_DEFAULT_TOKENS;
         }
@@ -1502,7 +1501,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             url: resolved_url,
             api_key: resolved_key,
             model: requested_model.filter(|value| !value.is_empty()),
-            prompt,
+            prompt: prompt_set.then_some(prompt),
             tokens,
             warmup,
             iters,
@@ -4125,17 +4124,17 @@ mod bench_http_tests {
             method: method.clone(),
             path: path.clone(),
             headers,
-            body,
+            body: body.clone(),
         });
         let response = match (method.as_str(), path.as_str()) {
             ("GET", "/v1/models") => http_ok(
                 "application/json",
                 r#"{"object":"list","data":[{"id":""},{"id":"hermes-live"}]}"#,
             ),
-            ("POST", "/v1/chat/completions") => http_ok("text/event-stream", CHAT_SSE),
+            ("POST", "/v1/chat/completions") => http_ok("text/event-stream", &chat_sse(&body)),
             ("GET", "/telemetry/v1") if monitor_ok => http_ok(
                 "application/json",
-                r#"{"instance_id":"mock","sample_ms":1,"model":"hermes-live","output_tokens_total":128,"prefill_tokens_total":42,"active_requests":0,"queued_requests":0,"memory":{"total_bytes":137438953472,"available_bytes":55834574848},"gpu_power_mw":36800,"recent_requests":[]}"#,
+                r#"{"instance_id":"mock","sample_ms":1,"model":"hermes-live","output_tokens_total":513,"prefill_tokens_total":2160,"active_requests":0,"queued_requests":0,"memory":{"total_bytes":137438953472,"available_bytes":55834574848},"gpu_power_mw":36800,"recent_requests":[]}"#,
             ),
             _ => http_response(
                 "404 Not Found",
@@ -4146,10 +4145,29 @@ mod bench_http_tests {
         let _ = stream.write_all(&response);
     }
 
-    const CHAT_SSE: &str = "\
-data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n\
-data: {\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":128,\"prompt_tokens_details\":{\"cached_tokens\":0},\"ttft_ms\":75,\"decode_tok_s\":146.0,\"accept_rate_pct\":0,\"mean_k\":0}}\n\n\
-data: [DONE]\n\n";
+    fn chat_sse(body: &str) -> String {
+        let req: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let max_tokens = req["max_tokens"].as_u64().unwrap_or(256);
+        let prompt = req["messages"][0]["content"].as_str().unwrap_or("");
+        if max_tokens == 1 {
+            "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2048,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":0},\"ttft_ms\":1422.2222222222222,\"decode_tok_s\":0.0,\"accept_rate_pct\":0,\"mean_k\":0}}\n\n\
+             data: [DONE]\n\n"
+                .to_owned()
+        } else if prompt.contains("technically grounded essay") {
+            format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"prose\"}}}}]}}\n\n\
+                 data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":56,\"completion_tokens\":{max_tokens},\"prompt_tokens_details\":{{\"cached_tokens\":0}},\"ttft_ms\":80,\"decode_tok_s\":82.4,\"accept_rate_pct\":0,\"mean_k\":0}}}}\n\n\
+                 data: [DONE]\n\n"
+            )
+        } else {
+            format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"hello\"}}}}]}}\n\n\
+                 data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":42,\"completion_tokens\":{max_tokens},\"prompt_tokens_details\":{{\"cached_tokens\":0}},\"ttft_ms\":75,\"decode_tok_s\":146.0,\"accept_rate_pct\":0,\"mean_k\":0}}}}\n\n\
+                 data: [DONE]\n\n"
+            )
+        }
+    }
 
     fn http_ok(content_type: &str, body: &str) -> Vec<u8> {
         http_response("200 OK", content_type, body)
@@ -4317,16 +4335,22 @@ data: [DONE]\n\n";
         assert!(text.contains("BARE / BENCHMARK"));
         assert!(text.contains("● COMPLETED"));
         assert!(text.contains("hermes-live"));
-        assert!(text.contains(&format!("{url} · warmup 0 · 1 iter")));
+        assert!(text.contains(&format!("{url} · 256 tok · warmup 0 · 1 iter")));
+        assert!(text.contains("Code decode"));
         assert!(text.contains("146.0 tok/s"));
-        assert!(text.contains("75ms"));
-        assert!(text.contains("560.0 tok/s"));
-        assert!(text.contains("42 prompt · 0 reused"));
+        assert!(text.contains("Prose decode"));
+        assert!(text.contains("82.4 tok/s"));
+        assert!(text.contains("Prompt processing (2K)"));
+        assert!(text.contains("1440.0 tok/s"));
+        assert!(text.contains("2048 tokens"));
+        assert!(text.contains("Cold prefill · 0 reused"));
         assert!(text.contains("Greedy target decode"));
         assert!(text.contains("76.0 / 128.0 GiB"));
         assert!(text.contains("36.8 W"));
-        assert!(text.contains("Iterations"));
-        assert!(text.contains("#1"));
+        assert!(text.contains("Workloads"));
+        assert!(text.contains("Prefill 2K"));
+        assert!(text.contains("Code"));
+        assert!(text.contains("Prose"));
         assert!(!text.contains("BARE_BENCH_JSON"));
         assert!(!text.contains('\u{1b}'));
         assert!(!text.contains("0.0% accept"));
@@ -4339,18 +4363,28 @@ data: [DONE]\n\n";
             .filter(|item| item.method == "POST")
             .map(|item| serde_json::from_str(&item.body).unwrap())
             .collect();
-        assert_eq!(posts.len(), 1);
+        assert_eq!(posts.len(), 3);
         assert_eq!(posts[0]["model"], serde_json::json!("hermes-live"));
-        assert_eq!(posts[0]["max_tokens"], serde_json::json!(128));
-        assert_eq!(posts[0]["temperature"], serde_json::json!(0.0));
-        assert_eq!(posts[0]["stream"], serde_json::json!(true));
-        assert_eq!(
-            posts[0]["stream_options"]["include_usage"],
-            serde_json::json!(true)
-        );
-        assert_eq!(posts[0]["reasoning_effort"], serde_json::json!("off"));
-        let prompt = posts[0]["messages"][0]["content"].as_str().unwrap();
-        assert!(prompt.contains("Vec<i64>"));
+        assert_eq!(posts[0]["max_tokens"], serde_json::json!(1));
+        assert_eq!(posts[1]["max_tokens"], serde_json::json!(256));
+        assert_eq!(posts[2]["max_tokens"], serde_json::json!(256));
+        for post in &posts {
+            assert_eq!(post["temperature"], serde_json::json!(0.0));
+            assert_eq!(post["stream"], serde_json::json!(true));
+            assert_eq!(
+                post["stream_options"]["include_usage"],
+                serde_json::json!(true)
+            );
+            assert_eq!(post["reasoning_effort"], serde_json::json!("off"));
+        }
+        let prefill_prompt = posts[0]["messages"][0]["content"].as_str().unwrap();
+        let code_prompt = posts[1]["messages"][0]["content"].as_str().unwrap();
+        let prose_prompt = posts[2]["messages"][0]["content"].as_str().unwrap();
+        assert!(prefill_prompt.contains("Module stage_0020"));
+        assert!(code_prompt.starts_with("[bench-"));
+        assert!(code_prompt.contains("LRU cache"));
+        assert!(prose_prompt.starts_with("[bench-"));
+        assert!(prose_prompt.contains("technically grounded essay"));
         assert!(log
             .lock()
             .unwrap()
@@ -4374,10 +4408,12 @@ data: [DONE]\n\n";
         assert_eq!(json["model"], serde_json::json!("hermes-live"));
         assert_eq!(json["endpoint"], serde_json::json!(url));
         assert_eq!(json["decode_tok_s"], serde_json::json!(146.0));
-        assert_eq!(json["ttft_ms"], serde_json::json!(75.0));
-        assert_eq!(json["prompt_tokens"], serde_json::json!(42));
+        assert_eq!(json["code_decode_tok_s"], serde_json::json!(146.0));
+        assert_eq!(json["prose_decode_tok_s"], serde_json::json!(82.4));
+        assert_eq!(json["prefill_2k_tokens"], serde_json::json!(2048));
+        assert_eq!(json["prompt_tokens"], serde_json::json!(2048));
         assert_eq!(json["cached_tokens"], serde_json::json!(0));
-        assert_eq!(json["completion_tokens"], serde_json::json!(128));
+        assert_eq!(json["completion_tokens"], serde_json::json!(256));
         assert_eq!(json["spec"], serde_json::json!(false));
         assert_eq!(json["warmup"], serde_json::json!(0));
         assert_eq!(json["iters"], serde_json::json!(1));
@@ -4389,6 +4425,8 @@ data: [DONE]\n\n";
         let text = bench_output(&args(&[
             "--url",
             &url,
+            "--prompt",
+            "Write a short greeting.",
             "--tokens",
             "64",
             "--warmup",
@@ -4406,6 +4444,7 @@ data: [DONE]\n\n";
         .unwrap();
         assert!(text.contains(&format!("{url} · warmup 1 · 2 iters")));
         assert!(text.contains("Run summary"));
+        assert!(text.contains("Iterations"));
         assert!(!text.contains("GPU power"));
         assert!(!text.contains("76.0 / 128.0 GiB"));
         assert!(text.contains("custom-id"));
@@ -4422,12 +4461,16 @@ data: [DONE]\n\n";
             let body: serde_json::Value = serde_json::from_str(&post.body).unwrap();
             assert_eq!(body["model"], serde_json::json!("custom-id"));
             assert_eq!(body["reasoning_effort"], serde_json::json!("high"));
+            assert_eq!(
+                body["messages"][0]["content"],
+                serde_json::json!("Write a short greeting.")
+            );
             assert!(!post.body.contains("\"chat\""));
         }
         let warmup: serde_json::Value = serde_json::from_str(&posts[0].body).unwrap();
         let timed: serde_json::Value = serde_json::from_str(&posts[1].body).unwrap();
         assert_eq!(warmup["max_tokens"], serde_json::json!(16));
         assert_eq!(timed["max_tokens"], serde_json::json!(64));
-        assert_ne!(timed["max_tokens"], serde_json::json!(128));
+        assert_ne!(timed["max_tokens"], serde_json::json!(256));
     }
 }
