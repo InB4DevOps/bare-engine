@@ -805,6 +805,14 @@ impl HttpConnection {
         }
         Ok(body)
     }
+
+    pub(crate) fn endpoint_url(&self) -> String {
+        self.endpoint.url()
+    }
+
+    pub(crate) fn post(&self, path: &str, json: &Value) -> Result<Body, String> {
+        self.request("POST", path, Some(json))
+    }
 }
 
 struct HttpClient {
@@ -872,7 +880,7 @@ fn bounded_line(reader: &mut impl BufRead, line: &mut String) -> io::Result<usiz
     Ok(n)
 }
 
-struct Body {
+pub(crate) struct Body {
     reader: BufReader<TcpStream>,
     framing: Framing,
 }
@@ -961,19 +969,17 @@ impl Read for Body {
     }
 }
 
-fn parse_sse(
+pub(crate) fn next_sse_payload(
     reader: &mut impl BufRead,
-    event: &mut dyn FnMut(StreamEvent) -> bool,
-) -> Result<GenerateStats, String> {
-    let mut stats = GenerateStats::default();
-    let mut line = String::new();
-    let mut data = String::new();
+    line: &mut String,
+    data: &mut String,
+) -> Result<Option<Value>, String> {
     loop {
-        if bounded_line(reader, &mut line).map_err(|e| e.to_string())? == 0 {
+        if bounded_line(reader, line).map_err(|e| e.to_string())? == 0 {
             return Err("stream closed before [DONE]".into());
         }
-        let line = line.trim_end_matches(['\r', '\n']);
-        if let Some(value) = line.strip_prefix("data:") {
+        let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+        if let Some(value) = trimmed.strip_prefix("data:") {
             if !data.is_empty() {
                 data.push('\n');
             }
@@ -983,52 +989,80 @@ fn parse_sse(
             }
             continue;
         }
-        if !line.is_empty() || data.is_empty() {
+        if !trimmed.is_empty() || data.is_empty() {
             continue;
         }
-        if data.trim() == "[DONE]" {
-            return Ok(stats);
+        let frame = std::mem::take(data);
+        if frame.trim() == "[DONE]" {
+            return Ok(None);
         }
         let payload: Value =
-            serde_json::from_str(&data).map_err(|e| format!("invalid SSE data: {e}"))?;
-        data.clear();
+            serde_json::from_str(&frame).map_err(|e| format!("invalid SSE data: {e}"))?;
         if !payload["error"].is_null() {
             return Err(error_message(&payload["error"])
                 .unwrap_or("server returned an SSE error")
                 .to_owned());
         }
-        let choice = &payload["choices"][0];
-        let delta = &choice["delta"];
-        if let Some(reasoning) = delta["reasoning_content"].as_str() {
-            if !event(StreamEvent::Reasoning(reasoning.to_owned())) {
-                return Ok(stats);
+        return Ok(Some(payload));
+    }
+}
+
+fn parse_sse(
+    reader: &mut impl BufRead,
+    event: &mut dyn FnMut(StreamEvent) -> bool,
+) -> Result<GenerateStats, String> {
+    let mut stats = GenerateStats::default();
+    let mut line = String::new();
+    let mut data = String::new();
+    loop {
+        match next_sse_payload(reader, &mut line, &mut data)? {
+            None => return Ok(stats),
+            Some(payload) => {
+                if !apply_sse_payload(&payload, &mut stats, event) {
+                    return Ok(stats);
+                }
             }
-        }
-        if let Some(content) = delta["content"].as_str() {
-            if !event(StreamEvent::Content(content.to_owned())) {
-                return Ok(stats);
-            }
-        }
-        if let Some(reason) = choice["finish_reason"].as_str() {
-            stats.finish_reason = reason.to_owned();
-        }
-        let usage = &payload["usage"];
-        if let Some(count) = usage["prompt_tokens"].as_u64() {
-            stats.prompt_tokens = count as usize;
-        }
-        if let Some(count) = usage["completion_tokens"].as_u64() {
-            stats.completion_tokens = count as usize;
-        }
-        if let Some(count) = usage["prompt_tokens_details"]["cached_tokens"].as_u64() {
-            stats.cached_tokens = count as usize;
-        }
-        if let Some(dps) = usage["decode_tok_s"].as_f64() {
-            stats.decode_tok_s = Some(dps);
-        }
-        if let Some(ttft) = usage["ttft_ms"].as_f64() {
-            stats.ttft_ms = Some(ttft);
         }
     }
+}
+
+fn apply_sse_payload(
+    payload: &Value,
+    stats: &mut GenerateStats,
+    event: &mut dyn FnMut(StreamEvent) -> bool,
+) -> bool {
+    let choice = &payload["choices"][0];
+    let delta = &choice["delta"];
+    if let Some(reasoning) = delta["reasoning_content"].as_str() {
+        if !event(StreamEvent::Reasoning(reasoning.to_owned())) {
+            return false;
+        }
+    }
+    if let Some(content) = delta["content"].as_str() {
+        if !event(StreamEvent::Content(content.to_owned())) {
+            return false;
+        }
+    }
+    if let Some(reason) = choice["finish_reason"].as_str() {
+        stats.finish_reason = reason.to_owned();
+    }
+    let usage = &payload["usage"];
+    if let Some(count) = usage["prompt_tokens"].as_u64() {
+        stats.prompt_tokens = count as usize;
+    }
+    if let Some(count) = usage["completion_tokens"].as_u64() {
+        stats.completion_tokens = count as usize;
+    }
+    if let Some(count) = usage["prompt_tokens_details"]["cached_tokens"].as_u64() {
+        stats.cached_tokens = count as usize;
+    }
+    if let Some(dps) = usage["decode_tok_s"].as_f64() {
+        stats.decode_tok_s = Some(dps);
+    }
+    if let Some(ttft) = usage["ttft_ms"].as_f64() {
+        stats.ttft_ms = Some(ttft);
+    }
+    true
 }
 
 #[cfg(test)]

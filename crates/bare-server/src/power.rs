@@ -111,3 +111,13 @@ impl Drop for NvmlDevice {
         unsafe { (self.shutdown)() };
     }
 }
+
+/// One-shot NVML sample for CLI tools that are not the serving process.
+pub struct GpuPowerReader;
+
+impl GpuPowerReader {
+    /// Current device power in milliwatts, when the NVIDIA driver reports it.
+    pub fn milliwatts() -> Option<u32> {
+        NvmlDevice::open()?.milliwatts()
+    }
+}

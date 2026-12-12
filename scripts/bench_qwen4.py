@@ -10,7 +10,7 @@ Examples:
     python3 scripts/bench_qwen4.py --full --fp8-dense --out /tmp/qwen4-full
     python3 scripts/bench_qwen4.py --url http://127.0.0.1:8080 --out /tmp/qwen4-http
 
-``bare bench`` emits one machine-readable line per run::
+``bare bench --json`` emits one machine-readable line per run::
 
     BARE_BENCH_JSON {"output_hash": "...", "decode_tok_s": 42.1, ...}
 
@@ -80,7 +80,7 @@ def hash_text(text: str) -> str:
 def bench(bare: str, model: str, *, tokens: int, spec: bool, fp8: bool, extra: list[str] | None = None,
           contexts: int | None = None, warmup: int = 0, iters: int = 1) -> dict:
     cmd = [
-        bare, "bench", model, "--tokens", str(tokens), "--warmup", str(warmup),
+        bare, "bench", model, "--json", "--tokens", str(tokens), "--warmup", str(warmup),
         "--iters", str(iters),
     ]
     if spec:

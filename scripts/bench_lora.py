@@ -64,7 +64,7 @@ def gpu_cmd(bare: str, *args: str, timeout: int = 900) -> tuple[int, str]:
 
 
 def bench(bare: str, model: str, adapter_dir: str, spec: bool, tokens: int) -> dict:
-    args = [bare, "bench", model, "--tokens", str(tokens), "--max-seq-len", "512",
+    args = [bare, "bench", model, "--json", "--tokens", str(tokens), "--max-seq-len", "512",
             "--os-reserve-gb", "2", "--lora", f"a={adapter_dir}"]
     if spec:
         args.append("--spec")

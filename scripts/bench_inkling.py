@@ -14,7 +14,7 @@ For each representative workload three ``bare bench`` runs are compared:
 
 The plain run uses ``bare bench --verify-baseline`` so its target-only greedy
 decode goes through the same block-verify kernel as speculative verification.
-All three must emit the same greedy FNV-1a token hash. ``bare bench`` emits one
+All three must emit the same greedy FNV-1a token hash. ``bare bench --json`` emits one
 machine-readable line per run::
 
     BARE_BENCH_JSON {"output_hash": "...", "decode_tok_s": 42.1, ...}
@@ -135,6 +135,7 @@ def bench(args: argparse.Namespace, mode: str, prompt: str, use_chat: bool) -> d
         args.bare,
         "bench",
         args.model,
+        "--json",
         "--tokens",
         str(args.tokens),
         "--warmup",

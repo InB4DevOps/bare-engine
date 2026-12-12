@@ -34,6 +34,7 @@ use bare_server::{
     InferenceBackend, ResponseFormat, ServeConfig, StreamEvent,
 };
 
+mod bench_cli;
 mod chat_cli;
 mod monitor_cli;
 mod qwen4_cli;
@@ -41,13 +42,17 @@ mod qwen_cli;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn print_help() {
-    println!(
+fn top_level_help() -> String {
+    format!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Run prefill and decode throughput benchmark\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    monitor  Watch live throughput, unified memory, and recent requests\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    monitor  Watch live throughput, unified memory, and recent requests\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version"
-    );
+    )
+}
+
+fn print_help() {
+    println!("{}", top_level_help());
 }
 
 fn parse_u64_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<u64, String> {
@@ -1292,14 +1297,81 @@ fn generate_target_verify_greedy(
     })
 }
 
+const BENCH_HELP: &str = "\
+bare bench [<model>] — Benchmark a running HTTP server or a locally loaded model.
+
+USAGE
+    bare bench [--url <http://host:port[/v1]>] [--api-key <key>] [--model <id>]
+               [--tokens <N>] [--warmup <N>] [--iters <N>] [--prompt <text>]
+               [--reasoning-effort <level>] [--json] [--no-color]
+    bare bench <model_dir_or_hf_repo> [--tokens <N>] [--warmup <N>] [--iters <N>]
+               [--max-seq-len <N>] [--draft-steps <auto|1..=7>]
+               [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>]
+               [--chat [--reasoning-effort <level>]]
+               [--spec | --drafter <dflash2|dspark|path>] [--fp8-dense]
+               [--shortlist-len <N>] [--no-shortlist] [--verify-baseline]
+               [--json-schema <spec>] [--lora [name=]path] [--default-lora <name>]
+               [--lora-scale <f32>] [--lora-merge] [--ssd-cache-dir <path>]
+               [--max-mem-gb <N>] [--os-reserve-gb <N>] [--json] [--no-color]
+
+With no model path, benchmark the running HTTP server. The default URL is
+http://127.0.0.1:8080, or BARE_CHAT_URL, or --url. BARE_API_KEY or --api-key
+authenticates. The model id comes from GET /v1/models unless --model is set.
+
+Pass <model_dir_or_hf_repo> to load a standalone engine. --url, --api-key, and
+--model apply only to the live-server form. Engine load flags apply only when a
+model path is given. --json prints a BARE_BENCH_JSON line. --no-color and
+NO_COLOR disable ANSI styling.
+";
+
+fn is_local_engine_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--fp8-dense"
+            | "--spec"
+            | "--drafter"
+            | "--exact-prefill"
+            | "--prefill-chunk"
+            | "--max-seq-len"
+            | "--max-mem-gb"
+            | "--os-reserve-gb"
+            | "--verify-baseline"
+            | "--lora"
+            | "--default-lora"
+            | "--lora-scale"
+            | "--lora-merge"
+            | "--shortlist-len"
+            | "--no-shortlist"
+            | "--ssd-cache-dir"
+            | "--draft-steps"
+            | "--json-schema"
+    )
+}
+
+fn drafter_label(name: &'static str) -> &'static str {
+    match name {
+        "dflash2" => "DFlash2",
+        "dspark" => "DSpark",
+        other => other,
+    }
+}
+
 fn run_bench(args: &[String]) -> Result<(), String> {
+    let text = bench_output(args)?;
+    print!("{text}");
+    Ok(())
+}
+
+fn bench_output(args: &[String]) -> Result<String, String> {
     let mut model_dir: Option<PathBuf> = None;
     let mut tokens: usize = 64;
+    let mut tokens_set = false;
     let mut max_seq_len: Option<usize> = None;
     let mut draft_steps: usize = DRAFT_STEPS_AUTO;
     let mut prompt = String::from("The capital of France is");
+    let mut prompt_set = false;
     let mut chat = false;
-    let mut reasoning_effort = None;
+    let mut reasoning_raw: Option<String> = None;
     let mut prefill_chunk: Option<usize> = None;
     let mut exact_prefill = false;
     let mut fp8_dense = false;
@@ -1313,9 +1385,18 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let mut json_schema: Option<String> = None;
     let mut ssd_dir: Option<PathBuf> = None;
     let mut verify_baseline = false;
+    let mut url: Option<String> = None;
+    let mut api_key: Option<String> = None;
+    let mut requested_model: Option<String> = None;
+    let mut emit_json = false;
+    let mut no_color = false;
+    let mut local_only: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
+        if is_local_engine_flag(args[i].as_str()) && local_only.is_none() {
+            local_only = Some(args[i].clone());
+        }
         if shortlist.parse_flag(args, &mut i)? || lora_flags.parse_flag(args, &mut i)? {
             i += 1;
             continue;
@@ -1325,7 +1406,15 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             continue;
         }
         match args[i].as_str() {
-            "--tokens" => tokens = parse_u64_flag(args, &mut i, "--tokens")? as usize,
+            "--url" => url = Some(parse_str_flag(args, &mut i, "--url")?),
+            "--api-key" => api_key = Some(parse_str_flag(args, &mut i, "--api-key")?),
+            "--model" => requested_model = Some(parse_str_flag(args, &mut i, "--model")?),
+            "--json" => emit_json = true,
+            "--no-color" => no_color = true,
+            "--tokens" => {
+                tokens = parse_u64_flag(args, &mut i, "--tokens")? as usize;
+                tokens_set = true;
+            }
             "--verify-baseline" => verify_baseline = true,
             "--json-schema" => json_schema = Some(parse_str_flag(args, &mut i, "--json-schema")?),
             "--ssd-cache-dir" => {
@@ -1348,11 +1437,13 @@ fn run_bench(args: &[String]) -> Result<(), String> {
                 drafter_choice = parse_drafter_flag(args, &mut i)?;
                 use_spec = true;
             }
-            "--prompt" => prompt = parse_str_flag(args, &mut i, "--prompt")?,
+            "--prompt" => {
+                prompt = parse_str_flag(args, &mut i, "--prompt")?;
+                prompt_set = true;
+            }
             "--chat" => chat = true,
             "--reasoning-effort" => {
-                let value = parse_str_flag(args, &mut i, "--reasoning-effort")?;
-                reasoning_effort = Some(parse_reasoning_effort_str(&value)?);
+                reasoning_raw = Some(parse_str_flag(args, &mut i, "--reasoning-effort")?);
             }
             "--spec" => use_spec = true,
             "--max-mem-gb" => {
@@ -1363,12 +1454,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
                 let gb = parse_u64_flag(args, &mut i, "--os-reserve-gb")?;
                 mem_cfg.os_reserve_bytes = Some(gb.saturating_mul(GIB));
             }
-            "-h" | "--help" => {
-                println!(
-                    "USAGE: bare bench <model_dir_or_hf_repo> [--tokens <N>] [--warmup <N>] [--iters <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>] [--chat [--reasoning-effort <level>]] [--spec | --drafter <dflash2|dspark|path>] [--fp8-dense] [--shortlist-len <N>] [--no-shortlist] [--verify-baseline] [--json-schema <spec>]"
-                );
-                return Ok(());
-            }
+            "-h" | "--help" => return Ok(BENCH_HELP.to_owned()),
             other if !other.starts_with('-') && model_dir.is_none() => {
                 model_dir = Some(PathBuf::from(other));
             }
@@ -1377,12 +1463,79 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    if !chat && reasoning_effort.is_some() {
+    let presentation = bench_cli::Presentation {
+        json: emit_json,
+        no_color,
+    };
+    if model_dir.is_none() {
+        if let Some(flag) = local_only {
+            return Err(format!(
+                "usage: bare bench <model_dir_or_hf_repo> is required for {flag}. Live-server bare bench benchmarks the running server as configured; pass a model path to run a standalone engine benchmark."
+            ));
+        }
+        if !prompt_set {
+            prompt = bench_cli::HTTP_DEFAULT_PROMPT.to_owned();
+        }
+        if !tokens_set {
+            tokens = bench_cli::HTTP_DEFAULT_TOKENS;
+        }
+        let reasoning_effort = if let Some(value) = reasoning_raw {
+            parse_reasoning_effort_str(&value)?;
+            value
+        } else {
+            "off".to_owned()
+        };
+        let resolved_url = url
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                env::var("BARE_CHAT_URL")
+                    .ok()
+                    .filter(|value| !value.is_empty())
+            })
+            .unwrap_or_else(|| chat_cli::DEFAULT_URL.to_owned());
+        let resolved_key = api_key.filter(|value| !value.is_empty()).or_else(|| {
+            env::var("BARE_API_KEY")
+                .ok()
+                .filter(|value| !value.is_empty())
+        });
+        let view = bench_cli::benchmark_http(&bench_cli::HttpBench {
+            url: resolved_url,
+            api_key: resolved_key,
+            model: requested_model.filter(|value| !value.is_empty()),
+            prompt,
+            tokens,
+            warmup,
+            iters,
+            reasoning_effort,
+            json: emit_json,
+        })?;
+        return Ok(bench_cli::format_report(
+            &view,
+            bench_cli::color_enabled(no_color),
+            bench_cli::terminal_cols(),
+        ));
+    }
+    if url.is_some() || api_key.is_some() || requested_model.is_some() {
+        let flag = if url.is_some() {
+            "--url"
+        } else if api_key.is_some() {
+            "--api-key"
+        } else {
+            "--model"
+        };
+        return Err(format!(
+            "{flag} cannot be combined with <model_dir_or_hf_repo>. Omit the model path to benchmark the running server."
+        ));
+    }
+    if !chat && reasoning_raw.is_some() {
         return Err("--reasoning-effort requires --chat in bare bench".into());
     }
-    let reasoning_effort = reasoning_effort.unwrap_or(0.9);
-    let model_spec =
-        model_dir.ok_or_else(|| String::from("usage: bare bench <model_dir_or_hf_repo> ..."))?;
+    let reasoning_effort = reasoning_raw
+        .as_deref()
+        .map(parse_reasoning_effort_str)
+        .transpose()?
+        .unwrap_or(0.9);
+    let model_spec = model_dir.expect("model path is set");
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     if is_qwen4_dir(&dir) {
         let mut opts = qwen4_cli_opts(
@@ -1408,7 +1561,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             raw: !chat,
             max_tokens: tokens,
         };
-        return qwen4_cli::bench_qwen4(&dir, &opts, &req);
+        return qwen4_cli::bench_qwen4(&dir, &opts, &req, presentation);
     }
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
         warn_no_spec(use_spec, draft_steps);
@@ -1427,7 +1580,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         } else {
             prompt
         };
-        return qwen_cli::run_bench(&dir, opts, &prompt, tokens);
+        return qwen_cli::run_bench(&dir, opts, &prompt, tokens, presentation);
     }
     let t_load = Instant::now();
 
@@ -1510,6 +1663,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
     let mut accept_sum = 0.0f64;
     let mut generated = 0usize;
     let mut hashes: Vec<u64> = Vec::with_capacity(bench_iters);
+    let mut samples = Vec::with_capacity(bench_iters);
     let mut graph_ms = 0.0f64;
 
     if let Some(dspark) = dspark_opt.as_mut() {
@@ -1526,7 +1680,6 @@ fn run_bench(args: &[String]) -> Result<(), String> {
                 &mut |_| true,
             )?;
         }
-        let mut last = None;
         for _ in 0..bench_iters {
             engine.reset_caches()?;
             let gen = generate_speculative_with_lookup_history(
@@ -1539,7 +1692,9 @@ fn run_bench(args: &[String]) -> Result<(), String> {
                 draft_steps,
                 &mut |_| true,
             )?;
-            prefill_sum += prompt_ids.len() as f64 / (gen.prefill_ms / 1000.0).max(f64::EPSILON);
+            let prefill_tok_s =
+                prompt_ids.len() as f64 / (gen.prefill_ms / 1000.0).max(f64::EPSILON);
+            prefill_sum += prefill_tok_s;
             decode_sum += gen.decode_tok_s;
             decode_best = decode_best.max(gen.decode_tok_s);
             ttft_sum += gen.prefill_ms;
@@ -1547,52 +1702,17 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             accept_sum += gen.accept_rate_pct;
             generated += gen.token_ids.len();
             hashes.push(fnv1a_tokens(&gen.token_ids));
-            last = Some(gen);
-        }
-        if let Some(gen) = last {
-            println!(
-                "=== BARE Benchmark ({} Speculative, K={}, warmup={warmup}, iters={bench_iters}) ===",
-                dspark.name(),
-                format_draft_steps(gen.draft_steps)
-            );
-            println!(
-                "Cold Load      : {:.1} ms (mode={})",
-                load_ms,
-                engine.load_mode()
-            );
-            println!("Prompt Toks    : {}", prompt_ids.len());
-            println!("Generated Toks : {}", gen.token_ids.len());
-            println!(
-                "Prefill Chunk  : {} rows (engine arena {:.0} MiB)",
-                engine.prefill_chunk().min(engine.prefill_capacity()),
-                engine.arena_bytes() as f64 / (1024.0 * 1024.0)
-            );
-            println!(
-                "Final Decode   : {} tokens in {:.1} ms ({:.2} tok/s | steps={} | tokens/step={:.2})",
-                gen.token_ids.len(),
-                gen.decode_ms,
-                gen.decode_tok_s,
-                gen.steps,
-                gen.mean_accept_len
-            );
-            println!(
-                "TPOT / Spec    : mean={:.2} ms | median={:.2} ms | accept_rate={:.1}% | unique_experts/layer={:.1}",
-                gen.mean_tpot_ms,
-                gen.median_tpot_ms,
-                gen.accept_rate_pct,
-                gen.mean_unique_experts_per_layer
-            );
-            println!(
-                "Draft Length   : mean_K={:.2} | k_switches={}",
-                gen.mean_draft_steps, gen.k_switches
-            );
-            if let Some(lookup_steps) = gen.lookup_steps {
-                println!("Suffix Lookup  : lookup_steps={lookup_steps}/{}", gen.steps);
-            }
-            println!(
-                "Breakdown      : draft={:.1} ms | verify={:.1} ms | commit={:.1} ms",
-                gen.draft_ms, gen.verify_ms, gen.commit_ms
-            );
+            samples.push(bench_cli::IterStat {
+                prompt_tokens: prompt_ids.len(),
+                cached_tokens: 0,
+                output_tokens: gen.token_ids.len(),
+                decode_tok_s: gen.decode_tok_s,
+                ttft_ms: gen.prefill_ms,
+                took_ms: gen.prefill_ms + gen.decode_ms,
+                prefill_tok_s,
+                accept_rate_pct: gen.accept_rate_pct,
+                mean_k: gen.mean_draft_steps,
+            });
         }
     } else {
         for _ in 0..warmup {
@@ -1604,7 +1724,6 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             }
         }
         graph_ms = engine.graph_capture_ms;
-        let mut last = None;
         for _ in 0..bench_iters {
             engine.reset_caches()?;
             let gen = if verify_baseline {
@@ -1612,30 +1731,25 @@ fn run_bench(args: &[String]) -> Result<(), String> {
             } else {
                 engine.generate_greedy(&prompt_ids, tokens)?
             };
-            prefill_sum += prompt_ids.len() as f64 / (gen.prefill_ms / 1000.0).max(f64::EPSILON);
+            let prefill_tok_s =
+                prompt_ids.len() as f64 / (gen.prefill_ms / 1000.0).max(f64::EPSILON);
+            prefill_sum += prefill_tok_s;
             decode_sum += gen.decode_tok_s;
             decode_best = decode_best.max(gen.decode_tok_s);
             ttft_sum += gen.prefill_ms;
             generated += gen.token_ids.len();
             hashes.push(fnv1a_tokens(&gen.token_ids));
-            last = Some(gen);
-        }
-        if let Some(gen) = last {
-            println!("=== BARE Benchmark (greedy, warmup={warmup}, iters={bench_iters}) ===");
-            println!(
-                "Cold Load    : {:.1} ms (mode={})",
-                load_ms,
-                engine.load_mode()
-            );
-            println!("Graph Capture: {:.1} ms", graph_ms);
-            println!("Prompt Toks  : {}", prompt_ids.len());
-            println!(
-                "Final Decode : {} tokens in {:.1} ms ({:.2} tok/s | ~{:.1} GB/s effective)",
-                gen.token_ids.len(),
-                gen.decode_ms,
-                gen.decode_tok_s,
-                gen.decode_tok_s * 5.35
-            );
+            samples.push(bench_cli::IterStat {
+                prompt_tokens: prompt_ids.len(),
+                cached_tokens: 0,
+                output_tokens: gen.token_ids.len(),
+                decode_tok_s: gen.decode_tok_s,
+                ttft_ms: gen.prefill_ms,
+                took_ms: gen.prefill_ms + gen.decode_ms,
+                prefill_tok_s,
+                accept_rate_pct: 0.0,
+                mean_k: 0.0,
+            });
         }
     }
 
@@ -1668,20 +1782,24 @@ fn run_bench(args: &[String]) -> Result<(), String> {
         "lora_merge": lora_cfg.merge,
         "lora_scale": lora_cfg.scale,
     });
-    println!("BARE_BENCH_JSON {json}");
-    println!(
-        "Inkling bench: load {:.1} ms | TTFT {:.1} ms | prefill {:.1} tok/s | decode {:.1} tok/s (best {:.1}) | mean_k {:.2} | accept {:.1}% | hash {} | deterministic {}",
-        load_ms,
-        ttft_sum / n,
-        prefill_sum / n,
-        decode_sum / n,
-        decode_best,
-        mean_k_sum / n,
-        accept_sum / n,
-        output_hash,
-        deterministic
-    );
-    Ok(())
+    let mut tags = Vec::new();
+    if fp8_dense {
+        tags.push("fp8-dense");
+    }
+    if let Some(drafter) = dspark_opt.as_ref() {
+        tags.push(drafter_label(drafter.name()));
+    } else if verify_baseline {
+        tags.push("verify-baseline");
+    }
+    Ok(bench_cli::render_local(bench_cli::LocalReport {
+        model_id: bench_cli::path_label(&dir),
+        mode_summary: bench_cli::join_mode("local", &tags, warmup, bench_iters),
+        iterations: samples,
+        cold_load_ms: load_ms,
+        output_hash: Some(output_hash),
+        json,
+        presentation,
+    }))
 }
 
 fn response_schema(format: &ResponseFormat) -> Result<Option<Schema>, String> {
@@ -3945,5 +4063,371 @@ mod inkling_cli_tests {
         assert!(run_bench(&["--lora-scale".into()]).is_err());
         assert!(run_serve(&["--lora".into()]).is_err());
         assert!(crate::chat_cli::run(&["--lora".into()]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod bench_http_tests {
+    use super::*;
+    use std::io::{IsTerminal, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    struct Captured {
+        method: String,
+        path: String,
+        headers: String,
+        body: String,
+    }
+
+    /// Loopback stand-in for `bare serve`: `/v1/models`, SSE chat, and `/telemetry/v1`.
+    fn spawn_mock(monitor_ok: bool) -> (String, Arc<Mutex<Vec<Captured>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&captured);
+        thread::spawn(move || {
+            let started = Instant::now();
+            let mut idle = Instant::now();
+            let mut seen = false;
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        seen = true;
+                        idle = Instant::now();
+                        handle_client(stream, &log, monitor_ok);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if seen && idle.elapsed() > Duration::from_secs(5) {
+                            break;
+                        }
+                        if started.elapsed() > Duration::from_secs(20) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{address}"), captured)
+    }
+
+    fn handle_client(mut stream: TcpStream, log: &Mutex<Vec<Captured>>, monitor_ok: bool) {
+        stream.set_nonblocking(false).ok();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        let Some((method, path, headers, body)) = read_request(&mut stream) else {
+            return;
+        };
+        log.lock().unwrap().push(Captured {
+            method: method.clone(),
+            path: path.clone(),
+            headers,
+            body,
+        });
+        let response = match (method.as_str(), path.as_str()) {
+            ("GET", "/v1/models") => http_ok(
+                "application/json",
+                r#"{"object":"list","data":[{"id":""},{"id":"hermes-live"}]}"#,
+            ),
+            ("POST", "/v1/chat/completions") => http_ok("text/event-stream", CHAT_SSE),
+            ("GET", "/telemetry/v1") if monitor_ok => http_ok(
+                "application/json",
+                r#"{"instance_id":"mock","sample_ms":1,"model":"hermes-live","output_tokens_total":128,"prefill_tokens_total":42,"active_requests":0,"queued_requests":0,"memory":{"total_bytes":137438953472,"available_bytes":55834574848},"gpu_power_mw":36800,"recent_requests":[]}"#,
+            ),
+            _ => http_response(
+                "404 Not Found",
+                "application/json",
+                r#"{"error":{"message":"not found"}}"#,
+            ),
+        };
+        let _ = stream.write_all(&response);
+    }
+
+    const CHAT_SSE: &str = "\
+data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n\
+data: {\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":128,\"prompt_tokens_details\":{\"cached_tokens\":0},\"ttft_ms\":75,\"decode_tok_s\":146.0,\"accept_rate_pct\":0,\"mean_k\":0}}\n\n\
+data: [DONE]\n\n";
+
+    fn http_ok(content_type: &str, body: &str) -> Vec<u8> {
+        http_response("200 OK", content_type, body)
+    }
+
+    fn http_response(status: &str, content_type: &str, body: &str) -> Vec<u8> {
+        let header = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let mut bytes = header.into_bytes();
+        bytes.extend_from_slice(body.as_bytes());
+        bytes
+    }
+
+    fn read_request(stream: &mut TcpStream) -> Option<(String, String, String, String)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0_u8; 2048];
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => return None,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(_) => return None,
+            }
+            let Some(end) = buf.windows(4).position(|window| window == b"\r\n\r\n") else {
+                if buf.len() > 1024 * 1024 {
+                    return None;
+                }
+                continue;
+            };
+            let header_end = end + 4;
+            let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let length = content_length(&headers);
+            while buf.len() < header_end + length {
+                match stream.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+            }
+            let body_end = (header_end + length).min(buf.len());
+            let body = String::from_utf8_lossy(&buf[header_end..body_end]).into_owned();
+            let request = headers.lines().next().unwrap_or("");
+            let mut parts = request.split_whitespace();
+            let method = parts.next().unwrap_or("").to_owned();
+            let path = parts.next().unwrap_or("").to_owned();
+            return Some((method, path, headers, body));
+        }
+    }
+
+    fn content_length(headers: &str) -> usize {
+        for line in headers.lines() {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case("content-length") {
+                return value.trim().parse().unwrap_or(0);
+            }
+        }
+        0
+    }
+
+    fn args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    fn json_line(text: &str) -> serde_json::Value {
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("BARE_BENCH_JSON "))
+            .expect("json line");
+        serde_json::from_str(&line["BARE_BENCH_JSON ".len()..]).unwrap()
+    }
+
+    #[test]
+    fn top_level_help_lists_monitor_and_the_updated_bench_command() {
+        let help = top_level_help();
+        assert!(
+            help.contains("bench    Benchmark a running server or use bare bench <model> locally")
+        );
+        assert!(
+            help.contains("monitor  Watch live throughput, unified memory, and recent requests")
+        );
+        let bench_help = bench_output(&args(&["--help"])).unwrap();
+        assert!(bench_help.contains("bare bench [<model>]"));
+        assert!(bench_help.contains("Benchmark a running HTTP server or a locally loaded model"));
+        assert!(bench_help.contains("--url"));
+        assert!(bench_help.contains("--api-key"));
+        assert!(bench_help.contains("--model"));
+        assert!(bench_help.contains("--json"));
+        assert!(bench_help.contains("--no-color"));
+        assert!(bench_help.contains("--reasoning-effort"));
+    }
+
+    #[test]
+    fn local_engine_flags_require_a_model_path() {
+        let cases: &[&[&str]] = &[
+            &["--fp8-dense"],
+            &["--spec"],
+            &["--drafter", "dflash2"],
+            &["--exact-prefill"],
+            &["--prefill-chunk", "32"],
+            &["--max-seq-len", "512"],
+            &["--max-mem-gb", "8"],
+            &["--os-reserve-gb", "2"],
+            &["--verify-baseline"],
+            &["--lora", "a=/tmp/a"],
+            &["--default-lora", "a"],
+            &["--lora-scale", "1.5"],
+            &["--lora-merge"],
+            &["--shortlist-len", "128"],
+            &["--no-shortlist"],
+            &["--ssd-cache-dir", "/tmp"],
+            &["--draft-steps", "2"],
+            &["--json-schema", "{}"],
+        ];
+        for case in cases {
+            let error = bench_output(&args(case)).unwrap_err();
+            assert!(error.contains("usage: bare bench"), "{case:?} -> {error}");
+            assert!(error.contains("running server"), "{case:?} -> {error}");
+        }
+    }
+
+    #[test]
+    fn http_flags_cannot_be_combined_with_a_model_path() {
+        for (flag, value) in [
+            ("--url", "http://127.0.0.1:9"),
+            ("--api-key", "secret"),
+            ("--model", "hermes"),
+        ] {
+            let error = bench_output(&args(&[flag, value, "/tmp/not-a-bare-model"])).unwrap_err();
+            assert!(
+                error.contains(&format!(
+                    "{flag} cannot be combined with <model_dir_or_hf_repo>"
+                )),
+                "{flag} -> {error}"
+            );
+            assert!(error.contains("Omit the model path"), "{flag} -> {error}");
+        }
+        let error = bench_output(&args(&[
+            "--reasoning-effort",
+            "high",
+            "/tmp/not-a-bare-model",
+        ]))
+        .unwrap_err();
+        assert!(error.contains("--reasoning-effort requires --chat"));
+    }
+
+    #[test]
+    fn connect_failure_names_the_url_and_the_local_alternative() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let url = format!("http://127.0.0.1:{port}");
+        let error = bench_output(&args(&["--url", &url])).unwrap_err();
+        assert!(error.contains(&format!("Could not connect to {url}")));
+        assert!(error.contains(
+            "Start bare serve <model> or run bare bench <model_dir_or_hf_repo> directly."
+        ));
+    }
+
+    #[test]
+    fn http_bench_discovers_the_server_and_renders_without_json_by_default() {
+        let (url, log) = spawn_mock(true);
+        let text = bench_output(&args(&["--url", &url, "--no-color"])).unwrap();
+        assert!(text.contains("BARE / BENCHMARK"));
+        assert!(text.contains("● COMPLETED"));
+        assert!(text.contains("hermes-live"));
+        assert!(text.contains(&format!("{url} · warmup 0 · 1 iter")));
+        assert!(text.contains("146.0 tok/s"));
+        assert!(text.contains("75ms"));
+        assert!(text.contains("560.0 tok/s"));
+        assert!(text.contains("42 prompt · 0 reused"));
+        assert!(text.contains("Greedy target decode"));
+        assert!(text.contains("76.0 / 128.0 GiB"));
+        assert!(text.contains("36.8 W"));
+        assert!(text.contains("Iterations"));
+        assert!(text.contains("#1"));
+        assert!(!text.contains("BARE_BENCH_JSON"));
+        assert!(!text.contains('\u{1b}'));
+        assert!(!text.contains("0.0% accept"));
+        assert!(!text.contains("mean_k"));
+
+        let posts: Vec<serde_json::Value> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|item| item.method == "POST")
+            .map(|item| serde_json::from_str(&item.body).unwrap())
+            .collect();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["model"], serde_json::json!("hermes-live"));
+        assert_eq!(posts[0]["max_tokens"], serde_json::json!(128));
+        assert_eq!(posts[0]["temperature"], serde_json::json!(0.0));
+        assert_eq!(posts[0]["stream"], serde_json::json!(true));
+        assert_eq!(
+            posts[0]["stream_options"]["include_usage"],
+            serde_json::json!(true)
+        );
+        assert_eq!(posts[0]["reasoning_effort"], serde_json::json!("off"));
+        let prompt = posts[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(prompt.contains("Vec<i64>"));
+        assert!(log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|item| item.method == "GET" && item.path == "/v1/models"));
+        assert!(log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|item| item.method == "GET" && item.path == "/telemetry/v1"));
+
+        let plain = bench_output(&args(&["--url", &url])).unwrap();
+        if !std::io::stdout().is_terminal() || std::env::var_os("NO_COLOR").is_some() {
+            assert!(!plain.contains('\u{1b}'), "non-TTY output must stay plain");
+        }
+        assert!(!plain.contains("BARE_BENCH_JSON"));
+
+        let json_text = bench_output(&args(&["--url", &url, "--json", "--no-color"])).unwrap();
+        assert!(json_text.contains("BARE / BENCHMARK"));
+        let json = json_line(&json_text);
+        assert_eq!(json["model"], serde_json::json!("hermes-live"));
+        assert_eq!(json["endpoint"], serde_json::json!(url));
+        assert_eq!(json["decode_tok_s"], serde_json::json!(146.0));
+        assert_eq!(json["ttft_ms"], serde_json::json!(75.0));
+        assert_eq!(json["prompt_tokens"], serde_json::json!(42));
+        assert_eq!(json["cached_tokens"], serde_json::json!(0));
+        assert_eq!(json["completion_tokens"], serde_json::json!(128));
+        assert_eq!(json["spec"], serde_json::json!(false));
+        assert_eq!(json["warmup"], serde_json::json!(0));
+        assert_eq!(json["iters"], serde_json::json!(1));
+    }
+
+    #[test]
+    fn http_bench_keeps_explicit_tokens_and_accepts_reasoning_without_chat() {
+        let (url, log) = spawn_mock(false);
+        let text = bench_output(&args(&[
+            "--url",
+            &url,
+            "--tokens",
+            "64",
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "--api-key",
+            "secret-key",
+            "--model",
+            "custom-id",
+            "--reasoning-effort",
+            "high",
+            "--no-color",
+        ]))
+        .unwrap();
+        assert!(text.contains(&format!("{url} · warmup 1 · 2 iters")));
+        assert!(text.contains("Run summary"));
+        assert!(!text.contains("GPU power"));
+        assert!(!text.contains("76.0 / 128.0 GiB"));
+        assert!(text.contains("custom-id"));
+        assert!(!text.contains('\u{1b}'));
+
+        let captured = log.lock().unwrap();
+        let posts: Vec<&Captured> = captured
+            .iter()
+            .filter(|item| item.method == "POST")
+            .collect();
+        assert_eq!(posts.len(), 3);
+        for post in &posts {
+            assert!(post.headers.contains("Authorization: Bearer secret-key"));
+            let body: serde_json::Value = serde_json::from_str(&post.body).unwrap();
+            assert_eq!(body["model"], serde_json::json!("custom-id"));
+            assert_eq!(body["reasoning_effort"], serde_json::json!("high"));
+            assert!(!post.body.contains("\"chat\""));
+        }
+        let warmup: serde_json::Value = serde_json::from_str(&posts[0].body).unwrap();
+        let timed: serde_json::Value = serde_json::from_str(&posts[1].body).unwrap();
+        assert_eq!(warmup["max_tokens"], serde_json::json!(16));
+        assert_eq!(timed["max_tokens"], serde_json::json!(64));
+        assert_ne!(timed["max_tokens"], serde_json::json!(128));
     }
 }

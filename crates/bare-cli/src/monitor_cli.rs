@@ -615,7 +615,7 @@ fn request_cells(row: &RecentRequest, compact: bool) -> ([String; 8], Color) {
     )
 }
 
-fn duration(ms: f64) -> String {
+pub(crate) fn duration(ms: f64) -> String {
     if ms >= 1000.0 {
         format!("{:.1}s", ms / 1000.0)
     } else {

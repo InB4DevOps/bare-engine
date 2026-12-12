@@ -15,6 +15,8 @@ pub mod metrics;
 pub mod monitor;
 #[cfg(target_os = "linux")]
 mod power;
+#[cfg(target_os = "linux")]
+pub use power::GpuPowerReader;
 mod refusal_guard;
 // Share the runtime affinity implementation without changing workspace dependencies.
 #[path = "../../bare-runtime/src/affinity.rs"]

@@ -178,28 +178,68 @@ pub fn run_inference(
     Ok(())
 }
 
-pub fn run_bench(dir: &Path, opts: QwenOpts, prompt: &str, tokens: usize) -> Result<(), String> {
+pub fn run_bench(
+    dir: &Path,
+    opts: QwenOpts,
+    prompt: &str,
+    tokens: usize,
+    presentation: crate::bench_cli::Presentation,
+) -> Result<String, String> {
+    let fp8_dense = opts.fp8_lm_head;
     let mut q = load(dir, opts)?;
     let ids = q.tokenizer.encode(prompt, false)?;
     // Warm-up captures the decode graph outside the timed run.
     q.engine.reset_caches()?;
     let _ = generate_stream(&mut q.engine, &ids[..ids.len().min(16)], 2, &SamplingParams::default(), &mut |_| true)?;
     q.engine.reset_caches()?;
-    let gen = generate_stream(&mut q.engine, &ids, tokens, &SamplingParams::default(), &mut |_| true)?;
-    println!("=== BARE Benchmark (qwen3_moe) ===");
-    println!("Cold Load      : {:.1} ms (max_seq_len={})", q.load_ms, q.engine.max_seq_len);
-    println!("Prompt Toks    : {}", ids.len());
-    println!("Generated Toks : {}", gen.token_ids.len());
-    println!("Prefill        : {:.1} ms", gen.prefill_ms);
-    println!(
-        "Decode         : {} tokens in {:.1} ms ({:.2} tok/s | TPOT {:.2} ms)",
-        gen.token_ids.len(),
-        gen.decode_ms,
-        gen.decode_tok_s,
-        if gen.decode_tok_s > 0.0 { 1000.0 / gen.decode_tok_s } else { 0.0 }
-    );
-    println!("Output Hash    : {:016x}", fnv1a(&gen.token_ids));
-    Ok(())
+    let gen = generate_stream(
+        &mut q.engine,
+        &ids,
+        tokens,
+        &SamplingParams::default(),
+        &mut |_| true,
+    )?;
+    let prefill_tok_s = ids.len() as f64 / (gen.prefill_ms / 1000.0).max(f64::EPSILON);
+    let output_hash = format!("{:016x}", fnv1a(&gen.token_ids));
+    let json = serde_json::json!({
+        "model": dir.to_string_lossy(),
+        "spec": false,
+        "fp8_dense": fp8_dense,
+        "prompt_tokens": ids.len(),
+        "completion_tokens": gen.token_ids.len(),
+        "cold_load_ms": q.load_ms,
+        "ttft_ms": gen.prefill_ms,
+        "prefill_tok_s": prefill_tok_s,
+        "decode_tok_s": gen.decode_tok_s,
+        "decode_tok_s_best": gen.decode_tok_s,
+        "mean_k": 0.0,
+        "accept_rate_pct": 0.0,
+        "output_hash": output_hash,
+        "warmup": 1,
+        "iters": 1,
+    });
+    let tags: &[&str] = if fp8_dense { &["fp8-dense"] } else { &[] };
+    Ok(crate::bench_cli::render_local(
+        crate::bench_cli::LocalReport {
+            model_id: crate::bench_cli::path_label(dir),
+            mode_summary: crate::bench_cli::join_mode("local", tags, 1, 1),
+            iterations: vec![crate::bench_cli::IterStat {
+                prompt_tokens: ids.len(),
+                cached_tokens: 0,
+                output_tokens: gen.token_ids.len(),
+                decode_tok_s: gen.decode_tok_s,
+                ttft_ms: gen.prefill_ms,
+                took_ms: gen.prefill_ms + gen.decode_ms,
+                prefill_tok_s,
+                accept_rate_pct: 0.0,
+                mean_k: 0.0,
+            }],
+            cold_load_ms: q.load_ms,
+            output_hash: Some(output_hash),
+            json,
+            presentation,
+        },
+    ))
 }
 
 /// Incremental detokenizer: emits only text that is complete UTF-8 (no trailing U+FFFD).

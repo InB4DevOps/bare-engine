@@ -978,7 +978,12 @@ fn generate_with_text(
 // `bare bench`
 // ---------------------------------------------------------------------------------------
 
-pub fn bench_qwen4(model_dir: &Path, opts: &Qwen4CliOptions, req: &RunRequest) -> Result<(), String> {
+pub fn bench_qwen4(
+    model_dir: &Path,
+    opts: &Qwen4CliOptions,
+    req: &RunRequest,
+    presentation: crate::bench_cli::Presentation,
+) -> Result<String, String> {
     let text = Qwen4Text::from_dir(model_dir, Qwen4Config::from_dir(model_dir)?.vocab_size);
     let mut rt = load_qwen4_engine(model_dir, opts)?;
     let prompt = render_prompt(&text, &req.prompt, req.raw, opts)?;
@@ -1008,7 +1013,9 @@ pub fn bench_qwen4(model_dir: &Path, opts: &Qwen4CliOptions, req: &RunRequest) -
     let mut accept = 0.0;
     let mut mean_k = 0.0;
     let mut tokens = 0usize;
-    for _ in 0..opts.iters.max(1) {
+    let bench_iters = opts.iters.max(1);
+    let mut samples = Vec::with_capacity(bench_iters);
+    for _ in 0..bench_iters {
         rt.engine.reset_caches()?;
         output.clear();
         let t = Instant::now();
@@ -1017,40 +1024,69 @@ pub fn bench_qwen4(model_dir: &Path, opts: &Qwen4CliOptions, req: &RunRequest) -
             effort, &sampling, &text, &mut output, &mut no_events, &mut parser,
         )?;
         let elapsed_ms = t.elapsed().as_secs_f64() * 1000.0;
-        ttft += result.ttft_ms.unwrap_or(elapsed_ms);
+        let ttft_ms = result.ttft_ms.unwrap_or(elapsed_ms);
+        let prefill_tok_s =
+            prompt.len() as f64 / (result.gen.prefill_ms / 1000.0).max(f64::EPSILON);
+        let accept_rate = result.accept.unwrap_or(0.0);
+        let mean_k_i = result.mean_k.unwrap_or(0.0);
+        let output_tokens = result.gen.token_ids.len();
+        ttft += ttft_ms;
         decode += result.gen.decode_tok_s;
-        prefill += prompt.len() as f64 / (result.gen.prefill_ms / 1000.0).max(f64::EPSILON);
-        accept += result.accept.unwrap_or(0.0);
-        mean_k += result.mean_k.unwrap_or(0.0);
-        tokens += result.gen.token_ids.len();
+        prefill += prefill_tok_s;
+        accept += accept_rate;
+        mean_k += mean_k_i;
+        tokens += output_tokens;
+        samples.push(crate::bench_cli::IterStat {
+            prompt_tokens: prompt.len(),
+            cached_tokens: 0,
+            output_tokens,
+            decode_tok_s: result.gen.decode_tok_s,
+            ttft_ms,
+            took_ms: elapsed_ms,
+            prefill_tok_s,
+            accept_rate_pct: accept_rate,
+            mean_k: mean_k_i,
+        });
     }
-    let n = opts.iters.max(1) as f64;
+    let n = bench_iters as f64;
+    let output_hash = hash_tokens(&output);
     let json = serde_json::json!({
         "model": model_dir.to_string_lossy(),
         "spec": opts.use_spec,
         "fp8_dense": opts.fp8_dense,
         "prompt_tokens": prompt.len(),
-        "completion_tokens": tokens / opts.iters.max(1),
+        "completion_tokens": tokens / bench_iters,
         "cold_load_ms": rt.load_ms,
         "ttft_ms": ttft / n,
         "prefill_tok_s": prefill / n,
         "decode_tok_s": decode / n,
         "accept_rate_pct": accept / n,
         "mean_k": mean_k / n,
-        "output_hash": hash_tokens(&output),
+        "output_hash": output_hash,
         "rss_mib": peak_rss_mib(),
         "gpu_mib": gpu_memory_mib(),
         "lora": rt.lora.default_name(),
         "lora_merge": rt.lora.merge,
         "lora_scale": rt.lora.scale,
     });
-    println!("BARE_BENCH_JSON {json}");
-    println!(
-        "Qwen4 bench: load {:.1} ms | TTFT {:.1} ms | prefill {:.1} tok/s | decode {:.1} tok/s | mean_k {:.2} | hash {} | rss {} MiB",
-        rt.load_ms, ttft / n, prefill / n, decode / n, mean_k / n,
-        hash_tokens(&output), peak_rss_mib()
-    );
-    Ok(())
+    let mut tags = Vec::new();
+    if opts.fp8_dense {
+        tags.push("fp8-dense");
+    }
+    if opts.use_spec {
+        tags.push("DFlash2");
+    }
+    Ok(crate::bench_cli::render_local(
+        crate::bench_cli::LocalReport {
+            model_id: crate::bench_cli::path_label(model_dir),
+            mode_summary: crate::bench_cli::join_mode("local", &tags, opts.warmup, bench_iters),
+            iterations: samples,
+            cold_load_ms: rt.load_ms,
+            output_hash: Some(output_hash),
+            json,
+            presentation,
+        },
+    ))
 }
 
 // ---------------------------------------------------------------------------------------

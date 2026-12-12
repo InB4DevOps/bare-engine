@@ -88,7 +88,7 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 | `bare diag` | Probe GB10 CUDA driver, unified memory headroom, and 64/128 GB `MemoryGuard` profile |
 | `bare inspect <model>` | Zero-copy `mmap` validation of checkpoint safetensors, quantization config, tokenizer, and `--lora` headers |
 | `bare run <model>` | Single-prompt CLI generation (chat or `--raw`, text or `--image`) |
-| `bare bench <model>` | Measure cold load, prefill `tok/s`, decode `tok/s`, TPOT, acceptance rate, and token hash |
+| `bare bench [<model>]` | Benchmark a running HTTP server or a locally loaded model |
 | `bare serve <model>` | Run the OpenAI- and Anthropic-compatible HTTP/SSE server |
 | `bare monitor [--url <url>]` | Open the live serving dashboard for throughput, unified memory, and recent request stats |
 | `bare chat` | Start an interactive chat with a running HTTP server |
