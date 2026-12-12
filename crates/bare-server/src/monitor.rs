@@ -110,6 +110,30 @@ impl Monitor {
         self.prefilled_tokens.clone()
     }
 
+    pub(crate) fn sample_gpu_energy(&self) -> Option<crate::power::EnergySample> {
+        #[cfg(target_os = "linux")]
+        {
+            self.power.sample()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self;
+            None
+        }
+    }
+
+    pub(crate) fn integrate_gpu_joules(&self, t0: Instant, t1: Instant) -> Option<f64> {
+        #[cfg(target_os = "linux")]
+        {
+            self.power.trapezoid_joules(t0, t1)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (self, t0, t1);
+            None
+        }
+    }
+
     pub(crate) fn snapshot(&self, model: &str) -> MonitorSnapshot {
         let memory = UnifiedMemory::read();
         #[cfg(target_os = "linux")]

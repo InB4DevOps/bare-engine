@@ -531,7 +531,7 @@ pub(crate) fn generate(
             }
             true
         }) {
-            Ok(stats) => {
+            Ok((stats, _energy)) => {
                 let body = message(
                     &id,
                     model,
@@ -611,8 +611,8 @@ pub(crate) fn generate(
     if aborted {
         return;
     }
-    let stats = match res {
-        Ok(stats) => stats,
+    let (stats, energy) = match res {
+        Ok(finished) => finished,
         Err(e) if crate::is_model_not_found(&e) => {
             send_event(stream, "error", error("not_found_error", crate::model_not_found_message(&e)));
             return;
@@ -629,7 +629,7 @@ pub(crate) fn generate(
         return;
     }
     let mut final_usage = json!({"output_tokens":stats.completion_tokens});
-    crate::add_generation_metrics(&mut final_usage, &stats);
+    crate::add_generation_metrics(&mut final_usage, &stats, energy.as_ref());
     if send_event(
         stream,
         "message_delta",

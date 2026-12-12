@@ -1,10 +1,12 @@
 //! Zero-dependency Prometheus metrics (`GET /metrics`, text exposition format 0.0.4).
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::monitor::Monitor;
+use crate::power::{EnergyMeter, EnergySample};
 use crate::{GenerateParams, GenerateStats, InferenceBackend, StreamEvent};
 
 pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -41,6 +43,65 @@ pub struct ServerMetrics {
     last_ttft_ms: GaugeF64,
     dspark_accept_rate_pct: GaugeF64,
     last_mean_k: GaugeF64,
+    /// Jobs inside the current `run_batch`. Decode energy is reported only while this stays at 1.
+    pub(crate) generations: GenerationGate,
+    energy_meter: Mutex<Option<Arc<dyn EnergyMeter>>>,
+}
+
+/// Active-generation counter plus an epoch that moves on every enter and leave.
+///
+/// A decode that sees `active != 1`, or an epoch change between its first output and
+/// finish, shared the GPU with another job. Those requests omit per-request joules.
+#[derive(Default)]
+pub(crate) struct GenerationGate {
+    active: AtomicUsize,
+    epoch: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OverlapStamp {
+    pub(crate) active: usize,
+    pub(crate) epoch: u64,
+}
+
+pub(crate) struct GenerationGuard<'a> {
+    gate: &'a GenerationGate,
+    count: usize,
+}
+
+impl GenerationGate {
+    pub(crate) fn enter_many(&self, count: usize) -> GenerationGuard<'_> {
+        if count > 0 {
+            self.active.fetch_add(count, Ordering::SeqCst);
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        GenerationGuard { gate: self, count }
+    }
+
+    pub(crate) fn stamp(&self) -> OverlapStamp {
+        loop {
+            let epoch = self.epoch.load(Ordering::SeqCst);
+            let active = self.active.load(Ordering::SeqCst);
+            if self.epoch.load(Ordering::SeqCst) == epoch {
+                return OverlapStamp { active, epoch };
+            }
+        }
+    }
+
+    pub(crate) fn overlapped(&self, stamp: OverlapStamp) -> bool {
+        let now = self.stamp();
+        stamp.active != 1 || now.active != 1 || stamp.epoch != now.epoch
+    }
+}
+
+impl Drop for GenerationGuard<'_> {
+    fn drop(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        self.gate.active.fetch_sub(self.count, Ordering::SeqCst);
+        self.gate.epoch.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 pub(crate) struct ActiveRequests<'a> {
@@ -63,6 +124,24 @@ impl ServerMetrics {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn set_energy_meter(&self, meter: Arc<dyn EnergyMeter>) {
+        *self.energy_meter.lock().unwrap() = Some(meter);
+    }
+
+    pub(crate) fn sample_energy(&self) -> Option<EnergySample> {
+        if let Some(meter) = self.energy_meter.lock().unwrap().clone() {
+            return meter.read();
+        }
+        self.monitor.sample_gpu_energy()
+    }
+
+    pub(crate) fn integrate_energy(&self, t0: Instant, t1: Instant) -> Option<f64> {
+        if let Some(meter) = self.energy_meter.lock().unwrap().clone() {
+            return meter.trapezoid_joules(t0, t1);
+        }
+        self.monitor.integrate_gpu_joules(t0, t1)
     }
 
     /// Records an asynchronous / post-response `.bssd` L2 spill completed after `[DONE]`.

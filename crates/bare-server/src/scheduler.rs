@@ -5,18 +5,40 @@ use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::metrics::OverlapStamp;
 use crate::monitor::MonitoredRequest;
+use crate::power::{NVML_INTEGRATED, NVML_TRAPEZOIDAL};
 use crate::{
     GenerateParams, GenerateStats, InferenceBackend, ResponseFormat, ServerMetrics, StreamEvent,
     WireChat,
 };
 
+/// Decode-interval GPU energy for one exclusive single-stream generation.
+///
+/// This stays off `GenerateStats`. `bare-cli` builds that struct with an exhaustive
+/// literal, so a new field there would break the other crate.
+#[derive(Clone, Copy, Debug)]
+pub struct DecodeGpuEnergy {
+    pub(crate) decode_gpu_joules: f64,
+    pub(crate) decode_gpu_watts: f64,
+    pub(crate) gpu_tok_per_j: f64,
+    pub(crate) method: &'static str,
+}
+
 pub enum ServerChunk {
     Event(usize, StreamEvent),
-    Finished(usize, Result<GenerateStats, String>),
+    /// Energy is `None` when the interval was shared, prefill-only, or unmeasured.
+    Finished(usize, Result<GenerateStats, String>, Option<DecodeGpuEnergy>),
     Count(Result<usize, String>),
+}
+
+#[derive(Clone, Copy)]
+struct EnergyStart {
+    at: Instant,
+    millijoules: Option<u64>,
+    stamp: OverlapStamp,
 }
 
 /// One HTTP request. A batch backend can interleave events from several requests
@@ -33,6 +55,8 @@ pub struct BatchRequest {
     pub resolved_model: Option<String>,
     sender: mpsc::Sender<ServerChunk>,
     metrics: Arc<ServerMetrics>,
+    /// First output instant and energy counter, one slot per choice.
+    energy_starts: Vec<OnceLock<EnergyStart>>,
     cancelled: Arc<AtomicBool>,
     /// Shared with the connection so its response echoes this job's resolved model.
     echo: Arc<OnceLock<String>>,
@@ -66,6 +90,7 @@ impl BatchRequest {
                 resolved_model: None,
                 sender,
                 metrics,
+                energy_starts: (0..choices).map(|_| OnceLock::new()).collect(),
                 cancelled,
                 echo,
             },
@@ -109,6 +134,9 @@ impl BatchRequest {
     pub fn event(&self, index: usize, event: StreamEvent) -> bool {
         match event {
             StreamEvent::OutputTokens(tokens) => {
+                if tokens > 0 {
+                    self.note_first_output(index);
+                }
                 if let Some(monitor) = &self.monitor {
                     monitor.output(index, Some(tokens));
                 }
@@ -132,17 +160,99 @@ impl BatchRequest {
             StreamEvent::ToolCall { .. } => true,
             _ => false,
         };
-        if let Some(monitor) = self.monitor.as_ref().filter(|_| output_delta) {
-            monitor.output(index, None);
+        if output_delta {
+            self.note_first_output(index);
+            if let Some(monitor) = &self.monitor {
+                monitor.output(index, None);
+            }
         }
         !self.is_cancelled() && self.sender.send(ServerChunk::Event(index, event)).is_ok()
+    }
+
+    /// Opens `[t_first_output, t_finish]` on the first generated token of a solo choice.
+    fn note_first_output(&self, index: usize) {
+        if self.choices != 1 || self.count_only {
+            return;
+        }
+        let Some(slot) = self.energy_starts.get(index) else {
+            return;
+        };
+        if slot.get().is_some() {
+            return;
+        }
+        let stamp = self.metrics.generations.stamp();
+        // Another job is already in this batch, or this request is outside `run`.
+        if stamp.active != 1 {
+            return;
+        }
+        let sample = self.metrics.sample_energy();
+        let _ = slot.set(EnergyStart {
+            at: sample.as_ref().map(|sample| sample.at).unwrap_or_else(Instant::now),
+            millijoules: sample.and_then(|sample| sample.millijoules),
+            stamp,
+        });
+    }
+
+    /// Joules strictly across decode. Token 0 is the prefill token emitted at `t0`.
+    fn decode_energy(
+        &self,
+        index: usize,
+        result: &Result<GenerateStats, String>,
+    ) -> Option<DecodeGpuEnergy> {
+        if self.choices != 1 || self.count_only {
+            return None;
+        }
+        let start = self.energy_starts.get(index)?.get().copied()?;
+        if self.metrics.generations.overlapped(start.stamp) {
+            return None;
+        }
+        let stats = result.as_ref().ok()?;
+        if stats.completion_tokens <= 1 {
+            return None;
+        }
+        let end = self.metrics.sample_energy();
+        let t1 = end.map(|sample| sample.at).unwrap_or_else(Instant::now);
+        let dt = t1.checked_duration_since(start.at)?.as_secs_f64();
+        if dt <= 0.0 {
+            return None;
+        }
+        let end_mj = end.and_then(|sample| sample.millijoules);
+        let (joules, method) = if let (Some(start_mj), Some(end_mj)) = (start.millijoules, end_mj) {
+            let delta_mj = end_mj.checked_sub(start_mj)?;
+            if delta_mj == 0 {
+                return None;
+            }
+            let method = end.map(|sample| sample.method).unwrap_or(NVML_INTEGRATED);
+            if method != NVML_INTEGRATED {
+                return None;
+            }
+            (delta_mj as f64 / 1000.0, method)
+        } else {
+            let joules = self.metrics.integrate_energy(start.at, t1)?;
+            if !joules.is_finite() || joules <= 0.0 {
+                return None;
+            }
+            (joules, NVML_TRAPEZOIDAL)
+        };
+        let watts = joules / dt;
+        let tok_per_j = (stats.completion_tokens - 1) as f64 / joules;
+        if !watts.is_finite() || watts <= 0.0 || !tok_per_j.is_finite() || tok_per_j <= 0.0 {
+            return None;
+        }
+        Some(DecodeGpuEnergy {
+            decode_gpu_joules: joules,
+            decode_gpu_watts: watts,
+            gpu_tok_per_j: tok_per_j,
+            method,
+        })
     }
 
     pub fn finish(&self, index: usize, result: Result<GenerateStats, String>) -> bool {
         self.metrics.record(&result);
         self.finish_telemetry(index, &result);
+        let energy = self.decode_energy(index, &result);
         self.sender
-            .send(ServerChunk::Finished(index, result))
+            .send(ServerChunk::Finished(index, result, energy))
             .is_ok()
     }
 
@@ -437,6 +547,8 @@ pub(crate) fn run(
     while let Some(batch) = next_batch(&backend, &rx, &mut pending) {
         let Some((_model, jobs)) = batch else { continue };
         let _active = metrics.active(jobs.len());
+        // The whole batch shares one GPU clock. Solo jobs stay at active == 1.
+        let _generations = metrics.generations.enter_many(jobs.len());
         for job in &jobs {
             if let Some(monitor) = &job.monitor {
                 monitor.activate();
@@ -495,7 +607,7 @@ impl<'a> ResponseEvents<'a> {
         &self,
         stream: &mut TcpStream,
         mut event: impl FnMut(&mut TcpStream, StreamEvent) -> bool,
-    ) -> Result<GenerateStats, String> {
+    ) -> Result<(GenerateStats, Option<DecodeGpuEnergy>), String> {
         loop {
             let next = match self.first.take() {
                 Some(chunk) => Some(chunk),
@@ -507,7 +619,9 @@ impl<'a> ResponseEvents<'a> {
                         break;
                     }
                 }
-                Some(ServerChunk::Finished(_, result)) => return result,
+                Some(ServerChunk::Finished(_, result, energy)) => {
+                    return result.map(|stats| (stats, energy));
+                }
                 _ => break,
             }
         }
@@ -912,7 +1026,7 @@ mod tests {
         assert!(matches!(response.receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
         assert!(job.finish(0, result));
-        assert!(matches!(response.receiver.try_recv(), Ok(ServerChunk::Finished(0, Ok(_)))));
+        assert!(matches!(response.receiver.try_recv(), Ok(ServerChunk::Finished(0, Ok(_), _))));
         let snapshot = metrics.monitor.snapshot("fixture");
         assert_eq!(snapshot.output_tokens_total, 4);
         assert_eq!(snapshot.recent_requests.len(), 1);
