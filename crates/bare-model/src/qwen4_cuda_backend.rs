@@ -1567,6 +1567,27 @@ impl Net {
         }
     }
 
+    fn mixed_lora(
+        &self,
+        l: usize,
+        x: u64,
+        m: usize,
+        hooks: &[(&str, u64, LoraOut)],
+    ) -> Result<(), CudaError> {
+        let Some(bank) = &self.lora else {
+            return Ok(());
+        };
+        bank.apply_grouped(
+            &self.stream,
+            x,
+            HIDDEN,
+            m,
+            hooks
+                .iter()
+                .filter_map(|&(name, y, out)| self.hooks[l].get(name).map(|&id| (id, y, out))),
+        )
+    }
+
     fn lora_hooked(&self, l: usize, name: &str) -> bool {
         match (&self.lora, self.hooks.get(l).and_then(|h| h.get(name))) {
             (Some(bank), Some(&id)) => bank.is_hooked(id),
@@ -1736,16 +1757,13 @@ impl Net {
         if rows > 0 && st.logits != 0 {
             let v = self.d.vocab;
             let x = sc.mixed + (st.logit_from * HIDDEN * 2) as u64;
-            k.dense_linear(
+            k.dense_linear_grouped(
                 s,
                 x,
                 HIDDEN,
-                dense(&self.w.lm_head),
-                st.logits,
-                v,
                 rows,
-                v,
                 HIDDEN,
+                &[(dense(&self.w.lm_head), st.logits, v, v)],
                 true,
             )?;
             self.lora(
@@ -1787,16 +1805,13 @@ impl Net {
         };
         let verify = st.phase == Phase::Verify;
         k.ple_hash_gather(s, &table, p(&pr.hist), ids, m, 0, sc.ple_emb, !verify)?;
-        k.dense_linear(
+        k.dense_linear_grouped(
             s,
             sc.ple_emb,
             HIDDEN,
-            dense(&pw.key_proj),
-            sc.ple_kp,
-            RESID,
             m,
-            RESID,
             HIDDEN,
+            &[(dense(&pw.key_proj), sc.ple_kp, RESID, RESID)],
             false,
         )?;
         self.lora(
@@ -1822,16 +1837,13 @@ impl Net {
             HIDDEN,
             eps,
         )?;
-        k.dense_linear(
+        k.dense_linear_grouped(
             s,
             sc.ple_emb,
             HIDDEN,
-            dense(&pw.value_proj),
-            sc.ple_v,
-            HIDDEN,
             m,
             HIDDEN,
-            HIDDEN,
+            &[(dense(&pw.value_proj), sc.ple_v, HIDDEN, HIDDEN)],
             false,
         )?;
         self.lora(
@@ -1926,60 +1938,34 @@ impl Net {
         } else {
             (sc.dn_pre, sc.dn_post, sc.dn_a, sc.dn_b)
         };
-        k.dense_linear(
+        k.dense_linear_grouped(
             s,
             sc.mixed,
             HIDDEN,
-            dense(in_proj_qkv),
-            pre,
-            DN_CONV_DIM,
             m,
-            DN_CONV_DIM,
             HIDDEN,
+            &[
+                (dense(in_proj_qkv), pre, DN_CONV_DIM, DN_CONV_DIM),
+                (dense(in_proj_z), sc.dn_z, DN_O, DN_O),
+                (Dense::bf16(p(in_proj_a_bf16)), a, DN_V_HEADS, DN_V_HEADS),
+                (Dense::bf16(p(in_proj_b_bf16)), b, DN_V_HEADS, DN_V_HEADS),
+            ],
             false,
         )?;
-        for name in ["qkv", "q", "k", "v"] {
-            self.lora(l, name, sc.mixed, HIDDEN, pre, m, LoraOut::Bf16Add)?;
-        }
-        k.dense_linear(
-            s,
+        self.mixed_lora(
+            l,
             sc.mixed,
-            HIDDEN,
-            dense(in_proj_z),
-            sc.dn_z,
-            DN_O,
             m,
-            DN_O,
-            HIDDEN,
-            false,
+            &[
+                ("qkv", pre, LoraOut::Bf16Add),
+                ("q", pre, LoraOut::Bf16Add),
+                ("k", pre, LoraOut::Bf16Add),
+                ("v", pre, LoraOut::Bf16Add),
+                ("z", sc.dn_z, LoraOut::Bf16Add),
+                ("a", a, LoraOut::Bf16Add),
+                ("b", b, LoraOut::Bf16Add),
+            ],
         )?;
-        self.lora(l, "z", sc.mixed, HIDDEN, sc.dn_z, m, LoraOut::Bf16Add)?;
-        k.dense_linear(
-            s,
-            sc.mixed,
-            HIDDEN,
-            Dense::bf16(p(in_proj_a_bf16)),
-            a,
-            DN_V_HEADS,
-            m,
-            DN_V_HEADS,
-            HIDDEN,
-            false,
-        )?;
-        k.dense_linear(
-            s,
-            sc.mixed,
-            HIDDEN,
-            Dense::bf16(p(in_proj_b_bf16)),
-            b,
-            DN_V_HEADS,
-            m,
-            DN_V_HEADS,
-            HIDDEN,
-            false,
-        )?;
-        self.lora(l, "a", sc.mixed, HIDDEN, a, m, LoraOut::Bf16Add)?;
-        self.lora(l, "b", sc.mixed, HIDDEN, b, m, LoraOut::Bf16Add)?;
         let commit = (!verify).then_some(Rows::Host(m as i32));
         k.deltanet_conv_silu(s, pre, post, p(&dn.conv), p(conv1d_bf16), m, commit)?;
         let inp = self.dn_in(stage, post, a, b);
@@ -1989,16 +1975,13 @@ impl Net {
             Phase::Verify => k.deltanet_verify_m8(s, &inp, p(&dn.ssm), sc.dn_o, m)?,
         }
         k.rmsnorm_gated_sigmoid(s, sc.dn_o, sc.dn_z, p(norm_bf16), sc.dn_y, m, self.d.eps)?;
-        k.dense_linear(
+        k.dense_linear_grouped(
             s,
             sc.dn_y,
             DN_O,
-            dense(out_proj),
-            sc.block_out,
-            HIDDEN,
             m,
-            HIDDEN,
             DN_O,
+            &[(dense(out_proj), sc.block_out, HIDDEN, HIDDEN)],
             false,
         )?;
         self.lora(
@@ -2034,57 +2017,31 @@ impl Net {
             unreachable!("QSA stage")
         };
         let (k, s, sc, m, d) = (&self.k, &self.stream, &self.s, st.m, &self.d);
-        k.dense_linear(
+        k.dense_linear_grouped(
             s,
             sc.mixed,
             HIDDEN,
-            dense(q_proj),
-            sc.qg,
-            QG_W,
             m,
-            QG_W,
             HIDDEN,
+            &[
+                (dense(q_proj), sc.qg, QG_W, QG_W),
+                (dense(k_proj), sc.kp, KV_W, KV_W),
+                (dense(v_proj), sc.vp, KV_W, KV_W),
+                (Dense::bf16(p(index_qk_proj_bf16)), sc.iqk, IQK_W, IQK_W),
+            ],
             false,
         )?;
-        k.dense_linear(
-            s,
+        self.mixed_lora(
+            l,
             sc.mixed,
-            HIDDEN,
-            dense(k_proj),
-            sc.kp,
-            KV_W,
             m,
-            KV_W,
-            HIDDEN,
-            false,
+            &[
+                ("qg", sc.qg, LoraOut::Bf16Add),
+                ("kp", sc.kp, LoraOut::Bf16Add),
+                ("vp", sc.vp, LoraOut::Bf16Add),
+                ("iqk", sc.iqk, LoraOut::Bf16Add),
+            ],
         )?;
-        k.dense_linear(
-            s,
-            sc.mixed,
-            HIDDEN,
-            dense(v_proj),
-            sc.vp,
-            KV_W,
-            m,
-            KV_W,
-            HIDDEN,
-            false,
-        )?;
-        k.dense_linear(
-            s,
-            sc.mixed,
-            HIDDEN,
-            Dense::bf16(p(index_qk_proj_bf16)),
-            sc.iqk,
-            IQK_W,
-            m,
-            IQK_W,
-            HIDDEN,
-            false,
-        )?;
-        for (name, y) in [("qg", sc.qg), ("kp", sc.kp), ("vp", sc.vp), ("iqk", sc.iqk)] {
-            self.lora(l, name, sc.mixed, HIDDEN, y, m, LoraOut::Bf16Add)?;
-        }
         let cache = QsaCache {
             k: p(&q.k),
             v: p(&q.v),
@@ -2173,16 +2130,13 @@ impl Net {
                 Phase::Verify => {}
             }
         }
-        k.dense_linear(
+        k.dense_linear_grouped(
             s,
             sc.attn,
             ATTN_OUT,
-            dense(o_proj),
-            sc.block_out,
-            HIDDEN,
             m,
-            HIDDEN,
             ATTN_OUT,
+            &[(dense(o_proj), sc.block_out, HIDDEN, HIDDEN)],
             false,
         )?;
         self.lora(
@@ -2244,6 +2198,29 @@ impl Net {
         // moe_forward with the LoRA router / shared-expert side branches
         let (k, s) = (&self.k, &self.stream);
         let x = sc.mixed;
+        let mut shared = shared;
+        let gu = self.lora_hooked(l, "sh_g") || self.lora_hooked(l, "sh_u");
+        let delta = match (&self.delta_gu, gu && m <= MAX_VERIFY_B) {
+            (Some(buf), true) => p(buf),
+            _ => 0,
+        };
+        // The fused decode kernel normally computes the gate logit last. When
+        // adapted, run that same BF16 dot first and omit its CTA below.
+        if m <= MAX_VERIFY_B && self.lora_hooked(l, "sh_sg") {
+            k.dense_gemv(
+                s,
+                x,
+                HIDDEN,
+                Dense::bf16(shared.gate_logit),
+                sc.moe.sh_gate,
+                1,
+                m,
+                1,
+                HIDDEN,
+                false,
+            )?;
+            shared.gate_logit = 0;
+        }
         k.moe_router_with(
             s,
             x,
@@ -2253,7 +2230,22 @@ impl Net {
             d.topk,
             &sc.routing,
             0,
-            &|logits| self.lora(l, "router", x, HIDDEN, logits, m, LoraOut::Bf16Add),
+            &|logits| {
+                let hooks = [
+                    ("router", logits, LoraOut::Bf16Add),
+                    ("sh_sg", sc.moe.sh_gate, LoraOut::Bf16Add),
+                    ("sh_g", delta, LoraOut::Bf16Write),
+                    ("sh_u", delta, LoraOut::Bf16Write),
+                ];
+                let count = if delta != 0 {
+                    4
+                } else if m <= MAX_VERIFY_B {
+                    2
+                } else {
+                    1
+                };
+                self.mixed_lora(l, x, m, &hooks[..count])
+            },
         )?;
         k.moe_align(s, &sc.routing, m, d.topk, d.experts)?;
         // routed-expert LoRA: pre-SiLU gate | up deltas per (token, k) pair, and the down
@@ -2324,18 +2316,17 @@ impl Net {
             )
             .map_err(lerr)?;
         }
-        let gu = self.lora_hooked(l, "sh_g") || self.lora_hooked(l, "sh_u");
-        let delta = match (&self.delta_gu, gu && m <= MAX_VERIFY_B) {
-            (Some(buf), true) => {
-                self.lora(l, "sh_g", x, HIDDEN, p(buf), m, LoraOut::Bf16Write)?;
-                self.lora(l, "sh_u", x, HIDDEN, p(buf), m, LoraOut::Bf16Write)?;
-                p(buf)
-            }
-            _ => 0,
-        };
         k.shared_expert_with(s, x, &shared, &sc.moe, m, delta, &|g, u| {
-            self.lora(l, "sh_g_pre", x, HIDDEN, g, m, LoraOut::Bf16Add)?;
-            self.lora(l, "sh_u_pre", x, HIDDEN, u, m, LoraOut::Bf16Add)
+            self.mixed_lora(
+                l,
+                x,
+                m,
+                &[
+                    ("sh_g_pre", g, LoraOut::Bf16Add),
+                    ("sh_u_pre", u, LoraOut::Bf16Add),
+                    ("sh_sg", sc.moe.sh_gate, LoraOut::Bf16Add),
+                ],
+            )
         })?;
         self.lora(
             l,
@@ -2346,7 +2337,7 @@ impl Net {
             m,
             LoraOut::Bf16Add,
         )?;
-        self.lora(l, "sh_sg", x, HIDDEN, sc.moe.sh_gate, m, LoraOut::Bf16Add)?;
+
         k.moe_combine(s, &sc.routing, &sc.moe, true, sc.moe_out, m, d.topk)
     }
 

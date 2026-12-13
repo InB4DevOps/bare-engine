@@ -3109,15 +3109,112 @@ __device__ __forceinline__ uint32_t pack_bf2(float lo, float hi) {
 #define DG_BN 128
 #define DG_BK 32
 #define DG_S 40  // bf16 row stride of the shared tiles (80 B: conflict-free ldmatrix)
-extern "C" __global__ void __launch_bounds__(256) qwen4_dense_gemm_mma(const bf16* __restrict__ x, long long ldx,
-                                                                       const void* __restrict__ w,
-                                                                       const float* __restrict__ wscale, void* y,
-                                                                       long long ldy, int M, int N, int K,
-                                                                       int out_f32) {
+struct DenseSlice {
+    const void* w;
+    const float* scale;
+    void* y;
+    long long ldy;
+    int n, end;
+};
+struct DenseGroup { DenseSlice slices[4]; };
+static_assert(sizeof(DenseGroup) == 160);
+
+__device__ __forceinline__ int dense_slice(const DenseGroup& group, int& tile) {
+    int p = 0;
+    while (tile >= group.slices[p].end) ++p;
+    if (p) tile -= group.slices[p - 1].end;
+    return p;
+}
+
+// Preserve the reference lane assignment: FP8 uses 16-wide chunks, BF16 uses 8.
+// Process each FP8 chunk in two halves to bound the live weight registers.
+template<bool FP8>
+__device__ __forceinline__ void dense_four(const DenseSlice& d, const bf16* x, long long ldx,
+                                          int m, int k, int n, int out_f32) {
+    const int lane = threadIdx.x & 31;
+    const int r0 = blockIdx.y * 8;
+    float acc[4][8] = {};
+    constexpr int width = FP8 ? 16 : 8;
+    const bool aligned = !(k & 7) && !(ldx & 7);
+    for (int base = lane * width; base < k; base += 32 * width) {
+#pragma unroll 1
+        for (int off = 0; off < width && base + off < k; off += 8) {
+            const int k0 = base + off;
+            float w[4][8] = {};
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                if (n + c >= d.n) continue;
+                const long long idx = (long long)(n + c) * k + k0;
+                if (FP8) {
+                    const auto* a = static_cast<const uint8_t*>(d.w) + idx;
+                    if (aligned) {
+                        uint2 bits = __ldg(reinterpret_cast<const uint2*>(a));
+                        float f[16];
+                        fp8x16_to_f32(make_uint4(bits.x, bits.y, 0, 0), f);
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) w[c][i] = f[i];
+                    } else {
+#pragma unroll
+                        for (int i = 0; i < 8; ++i)
+                            if (k0 + i < k) w[c][i] = fp8_e4m3_to_f32(a[i]);
+                    }
+                } else {
+                    const auto* a = static_cast<const bf16*>(d.w) + idx;
+                    if (aligned) load8(a, w[c]);
+                    else {
+#pragma unroll
+                        for (int i = 0; i < 8; ++i)
+                            if (k0 + i < k) w[c][i] = bf(a[i]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (r0 + r >= m) continue;
+                const bf16* a = x + (r0 + r) * ldx + k0;
+                float xv[8] = {};
+                if (aligned) load8(a, xv);
+                else {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        if (k0 + i < k) xv[i] = bf(a[i]);
+                }
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[c][r] = fmaf(w[c][i], xv[i], acc[c][r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        if (n + c >= d.n) continue;
+        const float scale = FP8 ? __ldg(d.scale + n + c) : 1.f;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            float v = warp_sum(acc[c][r]) * scale;
+            if (!lane && r0 + r < m) dense_store(d.y, d.ldy, r0 + r, n + c, v, out_f32);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) qwen4_dense_gemv_grouped(
+    const __grid_constant__ DenseGroup group, const bf16* x, long long ldx, int m, int k, int out_f32) {
+    int tile = blockIdx.x;
+    const auto& d = group.slices[dense_slice(group, tile)];
+    const int n = tile * 16 + (threadIdx.x >> 5) * 4;
+    if (n >= d.n) return;
+    if (d.scale) dense_four<true>(d, x, ldx, m, k, n, out_f32);
+    else dense_four<false>(d, x, ldx, m, k, n, out_f32);
+}
+
+__device__ __forceinline__ void dense_mma_tile(
+    const bf16* x, long long ldx, const void* w, const float* wscale, void* y,
+    long long ldy, int M, int N, int K, int out_f32, int tile) {
     __shared__ __align__(16) bf16 As[2][DG_BM * DG_S];
     __shared__ __align__(16) bf16 Bs[2][DG_BN * DG_S];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int m0 = blockIdx.y * DG_BM, n0 = blockIdx.x * DG_BN;
+    const int m0 = blockIdx.y * DG_BM, n0 = tile * DG_BN;
     const int wm = (warp >> 2) * 32, wn = (warp & 3) * 32;
     const bool fp8 = wscale != nullptr;
     const int a_r = tid >> 2, a_c = (tid & 3) * 8;
@@ -3207,6 +3304,21 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_dense_gemm_mma(const bf1
             }
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256) qwen4_dense_gemm_mma(const bf16* __restrict__ x, long long ldx,
+                                                                       const void* __restrict__ w,
+                                                                       const float* __restrict__ wscale, void* y,
+                                                                       long long ldy, int M, int N, int K,
+                                                                       int out_f32) {
+    dense_mma_tile(x, ldx, w, wscale, y, ldy, M, N, K, out_f32, blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256) qwen4_dense_gemm_mma_grouped(
+    const __grid_constant__ DenseGroup group, const bf16* x, long long ldx, int m, int k, int out_f32) {
+    int tile = blockIdx.x;
+    const auto& d = group.slices[dense_slice(group, tile)];
+    dense_mma_tile(x, ldx, d.w, d.scale, d.y, d.ldy, m, d.n, k, out_f32, tile);
 }
 
 // Shared expert gate / up for rowwise-FP8 weights (same rounding as the BF16 kernel):

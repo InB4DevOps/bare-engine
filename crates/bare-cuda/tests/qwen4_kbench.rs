@@ -4306,3 +4306,104 @@ fn qwen4_qsa_stage_all_paths_match_reference_bitexact() {
         );
     }
 }
+
+#[test]
+fn grouped_dense_bitexact() {
+    let Some(g) = gpu() else { return };
+    let mut rng = Rng(0x4519abcd);
+    for (k, widths, fp8_count) in [
+        (2048, &[8192, 4096, 32, 32][..], 2),
+        (2048, &[8192, 512, 512, 640][..], 3),
+        (4096, &[2048][..], 0),
+        (2048, &[248320][..], 1),
+        (256, &[17, 33, 7, 129][..], 2),
+    ] {
+        let x = up(&bf_bytes(&rng.bf_vec(1025 * k, 1.0)));
+        let mut buffers = Vec::new();
+        let mut weights = Vec::new();
+        for (idx, &n) in widths.iter().enumerate() {
+            if idx < fp8_count {
+                // Repeat a finite E4M3 panel for the full vocabulary. Scales vary per row.
+                let panel: Vec<_> = (0..k * n.min(257))
+                    .map(|_| (rng.next() as u8) & 0xfe)
+                    .collect();
+                let mut codes = panel.repeat((n * k).div_ceil(panel.len()));
+                codes.truncate(n * k);
+                let w = up(&codes);
+                let scale = up(&as_bytes(&rng.bf_vec(n, 0.01)));
+                weights.push(Dense {
+                    w: p(&w),
+                    scale: p(&scale),
+                });
+                buffers.extend([w, scale]);
+            } else {
+                let w = up(&bf_bytes(&rng.bf_vec(n * k, 0.05)));
+                weights.push(Dense::bf16(p(&w)));
+                buffers.push(w);
+            }
+        }
+        let total = widths.iter().sum::<usize>();
+        let actual = DeviceBuffer::alloc(total * 1025 * 4).unwrap();
+        let reference = DeviceBuffer::alloc(total * 1025 * 4).unwrap();
+        for f32_out in [false, true] {
+            let elem = if f32_out { 4 } else { 2 };
+            for m in [1, 2, 3, 7, 8, 9, 63, 64, 65, 512, 1024, 1025] {
+                let mut offset = 0;
+                let mut group = Vec::new();
+                for (&w, &n) in weights.iter().zip(widths) {
+                    g.k.dense_linear(
+                        &g.s,
+                        p(&x),
+                        k,
+                        w,
+                        p(&reference) + offset,
+                        n,
+                        m,
+                        n,
+                        k,
+                        f32_out,
+                    )
+                    .unwrap();
+                    group.push((w, p(&actual) + offset, n, n));
+                    offset += (m * n * elem) as u64;
+                }
+                g.k.dense_linear_grouped(&g.s, p(&x), k, m, k, &group, f32_out)
+                    .unwrap();
+                let compare = |a, b, len| {
+                    for start in (0..len).step_by(8 << 20) {
+                        let size = (len - start).min(8 << 20);
+                        let got = g.dl(a + start as u64, size);
+                        let want = g.dl(b + start as u64, size);
+                        if got != want {
+                            let byte =
+                                start + got.iter().zip(want).position(|(&v, w)| v != w).unwrap();
+                            panic!("M={m} widths={widths:?} f32={f32_out} byte={byte}");
+                        }
+                    }
+                };
+                compare(p(&actual), p(&reference), m * total * elem);
+                if m == 8 {
+                    for r in 0..8 {
+                        let solo: Vec<_> = group
+                            .iter()
+                            .map(|&(w, y, ld, n)| (w, p(&reference) + (y - p(&actual)), ld, n))
+                            .collect();
+                        g.k.dense_linear_grouped(
+                            &g.s,
+                            p(&x) + (r * k * 2) as u64,
+                            k,
+                            1,
+                            k,
+                            &solo,
+                            f32_out,
+                        )
+                        .unwrap();
+                        for (&(_, y, _, n), &(_, z, _, _)) in group.iter().zip(&solo) {
+                            compare(y + (r * n * elem) as u64, z, n * elem);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
