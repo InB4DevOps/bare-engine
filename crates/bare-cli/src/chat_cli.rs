@@ -1,4 +1,10 @@
 //! Interactive HTTP and direct-engine chat, styled in the BARE terminal housestyle.
+//!
+//! In a colour terminal the screen is painted in the active theme: a start
+//! screen (block wordmark in dark, pixel "b" in light) that collapses into a
+//! compact header on the first message, `YOU` / `BARE` turns with text in a
+//! gutter, and a shaded input row with its own line editor. Without a
+//! terminal or colour (`NO_COLOR`, `--no-color`, pipes) it prints plain text.
 
 use std::borrow::Cow;
 use std::env;
@@ -11,19 +17,26 @@ use std::time::{Duration, Instant};
 
 use bare_model::{parse_reasoning_effort_str, ModelKind};
 use bare_server::{GenerateParams, GenerateStats, InferenceBackend, StreamEvent};
+use crossterm::event::{self as term_event, Event, KeyCode, KeyEventKind, KeyModifiers};
 use serde_json::{json, Value};
+use unicode_width::UnicodeWidthChar;
 
+use crate::theme::{
+    self, Ink, Role, Row, ThemeName, Tone, ACCENT, ACCENT_BOLD, ERROR, FG, MUTED, RULE, STRONG,
+};
 use crate::{
     load_inkling_backend, parse_str_flag, qwen_cli, resolve_model_dir, warn_no_spec, EngineOptions,
 };
 
 pub(crate) const DEFAULT_URL: &str = "http://127.0.0.1:8080";
-const BLUE: &str = "38;2;100;207;235";
-const MUTED: &str = "90";
-const BOLD: &str = "1";
-const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_TICK: Duration = Duration::from_millis(75);
 const DEFAULT_WIDTH: usize = 76;
+/// Left margin of every chat line.
+const MARGIN: usize = 3;
+/// Column where turn text starts, right of the `YOU` / `BARE` labels.
+const GUTTER: usize = 12;
+/// One step of the start screen collapsing into the compact header.
+const COLLAPSE_FRAME: Duration = Duration::from_millis(16);
 
 const HELP: &str = "\
 USAGE
@@ -33,6 +46,7 @@ USAGE
 Chat options
     --system <text>  --reasoning-effort <level>  --temperature <float>
     --top-p <float>  --max-tokens <N>  --show-thinking  --no-stats  --no-color
+    --theme <dark|light>  (this run only; /theme or `bare theme` saves it)
 
 Standalone engine options
     --spec  --drafter <dflash2|dspark|path>  --draft-steps <auto|1..=7>
@@ -233,11 +247,21 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let mut stdout = io::stdout();
     let interactive = stdin.is_terminal() && stdout.is_terminal();
     let color = stdout.is_terminal() && !options.no_color && env::var_os("NO_COLOR").is_none();
+    let (cols, rows) = terminal_size(stdout.is_terminal());
     let display = Display {
         prompt: interactive,
         color,
         animate: interactive && color,
-        width: chat_width(stdout.is_terminal()),
+        width: chat_width(cols),
+        height: rows.unwrap_or(24),
+        ink: if color {
+            Ink::new(theme::active(), true)
+        } else {
+            Ink::plain()
+        },
+    };
+    let _screen = ScreenGuard {
+        active: display.rich(),
     };
     repl(
         mode,
@@ -249,14 +273,32 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-fn chat_width(is_tty: bool) -> usize {
-    if is_tty {
-        crossterm::terminal::size()
-            .map(|(w, _)| usize::from(w))
-            .unwrap_or(DEFAULT_WIDTH)
-            .clamp(48, 88)
-    } else {
-        DEFAULT_WIDTH
+fn terminal_size(is_tty: bool) -> (Option<usize>, Option<usize>) {
+    if !is_tty {
+        return (None, None);
+    }
+    crossterm::terminal::size()
+        .map(|(w, h)| (Some(usize::from(w)), Some(usize::from(h))))
+        .unwrap_or((None, None))
+}
+
+fn chat_width(cols: Option<usize>) -> usize {
+    cols.map_or(DEFAULT_WIDTH, |w| w.clamp(48, 100))
+}
+
+/// Gives the terminal back as it was: raw mode off, cursor shown, own colours.
+struct ScreenGuard {
+    active: bool,
+}
+
+impl Drop for ScreenGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = crossterm::terminal::disable_raw_mode();
+            let mut out = io::stdout();
+            let _ = write!(out, "\x1b[?25h\x1b[?2004l\x1b[0m");
+            let _ = out.flush();
+        }
     }
 }
 
@@ -286,17 +328,27 @@ impl Transport {
         }
     }
 
-    fn status_badge(&self) -> &'static str {
+    /// `connected` or `standalone`.
+    fn status_word(&self) -> &'static str {
         match self {
-            Self::Http(_) => "● CONNECTED",
-            Self::Direct { .. } => "● STANDALONE",
+            Self::Http(_) => "connected",
+            Self::Direct { .. } => "standalone",
         }
     }
 
+    /// Full URL, or `standalone`.
     fn origin_label(&self) -> String {
         match self {
             Self::Http(http) => http.connection.endpoint.url(),
             Self::Direct { .. } => "standalone".to_owned(),
+        }
+    }
+
+    /// `host:port`, or `local engine`.
+    fn server_label(&self) -> String {
+        match self {
+            Self::Http(http) => display_text(&http.connection.endpoint.authority).into_owned(),
+            Self::Direct { .. } => "local engine".to_owned(),
         }
     }
 
@@ -369,10 +421,13 @@ impl Transport {
 
 #[derive(Clone, Copy)]
 struct Display {
+    /// stdin and stdout are both terminals.
     prompt: bool,
     color: bool,
     animate: bool,
     width: usize,
+    height: usize,
+    ink: Ink,
 }
 
 impl Default for Display {
@@ -382,7 +437,30 @@ impl Default for Display {
             color: false,
             animate: false,
             width: DEFAULT_WIDTH,
+            height: 24,
+            ink: Ink::plain(),
         }
+    }
+}
+
+impl Display {
+    /// A painted, interactive screen: full-screen background, the input row
+    /// editor and the start-screen collapse.
+    fn rich(&self) -> bool {
+        self.prompt && self.color
+    }
+
+    /// Right edge of the content.
+    fn end(&self) -> usize {
+        self.width.saturating_sub(MARGIN)
+    }
+
+    fn put(&self, out: &mut impl Write, row: Row) -> io::Result<()> {
+        writeln!(out, "{}", row.line(&self.ink))
+    }
+
+    fn blank(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(out, "{}", self.ink.eol())
     }
 }
 
@@ -447,204 +525,230 @@ fn display_text(text: &str) -> Cow<'_, str> {
     Cow::Borrowed(text)
 }
 
-fn paint(text: &str, code: &str, color: bool) -> String {
-    if !color || code.is_empty() || text.is_empty() {
-        text.to_owned()
-    } else {
-        format!("\x1b[{code}m{text}\x1b[0m")
-    }
+fn char_width(ch: char) -> usize {
+    UnicodeWidthChar::width(ch).unwrap_or(0)
 }
 
-fn dim(out: &mut impl Write, color: bool, text: &str) -> io::Result<()> {
-    if color {
-        write!(out, "\x1b[{MUTED}m{text}\x1b[0m")
-    } else {
-        write!(out, "{text}")
+/// Word-wraps `text` to `width` columns (long words are split).
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        let mut used = 0;
+        for word in paragraph.split(' ') {
+            let w = theme::width(word);
+            if used > 0 && used + 1 + w > width {
+                lines.push(std::mem::take(&mut line));
+                used = 0;
+            } else if used > 0 {
+                line.push(' ');
+                used += 1;
+            }
+            for ch in word.chars() {
+                let cw = char_width(ch);
+                if used + cw > width {
+                    lines.push(std::mem::take(&mut line));
+                    used = 0;
+                }
+                line.push(ch);
+                used += cw;
+            }
+        }
+        lines.push(line);
     }
-}
-
-fn split_line(
-    width: usize,
-    left: &str,
-    right: &str,
-    left_code: &str,
-    right_code: &str,
-    color: bool,
-) -> String {
-    let left_len = left.chars().count();
-    let max_right = width.saturating_sub(left_len + 2);
-    let right_clipped = clip_str(right, max_right);
-    let right_len = right_clipped.chars().count();
-    let gap = width.saturating_sub(left_len + right_len).max(1);
-    format!(
-        "{}{}{}\n",
-        paint(left, left_code, color),
-        " ".repeat(gap),
-        paint(&right_clipped, right_code, color),
-    )
-}
-
-fn clip_str(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_owned();
-    }
-    if max_chars == 1 {
-        return "…".to_owned();
-    }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
-}
-
-fn pad_str(text: &str, width: usize) -> String {
-    let clipped = clip_str(text, width);
-    let pad = width.saturating_sub(clipped.chars().count());
-    format!("{clipped}{}", " ".repeat(pad))
-}
-
-fn box_lines(title: &str, rows: &[String], width: usize, row_count: usize, color: bool) -> Vec<String> {
-    let inner = width.saturating_sub(2).max(12);
-    let head = format!("─ {title} ");
-    let fill = inner.saturating_sub(head.chars().count());
-    let mut lines = Vec::with_capacity(row_count + 2);
-    lines.push(format!(
-        "{}{}{}{}",
-        paint("┌", MUTED, color),
-        paint(&head, BOLD, color),
-        paint(&"─".repeat(fill), MUTED, color),
-        paint("┐", MUTED, color),
-    ));
-    for idx in 0..row_count {
-        let row = rows.get(idx).map(String::as_str).unwrap_or("");
-        let padded = pad_str(row, inner.saturating_sub(2));
-        lines.push(format!(
-            "{} {padded} {}",
-            paint("│", MUTED, color),
-            paint("│", MUTED, color),
-        ));
-    }
-    lines.push(paint(&format!("└{}┘", "─".repeat(inner)), MUTED, color));
     lines
 }
 
-fn render_box(title: &str, rows: &[String], width: usize, color: bool) -> String {
-    let box_w = width.saturating_sub(1).max(20);
-    let mut out = String::new();
-    for line in box_lines(title, rows, box_w, rows.len(), color) {
-        out.push(' ');
-        out.push_str(&line);
-        out.push('\n');
-    }
-    out
+// ---------------------------------------------------------------------------
+// Screen pieces
+// ---------------------------------------------------------------------------
+
+fn settings_parts(settings: &Settings) -> [String; 3] {
+    [
+        format!("effort {}", effort_label(settings.effort)),
+        format!("temp {}", settings.temperature),
+        format!("max {}", settings.max_tokens),
+    ]
 }
 
-fn render_dual_boxes(
-    left_title: &str,
-    left_rows: &[String],
-    right_title: &str,
-    right_rows: &[String],
-    width: usize,
-    color: bool,
-) -> String {
-    let usable = width.saturating_sub(1);
-    if usable < 70 {
-        let mut out = render_box(left_title, left_rows, width, color);
-        out.push_str(&render_box(right_title, right_rows, width, color));
-        return out;
-    }
-    let left_w = (usable - 1) / 2;
-    let right_w = usable - 1 - left_w;
-    let count = left_rows.len().max(right_rows.len());
-    let left = box_lines(left_title, left_rows, left_w, count, color);
-    let right = box_lines(right_title, right_rows, right_w, count, color);
-    let mut out = String::new();
-    for (l, r) in left.iter().zip(right.iter()) {
-        out.push_str(&format!(" {l} {r}\n"));
-    }
-    out
-}
-
-fn render_banner(transport: &Transport, settings: &Settings, display: Display) -> String {
-    let width = display.width.max(48);
+/// `BARE / chat   model                      ●  127.0.0.1:8080`, a rule, a blank.
+fn header_rows(transport: &Transport, settings: &Settings, display: &Display) -> Vec<Row> {
+    let end = display.end();
     let model = transport.active_model_label(settings.model.as_deref());
-    let summary = format!(
-        "{} · effort {} · temp {} · max {}",
-        transport.origin_label(),
-        effort_label(settings.effort),
-        settings.temperature,
-        settings.max_tokens,
+    let right = Row::new()
+        .text("●  ", ACCENT)
+        .text(transport.server_label(), ACCENT);
+    let model_col = MARGIN + 14;
+    let room = end.saturating_sub(model_col + right.width() + 2);
+    vec![
+        Row::new(),
+        Row::new()
+            .gap(MARGIN)
+            .text("BARE", ACCENT_BOLD)
+            .text(" / ", MUTED)
+            .text("chat", MUTED)
+            .at(model_col)
+            .text(theme::clip(&model, room), STRONG)
+            .right(right, end),
+        Row::new().gap(MARGIN).text("─".repeat(end - MARGIN), RULE),
+        Row::new(),
+    ]
+}
+
+/// The start screen: block wordmark (dark), pixel "b" (light), or the
+/// compact header when the terminal is small or plain.
+fn start_rows(transport: &Transport, settings: &Settings, display: &Display) -> Vec<Row> {
+    let width = display.width;
+    let end = display.end();
+    let model = transport.active_model_label(settings.model.as_deref());
+    let [effort, temp, max] = settings_parts(settings);
+    let status = Row::new()
+        .text("● ", ACCENT)
+        .text(transport.status_word(), ACCENT);
+    if !display.color || display.height < 22 || width < 60 {
+        let mut rows = header_rows(transport, settings, display);
+        rows.push(
+            Row::new()
+                .gap(MARGIN)
+                .text(format!("{effort} · {temp} · {max}"), MUTED)
+                .right(Row::new().text(transport.origin_label(), MUTED), end),
+        );
+        return rows;
+    }
+    let mut rows = vec![Row::new(), Row::new(), Row::new()];
+    if display.ink.palette.name == ThemeName::Light && width >= 84 {
+        for (i, logo) in theme::logo_rows().into_iter().enumerate() {
+            let left = Row::new().gap(6).append(logo).at(30);
+            let label = |left: &Row, name: &str| left.clone().text(name, MUTED).at(45);
+            let room = end.saturating_sub(45);
+            rows.push(match i {
+                0 => left.text("B A R E   /   C H A T", STRONG).right(status.clone(), end),
+                2 => left.text("─".repeat(end - 30), RULE),
+                4 => label(&left, "Model").text(theme::clip(&model, room), STRONG),
+                6 => label(&left, "Endpoint").text(theme::clip(&transport.origin_label(), room), FG),
+                8 => label(&left, "Settings").text(format!("{effort}    {temp}    {max}"), FG),
+                _ => left,
+            });
+        }
+        rows.extend([Row::new(), Row::new()]);
+        return rows;
+    }
+    let side = width >= 88;
+    let info_col = end.saturating_sub(31).max(54);
+    let room = end.saturating_sub(info_col + 9);
+    let info = [
+        Some(
+            Row::new()
+                .text("model", MUTED)
+                .at(9)
+                .text(theme::clip(&model, room), FG),
+        ),
+        None,
+        Some(
+            Row::new()
+                .text("server", MUTED)
+                .at(9)
+                .text(theme::clip(&transport.server_label(), room), FG),
+        ),
+        None,
+        Some(Row::new().text("status", MUTED).at(9).append(status)),
+    ];
+    for (i, line) in theme::WORDMARK.iter().enumerate() {
+        let mut row = Row::new().gap(MARGIN + 1).text(*line, FG);
+        if i == 4 {
+            row = row.text("   / CHAT", ACCENT_BOLD);
+        }
+        if let (true, Some(info)) = (side, &info[i]) {
+            row = row.at(info_col).append(info.clone());
+        }
+        rows.push(row);
+    }
+    rows.push(Row::new());
+    if !side {
+        for info in info.into_iter().flatten() {
+            rows.push(Row::new().gap(MARGIN + 1).append(info));
+        }
+    }
+    rows.push(Row::new());
+    rows.push(Row::new().gap(MARGIN).text("─".repeat(end - MARGIN), RULE));
+    rows.push(
+        Row::new()
+            .gap(MARGIN + 1)
+            .text(format!("{effort}   ·   {temp}   ·   {max}"), MUTED)
+            .right(Row::new().text("Run it bare.", ACCENT), end),
     );
-    let mut out = String::new();
-    out.push_str(&split_line(
-        width,
-        " BARE / CHAT",
-        &model,
-        &format!("1;{BLUE}"),
-        BOLD,
-        display.color,
-    ));
-    out.push_str(&split_line(
-        width,
-        &format!(" {}", transport.status_badge()),
-        &summary,
-        BLUE,
-        MUTED,
-        display.color,
-    ));
-    out.push_str(&format!(
-        " {}\n",
-        paint(&"─".repeat(width.saturating_sub(1)), MUTED, display.color)
-    ));
-    out.push_str(&format!(
-        " {}\n",
-        paint(
-            "Type a message · \\ for multiline · /help for commands · /model switches LoRA",
-            MUTED,
-            display.color,
-        )
-    ));
-    out
+    rows.extend([Row::new(), Row::new()]);
+    rows
+}
+
+fn hint_row(display: &Display) -> Row {
+    let row = Row::new()
+        .gap(MARGIN)
+        .text("/help", ACCENT)
+        .text(" commands", MUTED);
+    if display.width < 56 {
+        return row;
+    }
+    row.at(22)
+        .text("/model", ACCENT)
+        .text(" LoRA", MUTED)
+        .at(38)
+        .text("\\", ACCENT)
+        .text(" multiline", MUTED)
+}
+
+/// `YOU       text`, wrapped under the gutter.
+fn you_rows(text: &str, display: &Display) -> Vec<Row> {
+    let room = display.end().saturating_sub(GUTTER);
+    wrap(&display_text(text), room)
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let row = if i == 0 {
+                Row::new().gap(MARGIN).text("YOU", MUTED)
+            } else {
+                Row::new()
+            };
+            row.at(GUTTER).text(line, STRONG)
+        })
+        .collect()
+}
+
+fn bare_label() -> Row {
+    Row::new().gap(MARGIN).text("BARE", ACCENT_BOLD).at(GUTTER)
 }
 
 fn render_thought_block(
     out: &mut impl Write,
     thought: &LastThought,
-    color: bool,
+    display: &Display,
+    indent: usize,
 ) -> io::Result<()> {
     let cleaned = display_text(&thought.text);
-    let head = format!(
-        "┌─ thinking · {:.1}s · {}",
-        thought.secs, thought.tokens
-    );
-    writeln!(out, " {}", paint(&head, MUTED, color))?;
+    let head = format!("┌─ thinking · {:.1}s · {}", thought.secs, thought.tokens);
+    display.put(out, Row::new().gap(indent).text(head, MUTED))?;
+    let room = display.end().saturating_sub(indent + 2);
     for line in cleaned.trim_end_matches('\n').split('\n') {
-        writeln!(
-            out,
-            " {} {}",
-            paint("│", MUTED, color),
-            paint(line, MUTED, color)
-        )?;
+        let parts = if display.color { wrap(line, room) } else { vec![line.to_owned()] };
+        for part in parts {
+            display.put(
+                out,
+                Row::new()
+                    .gap(indent)
+                    .text("│", RULE)
+                    .text(format!(" {part}"), MUTED),
+            )?;
+        }
     }
-    writeln!(out, " {}", paint("└─", MUTED, color))
+    display.put(out, Row::new().gap(indent).text("└─", RULE))
 }
 
-fn render_collapsed_thought(
-    out: &mut impl Write,
-    secs: f64,
-    tokens: ThoughtTokens,
-    color: bool,
-) -> io::Result<()> {
-    let arrow = paint("▸", BLUE, color);
-    let body = paint(
-        &format!("thought for {secs:.1}s · {tokens}  (/think to expand)"),
+fn collapsed_thought_row(secs: f64, tokens: ThoughtTokens) -> Row {
+    Row::new().text("▸ ", ACCENT).text(
+        format!("thought for {secs:.1}s · {tokens}  (/think to expand)"),
         MUTED,
-        color,
-    );
-    writeln!(out, " {arrow} {body}")
+    )
 }
 
 fn reset_history(history: &mut Vec<Value>, settings: &Settings) {
@@ -654,13 +758,78 @@ fn reset_history(history: &mut Vec<Value>, settings: &Settings) {
     }
 }
 
-fn status_notice(out: &mut impl Write, color: bool, text: &str) -> io::Result<()> {
-    writeln!(
+fn status_notice(out: &mut impl Write, display: &Display, text: &str) -> io::Result<()> {
+    display.put(
         out,
-        " {} {}",
-        paint("●", BLUE, color),
-        paint(text, MUTED, color)
+        Row::new().gap(MARGIN).text("● ", ACCENT).text(text, MUTED),
     )
+}
+
+fn error_notice(out: &mut impl Write, display: &Display, text: &str) -> io::Result<()> {
+    display.put(
+        out,
+        Row::new().gap(MARGIN).text("! ", ERROR).text(text, FG),
+    )
+}
+
+/// Two labelled columns (or stacked when narrow): `/help`, `/model`.
+fn render_columns(
+    out: &mut impl Write,
+    display: &Display,
+    left: (&str, &[(String, String)]),
+    right: Option<(&str, &[(String, String)])>,
+) -> io::Result<()> {
+    let end = display.end();
+    let side = right.is_some() && display.width >= 84;
+    let half = MARGIN + (end - MARGIN) / 2 + 1;
+    let column = |title: &str, items: &[(String, String)], start: usize, stop: usize| {
+        let mut rows = vec![Row::new().text(title, MUTED)];
+        let key_w = items.iter().map(|(k, _)| theme::width(k)).max().unwrap_or(0) + 3;
+        for (key, value) in items {
+            rows.push(
+                Row::new()
+                    .text(key.clone(), ACCENT)
+                    .at(key_w)
+                    .text(theme::clip(value, stop.saturating_sub(start + key_w)), FG),
+            );
+        }
+        rows
+    };
+    display.blank(out)?;
+    if side {
+        let (rt, ri) = right.expect("side needs a right column");
+        let l = column(left.0, left.1, MARGIN, half - 2);
+        let r = column(rt, ri, half, end);
+        for i in 0..l.len().max(r.len()) {
+            let mut row = Row::new().gap(MARGIN);
+            if let Some(cell) = l.get(i) {
+                row = row.append(cell.clone());
+            }
+            if let Some(cell) = r.get(i) {
+                row = row.at(half).append(cell.clone());
+            }
+            display.put(out, row)?;
+        }
+    } else {
+        for (i, (title, items)) in std::iter::once(left).chain(right).enumerate() {
+            if i > 0 {
+                display.blank(out)?;
+            }
+            for cell in column(title, items, MARGIN, end) {
+                display.put(out, Row::new().gap(MARGIN).append(cell))?;
+            }
+        }
+    }
+    display.blank(out)
+}
+
+/// What a slash command asks the REPL to do next.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Continue,
+    Exit,
+    /// Redraw the screen (after `/clear` or a theme change).
+    Redraw,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -671,23 +840,26 @@ fn command(
     last_thought: Option<&LastThought>,
     base_model: &str,
     available_models: &[String],
-    display: Display,
+    display: &mut Display,
     out: &mut impl Write,
-) -> io::Result<bool> {
+) -> io::Result<Next> {
     let (name, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let arg = arg.trim();
+    let mut next = Next::Continue;
     match name {
-        "/exit" | "/quit" => return Ok(false),
+        "/exit" | "/quit" => return Ok(Next::Exit),
         "/help" => {
-            let commands = vec![
-                "/model [id]    switch model/LoRA".to_owned(),
-                "/think [mode]  expand or toggle".to_owned(),
-                "/effort [lvl]  off|low|med|high".to_owned(),
-                "/temp <n>      sampling temp".to_owned(),
-                "/max-tokens    max output tokens".to_owned(),
-                "/system <txt>  set/clear system".to_owned(),
-                "/clear /stats  reset or toggle".to_owned(),
-                "/exit (/quit)  leave bare chat".to_owned(),
+            let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+            let commands = [
+                pair("/model [id]", "switch model or LoRA"),
+                pair("/think [mode]", "expand or toggle"),
+                pair("/effort [lvl]", "off, low, med, high"),
+                pair("/temp <n>", "sampling temperature"),
+                pair("/max-tokens", "max output tokens"),
+                pair("/system <txt>", "set or clear system"),
+                pair("/theme [name]", "dark or light, saved"),
+                pair("/clear /stats", "reset or toggle"),
+                pair("/exit /quit", "leave bare chat"),
             ];
             let active_model = match settings.model.as_deref() {
                 Some(sel) if !sel.is_empty() && sel != "base" => {
@@ -700,56 +872,48 @@ fn command(
             } else {
                 "collapsed"
             };
-            let session = vec![
-                format!("Model       {active_model}"),
-                format!(
-                    "Effort      {} ({})",
-                    effort_label(settings.effort),
-                    settings.effort
+            let session = [
+                pair("Model", &active_model),
+                pair(
+                    "Effort",
+                    &format!("{} ({})", effort_label(settings.effort), settings.effort),
                 ),
-                format!(
-                    "Temp / TopP {} / {}",
-                    settings.temperature, settings.top_p
+                pair(
+                    "Temp / top-p",
+                    &format!("{} / {}", settings.temperature, settings.top_p),
                 ),
-                format!("Max tokens  {}", settings.max_tokens),
-                format!("Thinking    {thinking_mode}"),
-                format!(
-                    "Telemetry   {}",
-                    if settings.stats { "on" } else { "off" }
-                ),
-                format!(
-                    "System      {}",
-                    settings.system.as_deref().unwrap_or("(unset)")
+                pair("Max tokens", &settings.max_tokens.to_string()),
+                pair("Thinking", thinking_mode),
+                pair("Stats", if settings.stats { "on" } else { "off" }),
+                pair("Theme", display.ink.palette.name.as_str()),
+                pair(
+                    "System",
+                    settings.system.as_deref().unwrap_or("(unset)"),
                 ),
             ];
-            let w = display.width.max(48);
-            write!(
-                out,
-                "{}",
-                render_dual_boxes("Commands", &commands, "Session", &session, w, display.color)
-            )?;
+            render_columns(out, display, ("COMMANDS", &commands[..]), Some(("SESSION", &session[..])))?;
         }
         "/think" => match arg {
             "" => {
                 if let Some(thought) = last_thought {
-                    render_thought_block(out, thought, display.color)?;
+                    render_thought_block(out, thought, display, MARGIN)?;
                 } else {
                     status_notice(
                         out,
-                        display.color,
+                        display,
                         "No reasoning in the last turn (set /effort low|medium|high, or /think always).",
                     )?;
                 }
             }
             "always" | "on" | "show" | "open" | "expand" => {
                 settings.show_thinking = true;
-                status_notice(out, display.color, "Thinking display expanded")?;
+                status_notice(out, display, "Thinking display expanded")?;
             }
             "collapse" | "collapsed" | "off" | "hide" => {
                 settings.show_thinking = false;
-                status_notice(out, display.color, "Thinking display collapsed")?;
+                status_notice(out, display, "Thinking display collapsed")?;
             }
-            _ => writeln!(out, "Usage /think [always|collapse]")?,
+            _ => error_notice(out, display, "Usage /think [always|collapse]")?,
         },
         "/effort" => match if arg.is_empty() {
             Ok(settings.effort)
@@ -760,32 +924,32 @@ fn command(
                 settings.effort = effort;
                 status_notice(
                     out,
-                    display.color,
+                    display,
                     &format!("Reasoning effort {} ({effort})", effort_label(effort)),
                 )?;
             }
-            Err(e) => writeln!(out, "{e}")?,
+            Err(e) => error_notice(out, display, &e)?,
         },
         "/temp" => match temperature(arg) {
             Ok(n) => {
                 settings.temperature = n;
-                status_notice(out, display.color, &format!("Temperature {n}"))?;
+                status_notice(out, display, &format!("Temperature {n}"))?;
             }
-            Err(e) => writeln!(out, "{e}")?,
+            Err(e) => error_notice(out, display, &e)?,
         },
         "/max-tokens" => match max_tokens(arg) {
             Ok(n) => {
                 settings.max_tokens = n;
-                status_notice(out, display.color, &format!("Max tokens {n}"))?;
+                status_notice(out, display, &format!("Max tokens {n}"))?;
             }
-            Err(e) => writeln!(out, "{e}")?,
+            Err(e) => error_notice(out, display, &e)?,
         },
         "/system" if !arg.is_empty() => {
             settings.system = (arg != "clear").then(|| arg.to_owned());
             reset_history(history, settings);
             status_notice(
                 out,
-                display.color,
+                display,
                 &format!(
                     "System prompt {}. Conversation cleared.",
                     if settings.system.is_some() {
@@ -796,64 +960,94 @@ fn command(
                 ),
             )?;
         }
-        "/system" => writeln!(out, "Usage /system <text|clear>")?,
+        "/system" => error_notice(out, display, "Usage /system <text|clear>")?,
         "/clear" | "/reset" => {
             reset_history(history, settings);
-            status_notice(out, display.color, "Conversation cleared.")?;
+            if display.rich() {
+                next = Next::Redraw;
+            }
+            status_notice(out, display, "Conversation cleared.")?;
         }
         "/stats" => {
             settings.stats = !settings.stats;
             status_notice(
                 out,
-                display.color,
+                display,
                 &format!("Stats {}", if settings.stats { "on" } else { "off" }),
             )?;
         }
+        "/theme" => match arg {
+            "" => status_notice(
+                out,
+                display,
+                &format!(
+                    "Theme {} · /theme dark or /theme light to change",
+                    display.ink.palette.name.as_str()
+                ),
+            )?,
+            name => match ThemeName::parse(name) {
+                Some(chosen) => {
+                    let saved = theme::save(chosen);
+                    if display.color {
+                        display.ink = Ink::new(chosen, true);
+                    }
+                    theme::set_active(chosen);
+                    if display.rich() {
+                        next = Next::Redraw;
+                    }
+                    match saved {
+                        Ok(path) => status_notice(
+                            out,
+                            display,
+                            &format!("Theme {} · saved to {}", chosen.as_str(), theme::tilde(&path)),
+                        )?,
+                        Err(e) => error_notice(
+                            out,
+                            display,
+                            &format!("Theme {} for this session · could not save: {e}", chosen.as_str()),
+                        )?,
+                    }
+                }
+                None => error_notice(out, display, "Usage /theme [dark|light]")?,
+            },
+        },
         "/model" => {
             if arg.is_empty() {
                 let active_raw = settings.model.as_deref().unwrap_or("(base)");
                 if available_models.is_empty() {
-                    status_notice(out, display.color, &format!("Active model {active_raw}"))?;
+                    status_notice(out, display, &format!("Active model {active_raw}"))?;
                 } else {
                     let active_effective = match settings.model.as_deref() {
                         Some(m) if m != "base" => m,
                         _ => base_model,
                     };
-                    let rows: Vec<String> = available_models
+                    let rows: Vec<(String, String)> = available_models
                         .iter()
                         .map(|id| {
-                            let is_active = id == active_effective;
-                            let mark = if is_active { "●" } else { "○" };
+                            let mark = if id == active_effective { "●" } else { "○" };
                             let role = if id == base_model { "base" } else { "LoRA" };
-                            format!("{mark} {:<32} {role}", short_model_name(id))
+                            (format!("{mark} {}", short_model_name(id)), role.to_owned())
                         })
                         .collect();
-                    write!(
-                        out,
-                        "{}",
-                        render_box(
-                            &format!("Models & LoRA adapters (Active model {active_raw})"),
-                            &rows,
-                            display.width.max(48),
-                            display.color,
-                        )
-                    )?;
+                    let title = format!("MODELS AND LORA ADAPTERS · Active model {active_raw}");
+                    render_columns(out, display, (title.as_str(), &rows[..]), None)?;
                 }
             } else {
                 settings.model = Some(arg.to_owned());
-                status_notice(out, display.color, &format!("Switched to model {arg}"))?;
+                status_notice(out, display, &format!("Switched to model {arg}"))?;
             }
         }
-        _ => writeln!(out, "Unknown command {name}. Enter /help for commands.")?,
+        _ => error_notice(out, display, &format!("Unknown command {name}. Enter /help for commands."))?,
     }
     out.flush()?;
-    Ok(true)
+    Ok(next)
 }
 
+/// Plain line input (pipes and tests): `❯` prompts when interactive.
 fn read_prompt(
     input: &mut impl BufRead,
     out: &mut impl Write,
-    display: Display,
+    display: &Display,
     on_prompt_visible: &mut dyn FnMut(),
 ) -> io::Result<Option<String>> {
     let mut text = String::new();
@@ -861,9 +1055,9 @@ fn read_prompt(
     loop {
         if display.prompt {
             if text.is_empty() {
-                write!(out, "\n {} ", paint("❯", &format!("1;{BLUE}"), display.color))?;
+                write!(out, "\n {} ", display.ink.paint("❯", ACCENT_BOLD))?;
             } else {
-                write!(out, " {} ", paint("·", MUTED, display.color))?;
+                write!(out, " {} ", display.ink.paint("·", MUTED))?;
             }
             out.flush()?;
         }
@@ -885,6 +1079,376 @@ fn read_prompt(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Input row editor (rich terminals)
+// ---------------------------------------------------------------------------
+
+/// Raw mode, bracketed paste and a hidden terminal cursor (the editor draws
+/// its own accent block) for as long as the editor is reading.
+struct RawInput;
+
+impl RawInput {
+    fn enter(out: &mut impl Write) -> io::Result<Self> {
+        crossterm::terminal::enable_raw_mode()?;
+        write!(out, "\x1b[?2004h\x1b[?25l")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawInput {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        let _ = write!(out, "\x1b[?2004l\x1b[?25h");
+        let _ = out.flush();
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+#[derive(Default)]
+struct LineEditor {
+    history: Vec<String>,
+}
+
+/// The editable text: lines of characters and a cursor.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Buffer {
+    lines: Vec<Vec<char>>,
+    row: usize,
+    col: usize,
+}
+
+impl Buffer {
+    fn new() -> Self {
+        Self {
+            lines: vec![Vec::new()],
+            row: 0,
+            col: 0,
+        }
+    }
+
+    fn from_text(text: &str) -> Self {
+        let lines: Vec<Vec<char>> = text.split('\n').map(|l| l.chars().collect()).collect();
+        let row = lines.len() - 1;
+        let col = lines[row].len();
+        Self { lines, row, col }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lines.iter().all(Vec::is_empty)
+    }
+
+    fn text(&self) -> String {
+        self.lines
+            .iter()
+            .map(|l| l.iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn line(&mut self) -> &mut Vec<char> {
+        &mut self.lines[self.row]
+    }
+
+    fn insert(&mut self, text: &str) {
+        for ch in text.chars() {
+            match ch {
+                '\r' => {}
+                '\n' => self.newline(),
+                '\t' => {
+                    for _ in 0..4 {
+                        self.insert_char(' ');
+                    }
+                }
+                ch if ch.is_control() => {}
+                ch => self.insert_char(ch),
+            }
+        }
+    }
+
+    fn insert_char(&mut self, ch: char) {
+        let col = self.col;
+        self.line().insert(col, ch);
+        self.col += 1;
+    }
+
+    fn newline(&mut self) {
+        let col = self.col;
+        let rest = self.line().split_off(col);
+        self.row += 1;
+        self.lines.insert(self.row, rest);
+        self.col = 0;
+    }
+
+    fn backspace(&mut self) {
+        if self.col > 0 {
+            self.col -= 1;
+            let col = self.col;
+            self.line().remove(col);
+        } else if self.row > 0 {
+            let line = self.lines.remove(self.row);
+            self.row -= 1;
+            self.col = self.lines[self.row].len();
+            self.lines[self.row].extend(line);
+        }
+    }
+
+    fn delete(&mut self) {
+        let col = self.col;
+        if col < self.lines[self.row].len() {
+            self.line().remove(col);
+        } else if self.row + 1 < self.lines.len() {
+            let next = self.lines.remove(self.row + 1);
+            self.line().extend(next);
+        }
+    }
+
+    fn delete_word(&mut self) {
+        while self.col > 0 && self.lines[self.row][self.col - 1] == ' ' {
+            self.backspace();
+        }
+        while self.col > 0 && self.lines[self.row][self.col - 1] != ' ' {
+            self.backspace();
+        }
+    }
+}
+
+enum Key {
+    Submit,
+    Exit,
+    Edited,
+}
+
+fn apply_key(buffer: &mut Buffer, code: KeyCode, modifiers: KeyModifiers) -> Key {
+    let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+    match code {
+        KeyCode::Char('c') if ctrl => {
+            if buffer.is_empty() {
+                return Key::Exit;
+            }
+            *buffer = Buffer::new();
+        }
+        KeyCode::Char('d') if ctrl => {
+            if buffer.is_empty() {
+                return Key::Exit;
+            }
+            buffer.delete();
+        }
+        KeyCode::Char('a') if ctrl => buffer.col = 0,
+        KeyCode::Char('e') if ctrl => buffer.col = buffer.lines[buffer.row].len(),
+        KeyCode::Char('u') if ctrl => {
+            let col = buffer.col;
+            buffer.line().drain(..col);
+            buffer.col = 0;
+        }
+        KeyCode::Char('k') if ctrl => {
+            let col = buffer.col;
+            buffer.line().truncate(col);
+        }
+        KeyCode::Char('w') if ctrl => buffer.delete_word(),
+        KeyCode::Char('j') if ctrl => buffer.newline(),
+        KeyCode::Char(ch) if !ctrl => buffer.insert_char(ch),
+        KeyCode::Enter => {
+            let line = &buffer.lines[buffer.row];
+            if modifiers.contains(KeyModifiers::ALT) {
+                buffer.newline();
+            } else if buffer.col == line.len() && line.last() == Some(&'\\') {
+                buffer.backspace();
+                buffer.newline();
+            } else {
+                return Key::Submit;
+            }
+        }
+        KeyCode::Tab => buffer.insert("    "),
+        KeyCode::Backspace => buffer.backspace(),
+        KeyCode::Delete => buffer.delete(),
+        KeyCode::Left if buffer.col > 0 => buffer.col -= 1,
+        KeyCode::Left if buffer.row > 0 => {
+            buffer.row -= 1;
+            buffer.col = buffer.lines[buffer.row].len();
+        }
+        KeyCode::Right if buffer.col < buffer.lines[buffer.row].len() => buffer.col += 1,
+        KeyCode::Right if buffer.row + 1 < buffer.lines.len() => {
+            buffer.row += 1;
+            buffer.col = 0;
+        }
+        KeyCode::Home => buffer.col = 0,
+        KeyCode::End => buffer.col = buffer.lines[buffer.row].len(),
+        _ => {}
+    }
+    Key::Edited
+}
+
+impl LineEditor {
+    /// Reads one message in the shaded input row. Returns `None` on Ctrl+C or
+    /// Ctrl+D with an empty row. The input row and hints are erased before
+    /// returning, leaving the cursor where they started.
+    fn read(&mut self, out: &mut impl Write, display: &Display) -> io::Result<Option<String>> {
+        let _raw = RawInput::enter(out)?;
+        let mut buffer = Buffer::new();
+        let mut history_at = self.history.len();
+        let mut draft = String::new();
+        let mut above = 0;
+        loop {
+            let width = chat_width(terminal_size(true).0);
+            let display = Display { width, ..*display };
+            above = draw_input(out, &display, &buffer, above)?;
+            let event = term_event::read()?;
+            match event {
+                Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+                    KeyCode::Up if buffer.row == 0 && history_at > 0 => {
+                        if history_at == self.history.len() {
+                            draft = buffer.text();
+                        }
+                        history_at -= 1;
+                        buffer = Buffer::from_text(&self.history[history_at]);
+                    }
+                    KeyCode::Down if buffer.row + 1 == buffer.lines.len() && history_at < self.history.len() => {
+                        history_at += 1;
+                        buffer = Buffer::from_text(if history_at == self.history.len() {
+                            &draft
+                        } else {
+                            &self.history[history_at]
+                        });
+                    }
+                    KeyCode::Up if buffer.row > 0 => {
+                        buffer.row -= 1;
+                        buffer.col = buffer.col.min(buffer.lines[buffer.row].len());
+                    }
+                    KeyCode::Down if buffer.row + 1 < buffer.lines.len() => {
+                        buffer.row += 1;
+                        buffer.col = buffer.col.min(buffer.lines[buffer.row].len());
+                    }
+                    code => match apply_key(&mut buffer, code, key.modifiers) {
+                        Key::Edited => {}
+                        Key::Exit => {
+                            erase_input(out, &display, above)?;
+                            return Ok(None);
+                        }
+                        Key::Submit => {
+                            erase_input(out, &display, above)?;
+                            let text = buffer.text();
+                            if !text.trim().is_empty() && self.history.last() != Some(&text) {
+                                self.history.push(text.clone());
+                            }
+                            return Ok(Some(text));
+                        }
+                    },
+                },
+                Event::Paste(text) => buffer.insert(&text),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Draws the input rows, a blank and the hint row, starting at the block's
+/// top (`above` rows over the cursor). Returns the new `above`.
+fn draw_input(
+    out: &mut impl Write,
+    display: &Display,
+    buffer: &Buffer,
+    above: usize,
+) -> io::Result<usize> {
+    let ink = &display.ink;
+    let end = display.end();
+    let text_col = MARGIN + 3;
+    let room = end.saturating_sub(text_col + 1).max(4);
+    if above > 0 {
+        write!(out, "\x1b[{above}A")?;
+    }
+    write!(out, "\r{}\x1b[J", ink.base())?;
+    let panel = FG.on(Role::Panel);
+    for (i, line) in buffer.lines.iter().enumerate() {
+        let glyph = if i == 0 {
+            ("❯", ACCENT.on(Role::Panel))
+        } else {
+            ("·", MUTED.on(Role::Panel))
+        };
+        let mut row = Row::new()
+            .gap(MARGIN)
+            .fill(1, Role::Panel)
+            .text(glyph.0, glyph.1)
+            .fill(1, Role::Panel);
+        let cursor = if i == buffer.row { buffer.col } else { line.len() };
+        // Scroll horizontally so the cursor stays in view.
+        let mut start = 0;
+        while line[start..cursor].iter().map(|&c| char_width(c)).sum::<usize>() >= room {
+            start += 1;
+        }
+        let mut used = 0;
+        let mut before = String::new();
+        let mut after = String::new();
+        let mut under = None;
+        for (j, &ch) in line.iter().enumerate().skip(start) {
+            let w = char_width(ch);
+            if used + w > room {
+                break;
+            }
+            used += w;
+            if j < cursor {
+                before.push(ch);
+            } else if j == cursor && i == buffer.row {
+                under = Some(ch);
+            } else {
+                after.push(ch);
+            }
+        }
+        row = row.text(before, panel);
+        if i == buffer.row {
+            let block = Tone::new(Role::Panel).on(Role::Accent);
+            row = row.text(under.map_or(" ".to_owned(), String::from), block);
+        }
+        row = row.text(after, panel);
+        if buffer.is_empty() {
+            row = row.fill(1, Role::Panel).text("Type a message", MUTED.on(Role::Panel));
+        }
+        let fill = end.saturating_sub(row.width());
+        write!(out, "{}\r\n", row.fill(fill, Role::Panel).line(ink))?;
+    }
+    write!(out, "{}\r\n", ink.eol())?;
+    write!(out, "{}", hint_row(display).line(ink))?;
+    let up = buffer.lines.len() + 1 - buffer.row;
+    write!(out, "\x1b[{up}A\r")?;
+    out.flush()?;
+    Ok(buffer.row)
+}
+
+/// Clears the input block and the blank spacer above it.
+fn erase_input(out: &mut impl Write, display: &Display, above: usize) -> io::Result<()> {
+    write!(out, "\x1b[{}A\r{}\x1b[J", above + 1, display.ink.base())?;
+    out.flush()
+}
+
+/// The start screen slides up and away, then the compact header takes its place.
+fn collapse_start(
+    out: &mut impl Write,
+    display: &Display,
+    start: &[Row],
+    header: &[Row],
+) -> io::Result<()> {
+    let ink = &display.ink;
+    for k in 1..=start.len() {
+        let mut frame = format!("\x1b[H{}", ink.base());
+        for row in &start[k..] {
+            frame.push_str(&row.line(ink));
+            frame.push_str("\r\n");
+        }
+        frame.push_str("\x1b[J");
+        write!(out, "{frame}")?;
+        out.flush()?;
+        thread::sleep(COLLAPSE_FRAME);
+    }
+    write!(out, "\x1b[H{}\x1b[J", ink.base())?;
+    for row in header {
+        display.put(out, row.clone())?;
+    }
+    out.flush()
+}
+
+fn clear_screen(out: &mut impl Write, display: &Display) -> io::Result<()> {
+    write!(out, "{}\x1b[H\x1b[2J", display.ink.base())
+}
+
 #[derive(Clone, Copy)]
 enum SpinPhase {
     Prefilling,
@@ -900,10 +1464,16 @@ struct SpinShared {
 struct TurnSpinner {
     shared: Arc<(Mutex<SpinShared>, Condvar)>,
     worker: Option<JoinHandle<()>>,
+    ink: Ink,
 }
 
 impl TurnSpinner {
+    #[cfg(test)]
     fn start(animate: bool, turn_start: Instant) -> Self {
+        Self::start_with(animate, turn_start, Ink::plain())
+    }
+
+    fn start_with(animate: bool, turn_start: Instant, ink: Ink) -> Self {
         let shared = Arc::new((
             Mutex::new(SpinShared {
                 phase: if animate {
@@ -919,6 +1489,7 @@ impl TurnSpinner {
             return Self {
                 shared,
                 worker: None,
+                ink,
             };
         }
         let thread_shared = Arc::clone(&shared);
@@ -929,36 +1500,31 @@ impl TurnSpinner {
                 let mut frame_idx = 0_usize;
                 let mut guard = lock.lock().unwrap();
                 loop {
-                    match guard.phase {
+                    let text = match guard.phase {
                         SpinPhase::Stopped => break,
                         SpinPhase::Prefilling => {
-                            let secs = guard.turn_start.elapsed().as_secs_f64();
-                            let glyph = SPINNER_FRAMES[frame_idx % SPINNER_FRAMES.len()];
-                            let mut stdout = io::stdout();
-                            let _ = write!(
-                                stdout,
-                                "\r\x1b[2K \x1b[{BLUE}m{glyph}\x1b[0m \x1b[{MUTED}mprefilling · {secs:.1}s\x1b[0m"
-                            );
-                            let _ = stdout.flush();
+                            format!("prefilling · {:.1}s", guard.turn_start.elapsed().as_secs_f64())
                         }
                         SpinPhase::Thinking { started, tokens } => {
-                            let secs = started.elapsed().as_secs_f64();
-                            let glyph = SPINNER_FRAMES[frame_idx % SPINNER_FRAMES.len()];
-                            let mut stdout = io::stdout();
-                            let _ = write!(
-                                stdout,
-                                "\r\x1b[2K \x1b[{BLUE}m{glyph}\x1b[0m \x1b[{MUTED}mthinking · {secs:.1}s · {tokens}\x1b[0m"
-                            );
-                            let _ = stdout.flush();
+                            format!("thinking · {:.1}s · {tokens}", started.elapsed().as_secs_f64())
                         }
-                    }
+                    };
+                    let glyph = theme::SPINNER[frame_idx % theme::SPINNER.len()];
+                    let row = bare_label().text(glyph, ACCENT).text(format!(" {text}"), MUTED);
+                    let mut stdout = io::stdout();
+                    let _ = write!(stdout, "\r{}\x1b[2K{}", ink.base(), row.render(&ink));
+                    let _ = stdout.flush();
                     frame_idx = frame_idx.wrapping_add(1);
                     let (next, _) = cvar.wait_timeout(guard, SPINNER_TICK).unwrap();
                     guard = next;
                 }
             })
             .ok();
-        Self { shared, worker }
+        Self {
+            shared,
+            worker,
+            ink,
+        }
     }
 
     fn set_thinking(&self, started: Instant, tokens: ThoughtTokens) {
@@ -985,7 +1551,7 @@ impl TurnSpinner {
             let _ = handle.join();
         }
         if had_worker {
-            write!(out, "\r\x1b[2K")?;
+            write!(out, "\r{}\x1b[2K", self.ink.base())?;
             out.flush()?;
         }
         Ok(())
@@ -1005,61 +1571,221 @@ impl Drop for TurnSpinner {
     }
 }
 
-#[derive(Default)]
+/// Streams text into a column: every line starts with `prefix`, prose is
+/// word-wrapped at `width` (when `wrap`), and code passes through untouched.
+struct Flow {
+    prefix: String,
+    prefix_w: usize,
+    width: usize,
+    wrap: bool,
+    tone: Tone,
+    ink: Ink,
+    col: usize,
+    word: String,
+    word_w: usize,
+    /// Spaces held back until the next word shows whether the line wraps.
+    spaces: usize,
+}
+
+impl Flow {
+    fn new(prefix: String, prefix_w: usize, width: usize, wrap: bool, tone: Tone, ink: Ink) -> Self {
+        Self {
+            prefix,
+            prefix_w,
+            width,
+            wrap,
+            tone,
+            ink,
+            col: 0,
+            word: String::new(),
+            word_w: 0,
+            spaces: 0,
+        }
+    }
+
+    fn write_text(&self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        if self.tone == FG {
+            write!(out, "{text}")
+        } else {
+            write!(out, "{}", self.ink.paint(text, self.tone))
+        }
+    }
+
+    fn line_start(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.col == 0 {
+            write!(out, "{}", self.prefix)?;
+            self.col = self.prefix_w;
+        }
+        Ok(())
+    }
+
+    fn flush_word(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.word.is_empty() {
+            return Ok(());
+        }
+        self.line_start(out)?;
+        if self.wrap && self.col > self.prefix_w && self.col + self.spaces + self.word_w > self.width {
+            writeln!(out)?;
+            self.col = 0;
+            self.line_start(out)?;
+        } else if self.spaces > 0 {
+            self.write_text(out, &" ".repeat(self.spaces))?;
+            self.col += self.spaces;
+        }
+        self.spaces = 0;
+        let word = std::mem::take(&mut self.word);
+        self.write_text(out, &word)?;
+        self.col += self.word_w;
+        self.word_w = 0;
+        Ok(())
+    }
+
+    /// One character of prose.
+    fn put(&mut self, ch: char, out: &mut impl Write) -> io::Result<()> {
+        match ch {
+            '\n' => {
+                self.flush_word(out)?;
+                self.spaces = 0;
+                writeln!(out)?;
+                self.col = 0;
+            }
+            ' ' if self.wrap => {
+                self.flush_word(out)?;
+                self.line_start(out)?;
+                self.spaces += 1;
+            }
+            ch if self.wrap => {
+                let w = char_width(ch);
+                if self.word_w + w > self.width.saturating_sub(self.prefix_w) {
+                    self.flush_word(out)?;
+                }
+                self.word.push(ch);
+                self.word_w += w;
+            }
+            ch => {
+                self.line_start(out)?;
+                let mut buf = [0; 4];
+                self.write_text(out, ch.encode_utf8(&mut buf))?;
+                self.col += char_width(ch);
+            }
+        }
+        Ok(())
+    }
+
+    /// One character of a code block: flush left, never wrapped or painted.
+    fn code(&mut self, ch: char, out: &mut impl Write) -> io::Result<()> {
+        write!(out, "{ch}")?;
+        self.col = if ch == '\n' { 0 } else { self.col + char_width(ch) };
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.flush_word(out)
+    }
+
+    /// Ends the current line if anything is on it.
+    fn break_line(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.finish(out)?;
+        self.spaces = 0;
+        if self.col > 0 {
+            writeln!(out)?;
+            self.col = 0;
+        }
+        Ok(())
+    }
+}
+
 struct FenceStream {
     at_line_start: bool,
     in_code_block: bool,
     pending: String,
+    flow: Flow,
+    rich: bool,
+    end: usize,
 }
 
 impl FenceStream {
-    fn new() -> Self {
+    fn new(display: &Display) -> Self {
+        let prefix_w = if display.color { GUTTER } else { 0 };
         Self {
             at_line_start: true,
             in_code_block: false,
             pending: String::new(),
+            flow: Flow::new(
+                " ".repeat(prefix_w),
+                prefix_w,
+                display.end(),
+                display.color,
+                FG,
+                display.ink,
+            ),
+            rich: display.color,
+            end: display.end(),
         }
     }
 
-    fn push(&mut self, text: &str, width: usize, color: bool, out: &mut impl Write) -> io::Result<()> {
-        if !color {
-            return write!(out, "{text}");
+    fn emit(&mut self, ch: char, out: &mut impl Write) -> io::Result<()> {
+        if self.in_code_block {
+            self.flow.code(ch, out)
+        } else {
+            self.flow.put(ch, out)
+        }
+    }
+
+    fn emit_str(&mut self, text: &str, out: &mut impl Write) -> io::Result<()> {
+        text.chars().try_for_each(|ch| self.emit(ch, out))
+    }
+
+    fn rule(&mut self, lang: &str, out: &mut impl Write) -> io::Result<()> {
+        self.flow.break_line(out)?;
+        let row = if lang.is_empty() {
+            Row::new().text("─".repeat(self.end), RULE)
+        } else {
+            let head = Row::new().text("── ", RULE).text(lang, MUTED).text(" ", RULE);
+            let rest = self.end.saturating_sub(head.width());
+            head.text("─".repeat(rest), RULE)
+        };
+        writeln!(out, "{}", row.render(&self.flow.ink))?;
+        self.flow.col = 0;
+        Ok(())
+    }
+
+    fn push(&mut self, text: &str, out: &mut impl Write) -> io::Result<()> {
+        if !self.rich {
+            return text.chars().try_for_each(|ch| self.flow.put(ch, out));
         }
         for ch in text.chars() {
             if !self.pending.is_empty() {
                 if ch == '\n' {
-                    if let Some(lang) = parse_fence_line(&self.pending) {
-                        if !self.in_code_block {
-                            self.in_code_block = true;
-                            write_fence_rule(out, lang, width)?;
-                        } else {
-                            self.in_code_block = false;
-                            write_fence_rule(out, "", width)?;
-                        }
+                    let pending = std::mem::take(&mut self.pending);
+                    if let Some(lang) = parse_fence_line(&pending) {
+                        self.in_code_block = !self.in_code_block;
+                        let lang = if self.in_code_block { lang.to_owned() } else { String::new() };
+                        self.rule(&lang, out)?;
                     } else {
-                        writeln!(out, "{}", self.pending)?;
+                        self.emit_str(&pending, out)?;
+                        self.emit('\n', out)?;
                     }
-                    self.pending.clear();
                     self.at_line_start = true;
                 } else {
                     self.pending.push(ch);
                     if !could_be_fence_prefix(&self.pending) {
-                        write!(out, "{}", self.pending)?;
-                        self.pending.clear();
+                        let pending = std::mem::take(&mut self.pending);
+                        self.emit_str(&pending, out)?;
                         self.at_line_start = false;
                     }
                 }
             } else if self.at_line_start {
                 if ch == '\n' {
-                    writeln!(out)?;
+                    self.emit('\n', out)?;
                 } else if ch == ' ' || ch == '`' {
                     self.pending.push(ch);
                 } else {
-                    write!(out, "{ch}")?;
+                    self.emit(ch, out)?;
                     self.at_line_start = false;
                 }
             } else {
-                write!(out, "{ch}")?;
+                self.emit(ch, out)?;
                 if ch == '\n' {
                     self.at_line_start = true;
                 }
@@ -1068,30 +1794,28 @@ impl FenceStream {
         Ok(())
     }
 
-    fn finish(&mut self, width: usize, color: bool, out: &mut impl Write) -> io::Result<()> {
-        if !color {
-            return Ok(());
+    fn finish(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if !self.rich {
+            return self.flow.finish(out);
         }
         if !self.pending.is_empty() {
-            if self.in_code_block && parse_fence_line(&self.pending).is_some() {
+            let pending = std::mem::take(&mut self.pending);
+            if self.in_code_block && parse_fence_line(&pending).is_some() {
                 self.in_code_block = false;
-                write_fence_rule(out, "", width)?;
+                self.rule("", out)?;
                 self.at_line_start = true;
             } else {
-                write!(out, "{}", self.pending)?;
+                self.emit_str(&pending, out)?;
                 self.at_line_start = false;
             }
-            self.pending.clear();
         }
         if self.in_code_block {
-            if !self.at_line_start {
-                writeln!(out)?;
-            }
+            self.flow.break_line(out)?;
             self.in_code_block = false;
-            write_fence_rule(out, "", width)?;
+            self.rule("", out)?;
             self.at_line_start = true;
         }
-        Ok(())
+        self.flow.finish(out)
     }
 }
 
@@ -1129,64 +1853,105 @@ fn parse_fence_line(s: &str) -> Option<&str> {
     (!after.contains('`')).then_some(after)
 }
 
-fn write_fence_rule(out: &mut impl Write, lang: &str, width: usize) -> io::Result<()> {
-    let total = width.saturating_sub(2).max(20);
-    if lang.is_empty() {
-        writeln!(out, "\x1b[{MUTED}m{}\x1b[0m", "─".repeat(total))
-    } else {
-        let head = format!("── {lang} ");
-        let tail = total.saturating_sub(head.chars().count());
-        writeln!(out, "\x1b[{MUTED}m{head}{}\x1b[0m", "─".repeat(tail))
-    }
-}
-
 fn repl(
     mut transport: Transport,
     mut settings: Settings,
     input: &mut impl BufRead,
     out: &mut impl Write,
-    display: Display,
+    mut display: Display,
 ) -> io::Result<()> {
-    write!(out, "{}", render_banner(&transport, &settings, display))?;
+    // The start screen stays until the first message, then collapses away.
+    let mut start_shown = display.rich();
+    let start = start_rows(&transport, &settings, &display);
+    if display.rich() {
+        clear_screen(out, &display)?;
+    }
+    for row in &start {
+        display.put(out, row.clone())?;
+    }
     out.flush()?;
+    let mut editor = LineEditor::default();
     let mut history = Vec::new();
     let mut last_thought: Option<LastThought> = None;
     reset_history(&mut history, &settings);
-    while let Some(prompt) = read_prompt(input, out, display, &mut || {
-        transport.finish_turn();
-    })? {
+    loop {
+        let prompt = if display.rich() {
+            transport.finish_turn();
+            display.blank(out)?;
+            editor.read(out, &display)?
+        } else {
+            read_prompt(input, out, &display, &mut || transport.finish_turn())?
+        };
+        let Some(prompt) = prompt else { break };
         if prompt.trim().is_empty() {
             continue;
         }
+        if display.rich() && start_shown {
+            start_shown = false;
+            let header = header_rows(&transport, &settings, &display);
+            if display.animate {
+                collapse_start(out, &display, &start, &header)?;
+            } else {
+                clear_screen(out, &display)?;
+                for row in &header {
+                    display.put(out, row.clone())?;
+                }
+            }
+        }
         if prompt.starts_with('/') && !prompt.contains('\n') {
+            if display.rich() {
+                display.put(out, Row::new().gap(MARGIN).text(prompt.trim(), MUTED))?;
+            }
             let base = transport.base_model_id().to_owned();
             let models = transport.available_models().to_vec();
-            if !command(
+            let next = command(
                 &prompt,
                 &mut settings,
                 &mut history,
                 last_thought.as_ref(),
                 &base,
                 &models,
-                display,
+                &mut display,
                 out,
-            )? {
-                break;
+            )?;
+            match next {
+                Next::Exit => break,
+                Next::Continue => {}
+                Next::Redraw => {
+                    // Keep the notice just printed: redraw the header above it.
+                    clear_screen(out, &display)?;
+                    for row in header_rows(&transport, &settings, &display) {
+                        display.put(out, row)?;
+                    }
+                    let note = match prompt.split_whitespace().next() {
+                        Some("/theme") => format!(
+                            "Theme {} · saved for future runs",
+                            display.ink.palette.name.as_str()
+                        ),
+                        _ => "Conversation cleared.".to_owned(),
+                    };
+                    status_notice(out, &display, &note)?;
+                }
             }
             transport.set_model(settings.model.as_deref());
             continue;
         }
 
-        if display.prompt {
+        if display.rich() {
+            for row in you_rows(&prompt, &display) {
+                display.put(out, row)?;
+            }
+            display.blank(out)?;
+        } else if display.prompt {
             writeln!(out)?;
         }
         history.push(json!({"role":"user","content":prompt}));
-        let start = Instant::now();
+        let start_at = Instant::now();
         let model_badge = transport.active_model_label(settings.model.as_deref());
-        let mut spinner = TurnSpinner::start(display.animate, start);
+        let mut spinner = TurnSpinner::start_with(display.animate, start_at, display.ink);
         let mut turn = TurnOutput::new(&model_badge, settings.show_thinking, display);
         let result = transport.turn(&history, &settings, &mut |event| {
-            match turn.event(event, &mut spinner, out, start) {
+            match turn.event(event, &mut spinner, out, start_at) {
                 Ok(()) => true,
                 Err(e) => {
                     turn.error = Some(e);
@@ -1202,12 +1967,12 @@ fn repl(
         if let Some(exact) = result.as_ref().ok().and_then(|stats| stats.reasoning_tokens) {
             turn.exact_reasoning_tokens = Some(exact);
         }
-        turn.finish(out, start)?;
+        turn.finish(out, start_at)?;
         match result {
             Ok(stats) => {
                 last_thought = (!turn.reasoning.is_empty()).then(|| LastThought {
                     text: turn.reasoning.clone(),
-                    secs: turn.reasoning_secs(start),
+                    secs: turn.reasoning_secs(start_at),
                     tokens: turn.reasoning_tokens(),
                 });
                 let mut assistant = json!({"role":"assistant","content":turn.content});
@@ -1216,22 +1981,24 @@ fn repl(
                 }
                 history.push(assistant);
                 if settings.stats {
-                    render_turn_stats(out, &turn, &stats, start.elapsed(), display.color)?;
+                    render_turn_stats(out, &turn, &stats, start_at.elapsed(), &display)?;
                 }
             }
             Err(e) => {
                 history.pop();
-                writeln!(
-                    out,
-                    " {} Turn failed: {}",
-                    paint("!", "31", display.color),
-                    display_text(&e)
-                )?;
+                error_notice(out, &display, &format!("Turn failed: {}", display_text(&e)))?;
             }
+        }
+        if display.rich() {
+            display.blank(out)?;
         }
         out.flush()?;
     }
     transport.finish_turn();
+    if display.rich() {
+        write!(out, "{}", display.ink.reset())?;
+        out.flush()?;
+    }
     Ok(())
 }
 
@@ -1240,7 +2007,7 @@ fn render_turn_stats(
     turn: &TurnOutput,
     stats: &GenerateStats,
     elapsed: Duration,
-    color: bool,
+    display: &Display,
 ) -> io::Result<()> {
     let elapsed_secs = elapsed.as_secs_f64();
     // Prefer the client's true wall-clock stopwatch to first visible token so
@@ -1279,20 +2046,25 @@ fn render_turn_stats(
         (None, _) => "—".into(),
     };
     let mut rest = format!(
-        " · {} tok · TTFT {ttft} · {} reused",
+        "{} tok · TTFT {ttft} · {} reused",
         stats.completion_tokens, stats.cached_tokens
     );
     if let Some(accept) = stats.accept_rate_pct.filter(|v| v.is_finite() && *v > 0.0) {
         rest.push_str(&format!(" · {accept:.1}% accept"));
     }
     rest.push_str(&format!(" · {elapsed_secs:.2}s"));
-
-    writeln!(
+    if turn.model_badge.contains(" · ") {
+        if let Some(adapter) = turn.model_badge.rsplit(" · ").next() {
+            rest.push_str(&format!(" · {adapter}"));
+        }
+    }
+    display.put(
         out,
-        " {}{}{}",
-        paint("── ", MUTED, color),
-        paint(&primary_speed, BLUE, color),
-        paint(&rest, MUTED, color),
+        Row::new()
+            .gap(GUTTER)
+            .text(primary_speed, ACCENT)
+            .at(GUTTER + 14)
+            .text(theme::clip(&rest, display.end().saturating_sub(GUTTER + 14)), MUTED),
     )
 }
 
@@ -1309,9 +2081,11 @@ struct TurnOutput {
     reasoning_ended_ms: Option<f64>,
     thought_header_printed: bool,
     thought_closed: bool,
-    thought_at_line_start: bool,
-    assistant_header_printed: bool,
+    /// The `BARE` label has been printed on the turn's first line.
+    label_printed: bool,
+    content_started: bool,
     fences: FenceStream,
+    thought: Flow,
     first_token_ms: Option<f64>,
     last_token_ms: Option<f64>,
     error: Option<io::Error>,
@@ -1319,6 +2093,8 @@ struct TurnOutput {
 
 impl TurnOutput {
     fn new(model_badge: &str, show_thinking: bool, display: Display) -> Self {
+        let indent = if display.color { GUTTER } else { 1 };
+        let bar = format!("{}{}", " ".repeat(indent), display.ink.paint("│ ", RULE));
         Self {
             model_badge: model_badge.to_owned(),
             show_thinking,
@@ -1331,13 +2107,30 @@ impl TurnOutput {
             reasoning_ended_ms: None,
             thought_header_printed: false,
             thought_closed: false,
-            thought_at_line_start: true,
-            assistant_header_printed: false,
-            fences: FenceStream::new(),
+            label_printed: false,
+            content_started: false,
+            fences: FenceStream::new(&display),
+            thought: Flow::new(bar, indent + 2, display.end(), display.color, MUTED, display.ink),
             first_token_ms: None,
             last_token_ms: None,
             error: None,
         }
+    }
+
+    /// Starts a new line of the turn: the `BARE` label on the first one,
+    /// the gutter on later ones.
+    fn open_line(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let row = if self.label_printed {
+            Row::new().gap(if self.display.color { GUTTER } else { 1 })
+        } else {
+            self.label_printed = true;
+            if self.display.color {
+                bare_label()
+            } else {
+                Row::new().text(" BARE", FG).gap(2)
+            }
+        };
+        write!(out, "{}", row.render(&self.display.ink))
     }
 
     fn approx_reasoning_tokens(&self) -> usize {
@@ -1364,6 +2157,13 @@ impl TurnOutput {
         }
     }
 
+    fn close_thought_block(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.thought.break_line(out)?;
+        self.open_line(out)?;
+        writeln!(out, "{}", self.display.ink.paint("└─", RULE))?;
+        writeln!(out)
+    }
+
     fn close_reasoning(&mut self, spinner: &mut TurnSpinner, out: &mut impl Write, start: Instant) -> io::Result<()> {
         if self.reasoning.is_empty() || self.thought_closed {
             return Ok(());
@@ -1371,19 +2171,12 @@ impl TurnOutput {
         self.thought_closed = true;
         spinner.stop_and_clear(out)?;
         if self.show_thinking {
-            if !self.thought_at_line_start {
-                writeln!(out)?;
-            }
-            writeln!(out, " {}", paint("└─", MUTED, self.display.color))?;
+            self.close_thought_block(out)
         } else {
-            render_collapsed_thought(
-                out,
-                self.reasoning_secs(start),
-                self.reasoning_tokens(),
-                self.display.color,
-            )?;
+            self.open_line(out)?;
+            let row = collapsed_thought_row(self.reasoning_secs(start), self.reasoning_tokens());
+            writeln!(out, "{}", row.render(&self.display.ink))
         }
-        writeln!(out)
     }
 
     fn event(
@@ -1416,20 +2209,11 @@ impl TurnOutput {
                     spinner.stop_and_clear(out)?;
                     if !self.thought_header_printed {
                         self.thought_header_printed = true;
-                        writeln!(out, " {}", paint("┌─ thinking", MUTED, self.display.color))?;
-                        self.thought_at_line_start = true;
+                        self.open_line(out)?;
+                        writeln!(out, "{}", self.display.ink.paint("┌─ thinking", MUTED))?;
                     }
                     for ch in display_text(&chunk).chars() {
-                        if self.thought_at_line_start {
-                            write!(out, " {} ", paint("│", MUTED, self.display.color))?;
-                            self.thought_at_line_start = false;
-                        }
-                        if ch == '\n' {
-                            writeln!(out)?;
-                            self.thought_at_line_start = true;
-                        } else {
-                            dim(out, self.display.color, &ch.to_string())?;
-                        }
+                        self.thought.put(ch, out)?;
                     }
                     out.flush()?;
                 } else {
@@ -1445,19 +2229,16 @@ impl TurnOutput {
                 if !self.reasoning.is_empty() && !self.thought_closed {
                     self.close_reasoning(spinner, out, start)?;
                 }
-                if !self.assistant_header_printed {
-                    self.assistant_header_printed = true;
-                    writeln!(
-                        out,
-                        " {} {}",
-                        paint("◆", BLUE, self.display.color),
-                        paint(&self.model_badge, BOLD, self.display.color)
-                    )?;
+                if !self.content_started {
+                    self.content_started = true;
+                    if !self.label_printed {
+                        self.open_line(out)?;
+                        self.fences.flow.col = if self.display.color { GUTTER } else { 7 };
+                    }
                 }
                 self.content.push_str(&chunk);
                 let cleaned = display_text(&chunk);
-                self.fences
-                    .push(&cleaned, self.display.width, self.display.color, out)?;
+                self.fences.push(&cleaned, out)?;
                 out.flush()?;
             }
             _ => return Ok(()),
@@ -1469,10 +2250,7 @@ impl TurnOutput {
         if !self.reasoning.is_empty() && !self.thought_closed {
             self.thought_closed = true;
             if self.show_thinking {
-                if !self.thought_at_line_start {
-                    writeln!(out)?;
-                }
-                writeln!(out, " {}", paint("└─", MUTED, self.display.color))?;
+                self.close_thought_block(out)?;
             } else {
                 // If no answer content arrived (e.g. max_tokens reached mid-thought or an
                 // adapter omitted `</think>`), show the reasoning block directly so the user
@@ -1482,16 +2260,26 @@ impl TurnOutput {
                     secs: self.reasoning_secs(start),
                     tokens: self.reasoning_tokens(),
                 };
-                render_thought_block(out, &thought, self.display.color)?;
+                let indent = if self.display.color { GUTTER } else { 1 };
+                if !self.label_printed && self.display.color {
+                    self.label_printed = true;
+                    display_label_line(out, &self.display)?;
+                }
+                render_thought_block(out, &thought, &self.display, indent)?;
             }
         }
-        self.fences
-            .finish(self.display.width, self.display.color, out)?;
-        if !self.content.is_empty() && !self.content.ends_with('\n') {
+        self.fences.finish(out)?;
+        if self.fences.flow.col > 0 {
             writeln!(out)?;
+            self.fences.flow.col = 0;
         }
         Ok(())
     }
+}
+
+/// A line holding only the `BARE` label (a turn that starts with a block).
+fn display_label_line(out: &mut impl Write, display: &Display) -> io::Result<()> {
+    display.put(out, Row::new().gap(MARGIN).text("BARE", ACCENT_BOLD))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1982,6 +2770,168 @@ fn apply_sse_payload(
 
 #[cfg(test)]
 mod tests {
+
+    fn strip_ansi(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn fixture_http(base: &str) -> Transport {
+        Transport::Http(HttpClient {
+            connection: HttpConnection::new(
+                "http://127.0.0.1:8080",
+                None,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .unwrap(),
+            base_model: base.into(),
+            model: base.into(),
+            available_models: Vec::new(),
+        })
+    }
+
+    fn screen(rows: &[Row]) -> String {
+        rows.iter().map(Row::plain).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn dark_start_screen_matches_the_mockup_layout() {
+        let display = Display {
+            color: true,
+            prompt: true,
+            width: 96,
+            height: 40,
+            ink: Ink::test(ThemeName::Dark),
+            ..Display::default()
+        };
+        let rows = start_rows(&fixture_http("/home/u/Qwen4-35B-A3B"), &Settings::default(), &display);
+        let text = screen(&rows);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[3], format!("    {}{}model    Qwen4-35B-A3B", theme::WORDMARK[0], " ".repeat(20)));
+        assert!(lines[5].ends_with("server   127.0.0.1:8080"), "{text}");
+        assert!(lines[7].contains("   / CHAT") && lines[7].ends_with("status   ● connected"), "{text}");
+        assert!(text.contains("    effort off   ·   temp 0   ·   max 2048"), "{text}");
+        assert!(text.contains("Run it bare."), "{text}");
+        assert!(rows.iter().all(|row| row.width() <= 93), "{text}");
+    }
+
+    #[test]
+    fn light_start_screen_uses_the_pixel_logo() {
+        let display = Display {
+            color: true,
+            prompt: true,
+            width: 96,
+            height: 40,
+            ink: Ink::test(ThemeName::Light),
+            ..Display::default()
+        };
+        let text = screen(&start_rows(&fixture_http("Qwen4-35B-A3B"), &Settings::default(), &display));
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[3].contains("B A R E   /   C H A T") && lines[3].ends_with("● connected"), "{text}");
+        assert!(lines[7].ends_with("Model          Qwen4-35B-A3B"), "{text}");
+        assert!(lines[9].ends_with("Endpoint       http://127.0.0.1:8080"), "{text}");
+        assert!(lines[11].ends_with("Settings       effort off    temp 0    max 2048"), "{text}");
+        assert!(!text.contains('█'), "{text}");
+    }
+
+    #[test]
+    fn compact_header_and_turn_rows_follow_the_gutter() {
+        let display = Display { color: true, width: 96, ink: Ink::test(ThemeName::Dark), ..Display::default() };
+        let header = screen(&header_rows(&fixture_http("Qwen4-35B-A3B"), &Settings::default(), &display));
+        assert!(header.contains("   BARE / chat   Qwen4-35B-A3B"), "{header}");
+        assert!(header.lines().nth(1).unwrap().ends_with("●  127.0.0.1:8080"), "{header}");
+        let you = screen(&you_rows("how are you", &display));
+        assert_eq!(you, "   YOU      how are you");
+        let long = screen(&you_rows(&"word ".repeat(30), &display));
+        assert!(long.lines().skip(1).all(|line| line.starts_with("            word")), "{long}");
+        assert!(long.lines().all(|line| theme::width(line) <= 93), "{long}");
+    }
+
+    #[test]
+    fn prose_wraps_under_the_gutter_while_code_stays_flush_left() {
+        let display = Display { color: true, width: 40, ink: Ink::test(ThemeName::Dark), ..Display::default() };
+        let mut turn = TurnOutput::new("Qwen4", false, display);
+        let mut spin = TurnSpinner::start(false, Instant::now());
+        let mut out = Vec::new();
+        let start = Instant::now();
+        turn.event(
+            StreamEvent::Content("one two three four five six seven eight nine\n```\nlet x = 1;\n```\n".into()),
+            &mut spin,
+            &mut out,
+            start,
+        )
+        .unwrap();
+        turn.finish(&mut out, start).unwrap();
+        let text = strip_ansi(&String::from_utf8(out).unwrap());
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "   BARE     one two three four five");
+        assert_eq!(lines[1], "            six seven eight nine");
+        assert!(lines[2].starts_with("─────"), "{text}");
+        assert_eq!(lines[3], "let x = 1;");
+    }
+
+    #[test]
+    fn input_buffer_edits_lines_and_continuations() {
+        let mut buffer = Buffer::new();
+        for ch in "hello\\".chars() {
+            apply_key(&mut buffer, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        assert!(matches!(apply_key(&mut buffer, KeyCode::Enter, KeyModifiers::NONE), Key::Edited));
+        buffer.insert("world");
+        assert_eq!(buffer.text(), "hello\nworld");
+        apply_key(&mut buffer, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(buffer.text(), "hello\n");
+        apply_key(&mut buffer, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(buffer.text(), "hello");
+        assert!(matches!(apply_key(&mut buffer, KeyCode::Enter, KeyModifiers::NONE), Key::Submit));
+        assert!(matches!(apply_key(&mut buffer, KeyCode::Char('c'), KeyModifiers::CONTROL), Key::Edited));
+        assert!(buffer.is_empty());
+        assert!(matches!(apply_key(&mut buffer, KeyCode::Char('d'), KeyModifiers::CONTROL), Key::Exit));
+    }
+
+    #[test]
+    fn input_row_paints_the_panel_and_placeholder() {
+        let display = Display { color: true, prompt: true, width: 96, ink: Ink::test(ThemeName::Dark), ..Display::default() };
+        let mut out = Vec::new();
+        draw_input(&mut out, &display, &Buffer::new(), 0).unwrap();
+        let raw = String::from_utf8(out).unwrap();
+        let text = strip_ansi(&raw);
+        assert!(text.contains("    ❯   Type a message"), "{text:?}");
+        assert!(text.contains("/help commands"), "{text:?}");
+        assert!(raw.contains("48;2;27;30;35m"), "panel background missing");
+        assert!(raw.contains("48;2;34;211;238m"), "accent cursor block missing");
+    }
+
+    #[test]
+    fn slash_theme_reports_and_rejects_unknown_names() {
+        let mut settings = Settings::default();
+        let mut out = Vec::new();
+        let mut display = Display::default();
+        assert_eq!(
+            command("/theme", &mut settings, &mut Vec::new(), None, "m", &[], &mut display, &mut out).unwrap(),
+            Next::Continue
+        );
+        assert_eq!(
+            command("/theme sepia", &mut settings, &mut Vec::new(), None, "m", &[], &mut display, &mut out).unwrap(),
+            Next::Continue
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Theme dark · /theme dark or /theme light to change"), "{text}");
+        assert!(text.contains("Usage /theme [dark|light]"), "{text}");
+    }
     use super::*;
     use std::net::TcpListener;
     use std::sync::mpsc;
@@ -2091,8 +3041,8 @@ mod tests {
         );
 
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("BARE / CHAT"));
-        assert!(output.contains("● CONNECTED"));
+        assert!(output.contains("BARE / chat"));
+        assert!(output.contains("●  127.0.0.1:"));
         assert!(output.contains(&url));
         assert!(output.contains("fixture-model"));
         // Thinking is collapsed by default across all 5 succeeding turns.
@@ -2100,7 +3050,7 @@ mod tests {
         // `/think` expanded the first turn's reasoning block on demand.
         assert_eq!(output.matches("┌─ thinking").count(), 1);
         assert!(output.contains("│ Think it through."));
-        assert!(output.contains("partial\n ! Turn failed: fixture stream error"));
+        assert!(output.contains("partial\n   ! Turn failed: fixture stream error"), "{output}");
         assert!(output.contains("temperature must be a finite number"));
         assert!(output.contains("Conversation cleared.") && output.contains("Stats off"));
         assert_eq!(output.matches("18 reused").count(), 3);
@@ -2125,9 +3075,9 @@ mod tests {
             &mut output,
             Display {
                 color: true,
-                prompt: false,
-                animate: false,
                 width: 76,
+                ink: Ink::test(ThemeName::Dark),
+                ..Display::default()
             },
         )
         .unwrap();
@@ -2136,29 +3086,38 @@ mod tests {
         assert_eq!(turns[0].reasoning_effort, 0.0);
         assert_eq!(turns[0].max_tokens, 64);
         assert_eq!(turns[1].messages[1]["content"], "Answer ✓");
-        let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("BARE / CHAT"));
-        assert!(output.contains("● STANDALONE"));
-        assert!(output.contains("\x1b[90m┌─ thinking\x1b[0m"));
+        let raw = String::from_utf8(output).unwrap();
+        // Painted in the dark theme: accent on the dark background.
+        assert!(raw.contains("\x1b[1;38;2;34;211;238;48;2;14;15;17m   / CHAT"), "{raw:?}");
+        let output = strip_ansi(&raw);
+        assert!(output.contains("███████▄  ▄██████▄"), "{output}");
+        assert!(output.contains("status   ● standalone"), "{output}");
+        assert!(output.contains("Run it bare."), "{output}");
+        assert!(output.contains("   BARE     ┌─ thinking"), "{output}");
+        assert!(output.contains("            │ "), "{output}");
         assert!(output.contains("Reasoning effort off (0)"));
         assert!(output.contains("88.5% accept"));
     }
 
     #[test]
     fn code_fences_render_clean_rules_while_keeping_code_lines_clipboard_safe() {
-        let mut fence = FenceStream::new();
+        let display = Display {
+            color: true,
+            width: 60,
+            ink: Ink::test(ThemeName::Dark),
+            ..Display::default()
+        };
+        let mut fence = FenceStream::new(&display);
         let mut out = Vec::new();
         fence
             .push(
                 "Here is `inline` code:\n\n```rust\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n```\n",
-                60,
-                true,
                 &mut out,
             )
             .unwrap();
-        fence.finish(60, true, &mut out).unwrap();
-        let rendered = String::from_utf8(out).unwrap();
-        assert!(rendered.contains("Here is `inline` code:\n"));
+        fence.finish(&mut out).unwrap();
+        let rendered = strip_ansi(&String::from_utf8(out).unwrap());
+        assert!(rendered.contains("            Here is `inline` code:\n"), "{rendered}");
         assert!(rendered.contains("── rust ──"));
         assert!(!rendered.contains("```"));
         // Every code line remains flush with exact indentation (zero leading border chars).
@@ -2352,10 +3311,11 @@ mod tests {
             None,
             "/home/user/Qwen4-35B-A3B",
             &models,
-            Display::default(),
+            &mut Display::default(),
             &mut out,
         )
-        .unwrap());
+        .unwrap()
+            == Next::Continue);
         assert_eq!(settings.model.as_deref(), Some("a"));
         assert!(String::from_utf8(out.clone())
             .unwrap()
@@ -2369,10 +3329,11 @@ mod tests {
             None,
             "/home/user/Qwen4-35B-A3B",
             &models,
-            Display::default(),
+            &mut Display::default(),
             &mut out,
         )
-        .unwrap());
+        .unwrap()
+            == Next::Continue);
         let shown = String::from_utf8(out).unwrap();
         assert!(shown.contains("Active model a"), "{shown}");
         assert!(shown.contains("Qwen4-35B-A3B"), "{shown}");
@@ -2386,16 +3347,17 @@ mod tests {
             None,
             "/home/user/Qwen4-35B-A3B",
             &[],
-            Display::default(),
+            &mut Display::default(),
             &mut out,
         )
-        .unwrap());
+        .unwrap()
+            == Next::Continue);
         assert_eq!(settings.model.as_deref(), Some("base"));
     }
 
     fn stats_line(turn: &TurnOutput, stats: &GenerateStats) -> String {
         let mut out = Vec::new();
-        render_turn_stats(&mut out, turn, stats, Duration::from_millis(900), false).unwrap();
+        render_turn_stats(&mut out, turn, stats, Duration::from_millis(900), &Display::default()).unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -2414,14 +3376,14 @@ mod tests {
             ..Default::default()
         };
         let line = stats_line(&turn, &stats);
-        assert!(line.contains("── 50.0 tok/s · 12 tok"), "{line}");
+        assert!(line.starts_with("            50.0 tok/s    12 tok · TTFT"), "{line}");
         assert!(!line.contains("61.1"), "{line}");
 
         // No (or a meaningless) server rate: fall back to the client stopwatch.
         for missing in [None, Some(0.0), Some(f64::NAN)] {
             stats.decode_tok_s = missing;
             let line = stats_line(&turn, &stats);
-            assert!(line.contains("── 61.1 tok/s · 12 tok"), "{line}");
+            assert!(line.contains("61.1 tok/s    12 tok"), "{line}");
         }
     }
 
@@ -2523,7 +3485,7 @@ mod tests {
     fn assert_exact_thinker_output(output: &str) {
         assert!(output.contains("thought for ") && output.contains("· 87 tok  (/think to expand)"), "{output}");
         assert!(output.contains("┌─ thinking · ") && output.contains("s · 87 tok\n"), "{output}");
-        assert!(output.contains("── 42.0 tok/s · 90 tok"), "{output}");
+        assert!(output.contains("42.0 tok/s    90 tok · TTFT"), "{output}");
         assert!(!output.contains("~"), "{output}");
     }
 
