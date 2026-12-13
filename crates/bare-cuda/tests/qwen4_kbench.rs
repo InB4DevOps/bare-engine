@@ -1943,6 +1943,447 @@ fn qwen4_w13_full_prefill_tile_matches_split_batches_bitexact() {
 }
 
 #[test]
+fn qwen4_hc_wide_prefill_tiles_1024_2048_match_512_and_256_bitexact() {
+    let Some(g) = gpu() else { return };
+    const BF16_BYTES: usize = std::mem::size_of::<u16>();
+    for rows in [1024usize, 2048] {
+        let mut rng = Rng(0x4843_1024 ^ rows as u64);
+        let normed = up(&bf_bytes(&rng.bf_vec(rows * RESID, 2.0)));
+        let down = up(&bf_bytes(&rng.bf_vec(HC_LOWRANK * RESID, 0.02)));
+        let up_weights = up(&bf_bytes(&rng.bf_vec(RESID * HC_LOWRANK, 0.15)));
+        let scratch = zeros(rows * HC_LOWRANK * BF16_BYTES);
+        let wide = zeros(rows * HIDDEN * BF16_BYTES);
+
+        g.k.hc_mix(
+            &g.s,
+            p(&normed),
+            p(&down),
+            p(&up_weights),
+            p(&scratch),
+            p(&wide),
+            rows,
+        )
+        .unwrap();
+        let wide_bits = g.dl_u16(p(&wide), rows * HIDDEN);
+
+        for chunk in [512usize, 256] {
+            let split = zeros(rows * HIDDEN * BF16_BYTES);
+            for row in (0..rows).step_by(chunk) {
+                g.k.hc_mix(
+                    &g.s,
+                    p(&normed) + (row * RESID * BF16_BYTES) as u64,
+                    p(&down),
+                    p(&up_weights),
+                    p(&scratch),
+                    p(&split) + (row * HIDDEN * BF16_BYTES) as u64,
+                    chunk,
+                )
+                .unwrap();
+            }
+            let split_bits = g.dl_u16(p(&split), rows * HIDDEN);
+            if let Some((index, (got, want))) = wide_bits
+                .iter()
+                .zip(&split_bits)
+                .enumerate()
+                .find(|(_, (a, b))| a != b)
+            {
+                panic!(
+                    "HC mix rows={rows} vs chunk={chunk} differs at row {}, col {}: {got:#06x} != {want:#06x}",
+                    index / HIDDEN,
+                    index % HIDDEN,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn qwen4_hc_stage3_all_paths_match_reference_bitexact() {
+    let Some(g) = gpu() else { return };
+    const BF16_BYTES: usize = std::mem::size_of::<u16>();
+    const MAX_M: usize = 1025;
+    let mut rng = Rng(0x4843_5733);
+    let mut normed_f = rng.bf_vec(MAX_M * RESID, 2.0);
+    // Inject explicit -0.0f values on row 0 across all 4 streams to exercise IEEE-754 -0.0f handling.
+    for c in (0..HIDDEN).step_by(37) {
+        for s in 0..HC {
+            normed_f[s * HIDDEN + c] = -0.0f32;
+        }
+    }
+    let normed = up(&bf_bytes(&normed_f));
+    let down = up(&bf_bytes(&rng.bf_vec(HC_LOWRANK * RESID, 0.02)));
+    let up_weights = up(&bf_bytes(&rng.bf_vec(RESID * HC_LOWRANK, 0.15)));
+
+    for &m in &[
+        0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 77, 256, 511, 512, 513,
+        1024, 1025,
+    ] {
+        let scratch_got = zeros(m.max(1) * HC_LOWRANK * BF16_BYTES);
+        let scratch_ref = zeros(m.max(1) * HC_LOWRANK * BF16_BYTES);
+        let mixed_got = zeros(m.max(1) * HIDDEN * BF16_BYTES);
+        let mixed_ref = zeros(m.max(1) * HIDDEN * BF16_BYTES);
+
+        g.k.hc_mix(
+            &g.s,
+            p(&normed),
+            p(&down),
+            p(&up_weights),
+            p(&scratch_got),
+            p(&mixed_got),
+            m,
+        )
+        .unwrap();
+        g.k.hc_mix_reference(
+            &g.s,
+            p(&normed),
+            p(&down),
+            p(&up_weights),
+            p(&scratch_ref),
+            p(&mixed_ref),
+            m,
+        )
+        .unwrap();
+
+        if m == 0 {
+            continue;
+        }
+        let s_got = g.dl_u16(p(&scratch_got), m * HC_LOWRANK);
+        let s_ref = g.dl_u16(p(&scratch_ref), m * HC_LOWRANK);
+        if let Some((idx, (a, b))) = s_got
+            .iter()
+            .zip(&s_ref)
+            .enumerate()
+            .find(|(_, (a, b))| a != b)
+        {
+            panic!(
+                "Stage 3 hc_down m={m} differs at row {}, col {}: {a:#06x} != {b:#06x}",
+                idx / HC_LOWRANK,
+                idx % HC_LOWRANK
+            );
+        }
+        let m_got = g.dl_u16(p(&mixed_got), m * HIDDEN);
+        let m_ref = g.dl_u16(p(&mixed_ref), m * HIDDEN);
+        if let Some((idx, (a, b))) = m_got
+            .iter()
+            .zip(&m_ref)
+            .enumerate()
+            .find(|(_, (a, b))| a != b)
+        {
+            panic!(
+                "Stage 3 hc_up_mix m={m} differs at row {}, col {}: {a:#06x} != {b:#06x}",
+                idx / HIDDEN,
+                idx % HIDDEN
+            );
+        }
+    }
+
+    // Print isolated GPU kernel timings (reference vs Stage 3) across decode and prefill widths.
+    for &(m, iters) in &[(1usize, 80usize), (3, 80), (8, 80), (512, 30), (1024, 20)] {
+        let scratch = zeros(m * HC_LOWRANK * BF16_BYTES);
+        let mixed = zeros(m * HIDDEN * BF16_BYTES);
+        let ref_us = time_us(&g, iters, || {
+            g.k.hc_mix_reference(
+                &g.s,
+                p(&normed),
+                p(&down),
+                p(&up_weights),
+                p(&scratch),
+                p(&mixed),
+                m,
+            )
+            .unwrap()
+        });
+        let opt_us = time_us(&g, iters, || {
+            g.k.hc_mix(
+                &g.s,
+                p(&normed),
+                p(&down),
+                p(&up_weights),
+                p(&scratch),
+                p(&mixed),
+                m,
+            )
+            .unwrap()
+        });
+        println!(
+            "Stage 3 hc_mix M={m:4}: ref {ref_us:7.2} us -> opt {opt_us:7.2} us ({:.2}x)",
+            ref_us / opt_us
+        );
+    }
+}
+
+#[test]
+fn qwen4_hc_combine_rmsnorm_matches_sequential_inplace_and_outofplace_bitexact() {
+    let Some(g) = gpu() else { return };
+    const BF16_BYTES: usize = std::mem::size_of::<u16>();
+    const MAX_M: usize = 1024;
+    let mut rng = Rng(0x4342_524D);
+    let x_init = bf_bytes(&rng.bf_vec(MAX_M * RESID, 1.5));
+    let normed_init = bf_bytes(&rng.bf_vec(MAX_M * RESID, 1.0));
+    let block_out = up(&bf_bytes(&rng.bf_vec(MAX_M * HIDDEN, 0.8)));
+    let inject = up(&bf_bytes(&rng.bf_vec(HC * RESID, 0.05)));
+    let norm_w_2k = up(&bf_bytes(&rng.bf_vec(HIDDEN, 0.1)));
+    let norm_w_8k = up(&bf_bytes(&rng.bf_vec(RESID, 0.1)));
+
+    // Negative checks: invalid w_len must fail cleanly.
+    let dummy = zeros(RESID * BF16_BYTES);
+    for bad_wlen in [0usize, 2047, 3000, 16384] {
+        assert!(
+            g.k.hc_combine_rmsnorm(
+                &g.s,
+                p(&dummy),
+                p(&dummy),
+                p(&block_out),
+                p(&inject),
+                p(&norm_w_2k),
+                bad_wlen,
+                p(&dummy),
+                1,
+                EPS,
+            )
+            .is_err(),
+            "expected invalid w_len={bad_wlen} to fail"
+        );
+    }
+
+    for (w_len, norm_w) in [(HIDDEN, &norm_w_2k), (RESID, &norm_w_8k)] {
+        for &m in &[1usize, 3, 8, 17, 64, 512, 1024] {
+            let x_bytes = m * RESID * BF16_BYTES;
+            // Reference sequential: hc_combine(x_seq, normed_seq) -> rmsnorm_1pw_grouped(x_seq -> normed_seq_out)
+            let x_seq = up(&x_init[..x_bytes]);
+            let normed_seq_in = up(&normed_init[..x_bytes]);
+            let normed_seq_out = zeros(x_bytes);
+            g.k.hc_combine(
+                &g.s,
+                p(&x_seq),
+                p(&normed_seq_in),
+                p(&block_out),
+                p(&inject),
+                m,
+            )
+            .unwrap();
+            g.k.rmsnorm_1pw_grouped(
+                &g.s,
+                p(&x_seq),
+                RESID,
+                p(norm_w),
+                w_len,
+                p(&normed_seq_out),
+                RESID,
+                m,
+                RESID,
+                HIDDEN,
+                EPS,
+            )
+            .unwrap();
+            let want_x = g.dl(p(&x_seq), x_bytes);
+            let want_n = g.dl(p(&normed_seq_out), x_bytes);
+
+            // 1. Out-of-place fused
+            let x_oop = up(&x_init[..x_bytes]);
+            let n_oop_in = up(&normed_init[..x_bytes]);
+            let n_oop_out = zeros(x_bytes);
+            g.k.hc_combine_rmsnorm(
+                &g.s,
+                p(&x_oop),
+                p(&n_oop_in),
+                p(&block_out),
+                p(&inject),
+                p(norm_w),
+                w_len,
+                p(&n_oop_out),
+                m,
+                EPS,
+            )
+            .unwrap();
+            assert_eq!(g.dl(p(&x_oop), x_bytes), want_x, "oop x differs m={m} w_len={w_len}");
+            assert_eq!(
+                g.dl(p(&n_oop_out), x_bytes),
+                want_n,
+                "oop normed differs m={m} w_len={w_len}"
+            );
+
+            // 2. In-place fused (`normed_out == normed_in`)
+            let x_inp = up(&x_init[..x_bytes]);
+            let n_inp = up(&normed_init[..x_bytes]);
+            g.k.hc_combine_rmsnorm(
+                &g.s,
+                p(&x_inp),
+                p(&n_inp),
+                p(&block_out),
+                p(&inject),
+                p(norm_w),
+                w_len,
+                p(&n_inp),
+                m,
+                EPS,
+            )
+            .unwrap();
+            assert_eq!(g.dl(p(&x_inp), x_bytes), want_x, "inplace x differs m={m} w_len={w_len}");
+            assert_eq!(
+                g.dl(p(&n_inp), x_bytes),
+                want_n,
+                "inplace normed differs m={m} w_len={w_len}"
+            );
+        }
+    }
+
+    for &(m, iters) in &[(1usize, 120usize), (3, 120), (8, 120), (512, 40), (1024, 30)] {
+        let x_buf = up(&x_init[..m * RESID * BF16_BYTES]);
+        let n_buf = up(&normed_init[..m * RESID * BF16_BYTES]);
+        let seq_us = time_us(&g, iters, || {
+            g.k.hc_combine(&g.s, p(&x_buf), p(&n_buf), p(&block_out), p(&inject), m)
+                .unwrap();
+            g.k.rmsnorm_1pw_grouped(
+                &g.s,
+                p(&x_buf),
+                RESID,
+                p(&norm_w_2k),
+                HIDDEN,
+                p(&n_buf),
+                RESID,
+                m,
+                RESID,
+                HIDDEN,
+                EPS,
+            )
+            .unwrap();
+        });
+        let fused_us = time_us(&g, iters, || {
+            g.k.hc_combine_rmsnorm(
+                &g.s,
+                p(&x_buf),
+                p(&n_buf),
+                p(&block_out),
+                p(&inject),
+                p(&norm_w_2k),
+                HIDDEN,
+                p(&n_buf),
+                m,
+                EPS,
+            )
+            .unwrap();
+        });
+        println!(
+            "Stage 3 hc_combine+rmsnorm M={m:4}: seq {seq_us:7.2} us -> fused {fused_us:7.2} us ({:.2}x)",
+            seq_us / fused_us
+        );
+    }
+}
+
+#[test]
+fn qwen4_w13_wide_prefill_tiles_1024_2048_match_512_and_small_batches_bitexact() {
+    let Some(g) = gpu() else { return };
+    const INTER: usize = 512;
+    const EXPERTS: usize = 16;
+    const TOPK: usize = 8;
+    for total_rows in [1024usize, 2048] {
+        let mut rng = Rng(0x5713_1024 ^ total_rows as u64);
+        let mut bank = Vec::new();
+        let mut experts = rand_experts(&mut rng, EXPERTS, &mut bank);
+        let scales: Vec<f32> = (0..EXPERTS)
+            .flat_map(|e| {
+                let gate = 0.0011 * (2 * e + 1) as f32;
+                let up = if e % 2 == 0 {
+                    gate
+                } else {
+                    0.0011 * (2 * e + 2) as f32
+                };
+                [gate, up]
+            })
+            .collect();
+        let scales = up(&as_bytes(&scales));
+        experts.w13_input_scale = p(&scales);
+        let x = up(&bf_bytes(&rng.bf_vec(total_rows * HIDDEN, 3.0)));
+        let deltas = up(&bf_bytes(&rng.bf_vec(total_rows * TOPK * 2 * INTER, 0.25)));
+        let ids: Vec<i32> = (0..total_rows)
+            .flat_map(|r| {
+                (0..TOPK).map(move |k| ((r * 3 + k * 5 + (r / 64)) % EXPERTS) as i32)
+            })
+            .collect();
+
+        let run = |start: usize, rows: usize, lora: bool, save_h: bool| {
+            let b = moe_bufs(rows, TOPK, EXPERTS, INTER);
+            let pairs = start * TOPK..(start + rows) * TOPK;
+            copy_to_device_sync(b.routing.topk_ids, &as_bytes(&ids[pairs])).unwrap();
+            g.k.moe_align(&g.s, &b.routing, rows, TOPK, EXPERTS)
+                .unwrap();
+            let nbytes = rows * TOPK * INTER * 2;
+            let h_out = save_h.then(|| zeros(nbytes));
+            let delta = if lora {
+                p(&deltas) + (start * TOPK * 2 * INTER * 2) as u64
+            } else {
+                0
+            };
+            g.k.moe_stage_lora(
+                &g.s,
+                MoeMode::W4A4,
+                p(&x) + (start * HIDDEN * 2) as u64,
+                &experts,
+                &b.routing,
+                &b.scratch,
+                rows,
+                TOPK,
+                1,
+                delta,
+                h_out.as_ref().map_or(0, p),
+            )
+            .unwrap();
+            g.k.moe_stage(
+                &g.s,
+                MoeMode::W4A4,
+                p(&x) + (start * HIDDEN * 2) as u64,
+                &experts,
+                &b.routing,
+                &b.scratch,
+                rows,
+                TOPK,
+                2,
+            )
+            .unwrap();
+            let mut outputs = vec![
+                ("packed W2 input", INTER, g.dl(b.scratch.h, nbytes)),
+                (
+                    "BF16 W2 output",
+                    HIDDEN,
+                    g.dl(b.scratch.y, rows * TOPK * HIDDEN * 2),
+                ),
+            ];
+            if let Some(h) = h_out {
+                outputs.push(("BF16 h", INTER, g.dl(p(&h), nbytes)));
+            }
+            outputs
+        };
+
+        for (lora, save_h) in [(false, false), (false, true), (true, true)] {
+            let wide = run(0, total_rows, lora, save_h);
+            let mut splits: Vec<(usize, usize)> = (0..total_rows)
+                .step_by(512)
+                .map(|s| (s, 512))
+                .chain((0..total_rows).step_by(256).map(|s| (s, 256)))
+                .chain((1..=9).map(|rows| (total_rows - rows, rows)))
+                .collect();
+            splits.dedup();
+            for (start, rows) in splits {
+                let batch = run(start, rows, lora, save_h);
+                for ((label, width, whole), (_, _, part)) in wide.iter().zip(&batch) {
+                    let offset = start * TOPK * width * 2;
+                    let actual = &whole[offset..offset + part.len()];
+                    if let Some(byte) = actual.iter().zip(part).position(|(a, b)| a != b) {
+                        panic!(
+                            "total_rows={total_rows} split=({start},{rows}) {label}, LoRA={lora}, byte {}: {} != {}",
+                            offset + byte,
+                            actual[byte],
+                            part[byte]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn qwen4_m1_vs_m8_bitexact() {
     let Some((g, md)) = setup() else { return };
     let mut ex = Exact {
@@ -3399,4 +3840,469 @@ fn qwen4_dense_linear_fp8_bf16() {
         );
     }
     rep.finish();
+}
+
+#[test]
+fn qwen4_qsa_stage_all_paths_match_reference_bitexact() {
+    let Some(g) = gpu() else { return };
+    const MAX_POS: usize = 33000;
+    const MAX_BLOCKS: usize = MAX_POS / IDX_RATIO + 32;
+    const BUDGET_BLOCKS: usize = 512;
+    const MAX_SEL: usize = IDX_RATIO * BUDGET_BLOCKS + (IDX_RATIO - 1);
+    const MAX_M: usize = 65;
+
+    let mut rng = Rng(0x5153_4134);
+    let q_ln = up(&bf_bytes(&rng.bf_vec(IDX_HEAD_DIM, 0.25)));
+    let k_ln = up(&bf_bytes(&rng.bf_vec(IDX_HEAD_DIM, 0.25)));
+
+    // Populate 32K+ block_keys, injecting deliberate identical duplicate block keys so radix top-k
+    // selection hits multi-way ties at `kth` and exercises ascending-index tie-breaking.
+    let mut bkeys_f = rng.bf_vec(MAX_BLOCKS * IDX_HEAD_DIM, 1.0);
+    let tie_template: Vec<f32> = (0..IDX_HEAD_DIM)
+        .map(|d| if d % 2 == 0 { 1.75 } else { -1.25 })
+        .collect();
+    for b in (12..2400).step_by(23) {
+        bkeys_f[b * IDX_HEAD_DIM..(b + 1) * IDX_HEAD_DIM].copy_from_slice(&tie_template);
+    }
+    let bkeys_init = bf_bytes(&bkeys_f);
+    let tail_init = bf_bytes(&rng.bf_vec((MAX_M + IDX_RATIO + 16) * IDX_HEAD_DIM, 1.0));
+    let iqk = up(&bf_bytes(&rng.bf_vec(
+        MAX_M * (IDX_HEADS + 1) * IDX_HEAD_DIM,
+        1.0,
+    )));
+    let q_in = up(&bf_bytes(&rng.bf_vec(
+        MAX_M * QSA_HEADS * QSA_HEAD_DIM,
+        1.0,
+    )));
+    let qg_in = up(&bf_bytes(&rng.bf_vec(
+        MAX_M * QSA_HEADS * 2 * QSA_HEAD_DIM,
+        1.0,
+    )));
+
+    // 32K+ contiguous KV cache (33,000 * 1 KiB = ~32.2 MiB K + ~32.2 MiB V > 24 MiB L2).
+    let k_cache_buf = up(&bf_bytes(&rng.bf_vec(
+        MAX_POS * QSA_KV_HEADS * QSA_HEAD_DIM,
+        1.0,
+    )));
+    let v_cache_buf = up(&bf_bytes(&rng.bf_vec(
+        MAX_POS * QSA_KV_HEADS * QSA_HEAD_DIM,
+        1.0,
+    )));
+    let page_size: i32 = 16;
+    let n_pages = MAX_POS.div_ceil(page_size as usize);
+    let page_perm: Vec<i32> = (0..n_pages)
+        .map(|pg| ((pg * 173 + 19) % n_pages) as i32)
+        .collect();
+    let block_table_buf = up(&as_bytes(&page_perm));
+
+    let splits = Qwen4Kernels::qsa_splits(MAX_SEL);
+    let bkeys_ref = up(&bkeys_init);
+    let bkeys_got = up(&bkeys_init);
+    let tail_ref = up(&tail_init);
+    let tail_got = up(&tail_init);
+    let iq_ref = zeros(MAX_M * IDX_HEADS * IDX_HEAD_DIM * 2);
+    let iq_got = zeros(MAX_M * IDX_HEADS * IDX_HEAD_DIM * 2);
+    let sc_ref = zeros(MAX_M * MAX_BLOCKS * 4);
+    let sc_got = zeros(MAX_M * MAX_BLOCKS * 4);
+    let si_ref = zeros(MAX_M * MAX_SEL * 4);
+    let si_got = zeros(MAX_M * MAX_SEL * 4);
+    let cnt_ref = zeros(MAX_M * 4);
+    let cnt_got = zeros(MAX_M * 4);
+    let op_ref = zeros(MAX_M * QSA_HEADS * splits * QSA_HEAD_DIM * 4);
+    let ml_ref = zeros(MAX_M * QSA_HEADS * splits * 2 * 4);
+    let op_got = zeros(MAX_M * QSA_HEADS * splits * QSA_HEAD_DIM * 4);
+    let ml_got = zeros(MAX_M * QSA_HEADS * splits * 2 * 4);
+    let out_ref = zeros(MAX_M * QSA_HEADS * QSA_HEAD_DIM * 2);
+    let out_got = zeros(MAX_M * QSA_HEADS * QSA_HEAD_DIM * 2);
+
+    for &base in &[0i32, 3, 17, 500, 2000, 2048, 8128, 32704] {
+        let d_pos_buf = up(&as_bytes(&[base]));
+        for &(pos_tag, pos) in &[
+            ("host", Pos::Host(base)),
+            ("dev", Pos::Device(p(&d_pos_buf))),
+        ] {
+            for &m in &[1usize, 7, 8, 15, 16, 63, 64, 65] {
+                if pos_tag == "dev" && m > 16 {
+                    continue;
+                }
+                copy_to_device_sync(p(&bkeys_ref), &bkeys_init).unwrap();
+                copy_to_device_sync(p(&bkeys_got), &bkeys_init).unwrap();
+                copy_to_device_sync(p(&tail_ref), &tail_init).unwrap();
+                copy_to_device_sync(p(&tail_got), &tail_init).unwrap();
+
+                let idx_r = QsaIndexer {
+                    q_ln: p(&q_ln),
+                    k_ln: p(&k_ln),
+                    block_keys: p(&bkeys_ref),
+                    raw_tail: p(&tail_ref),
+                    scores: p(&sc_ref),
+                    max_blocks: MAX_BLOCKS as i32,
+                    budget_blocks: BUDGET_BLOCKS as i32,
+                };
+                let sel_r = QsaSelection {
+                    idx: p(&si_ref),
+                    count: p(&cnt_ref),
+                    max_sel: MAX_SEL as i32,
+                };
+                let idx_g = QsaIndexer {
+                    q_ln: p(&q_ln),
+                    k_ln: p(&k_ln),
+                    block_keys: p(&bkeys_got),
+                    raw_tail: p(&tail_got),
+                    scores: p(&sc_got),
+                    max_blocks: MAX_BLOCKS as i32,
+                    budget_blocks: BUDGET_BLOCKS as i32,
+                };
+                let sel_g = QsaSelection {
+                    idx: p(&si_got),
+                    count: p(&cnt_got),
+                    max_sel: MAX_SEL as i32,
+                };
+
+                g.k.qsa_indexer_and_select_ref(
+                    &g.s,
+                    p(&iqk),
+                    p(&iq_ref),
+                    &idx_r,
+                    &sel_r,
+                    m,
+                    pos,
+                    THETA,
+                    EPS,
+                )
+                .unwrap();
+                g.k.qsa_indexer_and_select(
+                    &g.s,
+                    p(&iqk),
+                    p(&iq_got),
+                    &idx_g,
+                    &sel_g,
+                    m,
+                    pos,
+                    THETA,
+                    EPS,
+                )
+                .unwrap();
+
+                let cr = g.dl_i32(p(&cnt_ref), m);
+                let cg = g.dl_i32(p(&cnt_got), m);
+                assert_eq!(
+                    cg, cr,
+                    "sel_count mismatch at base={base} pos={pos_tag} m={m}"
+                );
+                let ir = g.dl_i32(p(&si_ref), m * MAX_SEL);
+                let ig = g.dl_i32(p(&si_got), m * MAX_SEL);
+                for r in 0..m {
+                    let n = cr[r] as usize;
+                    assert_eq!(
+                        &ig[r * MAX_SEL..r * MAX_SEL + n],
+                        &ir[r * MAX_SEL..r * MAX_SEL + n],
+                        "sel_idx mismatch at base={base} pos={pos_tag} m={m} row={r}"
+                    );
+                }
+
+                for &(kv_tag, cache) in &[
+                    (
+                        "contig",
+                        QsaCache {
+                            k: p(&k_cache_buf),
+                            v: p(&v_cache_buf),
+                            block_table: 0,
+                            page_size: 0,
+                        },
+                    ),
+                    (
+                        "paged16",
+                        QsaCache {
+                            k: p(&k_cache_buf),
+                            v: p(&v_cache_buf),
+                            block_table: p(&block_table_buf),
+                            page_size,
+                        },
+                    ),
+                ] {
+                    g.k.qsa_sparse_attn_gated_ref(
+                        &g.s,
+                        p(&q_in),
+                        p(&qg_in),
+                        &cache,
+                        &sel_r,
+                        p(&op_ref),
+                        p(&ml_ref),
+                        p(&out_ref),
+                        m,
+                    )
+                    .unwrap();
+                    let want = g.dl_u16(p(&out_ref), m * QSA_HEADS * QSA_HEAD_DIM);
+
+                    for &sub_rows in &[8usize, 16, 64] {
+                        if kv_tag == "paged16" && sub_rows != QSA_ATTN_SUBROWS {
+                            continue;
+                        }
+                        g.k.qsa_sparse_attn_gated_subrows(
+                            &g.s,
+                            p(&q_in),
+                            p(&qg_in),
+                            &cache,
+                            &sel_g,
+                            p(&op_got),
+                            p(&ml_got),
+                            p(&out_got),
+                            m,
+                            Some(pos),
+                            sub_rows,
+                        )
+                        .unwrap();
+                        let got = g.dl_u16(p(&out_got), m * QSA_HEADS * QSA_HEAD_DIM);
+                        if let Some((idx, (a, b))) =
+                            got.iter().zip(&want).enumerate().find(|(_, (a, b))| a != b)
+                        {
+                            panic!(
+                                "QSA attn mismatch base={base} pos={pos_tag} kv={kv_tag} sub={sub_rows} m={m} at elem {idx}: {a:#06x} != {b:#06x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // GPU CudaEvent microbenchmark across dense (512), 8K, and 32K KV contexts.
+    let cache = QsaCache {
+        k: p(&k_cache_buf),
+        v: p(&v_cache_buf),
+        block_table: 0,
+        page_size: 0,
+    };
+    for &(label, base, m, iters) in &[
+        ("prefill_512_M64", 512i32, 64usize, 40usize),
+        ("prefill_8k_M64", 8128, 64, 30),
+        ("prefill_32k_M64", 32704, 64, 25),
+        ("verify_32k_M8", 32704, 8, 60),
+        ("decode_32k_M1", 32704, 1, 80),
+    ] {
+        let pos = if m <= 8 {
+            let d_pos = up(&as_bytes(&[base]));
+            let us_idx_ref = {
+                let idx = QsaIndexer {
+                    q_ln: p(&q_ln),
+                    k_ln: p(&k_ln),
+                    block_keys: p(&bkeys_ref),
+                    raw_tail: p(&tail_ref),
+                    scores: p(&sc_ref),
+                    max_blocks: MAX_BLOCKS as i32,
+                    budget_blocks: BUDGET_BLOCKS as i32,
+                };
+                let sel = QsaSelection {
+                    idx: p(&si_ref),
+                    count: p(&cnt_ref),
+                    max_sel: MAX_SEL as i32,
+                };
+                time_us(&g, iters, || {
+                    g.k.qsa_indexer_and_select_ref(
+                        &g.s,
+                        p(&iqk),
+                        p(&iq_ref),
+                        &idx,
+                        &sel,
+                        m,
+                        Pos::Device(p(&d_pos)),
+                        THETA,
+                        EPS,
+                    )
+                    .unwrap()
+                })
+            };
+            let idx = QsaIndexer {
+                q_ln: p(&q_ln),
+                k_ln: p(&k_ln),
+                block_keys: p(&bkeys_got),
+                raw_tail: p(&tail_got),
+                scores: p(&sc_got),
+                max_blocks: MAX_BLOCKS as i32,
+                budget_blocks: BUDGET_BLOCKS as i32,
+            };
+            let sel = QsaSelection {
+                idx: p(&si_got),
+                count: p(&cnt_got),
+                max_sel: MAX_SEL as i32,
+            };
+            let us_idx_opt = time_us(&g, iters, || {
+                g.k.qsa_indexer_and_select(
+                    &g.s,
+                    p(&iqk),
+                    p(&iq_got),
+                    &idx,
+                    &sel,
+                    m,
+                    Pos::Device(p(&d_pos)),
+                    THETA,
+                    EPS,
+                )
+                .unwrap()
+            });
+            let us_attn_ref = time_us(&g, iters, || {
+                g.k.qsa_sparse_attn_gated_ref(
+                    &g.s,
+                    p(&q_in),
+                    p(&qg_in),
+                    &cache,
+                    &sel,
+                    p(&op_ref),
+                    p(&ml_ref),
+                    p(&out_ref),
+                    m,
+                )
+                .unwrap()
+            });
+            let us_attn_opt = time_us(&g, iters, || {
+                g.k.qsa_sparse_attn_gated_at(
+                    &g.s,
+                    p(&q_in),
+                    p(&qg_in),
+                    &cache,
+                    &sel,
+                    p(&op_got),
+                    p(&ml_got),
+                    p(&out_got),
+                    m,
+                    Some(Pos::Device(p(&d_pos))),
+                )
+                .unwrap()
+            });
+            println!(
+                "QSA {label:16}: idx {us_idx_ref:6.1} -> {us_idx_opt:6.1} us ({:.2}x) | attn {us_attn_ref:6.1} -> {us_attn_opt:6.1} us ({:.2}x)",
+                us_idx_ref / us_idx_opt,
+                us_attn_ref / us_attn_opt
+            );
+            continue;
+        } else {
+            Pos::Host(base)
+        };
+
+        let idx_r = QsaIndexer {
+            q_ln: p(&q_ln),
+            k_ln: p(&k_ln),
+            block_keys: p(&bkeys_ref),
+            raw_tail: p(&tail_ref),
+            scores: p(&sc_ref),
+            max_blocks: MAX_BLOCKS as i32,
+            budget_blocks: BUDGET_BLOCKS as i32,
+        };
+        let sel_r = QsaSelection {
+            idx: p(&si_ref),
+            count: p(&cnt_ref),
+            max_sel: MAX_SEL as i32,
+        };
+        let idx_g = QsaIndexer {
+            q_ln: p(&q_ln),
+            k_ln: p(&k_ln),
+            block_keys: p(&bkeys_got),
+            raw_tail: p(&tail_got),
+            scores: p(&sc_got),
+            max_blocks: MAX_BLOCKS as i32,
+            budget_blocks: BUDGET_BLOCKS as i32,
+        };
+        let sel_g = QsaSelection {
+            idx: p(&si_got),
+            count: p(&cnt_got),
+            max_sel: MAX_SEL as i32,
+        };
+        let us_idx_ref = time_us(&g, iters, || {
+            g.k.qsa_indexer_and_select_ref(
+                &g.s,
+                p(&iqk),
+                p(&iq_ref),
+                &idx_r,
+                &sel_r,
+                m,
+                pos,
+                THETA,
+                EPS,
+            )
+            .unwrap()
+        });
+        let us_idx_opt = time_us(&g, iters, || {
+            g.k.qsa_indexer_and_select(
+                &g.s,
+                p(&iqk),
+                p(&iq_got),
+                &idx_g,
+                &sel_g,
+                m,
+                pos,
+                THETA,
+                EPS,
+            )
+            .unwrap()
+        });
+        let us_attn_ref = time_us(&g, iters, || {
+            g.k.qsa_sparse_attn_gated_ref(
+                &g.s,
+                p(&q_in),
+                p(&qg_in),
+                &cache,
+                &sel_g,
+                p(&op_ref),
+                p(&ml_ref),
+                p(&out_ref),
+                m,
+            )
+            .unwrap()
+        });
+        let us_sub64 = time_us(&g, iters, || {
+            g.k.qsa_sparse_attn_gated_subrows(
+                &g.s,
+                p(&q_in),
+                p(&qg_in),
+                &cache,
+                &sel_g,
+                p(&op_got),
+                p(&ml_got),
+                p(&out_got),
+                m,
+                Some(pos),
+                64,
+            )
+            .unwrap()
+        });
+        let us_sub16 = time_us(&g, iters, || {
+            g.k.qsa_sparse_attn_gated_subrows(
+                &g.s,
+                p(&q_in),
+                p(&qg_in),
+                &cache,
+                &sel_g,
+                p(&op_got),
+                p(&ml_got),
+                p(&out_got),
+                m,
+                Some(pos),
+                16,
+            )
+            .unwrap()
+        });
+        let us_sub8 = time_us(&g, iters, || {
+            g.k.qsa_sparse_attn_gated_subrows(
+                &g.s,
+                p(&q_in),
+                p(&qg_in),
+                &cache,
+                &sel_g,
+                p(&op_got),
+                p(&ml_got),
+                p(&out_got),
+                m,
+                Some(pos),
+                8,
+            )
+            .unwrap()
+        });
+        println!(
+            "QSA {label:16}: idx {us_idx_ref:6.1} -> {us_idx_opt:6.1} us ({:.2}x) | attn ref {us_attn_ref:6.1} -> sub64 {us_sub64:6.1}, sub16 {us_sub16:6.1} ({:.2}x), sub8 {us_sub8:6.1} ({:.2}x)",
+            us_idx_ref / us_idx_opt,
+            us_attn_ref / us_sub16,
+            us_attn_ref / us_sub8
+        );
+    }
 }
