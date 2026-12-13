@@ -1360,9 +1360,8 @@ fn decode_rows(lines: &[DecodeLine], width: usize) -> Vec<Row> {
         } else {
             "—".to_owned()
         };
-        let spec = line.tok_step > 0.0 || line.accept > 0.0;
-        let tok_step = if spec { format!("{:.2}", line.tok_step) } else { "—".into() };
-        let accept = if spec { format!("{:.1}%", line.accept) } else { "—".into() };
+        let tok_step = if line.tok_step > 0.0 { format!("{:.2}", line.tok_step) } else { "—".into() };
+        let accept = if line.accept > 0.0 { format!("{:.1}%", line.accept) } else { "—".into() };
         for (text, col_end) in [tpot, tok_step, accept].into_iter().zip(ends) {
             row = cell(row, text, FG, col_end);
         }

@@ -2064,7 +2064,14 @@ fn render_turn_stats(
             .gap(GUTTER)
             .text(primary_speed, ACCENT)
             .at(GUTTER + 14)
-            .text(theme::clip(&rest, display.end().saturating_sub(GUTTER + 14)), MUTED),
+            .text(
+                if display.color {
+                    theme::clip(&rest, display.end().saturating_sub(GUTTER + 14))
+                } else {
+                    rest
+                },
+                MUTED,
+            ),
     )
 }
 

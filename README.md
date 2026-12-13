@@ -93,18 +93,37 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 | `bare monitor [--url <url>]` | Open the live serving dashboard for throughput, unified memory, and recent request stats |
 | `bare chat` | Start an interactive chat with a running HTTP server |
 | `bare chat <model>` | Run an interactive chat with a locally loaded model |
+| `bare theme [dark\|light]` | Show or save the terminal theme used by `chat`, `monitor`, `bench`, and `serve` |
 | `bare cache <status\|clear\|prune>` | Validate, inspect, clear, or fingerprint-prune `.bssd` NVMe prefix-cache files |
 
 Run `bare monitor` in a second terminal while `bare serve` is running. It polls
 `http://127.0.0.1:8080` once a second by default and uses `BARE_API_KEY` if set.
 Live output tok/s is the total across concurrent requests. Unified memory is
 system-wide; prefill speed appears when prompt chunks finish. Recent requests
-shows stats only, with up to 32 entries held in server memory. Press `q` to detach.
+shows stats only, with up to 32 entries held in server memory, each with a
+tok/s bar against the fastest. Press `t` to switch between the dark and light
+theme (saved for next time) and `q` to detach.
 The GPU Power tile shows the serving host's NVIDIA GPU draw in watts and a
 short history. It shows `—` if the driver doesn't report a fresh reading.
 Use the arrow keys to browse older rows and `Tab` for extra columns in narrow
 terminals. Recent request decode speed is shown when a request has a single
 measured decode rate; the headline always aggregates concurrent output.
+
+#### Terminal theme
+
+`bare chat`, `bare monitor`, `bare bench`, and `bare serve` paint the terminal in
+the BARE dark theme by default; a light theme is also available. Choose one with
+`bare theme light` (or `/theme light` in chat, or `t` in monitor). The choice is
+saved in `~/.config/bare/settings` (or `$XDG_CONFIG_HOME/bare/settings`) and
+remembered between runs. For a single run, pass `--theme <dark|light>` or set
+`BARE_THEME`; the flag wins over the variable, which wins over the saved choice.
+`NO_COLOR` or `--no-color` turns colour off, and output piped to a file is plain
+text. Terminals without 24-bit colour get the nearest 256-colour match.
+
+In `bare chat`, the start screen slides away into a compact header with your
+first message. Type in the shaded input row: Enter sends, end a line with `\`
+or press Alt+Enter for a new line, ↑/↓ recall earlier messages, and Ctrl+C
+clears the row (or exits when it is empty).
 
 #### Benchmark & Energy Methodology
 
@@ -174,6 +193,7 @@ client-side wall-clock time:
 | :--- | :---: | :--- |
 | `HF_TOKEN` | unset | Hugging Face token for gated/private model & LoRA auto-downloads |
 | `BARE_HOST` | `127.0.0.1` | Default `bare serve` bind address when `--host` is omitted |
+| `BARE_THEME` | saved, else `dark` | Terminal theme for this run (`dark` or `light`); see Terminal theme |
 | `BARE_API_KEY` | unset | Default bearer / `x-api-key` secret for `bare serve`, and the key used by `bare monitor` and `bare chat` |
 | `BARE_CORS_ORIGIN` | unset | Default `--cors-origin`; unset sends no CORS headers |
 | `BARE_SSD_CACHE_DIR` | unset | Default NVMe SSD prefix-cache directory |
