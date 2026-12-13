@@ -411,6 +411,11 @@ impl Ink {
         }
     }
 
+    /// The same ink at full colour depth (deterministic test screens).
+    pub(crate) fn truecolor(self) -> Self {
+        Self { depth: Depth::TrueColor, ..self }
+    }
+
     /// No escapes at all (pipes, `NO_COLOR`, tests).
     pub(crate) fn plain() -> Self {
         Self { palette: &DARK, color: false, depth: Depth::TrueColor }
@@ -461,6 +466,20 @@ impl Ink {
         } else {
             ""
         }
+    }
+
+    /// The ratatui style for a tone (only bold without colour).
+    pub(crate) fn style(&self, tone: Tone) -> ratatui::style::Style {
+        let mut style = ratatui::style::Style::default();
+        if self.color {
+            style = style
+                .fg(self.palette.tui(tone.fg, self.depth))
+                .bg(self.palette.tui(tone.bg, self.depth));
+        }
+        if tone.bold {
+            style = style.add_modifier(ratatui::style::Modifier::BOLD);
+        }
+        style
     }
 
     /// Hands the terminal back with its own colours.
@@ -563,6 +582,16 @@ impl Row {
 
     pub(crate) fn plain(&self) -> String {
         self.spans.iter().map(|(text, _)| text.as_str()).collect()
+    }
+
+    /// The row as a ratatui line (full-screen views such as `bare monitor`).
+    pub(crate) fn to_line(&self, ink: &Ink) -> ratatui::text::Line<'static> {
+        ratatui::text::Line::from(
+            self.spans
+                .iter()
+                .map(|(text, tone)| ratatui::text::Span::styled(text.clone(), ink.style(*tone)))
+                .collect::<Vec<_>>(),
+        )
     }
 }
 

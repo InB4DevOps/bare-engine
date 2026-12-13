@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 
 use bare_server::monitor::{MonitorSnapshot, RecentRequest, RequestStatus, MONITOR_PATH};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Row, Table};
+use ratatui::text::Line;
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::chat_cli::{HttpConnection, DEFAULT_URL};
+use crate::theme::{
+    self, Ink, Row, ThemeName, Tone, ACCENT, ACCENT_BOLD, ERROR, FG, MUTED, RULE, STRONG, WARN,
+};
 use crate::parse_str_flag;
 
 const HELP: &str = "\
@@ -21,12 +22,13 @@ USAGE
 
 Attach to a running bare server. Defaults to http://127.0.0.1:8080
 and uses BARE_API_KEY when set. Use ↑/↓ to browse recent requests and
-Tab for extra columns in narrow terminals. Press q, Esc, or Ctrl+C to detach.";
+Tab for extra columns in narrow terminals. Press t to switch between the
+dark and light theme (saved for next time). Press q, Esc, or Ctrl+C to detach.";
 const INTERVAL: Duration = Duration::from_secs(1);
 const STALE_AFTER: Duration = Duration::from_secs(3);
 const HISTORY: usize = 60;
-const BLUE: Color = Color::Rgb(100, 207, 235);
-const MUTED: Color = Color::Gray;
+const MARGIN: usize = 3;
+const NOTICE_FOR: Duration = Duration::from_secs(4);
 const GIB: f64 = (1_u64 << 30) as f64;
 
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
@@ -73,7 +75,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
 
     let _restore = RestoreTerminal;
     let mut terminal = ratatui::try_init().map_err(|error| error.to_string())?;
-    let mut dashboard = Dashboard::default();
+    let mut dashboard = Dashboard {
+        ink: Ink::new(theme::active(), env::var_os("NO_COLOR").is_none()),
+        ..Dashboard::default()
+    };
     let mut redraw = true;
     loop {
         if let Ok(result) = received.try_recv() {
@@ -103,6 +108,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                             dashboard.more_columns = !dashboard.more_columns;
                             true
                         }
+                        KeyCode::Char('t') => {
+                            dashboard.toggle_theme();
+                            true
+                        }
                         _ => false,
                     };
                 }
@@ -126,7 +135,6 @@ impl Drop for RestoreTerminal {
     }
 }
 
-#[derive(Default)]
 struct Dashboard {
     snapshot: Option<MonitorSnapshot>,
     history: VecDeque<Sample>,
@@ -134,6 +142,24 @@ struct Dashboard {
     error: Option<String>,
     recent_offset: usize,
     more_columns: bool,
+    ink: Ink,
+    /// A short message in the footer (theme saved), and when it appeared.
+    notice: Option<(String, Instant)>,
+}
+
+impl Default for Dashboard {
+    fn default() -> Self {
+        Self {
+            snapshot: None,
+            history: VecDeque::new(),
+            last_good: None,
+            error: None,
+            recent_offset: 0,
+            more_columns: false,
+            ink: Ink::new(ThemeName::Dark, true).truecolor(),
+            notice: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -204,7 +230,22 @@ impl Dashboard {
         self.error = None;
     }
 
+    fn toggle_theme(&mut self) {
+        let next = self.ink.palette.name.toggled();
+        self.ink = Ink { palette: next.palette(), ..self.ink };
+        theme::set_active(next);
+        let message = match theme::save(next) {
+            Ok(path) => format!("{} theme · saved to {}", next.as_str(), theme::tilde(&path)),
+            Err(error) => format!("{} theme · not saved: {error}", next.as_str()),
+        };
+        self.notice = Some((message, Instant::now()));
+    }
+
     fn expire(&mut self) -> bool {
+        if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed() > NOTICE_FOR) {
+            self.notice = None;
+            return true;
+        }
         if self.error.is_none() && self.last_good.is_some_and(|at| at.elapsed() > STALE_AFTER) {
             self.error = Some("waiting for a fresh sample".into());
             return true;
@@ -239,47 +280,68 @@ fn memory_used(snapshot: &MonitorSnapshot) -> Option<(u64, u64)> {
     ))
 }
 
-fn state(snapshot: Option<&MonitorSnapshot>, sample: Sample) -> (&'static str, Color) {
+fn state(snapshot: Option<&MonitorSnapshot>, sample: Sample) -> (&'static str, Tone) {
     match snapshot {
         Some(s) if s.active_requests > 0 && sample.output.is_some_and(|v| v > 0.0) => {
-            ("GENERATING", BLUE)
+            ("GENERATING", ACCENT)
         }
-        Some(s) if s.active_requests > 0 && sample.prefill.is_some() => ("READING PROMPT", BLUE),
-        Some(s) if s.active_requests > 0 => ("WORKING", BLUE),
-        Some(s) if s.queued_requests > 0 => ("QUEUED", Color::Yellow),
-        Some(_) => ("IDLE", MUTED),
+        Some(s) if s.active_requests > 0 && sample.prefill.is_some() => ("READING PROMPT", ACCENT),
+        Some(s) if s.active_requests > 0 => ("WORKING", ACCENT),
+        Some(s) if s.queued_requests > 0 => ("QUEUED", WARN),
+        Some(_) => ("IDLE", ACCENT),
         None => ("CONNECTING", MUTED),
     }
 }
 
+fn short_name(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    trimmed
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
 fn draw(frame: &mut Frame<'_>, dashboard: &Dashboard, url: &str) {
     let area = frame.area();
-    if area.width < 28 || area.height < 12 {
-        frame.render_widget(Paragraph::new("Terminal too small · q detach"), area);
-        return;
+    let ink = &dashboard.ink;
+    let lines: Vec<Line<'static>> = screen(
+        dashboard,
+        url,
+        usize::from(area.width),
+        usize::from(area.height),
+    )
+    .iter()
+    .map(|row| row.to_line(ink))
+    .collect();
+    frame.render_widget(Paragraph::new(lines).style(ink.style(FG)), area);
+}
+
+/// How the four tiles are laid out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// Four across, as in the mockup.
+    Wide,
+    /// Two by two.
+    Grid,
+    /// One line per tile.
+    Compact,
+}
+
+/// The whole screen as rows, top to bottom.
+fn screen(dashboard: &Dashboard, url: &str, width: usize, height: usize) -> Vec<Row> {
+    if width < 28 || height < 12 {
+        return vec![Row::new().text("Terminal too small · q detach", MUTED)];
     }
-    let compact = area.width < 66 || area.height < 20;
-    let tile_height = if compact { 3 } else { 5 };
-    let [header, status, top, bottom, requests, footer] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(2),
-        Constraint::Length(tile_height),
-        Constraint::Length(tile_height),
-        Constraint::Min(2),
-        Constraint::Length(1),
-    ])
-    .areas(area);
-
-    let accent = Style::default().fg(BLUE).add_modifier(Modifier::BOLD);
-    let [title, model] =
-        Layout::horizontal([Constraint::Length(17), Constraint::Min(0)]).areas(header);
-    frame.render_widget(Paragraph::new(" BARE / OVERVIEW").style(accent), title);
-    let model_name = dashboard
-        .snapshot
-        .as_ref()
-        .map_or_else(|| clean_label(url), |snapshot| clean_label(&snapshot.model));
-    frame.render_widget(Paragraph::new(model_name).right_aligned(), model);
-
+    let end = width - MARGIN;
+    let layout = if width < 66 || height < 20 {
+        Layout::Compact
+    } else if width < 92 {
+        Layout::Grid
+    } else {
+        Layout::Wide
+    };
     let snapshot = dashboard
         .snapshot
         .as_ref()
@@ -287,132 +349,196 @@ fn draw(frame: &mut Frame<'_>, dashboard: &Dashboard, url: &str) {
     let sample = snapshot
         .and(dashboard.history.back().copied())
         .unwrap_or_default();
-    let status_line = if let Some(error) = &dashboard.error {
-        let label = if dashboard.snapshot.is_some() {
-            "STALE"
-        } else {
-            "DISCONNECTED"
-        };
-        Line::from(Span::styled(
-            format!(" ● {label} · {error}"),
-            Style::default().fg(Color::Yellow),
-        ))
-    } else {
-        let (label, color) = state(snapshot, sample);
-        Line::from(Span::styled(
-            format!(" ● {label}"),
-            Style::default().fg(color),
-        ))
-    };
-    if let Some(snapshot) = snapshot {
-        let active = format!("{} active · ", snapshot.active_requests);
-        let queued = format!("{} queued", snapshot.queued_requests);
-        let [phase, activity] = if area.width < 44 {
-            Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(status)
-        } else {
-            let width = (active.len() + queued.len()) as u16;
-            Layout::horizontal([Constraint::Min(0), Constraint::Length(width)]).areas(status)
-        };
-        let queued_color = if snapshot.queued_requests > 0 {
-            Color::Yellow
-        } else {
-            MUTED
-        };
-        let activity_text = Line::from(vec![
-            Span::styled(active, Style::default().fg(MUTED)),
-            Span::styled(queued, Style::default().fg(queued_color)),
-        ]);
-        frame.render_widget(Paragraph::new(status_line), phase);
-        frame.render_widget(Paragraph::new(activity_text).right_aligned(), activity);
-    } else {
-        frame.render_widget(Paragraph::new(status_line), status);
+    let mut rows = Vec::new();
+    if layout != Layout::Compact {
+        rows.push(Row::new());
     }
 
-    let columns = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]);
-    let [output, memory] = columns.areas(top);
-    let [prefill, power] = columns.areas(bottom);
-    let history = if snapshot.is_some() {
-        Some(&dashboard.history)
-    } else {
-        None
+    // BARE / MONITOR   model                                  ● IDLE
+    let (status, tone) = match &dashboard.error {
+        Some(_) if dashboard.snapshot.is_some() => ("STALE", WARN),
+        Some(_) => ("DISCONNECTED", WARN),
+        None => state(snapshot, sample),
     };
-    let rate = |value: Option<f64>| value.map_or("—".into(), |v| format!("{v:.1} tok/s"));
-    let (used, available) =
-        snapshot
-            .and_then(memory_used)
-            .map_or(("—".into(), String::new()), |(used, total)| {
-                (
-                    format!("{:.1} / {:.1} GiB", used as f64 / GIB, total as f64 / GIB),
-                    format!("{:.1} GiB available", (total - used) as f64 / GIB),
-                )
-            });
-    let fill = sample.memory.map_or(String::new(), |fraction| {
-        let blocks = (fraction * 12.0).round() as usize;
-        format!(
-            "{}{} {:.0}%",
-            "█".repeat(blocks),
-            "░".repeat(12 - blocks),
-            fraction * 100.0
-        )
+    let model_path = dashboard
+        .snapshot
+        .as_ref()
+        .map_or_else(|| clean_label(url), |s| clean_label(&s.model));
+    let status = Row::new().text(format!("● {status}"), tone.bold());
+    let mut title = Row::new()
+        .gap(MARGIN)
+        .text("BARE", ACCENT_BOLD)
+        .text(" / MONITOR", MUTED.bold());
+    let model_col = MARGIN + 18;
+    let room = end.saturating_sub(model_col + status.width() + 2);
+    if room >= 8 {
+        title = title
+            .at(model_col)
+            .text(theme::clip(&short_name(&model_path), room), STRONG);
+    }
+    rows.push(title.right(status, end));
+    rows.push(rule(MARGIN, end));
+
+    // path or error                              0 active · 0 queued
+    let dot = if layout == Layout::Compact { " · " } else { "   ·   " };
+    let activity = snapshot.map_or_else(Row::new, |s| {
+        Row::new()
+            .text(format!("{} active", s.active_requests), MUTED)
+            .text(dot, MUTED)
+            .text(
+                format!("{} queued", s.queued_requests),
+                if s.queued_requests > 0 { WARN } else { MUTED },
+            )
     });
-    let output_graph_width = output.width.saturating_sub(3);
-    let output_caption = history
-        .and_then(|history| visible_samples(history, output_graph_width).next())
-        .filter(|first| first.at_ms < sample.at_ms)
-        .map_or_else(
-            || "Aggregate".to_owned(),
-            |first| {
-                let seconds = (sample.at_ms - first.at_ms) as f64 / 1000.0;
-                format!("Aggregate · {seconds:.0}s shown")
-            },
-        );
-    tile(
-        frame,
-        output,
-        "Live output",
-        rate(sample.output),
-        &spark(history, |s| s.output, output_graph_width, None),
-        &output_caption,
-    );
-    let memory_caption = if area.width >= 84 && !available.is_empty() {
-        let trend = spark(history, |sample| sample.memory, 12, Some(1.0));
-        format!("{available}  {trend}")
-    } else {
-        available
+    let (left, left_tone) = match &dashboard.error {
+        Some(error) => (error.clone(), WARN),
+        None => (model_path, MUTED),
     };
-    tile(
-        frame,
-        memory,
-        "Unified memory",
-        used,
-        &fill,
-        &memory_caption,
+    let room = end.saturating_sub(MARGIN + activity.width() + 3);
+    rows.push(
+        Row::new()
+            .gap(MARGIN)
+            .text(theme::clip(&left, room), left_tone)
+            .right(activity, end),
     );
-    tile(
-        frame,
-        prefill,
-        if compact {
-            "Prefill"
-        } else {
-            "Prompt processing"
-        },
-        rate(sample.prefill),
-        &spark(
-            history,
-            |s| s.prefill,
-            prefill.width.saturating_sub(3),
-            None,
-        ),
-        "New prompt tokens",
-    );
-    let watts = sample
-        .power_watts
-        .map_or("—".into(), |watts| format!("{watts:.1} W"));
-    let graph_width = if compact {
-        power.width.saturating_sub(watts.chars().count() as u16 + 4)
+
+    let history = snapshot.map(|_| &dashboard.history);
+    let tiles = tiles(history, snapshot, sample);
+    match layout {
+        Layout::Wide => {
+            rows.push(Row::new());
+            let span = end - MARGIN;
+            let starts: Vec<usize> = [0, 26, 53, 82]
+                .iter()
+                .map(|f| MARGIN + span * f / 106)
+                .collect();
+            rows.extend(tile_rows(&tiles, &starts, end, true));
+            rows.push(Row::new());
+        }
+        Layout::Grid => {
+            rows.push(Row::new());
+            let starts = [MARGIN, MARGIN + (end - MARGIN) / 2 + 2];
+            rows.extend(tile_rows(&tiles[..2], &starts, end, false));
+            rows.push(Row::new());
+            rows.extend(tile_rows(&tiles[2..], &starts, end, false));
+            rows.push(Row::new());
+        }
+        Layout::Compact => {
+            for tile in &tiles {
+                let value_col = MARGIN + 9;
+                let graph_col = value_col + 18;
+                let mut row = Row::new()
+                    .gap(MARGIN)
+                    .text(tile.short, MUTED)
+                    .at(value_col)
+                    .text(tile.value.clone(), STRONG);
+                if end >= graph_col + 4 {
+                    row = row.at(graph_col).append((tile.graph)(end - graph_col));
+                }
+                rows.push(row);
+            }
+        }
+    }
+
+    // Recent requests fill the rest, above the footer.
+    let all = dashboard
+        .snapshot
+        .as_ref()
+        .map_or(&[][..], |s| s.recent_requests.as_slice());
+    let table = columns(width, dashboard.more_columns);
+    let spaced = layout == Layout::Wide && height >= 26;
+    let fixed = rows.len() + 2 + usize::from(spaced) + usize::from(layout != Layout::Compact) + 1;
+    let capacity = height.saturating_sub(fixed).max(1);
+    let start = dashboard.recent_offset;
+    let stop = (start + capacity).min(all.len());
+    let mut detail = if all.is_empty() {
+        "UTC".to_owned()
+    } else if start == 0 && stop == all.len() {
+        format!("{} most recent  ·  UTC", all.len())
     } else {
-        power.width.saturating_sub(3)
+        format!("{}–{stop} of {}  ·  UTC", start + 1, all.len())
     };
+    if dashboard.error.is_some() && dashboard.snapshot.is_some() {
+        detail = format!("last seen  ·  {detail}");
+    }
+    rows.push(theme::strip("RECENT REQUESTS", &detail, MARGIN, end));
+    if spaced {
+        rows.push(Row::new());
+    }
+    rows.push(table_row(&table, |c| Row::new().text(c.title, MUTED)));
+    if layout != Layout::Compact {
+        rows.push(rule(MARGIN, end));
+    }
+    if all.is_empty() {
+        rows.push(Row::new().gap(MARGIN + 1).text("—", MUTED));
+    }
+    let fastest = all
+        .iter()
+        .filter_map(|r| r.decode_tok_s)
+        .fold(0.0_f64, f64::max);
+    let compact_counts = width < 66;
+    for request in &all[start..stop] {
+        let (cells, status_tone) = request_cells(request, compact_counts);
+        rows.push(table_row(&table, |c| {
+            let text = |i: usize, tone: Tone| Row::new().text(theme::clip(&cells[i], c.width), tone);
+            match c.kind {
+                Col::Time => text(0, MUTED),
+                Col::Status => text(1, status_tone),
+                Col::TokS => text(5, ACCENT),
+                Col::Bar => {
+                    let width = c.width - 2;
+                    let fraction = request
+                        .decode_tok_s
+                        .filter(|_| fastest > 0.0)
+                        .map_or(0.0, |v| v / (fastest * 1.05));
+                    let filled = (fraction * width as f64).floor() / width as f64;
+                    Row::new().gap(2).append(theme::meter(filled, width))
+                }
+                kind => text(kind as usize, FG),
+            }
+        }));
+    }
+    while rows.len() + 1 < height {
+        rows.push(Row::new());
+    }
+
+    // Footer keys, and a notice (theme saved) on the right.
+    let narrow = width < 66;
+    let space = if narrow { "  " } else { "   " };
+    let key = |row: Row, k: &str, label: &str| row.text(k, ACCENT).text(format!(" {label}{space}"), MUTED);
+    let mut footer = key(Row::new().gap(MARGIN), "↑↓", if narrow { "rows" } else { "scroll" });
+    if narrow {
+        footer = key(footer, "Tab", "cols");
+    }
+    footer = key(footer, "t", "theme");
+    footer = key(footer, "q", "detach");
+    if let Some((notice, _)) = &dashboard.notice {
+        let room = end.saturating_sub(footer.width() + 1);
+        footer = footer.right(Row::new().text(theme::clip(notice, room), MUTED), end);
+    }
+    rows.push(footer);
+    rows
+}
+
+fn rule(from: usize, end: usize) -> Row {
+    Row::new().gap(from).text("─".repeat(end.saturating_sub(from)), RULE)
+}
+
+struct Tile<'a> {
+    label: &'static str,
+    short: &'static str,
+    value: String,
+    graph: Box<dyn Fn(usize) -> Row + 'a>,
+    caption: Box<dyn Fn(usize) -> String + 'a>,
+}
+
+fn tiles<'a>(
+    history: Option<&'a VecDeque<Sample>>,
+    snapshot: Option<&MonitorSnapshot>,
+    sample: Sample,
+) -> [Tile<'a>; 4] {
+    let rate = |value: Option<f64>| value.map_or("—".into(), |v| format!("{v:.1} tok/s"));
+    let memory = snapshot.and_then(memory_used);
     // Keep idle power below full scale even before the first busy sample.
     // Extend the chart range for higher readings; this is not a GPU power limit.
     let peak_watts = history
@@ -421,183 +547,240 @@ fn draw(frame: &mut Frame<'_>, dashboard: &Dashboard, url: &str) {
         .filter_map(|s| s.power_watts)
         .fold(50.0, f64::max);
     let scale_watts = (peak_watts / 10.0).ceil() * 10.0;
-    let power_graph = spark(history, |s| s.power_watts, graph_width, Some(scale_watts));
-    let power_graph = format!("{power_graph:·>width$}", width = usize::from(graph_width));
-    if compact {
-        let value = Line::from(vec![
-            Span::raw(watts),
-            Span::styled(format!("  {power_graph}"), Style::default().fg(BLUE)),
-        ]);
-        tile(frame, power, "GPU power", value, "", "");
-    } else {
-        tile(
-            frame,
-            power,
-            "GPU power",
-            watts,
-            &power_graph,
-            &format!("History · 0–{scale_watts:.0} W"),
-        );
-    }
+    [
+        Tile {
+            label: "LIVE OUTPUT",
+            short: "OUTPUT",
+            value: rate(sample.output),
+            graph: Box::new(move |w| trend(history, |s| s.output, w, None, "━")),
+            caption: Box::new(move |w| {
+                history
+                    .and_then(|h| visible_samples(h, w).next())
+                    .filter(|first| first.at_ms < sample.at_ms)
+                    .map_or_else(
+                        || "Aggregate".to_owned(),
+                        |first| {
+                            let secs = (sample.at_ms - first.at_ms) as f64 / 1000.0;
+                            format!("Aggregate · {secs:.0}s")
+                        },
+                    )
+            }),
+        },
+        Tile {
+            label: "PROMPT PROCESSING",
+            short: "PREFILL",
+            value: rate(sample.prefill),
+            graph: Box::new(move |w| trend(history, |s| s.prefill, w, None, "·")),
+            caption: Box::new(|_| "New prompt tokens".to_owned()),
+        },
+        Tile {
+            label: "UNIFIED MEMORY",
+            short: "MEMORY",
+            value: memory.map_or("—".into(), |(used, total)| {
+                format!("{:.1} / {:.1} GiB", used as f64 / GIB, total as f64 / GIB)
+            }),
+            graph: Box::new(move |w| match sample.memory {
+                Some(fraction) if w >= 9 => theme::meter(fraction, w - 5)
+                    .text(format!("{:>5}", format!("{:.0}%", fraction * 100.0)), ACCENT),
+                _ => Row::new().text("·".repeat(w), RULE),
+            }),
+            caption: Box::new(move |_| {
+                memory.map_or(String::new(), |(used, total)| {
+                    format!("{:.1} GiB free", (total - used) as f64 / GIB)
+                })
+            }),
+        },
+        Tile {
+            label: "GPU POWER",
+            short: "POWER",
+            value: sample
+                .power_watts
+                .map_or("—".into(), |watts| format!("{watts:.1} W")),
+            graph: Box::new(move |w| trend(history, |s| s.power_watts, w, Some(scale_watts), "·")),
+            caption: Box::new(move |_| format!("History · 0–{scale_watts:.0} W")),
+        },
+    ]
+}
 
-    recent(frame, requests, dashboard);
-    let keys = match area.width {
-        52.. => " ↑↓ Recent requests   q Detach",
-        _ => " ↑↓ Rows  Tab Stats  q Detach",
+/// Label, value, (blank,) graph and caption rows for tiles starting at `starts`.
+fn tile_rows(tiles: &[Tile<'_>], starts: &[usize], end: usize, spaced: bool) -> Vec<Row> {
+    let widths: Vec<usize> = (0..tiles.len())
+        .map(|i| match starts.get(i + 1) {
+            Some(next) => next - starts[i] - 5,
+            None => end - starts[i],
+        })
+        .collect();
+    let line = |cell: &dyn Fn(usize, usize) -> Row| {
+        let mut row = Row::new();
+        for (i, &start) in starts.iter().enumerate().take(tiles.len()) {
+            row = row.at(start).append(cell(i, widths[i]));
+        }
+        row
     };
-    frame.render_widget(
-        Paragraph::new(keys).style(Style::default().fg(MUTED)),
-        footer,
-    );
+    let mut rows = vec![
+        line(&|i, w| Row::new().text(theme::clip(tiles[i].label, w), MUTED)),
+        line(&|i, w| Row::new().text(theme::clip(&tiles[i].value, w), STRONG)),
+    ];
+    if spaced {
+        rows.push(Row::new());
+    }
+    rows.push(line(&|i, w| (tiles[i].graph)(w)));
+    rows.push(line(&|i, w| Row::new().text(theme::clip(&(tiles[i].caption)(w), w), MUTED)));
+    rows
 }
 
-fn tile<'a>(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    title: &str,
-    value: impl Into<Line<'a>>,
-    detail: &str,
-    caption: &str,
-) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(Span::styled(
-            format!(" {title} "),
-            Style::default().fg(BLUE),
-        ));
-    frame.render_widget(
-        Paragraph::new(vec![
-            value
-                .into()
-                .style(Style::default().add_modifier(Modifier::BOLD)),
-            Line::styled(detail, Style::default().fg(BLUE)),
-            Line::styled(caption, Style::default().fg(MUTED)),
-        ])
-        .block(block),
-        area,
-    );
+fn visible_samples(history: &VecDeque<Sample>, width: usize) -> impl Iterator<Item = &Sample> + Clone {
+    history.iter().skip(history.len().saturating_sub(width))
 }
 
-fn visible_samples(history: &VecDeque<Sample>, width: u16) -> impl Iterator<Item = &Sample> + Clone {
-    history
-        .iter()
-        .skip(history.len().saturating_sub(usize::from(width)))
-}
-
-fn spark(
+/// A `width`-cell history, newest on the right: accent blocks for values,
+/// `zero` for idle samples and `·` before the history starts or for gaps.
+fn trend(
     history: Option<&VecDeque<Sample>>,
     field: impl Fn(&Sample) -> Option<f64>,
-    width: u16,
+    width: usize,
     max: Option<f64>,
-) -> String {
-    let Some(history) = history else {
-        return String::new();
+    zero: &str,
+) -> Row {
+    let values: Vec<Option<f64>> = history
+        .map(|h| visible_samples(h, width).map(&field).collect())
+        .unwrap_or_default();
+    let max = max.unwrap_or_else(|| values.iter().flatten().copied().fold(1.0, f64::max));
+    let ramp = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let mut row = Row::new().text("·".repeat(width - values.len()), RULE);
+    for value in values {
+        row = match value {
+            None => row.text("·", RULE),
+            Some(v) if v <= 0.0 => row.text(zero, RULE),
+            Some(v) => {
+                let step = ((v / max * 8.0).ceil() as usize).clamp(1, 8);
+                row.text(ramp[step - 1].to_string(), ACCENT)
+            }
+        };
+    }
+    row
+}
+
+/// Request table columns, in `request_cells` order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Col {
+    Time = 0,
+    Status = 1,
+    Prompt = 2,
+    Reused = 3,
+    Output = 4,
+    TokS = 5,
+    Ttft = 6,
+    Total = 7,
+    Bar = 8,
+}
+
+struct Column {
+    kind: Col,
+    title: &'static str,
+    start: usize,
+    width: usize,
+    right: bool,
+}
+
+fn columns(width: usize, more: bool) -> Vec<Column> {
+    let left = MARGIN + 1;
+    let span = width.saturating_sub(2 * left);
+    let spec: Vec<(Col, &str, usize, bool)> = if width >= 92 {
+        let bar = width.saturating_sub(96);
+        let bar = if bar >= 6 { bar.min(40) } else { 0 };
+        let mut spec = vec![
+            (Col::Time, "Time", 13, false),
+            (Col::Status, "Status", 9, false),
+            (Col::Prompt, "Prompt", 7, true),
+            (Col::Reused, "Reused", 11, true),
+            (Col::Output, "Output", 11, true),
+            (Col::TokS, "Tok/s", 12, true),
+        ];
+        if bar > 0 {
+            spec.push((Col::Bar, "", bar + 2, false));
+        }
+        spec.extend([(Col::Ttft, "TTFT", 11, true), (Col::Total, "Total", 12, true)]);
+        spec
+    } else if width >= 66 {
+        let n = span.saturating_sub(19) / 6;
+        let full = n >= 8;
+        vec![
+            (Col::Time, "Time", 10, false),
+            (Col::Status, "Status", 9, false),
+            (Col::Prompt, if full { "Prompt" } else { "In" }, n, true),
+            (Col::Reused, if full { "Reused" } else { "Reuse" }, n, true),
+            (Col::Output, if full { "Output" } else { "Out" }, n, true),
+            (Col::TokS, "Tok/s", n, true),
+            (Col::Ttft, "TTFT", n, true),
+            (Col::Total, "Total", n, true),
+        ]
+    } else if more {
+        let n = (span.saturating_sub(9) / 3).max(5);
+        vec![
+            (Col::Time, "Time", 9, false),
+            (Col::Reused, "Reuse", n, true),
+            (Col::Ttft, "TTFT", n, true),
+            (Col::Total, "Total", n, true),
+        ]
+    } else if width >= 52 {
+        let n = span.saturating_sub(7) / 6;
+        vec![
+            (Col::Status, "Status", 7, false),
+            (Col::Prompt, "In", n, true),
+            (Col::Reused, "Reuse", n, true),
+            (Col::Output, "Out", n, true),
+            (Col::TokS, "Tok/s", n, true),
+            (Col::Ttft, "TTFT", n, true),
+            (Col::Total, "Total", n, true),
+        ]
+    } else {
+        let n = (span.saturating_sub(7) / 3).max(4);
+        vec![
+            (Col::Status, "Status", 7, false),
+            (Col::Prompt, "In", n, true),
+            (Col::Output, "Out", n, true),
+            (Col::TokS, "Tok/s", n, true),
+        ]
     };
-    let samples = visible_samples(history, width);
-    let max = max.unwrap_or_else(|| samples.clone().filter_map(&field).fold(1.0, f64::max));
-    let ramp = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    samples
-        .map(|sample| field(sample).map_or(' ', |v| ramp[((v / max * 8.0).ceil() as usize).min(8)]))
+    let mut start = left;
+    spec.into_iter()
+        .map(|(kind, title, width, right)| {
+            let column = Column { kind, title, start, width, right };
+            start += width;
+            column
+        })
         .collect()
 }
 
-fn recent(frame: &mut Frame<'_>, area: Rect, dashboard: &Dashboard) {
-    // At the minimum height, use both lines for the header and a request row.
-    let title_height = u16::from(area.height > 2);
-    let [title, table] =
-        Layout::vertical([Constraint::Length(title_height), Constraint::Min(0)]).areas(area);
-    let rows = dashboard
-        .snapshot
-        .as_ref()
-        .map_or(&[][..], |s| s.recent_requests.as_slice());
-    let start = dashboard.recent_offset;
-    let end = (start + usize::from(table.height.saturating_sub(1))).min(rows.len());
-    let mut label = String::from(" Recent requests");
-    if start < end && (start > 0 || end < rows.len()) {
-        label.push_str(&format!(" · {}–{end}/{}", start + 1, rows.len()));
+fn table_row(columns: &[Column], cell: impl Fn(&Column) -> Row) -> Row {
+    let mut row = Row::new();
+    for column in columns {
+        let content = cell(column);
+        let pad = if column.right {
+            column.width.saturating_sub(content.width())
+        } else {
+            0
+        };
+        row = row.at(column.start + pad).append(content);
     }
-    if dashboard.error.is_some() && dashboard.snapshot.is_some() {
-        label.push_str(" · last seen");
-    }
-    frame.render_widget(
-        Paragraph::new(label).style(Style::default().fg(BLUE)),
-        title,
-    );
-    if rows.is_empty() {
-        frame.render_widget(Paragraph::new(" —"), table);
-        return;
-    }
-    let columns: &[(usize, &str, u16)] = match area.width {
-        66.. => &[
-            (0, "Time UTC", 8),
-            (1, "Status", 9),
-            (2, "Prompt", 7),
-            (3, "Reused", 7),
-            (4, "Output", 7),
-            (5, "Tok/s", 6),
-            (6, "TTFT", 7),
-            (7, "Took", 7),
-        ],
-        52.. => &[
-            (0, "Time UTC", 8),
-            (1, "State", 6),
-            (2, "In", 5),
-            (3, "Reuse", 5),
-            (4, "Out", 5),
-            (5, "Tok/s", 5),
-            (6, "TTFT", 6),
-            (7, "Took", 5),
-        ],
-        _ if dashboard.more_columns => &[
-            (0, "Time UTC", 8),
-            (3, "Reuse", 5),
-            (6, "TTFT", 6),
-            (7, "Took", 5),
-        ],
-        _ => &[
-            (1, "Status", 7),
-            (2, "In", 5),
-            (4, "Out", 5),
-            (5, "Tok/s", 5),
-        ],
-    };
-    let rows = rows[start..end].iter().map(|row| {
-        let (cells, color) = request_cells(row, area.width < 66);
-        Row::new(columns.iter().map(|&(i, _, _)| {
-            Span::styled(
-                cells[i].clone(),
-                Style::default().fg(if i == 1 { color } else { Color::Reset }),
-            )
-        }))
-    });
-    let header =
-        Row::new(columns.iter().map(|&(_, name, _)| name)).style(Style::default().fg(MUTED));
-    frame.render_widget(
-        Table::new(
-            rows,
-            columns
-                .iter()
-                .map(|&(_, _, width)| Constraint::Length(width)),
-        )
-        .header(header),
-        table,
-    );
+    row
 }
 
-fn request_cells(row: &RecentRequest, compact: bool) -> ([String; 8], Color) {
+fn request_cells(row: &RecentRequest, compact: bool) -> ([String; 8], Tone) {
     let (status, color) = match row.status {
-        RequestStatus::Done => ("Done", BLUE),
-        RequestStatus::Error => ("Error", Color::Red),
-        RequestStatus::Cancelled if compact => ("Cancel", Color::Yellow),
-        RequestStatus::Cancelled => ("Cancelled", Color::Yellow),
-        RequestStatus::Rejected if compact => ("Reject", Color::Yellow),
-        RequestStatus::Rejected => ("Rejected", Color::Yellow),
+        RequestStatus::Done => ("Done", FG),
+        RequestStatus::Error => ("Error", ERROR),
+        RequestStatus::Cancelled if compact => ("Cancel", WARN),
+        RequestStatus::Cancelled => ("Cancelled", WARN),
+        RequestStatus::Rejected if compact => ("Reject", WARN),
+        RequestStatus::Rejected => ("Rejected", WARN),
     };
     let t = row.finished_at_ms / 1000;
     let count = |n: Option<usize>| match n {
         Some(v) if compact && v >= 10_000 => format!("{:.1}k", v as f64 / 1000.0),
-        Some(v) => v.to_string(),
+        Some(v) if compact => v.to_string(),
+        Some(v) => theme::group(v),
         None => "—".into(),
     };
     (
@@ -676,7 +859,7 @@ mod tests {
             dashboard.update(Ok(snapshot("A", i * 1000, i * 100)));
         }
 
-        for (width, caption) in [(80, "Aggregate · 36s shown"), (140, "Aggregate · 59s shown")] {
+        for (width, caption) in [(80, "Aggregate · 33s"), (140, "Aggregate · 26s")] {
             let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
             terminal
                 .draw(|frame| draw(frame, &dashboard, DEFAULT_URL))
@@ -715,12 +898,12 @@ mod tests {
             terminal
                 .draw(|frame| draw(frame, &dashboard, DEFAULT_URL))
                 .unwrap();
-            let screen = terminal.backend().to_string();
+            let screen = terminal.backend().to_string().replace(',', "");
             for label in [
-                "BARE / OVERVIEW",
+                "BARE / MONITOR",
                 "182.0 tok/s",
                 "76.0 / 128.0 GiB",
-                "Recent requests",
+                "RECENT REQUESTS",
                 "4218",
                 "3840",
                 "180ms",
@@ -759,13 +942,13 @@ mod tests {
             .draw(|frame| draw(frame, &dashboard, DEFAULT_URL))
             .unwrap();
         let screen = terminal.backend().to_string();
-        assert!(screen.contains("1 active · 2 queued"), "{screen}");
+        assert!(screen.contains("1 active   ·   2 queued"), "{screen}");
         let mut lines = screen
             .lines()
-            .skip_while(|line| !line.contains("GPU power"));
+            .skip_while(|line| !line.contains("GPU POWER"));
         let tile_titles = lines.next().expect("GPU power tile is rendered");
         assert!(
-            tile_titles.find("GPU power").unwrap() > tile_titles.find("Prompt processing").unwrap()
+            tile_titles.find("GPU POWER").unwrap() > tile_titles.find("UNIFIED MEMORY").unwrap()
         );
         assert!(lines.next().unwrap().contains("36.8 W"), "{screen}");
 
@@ -778,7 +961,7 @@ mod tests {
         let screen = terminal.backend().to_string();
         let missing = screen
             .lines()
-            .skip_while(|line| !line.contains("GPU power"))
+            .skip_while(|line| !line.contains("GPU POWER"))
             .nth(1)
             .unwrap();
         assert!(missing.chars().skip(41).any(|ch| ch == '—'), "{screen}");
@@ -800,8 +983,7 @@ mod tests {
             let screen = terminal.backend().to_string();
             let value = screen
                 .lines()
-                .skip_while(|line| !line.contains("GPU power"))
-                .nth(1)
+                .find(|line| line.contains("POWER"))
                 .unwrap();
             assert!(value.contains("36.8 W") && value.contains('▆'), "{screen}");
             assert!(terminal
@@ -809,7 +991,7 @@ mod tests {
                 .buffer()
                 .content()
                 .iter()
-                .any(|cell| { cell.symbol() == "▆" && cell.fg == Color::Rgb(100, 207, 235) }));
+                .any(|cell| { cell.symbol() == "▆" && cell.fg == ratatui::style::Color::Rgb(34, 211, 238) }));
         }
     }
 
@@ -835,7 +1017,7 @@ mod tests {
             let screen = terminal.backend().to_string();
             let graph = screen
                 .lines()
-                .skip_while(|line| !line.contains("GPU power"))
+                .skip_while(|line| !line.contains("GPU POWER"))
                 .nth(2)
                 .unwrap();
             assert!(graph.contains(expected), "{screen}");
@@ -861,9 +1043,47 @@ mod tests {
             .draw(|frame| draw(frame, &dashboard, DEFAULT_URL))
             .unwrap();
         let screen = terminal.backend().to_string();
-        for text in ["32–32/32", "999", "180ms", "5.4s"] {
+        for text in ["32–32 of 32", "999", "180ms", "5.4s"] {
             assert!(screen.contains(text), "{screen}");
         }
+    }
+
+    #[test]
+    fn wide_screen_matches_the_mockup_columns() {
+        let mut dashboard = Dashboard::default();
+        let mut reading = snapshot("A", 1000, 100);
+        reading.model = "/home/u/Qwen4-35B-A3B".into();
+        reading.gpu_power_mw = Some(10_700);
+        reading.active_requests = 0;
+        dashboard.update(Ok(reading));
+        let rows = screen(&dashboard, DEFAULT_URL, 112, 28);
+        assert_eq!(rows.len(), 28);
+        let text: Vec<String> = rows.iter().map(Row::plain).collect();
+        assert!(text[1].starts_with("   BARE / MONITOR    Qwen4-35B-A3B"), "{}", text[1]);
+        assert!(text[1].ends_with("● IDLE"), "{}", text[1]);
+        assert!(text[3].starts_with("   /home/u/Qwen4-35B-A3B"), "{}", text[3]);
+        assert!(text[3].ends_with("0 active   ·   0 queued"), "{}", text[3]);
+        assert_eq!(text[5].find("PROMPT PROCESSING"), Some(29));
+        assert_eq!(text[5].find("UNIFIED MEMORY"), Some(56));
+        assert!(text[9].contains("History · 0–50 W"), "{}", text[9]);
+        assert!(text[11].starts_with("    RECENT REQUESTS"), "{}", text[11]);
+        assert!(text[13].starts_with("    Time         Status    Prompt     Reused     Output       Tok/s"), "{}", text[13]);
+        assert!(text[13].ends_with("TTFT       Total"), "{}", text[13]);
+        assert!(text[15].starts_with("    "), "{}", text[15]);
+        assert!(text[15].contains("4,218") && text[15].contains('━'), "{}", text[15]);
+        assert_eq!(theme::width(&text[15]), 108, "{}", text[15]);
+        assert!(text[27].contains("t theme"), "{}", text[27]);
+    }
+
+    #[test]
+    fn theme_toggle_repaints_in_light_colours() {
+        let mut dashboard = Dashboard::default();
+        dashboard.ink = Ink { palette: ThemeName::Light.palette(), ..dashboard.ink };
+        dashboard.update(Ok(snapshot("A", 1000, 100)));
+        let mut terminal = Terminal::new(TestBackend::new(112, 28)).unwrap();
+        terminal.draw(|frame| draw(frame, &dashboard, DEFAULT_URL)).unwrap();
+        let cell = &terminal.backend().buffer().content()[0];
+        assert_eq!(cell.bg, ratatui::style::Color::Rgb(244, 244, 241));
     }
 
     #[test]
