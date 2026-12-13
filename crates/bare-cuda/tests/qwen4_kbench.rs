@@ -1839,7 +1839,7 @@ fn qwen4_hc_full_prefill_tile_matches_split_batches_bitexact() {
         &g.s, p(&normed), p(&down), p(&up_weights), p(&scratch), p(&full), ROWS,
     )
     .unwrap();
-    // The smaller launches use the reference path on the same input rows.
+    // Compare the same input rows split across two independent launches.
     for row in [0, HALF] {
         g.k.hc_mix(
             &g.s,
@@ -2002,6 +2002,10 @@ fn qwen4_hc_stage3_all_paths_match_reference_bitexact() {
     let Some(g) = gpu() else { return };
     const BF16_BYTES: usize = std::mem::size_of::<u16>();
     const MAX_M: usize = 1025;
+    // Leave room for a full up-mix tile past the logical end. A nonzero
+    // pattern also catches kernels that zero-pad their output rows.
+    const GUARD_ROWS: usize = 32;
+    const CANARY: u8 = 0xa5;
     let mut rng = Rng(0x4843_5733);
     let mut normed_f = rng.bf_vec(MAX_M * RESID, 2.0);
     // Inject explicit -0.0f values on row 0 across all 4 streams to exercise IEEE-754 -0.0f handling.
@@ -2016,11 +2020,11 @@ fn qwen4_hc_stage3_all_paths_match_reference_bitexact() {
 
     for &m in &[
         0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 77, 256, 511, 512, 513,
-        1024, 1025,
+        520, 521, 543, 544, 1024, 1025,
     ] {
-        let scratch_got = zeros(m.max(1) * HC_LOWRANK * BF16_BYTES);
+        let scratch_got = up(&vec![CANARY; (m + GUARD_ROWS) * HC_LOWRANK * BF16_BYTES]);
         let scratch_ref = zeros(m.max(1) * HC_LOWRANK * BF16_BYTES);
-        let mixed_got = zeros(m.max(1) * HIDDEN * BF16_BYTES);
+        let mixed_got = up(&vec![CANARY; (m + GUARD_ROWS) * HIDDEN * BF16_BYTES]);
         let mixed_ref = zeros(m.max(1) * HIDDEN * BF16_BYTES);
 
         g.k.hc_mix(
@@ -2044,6 +2048,20 @@ fn qwen4_hc_stage3_all_paths_match_reference_bitexact() {
         )
         .unwrap();
 
+        for (name, buf, width) in [
+            ("hc_down", &scratch_got, HC_LOWRANK),
+            ("hc_up_mix", &mixed_got, HIDDEN),
+        ] {
+            let row_bytes = width * BF16_BYTES;
+            let guard = g.dl(p(buf) + (m * row_bytes) as u64, GUARD_ROWS * row_bytes);
+            if let Some(i) = guard.iter().position(|&b| b != CANARY) {
+                panic!(
+                    "{name} m={m} wrote past the batch at row {}, byte {}",
+                    m + i / row_bytes,
+                    i % row_bytes,
+                );
+            }
+        }
         if m == 0 {
             continue;
         }
