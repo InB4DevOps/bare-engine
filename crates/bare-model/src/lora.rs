@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 
 use bare_cuda::lora_kernels::{
     moe_slots_as_bytes, pad_rank, slots_as_bytes, GpuLoraLinearSlot, GpuLoraMoeSlot, LoraKernels,
-    LoraOut, LoraScratch, MoeOut, RowAdapters,
+    LoraOut, LoraProjection, LoraScratch, MoeOut, RowAdapters, LORA_GROUP_MAX,
 };
 use bare_cuda::{CudaError, CudaStream, DeviceBuffer};
 use serde::Deserialize;
@@ -1602,7 +1602,7 @@ impl LoraBank {
     }
 
     /// `y[m, off + n] (+)= scale (B A x_m + bias)` through the active slot of `hook`
-    /// (no launch when no adapter adapts `hook`).
+    /// (unhooked adds are skipped, unhooked writes clear the destination).
     #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &self,
@@ -1614,23 +1614,55 @@ impl LoraBank {
         m: usize,
         out: LoraOut,
     ) -> Result<(), CudaError> {
-        if !self.is_hooked(hook) {
-            return Ok(());
+        self.apply_grouped(stream, x, ldx, m, [(hook, y, out)])
+    }
+
+    /// Group by invariant hook geometry only. Even a never-adapted write hook
+    /// must clear its half of a shared delta buffer on every replay.
+    pub fn apply_grouped(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        ldx: usize,
+        m: usize,
+        hooks: impl IntoIterator<Item = (usize, u64, LoraOut)>,
+    ) -> Result<(), CudaError> {
+        let mut group = [LoraProjection {
+            slot_dev: 0,
+            y: 0,
+            out: LoraOut::Bf16Add,
+            r_max: 0,
+            row_offset: 0,
+            out_rows: 0,
+            ld_out: 0,
+        }; LORA_GROUP_MAX];
+        let mut count = 0;
+        for (id, y, out) in hooks {
+            if !self.is_hooked(id) && out != LoraOut::Bf16Write {
+                continue;
+            }
+            let h = &self.hooks[id];
+            group[count] = LoraProjection {
+                slot_dev: self.slot_ptr(id),
+                y,
+                out,
+                r_max: self.hook_rmax[id],
+                row_offset: h.row_offset,
+                out_rows: h.out_rows,
+                ld_out: h.ld_out,
+            };
+            count += 1;
+            if count == LORA_GROUP_MAX {
+                self.kernels
+                    .apply_grouped(stream, x, ldx, m, &group, &self.scratch())?;
+                count = 0;
+            }
         }
-        let h = &self.hooks[hook];
-        let sc = self.scratch();
-        self.kernels.apply(
-            stream,
-            self.slot_ptr(hook),
-            x,
-            ldx,
-            y,
-            m,
-            self.hook_rmax[hook],
-            h.out_rows,
-            out,
-            &sc,
-        )
+        if count > 0 {
+            self.kernels
+                .apply_grouped(stream, x, ldx, m, &group[..count], &self.scratch())?;
+        }
+        Ok(())
     }
 
     /// Activates `name` (`None` = base) by copying its slot table into `d_active_lora` on

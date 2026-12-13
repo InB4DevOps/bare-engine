@@ -177,7 +177,7 @@ impl LoraOut {
     }
 }
 
-/// Scratch for [`LoraKernels::apply`]: f32 `[8, 128]` and BF16 `[max_rows, 128]`.
+/// Scratch for up to eight hooks, each with f32 `[8, 128]` and BF16 `[max_rows, 128]`.
 #[derive(Clone, Copy, Debug)]
 pub struct LoraScratch {
     pub tmp_f32: u64,
@@ -187,15 +187,60 @@ pub struct LoraScratch {
 
 impl LoraScratch {
     pub fn f32_bytes() -> usize {
-        LORA_MAX_DECODE_M * LORA_MAX_RANK * 4
+        LORA_GROUP_MAX * LORA_MAX_DECODE_M * LORA_MAX_RANK * 4
     }
     pub fn bf16_bytes(max_rows: usize) -> usize {
-        max_rows * LORA_MAX_RANK * 2
+        LORA_GROUP_MAX * max_rows * LORA_MAX_RANK * 2
     }
 }
 
+pub const LORA_GROUP_MAX: usize = 8;
+
+/// Only bank-wide bounds and invariant output geometry. Active weights and rank
+/// are always read through slot_dev, including during graph replay.
+#[derive(Clone, Copy, Debug)]
+pub struct LoraProjection {
+    pub slot_dev: u64,
+    pub y: u64,
+    pub out: LoraOut,
+    pub r_max: usize,
+    pub row_offset: usize,
+    pub out_rows: usize,
+    pub ld_out: usize,
+}
+
+impl LoraProjection {
+    fn overlaps(self, other: Self, m: usize) -> bool {
+        let bytes = |p: Self| if p.out == LoraOut::F32Add { 4 } else { 2 };
+        let range = |p: Self| {
+            let start = p.y + (p.row_offset * bytes(p)) as u64;
+            let end = start + (((m - 1) * p.ld_out + p.out_rows) * bytes(p)) as u64;
+            start..end
+        };
+        if self.y == other.y && self.ld_out == other.ld_out && bytes(self) == bytes(other) {
+            return self.row_offset < other.row_offset + other.out_rows
+                && other.row_offset < self.row_offset + self.out_rows;
+        }
+        let (a, b) = (range(self), range(other));
+        a.start < b.end && b.start < a.end
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LoraEntry {
+    slot: u64,
+    y: u64,
+    mode: i32,
+    rank_end: u32,
+    out_end: u32,
+    pad: u32,
+}
+const _: () = assert!(std::mem::size_of::<LoraEntry>() == 32);
+
 #[derive(Clone, Copy)]
 enum Arg {
+    Group(*mut c_void),
     P(u64),
     I(i32),
     L(i64),
@@ -205,6 +250,7 @@ enum Arg {
 impl Arg {
     fn ptr(&mut self) -> *mut c_void {
         match self {
+            Arg::Group(v) => *v,
             Arg::P(v) => v as *mut u64 as *mut c_void,
             Arg::I(v) => v as *mut i32 as *mut c_void,
             Arg::L(v) => v as *mut i64 as *mut c_void,
@@ -227,6 +273,10 @@ fn bad(msg: String) -> CudaError {
 }
 
 pub struct LoraKernels {
+    lora_grouped_shrink_gemv: *mut c_void,
+    lora_grouped_expand_gemv: *mut c_void,
+    lora_grouped_prefill_shrink_mma: *mut c_void,
+    lora_grouped_prefill_expand_mma: *mut c_void,
     _module: CudaModule,
     shrink: *mut c_void,
     expand: *mut c_void,
@@ -260,6 +310,10 @@ impl LoraKernels {
             expand_rows: get("lora_expand_gemv_rows")?,
             moe_shrink: get("lora_moe_shrink_f32")?,
             moe_expand: get("lora_moe_expand")?,
+            lora_grouped_shrink_gemv: get("lora_grouped_shrink_gemv")?,
+            lora_grouped_expand_gemv: get("lora_grouped_expand_gemv")?,
+            lora_grouped_prefill_shrink_mma: get("lora_grouped_prefill_shrink_mma")?,
+            lora_grouped_prefill_expand_mma: get("lora_grouped_prefill_expand_mma")?,
             _module: module,
         })
     }
@@ -407,6 +461,92 @@ impl LoraKernels {
                 Arg::I(out.code()),
             ],
         )
+    }
+
+    /// Split at each write dependency, preserving sequential rounding for fused
+    /// QKV followed by split Q/K/V hooks. Disjoint gate/up halves stay together.
+    pub fn apply_grouped(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        ldx: usize,
+        m: usize,
+        mut hooks: &[LoraProjection],
+        scratch: &LoraScratch,
+    ) -> Result<(), CudaError> {
+        if m == 0 {
+            return Ok(());
+        }
+        let pre = m > LORA_MAX_DECODE_M;
+        if (pre && m > scratch.max_rows)
+            || hooks
+                .iter()
+                .any(|h| h.r_max > LORA_MAX_RANK || h.row_offset + h.out_rows > h.ld_out)
+        {
+            return Err(bad(String::from("invalid grouped LoRA geometry")));
+        }
+        let (shrink, expand, rt, nt, rows, tmp) = if pre {
+            (
+                self.lora_grouped_prefill_shrink_mma,
+                self.lora_grouped_prefill_expand_mma,
+                64,
+                64,
+                cdiv(m, 64),
+                scratch.tmp_bf16,
+            )
+        } else {
+            (
+                self.lora_grouped_shrink_gemv,
+                self.lora_grouped_expand_gemv,
+                4,
+                256,
+                1,
+                scratch.tmp_f32,
+            )
+        };
+        while !hooks.is_empty() {
+            let mut group = [LoraEntry::default(); LORA_GROUP_MAX];
+            let (mut rank_end, mut out_end, mut count) = (0, 0, 0);
+            for (entry, &h) in group.iter_mut().zip(hooks) {
+                if hooks[..count].iter().any(|&prev| h.overlaps(prev, m)) {
+                    break;
+                }
+                rank_end += cdiv(h.r_max, rt);
+                out_end += cdiv(h.out_rows, nt);
+                *entry = LoraEntry {
+                    slot: h.slot_dev,
+                    y: h.y,
+                    mode: h.out.code(),
+                    rank_end,
+                    out_end,
+                    pad: 0,
+                };
+                count += 1;
+            }
+            let desc = Arg::Group(group.as_mut_ptr().cast());
+            self.launch(
+                shrink,
+                (rank_end, rows, 1),
+                if pre { 128 } else { 64 },
+                stream,
+                [
+                    desc,
+                    Arg::P(x),
+                    Arg::L(ldx as i64),
+                    Arg::P(tmp),
+                    Arg::I(m as i32),
+                ],
+            )?;
+            self.launch(
+                expand,
+                (out_end, rows, 1),
+                if pre { 128 } else { 256 },
+                stream,
+                [desc, Arg::P(tmp), Arg::I(m as i32)],
+            )?;
+            hooks = &hooks[count..];
+        }
+        Ok(())
     }
 
     /// Dispatches `M <= 8` to the GEMV pair and larger `M` to the tensor-core pair.
@@ -1674,5 +1814,124 @@ mod tests {
         }
         println!("lora MoE: M=1 == row 0 of M=8, stride-0 broadcast == replicated, per-row [1, 0, 2, 1] == solo (0 ULP)");
         Ok(())
+    }
+
+    #[test]
+    fn grouped_lora_graph_bitexact() {
+        let Some(_ctx) = gpu() else { return };
+        let f = fixture(1024).unwrap();
+        let mut rng = Rng(0x419ab);
+        let k = 2048;
+        // Two disjoint writes, two adds, then an overlapping add to the first write.
+        let geometry = [
+            (0, 512, 1024),
+            (512, 512, 1024),
+            (0, 257, 258), // Keep the following FP32 buffer aligned.
+            (0, 65, 65),
+            (0, 127, 1024),
+        ];
+        let base = geometry.map(|(off, n, ld)| GpuLoraLinearSlot::inactive(k, off, n, ld));
+        let mut make = |ranks: [usize; 5]| {
+            std::array::from_fn::<_, 5, _>(|i| {
+                let (off, n, ld) = geometry[i];
+                (ranks[i] != 0)
+                    .then(|| adapter(&f.s, &mut rng, ranks[i], k, n, off, ld, 0.7, true).unwrap())
+            })
+        };
+        let a = make([32, 0, 64, 16, 16]);
+        let b = make([16, 32, 17, 64, 32]);
+        let slots = |set: &[Option<Adapter>; 5]| {
+            std::array::from_fn(|i| set[i].as_ref().map_or(base[i], |a| a.slot))
+        };
+        let mut table = up(&f.s, slots_as_bytes(&base)).unwrap();
+        for m in [1, 3, 8, 63, 64, 512, 1024] {
+            let xs: Vec<u16> = (0..m * k).map(|_| f2bf(rng.f())).collect();
+            let x = up(&f.s, &bf_bytes(&xs)).unwrap();
+            let bytes = [2048, 516, 260];
+            let init = vec![0x3d; m * bytes.iter().sum::<usize>()];
+            let mut y = up(&f.s, &init).unwrap();
+            let mut reference = up(&f.s, &init).unwrap();
+            let hooks = |ptr: u64, rows: usize| {
+                std::array::from_fn::<_, 5, _>(|i| {
+                    let (row_offset, out_rows, ld_out) = geometry[i];
+                    let buf = [0, 0, 1, 2, 0][i];
+                    LoraProjection {
+                        slot_dev: table.as_device_ptr() + (48 * i) as u64,
+                        y: ptr + (rows * bytes[..buf].iter().sum::<usize>()) as u64,
+                        out: [LoraOut::Bf16Write, LoraOut::Bf16Add, LoraOut::F32Add][buf],
+                        r_max: [32, 32, 64, 64, 32][i],
+                        row_offset,
+                        out_rows,
+                        ld_out,
+                    }
+                })
+            };
+            let group = hooks(y.as_device_ptr(), m);
+            let seq = hooks(reference.as_device_ptr(), m);
+            assert!(!group[0].overlaps(group[1], m));
+            assert!(group[0].overlaps(group[4], m));
+            let graph = CudaGraphExec::capture(&f.s, || {
+                f.k.apply_grouped(&f.s, x.as_device_ptr(), k, m, &group, &f.sc)
+            })
+            .unwrap();
+            let solo = hooks(reference.as_device_ptr(), 1);
+            for active in [base, slots(&a), base, slots(&b)] {
+                table.copy_from_host(slots_as_bytes(&active), &f.s).unwrap();
+                y.copy_from_host(&init, &f.s).unwrap();
+                reference.copy_from_host(&init, &f.s).unwrap();
+                graph.launch(&f.s).unwrap();
+                for h in seq {
+                    f.k.apply(
+                        &f.s,
+                        h.slot_dev,
+                        x.as_device_ptr(),
+                        k,
+                        h.y,
+                        m,
+                        h.r_max,
+                        h.out_rows,
+                        h.out,
+                        &f.sc,
+                    )
+                    .unwrap();
+                }
+                f.s.synchronize().unwrap();
+                let got = dl(y.as_device_ptr(), init.len());
+                assert!(
+                    got == dl(reference.as_device_ptr(), init.len()),
+                    "M={m} graph differs from sequential"
+                );
+                if active[1].rank == 0 {
+                    for row in got[..m * 2048].as_chunks::<2048>().0 {
+                        assert!(row[1024..].iter().all(|&v| v == 0));
+                    }
+                }
+                if m == 8 {
+                    for r in 0..m {
+                        reference.copy_from_host(&init, &f.s).unwrap();
+                        f.k.apply_grouped(
+                            &f.s,
+                            x.as_device_ptr() + (2 * r * k) as u64,
+                            k,
+                            1,
+                            &solo,
+                            &f.sc,
+                        )
+                        .unwrap();
+                        f.s.synchronize().unwrap();
+                        let mut start = 0;
+                        for size in bytes {
+                            let pos = m * start + r * size;
+                            assert!(
+                                got[pos..pos + size]
+                                    == dl(reference.as_device_ptr() + start as u64, size),
+                                "row {r} differs from M=1"
+                            );
+                            start += size;
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -77,6 +77,75 @@ __device__ __forceinline__ void store_out(void* y, int mode, long long idx, floa
 // Decode / verify (M <= 8)
 // =======================================================================================
 
+struct LoraEntry {
+    const GpuLoraLinearSlot* slot;
+    void* y;
+    int mode, rank_end, out_end, pad;
+};
+struct LoraGroup { LoraEntry entries[8]; };
+static_assert(sizeof(LoraGroup) == 256);
+
+template<bool Shrink>
+__device__ __forceinline__ int lora_index(const LoraGroup& group, int& tile) {
+    int g = 0, start = 0;
+    for (;;) {
+        const auto& entry = group.entries[g];
+        const int end = Shrink ? entry.rank_end : entry.out_end;
+        if (tile < end) break;
+        start = end;
+        ++g;
+    }
+    tile -= start;
+    return g;
+}
+
+// Two adjacent rank rows per warp. Padded A makes the second read safe for odd ranks.
+extern "C" __global__ void __launch_bounds__(64) lora_grouped_shrink_gemv(
+    const __grid_constant__ LoraGroup group, const bf16* x, long long ldx, float* tmp, int M) {
+    int tile = blockIdx.x;
+    const int g = lora_index<true>(group, tile);
+    const auto* slot = group.entries[g].slot;
+    const int j = tile * 4 + (threadIdx.x >> 5) * 2, lane = threadIdx.x & 31;
+    if (j >= slot->rank) return;
+    tmp += g * LORA_MAX_M * LORA_MAX_RANK;
+    const int K = slot->in_features;
+    const bf16* a = slot->a + (long long)j * K;
+    float acc[2][8] = {};
+    const bool vec = !(K & 7) && !(ldx & 7) && !(reinterpret_cast<uintptr_t>(x) & 15);
+    if (vec) {
+        for (int k = lane * 8; k < K; k += 256) {
+            float w[2][8];
+#pragma unroll
+            for (int c = 0; c < 2; ++c)
+                unpack8(__ldg(reinterpret_cast<const uint4*>(a + c * K + k)), w[c]);
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (r >= M) continue;
+                float xv[8];
+                unpack8(*reinterpret_cast<const uint4*>(x + r * ldx + k), xv);
+#pragma unroll
+                for (int c = 0; c < 2; ++c)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[c][r] = fmaf(w[c][i], xv[i], acc[c][r]);
+            }
+        }
+    } else {
+        for (int k = lane; k < K; k += 32)
+#pragma unroll
+            for (int r = 0; r < 8; ++r)
+#pragma unroll
+                for (int c = 0; c < 2; ++c)
+                    if (r < M) acc[c][r] = fmaf(bf(a[c * K + k]), bf(x[r * ldx + k]), acc[c][r]);
+    }
+#pragma unroll
+    for (int c = 0; c < 2; ++c)
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            float v = warp_sum(acc[c][r]);
+            if (!lane && r < M && j + c < slot->rank) tmp[r * LORA_MAX_RANK + j + c] = v;
+        }
+}
+
 // tmp[m * LORA_MAX_RANK + j] = x_m . A_j (fp32). grid (ceil(r_max / 8)), block 256: warp w
 // owns rank row j = 8 blockIdx.x + w for all M rows (lane-strided 8-wide chunks, then a fixed
 // xor-tree reduction).
@@ -127,12 +196,11 @@ extern "C" __global__ void __launch_bounds__(256) lora_shrink_gemv_f32(const Gpu
 // grid (ceil(n_max / 256)), block 256, thread per output column. `mode` = LORA_OUT_*.
 // BF16_WRITE writes 0 when the slot is inactive (rank 0) so a pre-activation delta scratch
 // never carries a stale value; the add modes exit early.
-extern "C" __global__ void __launch_bounds__(256) lora_expand_gemv(const GpuLoraLinearSlot* __restrict__ slot,
-                                                                   const float* __restrict__ tmp,
-                                                                   void* __restrict__ y, int M, int mode) {
+__device__ __forceinline__ void expand_gemv_tile(
+    const GpuLoraLinearSlot* slot, const float* tmp, void* y, int M, int mode, int tile) {
     __shared__ float ts[LORA_MAX_M][LORA_MAX_RANK];
     const int rank = slot->rank;
-    const int n = blockIdx.x * 256 + threadIdx.x;
+    const int n = tile * 256 + threadIdx.x;
     const int nr = M < LORA_MAX_M ? M : LORA_MAX_M;
     if (rank <= 0) {
         if (mode == LORA_OUT_BF16_WRITE && n < slot->out_rows) {
@@ -167,6 +235,20 @@ extern "C" __global__ void __launch_bounds__(256) lora_expand_gemv(const GpuLora
     const float scale = slot->scale;
     for (int r = 0; r < nr; ++r)
         store_out(y, mode, (long long)r * slot->ld_out + slot->row_offset + n, acc[r] + bias, scale);
+}
+
+extern "C" __global__ void __launch_bounds__(256) lora_expand_gemv(const GpuLoraLinearSlot* __restrict__ slot,
+                                                                   const float* __restrict__ tmp,
+                                                                   void* __restrict__ y, int M, int mode) {
+    expand_gemv_tile(slot, tmp, y, M, mode, blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256) lora_grouped_expand_gemv(
+    const __grid_constant__ LoraGroup group, const float* tmp, int M) {
+    int tile = blockIdx.x;
+    const int g = lora_index<false>(group, tile);
+    const auto& d = group.entries[g];
+    expand_gemv_tile(d.slot, tmp + g * LORA_MAX_M * LORA_MAX_RANK, d.y, M, d.mode, tile);
 }
 
 // =======================================================================================
@@ -211,10 +293,10 @@ __device__ __forceinline__ void load_tile(bf16 (*dst)[LT_S], const bf16* __restr
 // Shared GEMM core; epilogue(row, col, value) applied to every in-range element.
 template <typename Epi>
 __device__ __forceinline__ void lora_gemm_tile(const bf16* __restrict__ X, long long ldx, const bf16* __restrict__ W,
-                                               long long ldw, int M, int N, int K, Epi epi) {
+                                               long long ldw, int M, int N, int K, int tile, Epi epi) {
     __shared__ __align__(16) bf16 As[LT_BM][LT_S];
     __shared__ __align__(16) bf16 Bs[LT_BN][LT_S];
-    const int m0 = blockIdx.y * LT_BM, n0 = blockIdx.x * LT_BN;
+    const int m0 = blockIdx.y * LT_BM, n0 = tile * LT_BN;
     const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, gid = lane >> 2, tq = lane & 3;
     const int wm = (wid >> 1) * 32, wn = (wid & 1) * 32;
     const bool vx = (K & 7) == 0 && (ldx & 7) == 0 && (reinterpret_cast<uintptr_t>(X) & 15) == 0;
@@ -266,40 +348,66 @@ __device__ __forceinline__ void lora_gemm_tile(const bf16* __restrict__ X, long 
 
 // Pass 1: tmp_bf16[m * LORA_MAX_RANK + j] = bf16(x_m . A_j) for j < r_pad (rows rank..r_pad
 // of A are zero). grid (ceil(r_max / 64), ceil(M / 64)), block 128.
-extern "C" __global__ void __launch_bounds__(128) lora_prefill_shrink_mma(const GpuLoraLinearSlot* __restrict__ slot,
-                                                                          const bf16* __restrict__ x, long long ldx,
-                                                                          bf16* __restrict__ tmp, int M) {
+__device__ __forceinline__ void prefill_shrink_mma_tile(
+    const GpuLoraLinearSlot* slot, const bf16* x, long long ldx, bf16* tmp, int M, int tile) {
     const int rank = slot->rank;
     if (rank <= 0) return;
     const int rp = rpad(rank);
-    if ((int)blockIdx.x * LT_BN >= rp) return;
-    lora_gemm_tile(x, ldx, slot->a, slot->in_features, M, rp, slot->in_features,
+    if ((int)tile * LT_BN >= rp) return;
+    lora_gemm_tile(x, ldx, slot->a, slot->in_features, M, rp, slot->in_features, tile,
                    [&](int r, int j, float v) { tmp[(long long)r * LORA_MAX_RANK + j] = f2bf(v); });
+}
+
+extern "C" __global__ void __launch_bounds__(128) lora_prefill_shrink_mma(const GpuLoraLinearSlot* __restrict__ slot,
+                                                                          const bf16* __restrict__ x, long long ldx,
+                                                                          bf16* __restrict__ tmp, int M) {
+    prefill_shrink_mma_tile(slot, x, ldx, tmp, M, blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(128) lora_grouped_prefill_shrink_mma(
+    const __grid_constant__ LoraGroup group, const bf16* x, long long ldx, bf16* tmp, int M) {
+    int tile = blockIdx.x;
+    const int g = lora_index<true>(group, tile);
+    const auto& d = group.entries[g];
+    prefill_shrink_mma_tile(d.slot, x, ldx, tmp + g * M * LORA_MAX_RANK, M, tile);
 }
 
 // Pass 2: y[m, off + n] (+)= scale * (tmp_m . B_n + bias[n]). grid (ceil(n_max / 64),
 // ceil(M / 64)), block 128. BF16_WRITE writes zeros when inactive.
-extern "C" __global__ void __launch_bounds__(128) lora_prefill_expand_mma(const GpuLoraLinearSlot* __restrict__ slot,
-                                                                          const bf16* __restrict__ tmp,
-                                                                          void* __restrict__ y, int M, int mode) {
+__device__ __forceinline__ void prefill_expand_mma_tile(
+    const GpuLoraLinearSlot* slot, const bf16* tmp, void* y, int M, int mode, int tile) {
     const int rank = slot->rank;
     const int N = slot->out_rows, ld = slot->ld_out, off = slot->row_offset;
     if (rank <= 0) {
         if (mode != LORA_OUT_BF16_WRITE) return;
         bf16* yb = reinterpret_cast<bf16*>(y);
         for (int i = threadIdx.x; i < LT_BM * LT_BN; i += 128) {
-            const int r = blockIdx.y * LT_BM + i / LT_BN, n = blockIdx.x * LT_BN + i % LT_BN;
+            const int r = blockIdx.y * LT_BM + i / LT_BN, n = tile * LT_BN + i % LT_BN;
             if (r < M && n < N) yb[(long long)r * ld + off + n] = f2bf(0.0f);
         }
         return;
     }
-    if ((int)blockIdx.x * LT_BN >= N) return;
+    if ((int)tile * LT_BN >= N) return;
     const int rp = rpad(rank);
     const bf16* bias = slot->bias;
     const float scale = slot->scale;
-    lora_gemm_tile(tmp, LORA_MAX_RANK, slot->b, rp, M, N, rp, [&](int r, int n, float v) {
+    lora_gemm_tile(tmp, LORA_MAX_RANK, slot->b, rp, M, N, rp, tile, [&](int r, int n, float v) {
         store_out(y, mode, (long long)r * ld + off + n, v + (bias ? bf(bias[n]) : 0.0f), scale);
     });
+}
+
+extern "C" __global__ void __launch_bounds__(128) lora_prefill_expand_mma(const GpuLoraLinearSlot* __restrict__ slot,
+                                                                          const bf16* __restrict__ tmp,
+                                                                          void* __restrict__ y, int M, int mode) {
+    prefill_expand_mma_tile(slot, tmp, y, M, mode, blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(128) lora_grouped_prefill_expand_mma(
+    const __grid_constant__ LoraGroup group, const bf16* tmp, int M) {
+    int tile = blockIdx.x;
+    const int g = lora_index<false>(group, tile);
+    const auto& d = group.entries[g];
+    prefill_expand_mma_tile(d.slot, tmp + g * M * LORA_MAX_RANK, d.y, M, d.mode, tile);
 }
 
 // =======================================================================================

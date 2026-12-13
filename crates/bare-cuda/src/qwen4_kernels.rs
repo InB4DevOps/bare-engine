@@ -246,8 +246,21 @@ pub enum MoeMode {
     W4A4,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DenseSlice {
+    w: u64,
+    scale: u64,
+    y: u64,
+    ldy: i64,
+    n: i32,
+    end: u32,
+}
+const _: () = assert!(std::mem::size_of::<DenseSlice>() == 40);
+
 #[derive(Clone, Copy)]
 enum Arg {
+    Group(*mut c_void),
     P(u64),
     I(i32),
     F(f32),
@@ -258,6 +271,7 @@ enum Arg {
 impl Arg {
     fn ptr(&mut self) -> *mut c_void {
         match self {
+            Arg::Group(v) => *v,
             Arg::P(v) => v as *mut u64 as *mut c_void,
             Arg::I(v) => v as *mut i32 as *mut c_void,
             Arg::F(v) => v as *mut f32 as *mut c_void,
@@ -289,6 +303,8 @@ fn cdiv(a: usize, b: usize) -> u32 {
 }
 
 pub struct Qwen4Kernels {
+    qwen4_dense_gemv_grouped: *mut c_void,
+    qwen4_dense_gemm_mma_grouped: *mut c_void,
     _module: CudaModule,
     embed: *mut c_void,
     rms_grouped: *mut c_void,
@@ -408,6 +424,8 @@ impl Qwen4Kernels {
             argmax: get("qwen4_argmax_rows")?,
             accept: get("qwen4_accept_greedy")?,
             commit_finalize: get("qwen4_commit_finalize")?,
+            qwen4_dense_gemv_grouped: get("qwen4_dense_gemv_grouped")?,
+            qwen4_dense_gemm_mma_grouped: get("qwen4_dense_gemm_mma_grouped")?,
             _module: module,
         };
         // SAFETY: `dn_prefill` is a live function handle of the module owned by `k`.
@@ -1990,6 +2008,7 @@ impl Qwen4Kernels {
     /// (`[M, 2 I]` BF16, gate | up; 0 = none) is added to the gate / up projections inside
     /// the fused kernel before `silu(gate) * up`; for prefill, `gu_hook(gate, up)` runs on the
     /// `[M, I]` BF16 gate / up projections before the silu-mul.
+    /// Decode may pass a null gate_logit when scratch.sh_gate is already populated.
     pub fn shared_expert_with(
         &self,
         stream: &CudaStream,
@@ -2007,45 +2026,33 @@ impl Qwen4Kernels {
         };
         if m > 8 {
             let (g, u) = (scratch.h, scratch.h + (m * it * 2) as u64);
-            self.dense_linear(
+            self.dense_linear_grouped(
                 stream,
                 x,
                 HIDDEN,
-                Dense {
-                    w: sh.gate,
-                    scale: sh.gate_scale,
-                },
-                g,
-                it,
                 m,
-                it,
                 HIDDEN,
+                &[
+                    (
+                        Dense {
+                            w: sh.gate,
+                            scale: sh.gate_scale,
+                        },
+                        g,
+                        it,
+                        it,
+                    ),
+                    (
+                        Dense {
+                            w: sh.up,
+                            scale: sh.up_scale,
+                        },
+                        u,
+                        it,
+                        it,
+                    ),
+                ],
                 false,
-            )?;
-            self.dense_linear(
-                stream,
-                x,
-                HIDDEN,
-                Dense {
-                    w: sh.up,
-                    scale: sh.up_scale,
-                },
-                u,
-                it,
-                m,
-                it,
-                HIDDEN,
-                false,
-            )?;
-            gu_hook(g, u)?;
-            let n = m * it;
-            self.launch(
-                self.silu_mul,
-                (cdiv(n, 256).min(4096), 1, 1),
-                256,
-                0,
-                stream,
-                [Arg::P(g), Arg::P(u), Arg::P(scratch.sh_h), Arg::L(n as i64)],
             )?;
             self.dense_gemv(
                 stream,
@@ -2058,6 +2065,16 @@ impl Qwen4Kernels {
                 1,
                 HIDDEN,
                 false,
+            )?;
+            gu_hook(g, u)?;
+            let n = m * it;
+            self.launch(
+                self.silu_mul,
+                (cdiv(n, 256).min(4096), 1, 1),
+                256,
+                0,
+                stream,
+                [Arg::P(g), Arg::P(u), Arg::P(scratch.sh_h), Arg::L(n as i64)],
             )?;
             return self.dense_linear(
                 stream,
@@ -2072,7 +2089,12 @@ impl Qwen4Kernels {
                 false,
             );
         }
-        let grid = ((it / 8 + 1) as u32, cdiv(m, 8), 1);
+        // A null gate_logit means the caller already computed and adapted sh_gate.
+        let grid = (
+            (it / 8 + usize::from(sh.gate_logit != 0)) as u32,
+            cdiv(m, 8),
+            1,
+        );
         if sh.gate_scale != 0 {
             ensure(sh.up_scale != 0, || {
                 String::from("shared expert gate / up must share a format")
@@ -2119,16 +2141,13 @@ impl Qwen4Kernels {
                 ],
             )?;
         }
-        self.dense_linear(
+        self.dense_linear_grouped(
             stream,
             scratch.sh_h,
             it,
-            down,
-            scratch.sh_y,
-            HIDDEN,
             m,
-            HIDDEN,
             it,
+            &[(down, scratch.sh_y, HIDDEN, HIDDEN)],
             false,
         )
     }
@@ -2266,6 +2285,60 @@ impl Qwen4Kernels {
                 Arg::L(ldy as i64),
                 Arg::I(m as i32),
                 Arg::I(n as i32),
+                Arg::I(k as i32),
+                Arg::I(out_f32 as i32),
+            ],
+        )
+    }
+
+    /// Up to four independent (weights, destination, row stride, columns) projections.
+    /// Each CTA belongs to one slice, including partial final tiles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dense_linear_grouped(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        ldx: usize,
+        m: usize,
+        k: usize,
+        projections: &[(Dense, u64, usize, usize)],
+        out_f32: bool,
+    ) -> Result<(), CudaError> {
+        ensure(
+            (1..=4).contains(&projections.len()) && ldx >= k && k > 0,
+            || String::from("invalid grouped dense geometry"),
+        )?;
+        let mma = m > 8 && k.is_multiple_of(32) && ldx.is_multiple_of(8);
+        let (func, cols, rows, threads) = if mma {
+            (self.qwen4_dense_gemm_mma_grouped, 128, 64, 256)
+        } else {
+            (self.qwen4_dense_gemv_grouped, 16, 8, 128)
+        };
+        let mut group = [DenseSlice::default(); 4];
+        let mut end = 0;
+        for (d, &(w, y, ldy, n)) in group.iter_mut().zip(projections) {
+            ensure(ldy >= n, || String::from("invalid grouped dense stride"))?;
+            end += cdiv(n, cols);
+            *d = DenseSlice {
+                w: w.w,
+                scale: w.scale,
+                y,
+                ldy: ldy as i64,
+                n: n as i32,
+                end,
+            };
+        }
+        self.launch(
+            func,
+            (end, cdiv(m, rows), 1),
+            threads,
+            0,
+            stream,
+            [
+                Arg::Group(group.as_mut_ptr().cast()),
+                Arg::P(x),
+                Arg::L(ldx as i64),
+                Arg::I(m as i32),
                 Arg::I(k as i32),
                 Arg::I(out_f32 as i32),
             ],
