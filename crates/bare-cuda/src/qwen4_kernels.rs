@@ -293,9 +293,13 @@ pub struct Qwen4Kernels {
     rms_gated: *mut c_void,
     gemv: *mut c_void,
     hc_down: *mut c_void,
+    hc_down_decode: *mut c_void,
+    hc_down_prefill: *mut c_void,
     hc_up_mix: *mut c_void,
+    hc_up_mix_decode: *mut c_void,
     hc_up_mix_prefill: *mut c_void,
     hc_combine: *mut c_void,
+    hc_combine_rmsnorm: *mut c_void,
     ple_hash: *mut c_void,
     ple_gate_norm: *mut c_void,
     ple_conv_add: *mut c_void,
@@ -351,9 +355,13 @@ impl Qwen4Kernels {
             rms_gated: get("qwen4_rmsnorm_gated_sigmoid_bf16")?,
             gemv: get("qwen4_gemv_bf16")?,
             hc_down: get("qwen4_hc_down_silu_bf16")?,
+            hc_down_decode: get("qwen4_hc_down_silu_decode_bf16")?,
+            hc_down_prefill: get("qwen4_hc_down_silu_prefill_bf16")?,
             hc_up_mix: get("qwen4_hc_up_mix_bf16")?,
+            hc_up_mix_decode: get("qwen4_hc_up_mix_decode_bf16")?,
             hc_up_mix_prefill: get("qwen4_hc_up_mix_prefill_bf16")?,
             hc_combine: get("qwen4_hc_combine_bf16")?,
+            hc_combine_rmsnorm: get("qwen4_hc_combine_rmsnorm_bf16")?,
             ple_hash: get("qwen4_ple_hash_gather_fp8_to_bf16")?,
             ple_gate_norm: get("qwen4_ple_gate_norm_bf16")?,
             ple_conv_add: get("qwen4_ple_conv_add_bf16")?,
@@ -609,6 +617,131 @@ impl Qwen4Kernels {
         mixed: u64,
         m: usize,
     ) -> Result<(), CudaError> {
+        if m == 0 {
+            return Ok(());
+        }
+        if m <= 8 {
+            self.launch(
+                self.hc_down_decode,
+                (cdiv(HC_LOWRANK, 2), 1, 1),
+                64,
+                0,
+                stream,
+                [
+                    Arg::P(normed),
+                    Arg::P(down),
+                    Arg::P(scratch),
+                    Arg::I(m as i32),
+                    Arg::I(HC_LOWRANK as i32),
+                    Arg::I(RESID as i32),
+                    Arg::F(1.0 / HC as f32),
+                ],
+            )?;
+            return self.launch(
+                self.hc_up_mix_decode,
+                (cdiv(HIDDEN, 4), 1, 1),
+                128,
+                0,
+                stream,
+                [
+                    Arg::P(scratch),
+                    Arg::P(up),
+                    Arg::P(normed),
+                    Arg::P(mixed),
+                    Arg::I(m as i32),
+                ],
+            );
+        }
+        // Sub-slice prefill `hc_down -> hc_up_mix` pairs to <= 512 rows so `normed` (8 MiB) +
+        // `down` (4 MiB) + `up` (4 MiB) = 16 MiB stays hot inside GB10's 24 MiB L2 cache between
+        // `hc_down` and `hc_up_mix` even when outer `PREFILL_ROWS = 1024`.
+        const HC_L2_ROWS: usize = 512;
+        for r0 in (0..m).step_by(HC_L2_ROWS) {
+            let sub_m = (m - r0).min(HC_L2_ROWS);
+            let normed_sub = normed + (r0 * RESID * 2) as u64;
+            let scratch_sub = scratch + (r0 * HC_LOWRANK * 2) as u64;
+            let mixed_sub = mixed + (r0 * HIDDEN * 2) as u64;
+            if sub_m <= 8 {
+                self.launch(
+                    self.hc_down_decode,
+                    (cdiv(HC_LOWRANK, 2), 1, 1),
+                    64,
+                    0,
+                    stream,
+                    [
+                        Arg::P(normed_sub),
+                        Arg::P(down),
+                        Arg::P(scratch_sub),
+                        Arg::I(sub_m as i32),
+                        Arg::I(HC_LOWRANK as i32),
+                        Arg::I(RESID as i32),
+                        Arg::F(1.0 / HC as f32),
+                    ],
+                )?;
+                self.launch(
+                    self.hc_up_mix_decode,
+                    (cdiv(HIDDEN, 4), 1, 1),
+                    128,
+                    0,
+                    stream,
+                    [
+                        Arg::P(scratch_sub),
+                        Arg::P(up),
+                        Arg::P(normed_sub),
+                        Arg::P(mixed_sub),
+                        Arg::I(sub_m as i32),
+                    ],
+                )?;
+            } else {
+                self.launch(
+                    self.hc_down_prefill,
+                    (cdiv(HC_LOWRANK, 16), cdiv(sub_m, 8), 1),
+                    128,
+                    0,
+                    stream,
+                    [
+                        Arg::P(normed_sub),
+                        Arg::P(down),
+                        Arg::P(scratch_sub),
+                        Arg::I(sub_m as i32),
+                        Arg::F(1.0 / HC as f32),
+                    ],
+                )?;
+                self.launch(
+                    self.hc_up_mix_prefill,
+                    (cdiv(HIDDEN, 8), cdiv(sub_m, 32), 1),
+                    256,
+                    0,
+                    stream,
+                    [
+                        Arg::P(scratch_sub),
+                        Arg::P(up),
+                        Arg::P(normed_sub),
+                        Arg::P(mixed_sub),
+                        Arg::I(sub_m as i32),
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reference generic 8x8 warp-dot HC mix (`qwen4_hc_down_silu_bf16` + `qwen4_hc_up_mix_bf16`),
+    /// retained as an exactness oracle for parity tests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_reference(
+        &self,
+        stream: &CudaStream,
+        normed: u64,
+        down: u64,
+        up: u64,
+        scratch: u64,
+        mixed: u64,
+        m: usize,
+    ) -> Result<(), CudaError> {
+        if m == 0 {
+            return Ok(());
+        }
         self.launch(
             self.hc_down,
             (cdiv(HC_LOWRANK, 8), cdiv(m, 8), 1),
@@ -625,16 +758,6 @@ impl Qwen4Kernels {
                 Arg::F(1.0 / HC as f32),
             ],
         )?;
-        if m >= 512 && m.is_multiple_of(16) {
-            return self.launch(
-                self.hc_up_mix_prefill,
-                (cdiv(HIDDEN, 8), (m / 16) as u32, 1),
-                256,
-                0,
-                stream,
-                [Arg::P(scratch), Arg::P(up), Arg::P(normed), Arg::P(mixed)],
-            );
-        }
         self.launch(
             self.hc_up_mix,
             (cdiv(HIDDEN, 8), cdiv(m, 8), 1),
@@ -679,6 +802,49 @@ impl Qwen4Kernels {
                 Arg::I(m as i32),
                 Arg::I(HIDDEN as i32),
                 Arg::F(1.0 / HC as f32),
+            ],
+        )
+    }
+
+    /// Fused `hc_combine` + next sub-layer grouped `(1 + w)` RMSNorm (`group = 2048`, `width = 8192`).
+    /// Safe when `normed_out == normed_in`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine_rmsnorm(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        normed_in: u64,
+        block_out: u64,
+        inject: u64,
+        norm_w: u64,
+        w_len: usize,
+        normed_out: u64,
+        m: usize,
+        eps: f32,
+    ) -> Result<(), CudaError> {
+        if m == 0 {
+            return Ok(());
+        }
+        ensure(w_len > 0 && RESID.is_multiple_of(w_len), || {
+            format!("hc_combine_rmsnorm w_len {w_len} must divide {RESID}")
+        })?;
+        self.launch(
+            self.hc_combine_rmsnorm,
+            (m as u32, 1, 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::P(x),
+                Arg::P(normed_in),
+                Arg::P(block_out),
+                Arg::P(inject),
+                Arg::P(norm_w),
+                Arg::I(w_len as i32),
+                Arg::P(normed_out),
+                Arg::I(m as i32),
+                Arg::F(1.0 / HC as f32),
+                Arg::F(eps),
             ],
         )
     }

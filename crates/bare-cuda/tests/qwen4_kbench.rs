@@ -1998,6 +1998,280 @@ fn qwen4_hc_wide_prefill_tiles_1024_2048_match_512_and_256_bitexact() {
 }
 
 #[test]
+fn qwen4_hc_stage3_all_paths_match_reference_bitexact() {
+    let Some(g) = gpu() else { return };
+    const BF16_BYTES: usize = std::mem::size_of::<u16>();
+    const MAX_M: usize = 1025;
+    let mut rng = Rng(0x4843_5733);
+    let mut normed_f = rng.bf_vec(MAX_M * RESID, 2.0);
+    // Inject explicit -0.0f values on row 0 across all 4 streams to exercise IEEE-754 -0.0f handling.
+    for c in (0..HIDDEN).step_by(37) {
+        for s in 0..HC {
+            normed_f[s * HIDDEN + c] = -0.0f32;
+        }
+    }
+    let normed = up(&bf_bytes(&normed_f));
+    let down = up(&bf_bytes(&rng.bf_vec(HC_LOWRANK * RESID, 0.02)));
+    let up_weights = up(&bf_bytes(&rng.bf_vec(RESID * HC_LOWRANK, 0.15)));
+
+    for &m in &[
+        0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 77, 256, 511, 512, 513,
+        1024, 1025,
+    ] {
+        let scratch_got = zeros(m.max(1) * HC_LOWRANK * BF16_BYTES);
+        let scratch_ref = zeros(m.max(1) * HC_LOWRANK * BF16_BYTES);
+        let mixed_got = zeros(m.max(1) * HIDDEN * BF16_BYTES);
+        let mixed_ref = zeros(m.max(1) * HIDDEN * BF16_BYTES);
+
+        g.k.hc_mix(
+            &g.s,
+            p(&normed),
+            p(&down),
+            p(&up_weights),
+            p(&scratch_got),
+            p(&mixed_got),
+            m,
+        )
+        .unwrap();
+        g.k.hc_mix_reference(
+            &g.s,
+            p(&normed),
+            p(&down),
+            p(&up_weights),
+            p(&scratch_ref),
+            p(&mixed_ref),
+            m,
+        )
+        .unwrap();
+
+        if m == 0 {
+            continue;
+        }
+        let s_got = g.dl_u16(p(&scratch_got), m * HC_LOWRANK);
+        let s_ref = g.dl_u16(p(&scratch_ref), m * HC_LOWRANK);
+        if let Some((idx, (a, b))) = s_got
+            .iter()
+            .zip(&s_ref)
+            .enumerate()
+            .find(|(_, (a, b))| a != b)
+        {
+            panic!(
+                "Stage 3 hc_down m={m} differs at row {}, col {}: {a:#06x} != {b:#06x}",
+                idx / HC_LOWRANK,
+                idx % HC_LOWRANK
+            );
+        }
+        let m_got = g.dl_u16(p(&mixed_got), m * HIDDEN);
+        let m_ref = g.dl_u16(p(&mixed_ref), m * HIDDEN);
+        if let Some((idx, (a, b))) = m_got
+            .iter()
+            .zip(&m_ref)
+            .enumerate()
+            .find(|(_, (a, b))| a != b)
+        {
+            panic!(
+                "Stage 3 hc_up_mix m={m} differs at row {}, col {}: {a:#06x} != {b:#06x}",
+                idx / HIDDEN,
+                idx % HIDDEN
+            );
+        }
+    }
+
+    // Print isolated GPU kernel timings (reference vs Stage 3) across decode and prefill widths.
+    for &(m, iters) in &[(1usize, 80usize), (3, 80), (8, 80), (512, 30), (1024, 20)] {
+        let scratch = zeros(m * HC_LOWRANK * BF16_BYTES);
+        let mixed = zeros(m * HIDDEN * BF16_BYTES);
+        let ref_us = time_us(&g, iters, || {
+            g.k.hc_mix_reference(
+                &g.s,
+                p(&normed),
+                p(&down),
+                p(&up_weights),
+                p(&scratch),
+                p(&mixed),
+                m,
+            )
+            .unwrap()
+        });
+        let opt_us = time_us(&g, iters, || {
+            g.k.hc_mix(
+                &g.s,
+                p(&normed),
+                p(&down),
+                p(&up_weights),
+                p(&scratch),
+                p(&mixed),
+                m,
+            )
+            .unwrap()
+        });
+        println!(
+            "Stage 3 hc_mix M={m:4}: ref {ref_us:7.2} us -> opt {opt_us:7.2} us ({:.2}x)",
+            ref_us / opt_us
+        );
+    }
+}
+
+#[test]
+fn qwen4_hc_combine_rmsnorm_matches_sequential_inplace_and_outofplace_bitexact() {
+    let Some(g) = gpu() else { return };
+    const BF16_BYTES: usize = std::mem::size_of::<u16>();
+    const MAX_M: usize = 1024;
+    let mut rng = Rng(0x4342_524D);
+    let x_init = bf_bytes(&rng.bf_vec(MAX_M * RESID, 1.5));
+    let normed_init = bf_bytes(&rng.bf_vec(MAX_M * RESID, 1.0));
+    let block_out = up(&bf_bytes(&rng.bf_vec(MAX_M * HIDDEN, 0.8)));
+    let inject = up(&bf_bytes(&rng.bf_vec(HC * RESID, 0.05)));
+    let norm_w_2k = up(&bf_bytes(&rng.bf_vec(HIDDEN, 0.1)));
+    let norm_w_8k = up(&bf_bytes(&rng.bf_vec(RESID, 0.1)));
+
+    // Negative checks: invalid w_len must fail cleanly.
+    let dummy = zeros(RESID * BF16_BYTES);
+    for bad_wlen in [0usize, 2047, 3000, 16384] {
+        assert!(
+            g.k.hc_combine_rmsnorm(
+                &g.s,
+                p(&dummy),
+                p(&dummy),
+                p(&block_out),
+                p(&inject),
+                p(&norm_w_2k),
+                bad_wlen,
+                p(&dummy),
+                1,
+                EPS,
+            )
+            .is_err(),
+            "expected invalid w_len={bad_wlen} to fail"
+        );
+    }
+
+    for (w_len, norm_w) in [(HIDDEN, &norm_w_2k), (RESID, &norm_w_8k)] {
+        for &m in &[1usize, 3, 8, 17, 64, 512, 1024] {
+            let x_bytes = m * RESID * BF16_BYTES;
+            // Reference sequential: hc_combine(x_seq, normed_seq) -> rmsnorm_1pw_grouped(x_seq -> normed_seq_out)
+            let x_seq = up(&x_init[..x_bytes]);
+            let normed_seq_in = up(&normed_init[..x_bytes]);
+            let normed_seq_out = zeros(x_bytes);
+            g.k.hc_combine(
+                &g.s,
+                p(&x_seq),
+                p(&normed_seq_in),
+                p(&block_out),
+                p(&inject),
+                m,
+            )
+            .unwrap();
+            g.k.rmsnorm_1pw_grouped(
+                &g.s,
+                p(&x_seq),
+                RESID,
+                p(norm_w),
+                w_len,
+                p(&normed_seq_out),
+                RESID,
+                m,
+                RESID,
+                HIDDEN,
+                EPS,
+            )
+            .unwrap();
+            let want_x = g.dl(p(&x_seq), x_bytes);
+            let want_n = g.dl(p(&normed_seq_out), x_bytes);
+
+            // 1. Out-of-place fused
+            let x_oop = up(&x_init[..x_bytes]);
+            let n_oop_in = up(&normed_init[..x_bytes]);
+            let n_oop_out = zeros(x_bytes);
+            g.k.hc_combine_rmsnorm(
+                &g.s,
+                p(&x_oop),
+                p(&n_oop_in),
+                p(&block_out),
+                p(&inject),
+                p(norm_w),
+                w_len,
+                p(&n_oop_out),
+                m,
+                EPS,
+            )
+            .unwrap();
+            assert_eq!(g.dl(p(&x_oop), x_bytes), want_x, "oop x differs m={m} w_len={w_len}");
+            assert_eq!(
+                g.dl(p(&n_oop_out), x_bytes),
+                want_n,
+                "oop normed differs m={m} w_len={w_len}"
+            );
+
+            // 2. In-place fused (`normed_out == normed_in`)
+            let x_inp = up(&x_init[..x_bytes]);
+            let n_inp = up(&normed_init[..x_bytes]);
+            g.k.hc_combine_rmsnorm(
+                &g.s,
+                p(&x_inp),
+                p(&n_inp),
+                p(&block_out),
+                p(&inject),
+                p(norm_w),
+                w_len,
+                p(&n_inp),
+                m,
+                EPS,
+            )
+            .unwrap();
+            assert_eq!(g.dl(p(&x_inp), x_bytes), want_x, "inplace x differs m={m} w_len={w_len}");
+            assert_eq!(
+                g.dl(p(&n_inp), x_bytes),
+                want_n,
+                "inplace normed differs m={m} w_len={w_len}"
+            );
+        }
+    }
+
+    for &(m, iters) in &[(1usize, 120usize), (3, 120), (8, 120), (512, 40), (1024, 30)] {
+        let x_buf = up(&x_init[..m * RESID * BF16_BYTES]);
+        let n_buf = up(&normed_init[..m * RESID * BF16_BYTES]);
+        let seq_us = time_us(&g, iters, || {
+            g.k.hc_combine(&g.s, p(&x_buf), p(&n_buf), p(&block_out), p(&inject), m)
+                .unwrap();
+            g.k.rmsnorm_1pw_grouped(
+                &g.s,
+                p(&x_buf),
+                RESID,
+                p(&norm_w_2k),
+                HIDDEN,
+                p(&n_buf),
+                RESID,
+                m,
+                RESID,
+                HIDDEN,
+                EPS,
+            )
+            .unwrap();
+        });
+        let fused_us = time_us(&g, iters, || {
+            g.k.hc_combine_rmsnorm(
+                &g.s,
+                p(&x_buf),
+                p(&n_buf),
+                p(&block_out),
+                p(&inject),
+                p(&norm_w_2k),
+                HIDDEN,
+                p(&n_buf),
+                m,
+                EPS,
+            )
+            .unwrap();
+        });
+        println!(
+            "Stage 3 hc_combine+rmsnorm M={m:4}: seq {seq_us:7.2} us -> fused {fused_us:7.2} us ({:.2}x)",
+            seq_us / fused_us
+        );
+    }
+}
+
+#[test]
 fn qwen4_w13_wide_prefill_tiles_1024_2048_match_512_and_small_batches_bitexact() {
     let Some(g) = gpu() else { return };
     const INTER: usize = 512;

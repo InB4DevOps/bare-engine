@@ -236,7 +236,8 @@ extern "C" __global__ void qwen4_gemv_bf16(const bf16* __restrict__ x, long long
 
 // =======================================================================================
 // 4.3 Hyper-connection mix, part 1: t = bf16(silu(bf16(bf16(normed . down^T) / hc))).
-// normed [M, K = 8192], down [N = 256, K]. grid (N / 8, ceil(M / 8)), block 256.
+// normed [M, K = 8192], down [N = 256, K].
+// Reference / generic fallback: grid (N / 8, ceil(M / 8)), block 256.
 // =======================================================================================
 extern "C" __global__ void qwen4_hc_down_silu_bf16(const bf16* __restrict__ normed, const bf16* __restrict__ down,
                                                    bf16* __restrict__ t, int M, int N, int K, float inv_hc) {
@@ -254,9 +255,127 @@ extern "C" __global__ void qwen4_hc_down_silu_bf16(const bf16* __restrict__ norm
     }
 }
 
+// Decode / verify fast path (M <= 8, N % 2 == 0, K % 256 == 0): 2 warps per CTA
+// (grid (ceil(N / 2), 1), block 64) eliminates the 32-CTA tail-wave stall on 20-SM GB10,
+// pipelines 4x 128-bit weight loads per warp, and evaluates SiLU in parallel across lanes
+// while preserving the exact per-lane k0 FMA and xor-butterfly reduction order.
+extern "C" __global__ void qwen4_hc_down_silu_decode_bf16(
+    const bf16* __restrict__ normed, const bf16* __restrict__ down,
+    bf16* __restrict__ t, int M, int N, int K, float inv_hc) {
+    const int n = blockIdx.x * 2 + (threadIdx.x >> 5);
+    if (n >= N || M <= 0) return;
+    const int nr = min(8, M);
+    const int lane = threadIdx.x & 31;
+    const bf16* wn = down + (long long)n * K;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 4
+    for (int k0 = lane * 8; k0 < K; k0 += 256) {
+        float wf[8];
+        load8(wn + k0, wf);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < nr) {
+                float xf[8];
+                load8(normed + (long long)r * K + k0, xf);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[r] = fmaf(wf[i], xf[i], acc[r]);
+            }
+        }
+    }
+    float my_acc = 0.0f;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float s = warp_sum(acc[r]);
+        if (lane == r) my_acc = s;
+    }
+    if (lane < nr) {
+        float d = rbf(rbf(my_acc) * inv_hc);
+        t[(long long)lane * N + n] = f2bf(silu_f(d));
+    }
+}
+
+// Prefill register-blocked fast path (N = 256, K = 8192, any M > 8):
+// Barrier-free warp-dot tiling: each warp in a 4-warp CTA (block 128) computes
+// 4 output columns x 8 rows (`acc[4][8]` = 32 accumulators, zero shared memory,
+// zero `__syncthreads()` stalls, zero spills), raising FMA-to-load density 3x and
+// cutting per-warp activation loads 4x while keeping exact per-lane k0 FMA order.
+// grid (256 / 16, ceil(M / 8)), block 128.
+extern "C" __global__ void qwen4_hc_down_silu_prefill_bf16(
+    const bf16* __restrict__ normed, const bf16* __restrict__ down,
+    bf16* __restrict__ t, int M, float inv_hc) {
+    constexpr int N = 256, K = 8192;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n0 = blockIdx.x * 16 + warp * 4;
+    const int r0 = blockIdx.y * 8;
+    if (n0 >= N || r0 >= M) return;
+    const int nr = min(8, M - r0);
+
+    float acc[4][8];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) acc[c][r] = 0.0f;
+    }
+
+    if (nr == 8) {
+#pragma unroll 2
+        for (int k0 = lane * 8; k0 < K; k0 += 256) {
+            float wf[4][8];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                load8(down + (long long)(n0 + c) * K + k0, wf[c]);
+            }
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                float xf[8];
+                load8(normed + (long long)(r0 + r) * K + k0, xf);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[c][r] = fmaf(wf[c][i], xf[i], acc[c][r]);
+                }
+            }
+        }
+    } else {
+        for (int k0 = lane * 8; k0 < K; k0 += 256) {
+            float wf[4][8];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                load8(down + (long long)(n0 + c) * K + k0, wf[c]);
+            }
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (r < nr) {
+                    float xf[8];
+                    load8(normed + (long long)(r0 + r) * K + k0, xf);
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) acc[c][r] = fmaf(wf[c][i], xf[i], acc[c][r]);
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        float my_acc = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            float s = warp_sum(acc[c][r]);
+            if (lane == r) my_acc = s;
+        }
+        if (lane < nr) {
+            float d = rbf(rbf(my_acc) * inv_hc);
+            t[(long long)(r0 + lane) * N + n0 + c] = f2bf(silu_f(d));
+        }
+    }
+}
+
 // Part 2: m = bf16(sigmoid(bf16(t . up^T))) [M, hc * H]; mixed = bf16(mean_s bf16(m * normed)).
-// up [hc * H, L = 256]. One warp per output channel c (all hc streams). grid (H / 8,
-// ceil(M / 8)), block 256.
+// up [hc * H, L = 256]. Generic fallback: grid (H / 8, ceil(M / 8)), block 256.
 extern "C" __global__ void qwen4_hc_up_mix_bf16(const bf16* __restrict__ t, const bf16* __restrict__ up,
                                                 const bf16* __restrict__ normed, bf16* __restrict__ mixed, int M,
                                                 int H, int L, int hc) {
@@ -285,29 +404,103 @@ extern "C" __global__ void qwen4_hc_up_mix_bf16(const bf16* __restrict__ t, cons
     }
 }
 
-// Full prefill tile. Each warp still owns one column and uses the same FP32
-// FMA and reduction order. Reuse its input across the four stream projections,
-// then let the block process the gates and mix in row-major order.
+// Decode / verify fast path (M <= 8, H = 2048, L = 256, HC = 4):
+// Stages `t[0..nr, 256]` once in shared memory per 4-warp CTA (grid (H / 4, 1), block 128),
+// pipelines all 4 stream weight loads simultaneously, and assigns one lane per (row, stream)
+// pair in the epilogue (cutting redundant `expf` calls 32x) while preserving exact stream
+// addition order `(((0.0f + p0) + p1) + p2) + p3`.
+extern "C" __global__ void qwen4_hc_up_mix_decode_bf16(
+    const bf16* __restrict__ t, const bf16* __restrict__ up,
+    const bf16* __restrict__ normed, bf16* __restrict__ mixed, int M) {
+    constexpr int H = 2048, L = 256, HC = 4;
+    __shared__ __align__(16) uint4 ts[8][32];
+
+    if (M <= 0) return;
+    const int nr = min(8, M);
+    for (int idx = threadIdx.x; idx < nr * 32; idx += 128) {
+        ts[idx >> 5][idx & 31] = reinterpret_cast<const uint4*>(t)[idx];
+    }
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int c = blockIdx.x * 4 + warp;
+
+    float wf[HC][8];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        load8(up + (long long)(s * H + c) * L + lane * 8, wf[s]);
+    }
+
+    float my_dot = 0.0f;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r < nr) {
+            float xf[8];
+            load8(reinterpret_cast<const bf16*>(&ts[r][lane]), xf);
+#pragma unroll
+            for (int s = 0; s < HC; ++s) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) dot = fmaf(wf[s][k], xf[k], dot);
+                dot = warp_sum(dot);
+                if (lane == r * HC + s) my_dot = dot;
+            }
+        }
+    }
+
+    const int r_lane = lane >> 2;
+    const int s_lane = lane & 3;
+    float p = 0.0f;
+    if (r_lane < nr) {
+        const float gate = rbf(sigmoid_f(rbf(my_dot)));
+        p = rbf(gate * bf(normed[((long long)r_lane * HC + s_lane) * H + c]));
+    }
+    const float p1 = __shfl_down_sync(0xFFFFFFFFu, p, 1);
+    const float p2 = __shfl_down_sync(0xFFFFFFFFu, p, 2);
+    const float p3 = __shfl_down_sync(0xFFFFFFFFu, p, 3);
+    if (s_lane == 0 && r_lane < nr) {
+        const float sum = (((0.0f + p) + p1) + p2) + p3;
+        mixed[(long long)r_lane * H + c] = f2bf(sum / float(HC));
+    }
+}
+
+// Prefill tiled fast path (H = 2048, L = 256, HC = 4, any M > 8):
+// CTA = 256 threads (8 warps = COLS 8), ROWS = 32 per CTA (~58 regs/thread -> high SM occupancy,
+// 0 spills): stages `t[r0..r0+nr, 256]` once in 16 KiB shared memory (cutting global `t` reads 8x),
+// reuses `weights[4][8]` across 32 rows (cutting global `up` reads 2x vs 16-row stock), and keeps
+// all 256 threads active (`32 x 8 = 256`) in the gate + stream-mix epilogue.
+// grid (H / 8, ceil(M / 32)), block 256.
 extern "C" __global__ void qwen4_hc_up_mix_prefill_bf16(
     const bf16* __restrict__ t, const bf16* __restrict__ up,
-    const bf16* __restrict__ normed, bf16* __restrict__ mixed) {
-    constexpr int H = 2048, L = 256, HC = 4, ROWS = 16, COLS = 8;
+    const bf16* __restrict__ normed, bf16* __restrict__ mixed, int M) {
+    constexpr int H = 2048, L = 256, HC = 4, ROWS = 32, COLS = 8;
+    __shared__ __align__(16) uint4 ts[ROWS][32];
     __shared__ float dots[HC][ROWS][COLS];
+
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int c0 = blockIdx.x * COLS;
     const int c = c0 + warp;
     const int r0 = blockIdx.y * ROWS;
+    if (r0 >= M) return;
+    const int nr = min(ROWS, M - r0);
+
+    for (int r = warp; r < nr; r += 8) {
+        ts[r][lane] = *reinterpret_cast<const uint4*>(t + (long long)(r0 + r) * L + lane * 8);
+    }
 
     float weights[HC][8];
 #pragma unroll
     for (int s = 0; s < HC; ++s) {
-        load8(up + (s * H + c) * L + lane * 8, weights[s]);
+        load8(up + (long long)(s * H + c) * L + lane * 8, weights[s]);
     }
-#pragma unroll 2
-    for (int r = 0; r < ROWS; ++r) {
+    __syncthreads();
+
+#pragma unroll 4
+    for (int r = 0; r < nr; ++r) {
         float input[8];
-        load8(t + (r0 + r) * L + lane * 8, input);
+        load8(reinterpret_cast<const bf16*>(&ts[r][lane]), input);
 #pragma unroll
         for (int s = 0; s < HC; ++s) {
             float dot = 0.0f;
@@ -321,13 +514,14 @@ extern "C" __global__ void qwen4_hc_up_mix_prefill_bf16(
     }
     __syncthreads();
 
-    if (threadIdx.x < ROWS * COLS) {
-        const int col = threadIdx.x % COLS;
-        const int row = r0 + threadIdx.x / COLS;
+    const int er = threadIdx.x >> 3;
+    const int col = threadIdx.x & 7;
+    if (er < nr) {
+        const long long row = r0 + er;
         float sum = 0.0f;
 #pragma unroll
         for (int s = 0; s < HC; ++s) {
-            const float gate = rbf(sigmoid_f(rbf(dots[s][row - r0][col])));
+            const float gate = rbf(sigmoid_f(rbf(dots[s][er][col])));
             sum += rbf(gate * bf(normed[(row * HC + s) * H + c0 + col]));
         }
         mixed[row * H + c0 + col] = f2bf(sum / float(HC));
@@ -370,6 +564,73 @@ extern "C" __global__ void qwen4_hc_combine_bf16(bf16* __restrict__ x, const bf1
         const float ov = bf(o[c]);
 #pragma unroll
         for (int s = 0; s < 4; ++s) xr[s * H + c] = f2bf(bf(xr[s * H + c]) + rbf(ov * inj[s]));
+    }
+}
+
+// Fused Hyper-Connection combine + next sub-layer grouped (1 + w) RMSNorm (H = 2048, hc = 4):
+// Updates `x` in place and holds the rounded BF16 values in 32 registers across one 4-stream
+// block reduction to emit `normed_out` directly (safe when `normed_out == normed_in`),
+// eliminating 79 of 81 global `x` re-reads and 79 kernel launches per forward pass while
+// matching `qwen4_hc_combine_bf16` + `qwen4_rmsnorm_1pw_grouped_bf16` bit-for-bit.
+// grid M, block 256.
+extern "C" __global__ void qwen4_hc_combine_rmsnorm_bf16(
+    bf16* __restrict__ x, const bf16* __restrict__ normed_in,
+    const bf16* __restrict__ block_out, const bf16* __restrict__ inject,
+    const bf16* __restrict__ norm_w, int w_len, bf16* __restrict__ normed_out,
+    int M, float inv_hc, float eps) {
+    constexpr int H = 2048, W = 4 * H;
+    __shared__ float red[32 * 4];
+    const int r = blockIdx.x;
+    if (r >= M) return;
+    const bf16* nr = normed_in + (long long)r * W;
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k0 = threadIdx.x * 8; k0 < W; k0 += 256 * 8) {
+        float nf[8];
+        load8(nr + k0, nf);
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            float wf[8];
+            load8(inject + (long long)s * W + k0, wf);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) d[s] = fmaf(nf[i], wf[i], d[s]);
+        }
+    }
+    block_sum_n<4>(d, red);
+    float inj[4];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) inj[s] = rbf(2.0f * rbf(sigmoid_f(rbf(rbf(d[s]) * inv_hc))));
+
+    bf16* xr = x + (long long)r * W;
+    const bf16* o = block_out + (long long)r * H;
+    float xv[4][8];
+    float ss[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int c = threadIdx.x + j * 256;
+        const float ov = bf(o[c]);
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const bf16 xb = f2bf(bf(xr[s * H + c]) + rbf(ov * inj[s]));
+            xr[s * H + c] = xb;
+            const float v = bf(xb);
+            xv[s][j] = v;
+            ss[s] = fmaf(v, v, ss[s]);
+        }
+    }
+    block_sum_n<4>(ss, red);
+    float inv[4];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) inv[s] = rsqrtf(ss[s] / float(H) + eps);
+
+    bf16* yn = normed_out + (long long)r * W;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int c = threadIdx.x + j * 256;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int wc = (s * H + c) % w_len;
+            yn[s * H + c] = f2bf((xv[s][j] * inv[s]) * (1.0f + bf(norm_w[wc])));
+        }
     }
 }
 

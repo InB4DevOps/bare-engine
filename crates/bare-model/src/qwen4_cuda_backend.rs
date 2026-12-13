@@ -1611,8 +1611,13 @@ impl Net {
             HIDDEN,
             self.d.eps,
         )?;
-        k.hc_mix(
-            s,
+        self.mix_normed(hc, m)
+    }
+
+    fn mix_normed(&self, hc: &Qwen4HcWeights, m: usize) -> Result<(), CudaError> {
+        let sc = &self.s;
+        self.k.hc_mix(
+            &self.stream,
             sc.normed,
             p(&hc.mix_down_bf16),
             p(&hc.mix_up_bf16),
@@ -1628,19 +1633,49 @@ impl Net {
             .hc_combine(&self.stream, self.s.x, self.s.normed, out, inject, m)
     }
 
+    fn combine_and_norm(
+        &self,
+        hc: &Qwen4HcWeights,
+        out: u64,
+        next_hc: &Qwen4HcWeights,
+        m: usize,
+    ) -> Result<(), CudaError> {
+        let inject = hc.block_inject_bf16.as_ref().map_or(0, p);
+        let wl = next_hc.hc_norm_bf16.len_bytes() / 2;
+        self.k.hc_combine_rmsnorm(
+            &self.stream,
+            self.s.x,
+            self.s.normed,
+            out,
+            inject,
+            p(&next_hc.hc_norm_bf16),
+            wl,
+            self.s.normed,
+            m,
+            self.d.eps,
+        )
+    }
+
     /// One forward launch of `st.m` rows.
     fn forward(&self, st: &Step) -> Result<(), CudaError> {
         let (k, s, sc) = (&self.k, &self.stream, &self.s);
         let ids = p(&self.io.tokens) + (st.row0 * 4) as u64;
         k.embed_repeat4(s, ids, p(&self.w.embed_tokens_bf16), sc.x, st.m, HIDDEN)?;
         let n_layers = self.w.layers.len();
+        let mut normed_ready = false;
         for l in 0..n_layers {
             let lw = &self.w.layers[l];
             let rt = &self.layers[l];
             if let (Some(pw), Some(pr)) = (&lw.ple, &rt.ple) {
+                debug_assert!(!normed_ready);
                 self.ple(l, pw, pr, st, ids)?;
+                normed_ready = false;
             }
-            self.mix(&lw.attn_hc, st.m)?;
+            if normed_ready {
+                self.mix_normed(&lw.attn_hc, st.m)?;
+            } else {
+                self.mix(&lw.attn_hc, st.m)?;
+            }
             match self.taps.mode {
                 Qwen4TapMode::AttnHcMixInput => self.tap(st, l, sc.mixed, HIDDEN, false)?,
                 Qwen4TapMode::AttnHcMixNext if l > 0 => {
@@ -1656,17 +1691,35 @@ impl Net {
                     self.qsa(l, &lw.stage, rt.qsa.as_ref().expect("QSA state"), st)?
                 }
             }
-            self.combine(&lw.attn_hc, sc.block_out, st.m)?;
-            self.mix(&lw.mlp_hc, st.m)?;
+            self.combine_and_norm(&lw.attn_hc, sc.block_out, &lw.mlp_hc, st.m)?;
+            self.mix_normed(&lw.mlp_hc, st.m)?;
             self.moe(l, &lw.moe, st.m)?;
-            self.combine(&lw.mlp_hc, sc.moe_out, st.m)?;
+            let next_norm_hc = if l + 1 < n_layers {
+                self.w.layers[l + 1]
+                    .ple
+                    .is_none()
+                    .then_some(&self.w.layers[l + 1].attn_hc)
+            } else {
+                Some(&self.w.final_hc)
+            };
+            if let Some(nhc) = next_norm_hc {
+                self.combine_and_norm(&lw.mlp_hc, sc.moe_out, nhc, st.m)?;
+                normed_ready = true;
+            } else {
+                self.combine(&lw.mlp_hc, sc.moe_out, st.m)?;
+                normed_ready = false;
+            }
             match self.taps.mode {
                 Qwen4TapMode::Stream0 => self.tap(st, l, sc.x, RESID, false)?,
                 Qwen4TapMode::StreamMean => self.tap(st, l, sc.x, RESID, true)?,
                 _ => {}
             }
         }
-        self.mix(&self.w.final_hc, st.m)?;
+        if normed_ready {
+            self.mix_normed(&self.w.final_hc, st.m)?;
+        } else {
+            self.mix(&self.w.final_hc, st.m)?;
+        }
         if self.taps.mode == Qwen4TapMode::AttnHcMixNext {
             self.tap(st, n_layers - 1, sc.mixed, HIDDEN, false)?;
         }
