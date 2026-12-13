@@ -2627,6 +2627,7 @@ impl InferenceBackend for BareBackend {
                     mean_k: (generated.steps > 0)
                         .then(|| generated.drafted as f64 / generated.steps as f64),
                     prefix_cache_hit: Some(reuse > 0),
+                    reasoning_tokens: None,
                 })
             } else {
                 (|| {
@@ -2793,6 +2794,7 @@ impl InferenceBackend for BareBackend {
             accept_rate_pct,
             mean_k,
             prefix_cache_hit: Some(reuse > 0),
+            reasoning_tokens: None,
         })
     }
 }

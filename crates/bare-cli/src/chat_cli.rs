@@ -390,7 +390,23 @@ impl Default for Display {
 struct LastThought {
     text: String,
     secs: f64,
-    tokens: usize,
+    tokens: ThoughtTokens,
+}
+
+/// A thinking-block token count: exact from the backend's tokenizer, or a
+/// character-based estimate for servers that do not report one. Estimates
+/// render with a leading `~` so they are never mistaken for exact counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThoughtTokens {
+    count: usize,
+    exact: bool,
+}
+
+impl std::fmt::Display for ThoughtTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let approx = if self.exact { "" } else { "~" };
+        write!(f, "{approx}{} tok", self.count)
+    }
 }
 
 fn short_model_name(raw: &str) -> String {
@@ -601,7 +617,7 @@ fn render_thought_block(
 ) -> io::Result<()> {
     let cleaned = display_text(&thought.text);
     let head = format!(
-        "┌─ thinking · {:.1}s · {} tok",
+        "┌─ thinking · {:.1}s · {}",
         thought.secs, thought.tokens
     );
     writeln!(out, " {}", paint(&head, MUTED, color))?;
@@ -619,12 +635,12 @@ fn render_thought_block(
 fn render_collapsed_thought(
     out: &mut impl Write,
     secs: f64,
-    tokens: usize,
+    tokens: ThoughtTokens,
     color: bool,
 ) -> io::Result<()> {
     let arrow = paint("▸", BLUE, color);
     let body = paint(
-        &format!("thought for {secs:.1}s · {tokens} tok  (/think to expand)"),
+        &format!("thought for {secs:.1}s · {tokens}  (/think to expand)"),
         MUTED,
         color,
     );
@@ -872,7 +888,7 @@ fn read_prompt(
 #[derive(Clone, Copy)]
 enum SpinPhase {
     Prefilling,
-    Thinking { started: Instant, tokens: usize },
+    Thinking { started: Instant, tokens: ThoughtTokens },
     Stopped,
 }
 
@@ -931,7 +947,7 @@ impl TurnSpinner {
                             let mut stdout = io::stdout();
                             let _ = write!(
                                 stdout,
-                                "\r\x1b[2K \x1b[{BLUE}m{glyph}\x1b[0m \x1b[{MUTED}mthinking · {secs:.1}s · {tokens} tok\x1b[0m"
+                                "\r\x1b[2K \x1b[{BLUE}m{glyph}\x1b[0m \x1b[{MUTED}mthinking · {secs:.1}s · {tokens}\x1b[0m"
                             );
                             let _ = stdout.flush();
                         }
@@ -945,7 +961,7 @@ impl TurnSpinner {
         Self { shared, worker }
     }
 
-    fn set_thinking(&self, started: Instant, tokens: usize) {
+    fn set_thinking(&self, started: Instant, tokens: ThoughtTokens) {
         let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock().unwrap();
         if !matches!(guard.phase, SpinPhase::Stopped) {
@@ -1182,13 +1198,17 @@ fn repl(
         if let Some(error) = turn.error.take() {
             return Err(error);
         }
+        // The final usage count is authoritative over any live count.
+        if let Some(exact) = result.as_ref().ok().and_then(|stats| stats.reasoning_tokens) {
+            turn.exact_reasoning_tokens = Some(exact);
+        }
         turn.finish(out, start)?;
         match result {
             Ok(stats) => {
                 last_thought = (!turn.reasoning.is_empty()).then(|| LastThought {
                     text: turn.reasoning.clone(),
                     secs: turn.reasoning_secs(start),
-                    tokens: turn.approx_reasoning_tokens(),
+                    tokens: turn.reasoning_tokens(),
                 });
                 let mut assistant = json!({"role":"assistant","content":turn.content});
                 if !turn.reasoning.is_empty() {
@@ -1232,14 +1252,22 @@ fn render_turn_stats(
         }
         _ => None,
     };
-    let decode_speed = match (turn.first_token_ms, turn.last_token_ms) {
-        (Some(first_ms), Some(last_ms))
-            if stats.completion_tokens > 1 && last_ms > first_ms + 2.0 =>
-        {
-            Some((stats.completion_tokens - 1) as f64 / ((last_ms - first_ms) * 1e-3))
-        }
-        _ => stats.decode_tok_s,
-    };
+    // The engine's decode rate is authoritative: the client stopwatch only
+    // brackets visible chunks, so it misses stripped `<think>`/`</think>` tags
+    // and the final EOS step that `completion_tokens` still counts, which
+    // inflates tok/s on short replies. Use the stopwatch only for servers
+    // that do not report `usage.decode_tok_s`.
+    let decode_speed = stats
+        .decode_tok_s
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| match (turn.first_token_ms, turn.last_token_ms) {
+            (Some(first_ms), Some(last_ms))
+                if stats.completion_tokens > 1 && last_ms > first_ms + 2.0 =>
+            {
+                Some((stats.completion_tokens - 1) as f64 / ((last_ms - first_ms) * 1e-3))
+            }
+            _ => None,
+        });
     let e2e_speed = stats.completion_tokens as f64 / elapsed_secs.max(f64::EPSILON);
     let primary_speed = match decode_speed {
         Some(dec) if stats.completion_tokens > 1 => format!("{dec:.1} tok/s"),
@@ -1275,6 +1303,8 @@ struct TurnOutput {
     content: String,
     reasoning: String,
     reasoning_chunks: usize,
+    /// Exact thinking-block tokens from the backend (live or final usage).
+    exact_reasoning_tokens: Option<usize>,
     reasoning_started: Option<Instant>,
     reasoning_ended_ms: Option<f64>,
     thought_header_printed: bool,
@@ -1296,6 +1326,7 @@ impl TurnOutput {
             content: String::new(),
             reasoning: String::new(),
             reasoning_chunks: 0,
+            exact_reasoning_tokens: None,
             reasoning_started: None,
             reasoning_ended_ms: None,
             thought_header_printed: false,
@@ -1312,6 +1343,14 @@ impl TurnOutput {
     fn approx_reasoning_tokens(&self) -> usize {
         let by_chars = self.reasoning.chars().count().div_ceil(4);
         self.reasoning_chunks.max(by_chars)
+    }
+
+    /// Exact when the backend reported a count, otherwise a marked estimate.
+    fn reasoning_tokens(&self) -> ThoughtTokens {
+        match self.exact_reasoning_tokens {
+            Some(count) => ThoughtTokens { count, exact: true },
+            None => ThoughtTokens { count: self.approx_reasoning_tokens(), exact: false },
+        }
     }
 
     fn reasoning_secs(&self, turn_start: Instant) -> f64 {
@@ -1340,7 +1379,7 @@ impl TurnOutput {
             render_collapsed_thought(
                 out,
                 self.reasoning_secs(start),
-                self.approx_reasoning_tokens(),
+                self.reasoning_tokens(),
                 self.display.color,
             )?;
         }
@@ -1355,6 +1394,16 @@ impl TurnOutput {
         start: Instant,
     ) -> io::Result<()> {
         match event {
+            StreamEvent::ReasoningTokens(count) => {
+                self.exact_reasoning_tokens = Some(count);
+                // The closing `</think>` count can land after the last text.
+                if let Some(started) = self.reasoning_started {
+                    if !self.show_thinking && !self.thought_closed {
+                        spinner.set_thinking(started, self.reasoning_tokens());
+                    }
+                }
+                return Ok(());
+            }
             StreamEvent::Reasoning(chunk) if !chunk.is_empty() => {
                 let now_ms = start.elapsed().as_secs_f64() * 1e3;
                 self.first_token_ms.get_or_insert(now_ms);
@@ -1384,7 +1433,7 @@ impl TurnOutput {
                     }
                     out.flush()?;
                 } else {
-                    spinner.set_thinking(started, self.approx_reasoning_tokens());
+                    spinner.set_thinking(started, self.reasoning_tokens());
                     return Ok(());
                 }
             }
@@ -1431,7 +1480,7 @@ impl TurnOutput {
                 let thought = LastThought {
                     text: self.reasoning.clone(),
                     secs: self.reasoning_secs(start),
-                    tokens: self.approx_reasoning_tokens(),
+                    tokens: self.reasoning_tokens(),
                 };
                 render_thought_block(out, &thought, self.display.color)?;
             }
@@ -1884,6 +1933,12 @@ fn apply_sse_payload(
 ) -> bool {
     let choice = &payload["choices"][0];
     let delta = &choice["delta"];
+    // bare serve's running thinking-token count precedes the text it covers.
+    if let Some(count) = delta["reasoning_tokens"].as_u64() {
+        if !event(StreamEvent::ReasoningTokens(count as usize)) {
+            return false;
+        }
+    }
     if let Some(reasoning) = delta["reasoning_content"].as_str() {
         if !event(StreamEvent::Reasoning(reasoning.to_owned())) {
             return false;
@@ -1918,6 +1973,9 @@ fn apply_sse_payload(
     }
     if let Some(mean_k) = usage["mean_k"].as_f64() {
         stats.mean_k = Some(mean_k);
+    }
+    if let Some(count) = usage["completion_tokens_details"]["reasoning_tokens"].as_u64() {
+        stats.reasoning_tokens = Some(count as usize);
     }
     true
 }
@@ -2110,7 +2168,7 @@ mod tests {
     #[test]
     fn spinner_starts_switches_to_thinking_and_clears_cleanly() {
         let mut spinner = TurnSpinner::start(false, Instant::now());
-        spinner.set_thinking(Instant::now(), 12);
+        spinner.set_thinking(Instant::now(), ThoughtTokens { count: 12, exact: true });
         let mut buf = Vec::new();
         spinner.stop_and_clear(&mut buf).unwrap();
         assert!(buf.is_empty());
@@ -2333,5 +2391,179 @@ mod tests {
         )
         .unwrap());
         assert_eq!(settings.model.as_deref(), Some("base"));
+    }
+
+    fn stats_line(turn: &TurnOutput, stats: &GenerateStats) -> String {
+        let mut out = Vec::new();
+        render_turn_stats(&mut out, turn, stats, Duration::from_millis(900), false).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn turn_stats_prefer_engine_decode_rate_over_visible_chunk_stopwatch() {
+        // A 12-token reply: `</think>`, 10 visible tokens and EOS. Visible
+        // chunks span only 9 decode steps (100ms..280ms at 20ms/step), but
+        // `completion_tokens` counts all 12, so the stopwatch reads
+        // 11 / 0.18s = 61.1 tok/s against the engine's true 50.0 tok/s.
+        let mut turn = TurnOutput::new("Qwen4", false, Display::default());
+        turn.first_token_ms = Some(100.0);
+        turn.last_token_ms = Some(280.0);
+        let mut stats = GenerateStats {
+            completion_tokens: 12,
+            decode_tok_s: Some(50.0),
+            ..Default::default()
+        };
+        let line = stats_line(&turn, &stats);
+        assert!(line.contains("── 50.0 tok/s · 12 tok"), "{line}");
+        assert!(!line.contains("61.1"), "{line}");
+
+        // No (or a meaningless) server rate: fall back to the client stopwatch.
+        for missing in [None, Some(0.0), Some(f64::NAN)] {
+            stats.decode_tok_s = missing;
+            let line = stats_line(&turn, &stats);
+            assert!(line.contains("── 61.1 tok/s · 12 tok"), "{line}");
+        }
+    }
+
+    /// Feeds OpenAI SSE payloads through the same path `bare chat` uses.
+    fn render_sse_turn(payloads: &[Value]) -> (String, TurnOutput, GenerateStats) {
+        let start = Instant::now();
+        let mut spinner = TurnSpinner::start(false, start);
+        let mut turn = TurnOutput::new("Qwen4", false, Display::default());
+        let mut out = Vec::new();
+        let mut stats = GenerateStats::default();
+        for payload in payloads {
+            assert!(apply_sse_payload(payload, &mut stats, &mut |event| {
+                turn.event(event, &mut spinner, &mut out, start).is_ok()
+            }));
+        }
+        if let Some(exact) = stats.reasoning_tokens {
+            turn.exact_reasoning_tokens = Some(exact);
+        }
+        turn.finish(&mut out, start).unwrap();
+        (String::from_utf8(out).unwrap(), turn, stats)
+    }
+
+    #[test]
+    fn collapsed_thought_is_exact_from_bare_serve_and_marked_estimate_otherwise() {
+        // bare serve: the running count arrives with the first content delta, so
+        // the header printed on the reasoning→content transition is already exact.
+        let reasoning = "Weigh both options carefully before answering the user.";
+        let (out, turn, stats) = render_sse_turn(&[
+            json!({"choices":[{"delta":{"reasoning_content":reasoning,"reasoning_tokens":86}}]}),
+            json!({"choices":[{"delta":{"content":"Yes.","reasoning_tokens":87}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{
+                "completion_tokens":90,"completion_tokens_details":{"reasoning_tokens":87}}}),
+        ]);
+        assert!(out.contains("· 87 tok  (/think to expand)"), "{out}");
+        assert!(!out.contains('~'), "{out}");
+        assert_eq!(stats.reasoning_tokens, Some(87));
+        assert_eq!(turn.reasoning_tokens(), ThoughtTokens { count: 87, exact: true });
+
+        // A generic OpenAI-compatible server: no counts, so estimate with `~`.
+        let (out, turn, stats) = render_sse_turn(&[
+            json!({"choices":[{"delta":{"reasoning_content":reasoning}}]}),
+            json!({"choices":[{"delta":{"content":"Yes."}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":90}}),
+        ]);
+        let estimate = reasoning.chars().count().div_ceil(4);
+        assert!(out.contains(&format!("· ~{estimate} tok  (/think to expand)")), "{out}");
+        assert_eq!(stats.reasoning_tokens, None);
+        assert_eq!(turn.reasoning_tokens(), ThoughtTokens { count: estimate, exact: false });
+
+        // Usage-only exact counts (no live deltas) still reach `/think`.
+        let (_, turn, _) = render_sse_turn(&[
+            json!({"choices":[{"delta":{"reasoning_content":reasoning}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"length"}],"usage":{
+                "completion_tokens":40,"completion_tokens_details":{"reasoning_tokens":40}}}),
+        ]);
+        assert_eq!(turn.reasoning_tokens(), ThoughtTokens { count: 40, exact: true });
+
+        // effort=off: zero reasoning tokens and no thought line at all.
+        let (out, _, stats) = render_sse_turn(&[
+            json!({"choices":[{"delta":{"content":"Hi."}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{
+                "completion_tokens":3,"completion_tokens_details":{"reasoning_tokens":0}}}),
+        ]);
+        assert_eq!(stats.reasoning_tokens, Some(0));
+        assert!(!out.contains("thought for") && !out.contains("tok"), "{out}");
+    }
+
+    /// Qwen4-like backend with a prefilled `<think>`: counts precede their text
+    /// and the closing `</think>` count arrives after the last reasoning text.
+    struct ExactThinker;
+
+    impl InferenceBackend for ExactThinker {
+        fn model_id(&self) -> &str {
+            "exact-thinker"
+        }
+
+        fn generate_stream(
+            &mut self,
+            _params: &GenerateParams,
+            event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            for count in 1..=86 {
+                event(StreamEvent::ReasoningTokens(count));
+                event(StreamEvent::Reasoning(if count == 1 { "Hmm" } else { "." }.into()));
+            }
+            event(StreamEvent::ReasoningTokens(87));
+            event(StreamEvent::Content("Done.".into()));
+            Ok(GenerateStats {
+                prompt_tokens: 9,
+                completion_tokens: 90,
+                finish_reason: "stop".into(),
+                decode_tok_s: Some(42.0),
+                reasoning_tokens: Some(87),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn assert_exact_thinker_output(output: &str) {
+        assert!(output.contains("thought for ") && output.contains("· 87 tok  (/think to expand)"), "{output}");
+        assert!(output.contains("┌─ thinking · ") && output.contains("s · 87 tok\n"), "{output}");
+        assert!(output.contains("── 42.0 tok/s · 90 tok"), "{output}");
+        assert!(!output.contains("~"), "{output}");
+    }
+
+    #[test]
+    fn exact_reasoning_tokens_and_decode_rate_reach_chat_over_http_and_direct() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            bare_server::serve_connections(
+                listener.incoming().take(2),
+                ExactThinker,
+                bare_server::ServeConfig::default(),
+            )
+            .unwrap();
+        });
+        let client = HttpClient::connect(&url, None, None).unwrap();
+        let mut output = Vec::new();
+        repl(
+            Transport::Http(client),
+            Settings::default(),
+            &mut &b"why?\n/think\n/exit\n"[..],
+            &mut output,
+            Display::default(),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_exact_thinker_output(&String::from_utf8(output).unwrap());
+
+        let mut output = Vec::new();
+        repl(
+            Transport::Direct {
+                backend: Box::new(ExactThinker),
+                max_seq_len: 64,
+            },
+            Settings::default(),
+            &mut &b"why?\n/think\n/exit\n"[..],
+            &mut output,
+            Display::default(),
+        )
+        .unwrap();
+        assert_exact_thinker_output(&String::from_utf8(output).unwrap());
     }
 }

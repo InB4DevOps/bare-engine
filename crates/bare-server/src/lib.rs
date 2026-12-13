@@ -360,6 +360,10 @@ pub enum StreamEvent {
     OutputTokens(usize),
     /// Newly computed prompt tokens; restored prefixes do not count.
     PrefillTokens(usize),
+    /// Cumulative generated tokens inside the reasoning block, sent before the
+    /// reasoning text they decode to whenever the count advances. OpenAI chat
+    /// streams carry it as `delta.reasoning_tokens` on the next delta.
+    ReasoningTokens(usize),
     Reasoning(String),
     Content(String),
     ToolCall {
@@ -387,6 +391,10 @@ pub struct GenerateStats {
     pub mean_k: Option<f64>,
     /// Whether a cached KV prefix was reused, when the backend has a prefix cache.
     pub prefix_cache_hit: Option<bool>,
+    /// Exact generated tokens spent reasoning, when the backend can attribute
+    /// tokens to its thinking block; reported as
+    /// `usage.completion_tokens_details.reasoning_tokens`.
+    pub reasoning_tokens: Option<usize>,
 }
 
 /// Ordered, normalized JSON for template-sensitive backends. The existing
@@ -571,6 +579,13 @@ fn reject_visual_request(body: &[u8], rejection: Option<&str>) -> Result<(), Str
         return Err(rejection.to_owned());
     }
     Ok(())
+}
+
+/// OpenAI's `usage.completion_tokens_details.reasoning_tokens`, when exact.
+fn add_reasoning_tokens(usage: &mut Value, reasoning_tokens: Option<usize>) {
+    if let Some(reasoning) = reasoning_tokens {
+        usage["completion_tokens_details"] = json!({"reasoning_tokens": reasoning});
+    }
 }
 
 pub(crate) fn add_generation_metrics(
@@ -1883,10 +1898,20 @@ fn handle_generation(
         }
         let mut aborted = false;
         let mut has_tools = false;
+        // Live reasoning count, attached to the next chat delta so a client sees
+        // the final count no later than the first content after the thinking block.
+        let mut reasoning_tokens: Option<usize> = None;
         let res = ResponseEvents::new(rx).choice(stream, |stream, ev| {
+            if let StreamEvent::ReasoningTokens(count) = ev {
+                reasoning_tokens = Some(count);
+                return true;
+            }
             let payload = if is_chat {
-                let delta = match ev {
-                    StreamEvent::Start { .. } | StreamEvent::OutputTokens(_) | StreamEvent::PrefillTokens(_) => return true,
+                let mut delta = match ev {
+                    StreamEvent::Start { .. }
+                    | StreamEvent::OutputTokens(_)
+                    | StreamEvent::PrefillTokens(_)
+                    | StreamEvent::ReasoningTokens(_) => return true,
                     StreamEvent::Reasoning(r) => json!({"reasoning_content": r}),
                     StreamEvent::Content(c) => json!({"content": c}),
                     StreamEvent::ToolCall {
@@ -1906,6 +1931,9 @@ fn handle_generation(
                         })
                     }
                 };
+                if let Some(count) = reasoning_tokens.take() {
+                    delta["reasoning_tokens"] = json!(count);
+                }
                 json!({
                     "id": id,
                     "object": "chat.completion.chunk",
@@ -1917,7 +1945,8 @@ fn handle_generation(
                 let txt = match ev {
                     StreamEvent::Content(c) | StreamEvent::Reasoning(c) => c,
                     StreamEvent::ToolCall { .. } | StreamEvent::Start { .. }
-                    | StreamEvent::OutputTokens(_) | StreamEvent::PrefillTokens(_) => String::new(),
+                    | StreamEvent::OutputTokens(_) | StreamEvent::PrefillTokens(_)
+                    | StreamEvent::ReasoningTokens(_) => String::new(),
                 };
                 if txt.is_empty() {
                     return true;
@@ -1968,6 +1997,7 @@ fn handle_generation(
                     "completion_tokens": stats.completion_tokens,
                     "total_tokens": stats.prompt_tokens + stats.completion_tokens
                 });
+                add_reasoning_tokens(&mut usage, stats.reasoning_tokens);
                 add_generation_metrics(&mut usage, &stats, energy.as_ref());
                 let end_payload = json!({
                     "id": id,
@@ -1993,6 +2023,8 @@ fn handle_generation(
         }
         let mut output: Vec<Choice> = (0..choices).map(|_| Choice::default()).collect();
         let (mut prompt, mut completion, mut cached, mut finished) = (0, 0, 0, 0);
+        // Summed over choices; reported only when every choice counted exactly.
+        let mut reasoning = Some(0usize);
         let mut single_stats: Option<GenerateStats> = None;
         let mut single_energy: Option<scheduler::DecodeGpuEnergy> = None;
         while finished < choices {
@@ -2000,7 +2032,10 @@ fn handle_generation(
                 Some(ServerChunk::Event(index, event)) if index < choices => {
                     let choice = &mut output[index];
                     match event {
-                        StreamEvent::Start { .. } | StreamEvent::OutputTokens(_) | StreamEvent::PrefillTokens(_) => {}
+                        StreamEvent::Start { .. }
+                        | StreamEvent::OutputTokens(_)
+                        | StreamEvent::PrefillTokens(_)
+                        | StreamEvent::ReasoningTokens(_) => {}
                         StreamEvent::Reasoning(r) => choice.reasoning.push_str(&r),
                         StreamEvent::Content(c) => choice.text.push_str(&c),
                         StreamEvent::ToolCall { id, name, arguments, .. } => {
@@ -2021,6 +2056,7 @@ fn handle_generation(
                     prompt += stats.prompt_tokens;
                     cached += stats.cached_tokens;
                     completion += stats.completion_tokens;
+                    reasoning = reasoning.zip(stats.reasoning_tokens).map(|(sum, n)| sum + n);
                     if choices == 1 {
                         single_energy = energy;
                         single_stats = Some(stats);
@@ -2060,6 +2096,9 @@ fn handle_generation(
         let mut usage = json!({"prompt_tokens":prompt,
             "prompt_tokens_details":{"cached_tokens":cached},
             "completion_tokens":completion,"total_tokens":prompt+completion});
+        if is_chat {
+            add_reasoning_tokens(&mut usage, reasoning);
+        }
         if let Some(s) = single_stats.as_ref() {
             add_generation_metrics(&mut usage, s, single_energy.as_ref());
         }
@@ -2333,6 +2372,119 @@ mod tests {
         let error = fixture_http_response(chat_body(json!({"type":"json_object"}), true), true);
         assert!(error.contains("grammar exhausted") && error.ends_with("data: [DONE]\n\n"));
         assert!(!error.contains("\"finish_reason\":\"stop\""));
+    }
+
+    /// Mimics Qwen4: counts precede the text they decode to; `</think>` is the
+    /// last counted token and yields no text of its own.
+    enum ReasoningFixture {
+        /// `effort != "off"`: the prompt prefilled `<think>\n`.
+        Prefilled,
+        /// `effort == "off"`: an exact counter that saw no thinking.
+        NoThinking,
+        /// A backend that cannot attribute tokens to reasoning.
+        Unknown,
+    }
+
+    impl InferenceBackend for ReasoningFixture {
+        fn model_id(&self) -> &str {
+            "fixture"
+        }
+
+        fn generate_stream(
+            &mut self,
+            _params: &GenerateParams,
+            on_event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            let reasoning_tokens = match self {
+                Self::Prefilled => {
+                    on_event(StreamEvent::ReasoningTokens(1));
+                    on_event(StreamEvent::Reasoning("let".into()));
+                    on_event(StreamEvent::ReasoningTokens(2));
+                    on_event(StreamEvent::Reasoning(" me think".into()));
+                    on_event(StreamEvent::ReasoningTokens(3));
+                    Some(3)
+                }
+                Self::NoThinking => Some(0),
+                Self::Unknown => {
+                    on_event(StreamEvent::Reasoning("hmm".into()));
+                    None
+                }
+            };
+            on_event(StreamEvent::Content("Hi".into()));
+            on_event(StreamEvent::Content(".".into()));
+            Ok(GenerateStats {
+                prompt_tokens: 7,
+                completion_tokens: reasoning_tokens.unwrap_or(1) + 3,
+                finish_reason: "stop".into(),
+                decode_tok_s: Some(61.5),
+                reasoning_tokens,
+                ..Default::default()
+            })
+        }
+    }
+
+    fn reasoning_http_response(backend: ReasoningFixture, stream: bool) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let body = json!({"messages":[{"role":"user","content":"hi"}],"stream":stream}).to_string();
+        write!(client, "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        serve_connections([Ok(socket)], backend, ServeConfig::default()).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    fn sse_chunks(response: &str) -> Vec<Value> {
+        response
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .take_while(|line| *line != "[DONE]")
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn reasoning_tokens_stream_live_on_deltas_and_in_final_usage() {
+        let chunks = sse_chunks(&reasoning_http_response(ReasoningFixture::Prefilled, true));
+        let deltas: Vec<&Value> = chunks.iter().map(|c| &c["choices"][0]["delta"]).collect();
+        // Standard fields are untouched; the running count rides alongside them.
+        assert_eq!(deltas[0], &json!({"reasoning_content":"let","reasoning_tokens":1}));
+        assert_eq!(deltas[1], &json!({"reasoning_content":" me think","reasoning_tokens":2}));
+        // The closing tag's count arrives with the first content, before usage.
+        assert_eq!(deltas[2], &json!({"content":"Hi","reasoning_tokens":3}));
+        assert_eq!(deltas[3], &json!({"content":"."}));
+        let usage = &chunks.last().unwrap()["usage"];
+        assert_eq!(usage["completion_tokens_details"], json!({"reasoning_tokens":3}));
+        assert_eq!(usage["completion_tokens"], 6);
+        assert_eq!(usage["decode_tok_s"], 61.5);
+
+        let full = reasoning_http_response(ReasoningFixture::Prefilled, false);
+        let full: Value = serde_json::from_str(full.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(full["usage"]["completion_tokens_details"]["reasoning_tokens"], 3);
+        assert_eq!(full["choices"][0]["message"]["reasoning_content"], "let me think");
+    }
+
+    #[test]
+    fn reasoning_tokens_zero_without_thinking_and_absent_when_unknown() {
+        let chunks = sse_chunks(&reasoning_http_response(ReasoningFixture::NoThinking, true));
+        assert!(chunks.iter().all(|c| c["choices"][0]["delta"].get("reasoning_tokens").is_none()));
+        assert_eq!(
+            chunks.last().unwrap()["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            0
+        );
+        let full = reasoning_http_response(ReasoningFixture::NoThinking, false);
+        let full: Value = serde_json::from_str(full.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(full["usage"]["completion_tokens_details"]["reasoning_tokens"], 0);
+
+        for stream in [true, false] {
+            let response = reasoning_http_response(ReasoningFixture::Unknown, stream);
+            assert!(!response.contains("reasoning_tokens"), "{response}");
+            assert!(response.contains("hmm"));
+        }
     }
 
     fn parse_raw(raw: &[u8], max_body: usize) -> Result<(RequestHead, Vec<u8>), HttpError> {

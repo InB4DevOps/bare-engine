@@ -339,6 +339,7 @@ mod tests {
             accept_rate_pct: Some(86.1),
             mean_k: Some(6.91),
             prefix_cache_hit: Some(false),
+            reasoning_tokens: Some(37),
         }));
         m.record(&Ok(GenerateStats {
             prompt_tokens: 40,
