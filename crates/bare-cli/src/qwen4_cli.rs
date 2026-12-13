@@ -11,7 +11,7 @@ use bare_model::qwen4_batch::{
     Qwen4ServeJob, Qwen4ServeRequest, Qwen4ServingBackend, Qwen4ServingEvent, Qwen4ServingStats,
 };
 use bare_model::qwen4_config::{drafter_dir_for, MULTIMODAL_REJECT_MESSAGE};
-use bare_model::qwen4_engine::{ExpertMode, Qwen4Engine, Qwen4TapMode};
+use bare_model::qwen4_engine::{ExpertMode, Qwen4Engine, Qwen4Startup, Qwen4TapMode};
 use bare_model::qwen4_protocol::{ChatOptions, ChatValue, Qwen4ReasoningCounter};
 use bare_model::qwen4_spec::{
     generate_dflash2_sampled_stream, generate_dflash2_stream,
@@ -580,36 +580,38 @@ pub fn load_qwen4_engine(model_dir: &Path, opts: &Qwen4CliOptions) -> Result<Qwe
             ));
         }
     };
-    let tap_layers = match &drafter_dir {
-        Some(dir) => DFlash2Config::from_dir(dir)?.target_layer_ids,
-        None => Vec::new(),
+    let drafter_cfg = drafter_dir.as_deref().map(DFlash2Config::from_dir).transpose()?;
+    let lora = LoraCliConfig::build(&opts.lora_flags, true)?;
+    let has_tokenizer = model_dir.join("tiktoken.model").is_file()
+        || model_dir.join("tokenizer.json").is_file()
+        || model_dir.join("tokenizer-compat/tokenizer.json").is_file();
+    let shortlist = if drafter_dir.is_some() && has_tokenizer && !opts.no_shortlist {
+        Some(DraftShortlist::for_qwen4(model_dir, opts.shortlist_len.min(cfg.vocab_size))?)
+    } else {
+        None
     };
-    let mut engine = Qwen4Engine::load_cuda_on_device(
+    let mut engine = Qwen4Engine::load_cuda_for_runtime(
         model_dir,
         0,
         max_seq_len,
         opts.fp8_dense,
-        ExpertMode::W4A4,
-        tap_layers,
         tap_mode,
         &guard,
+        Qwen4Startup {
+            drafter: drafter_dir.as_deref().zip(drafter_cfg.as_ref()),
+            shortlist: shortlist.as_ref(),
+            lora: &lora.specs,
+            merge: lora.merge,
+        },
     )?;
     engine.set_cuda_graphs(true);
-    let lora = LoraCliConfig::build(&opts.lora_flags, true)?;
     let _ = engine.load_lora_adapters(&lora.specs, lora.merge)?;
     let lora_fp = activate_lora(&mut engine, &lora, lora.default_name(), |_, _| {})?;
     let mut drafter = None;
-    let mut shortlist = None;
     if let Some(dir) = &drafter_dir {
         let mut d = DFlash2Engine::load(dir, &engine, &guard, max_seq_len)?;
-        let has_tokenizer = model_dir.join("tiktoken.model").is_file()
-            || model_dir.join("tokenizer.json").is_file()
-            || model_dir.join("tokenizer-compat/tokenizer.json").is_file();
-        if has_tokenizer && !opts.no_shortlist {
-            let cap = opts.shortlist_len.min(cfg.vocab_size);
-            let sl = DraftShortlist::for_qwen4(model_dir, cap)?;
-            d.attach_shortlist(&engine, &sl)?;
-            shortlist = Some(sl);
+        if let Some(sl) = &shortlist {
+            d.attach_shortlist(&engine, sl)?;
         }
         let max_k = d.cfg.block_size.saturating_sub(1).max(1);
         let accept_ms: Vec<(usize, bool)> = (1..=max_k + 1).map(|m| (m, false)).collect();
@@ -1742,9 +1744,8 @@ impl Qwen4MultiLaneServeBackend {
         true
     }
 
-    /// `Ok(None)` means the caller should use the single-lane backend: synthetic
-    /// byte-tokenizer checkpoints and the Wave 2 interface-only paged loader
-    /// cannot supply real paged CUDA lanes yet.
+    /// `Ok(None)` selects single-lane serving for a single lane or a synthetic
+    /// byte-tokenizer checkpoint. Propagate failures to load requested lanes.
     pub fn load_http_multilane(
         model_dir: &Path,
         model_id: String,
@@ -1774,7 +1775,7 @@ impl Qwen4MultiLaneServeBackend {
         } else {
             Some(DraftShortlist::for_qwen4(model_dir, opts.shortlist_len.min(cfg.vocab_size))?)
         };
-        let lanes = match Qwen4Engine::load_paged_cuda_lanes(
+        let lanes = Qwen4Engine::load_paged_cuda_lanes(
             model_dir,
             0,
             opts.lanes,
@@ -1786,13 +1787,7 @@ impl Qwen4MultiLaneServeBackend {
             &lora.specs,
             lora.merge,
             &guard,
-        ) {
-            Ok(lanes) => lanes,
-            Err(e) => {
-                eprintln!("note: Qwen4 paged multi-lane backend unavailable ({e}); using single-lane backend");
-                return Ok(None);
-            }
-        };
+        )?;
         let tap_layer_ids = match &drafter_dir {
             Some(dir) => DFlash2Config::from_dir(dir)?.target_layer_ids,
             None => Vec::new(),
@@ -2134,6 +2129,41 @@ mod tests {
             }
             Err(error) => panic!("{error}"),
         }
+    }
+
+    #[test]
+    fn multilane_startup_errors_reach_the_caller() {
+        let dir = std::env::temp_dir().join(format!("qwen4-lane-error-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let config = serde_json::json!({
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "model_type": "qwen4_moe_text", "hidden_size": 2048, "vocab_size": 8192,
+                "num_hidden_layers": 1, "layer_types": ["full_attention"],
+                "hc_count": 4, "hc_lowrank": 256, "num_experts": 8, "num_experts_per_tok": 2,
+                "moe_intermediate_size": 512, "num_attention_heads": 16,
+                "num_key_value_heads": 2, "head_dim": 256, "eos_token_id": 1,
+                "max_position_embeddings": 8192
+            },
+            "quantization_config": {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.language_model.layers.0.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
+                }
+            }
+        });
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        std::fs::write(dir.join("tokenizer.json"), "{}").unwrap();
+        let opts = Qwen4CliOptions {
+            lanes: 9,
+            max_seq_len: Some(512),
+            no_shortlist: true,
+            use_spec: false,
+            ..Qwen4CliOptions::new()
+        };
+        let result = Qwen4MultiLaneServeBackend::load_http_multilane(&dir, "test".into(), &opts, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(matches!(result, Err(e) if e.contains("paged lanes")));
     }
 
     #[test]

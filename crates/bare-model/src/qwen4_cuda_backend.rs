@@ -32,7 +32,7 @@ use bare_runtime::mem_guard::MemoryGuard;
 
 use crate::engine::{MAX_PREFILL_B, MAX_VERIFY_B};
 use crate::lora::{
-    AdapterFingerprint, LoraAdapterInfo, LoraAdapterSpec, LoraBank, LoraHookDesc, LoraHookRegistry,
+    AdapterFingerprint, LoraAdapterInfo, LoraAdapterSpec, LoraBank, LoraBankBytes, LoraHookDesc, LoraHookRegistry,
     LoraMergeTarget, LoraMoeHookDesc,
 };
 use crate::qwen4_cache::Qwen4DeviceStateView;
@@ -45,8 +45,8 @@ use crate::qwen4_weights::{
     DenseMatrix, Qwen4HcWeights, Qwen4MoeWeights, Qwen4PleWeights, Qwen4StageWeights, Qwen4Weights,
 };
 
-/// Default prefill rows per internal launch (bounds the activation scratch; GB10 L2 optimum).
-pub const PREFILL_ROWS: usize = 1024;
+/// Upper bound before applying the context and startup memory limits.
+pub const PREFILL_ROWS: usize = MAX_PREFILL_B;
 /// Minimum full prefill tile width used for tight-memory fallback and `< 512` tail preservation.
 pub const MIN_PREFILL_ROWS: usize = 512;
 /// QSA rows per sub-launch inside a prefill (bounds the score / split-K scratch).
@@ -66,7 +66,7 @@ pub fn validate_prefill_rows(rows: usize) -> Result<usize, String> {
     }
 }
 
-/// Reads the internal test-only `BARE_QWEN4_EXP_PREFILL_ROWS` capacity selector (default `1024`).
+/// Reads the optional `BARE_QWEN4_EXP_PREFILL_ROWS` capacity ceiling.
 pub fn configured_prefill_rows_from_env() -> Result<usize, String> {
     match std::env::var("BARE_QWEN4_EXP_PREFILL_ROWS") {
         Ok(raw) if !raw.trim().is_empty() => {
@@ -144,25 +144,69 @@ fn prefill_row_scratch_bytes(d: &Dims, ple_embed_dim: usize) -> Result<usize, St
     Ok(per_row)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prefill_state_and_scratch_bytes(
+fn prefill_pass_rows(remaining: usize, capacity: usize) -> usize {
+    if remaining < MIN_PREFILL_ROWS {
+        remaining
+    } else {
+        1 << remaining.min(capacity).ilog2()
+    }
+}
+
+#[derive(Default)]
+struct Allocation {
+    fixed: usize,
+    per_row: usize,
+}
+
+impl Allocation {
+    fn bytes(&self, rows: usize) -> Result<usize, String> {
+        cadd(self.fixed, cmul(rows, self.per_row)?)
+    }
+}
+
+struct PrefillBudget {
+    available: u64,
+    lanes: usize,
+    resident_per_lane: Allocation,
+    merge_peak: Allocation,
+}
+
+impl PrefillBudget {
+    fn select(&self, requested: usize, max_seq_len: usize) -> Result<usize, String> {
+        let mut rows = prefill_pass_rows(max_seq_len.max(MIN_PREFILL_ROWS), requested);
+        loop {
+            let resident = cmul(self.lanes, self.resident_per_lane.bytes(rows)?)?;
+            let needed = resident.max(self.merge_peak.bytes(rows)?) as u64;
+            if needed <= self.available {
+                return Ok(rows);
+            }
+            if rows == MIN_PREFILL_ROWS {
+                return Err(format!(
+                    "Qwen4 CUDA state budget: minimum {rows}-row prefill for {} lane(s) needs \
+                     {needed} bytes, only {} available after OS reserve",
+                    self.lanes, self.available
+                ));
+            }
+            rows /= 2;
+        }
+    }
+}
+
+/// Per-lane scratch, total state, and the part of state allocated up front
+/// in the shared paged KV pool (including block tables).
+fn fixed_state_and_scratch_bytes(
     d: &Dims,
-    ple_embed_dim: usize,
     total_layers: usize,
     qsa_layers: usize,
     ple_layers: usize,
     max_seq_len: usize,
     splits: usize,
-    external_state: bool,
-    rows: usize,
-) -> Result<usize, String> {
+    page_size: Option<usize>,
+) -> Result<(usize, usize, usize), String> {
     let alloc_pad = |n: usize| n.max(16);
-    let per_row = prefill_row_scratch_bytes(d, ple_embed_dim)?;
-    // Every `r`-proportional buffer has `rows >= 512`, so `rows * elem_bytes >= 1024 >= 16`.
-    let row_scratch = cmul(rows, per_row)?;
     let linear_layers = total_layers.saturating_sub(qsa_layers);
 
-    let mut total = row_scratch;
+    let mut total = 0;
     for fixed in [
         alloc_pad(cmul(cadd(d.experts, 1)?, 4)?),
         alloc_pad(cmul(d.experts, 4)?),
@@ -200,32 +244,26 @@ fn prefill_state_and_scratch_bytes(
         total = cadd(total, fixed)?;
     }
 
-    if !external_state {
-        let qsa_per_layer = cadd(
-            cmul(2, alloc_pad(cmul(max_seq_len, cmul(KV_W, 2)?)?))?,
-            cadd(
-                alloc_pad(cmul(d.max_blocks, cmul(IDX_HEAD_DIM, 2)?)?),
-                alloc_pad(cmul(16, cmul(IDX_HEAD_DIM, 2)?)?),
-            )?,
-        )?;
-        let dn_per_layer = cadd(
-            alloc_pad(cmul(3, cmul(DN_CONV_DIM, 2)?)?),
-            alloc_pad(cmul(DN_V_HEADS, cmul(DN_HEAD_DIM, cmul(DN_HEAD_DIM, 4)?)?)?),
-        )?;
-        let ple_per_layer = cadd(
-            alloc_pad(8),
-            alloc_pad(cmul(PLE_CONV_STATE, cmul(RESID, 2)?)?),
-        )?;
-        for state_term in [
-            cmul(qsa_layers, qsa_per_layer)?,
-            cmul(linear_layers, dn_per_layer)?,
-            cmul(ple_layers, ple_per_layer)?,
-            alloc_pad(cmul(d.vocab, 4)?),
-        ] {
-            total = cadd(total, state_term)?;
-        }
+    let (kv_rows, blocks, table, history) = if let Some(page) = page_size {
+        let pages = max_seq_len.div_ceil(page);
+        (cmul(pages, page)?, max_seq_len.div_ceil(IDX_RATIO), cmul(pages, 4)?, 8)
+    } else {
+        (max_seq_len, d.max_blocks, 0, alloc_pad(8))
+    };
+    let kv = cadd(table, cmul(qsa_layers, cmul(kv_rows, KV_W * 4)?)?)?;
+    let indexer = cmul(cadd(blocks, 16)?, IDX_HEAD_DIM * 2)?;
+    let dn_per_layer = 3 * DN_CONV_DIM * 2 + DN_V_HEADS * DN_HEAD_DIM * DN_HEAD_DIM * 4;
+    let ple_per_layer = history + PLE_CONV_STATE * RESID * 2;
+    let mut state = kv;
+    for term in [
+        cmul(qsa_layers, indexer)?,
+        cmul(linear_layers, dn_per_layer)?,
+        cmul(ple_layers, ple_per_layer)?,
+        alloc_pad(cmul(d.vocab, 4)?),
+    ] {
+        state = cadd(state, term)?;
     }
-    Ok(total)
+    Ok((total, state, if page_size.is_some() { kv } else { 0 }))
 }
 
 fn e(err: CudaError) -> String {
@@ -433,6 +471,7 @@ struct Step {
 }
 
 /// Static per-model numbers.
+#[derive(Clone, Copy)]
 struct Dims {
     vocab: usize,
     topk: usize,
@@ -447,6 +486,25 @@ struct Dims {
     ple_eos: u32,
     n_eos: usize,
     mode: MoeMode,
+}
+
+/// One startup decision for every lane sharing these weights.
+pub(crate) struct PrefillPlan {
+    d: Dims,
+    max_seq_len: usize,
+    external_state: bool,
+    requested: usize,
+    rows: usize,
+    backend_bytes: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct LaneReservations<'a> {
+    pub page_size: Option<usize>,
+    pub tap_bytes: usize,
+    pub draft_bytes: usize,
+    pub lora: &'a [LoraAdapterSpec],
+    pub merge: bool,
 }
 
 /// Device scalars and logits shared by every sequence.
@@ -603,9 +661,7 @@ impl CudaQwen4Backend {
         )
     }
 
-    /// Internal test-only shared-weights constructor with an explicit outer prefill capacity.
-    /// Automatically falls back to `MIN_PREFILL_ROWS` (`512`) if unified-memory headroom is too tight
-    /// for the requested wider scratch buffers.
+    /// Shared-weights constructor with an explicit outer prefill ceiling.
     pub fn from_shared_weights_with_prefill_rows(
         w: Arc<Qwen4Weights>,
         ctx: CudaContext,
@@ -615,28 +671,32 @@ impl CudaQwen4Backend {
         external_state: bool,
         requested_prefill_rows: usize,
     ) -> Result<Self, String> {
+        let plan = Self::plan_prefill(
+            &w, max_seq_len, experts, guard, external_state, requested_prefill_rows,
+            1, LaneReservations::default(),
+        )?;
+        Self::from_plan(w, ctx, guard, &plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_prefill(
+        w: &Qwen4Weights,
+        max_seq_len: usize,
+        experts: ExpertMode,
+        guard: &MemoryGuard,
+        external_state: bool,
+        requested_prefill_rows: usize,
+        lanes: usize,
+        reserve: LaneReservations<'_>,
+    ) -> Result<PrefillPlan, String> {
         let requested_prefill_rows = validate_prefill_rows(requested_prefill_rows)?;
-        ctx.set_current().map_err(e)?;
-        let c = w.config.clone();
+        let c = &w.config;
         if max_seq_len == 0 || max_seq_len > c.max_position_embeddings {
             return Err(format!("Qwen4 max_seq_len {max_seq_len} out of range"));
         }
-        let k = Qwen4Kernels::load().map_err(e)?;
-        let stream = if external_state {
-            CudaStream::new_non_blocking()
-        } else {
-            CudaStream::new()
-        }
-        .map_err(e)?;
-        let ik = InklingKernels::load().map_err(e)?;
-        let fk = if w.fp8_dense {
-            Some(Fp8DenseKernels::load().map_err(e)?)
-        } else {
-            None
-        };
         let budget_blocks = c.indexer_budget / c.indexer_compress_ratio;
-        let max_sel = 4 * budget_blocks + 3;
-        let max_blocks = max_seq_len.div_ceil(IDX_RATIO) + 4;
+        let max_sel = cadd(cmul(4, budget_blocks)?, 3)?;
+        let max_blocks = cadd(max_seq_len.div_ceil(IDX_RATIO), 4)?;
         let d = Dims {
             vocab: c.vocab_size,
             topk: c.num_experts_per_tok,
@@ -656,63 +716,94 @@ impl CudaQwen4Backend {
             },
         };
         let splits = Qwen4Kernels::qsa_splits(max_sel);
-        // Budget the state + exact scratch before allocating it, falling back to 512 if tight.
         let qsa_layers = w
             .layers
             .iter()
             .filter(|l| matches!(l.stage, Qwen4StageWeights::FullQsa { .. }))
             .count();
         let ple_layer_count = w.layers.iter().filter(|l| l.ple.is_some()).count();
-        let (r, fallback_to_512, budgeted_bytes) = if requested_prefill_rows > MIN_PREFILL_ROWS {
-            let req_bytes = prefill_state_and_scratch_bytes(
-                &d,
-                c.ple_embed_dim,
-                w.layers.len(),
-                qsa_layers,
-                ple_layer_count,
-                max_seq_len,
-                splits,
-                external_state,
-                requested_prefill_rows,
-            )?;
-            match guard.check_headroom(req_bytes as u64) {
-                Ok(_) => (requested_prefill_rows, false, req_bytes),
-                Err(bare_runtime::mem_guard::MemoryGuardError::InsufficientHeadroom { .. }) => {
-                    let base_bytes = prefill_state_and_scratch_bytes(
-                        &d,
-                        c.ple_embed_dim,
-                        w.layers.len(),
-                        qsa_layers,
-                        ple_layer_count,
-                        max_seq_len,
-                        splits,
-                        external_state,
-                        MIN_PREFILL_ROWS,
-                    )?;
-                    guard
-                        .check_headroom(base_bytes as u64)
-                        .map_err(|err| format!("Qwen4 CUDA state budget: {err}"))?;
-                    (MIN_PREFILL_ROWS, true, base_bytes)
-                }
-                Err(err) => return Err(format!("Qwen4 CUDA state budget: {err}")),
+        let (scratch, state, pool_per_lane) = fixed_state_and_scratch_bytes(
+            &d, w.layers.len(), qsa_layers, ple_layer_count, max_seq_len, splits, reserve.page_size,
+        )?;
+        let backend_fixed = if external_state { scratch } else { cadd(scratch, state)? };
+        let backend_row = prefill_row_scratch_bytes(&d, c.ple_embed_dim)?;
+        let lora = w.lora_bytes(reserve.lora, reserve.merge, experts)?;
+        let mut fixed_per_lane = backend_fixed;
+        if reserve.page_size.is_some() {
+            fixed_per_lane = cadd(fixed_per_lane, state)?;
+        }
+        for bytes in [reserve.tap_bytes, reserve.draft_bytes, lora.fixed] {
+            fixed_per_lane = cadd(fixed_per_lane, bytes)?;
+        }
+        // Only lane zero merges, before the bank and drafter are allocated.
+        // Paged serving already owns the entire KV pool; standalone owns taps.
+        let merge_peak = if lora.merge_staging > 0 {
+            let live = if reserve.page_size.is_some() {
+                cmul(lanes, pool_per_lane)?
+            } else {
+                reserve.tap_bytes
+            };
+            Allocation {
+                fixed: cadd(cadd(backend_fixed, live)?, lora.merge_staging)?,
+                per_row: backend_row,
             }
         } else {
-            let base_bytes = prefill_state_and_scratch_bytes(
-                &d,
-                c.ple_embed_dim,
-                w.layers.len(),
-                qsa_layers,
-                ple_layer_count,
-                max_seq_len,
-                splits,
-                external_state,
-                MIN_PREFILL_ROWS,
-            )?;
-            guard
-                .check_headroom(base_bytes as u64)
-                .map_err(|err| format!("Qwen4 CUDA state budget: {err}"))?;
-            (MIN_PREFILL_ROWS, false, base_bytes)
+            Allocation::default()
         };
+        // The live ceiling already reflects resident weights; only subtract them from the cap.
+        let mem = guard.compute_budget(0).map_err(|err| err.to_string())?;
+        let budget = PrefillBudget {
+            available: mem.hard_ceiling_bytes.min(
+                mem.effective_total_bytes
+                    .saturating_sub(mem.os_reserve_bytes)
+                    .saturating_sub(w.total_gpu_bytes()),
+            ),
+            lanes,
+            resident_per_lane: Allocation {
+                fixed: fixed_per_lane,
+                per_row: cadd(backend_row, lora.per_row)?,
+            },
+            merge_peak,
+        };
+        let rows = budget.select(requested_prefill_rows, max_seq_len)?;
+        Ok(PrefillPlan {
+            d, max_seq_len, external_state, requested: requested_prefill_rows, rows,
+            backend_bytes: cadd(backend_fixed, cmul(rows, backend_row)?)?,
+        })
+    }
+
+    pub(crate) fn from_plan(
+        w: Arc<Qwen4Weights>,
+        ctx: CudaContext,
+        guard: &MemoryGuard,
+        plan: &PrefillPlan,
+    ) -> Result<Self, String> {
+        let PrefillPlan {
+            d, max_seq_len, external_state, requested: requested_prefill_rows,
+            rows: r, backend_bytes: budgeted_bytes,
+        } = *plan;
+        ctx.set_current().map_err(e)?;
+        let c = w.config.clone();
+        let k = Qwen4Kernels::load().map_err(e)?;
+        let stream = if external_state {
+            CudaStream::new_non_blocking()
+        } else {
+            CudaStream::new()
+        }
+        .map_err(e)?;
+        let ik = InklingKernels::load().map_err(e)?;
+        let fk = if w.fp8_dense {
+            Some(Fp8DenseKernels::load().map_err(e)?)
+        } else {
+            None
+        };
+        let (max_sel, max_blocks) = (d.max_sel, d.max_blocks);
+        let splits = Qwen4Kernels::qsa_splits(max_sel);
+        // If another process consumed memory since planning, fail rather than
+        // silently assigning a narrower width to a later lane.
+        guard.check_headroom(budgeted_bytes as u64)
+            .map_err(|err| format!("Qwen4 CUDA state budget: {err}"))?;
+        let fallback_to_512 = r == MIN_PREFILL_ROWS && requested_prefill_rows > r;
         let mut keep = Vec::new();
         let mut a = Alloc {
             stream: &stream,
@@ -910,7 +1001,7 @@ impl CudaQwen4Backend {
             return Err("LoRA adapters are already loaded on this Qwen4 engine".into());
         }
         self.ctx.set_current().map_err(e)?;
-        let (reg, hooks, moe_ids) = self.net.lora_registry();
+        let (reg, hooks, moe_ids) = self.net.w.lora_registry();
         let bank = LoraBank::load_premerged(&reg, specs, &self.net.stream)?;
         let infos = bank.infos().to_vec();
         self.net.hooks = hooks;
@@ -1103,13 +1194,7 @@ impl CudaQwen4Backend {
             let rem = n - r0;
             // Preserve exact partial-tail width (`rem < 512`) so GEMV (`m <= 8`) vs MMA (`m > 8`)
             // and `w13_stream` vs `w13_w4a4` dispatch identically to `MIN_PREFILL_ROWS = 512`.
-            let m = if self.prefill_rows > MIN_PREFILL_ROWS && rem >= self.prefill_rows {
-                self.prefill_rows
-            } else if rem >= MIN_PREFILL_ROWS {
-                MIN_PREFILL_ROWS
-            } else {
-                rem
-            };
+            let m = prefill_pass_rows(rem, self.prefill_rows);
             if m > MIN_PREFILL_ROWS {
                 self.pass_stats.passes_wide += 1;
             } else if m == MIN_PREFILL_ROWS {
@@ -1141,7 +1226,7 @@ impl CudaQwen4Backend {
                 "[qwen4-exp-prefill] n={n} requested_rows={} active_rows={} fallback={} passes={:?}",
                 self.pass_stats.requested_prefill_rows,
                 self.pass_stats.active_prefill_rows,
-                self.pass_stats.fallback_to_512,
+                self.pass_stats.active_prefill_rows < self.pass_stats.requested_prefill_rows,
                 self.pass_stats.last_passes
             );
         }
@@ -1250,7 +1335,31 @@ fn hook(
     }
 }
 
-impl Net {
+impl Qwen4Weights {
+    fn lora_bytes(
+        &self,
+        specs: &[LoraAdapterSpec],
+        merge: bool,
+        mode: ExpertMode,
+    ) -> Result<LoraBankBytes, String> {
+        if specs.is_empty() {
+            return Ok(LoraBankBytes::default());
+        }
+        let (reg, _, _) = self.lora_registry();
+        let mut bank = reg.bank_bytes(specs, merge)?;
+        if bank.linear {
+            let delta = cmul(MAX_VERIFY_B * 4, self.config.shared_expert_intermediate_size)?;
+            bank.fixed = cadd(bank.fixed, delta)?;
+        }
+        if bank.moe {
+            // BF16 gate/up deltas, plus the W4A4 down-projection input.
+            let bytes = if matches!(mode, ExpertMode::W4A4) { 6 } else { 4 };
+            let elems = cmul(self.config.num_experts_per_tok, self.config.moe_intermediate_size)?;
+            bank.per_row = cadd(bank.per_row, cmul(elems, bytes)?)?;
+        }
+        Ok(bank)
+    }
+
     /// Every adaptable linear of the checkpoint (canonical PEFT keys) and its hook ids.
     #[allow(clippy::type_complexity)]
     fn lora_registry(
@@ -1261,8 +1370,8 @@ impl Net {
         Vec<[usize; 3]>,
     ) {
         let mut reg = LoraHookRegistry::new();
-        let mut ids = Vec::with_capacity(self.w.layers.len() + 1);
-        let mut moe_ids = Vec::with_capacity(self.w.layers.len());
+        let mut ids = Vec::with_capacity(self.layers.len() + 1);
+        let mut moe_ids = Vec::with_capacity(self.layers.len());
         let hc = |reg: &mut LoraHookRegistry, pre: &str, w: &Qwen4HcWeights| {
             let low = w.mix_down_bf16.len_bytes() / 2 / RESID;
             reg.add(hook(
@@ -1284,8 +1393,8 @@ impl Net {
                 bf16_target(&w.mix_up_bf16, RESID),
             ));
         };
-        let (e_n, si) = (self.d.experts, self.d.sh_inter);
-        for (l, lw) in self.w.layers.iter().enumerate() {
+        let (e_n, si) = (self.config.num_experts, self.config.shared_expert_intermediate_size);
+        for (l, lw) in self.layers.iter().enumerate() {
             let mut m: HashMap<&'static str, usize> = HashMap::new();
             let pre = format!("layers.{l}");
             hc(
@@ -1498,7 +1607,7 @@ impl Net {
             ));
             m.insert("sh_sg", sg);
             // routed experts: gate | up into delta_gu [pairs, 2 I], down into y [pairs, H]
-            let it = self.d.inter;
+            let it = self.config.moe_intermediate_size;
             let mut ex = [0usize; 3];
             for (i, (key, kin, out, off, ld)) in [
                 ("gate_proj", HIDDEN, it, 0, 2 * it),
@@ -1511,7 +1620,7 @@ impl Net {
                 ex[i] = reg.add_moe(LoraMoeHookDesc {
                     key: format!("{mlp}.experts.{key}"),
                     n_experts: e_n,
-                    topk: self.d.topk,
+                    topk: self.config.num_experts_per_tok,
                     in_features: kin,
                     out_rows: out,
                     row_offset: off,
@@ -1522,8 +1631,8 @@ impl Net {
             ids.push(m);
         }
         let mut g: HashMap<&'static str, usize> = HashMap::new();
-        hc(&mut reg, "hyper_connection_mixer", &self.w.final_hc);
-        let v = self.d.vocab;
+        hc(&mut reg, "hyper_connection_mixer", &self.final_hc);
+        let v = self.config.vocab_size;
         let lm = reg.add(hook(
             "lm_head".into(),
             HIDDEN,
@@ -1531,13 +1640,15 @@ impl Net {
             0,
             v,
             true,
-            dense_target(&self.w.lm_head),
+            dense_target(&self.lm_head),
         ));
         g.insert("lm_head", lm);
         ids.push(g);
         (reg, ids, moe_ids)
     }
+}
 
+impl Net {
     /// Whether routed-expert hook `which` (0 gate, 1 up, 2 down) of layer `l` is adapted.
     fn moe_lora_hooked(&self, l: usize, which: usize) -> bool {
         match (&self.lora, self.moe_ids.get(l)) {
@@ -2746,7 +2857,7 @@ impl Qwen4Backend for CudaQwen4Backend {
         }
         self.ctx.set_current().map_err(e)?;
         self.net.stream.synchronize().map_err(e)?;
-        let (reg, hooks, moe_ids) = self.net.lora_registry();
+        let (reg, hooks, moe_ids) = self.net.w.lora_registry();
         let bank = LoraBank::load(&reg, specs, merge_static, &self.net.stream, self.prefill_rows)?;
         if bank.any_moe_hooked() {
             let pairs = self
@@ -2814,6 +2925,53 @@ impl Qwen4Backend for CudaQwen4Backend {
 
     fn sync(&self) -> Result<(), String> {
         self.net.stream.synchronize().map_err(e)
+    }
+}
+
+#[cfg(test)]
+mod prefill_budget_tests {
+    use super::*;
+
+    #[test]
+    fn four_lanes_fit_exactly_or_step_down() {
+        let mut budget = PrefillBudget {
+            available: 0,
+            lanes: 4,
+            resident_per_lane: Allocation { fixed: 100, per_row: 2 },
+            merge_peak: Allocation::default(),
+        };
+        for (limit, width, lower) in [
+            (33168, 4096, 2048),
+            (16784, 2048, 1024),
+            (8592, 1024, 512),
+            (4496, 512, 0),
+        ] {
+            budget.available = limit;
+            assert_eq!(budget.select(4096, 8192).unwrap(), width);
+            budget.available -= 1;
+            if lower == 0 {
+                assert!(budget.select(4096, 8192).unwrap_err().contains("512"));
+            } else {
+                assert_eq!(budget.select(4096, 8192).unwrap(), lower);
+            }
+        }
+        budget.available = u64::MAX;
+        assert_eq!(budget.select(1024, 8192).unwrap(), 1024);
+        assert_eq!(budget.select(4096, 4095).unwrap(), 2048);
+        assert_eq!(budget.select(4096, 511).unwrap(), 512);
+        budget.resident_per_lane.per_row = usize::MAX;
+        assert!(budget.select(4096, 8192).is_err());
+    }
+
+    #[test]
+    fn dispatch_uses_intermediate_widths_and_preserves_partial_tiles() {
+        for (remaining, capacity, expected) in [
+            (4096, 4096, 4096), (4091, 4096, 2048), (4091, 1024, 1024),
+            (1557, 4096, 1024), (1019, 2048, 512), (512, 512, 512),
+            (507, 4096, 507), (9, 4096, 9), (8, 4096, 8),
+        ] {
+            assert_eq!(prefill_pass_rows(remaining, capacity), expected);
+        }
     }
 }
 
@@ -3517,6 +3675,13 @@ mod lora_tests {
             };
             let infos = be.load_lora(std::slice::from_ref(&spec), false).unwrap();
             assert_eq!(infos[0].num_modules, 3);
+            let bank = be.net.w.lora_bytes(std::slice::from_ref(&spec), false, mode).unwrap();
+            let resident = be.net.lora.as_ref().unwrap().resident_bytes()
+                + be.net.moe_delta_gu.as_ref().unwrap().len_bytes()
+                + be.net.moe_h_out.as_ref().map_or(0, DeviceBuffer::len_bytes);
+            assert_eq!(bank.fixed + 512 * bank.per_row, resident);
+            let activation_bytes = if matches!(mode, ExpertMode::W4A4) { 6 } else { 4 };
+            assert_eq!(bank.per_row, topk * (128 * 4 + it * activation_bytes));
             assert!(be.load_lora(std::slice::from_ref(&spec), true).is_err());
             let mw = &be.net.w.layers[l].moe;
             let w13p = dl(p(&mw.w13_packed), mw.w13_packed.len_bytes());
@@ -3673,6 +3838,101 @@ mod lora_tests {
             logits.push(bits(e.logits()));
         }
         Some((toks, logits))
+    }
+
+    #[test]
+    fn prefill_budget_standalone_merge_peak() {
+        check_startup_thresholds(false);
+    }
+
+    #[test]
+    fn prefill_budget_paged_fp8_adapter_peaks() {
+        check_startup_thresholds(true);
+    }
+
+    fn check_startup_thresholds(paged: bool) {
+        use crate::qwen4_engine::Qwen4Startup;
+        use bare_runtime::mem_guard::MemoryGuardConfig;
+
+        let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dir) = synthetic() else { return };
+        let dev = bare_cuda::CudaDevice::get(0).unwrap();
+        let ctx = CudaContext::primary(&dev).unwrap();
+        let open = MemoryGuard::new(Default::default());
+        let w = CudaQwen4Backend::load_weights(&dir, &ctx, true, &open).unwrap();
+        let (adapter, _) = adapters(&w.config);
+        let specs = std::slice::from_ref(&adapter);
+        let draft_dir = dir.join("Dflash2");
+        let cfg = DFlash2Config::from_dir(&draft_dir).unwrap();
+        let context = 4097;
+        let lanes = if paged { 4 } else { 1 };
+        let mode = ExpertMode::W4A4;
+        let tap_layers = if paged { cfg.target_layer_ids.clone() } else { vec![] };
+        let page = paged.then_some(256);
+        // Independent fixture geometry: 17 pages, two QSA and four DeltaNet
+        // layers, one PLE layer and a committed FP32 vocabulary row.
+        let pool = 17 * 256 * 2 * 2048 + 17 * 4;
+        let state = 2 * (1025 + 16) * 256 + 4 * (3 * 8192 * 2 + 32 * 128 * 128 * 4)
+            + 8 + 9 * 8192 * 2 + 8192 * 4;
+        let taps = if paged { 4096 * 5 * 2048 * 2 } else { 16 };
+        // Adapter "a": the rank-16 lm_head has the largest BF16 A/B pair.
+        let stage = (2048 + 8192) * 16 * 2;
+        for merge in [false, true] {
+            let startup = Qwen4Startup {
+                drafter: paged.then_some((draft_dir.as_path(), &cfg)),
+                shortlist: None, lora: specs, merge,
+            };
+            for width in [512, 1024, 2048, 4096] {
+                // from_plan checks backend_bytes against the actual CUDA allocations.
+                let plan = CudaQwen4Backend::plan_prefill(
+                    &w, context, mode, &open, paged, width, 1, LaneReservations::default(),
+                ).unwrap();
+                let mut be = CudaQwen4Backend::from_plan(
+                    Arc::clone(&w), CudaContext::primary(&dev).unwrap(), &open, &plan,
+                ).unwrap();
+                be.load_lora(specs, merge).unwrap();
+                let bank = be.net.lora.as_ref().unwrap().resident_bytes()
+                    + be.net.delta_gu.as_ref().map_or(0, DeviceBuffer::len_bytes);
+                let peak = if paged {
+                    let engine = Qwen4Engine::from_backend(
+                        w.config.clone(), Box::new(be), context, tap_layers.clone(), Qwen4TapMode::default(),
+                    ).unwrap();
+                    let draft = DFlash2Engine::load(&draft_dir, &engine, &open, context).unwrap();
+                    lanes * (pool + state + plan.backend_bytes + bank + taps
+                        + draft.resident_bytes_without_head())
+                } else {
+                    plan.backend_bytes + taps + if merge { stage.max(bank) } else { bank }
+                };
+                let exact = w.total_gpu_bytes() + peak as u64;
+                for (cap, want) in [(exact, Some(width)), (exact - 1, (width > 512).then_some(width / 2))] {
+                    let guard = MemoryGuard::new(MemoryGuardConfig {
+                        max_mem_bytes: Some(cap), os_reserve_bytes: Some(0),
+                    });
+                    let reserve = startup.reservations(&w.config, context, true, tap_layers.len(), page).unwrap();
+                    let result = CudaQwen4Backend::plan_prefill(
+                        &w, context, mode, &guard, paged, 4096, lanes, reserve,
+                    ).map(|p| p.rows);
+                    assert_eq!(result.as_ref().ok().copied(), want,
+                        "paged={paged} merge={merge} cap={cap} width={width}: {result:?}");
+                    if want.is_none() {
+                        assert!(result.unwrap_err().contains("minimum 512"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_prefill_budget_retains_both_drafter_arenas() {
+        let Some(dir) = synthetic() else { return };
+        let dir = dir.join("Dflash2");
+        let cfg = DFlash2Config::from_dir(&dir).unwrap();
+        let bytes = |fp8, shortlist| cfg.qwen4_device_bytes(&dir, 4096, 8192, fp8, shortlist).unwrap();
+        let bf16 = bytes(false, 0);
+        assert!(bf16 > std::fs::metadata(dir.join("model.safetensors")).unwrap().len() as usize);
+        assert!(bytes(true, 0) > bf16 + 40 * 1024 * 1024);
+        assert_eq!(bytes(true, 256) - bytes(true, 0), 256 * (2048 + 8));
+        assert_eq!(bytes(false, 256) - bf16, 256 * (4096 + 4));
     }
 
     #[test]
