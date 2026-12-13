@@ -2133,13 +2133,26 @@ mod tests {
 
     #[test]
     fn multilane_startup_errors_reach_the_caller() {
-        let synth = Path::new("/tmp/qwen4-synth");
-        if !synth.join("config.json").is_file() {
-            return;
-        }
         let dir = std::env::temp_dir().join(format!("qwen4-lane-error-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        std::fs::copy(synth.join("config.json"), dir.join("config.json")).unwrap();
+        let config = serde_json::json!({
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "model_type": "qwen4_moe_text", "hidden_size": 2048, "vocab_size": 8192,
+                "num_hidden_layers": 1, "layer_types": ["full_attention"],
+                "hc_count": 4, "hc_lowrank": 256, "num_experts": 8, "num_experts_per_tok": 2,
+                "moe_intermediate_size": 512, "num_attention_heads": 16,
+                "num_key_value_heads": 2, "head_dim": 256, "eos_token_id": 1,
+                "max_position_embeddings": 8192
+            },
+            "quantization_config": {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.language_model.layers.0.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
+                }
+            }
+        });
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
         std::fs::write(dir.join("tokenizer.json"), "{}").unwrap();
         let opts = Qwen4CliOptions {
             lanes: 9,

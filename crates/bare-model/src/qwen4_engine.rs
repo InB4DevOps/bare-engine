@@ -57,7 +57,7 @@ fn tap_bytes(config: &Qwen4Config, context: usize, layers: usize) -> Result<usiz
 }
 
 impl<'a> Qwen4Startup<'a> {
-    fn reservations(
+    pub(crate) fn reservations(
         &self,
         config: &Qwen4Config,
         context: usize,

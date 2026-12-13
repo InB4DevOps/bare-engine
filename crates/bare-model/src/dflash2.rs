@@ -411,6 +411,16 @@ fn linear_ctx(
 }
 
 impl DFlash2Engine {
+    #[cfg(test)]
+    pub(crate) fn resident_bytes_without_head(&self) -> usize {
+        assert!(self.shortlist.is_none() && self.nvfp4_head.is_none());
+        self._arena.capacity_bytes()
+            + self._fp8_arena.as_ref().map_or(0, UnifiedArena::capacity_bytes)
+            + self.pos_buf.len_bytes()
+            + self.tree_out_buf.len_bytes()
+            + self.draft_toks_buf.len_bytes()
+    }
+
     pub fn load(
         dir: &Path,
         engine: &dyn SpecTargetEngine,

@@ -1141,9 +1141,10 @@ fn qwen4_auto_prefill_matches_1024_after_restore() {
             &dir, 0, 8192, fp8_dense, ExpertMode::W4A4, taps.clone(),
             Qwen4TapMode::default(), &guard, 1024,
         ).unwrap();
-        let mut candidate = Qwen4Engine::load_cuda_on_device(
+        // Exercise the default ceiling even when the caller has set an override.
+        let mut candidate = Qwen4Engine::load_cuda_on_device_with_prefill_rows(
             &dir, 0, 8192, fp8_dense, ExpertMode::W4A4, taps.clone(),
-            Qwen4TapMode::default(), &guard,
+            Qwen4TapMode::default(), &guard, bare_model::qwen4_cuda_backend::PREFILL_ROWS,
         ).unwrap();
         let draft = |e: &mut Qwen4Engine| {
             e.load_lora_adapters(std::slice::from_ref(&lora), false).unwrap();
@@ -1188,11 +1189,18 @@ fn qwen4_auto_prefill_matches_1024_after_restore() {
             let sb = candidate.capture_snapshot(Some(&dc), meta.clone()).unwrap();
             assert_snapshots_bitexact(&label, &sa, &sb);
             for _ in 0..4 {
-                a = reference.decode_step(a).unwrap();
-                b = candidate.decode_step(b).unwrap();
+                a = reference.decode_with_taps(a, &mut |e, p, t, r| {
+                    dr.commit_context(e, t, p, r)
+                }).unwrap();
+                b = candidate.decode_with_taps(b, &mut |e, p, t, r| {
+                    dc.commit_context(e, t, p, r)
+                }).unwrap();
                 assert_eq!(a, b, "{label}");
                 assert!(bits(reference.logits()) == bits(candidate.logits()), "{label} decode");
             }
+            let sa = reference.capture_snapshot(Some(&dr), meta.clone()).unwrap();
+            let sb = candidate.capture_snapshot(Some(&dc), meta.clone()).unwrap();
+            assert_snapshots_bitexact(&format!("{label} after decode"), &sa, &sb);
         }
     }
 }

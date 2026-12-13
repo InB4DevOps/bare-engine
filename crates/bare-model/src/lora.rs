@@ -396,6 +396,15 @@ pub struct LoraHookRegistry {
     twins: HashMap<usize, Vec<usize>>,
 }
 
+#[derive(Default)]
+pub(crate) struct LoraBankBytes {
+    pub fixed: usize,
+    pub per_row: usize,
+    pub merge_staging: usize,
+    pub linear: bool,
+    pub moe: bool,
+}
+
 impl LoraHookRegistry {
     /// Device storage of a bank, excluding the target-specific output buffers.
     /// Parse against the actual hooks: rank padding and fused expert tensors
@@ -404,9 +413,10 @@ impl LoraHookRegistry {
         &self,
         specs: &[LoraAdapterSpec],
         merge: bool,
-    ) -> Result<(usize, usize, bool, bool), String> {
+    ) -> Result<LoraBankBytes, String> {
         let overflow = "LoRA bank size overflow";
         let mut fixed = 0usize;
+        let mut merge_staging = 0;
         let mut linear = false;
         let mut moe = false;
         for spec in specs {
@@ -414,7 +424,9 @@ impl LoraHookRegistry {
             if merge {
                 // One module's A and B are staged at a time during the merge.
                 for m in &p.modules {
-                    fixed = fixed.max((m.a.len() + m.b.len()) * 2);
+                    let bytes = m.a.len().checked_add(m.b.len())
+                        .and_then(|n| n.checked_mul(2)).ok_or(overflow)?;
+                    merge_staging = merge_staging.max(bytes);
                 }
                 continue;
             }
@@ -446,7 +458,7 @@ impl LoraHookRegistry {
             if linear { 0 } else { LoraScratch::bf16_bytes(1) },
             if moe { 0 } else { 64 },
         ].into_iter().try_fold(fixed, usize::checked_add).ok_or(overflow)?;
-        Ok((fixed, per_row, linear, moe))
+        Ok(LoraBankBytes { fixed, per_row, merge_staging, linear, moe })
     }
 
     pub fn new() -> Self {
@@ -1253,6 +1265,16 @@ fn u16_bytes(v: &[u16]) -> &[u8] {
 }
 
 impl LoraBank {
+    #[cfg(test)]
+    pub(crate) fn resident_bytes(&self) -> usize {
+        let buffers = [
+            &self.active, &self.tmp_f32, &self.tmp_bf16, &self.active_moe,
+            &self.moe_tmp, &self.all_linear, &self.all_moe,
+        ];
+        buffers.into_iter().chain(self.adapters.iter().map(|a| &a._slab))
+            .map(DeviceBuffer::len_bytes).sum()
+    }
+
     /// Parses every adapter and either uploads them for dynamic use (active adapter: base)
     /// or, with `merge_static` (exactly one adapter), merges it into the registry's merge
     /// targets on `stream` and keeps no side branch.
