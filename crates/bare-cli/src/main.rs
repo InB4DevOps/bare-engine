@@ -4497,24 +4497,24 @@ mod bench_http_tests {
     fn http_bench_discovers_the_server_and_renders_without_json_by_default() {
         let (url, log) = spawn_mock(true, false);
         let text = bench_output(&args(&["--url", &url, "--no-color"])).unwrap();
-        assert!(text.contains("BARE / BENCHMARK"));
+        assert!(text.contains("BARE / BENCH"));
         assert!(text.contains("● COMPLETED"));
         assert!(text.contains("hermes-live"));
-        assert!(text.contains(&format!("{url} · 256 tok · warmup 0 · 1 iter")));
-        assert!(text.contains("Code decode"));
+        assert!(text.contains(&url) && text.contains("256 tokens   ·   0 warmups   ·   1 iteration"));
+        assert!(text.contains("CODE"));
         assert!(text.contains("146.0 tok/s"));
-        assert!(text.contains("Prose decode"));
+        assert!(text.contains("PROSE"));
         assert!(text.contains("82.4 tok/s"));
-        assert!(text.contains("Prompt processing (2K)"));
-        assert!(text.contains("1440.0 tok/s"));
-        assert!(text.contains("2048 tokens"));
-        assert!(text.contains("Cold prefill · 0 reused"));
-        assert!(text.contains("Greedy target decode"));
+        assert!(text.contains("PREFILL 2K"));
+        assert!(text.contains("1,440.0 tok/s"));
+        assert!(text.contains("2,048 tokens"));
+        assert!(text.contains("Cold · 2,048 tokens · 0 reused"));
+        assert!(text.contains("Acceptance"));
         assert!(text.contains("76.0 / 128.0 GiB"));
         assert!(text.contains("36.8 W"));
-        assert!(text.contains("GPU tok/J (snapshot)"));
-        assert!(!text.contains("GPU tok/J (NVML)"));
-        assert!(text.contains("Workloads"));
+        assert!(text.contains("GPU tok/J · snapshot"));
+        assert!(!text.contains("GPU tok/J · NVML"));
+        assert!(text.contains("WORKLOADS"));
         assert!(text.contains("Prefill 2K"));
         assert!(text.contains("Code"));
         assert!(text.contains("Prose"));
@@ -4570,7 +4570,7 @@ mod bench_http_tests {
         assert!(!plain.contains("BARE_BENCH_JSON"));
 
         let json_text = bench_output(&args(&["--url", &url, "--json", "--no-color"])).unwrap();
-        assert!(json_text.contains("BARE / BENCHMARK"));
+        assert!(json_text.contains("BARE / BENCH"));
         let json = json_line(&json_text);
         assert_eq!(json["model"], serde_json::json!("hermes-live"));
         assert_eq!(json["endpoint"], serde_json::json!(url));
@@ -4596,14 +4596,14 @@ mod bench_http_tests {
     fn http_bench_integrated_energy_never_cross_contaminates_code_and_prose() {
         let (url, _) = spawn_mock(true, true);
         let text = bench_output(&args(&["--url", &url, "--json", "--no-color"])).unwrap();
-        assert!(text.contains("GPU energy (NVML)"), "{text}");
-        assert!(text.contains("3.97 GPU tok/J (NVML)"), "{text}");
+        assert!(text.contains("GPU ENERGY"), "{text}");
+        assert!(text.contains("3.97 GPU tok/J · NVML"), "{text}");
         assert!(text.contains("36.8 W"), "{text}");
-        assert!(!text.contains("(snapshot)"), "{text}");
+        assert!(!text.contains("· snapshot"), "{text}");
         // Every visible line of the energy tile fits inside its 80/92-column column.
         let energy_line = text
             .lines()
-            .find(|line| line.contains("GPU tok/J (NVML)"))
+            .find(|line| line.contains("GPU tok/J · NVML"))
             .unwrap();
         assert!(energy_line.chars().count() <= 92);
 
@@ -4630,10 +4630,10 @@ mod bench_http_tests {
             "--no-color",
         ]))
         .unwrap();
-        assert!(single.contains("GPU tok/J (NVML)"), "{single}");
-        assert!(single.contains("64.3 J decode"), "{single}");
+        assert!(single.contains("GPU tok/J · NVML"), "{single}");
+        assert!(single.contains("64.3 J"), "{single}");
         assert!(single.contains("36.8 W"), "{single}");
-        assert!(!single.contains("(snapshot)"), "{single}");
+        assert!(!single.contains("· snapshot"), "{single}");
         let single_json = json_line(&single);
         assert_eq!(single_json["gpu_energy_method"], serde_json::json!("time_integrated"));
         assert_eq!(single_json["gpu_tok_per_j"], serde_json::json!(3.97));
@@ -4663,10 +4663,10 @@ mod bench_http_tests {
             "--no-color",
         ]))
         .unwrap();
-        assert!(text.contains(&format!("{url} · warmup 1 · 2 iters")));
-        assert!(text.contains("Run summary"));
-        assert!(text.contains("Iterations"));
-        assert!(!text.contains("GPU power"));
+        assert!(text.contains(&url) && text.contains("1 warmup   ·   2 iterations"));
+        assert!(text.contains("RUN SUMMARY"));
+        assert!(text.contains("ITERATIONS"));
+        assert!(!text.contains("GPU POWER"));
         assert!(!text.contains("76.0 / 128.0 GiB"));
         assert!(text.contains("custom-id"));
         assert!(!text.contains('\u{1b}'));
@@ -4831,14 +4831,14 @@ mod bench_http_tests {
             "--no-color",
         ]))
         .unwrap();
-        assert!(text.contains("Context sweep"), "{text}");
+        assert!(text.contains("CONTEXT SWEEP"), "{text}");
         assert!(text.contains("128 → 130"), "{text}");
         assert!(text.contains("GPU tok/J"), "{text}");
         assert!(text.contains("55.00"), "{text}");
         assert!(text.contains("SKIPPED"), "{text}");
         assert!(text.contains("exceeds max context 200"), "{text}");
-        assert!(text.contains("model ctx-live"), "{text}");
-        assert!(text.contains("quant unknown"), "{text}");
+        assert!(text.contains("ctx-live"), "{text}");
+        assert!(text.contains("unknown   ·   DFlash2"), "{text}");
         assert!(text.contains("DFlash2 / spec on"), "{text}");
         assert!(text.contains("bare v0.8.0"), "{text}");
         assert!(!text.contains("BARE_BENCH_JSON"));

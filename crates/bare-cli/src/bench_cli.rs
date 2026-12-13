@@ -11,13 +11,12 @@ use serde_json::{json, Value};
 
 use crate::chat_cli::{next_sse_payload, HttpConnection};
 use crate::monitor_cli::duration;
+use crate::theme::{self, Ink, Row, Tone, ACCENT, ACCENT_BOLD, FG, MUTED, RULE, STRONG, WARN};
 
 pub(crate) const HTTP_DEFAULT_TOKENS: usize = 256;
 pub(crate) const HTTP_CODE_PROMPT: &str = "Write a clean, self-contained Rust implementation of a binary search tree and an LRU cache backed by a Vec arena, including insert, get, and unit tests. Output Rust code only, no prose.";
 pub(crate) const HTTP_PROSE_PROMPT: &str = "Write a detailed, technically grounded essay explaining how unified CPU-GPU memory architectures, speculative decoding, and paged KV caches work together in modern LLM inference engines.";
 
-const BLUE: &str = "38;2;100;207;235";
-const MUTED: &str = "90";
 const GIB: f64 = (1_u64 << 30) as f64;
 const PREFILL_2K_BLOCKS: usize = 21;
 
@@ -82,22 +81,6 @@ impl Provenance {
         } else {
             "spec off"
         }
-    }
-
-    fn line(&self) -> String {
-        let ctx = self
-            .max_ctx
-            .map(|n| format!(" · max ctx {}", group_count(n)))
-            .unwrap_or_default();
-        format!(
-            "model {} · quant {} · {} · bare v{} · {}{}",
-            self.model,
-            self.quant,
-            self.spec_label(),
-            self.version,
-            self.date,
-            ctx
-        )
     }
 
     fn as_json(&self) -> Value {
@@ -1222,46 +1205,565 @@ pub(crate) fn benchmark_http(opts: &HttpBench) -> Result<BenchView, String> {
     Ok(view)
 }
 
+/// The report in the active theme, or plain text without colour.
 pub(crate) fn format_report(view: &BenchView, color: bool, width: usize) -> String {
-    let width = width.max(20);
-    let mut out = String::new();
-    out.push_str(&split_line(
-        width,
-        " BARE / BENCHMARK",
-        &view.model_id,
-        &format!("1;{BLUE}"),
-        "",
-        color,
-    ));
-    out.push_str(&split_line(
-        width,
-        " ● COMPLETED",
-        &view.mode_summary,
-        BLUE,
-        MUTED,
-        color,
-    ));
-    out.push_str(&paint(&view.provenance.line(), MUTED, color));
-    out.push('\n');
-    if let Some(sweep) = &view.sweep {
-        out.push_str(&render_context_sweep(sweep, color));
-    } else if let Some(suite) = &view.suite {
-        let col_w = suite_column_widths(width);
-        let inner_min = col_w
-            .map(|(l, r)| l.min(r).saturating_sub(2))
-            .unwrap_or_else(|| width.saturating_sub(2));
-        let tiles = suite_tiles(view, suite, inner_min);
-        out.push_str(&render_tiles_with(&tiles, width, col_w, color));
-        out.push_str(&render_workloads(suite, color));
+    let ink = if color {
+        Ink::new(theme::active(), true)
     } else {
-        let col_w = column_widths(width);
-        out.push_str(&render_tiles_with(&summary_tiles(view), width, col_w, color));
-        out.push_str(&render_iterations(view, color));
+        Ink::plain()
+    };
+    format_report_with(view, &ink, width)
+}
+
+const MARGIN: usize = 3;
+
+fn format_report_with(view: &BenchView, ink: &Ink, width: usize) -> String {
+    let width = width.clamp(60, 112);
+    let end = width - MARGIN;
+    let mut rows = header_rows(view, end);
+    if let Some(sweep) = &view.sweep {
+        rows.extend(sweep_rows(sweep, width));
+    } else if let Some(suite) = &view.suite {
+        rows.extend(suite_rows(view, suite, width));
+    } else {
+        rows.extend(single_rows(view, width));
+    }
+    rows.push(Row::new());
+    rows.push(rule(end));
+    rows.push(
+        Row::new()
+            .gap(MARGIN)
+            .text(format!("bare v{}", view.provenance.version), MUTED)
+            .right(Row::new().text(view.provenance.date.clone(), MUTED), end),
+    );
+    let mut out = String::new();
+    for row in &rows {
+        out.push_str(&row.line(ink));
+        out.push('\n');
+    }
+    if ink.color {
+        // Hand the terminal back before anything else prints.
+        out.insert_str(out.len() - 1, ink.reset());
     }
     if view.emit_json {
         out.push_str(&format!("BARE_BENCH_JSON {}\n", view.json));
     }
     out
+}
+
+fn rule(end: usize) -> Row {
+    Row::new().gap(MARGIN).text("─".repeat(end - MARGIN), RULE)
+}
+
+/// Where the run went: `http://127.0.0.1:8080`, or `local engine`.
+fn run_target(view: &BenchView) -> String {
+    match view.mode_summary.split(" · ").next() {
+        Some("local") | None => "local engine".to_owned(),
+        Some(head) => head.to_owned(),
+    }
+}
+
+/// `256 tokens   ·   0 warmups   ·   1 iteration` from the mode summary.
+fn run_detail(view: &BenchView) -> String {
+    let plural = |n: &str, one: &str, many: &str| {
+        format!("{n} {}", if n == "1" { one } else { many })
+    };
+    view.mode_summary
+        .split(" · ")
+        .skip(1)
+        .map(|part| {
+            let words: Vec<&str> = part.split(' ').collect();
+            match words.as_slice() {
+                [n, "tok"] => plural(n, "token", "tokens"),
+                ["warmup", n] => plural(n, "warmup", "warmups"),
+                [n, "iter" | "iters"] => plural(n, "iteration", "iterations"),
+                _ => part.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("   ·   ")
+}
+
+fn header_rows(view: &BenchView, end: usize) -> Vec<Row> {
+    let status = Row::new().text("● COMPLETED", ACCENT_BOLD);
+    let model_col = MARGIN + 18;
+    let room = end.saturating_sub(model_col + status.width() + 2);
+    let title = Row::new()
+        .gap(MARGIN)
+        .text("BARE", ACCENT_BOLD)
+        .text(" / BENCH", MUTED.bold())
+        .at(model_col)
+        .text(theme::clip(display_model(&view.model_id), room), STRONG)
+        .right(status, end);
+    let provenance = &view.provenance;
+    let mut config = vec![provenance.quant.clone(), provenance.spec_label().to_owned()];
+    if let Some(ctx) = provenance.max_ctx {
+        config.push(format!("max ctx {}", group_count(ctx)));
+    }
+    let target = Row::new().text(run_target(view), MUTED);
+    let room = end.saturating_sub(MARGIN + target.width() + 3);
+    vec![
+        Row::new(),
+        title,
+        rule(end),
+        Row::new()
+            .gap(MARGIN)
+            .text(theme::clip(&config.join("   ·   "), room), MUTED)
+            .right(target, end),
+        Row::new(),
+    ]
+}
+
+/// One decode row of the DECODE section.
+struct DecodeLine {
+    label: String,
+    tok_s: f64,
+    tok_step: f64,
+    accept: f64,
+}
+
+/// `DECODE  Throughput ... TPOT  Tok/step  Acceptance`, one row per line,
+/// each with a bar against the fastest.
+fn decode_rows(lines: &[DecodeLine], width: usize) -> Vec<Row> {
+    let end = width - MARGIN;
+    let value_end = 24;
+    let (bar, ends) = if width >= 96 {
+        (Some((27, end - 79)), [end - 37, end - 19, end])
+    } else {
+        let step = (end - value_end) / 3;
+        (None, [value_end + step, value_end + 2 * step, end])
+    };
+    let cell = |row: Row, text: String, tone: Tone, col_end: usize| {
+        let w = theme::width(&text);
+        row.at(col_end.saturating_sub(w)).text(text, tone)
+    };
+    let mut header = Row::new()
+        .gap(MARGIN)
+        .text("DECODE", MUTED)
+        .at(14)
+        .text("Throughput", MUTED);
+    for (title, col_end) in ["TPOT", "Tok/step", "Acceptance"].into_iter().zip(ends) {
+        header = cell(header, title.to_owned(), MUTED, col_end);
+    }
+    let mut rows = vec![header];
+    let fastest = lines.iter().map(|l| l.tok_s).fold(0.0, f64::max);
+    for line in lines {
+        rows.push(Row::new());
+        let mut row = Row::new().gap(MARGIN).text(line.label.clone(), STRONG);
+        row = cell(row, format!("{:.1} tok/s", line.tok_s), ACCENT_BOLD, value_end);
+        if let Some((start, cells)) = bar {
+            let fraction = if fastest > 0.0 { line.tok_s / fastest } else { 0.0 };
+            row = row.at(start).append(theme::meter(fraction, cells));
+        }
+        let tpot = if line.tok_s > 0.0 {
+            format!("{:.1} ms", 1000.0 / line.tok_s)
+        } else {
+            "—".to_owned()
+        };
+        let spec = line.tok_step > 0.0 || line.accept > 0.0;
+        let tok_step = if spec { format!("{:.2}", line.tok_step) } else { "—".into() };
+        let accept = if spec { format!("{:.1}%", line.accept) } else { "—".into() };
+        for (text, col_end) in [tpot, tok_step, accept].into_iter().zip(ends) {
+            row = cell(row, text, FG, col_end);
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// A labelled figure: `PREFILL 2K` / `2,220.7 tok/s` / caption.
+struct Block {
+    label: String,
+    value: String,
+    caption: String,
+}
+
+fn block_rows(blocks: &[Block], width: usize) -> Vec<Row> {
+    let end = width - MARGIN;
+    let span = end - MARGIN;
+    if width < 96 && blocks.len() > 2 {
+        let mut rows = block_rows(&blocks[..2], width);
+        rows.push(Row::new());
+        rows.extend(block_rows(&blocks[2..], width));
+        return rows;
+    }
+    let starts: Vec<usize> = if width >= 96 {
+        [0, 40, 73].iter().map(|f| MARGIN + span * f / 106).collect()
+    } else {
+        vec![MARGIN, MARGIN + span / 2 + 1]
+    };
+    let line = |cell: &dyn Fn(&Block) -> (String, Tone)| {
+        let mut row = Row::new();
+        for (i, block) in blocks.iter().enumerate() {
+            let stop = starts.get(i + 1).map_or(end, |next| next - 2);
+            let (text, tone) = cell(block);
+            row = row
+                .at(starts[i])
+                .text(theme::clip(&text, stop - starts[i]), tone);
+        }
+        row
+    };
+    vec![
+        line(&|b| (b.label.clone(), MUTED)),
+        line(&|b| (b.value.clone(), STRONG)),
+        line(&|b| (b.caption.clone(), MUTED)),
+    ]
+}
+
+/// `56.7 / 121.6 GiB` and `65.0 GiB free`.
+fn memory_block(view: &BenchView) -> Block {
+    let Some(memory) = view.memory.as_ref().filter(|memory| memory.total_bytes > 0) else {
+        return Block { label: "UNIFIED MEMORY".into(), value: "—".into(), caption: String::new() };
+    };
+    let mut caption = format!("{:.1} GiB free", memory.available_bytes as f64 / GIB);
+    if let Some(rss) = view.rss_mib {
+        caption.push_str(&format!(" · RSS {rss} MiB"));
+    }
+    Block {
+        label: "UNIFIED MEMORY".into(),
+        value: format!(
+            "{:.1} / {:.1} GiB",
+            memory.used_bytes as f64 / GIB,
+            memory.total_bytes as f64 / GIB
+        ),
+        caption,
+    }
+}
+
+/// GPU power with its efficiency, saying which measurement it came from;
+/// a run summary when the server reports no power at all.
+fn power_block(
+    view: &BenchView,
+    decode_tok_s: f64,
+    energy: &EnergyAgg,
+    took_ms: f64,
+    output_total: usize,
+) -> Block {
+    let integrated = energy.is_integrated();
+    let watts = energy
+        .watts
+        .or_else(|| view.gpu_power_mw.map(|mw| f64::from(mw) / 1000.0))
+        .filter(|watts| *watts > 0.0);
+    match watts {
+        Some(watts) => {
+            let mut caption = if let Some(eff) = energy.tok_per_j.filter(|v| *v > 0.0) {
+                format!("{eff:.2} GPU tok/J · NVML")
+            } else if !integrated && decode_tok_s > 0.0 {
+                format!("{:.2} GPU tok/J · snapshot", decode_tok_s / watts)
+            } else if integrated {
+                "NVML".to_owned()
+            } else {
+                "snapshot".to_owned()
+            };
+            if let Some(joules) = energy.joules {
+                caption.push_str(&format!(" · {joules:.1} J"));
+            }
+            Block {
+                label: if integrated { "GPU ENERGY" } else { "GPU POWER" }.into(),
+                value: format!("{watts:.1} W"),
+                caption,
+            }
+        }
+        None => Block {
+            label: "RUN SUMMARY".into(),
+            value: duration(took_ms),
+            caption: match &view.output_hash {
+                Some(hash) => format!("{output_total} tokens · hash {}", short_hash(hash)),
+                None => format!("{output_total} output tokens"),
+            },
+        },
+    }
+}
+
+fn prefill_value(prompt: usize, cached: usize, rate: f64) -> String {
+    if prompt.saturating_sub(cached) == 0 {
+        "Prefix cached".to_owned()
+    } else {
+        format!("{} tok/s", group_decimal(rate))
+    }
+}
+
+/// `2,220.7`
+fn group_decimal(value: f64) -> String {
+    let text = format!("{value:.1}");
+    let (whole, frac) = text.split_once('.').unwrap_or((&text, "0"));
+    match whole.parse::<usize>() {
+        Ok(n) => format!("{}.{frac}", group_count(n)),
+        Err(_) => text,
+    }
+}
+
+/// A results table: column titles, a rule, then rows.
+struct Table {
+    /// (title, width, right-aligned, tone)
+    columns: Vec<(&'static str, usize, bool, Tone)>,
+}
+
+impl Table {
+    fn row(&self, cells: &[String]) -> Row {
+        let mut row = Row::new().gap(MARGIN + 1);
+        for ((_, width, right, tone), text) in self.columns.iter().zip(cells) {
+            let start = row.width();
+            let text = theme::clip(text, *width);
+            if *right {
+                row = row.gap(width - theme::width(&text)).text(text, *tone);
+            } else {
+                row = row.text(text, *tone).at(start + width);
+            }
+        }
+        row
+    }
+
+    fn rows(&self, body: Vec<Vec<String>>, end: usize) -> Vec<Row> {
+        let titles: Vec<String> = self.columns.iter().map(|c| c.0.to_owned()).collect();
+        let header = Table {
+            columns: self.columns.iter().map(|&(t, w, r, _)| (t, w, r, MUTED)).collect(),
+        };
+        let mut rows = vec![header.row(&titles), rule(end)];
+        rows.extend(body.iter().map(|cells| self.row(cells)));
+        rows
+    }
+}
+
+/// Workload / iteration table columns for the report width: the mockup's
+/// at full width, dropping Status, Reused and TTFT as the terminal narrows.
+fn result_table(first: &'static str, width: usize) -> (Table, [bool; 8]) {
+    let wide = width >= 110;
+    let roomy = width >= 86;
+    let pick = |wide_w: usize, roomy_w: usize, narrow_w: usize| {
+        if wide {
+            wide_w
+        } else if roomy {
+            roomy_w
+        } else {
+            narrow_w
+        }
+    };
+    let keep = [true, roomy, true, true, true, roomy, width >= 72, true];
+    let spec: [(&'static str, usize, bool, Tone); 8] = [
+        (first, pick(14, 12, 11), false, FG),
+        ("Status", pick(9, 7, 7), false, FG),
+        (if roomy { "Context start → end" } else { "Context" }, pick(19, 21, 16), true, FG),
+        ("Prefill/s", pick(14, 11, 10), true, ACCENT),
+        ("Decode/s", pick(13, 10, 9), true, ACCENT),
+        ("Reused", pick(11, 8, 8), true, FG),
+        ("TTFT", pick(12, 8, 8), true, FG),
+        ("Total", pick(12, 8, 8), true, FG),
+    ];
+    let columns = spec.into_iter().zip(keep).filter(|(_, k)| *k).map(|(c, _)| c).collect();
+    (Table { columns }, keep)
+}
+
+fn pick(cells: [String; 8], keep: [bool; 8]) -> Vec<String> {
+    cells.into_iter().zip(keep).filter(|(_, k)| *k).map(|(c, _)| c).collect()
+}
+
+fn suite_rows(view: &BenchView, suite: &SuiteSummary, width: usize) -> Vec<Row> {
+    let end = width - MARGIN;
+    let mut rows = decode_rows(
+        &[&suite.code, &suite.prose].map(|w| DecodeLine {
+            label: w.label.to_uppercase(),
+            tok_s: w.decode_tok_s,
+            tok_step: w.mean_k,
+            accept: w.accept_rate_pct,
+        }),
+        width,
+    );
+    if suite.iters > 1 {
+        rows.push(Row::new());
+        rows.push(Row::new().gap(14).text(
+            format!(
+                "best {:.1} tok/s code · {:.1} tok/s prose",
+                suite.code.decode_best, suite.prose.decode_best
+            ),
+            MUTED,
+        ));
+    }
+    rows.extend([Row::new(), rule(end), Row::new()]);
+
+    let prefill = &suite.prefill;
+    let took_ms = prefill.took_ms + suite.code.took_ms + suite.prose.took_ms;
+    let output_total = (prefill.output_tokens + suite.code.output_tokens + suite.prose.output_tokens)
+        * suite.iters.max(1);
+    // Code and Prose are aggregated independently upstream; never mix their energy here.
+    let energy = EnergyAgg {
+        joules: suite.code.decode_gpu_joules.or(suite.prose.decode_gpu_joules),
+        watts: suite.code.decode_gpu_watts.or(suite.prose.decode_gpu_watts),
+        tok_per_j: suite.code.gpu_tok_per_j.or(suite.prose.gpu_tok_per_j),
+    };
+    rows.extend(block_rows(
+        &[
+            Block {
+                label: "PREFILL 2K".into(),
+                value: prefill_value(prefill.prompt_tokens, prefill.cached_tokens, prefill.prefill_tok_s),
+                caption: format!(
+                    "Cold · {} tokens · {} reused",
+                    group_count(prefill.prompt_tokens),
+                    group_count(prefill.cached_tokens)
+                ),
+            },
+            power_block(view, suite.code.decode_tok_s, &energy, took_ms, output_total),
+            memory_block(view),
+        ],
+        width,
+    ));
+    rows.push(Row::new());
+    rows.push(theme::strip("WORKLOADS", &run_detail(view), MARGIN, end));
+    rows.push(Row::new());
+    let (table, keep) = result_table("Workload", width);
+    let n = suite.iters.max(1) as f64;
+    let body = [&suite.prefill, &suite.code, &suite.prose]
+        .into_iter()
+        .map(|w| {
+            let decode = if w.output_tokens > 1 { rate_cell(w.decode_tok_s) } else { "—".into() };
+            pick(
+                [
+                    w.label.to_owned(),
+                    "Done".into(),
+                    ctx_range(w.prompt_tokens, w.output_tokens),
+                    rate_cell(w.prefill_tok_s),
+                    decode,
+                    group_count(w.cached_tokens),
+                    duration(w.ttft_ms),
+                    duration(w.took_ms / n),
+                ],
+                keep,
+            )
+        })
+        .collect();
+    rows.extend(table.rows(body, end));
+    rows
+}
+
+fn single_rows(view: &BenchView, width: usize) -> Vec<Row> {
+    let end = width - MARGIN;
+    let runs = &view.iterations;
+    let n = runs.len();
+    let mean = |field: fn(&IterStat) -> f64| runs.iter().map(field).sum::<f64>() / (n.max(1) as f64);
+    let decode = mean(|s| s.decode_tok_s);
+    let mut rows = decode_rows(
+        &[DecodeLine {
+            label: "PROMPT".into(),
+            tok_s: decode,
+            tok_step: mean(|s| s.mean_k),
+            accept: mean(|s| s.accept_rate_pct),
+        }],
+        width,
+    );
+    if n > 1 {
+        let best = runs.iter().map(|s| s.decode_tok_s).fold(0.0, f64::max);
+        rows.push(Row::new());
+        rows.push(Row::new().gap(14).text(format!("best {best:.1} tok/s across {n} iterations"), MUTED));
+    }
+    rows.extend([Row::new(), rule(end), Row::new()]);
+
+    let prompt = shared_count(runs.iter().map(|s| s.prompt_tokens));
+    let cached = shared_count(runs.iter().map(|s| s.cached_tokens));
+    let prefill_caption = match view.cold_load_ms {
+        Some(load) => format!("{prompt} prompt · cold load {}", duration(load)),
+        None => format!("{prompt} prompt · {cached} reused"),
+    };
+    let took_ms: f64 = runs.iter().map(|s| s.took_ms).sum();
+    let output_total: usize = runs.iter().map(|s| s.output_tokens).sum();
+    let energy = EnergyAgg::from_iter(runs.iter());
+    rows.extend(block_rows(
+        &[
+            Block {
+                label: "PROMPT PROCESSING".into(),
+                value: prefill_value(prompt, cached, mean(|s| s.prefill_tok_s)),
+                caption: format!("{prefill_caption} · TTFT {}", duration(mean(|s| s.ttft_ms))),
+            },
+            power_block(view, decode, &energy, took_ms, output_total),
+            memory_block(view),
+        ],
+        width,
+    ));
+    rows.push(Row::new());
+    rows.push(theme::strip("ITERATIONS", &run_detail(view), MARGIN, end));
+    rows.push(Row::new());
+    let (table, keep) = result_table("Iter", width);
+    let body = runs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let decode = if s.output_tokens > 1 { rate_cell(s.decode_tok_s) } else { "—".into() };
+            pick(
+                [
+                    format!("#{}", i + 1),
+                    "Done".into(),
+                    ctx_range(s.prompt_tokens, s.output_tokens),
+                    rate_cell(s.prefill_tok_s),
+                    decode,
+                    group_count(s.cached_tokens),
+                    duration(s.ttft_ms),
+                    duration(s.took_ms),
+                ],
+                keep,
+            )
+        })
+        .collect();
+    rows.extend(table.rows(body, end));
+    rows
+}
+
+fn sweep_rows(sweep: &SweepReport, width: usize) -> Vec<Row> {
+    let end = width - MARGIN;
+    let detail = format!(
+        "median of {} iter{}   ·   {} decode tokens",
+        sweep.iters,
+        if sweep.iters == 1 { "" } else { "s" },
+        group_count(sweep.decode_tokens)
+    );
+    let mut rows = vec![theme::strip("CONTEXT SWEEP", &detail, MARGIN, end), Row::new()];
+    let full = width >= 88;
+    let wide = width >= 110;
+    let w = |wide_w: usize, narrow_w: usize| if wide { wide_w } else { narrow_w };
+    let mut columns = vec![
+        ("Target", w(9, 8), true, STRONG),
+        ("Context start → end", w(23, 20), true, FG),
+        ("Prefill/s", w(12, 10), true, ACCENT),
+        ("Decode/s", w(11, 9), true, ACCENT),
+    ];
+    if full {
+        columns.extend([("GPU tok/J", w(11, 10), true, FG), ("Draft", w(9, 7), true, FG)]);
+    }
+    columns.extend([("Reused", w(9, 7), true, FG), ("TTFT", w(9, 7), true, FG), ("  Status", 8, false, FG)]);
+    let table = Table { columns };
+    let mut body_rows = Vec::new();
+    for row in &sweep.rows {
+        if let Some(reason) = &row.skipped_reason {
+            let lead = table.row(&[group_count(row.target_ctx)]);
+            let reason = clean(reason);
+            let reason = reason.strip_prefix("skipped: ").unwrap_or(&reason);
+            body_rows.push(lead.gap(4).text(format!("SKIPPED · {reason}"), WARN));
+            continue;
+        }
+        let decode = if row.ctx_end > row.ctx_start { rate_cell(row.decode_tok_s) } else { "—".into() };
+        let mut cells = vec![
+            group_count(row.target_ctx),
+            ctx_range(row.ctx_start, row.ctx_end.saturating_sub(row.ctx_start)),
+            rate_cell(row.prefill_tok_s),
+            decode,
+        ];
+        if full {
+            cells.push(
+                row.gpu_tok_per_j
+                    .filter(|v| *v > 0.0)
+                    .map_or("—".into(), |v| format!("{v:.2}")),
+            );
+            cells.push(if row.accept_rate_pct > 0.0 {
+                format!("{:.1}%", row.accept_rate_pct)
+            } else {
+                "—".into()
+            });
+        }
+        cells.extend([group_count(row.cached_tokens), duration(row.ttft_ms), "  done".into()]);
+        body_rows.push(table.row(&cells));
+    }
+    let mut table_rows = table.rows(Vec::new(), end);
+    table_rows.extend(body_rows);
+    rows.extend(table_rows);
+    rows
 }
 
 fn discover_models(
@@ -1740,49 +2242,6 @@ fn sample_gpu_power_mw() -> Option<u32> {
     }
 }
 
-fn decode_workload_tile(title: &str, w: &WorkloadAvg, iters: usize, inner_min: usize) -> Tile {
-    let tpot = if w.decode_tok_s > 0.0 {
-        1000.0 / w.decode_tok_s
-    } else {
-        0.0
-    };
-    let detail = if iters > 1 {
-        format!("best {:.1} tok/s · TPOT {tpot:.1} ms", w.decode_best)
-    } else {
-        format!("TPOT {tpot:.1} ms · {} tokens", w.output_tokens)
-    };
-    let caption = if w.mean_k > 0.0 || w.accept_rate_pct > 0.0 {
-        if inner_min >= 43 {
-            format!(
-                "Speculative · {:.2} tok/step · {:.1}% accept",
-                w.mean_k, w.accept_rate_pct
-            )
-        } else {
-            format!("Spec · {:.2} tok/step · {:.1}%", w.mean_k, w.accept_rate_pct)
-        }
-    } else {
-        "Greedy target decode".to_owned()
-    };
-    Tile {
-        title: title.into(),
-        value: format!("{:.1} tok/s", w.decode_tok_s),
-        detail,
-        caption,
-    }
-}
-
-/// One-decimal snapshot estimates are diagnostics only; integrated energy gets two decimals
-/// and an explicit `(NVML)` tag so the two can never be mistaken for each other.
-fn efficiency_label(eff: Option<f64>, decode_tok_s: f64, watts: Option<f64>) -> String {
-    if let Some(eff) = eff.filter(|value| *value > 0.0) {
-        format!("{eff:.2} GPU tok/J (NVML)")
-    } else if let Some(watts) = watts.filter(|value| *value > 0.0 && decode_tok_s > 0.0) {
-        format!("{:.1} GPU tok/J (snapshot)", decode_tok_s / watts)
-    } else {
-        String::new()
-    }
-}
-
 /// Aggregated energy for one workload or one single-prompt run.
 struct EnergyAgg {
     joules: Option<f64>,
@@ -1820,275 +2279,6 @@ impl EnergyAgg {
     }
 }
 
-/// The fourth suite tile: unified memory plus GPU energy. Integrated NVML decode watts take
-/// precedence over the 1 Hz telemetry snapshot, and the efficiency label says exactly which
-/// measurement produced it. Every line is kept short enough for 80-column two-column tiles.
-fn system_tile(
-    view: &BenchView,
-    suite: &SuiteSummary,
-    took_total: f64,
-    output_total: usize,
-) -> Tile {
-    let snapshot_watts = view.gpu_power_mw.map(|mw| f64::from(mw) / 1000.0);
-    // Code and Prose are aggregated independently upstream; never mix their energy here.
-    let integrated_watts = suite.code.decode_gpu_watts.or(suite.prose.decode_gpu_watts);
-    let eff = suite.code.gpu_tok_per_j.or(suite.prose.gpu_tok_per_j);
-    let integrated = eff.is_some() || integrated_watts.is_some();
-    let watts = integrated_watts.or(snapshot_watts);
-    let label = efficiency_label(eff, suite.code.decode_tok_s, watts);
-    let title = if integrated {
-        "GPU energy (NVML)"
-    } else {
-        "Memory & GPU power"
-    };
-
-    if let Some(memory) = view.memory.as_ref().filter(|m| m.total_bytes > 0) {
-        let used = memory.used_bytes as f64 / GIB;
-        let total = memory.total_bytes as f64 / GIB;
-        let avail = memory.available_bytes as f64 / GIB;
-        let fraction = (memory.used_bytes as f64 / memory.total_bytes as f64).clamp(0.0, 1.0);
-        let blocks = ((fraction * 12.0).round() as usize).min(12);
-        let bar = format!(
-            "{}{} {:.0}%",
-            "█".repeat(blocks),
-            "░".repeat(12 - blocks),
-            fraction * 100.0
-        );
-        let value = match watts.filter(|value| *value > 0.0) {
-            Some(watts) if integrated => format!("{watts:.1} W"),
-            Some(watts) => format!("{used:.1} / {total:.1} GiB · {watts:.1} W"),
-            None => format!("{used:.1} / {total:.1} GiB"),
-        };
-        let (detail, caption) = if label.is_empty() {
-            (
-                bar,
-                format!("{avail:.1} GiB free · Took {}", duration(took_total)),
-            )
-        } else if integrated {
-            (
-                label,
-                format!("{used:.1}/{total:.1} GiB · {avail:.1} GiB free"),
-            )
-        } else {
-            (label, format!("{bar} · {avail:.1} GiB free"))
-        };
-        Tile {
-            title: title.into(),
-            value,
-            detail,
-            caption,
-        }
-    } else {
-        let energy = EnergyAgg {
-            joules: suite.code.decode_gpu_joules.or(suite.prose.decode_gpu_joules),
-            watts: integrated_watts,
-            tok_per_j: eff,
-        };
-        let (power_title, value, detail, caption) = power_tile(
-            view,
-            suite.code.decode_tok_s,
-            took_total,
-            suite.iters,
-            output_total,
-            &energy,
-        );
-        Tile {
-            title: if integrated { title.into() } else { power_title },
-            value,
-            detail,
-            caption,
-        }
-    }
-}
-
-fn suite_tiles(view: &BenchView, suite: &SuiteSummary, inner_min: usize) -> [Tile; 4] {
-    let code_tile = decode_workload_tile("Code decode", &suite.code, suite.iters, inner_min);
-    let prose_tile = decode_workload_tile("Prose decode", &suite.prose, suite.iters, inner_min);
-    let prefill_value = if suite
-        .prefill
-        .prompt_tokens
-        .saturating_sub(suite.prefill.cached_tokens)
-        == 0
-    {
-        "Prefix cached".to_owned()
-    } else {
-        format!("{:.1} tok/s", suite.prefill.prefill_tok_s)
-    };
-    let prefill_tile = Tile {
-        title: "Prompt processing (2K)".into(),
-        value: prefill_value,
-        detail: format!(
-            "TTFT {} · {} tokens",
-            duration(suite.prefill.ttft_ms),
-            suite.prefill.prompt_tokens
-        ),
-        caption: format!("Cold prefill · {} reused", suite.prefill.cached_tokens),
-    };
-    let took_total = suite.prefill.took_ms + suite.code.took_ms + suite.prose.took_ms;
-    let output_total =
-        (suite.prefill.output_tokens + suite.code.output_tokens + suite.prose.output_tokens)
-            * suite.iters.max(1);
-    let sys_tile = system_tile(view, suite, took_total, output_total);
-    [code_tile, prose_tile, prefill_tile, sys_tile]
-}
-
-fn summary_tiles(view: &BenchView) -> [Tile; 4] {
-    let n = view.iterations.len();
-    let n_f = (n as f64).max(1.0);
-    let mean = |field: fn(&IterStat) -> f64| view.iterations.iter().map(field).sum::<f64>() / n_f;
-    let mean_decode = mean(|sample| sample.decode_tok_s);
-    let best_decode = view
-        .iterations
-        .iter()
-        .map(|sample| sample.decode_tok_s)
-        .fold(0.0, f64::max);
-    let mean_ttft = mean(|sample| sample.ttft_ms);
-    let mean_prefill = mean(|sample| sample.prefill_tok_s);
-    let mean_k = mean(|sample| sample.mean_k);
-    let mean_accept = mean(|sample| sample.accept_rate_pct);
-    let prompt = shared_count(view.iterations.iter().map(|sample| sample.prompt_tokens));
-    let cached = shared_count(view.iterations.iter().map(|sample| sample.cached_tokens));
-    let output_each = shared_count(view.iterations.iter().map(|sample| sample.output_tokens));
-    let output_total: usize = view
-        .iterations
-        .iter()
-        .map(|sample| sample.output_tokens)
-        .sum();
-    let took_total: f64 = view.iterations.iter().map(|sample| sample.took_ms).sum();
-    let tpot = if mean_decode > 0.0 {
-        1000.0 / mean_decode
-    } else {
-        0.0
-    };
-    let decode_detail = if n > 1 {
-        format!("best {best_decode:.1} tok/s · TPOT {tpot:.1} ms")
-    } else {
-        format!("TPOT {tpot:.1} ms · {output_each} tokens")
-    };
-    let decode_caption = if mean_k > 0.0 || mean_accept > 0.0 {
-        format!("Speculative · {mean_k:.2} tok/step · {mean_accept:.1}% accept")
-    } else {
-        "Greedy target decode".to_owned()
-    };
-    let prefill_value = if prompt.saturating_sub(cached) == 0 {
-        "Prefix cached".to_owned()
-    } else {
-        format!("{mean_prefill:.1} tok/s")
-    };
-    let prefill_caption = if let Some(load) = view.cold_load_ms {
-        format!("{prompt} prompt · cold load {}", duration(load))
-    } else {
-        format!("{prompt} prompt · {cached} reused")
-    };
-    let energy = EnergyAgg::from_iter(view.iterations.iter());
-    let (power_title, power_value, power_detail, power_caption) =
-        power_tile(view, mean_decode, took_total, n, output_total, &energy);
-    [
-        Tile {
-            title: "Decode throughput".into(),
-            value: format!("{mean_decode:.1} tok/s"),
-            detail: decode_detail,
-            caption: decode_caption,
-        },
-        memory_tile(view),
-        Tile {
-            title: "Prompt processing".into(),
-            value: prefill_value,
-            detail: format!("TTFT {}", duration(mean_ttft)),
-            caption: prefill_caption,
-        },
-        Tile {
-            title: power_title,
-            value: power_value,
-            detail: power_detail,
-            caption: power_caption,
-        },
-    ]
-}
-
-fn power_tile(
-    view: &BenchView,
-    mean_decode: f64,
-    took_total: f64,
-    iters: usize,
-    output_total: usize,
-    energy: &EnergyAgg,
-) -> (String, String, String, String) {
-    let integrated = energy.is_integrated();
-    let watts = energy
-        .watts
-        .or_else(|| view.gpu_power_mw.map(|mw| f64::from(mw) / 1000.0));
-    if let Some(watts) = watts.filter(|value| *value > 0.0) {
-        let (title, detail, caption) = if integrated {
-            let detail = match energy.tok_per_j.filter(|value| *value > 0.0) {
-                Some(eff) => format!("{eff:.2} GPU tok/J (NVML)"),
-                None => String::new(),
-            };
-            let caption = match energy.joules {
-                Some(joules) => format!("{joules:.1} J decode · Took {}", duration(took_total)),
-                None => format!("Took {} · {}", duration(took_total), iter_phrase(iters)),
-            };
-            ("GPU power (NVML)".to_owned(), detail, caption)
-        } else {
-            let detail = if mean_decode > 0.0 {
-                format!("{:.2} GPU tok/J (snapshot)", mean_decode / watts)
-            } else {
-                String::new()
-            };
-            (
-                "GPU power".to_owned(),
-                detail,
-                format!("Took {} · {}", duration(took_total), iter_phrase(iters)),
-            )
-        };
-        (title, format!("{watts:.1} W"), detail, caption)
-    } else {
-        let caption = if let Some(hash) = &view.output_hash {
-            format!("Hash {}", short_hash(hash))
-        } else {
-            view.endpoint_host.clone().unwrap_or_default()
-        };
-        (
-            "Run summary".into(),
-            duration(took_total),
-            format!("{output_total} output tokens"),
-            caption,
-        )
-    }
-}
-
-fn memory_tile(view: &BenchView) -> Tile {
-    let Some(memory) = view.memory.as_ref().filter(|memory| memory.total_bytes > 0) else {
-        return Tile {
-            title: "Unified memory".into(),
-            value: "—".into(),
-            detail: String::new(),
-            caption: String::new(),
-        };
-    };
-    let used = memory.used_bytes as f64 / GIB;
-    let total = memory.total_bytes as f64 / GIB;
-    let available = memory.available_bytes as f64 / GIB;
-    let fraction = (memory.used_bytes as f64 / memory.total_bytes as f64).clamp(0.0, 1.0);
-    let blocks = ((fraction * 12.0).round() as usize).min(12);
-    let bar = format!(
-        "{}{} {:.0}%",
-        "█".repeat(blocks),
-        "░".repeat(12 - blocks),
-        fraction * 100.0
-    );
-    let mut caption = format!("{available:.1} GiB available");
-    if let Some(rss) = view.rss_mib {
-        caption.push_str(&format!(" · RSS {rss} MiB"));
-    }
-    Tile {
-        title: "Unified memory".into(),
-        value: format!("{used:.1} / {total:.1} GiB"),
-        detail: bar,
-        caption,
-    }
-}
-
 fn shared_count(values: impl Iterator<Item = usize>) -> usize {
     let values: Vec<usize> = values.collect();
     if values.is_empty() {
@@ -2097,15 +2287,6 @@ fn shared_count(values: impl Iterator<Item = usize>) -> usize {
         values[0]
     } else {
         values.iter().sum::<usize>() / values.len()
-    }
-}
-
-fn iter_phrase(n: usize) -> String {
-    let n = n.max(1);
-    if n == 1 {
-        "1 iter".to_owned()
-    } else {
-        format!("{n} iters")
     }
 }
 
@@ -2120,134 +2301,6 @@ fn short_hash(hash: &str) -> &str {
     &hash[..end]
 }
 
-fn render_tiles_with(
-    tiles: &[Tile; 4],
-    width: usize,
-    columns: Option<(usize, usize)>,
-    color: bool,
-) -> String {
-    let mut out = String::new();
-    if let Some((left, right)) = columns {
-        out.push_str(&side_by_side(&tiles[0], &tiles[1], left, right, color));
-        out.push_str(&side_by_side(&tiles[2], &tiles[3], left, right, color));
-    } else {
-        for tile in tiles {
-            for line in draw_tile(tile, width, color) {
-                out.push_str(&line);
-                out.push('\n');
-            }
-        }
-    }
-    out
-}
-
-/// Balanced 50/50 columns for the 3-workload (`Code` / `Prose` / `Prefill 2K` / `System`) suite.
-fn suite_column_widths(width: usize) -> Option<(usize, usize)> {
-    if width < 68 {
-        return None;
-    }
-    let gap = 1;
-    let left = (width - gap) / 2;
-    Some((left, width - gap - left))
-}
-
-/// Outer widths of the two tile columns for single-prompt runs. The left column stays wide
-/// enough for `Speculative · 4.74 tok/step · 86.3% accept` once the terminal is 80 columns.
-fn column_widths(width: usize) -> Option<(usize, usize)> {
-    if width < 68 {
-        return None;
-    }
-    let gap = 1;
-    let left_min = 46;
-    let right_min = 24;
-    let mut left = (width - gap) / 2;
-    if left < left_min && width - gap >= left_min + right_min {
-        left = left_min;
-    }
-    Some((left, width - gap - left))
-}
-
-fn side_by_side(
-    left: &Tile,
-    right: &Tile,
-    left_width: usize,
-    right_width: usize,
-    color: bool,
-) -> String {
-    let left_lines = draw_tile(left, left_width, color);
-    let right_lines = draw_tile(right, right_width, color);
-    let mut out = String::new();
-    for (left_line, right_line) in left_lines.iter().zip(right_lines.iter()) {
-        out.push_str(left_line);
-        out.push(' ');
-        out.push_str(right_line);
-        out.push('\n');
-    }
-    out
-}
-
-fn draw_tile(tile: &Tile, outer: usize, color: bool) -> [String; 5] {
-    let outer = outer.max(4);
-    let inner = outer - 2;
-    [
-        border_top(&tile.title, outer, color),
-        content_line(&pad(&tile.value), inner, "1", color),
-        content_line(&pad(&tile.detail), inner, BLUE, color),
-        content_line(&pad(&tile.caption), inner, MUTED, color),
-        border_bottom(outer, color),
-    ]
-}
-
-fn pad(text: &str) -> String {
-    if text.is_empty() {
-        String::new()
-    } else {
-        format!(" {text}")
-    }
-}
-
-fn border_top(title: &str, outer: usize, color: bool) -> String {
-    let prefix = "┌─";
-    let suffix = "┐";
-    let fixed = prefix.chars().count() + suffix.chars().count();
-    let max_label = outer.saturating_sub(fixed + 1);
-    let mut label = format!(" {title} ");
-    if label.chars().count() > max_label {
-        let keep = max_label.saturating_sub(1);
-        let text: String = title.chars().take(keep).collect();
-        label = format!(" {text}");
-        if label.chars().count() > max_label {
-            label = label.chars().take(max_label).collect();
-        }
-    }
-    let dashes = outer.saturating_sub(fixed + label.chars().count());
-    format!(
-        "{}{}{}{}",
-        paint(prefix, MUTED, color),
-        paint(&label, BLUE, color),
-        paint(&"─".repeat(dashes), MUTED, color),
-        paint(suffix, MUTED, color),
-    )
-}
-
-fn border_bottom(outer: usize, color: bool) -> String {
-    format!(
-        "{}{}{}",
-        paint("└", MUTED, color),
-        paint(&"─".repeat(outer.saturating_sub(2)), MUTED, color),
-        paint("┘", MUTED, color),
-    )
-}
-
-fn content_line(text: &str, inner: usize, style: &str, color: bool) -> String {
-    format!(
-        "{}{}{}",
-        paint("│", MUTED, color),
-        paint(&fit(text, inner), style, color),
-        paint("│", MUTED, color),
-    )
-}
-
 fn ctx_range(prompt_tokens: usize, completion_tokens: usize) -> String {
     format!(
         "{} → {}",
@@ -2258,218 +2311,10 @@ fn ctx_range(prompt_tokens: usize, completion_tokens: usize) -> String {
 
 fn rate_cell(rate: f64) -> String {
     if rate > 0.0 {
-        format!("{rate:.1}")
+        group_decimal(rate)
     } else {
         "—".to_owned()
     }
-}
-
-fn render_workloads(suite: &SuiteSummary, color: bool) -> String {
-    let mut out = String::new();
-    out.push_str(&paint(" Workloads", BLUE, color));
-    out.push('\n');
-    out.push_str(&paint(
-        &result_row([
-            "Workload",
-            "Status",
-            "ctx start → end",
-            "Prefill/s",
-            "Decode/s",
-            "Reused",
-            "TTFT",
-            "Took",
-        ]),
-        MUTED,
-        color,
-    ));
-    out.push('\n');
-    let n = suite.iters.max(1) as f64;
-    for w in [&suite.prefill, &suite.code, &suite.prose] {
-        let decode = if w.output_tokens > 1 {
-            rate_cell(w.decode_tok_s)
-        } else {
-            "—".to_owned()
-        };
-        out.push_str(&result_row([
-            w.label,
-            "Done",
-            &ctx_range(w.prompt_tokens, w.output_tokens),
-            &rate_cell(w.prefill_tok_s),
-            &decode,
-            &group_count(w.cached_tokens),
-            &duration(w.ttft_ms),
-            &duration(w.took_ms / n),
-        ]));
-        out.push('\n');
-    }
-    out
-}
-
-fn result_row([name, status, ctx, prefill, decode, reused, ttft, took]: [&str; 8]) -> String {
-    format!(
-        "{name:<13}{status:<7}{ctx:>22}{prefill:>12}{decode:>11}{reused:>8}{ttft:>8}{took:>8}"
-    )
-}
-
-fn render_iterations(view: &BenchView, color: bool) -> String {
-    let mut out = String::new();
-    out.push_str(&paint(" Iterations", BLUE, color));
-    out.push('\n');
-    out.push_str(&paint(
-        &iter_row([
-            "Iter",
-            "Status",
-            "ctx start → end",
-            "Prefill/s",
-            "Decode/s",
-            "Reused",
-            "TTFT",
-            "Took",
-        ]),
-        MUTED,
-        color,
-    ));
-    out.push('\n');
-    for (index, sample) in view.iterations.iter().enumerate() {
-        let decode = if sample.output_tokens > 1 {
-            rate_cell(sample.decode_tok_s)
-        } else {
-            "—".to_owned()
-        };
-        out.push_str(&iter_row([
-            &format!("#{}", index + 1),
-            "Done",
-            &ctx_range(sample.prompt_tokens, sample.output_tokens),
-            &rate_cell(sample.prefill_tok_s),
-            &decode,
-            &group_count(sample.cached_tokens),
-            &duration(sample.ttft_ms),
-            &duration(sample.took_ms),
-        ]));
-        out.push('\n');
-    }
-    out
-}
-
-fn iter_row([iter, status, ctx, prefill, decode, reused, ttft, took]: [&str; 8]) -> String {
-    format!(
-        "{iter:<7}{status:<9}{ctx:>22}{prefill:>12}{decode:>11}{reused:>8}{ttft:>8}{took:>8}"
-    )
-}
-
-fn render_context_sweep(sweep: &SweepReport, color: bool) -> String {
-    let mut out = String::new();
-    out.push_str(&paint(
-        &format!(
-            " Context sweep — median of {} iter{} · {} decode tokens",
-            sweep.iters,
-            if sweep.iters == 1 { "" } else { "s" },
-            group_count(sweep.decode_tokens)
-        ),
-        BLUE,
-        color,
-    ));
-    out.push('\n');
-    out.push_str(&paint(
-        &format!(
-            "{target:>9}  {ctx:>22}{prefill:>12}{decode:>11}{tokj:>11}{draft:>9}{reused:>9}{ttft:>8}  {status}",
-            target = "Target",
-            ctx = "ctx start → end",
-            prefill = "Prefill/s",
-            decode = "Decode/s",
-            tokj = "GPU tok/J",
-            draft = "Draft",
-            reused = "Reused",
-            ttft = "TTFT",
-            status = "Status",
-        ),
-        MUTED,
-        color,
-    ));
-    out.push('\n');
-    for row in &sweep.rows {
-        if let Some(reason) = &row.skipped_reason {
-            out.push_str(&format!(
-                "{:>9}  {:>22}{:>12}{:>11}{:>11}{:>9}{:>9}{:>8}  SKIPPED {reason}",
-                group_count(row.target_ctx),
-                "—",
-                "—",
-                "—",
-                "—",
-                "—",
-                "—",
-                "—",
-            ));
-        } else {
-            let decode = if row.ctx_end > row.ctx_start {
-                rate_cell(row.decode_tok_s)
-            } else {
-                "—".to_owned()
-            };
-            let tok_per_j = row
-                .gpu_tok_per_j
-                .filter(|value| *value > 0.0)
-                .map(|value| format!("{value:.2}"))
-                .unwrap_or_else(|| "—".to_owned());
-            out.push_str(&format!(
-                "{:>9}  {:>22}{:>12}{:>11}{:>11}{:>9}{:>9}{:>8}  done{}",
-                group_count(row.target_ctx),
-                ctx_range(row.ctx_start, row.ctx_end.saturating_sub(row.ctx_start)),
-                rate_cell(row.prefill_tok_s),
-                decode,
-                tok_per_j,
-                if row.accept_rate_pct > 0.0 {
-                    format!("{:.1}%", row.accept_rate_pct)
-                } else {
-                    "—".to_owned()
-                },
-                group_count(row.cached_tokens),
-                duration(row.ttft_ms),
-                if row.cached_tokens > 0 {
-                    format!(" · {} cached tokens", group_count(row.cached_tokens))
-                } else {
-                    String::new()
-                },
-            ));
-        }
-        out.push('\n');
-    }
-    out
-}
-
-fn split_line(
-    width: usize,
-    left: &str,
-    right: &str,
-    left_style: &str,
-    right_style: &str,
-    color: bool,
-) -> String {
-    let left_width = left.chars().count();
-    let room = width.saturating_sub(left_width + 1);
-    let right: String = right.chars().take(room).collect();
-    let gap = width.saturating_sub(left_width + right.chars().count());
-    format!(
-        "{}{}{}\n",
-        paint(left, left_style, color),
-        " ".repeat(gap),
-        paint(&right, right_style, color),
-    )
-}
-
-fn paint(text: &str, style: &str, color: bool) -> String {
-    if color && !text.is_empty() && !style.is_empty() {
-        format!("\x1b[{style}m{text}\x1b[0m")
-    } else {
-        text.to_owned()
-    }
-}
-
-fn fit(text: &str, width: usize) -> String {
-    let mut out: String = text.chars().take(width).collect();
-    let missing = width.saturating_sub(out.chars().count());
-    out.extend(std::iter::repeat_n(' ', missing));
-    out
 }
 
 fn clean(text: &str) -> String {
@@ -2479,6 +2324,7 @@ fn clean(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::ThemeName;
 
     fn sample(decode: f64, mean_k: f64, accept: f64, cached: usize) -> IterStat {
         IterStat {
@@ -2532,15 +2378,15 @@ mod tests {
     #[test]
     fn iteration_table_matches_the_monitor_columns() {
         let text = plain(&view(vec![sample(146.0, 0.0, 0.0, 0)], None, true), 100);
-        assert!(text.contains("ctx start → end"), "{text}");
+        assert!(text.contains("Context start → end"), "{text}");
         assert!(text.contains("Prefill/s"), "{text}");
         assert!(text.contains("Decode/s"), "{text}");
         assert!(text.contains("42 → 170"), "{text}");
         assert!(text.contains("426.7"), "{text}");
         assert!(text.contains("146.0"), "{text}");
         assert!(text.contains("75ms"), "{text}");
-        assert!(text.contains("model fixture-model"), "{text}");
-        assert!(text.contains("quant NVFP4"), "{text}");
+        assert!(text.contains("fixture-model"), "{text}");
+        assert!(text.contains("NVFP4   ·   "), "{text}");
         assert!(text.contains("bare v0.8.0"), "{text}");
         assert!(!text.contains('\u{1b}'));
         assert!(!text.contains("BARE_BENCH_JSON"));
@@ -2625,14 +2471,14 @@ mod tests {
         });
         report.gpu_power_mw = Some(11_200);
         let text = plain(&report, 92);
-        assert!(text.contains("Code decode"), "{text}");
-        assert!(text.contains("Prose decode"), "{text}");
-        assert!(text.contains("Prompt processing (2K)"), "{text}");
-        assert!(text.contains("Memory & GPU power"), "{text}");
+        assert!(text.contains("CODE"), "{text}");
+        assert!(text.contains("PROSE"), "{text}");
+        assert!(text.contains("PREFILL 2K"), "{text}");
+        assert!(text.contains("GPU POWER"), "{text}");
         assert!(text.contains("162.1 tok/s"), "{text}");
         assert!(text.contains("67.4 tok/s"), "{text}");
-        assert!(text.contains("1440.0 tok/s"), "{text}");
-        assert!(text.contains("Workloads"), "{text}");
+        assert!(text.contains("1,440.0 tok/s"), "{text}");
+        assert!(text.contains("WORKLOADS"), "{text}");
         assert!(text.contains("Prefill 2K"), "{text}");
         assert!(text.contains("Code"), "{text}");
         assert!(text.contains("Prose"), "{text}");
@@ -2696,10 +2542,10 @@ mod tests {
             rows: vec![row.clone(), skipped],
         });
         let text = plain(&report, 120);
-        assert!(text.contains("Context sweep"), "{text}");
-        assert!(text.contains("ctx start → end"), "{text}");
+        assert!(text.contains("CONTEXT SWEEP"), "{text}");
+        assert!(text.contains("Context start → end"), "{text}");
         assert!(text.contains("2,048 → 2,304"), "{text}");
-        assert!(text.contains("1421.3"), "{text}");
+        assert!(text.contains("1,421.3"), "{text}");
         assert!(text.contains("146.0"), "{text}");
         assert!(text.contains("92.1%"), "{text}");
         assert!(text.contains("262,144 + 256 exceeds max context 262,144"), "{text}");
@@ -2762,62 +2608,48 @@ mod tests {
 
     #[test]
     fn tiles_cover_speculative_cached_and_power_states() {
-        // 80 columns splits into ~39-wide tiles, which clips this caption.
-        let spec = plain(
-            &view(vec![sample(146.0, 4.74, 86.3, 0)], Some(36_800), false),
-            120,
-        );
-        assert!(spec.contains("Speculative · 4.74 tok/step · 86.3% accept"));
-        let eighty = plain(
-            &view(vec![sample(146.0, 4.74, 86.3, 0)], Some(36_800), false),
-            80,
-        );
-        assert!(eighty.contains("Speculative · 4.74 tok/step · 86.3% accept"));
-        assert!(eighty
-            .lines()
-            .find(|line| line.contains("Decode throughput"))
-            .unwrap()
-            .contains("Unified memory"));
-        assert!(spec.contains("426.7 tok/s"));
-        assert!(spec.contains("42 prompt · 0 reused"));
-        assert!(spec.contains("36.8 W"));
-        assert!(spec.contains("tok/J"));
-        assert!(spec.contains("GPU power"));
-        assert!(!spec.contains("Run summary"));
-        let titles = spec
-            .lines()
-            .find(|line| line.contains("Decode throughput"))
-            .unwrap();
-        assert!(titles.contains("Unified memory"));
+        for width in [120, 80] {
+            let spec = plain(
+                &view(vec![sample(146.0, 4.74, 86.3, 0)], Some(36_800), false),
+                width,
+            );
+            let decode = spec
+                .lines()
+                .find(|line| line.starts_with("   PROMPT ") && line.contains("tok/s"))
+                .unwrap();
+            assert!(decode.contains("146.0 tok/s"), "{spec}");
+            assert!(decode.contains("4.74") && decode.contains("86.3%"), "{spec}");
+            assert!(spec.contains("426.7 tok/s"), "{spec}");
+            assert!(spec.contains("42 prompt · 0 reused"), "{spec}");
+            assert!(spec.contains("36.8 W"), "{spec}");
+            assert!(spec.contains("GPU tok/J · snapshot"), "{spec}");
+            assert!(spec.contains("GPU POWER"), "{spec}");
+            assert!(!spec.contains("RUN SUMMARY"), "{spec}");
+            assert!(spec.lines().all(|line| line.chars().count() <= width), "{spec}");
+        }
 
         let cached = plain(&view(vec![sample(10.0, 0.0, 0.0, 42)], None, false), 80);
         assert!(cached.contains("Prefix cached"));
         assert!(cached.contains("42 prompt · 42 reused"));
-        assert!(cached.contains("Greedy target decode"));
-        assert!(cached.contains("Run summary"));
+        assert!(cached.contains("RUN SUMMARY"));
         assert!(cached.contains("127.0.0.1"));
-        assert!(!cached.contains("0.0% accept"));
-        assert!(!cached.contains("0.00 tok/step"));
-        assert!(!cached.contains("mean_k"));
-        assert!(!cached.contains("GPU power"));
+        assert!(!cached.contains("0.0%"));
+        assert!(!cached.contains("0.00"));
+        assert!(!cached.contains("GPU POWER"));
 
         let local = plain(&view(vec![sample(146.0, 0.0, 0.0, 0)], None, true), 120);
-        assert!(local.contains("42 prompt · cold load 1.5s"));
-        assert!(local.contains("Hash abcdef012345"));
-        assert!(local.contains("RSS 4096 MiB"));
-        assert!(local.contains("76.0 / 128.0 GiB"));
-        assert!(local.contains("███████░░░░░ 59%"));
-        assert!(local.contains("52.0 GiB available"));
+        assert!(local.contains("42 prompt · cold load 1.5s"), "{local}");
+        assert!(local.contains("hash abcdef012345"), "{local}");
+        assert!(local.contains("RSS 4096 MiB"), "{local}");
+        assert!(local.contains("76.0 / 128.0 GiB"), "{local}");
+        assert!(local.contains("52.0 GiB free"), "{local}");
+        assert!(local.contains("local engine"), "{local}");
 
         let narrow = plain(
             &view(vec![sample(146.0, 0.0, 0.0, 0)], Some(1000), false),
             40,
         );
-        let top = narrow
-            .lines()
-            .find(|line| line.contains("Decode throughput"))
-            .unwrap();
-        assert!(!top.contains("Unified memory"));
+        assert!(narrow.lines().all(|line| line.chars().count() <= 60), "{narrow}");
     }
 
     #[test]
@@ -2830,19 +2662,24 @@ mod tests {
             ),
             80,
         );
-        assert!(text.contains("best 150.0 tok/s · TPOT"));
+        assert!(text.contains("best 150.0 tok/s across 2 iterations"), "{text}");
         assert!(text.contains("#2"));
     }
 
     #[test]
     fn color_escapes_do_not_change_the_visible_text() {
-        let report = view(vec![sample(146.0, 4.74, 86.3, 10)], Some(36_800), true);
-        let colored = format_report(&report, true, 80);
+        let mut report = view(vec![sample(146.0, 4.74, 86.3, 10)], Some(36_800), true);
+        report.emit_json = true;
+        let colored = format_report_with(&report, &Ink::test(ThemeName::Dark), 80);
         let plain = format_report(&report, false, 80);
-        assert!(colored.contains("\x1b[38;2;100;207;235m"));
-        assert!(colored.contains("\x1b[90m"));
-        assert!(colored.contains("\x1b[1m"));
+        // Accent and muted text painted on the dark background.
+        assert!(colored.contains("\x1b[1;38;2;34;211;238;48;2;14;15;17mBARE"), "{colored:?}");
+        assert!(colored.contains("38;2;157;165;175;48;2;14;15;17m"));
         assert_eq!(strip_ansi(&colored), plain);
+        // The JSON line stays machine-readable: the terminal is reset before it.
+        let json_line = colored.lines().find(|l| l.starts_with("BARE_BENCH_JSON ")).unwrap();
+        assert!(!json_line.contains('\u{1b}'));
+        assert!(colored.contains("\x1b[0m\nBARE_BENCH_JSON {"));
     }
 
     #[test]
@@ -2850,7 +2687,7 @@ mod tests {
         let mut report = view(vec![sample(146.0, 0.0, 0.0, 0)], None, false);
         report.emit_json = true;
         let text = format_report(&report, false, 80);
-        assert!(text.contains("BARE / BENCHMARK"));
+        assert!(text.contains("BARE / BENCH"));
         assert!(text.contains("BARE_BENCH_JSON {"));
         assert!(text.contains("\"decode_tok_s\":146.0"));
     }
@@ -2997,12 +2834,12 @@ mod tests {
         let report = integrated_suite(2);
         for width in [80, 92] {
             let text = plain(&report, width);
-            assert!(text.contains("GPU energy (NVML)"), "{text}");
-            assert!(text.contains("3.97 GPU tok/J (NVML)"), "{text}");
+            assert!(text.contains("GPU ENERGY"), "{text}");
+            assert!(text.contains("3.97 GPU tok/J · NVML"), "{text}");
             assert!(text.contains("36.8 W"), "{text}");
-            assert!(!text.contains("(snapshot)"), "{text}");
+            assert!(!text.contains("· snapshot"), "{text}");
             assert!(!text.contains("60.0 W"), "{text}");
-            assert_label_line_fits(&text, "GPU tok/J (NVML)", width);
+            assert_label_line_fits(&text, "GPU tok/J · NVML", width);
         }
         let json = &report.json;
         assert_eq!(json["code_gpu_tok_per_j"], json!(3.97));
@@ -3096,9 +2933,9 @@ mod tests {
         });
         report.gpu_power_mw = Some(36_800);
         let text = plain(&report, 80);
-        assert!(text.contains("GPU tok/J (snapshot)"), "{text}");
-        assert!(!text.contains("(NVML)"), "{text}");
-        assert_label_line_fits(&text, "GPU tok/J (snapshot)", 80);
+        assert!(text.contains("GPU tok/J · snapshot"), "{text}");
+        assert!(!text.contains("· NVML"), "{text}");
+        assert_label_line_fits(&text, "GPU tok/J · snapshot", 80);
     }
 
     fn strip_ansi(text: &str) -> String {
