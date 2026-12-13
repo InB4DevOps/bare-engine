@@ -1046,6 +1046,54 @@ pub enum Qwen4StreamEvent {
     },
 }
 
+/// Exact count of generated tokens that belong to the `<think>` block, from
+/// token IDs. The count includes the `<think>` and `</think>` control tokens
+/// the model generates, so `completion_tokens - reasoning_tokens` is the
+/// answer (plus EOS). With `think_prefilled` the prompt already ends in
+/// `<think>\n`, so generation starts inside the block; otherwise only a
+/// leading generated `<think>` opens it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Qwen4ReasoningCounter {
+    in_think: bool,
+    seen: usize,
+    count: usize,
+}
+
+impl Qwen4ReasoningCounter {
+    pub fn new(think_prefilled: bool) -> Self {
+        Self { in_think: think_prefilled, seen: 0, count: 0 }
+    }
+
+    /// Feeds one generated token; returns true when the count advanced.
+    pub fn push(&mut self, id: u32) -> bool {
+        let first = self.seen == 0;
+        self.seen += 1;
+        if !self.in_think {
+            if first && id == THINK_OPEN_ID {
+                self.in_think = true;
+                self.count += 1;
+                return true;
+            }
+            return false;
+        }
+        self.count += 1;
+        if id == THINK_CLOSE_ID {
+            self.in_think = false;
+        }
+        true
+    }
+
+    /// Feeds one token already classified as reasoning (structured sampling).
+    pub fn push_reasoning(&mut self) {
+        self.seen += 1;
+        self.count += 1;
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StreamState {
     Start,
@@ -1647,5 +1695,44 @@ print(json.dumps(oracle, ensure_ascii=False))
                 Qwen4StreamEvent::Content("text".into()),
             ]
         );
+    }
+
+    #[test]
+    fn reasoning_counter_counts_prefilled_think_through_close() {
+        const A: u32 = 100;
+        const EOS: u32 = EOS_TOKEN_IDS[0];
+        // Prompt ends in `<think>\n`: generation starts inside the block.
+        let mut counter = Qwen4ReasoningCounter::new(true);
+        let advanced: Vec<bool> = [A, A, A, THINK_CLOSE_ID, A, A, EOS]
+            .into_iter()
+            .map(|id| counter.push(id))
+            .collect();
+        assert_eq!(advanced, [true, true, true, true, false, false, false]);
+        assert_eq!(counter.count(), 4);
+        // A later stray `<think>` in the answer does not reopen the block.
+        assert!(!counter.push(THINK_OPEN_ID));
+        assert_eq!(counter.count(), 4);
+    }
+
+    #[test]
+    fn reasoning_counter_handles_generated_open_and_no_thinking() {
+        const A: u32 = 100;
+        let mut generated = Qwen4ReasoningCounter::new(false);
+        for id in [THINK_OPEN_ID, A, A, THINK_CLOSE_ID, A] {
+            generated.push(id);
+        }
+        assert_eq!(generated.count(), 4);
+
+        // effort=off: the template closes the block, the answer is not reasoning.
+        let mut off = Qwen4ReasoningCounter::new(false);
+        for id in [A, THINK_OPEN_ID, A, THINK_CLOSE_ID] {
+            assert!(!off.push(id));
+        }
+        assert_eq!(off.count(), 0);
+
+        let mut structured = Qwen4ReasoningCounter::new(true);
+        structured.push_reasoning();
+        structured.push_reasoning();
+        assert_eq!(structured.count(), 2);
     }
 }

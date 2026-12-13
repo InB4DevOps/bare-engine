@@ -18,7 +18,8 @@ use crate::qwen4_cache::{
     Qwen4PrefixCache, Qwen4Snapshot,
 };
 use crate::qwen4_protocol::{
-    ChatOptions, ChatValue, Qwen4ChatEncoder, Qwen4StreamEvent, Qwen4StreamParser, Qwen4Tokenizer,
+    ChatOptions, ChatValue, Qwen4ChatEncoder, Qwen4ReasoningCounter, Qwen4StreamEvent, Qwen4StreamParser,
+    Qwen4Tokenizer,
 };
 use crate::sampling::{logits_to_probs, sample_from_probs, sample_residual, Rng, SamplingParams};
 use crate::structured::{Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
@@ -813,6 +814,9 @@ pub enum Qwen4ServingEvent {
     },
     OutputTokens(usize),
     PrefillTokens(usize),
+    /// Cumulative generated tokens inside the `<think>` block, sent before the
+    /// text they decode to whenever the count advances.
+    ReasoningTokens(usize),
     Reasoning(String),
     Content(String),
     ToolCall {
@@ -844,6 +848,8 @@ pub struct Qwen4ServingStats {
     pub decode_tok_s: Option<f64>,
     pub accept_rate_pct: Option<f64>,
     pub mean_k: Option<f64>,
+    /// Exact generated tokens inside the `<think>` block (control tags included).
+    pub reasoning_tokens: Option<usize>,
 }
 
 pub struct Qwen4ServingBackend {
@@ -973,32 +979,51 @@ impl Qwen4ServingBackend {
                             job.request.effort != "off",
                         );
                         let mut decode_error = None;
-                        let mut emit = |delta| match delta {
-                            TokenEvent::Start {
-                                prompt_tokens,
-                                cached_tokens,
-                            } => (job.on_event)(Qwen4ServingEvent::Start {
-                                prompt_tokens,
-                                cached_tokens,
-                            }),
-                            TokenEvent::Output => (job.on_event)(Qwen4ServingEvent::OutputTokens(1)),
-                            TokenEvent::Prefill(count) => (job.on_event)(Qwen4ServingEvent::PrefillTokens(count)),
-                            TokenEvent::Structured(event) => match event {
-                                StructuredEvent::Reasoning(text) if !text.is_empty() => {
-                                    (job.on_event)(Qwen4ServingEvent::Reasoning(text))
+                        let mut reasoning =
+                            Qwen4ReasoningCounter::new(job.request.effort != "off");
+                        let mut emit = |delta| {
+                            let advanced = match &delta {
+                                TokenEvent::Structured(
+                                    StructuredEvent::Reasoning(_) | StructuredEvent::Boundary,
+                                ) => {
+                                    reasoning.push_reasoning();
+                                    true
                                 }
-                                StructuredEvent::Content(text) if !text.is_empty() => {
-                                    (job.on_event)(Qwen4ServingEvent::Content(text))
-                                }
-                                _ => true,
-                            },
-                            TokenEvent::Token(id) => match writer.token(id, job.on_event) {
-                                Ok(accepted) => accepted,
-                                Err(error) => {
-                                    decode_error = Some(error);
-                                    false
-                                }
-                            },
+                                TokenEvent::Token(id) => reasoning.push(*id),
+                                _ => false,
+                            };
+                            if advanced
+                                && !(job.on_event)(Qwen4ServingEvent::ReasoningTokens(reasoning.count()))
+                            {
+                                return false;
+                            }
+                            match delta {
+                                TokenEvent::Start {
+                                    prompt_tokens,
+                                    cached_tokens,
+                                } => (job.on_event)(Qwen4ServingEvent::Start {
+                                    prompt_tokens,
+                                    cached_tokens,
+                                }),
+                                TokenEvent::Output => (job.on_event)(Qwen4ServingEvent::OutputTokens(1)),
+                                TokenEvent::Prefill(count) => (job.on_event)(Qwen4ServingEvent::PrefillTokens(count)),
+                                TokenEvent::Structured(event) => match event {
+                                    StructuredEvent::Reasoning(text) if !text.is_empty() => {
+                                        (job.on_event)(Qwen4ServingEvent::Reasoning(text))
+                                    }
+                                    StructuredEvent::Content(text) if !text.is_empty() => {
+                                        (job.on_event)(Qwen4ServingEvent::Content(text))
+                                    }
+                                    _ => true,
+                                },
+                                TokenEvent::Token(id) => match writer.token(id, job.on_event) {
+                                    Ok(accepted) => accepted,
+                                    Err(error) => {
+                                        decode_error = Some(error);
+                                        false
+                                    }
+                                },
+                            }
                         };
                         let mut result = run_lane(
                             lane.as_mut(),
@@ -1014,6 +1039,7 @@ impl Qwen4ServingBackend {
                         if let Some(error) = decode_error {
                             return Err(error);
                         }
+                        result.reasoning_tokens = Some(reasoning.count());
                         if result.finish_reason != "cancelled" {
                             writer.finish(job.on_event)?;
                         }
@@ -2503,6 +2529,35 @@ mod tests {
         assert!(stats[2].cached_tokens > 0);
         assert_eq!(*completed_while_peer_running.lock().unwrap(), Some(2));
         assert_eq!(stats[3].finish_reason, "cancelled");
+        // Prefilled `<think>`: every generated token through `</think>` is reasoning,
+        // on both the token-ID (lane 0) and structured-sampler (lane 1) paths.
+        for (index, reasoning) in [(0, "check"), (1, "verify")] {
+            let exact = tok.tokenize_segment(reasoning, false).unwrap().len() + 1;
+            assert_eq!(stats[index].reasoning_tokens, Some(exact));
+            let counts: Vec<usize> = output[index]
+                .iter()
+                .filter_map(|event| match event {
+                    Qwen4ServingEvent::ReasoningTokens(count) => Some(*count),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(counts, (1..=exact).collect::<Vec<_>>());
+            // The final count is reported before any answer content.
+            let last_count = output[index]
+                .iter()
+                .rposition(|event| matches!(event, Qwen4ServingEvent::ReasoningTokens(_)))
+                .unwrap();
+            let first_content = output[index]
+                .iter()
+                .position(|event| {
+                    matches!(event, Qwen4ServingEvent::Content(_) | Qwen4ServingEvent::ToolCall { .. })
+                })
+                .unwrap();
+            assert!(last_count < first_content);
+        }
+        // effort=off: no thinking block, an exact zero.
+        assert_eq!(stats[2].reasoning_tokens, Some(0));
+        assert!(!output[2].iter().any(|event| matches!(event, Qwen4ServingEvent::ReasoningTokens(_))));
         let output_text = |events: &[Qwen4ServingEvent]| {
             events
                 .iter()

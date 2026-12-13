@@ -424,6 +424,7 @@ impl InferenceBackend for QwenBackend {
             accept_rate_pct: None,
             mean_k: None,
             prefix_cache_hit: Some(reuse > 0),
+            reasoning_tokens: None,
         })
     }
 }

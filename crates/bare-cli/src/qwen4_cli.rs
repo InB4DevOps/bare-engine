@@ -12,7 +12,7 @@ use bare_model::qwen4_batch::{
 };
 use bare_model::qwen4_config::{drafter_dir_for, MULTIMODAL_REJECT_MESSAGE};
 use bare_model::qwen4_engine::{ExpertMode, Qwen4Engine, Qwen4TapMode};
-use bare_model::qwen4_protocol::{ChatOptions, ChatValue};
+use bare_model::qwen4_protocol::{ChatOptions, ChatValue, Qwen4ReasoningCounter};
 use bare_model::qwen4_spec::{
     generate_dflash2_sampled_stream, generate_dflash2_stream,
     generate_dflash2_structured_stream, DflashOutput, SpecOptions,
@@ -1339,6 +1339,7 @@ impl Qwen4ServeBackend {
         };
         let tools: Vec<Value> = params.tools.clone().unwrap_or_default();
         let mut parser = Qwen4StreamParser::new(&tools, "qwen4-serve", effort != "off");
+        let mut reasoning = Qwen4ReasoningCounter::new(effort != "off");
         let schema = match &params.response_format {
             ResponseFormat::Text => None,
             ResponseFormat::JsonObject => Some(Schema::object()),
@@ -1373,6 +1374,7 @@ impl Qwen4ServeBackend {
                         &eos_ids,
                         &self.text,
                         &mut parser,
+                        &mut reasoning,
                         on_event,
                         &mut stats,
                         &t_request,
@@ -1390,6 +1392,9 @@ impl Qwen4ServeBackend {
                             }
                             if first.is_none() {
                                 first = Some(Instant::now());
+                            }
+                            if !emit_structured_reasoning(&event, &mut reasoning, on_event, &mut stats) {
+                                return false;
                             }
                             let text = match event {
                                 StructuredEvent::Reasoning(t) => Qwen4StreamEvent::Reasoning(t),
@@ -1441,7 +1446,11 @@ impl Qwen4ServeBackend {
                         stats.finish_reason = "cancelled".into();
                         break;
                     }
-                    let delta = match sampler.accept(token)? {
+                    let event = sampler.accept(token)?;
+                    if !emit_structured_reasoning(&event, &mut reasoning, on_event, &mut stats) {
+                        break;
+                    }
+                    let delta = match event {
                         StructuredEvent::Reasoning(t) => Some(Qwen4StreamEvent::Reasoning(t)),
                         StructuredEvent::Content(t) => Some(Qwen4StreamEvent::Content(t)),
                         StructuredEvent::End => {
@@ -1469,7 +1478,8 @@ impl Qwen4ServeBackend {
                 let g = generate_stream(engine, &prompt[reuse..], max_new, &sampling, &mut |ids| {
                     out_ids.extend_from_slice(ids);
                     collect_events(
-                        ids, &eos_ids, &self.text, &mut parser, on_event, &mut stats, &t_request, &mut first,
+                        ids, &eos_ids, &self.text, &mut parser, &mut reasoning, on_event, &mut stats,
+                        &t_request, &mut first,
                     ) && !ids.iter().any(|id| eos_ids.contains(id))
                 })?;
                 if stats.finish_reason != "cancelled" && g.token_ids.last().is_some_and(|t| eos_ids.contains(t)) {
@@ -1495,6 +1505,7 @@ impl Qwen4ServeBackend {
         }
         stats.completion_tokens = gen.token_ids.len();
         stats.decode_tok_s = (gen.decode_tok_s > 0.0).then_some(gen.decode_tok_s);
+        stats.reasoning_tokens = Some(reasoning.count());
         stats.prefix_cache_hit = Some(cached > 0);
         stats.ssd_spilled = false;
         drop(rt);
@@ -1611,12 +1622,33 @@ fn emit_server_event(
     }
 }
 
+/// Counts one structured-sampler token toward reasoning and reports the new total.
+/// Every token up to the sampler's `</think>` boundary is reasoning.
+fn emit_structured_reasoning(
+    event: &StructuredEvent,
+    reasoning: &mut Qwen4ReasoningCounter,
+    on_event: &mut dyn FnMut(StreamEvent) -> bool,
+    stats: &mut GenerateStats,
+) -> bool {
+    if !matches!(event, StructuredEvent::Reasoning(_) | StructuredEvent::Boundary) {
+        return true;
+    }
+    reasoning.push_reasoning();
+    if on_event(StreamEvent::ReasoningTokens(reasoning.count())) {
+        true
+    } else {
+        stats.finish_reason = "cancelled".into();
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_events(
     ids: &[u32],
     eos_ids: &[u32],
     text: &Qwen4Text,
     parser: &mut Qwen4StreamParser<'_>,
+    reasoning: &mut Qwen4ReasoningCounter,
     on_event: &mut dyn FnMut(StreamEvent) -> bool,
     stats: &mut GenerateStats,
     t_request: &Instant,
@@ -1628,6 +1660,15 @@ fn collect_events(
     }
     if first.is_none() {
         *first = Some(Instant::now());
+    }
+    // Count before decoding so the total precedes the text it covers.
+    let mut advanced = false;
+    for &id in ids {
+        advanced |= reasoning.push(id);
+    }
+    if advanced && !on_event(StreamEvent::ReasoningTokens(reasoning.count())) {
+        stats.finish_reason = "cancelled".into();
+        return false;
     }
     let visible: Vec<u32> = ids
         .iter()
@@ -1682,6 +1723,7 @@ fn qwen4_stats(stats: Qwen4ServingStats) -> GenerateStats {
         accept_rate_pct: stats.accept_rate_pct,
         mean_k: stats.mean_k,
         prefix_cache_hit: Some(stats.cached_tokens > 0),
+        reasoning_tokens: stats.reasoning_tokens,
     }
 }
 
@@ -1951,6 +1993,7 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
                         }
                         Qwen4ServingEvent::OutputTokens(tokens) => StreamEvent::OutputTokens(tokens),
                         Qwen4ServingEvent::PrefillTokens(tokens) => StreamEvent::PrefillTokens(tokens),
+                        Qwen4ServingEvent::ReasoningTokens(tokens) => StreamEvent::ReasoningTokens(tokens),
                         Qwen4ServingEvent::Reasoning(text) => StreamEvent::Reasoning(text),
                         Qwen4ServingEvent::Content(text) => StreamEvent::Content(text),
                         Qwen4ServingEvent::ToolCall { index, id, name, arguments } => {
