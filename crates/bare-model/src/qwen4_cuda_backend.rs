@@ -25,7 +25,7 @@ use bare_cuda::qwen4_kernels::{
     DeltaNetIn, Dense, MoeMode, MoeRouting, MoeScratch, NvFp4Experts, PleTable, Pos, QsaCache,
     QsaIndexer, QsaSelection, Qwen4Kernels, Rows, SharedExpert, DN_CONV_DIM, DN_HEAD_DIM,
     DN_QK_HEADS, DN_V_HEADS, HC, HC_LOWRANK, HIDDEN, IDX_HEADS, IDX_HEAD_DIM, IDX_RATIO,
-    PLE_CONV_STATE, QSA_HEADS, QSA_HEAD_DIM, QSA_KV_HEADS, QSA_ROT_DIM, RESID,
+    PLE_CONV_STATE, QSA_ATTN_SUBROWS, QSA_HEADS, QSA_HEAD_DIM, QSA_KV_HEADS, QSA_ROT_DIM, RESID,
 };
 use bare_cuda::{CudaContext, CudaError, CudaGraphExec, CudaStream, DeviceBuffer};
 use bare_runtime::mem_guard::MemoryGuard;
@@ -173,10 +173,13 @@ fn prefill_state_and_scratch_bytes(
         alloc_pad(cmul(QSA_ROWS, cmul(d.max_sel, 4)?)?),
         alloc_pad(cmul(QSA_ROWS, 4)?),
         alloc_pad(cmul(
-            QSA_ROWS,
+            QSA_ROWS.min(QSA_ATTN_SUBROWS),
             cmul(QSA_HEADS, cmul(splits, cmul(QSA_HEAD_DIM, 4)?)?)?,
         )?),
-        alloc_pad(cmul(QSA_ROWS, cmul(QSA_HEADS, cmul(splits, 8)?)?)?),
+        alloc_pad(cmul(
+            QSA_ROWS.min(QSA_ATTN_SUBROWS),
+            cmul(QSA_HEADS, cmul(splits, 8)?)?,
+        )?),
         alloc_pad(cmul(cadd(QSA_ROWS, IDX_RATIO)?, cmul(IDX_HEAD_DIM, 2)?)?),
         cmul(
             linear_layers,
@@ -761,8 +764,14 @@ impl CudaQwen4Backend {
             scores: sbuf(&mut a, QSA_ROWS * max_blocks * 4)?,
             sel_idx: sbuf(&mut a, QSA_ROWS * max_sel * 4)?,
             sel_cnt: sbuf(&mut a, QSA_ROWS * 4)?,
-            o_part: sbuf(&mut a, QSA_ROWS * QSA_HEADS * splits * QSA_HEAD_DIM * 4)?,
-            ml: sbuf(&mut a, QSA_ROWS * QSA_HEADS * splits * 2 * 4)?,
+            o_part: sbuf(
+                &mut a,
+                QSA_ROWS.min(QSA_ATTN_SUBROWS) * QSA_HEADS * splits * QSA_HEAD_DIM * 4,
+            )?,
+            ml: sbuf(
+                &mut a,
+                QSA_ROWS.min(QSA_ATTN_SUBROWS) * QSA_HEADS * splits * 2 * 4,
+            )?,
             tail_s: sbuf(&mut a, (QSA_ROWS + IDX_RATIO) * IDX_HEAD_DIM * 2)?,
             ple_emb: sbuf(&mut a, r * c.ple_embed_dim * 2)?,
             ple_kp: sbuf(&mut a, r * RESID * 2)?,
@@ -2087,6 +2096,14 @@ impl Net {
             count: sc.sel_cnt,
             max_sel: d.max_sel as i32,
         };
+        if matches!(st.pos, Pos::Device(_)) && m > QSA_ROWS {
+            return Err(CudaError {
+                code: -1,
+                name: String::from("InvalidArgument"),
+                message: format!("QSA Pos::Device requires m ({m}) <= QSA_ROWS ({QSA_ROWS})"),
+                op: "qsa_layer",
+            });
+        }
         let off = |ptr: u64, r: usize, width: usize| ptr + (r * width * 2) as u64;
         for q0 in (0..m).step_by(QSA_ROWS) {
             let mm = (m - q0).min(QSA_ROWS);
@@ -2134,7 +2151,7 @@ impl Net {
                 d.theta,
                 d.eps,
             )?;
-            k.qsa_sparse_attn_gated(
+            k.qsa_sparse_attn_gated_at(
                 s,
                 sc.q_out,
                 off(sc.qg, q0, QG_W),
@@ -2144,6 +2161,7 @@ impl Net {
                 sc.ml,
                 off(sc.attn, q0, ATTN_OUT),
                 mm,
+                Some(pos),
             )?;
             match st.phase {
                 Phase::Prefill => {

@@ -42,6 +42,8 @@ pub const IDX_HEAD_DIM: usize = 128;
 pub const IDX_RATIO: usize = 4;
 /// Keys per split of the sparse attention.
 pub const QSA_SPLIT: usize = 64;
+/// L2-resident row sub-slice for sparse attention (`o_part` working set <= 8.25 MiB << 24 MiB L2).
+pub const QSA_ATTN_SUBROWS: usize = 16;
 /// PLE.
 pub const PLE_HEADS: usize = 16;
 pub const PLE_HEAD_DIM: usize = 128;
@@ -312,10 +314,14 @@ pub struct Qwen4Kernels {
     idx_prep: *mut c_void,
     idx_block_keys: *mut c_void,
     idx_scores: *mut c_void,
+    idx_scores_r8: *mut c_void,
     idx_select: *mut c_void,
+    idx_select_ref: *mut c_void,
     idx_tail_commit: *mut c_void,
     attn_partial: *mut c_void,
+    attn_partial_fast: *mut c_void,
     attn_combine: *mut c_void,
+    attn_combine_fast: *mut c_void,
     router: *mut c_void,
     align: *mut c_void,
     w13_w4a16: *mut c_void,
@@ -374,10 +380,14 @@ impl Qwen4Kernels {
             idx_prep: get("qwen4_qsa_indexer_prep_bf16")?,
             idx_block_keys: get("qwen4_qsa_block_keys_bf16")?,
             idx_scores: get("qwen4_qsa_block_scores")?,
+            idx_scores_r8: get("qwen4_qsa_block_scores_r8")?,
             idx_select: get("qwen4_qsa_select")?,
+            idx_select_ref: get("qwen4_qsa_select_ref")?,
             idx_tail_commit: get("qwen4_qsa_tail_commit_bf16")?,
             attn_partial: get("qwen4_qsa_attn_partial_bf16")?,
+            attn_partial_fast: get("qwen4_qsa_attn_partial_fast_bf16")?,
             attn_combine: get("qwen4_qsa_attn_combine_gate_bf16")?,
+            attn_combine_fast: get("qwen4_qsa_attn_combine_gate_fast_bf16")?,
             router: get("qwen4_moe_router_bf16")?,
             align: get("qwen4_moe_align")?,
             w13_w4a16: get("qwen4_moe_w13_w4a16")?,
@@ -1263,6 +1273,126 @@ impl Qwen4Kernels {
                 Arg::F(eps),
             ],
         )?;
+        // When host position is known and every row in this launch satisfies C <= budget_blocks,
+        // qwen4_qsa_select takes all completed blocks directly without reading `idx.scores`.
+        let (run_scores, max_c_bound) = match pos {
+            Pos::Host(b) if b >= 0 => {
+                let max_c = ((b as usize) + m) / IDX_RATIO;
+                let capped = max_c.min(idx.max_blocks as usize);
+                (max_c > (idx.budget_blocks as usize), capped)
+            }
+            _ => (true, idx.max_blocks as usize),
+        };
+        if run_scores && m > 0 && max_c_bound > 0 {
+            if m == 1 {
+                self.launch(
+                    self.idx_scores,
+                    (cdiv(max_c_bound, 128), 1, 1),
+                    128,
+                    0,
+                    stream,
+                    [
+                        Arg::P(iq_out),
+                        Arg::P(idx.block_keys),
+                        Arg::I(m as i32),
+                        Arg::I(base),
+                        Arg::P(d_pos),
+                        Arg::P(idx.scores),
+                        Arg::I(idx.max_blocks),
+                    ],
+                )?;
+            } else {
+                self.launch(
+                    self.idx_scores_r8,
+                    (cdiv(max_c_bound, 32), cdiv(m, 8), 1),
+                    128,
+                    0,
+                    stream,
+                    [
+                        Arg::P(iq_out),
+                        Arg::P(idx.block_keys),
+                        Arg::I(m as i32),
+                        Arg::I(base),
+                        Arg::P(d_pos),
+                        Arg::P(idx.scores),
+                        Arg::I(idx.max_blocks),
+                    ],
+                )?;
+            }
+        }
+        self.launch(
+            self.idx_select,
+            (m as u32, 1, 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::I(m as i32),
+                Arg::I(base),
+                Arg::P(d_pos),
+                Arg::I(idx.budget_blocks),
+                Arg::P(idx.scores),
+                Arg::I(idx.max_blocks),
+                Arg::P(sel.idx),
+                Arg::P(sel.count),
+                Arg::I(sel.max_sel),
+            ],
+        )
+    }
+
+    /// Reference un-tiled indexer + selection pipeline (preserved for bit-exact parity verification).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexer_and_select_ref(
+        &self,
+        stream: &CudaStream,
+        iqk: u64,
+        iq_out: u64,
+        idx: &QsaIndexer,
+        sel: &QsaSelection,
+        m: usize,
+        pos: Pos,
+        theta: f32,
+        eps: f32,
+    ) -> Result<(), CudaError> {
+        ensure(sel.max_sel >= 4 * idx.budget_blocks + 3, || {
+            format!("max_sel {} < 4 * budget + 3", sel.max_sel)
+        })?;
+        let (base, d_pos) = pos.split();
+        self.launch(
+            self.idx_prep,
+            ((IDX_HEADS + 1) as u32, m as u32, 1),
+            IDX_HEAD_DIM as u32,
+            0,
+            stream,
+            [
+                Arg::P(iqk),
+                Arg::P(idx.q_ln),
+                Arg::P(iq_out),
+                Arg::P(idx.raw_tail),
+                Arg::I(m as i32),
+                Arg::I(base),
+                Arg::P(d_pos),
+                Arg::F(theta),
+                Arg::F(eps),
+            ],
+        )?;
+        self.launch(
+            self.idx_block_keys,
+            (cdiv(m + IDX_RATIO - 1, IDX_RATIO), 1, 1),
+            IDX_HEAD_DIM as u32,
+            0,
+            stream,
+            [
+                Arg::P(idx.raw_tail),
+                Arg::P(idx.k_ln),
+                Arg::P(idx.block_keys),
+                Arg::I(m as i32),
+                Arg::I(base),
+                Arg::P(d_pos),
+                Arg::F(theta),
+                Arg::F(eps),
+            ],
+        )?;
         self.launch(
             self.idx_scores,
             (cdiv(idx.max_blocks as usize, 128), m as u32, 1),
@@ -1280,7 +1410,7 @@ impl Qwen4Kernels {
             ],
         )?;
         self.launch(
-            self.idx_select,
+            self.idx_select_ref,
             (m as u32, 1, 1),
             256,
             0,
@@ -1336,10 +1466,157 @@ impl Qwen4Kernels {
 
     /// Sparse GQA attention over the selected keys with the fused output gate:
     /// `out [M, 4096] = bf16(attn * bf16(sigmoid(gate)))`, gate read from `qg`.
-    /// Scratch: `o_part [M, 16, splits, 256]` f32, `ml_part [M, 16, splits, 2]` f32 with
-    /// `splits = qsa_splits(sel.max_sel)`.
+    /// Scratch: `o_part [min(M, QSA_ATTN_SUBROWS), 16, splits, 256]` f32,
+    /// `ml_part [min(M, QSA_ATTN_SUBROWS), 16, splits, 2]` f32 with `splits = qsa_splits(sel.max_sel)`.
     #[allow(clippy::too_many_arguments)]
     pub fn qsa_sparse_attn_gated(
+        &self,
+        stream: &CudaStream,
+        q: u64,
+        qg: u64,
+        cache: &QsaCache,
+        sel: &QsaSelection,
+        o_part: u64,
+        ml_part: u64,
+        out: u64,
+        m: usize,
+    ) -> Result<(), CudaError> {
+        self.qsa_sparse_attn_gated_subrows(
+            stream,
+            q,
+            qg,
+            cache,
+            sel,
+            o_part,
+            ml_part,
+            out,
+            m,
+            None,
+            QSA_ATTN_SUBROWS,
+        )
+    }
+
+    /// Position-aware sparse GQA attention with adaptive L2-resident row sub-slicing
+    /// (`sub_rows` bounded so `sub_m * splits <= QSA_ATTN_SUBROWS * max_splits`) and
+    /// host-known active split bounding (`Pos::Host`), preserving position-invariant grids
+    /// for `Pos::Device` CUDA graph capture/replay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_sparse_attn_gated_at(
+        &self,
+        stream: &CudaStream,
+        q: u64,
+        qg: u64,
+        cache: &QsaCache,
+        sel: &QsaSelection,
+        o_part: u64,
+        ml_part: u64,
+        out: u64,
+        m: usize,
+        pos: Option<Pos>,
+    ) -> Result<(), CudaError> {
+        let max_splits = Self::qsa_splits(sel.max_sel as usize).max(1);
+        let sub_rows = match pos {
+            Some(Pos::Host(base)) if base >= 0 && m > QSA_ATTN_SUBROWS => {
+                let end_pos = (base as usize) + m;
+                let max_keys = end_pos.min(sel.max_sel as usize);
+                let piece_splits = Self::qsa_splits(max_keys).max(1).min(max_splits);
+                let cap_rows = ((QSA_ATTN_SUBROWS * max_splits) / piece_splits).max(1);
+                let target = if end_pos <= 512 {
+                    64
+                } else if end_pos <= 1024 {
+                    32
+                } else if end_pos <= 16384 {
+                    16
+                } else {
+                    8
+                };
+                target.min(cap_rows)
+            }
+            _ => QSA_ATTN_SUBROWS,
+        };
+        self.qsa_sparse_attn_gated_subrows(
+            stream, q, qg, cache, sel, o_part, ml_part, out, m, pos, sub_rows,
+        )
+    }
+
+    /// Sparse GQA attention with an explicit L2 row sub-slice size (`sub_rows >= 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_sparse_attn_gated_subrows(
+        &self,
+        stream: &CudaStream,
+        q: u64,
+        qg: u64,
+        cache: &QsaCache,
+        sel: &QsaSelection,
+        o_part: u64,
+        ml_part: u64,
+        out: u64,
+        m: usize,
+        pos: Option<Pos>,
+        sub_rows: usize,
+    ) -> Result<(), CudaError> {
+        if m == 0 {
+            return Ok(());
+        }
+        let step = sub_rows.max(1);
+        let max_splits = Self::qsa_splits(sel.max_sel as usize).max(1);
+        let max_sel_u = sel.max_sel as usize;
+        for r0 in (0..m).step_by(step) {
+            let sub_m = (m - r0).min(step);
+            let splits = match pos {
+                Some(Pos::Host(base)) if base >= 0 => {
+                    let max_keys = ((base as usize) + r0 + sub_m).min(max_sel_u);
+                    Self::qsa_splits(max_keys).max(1).min(max_splits)
+                }
+                _ => max_splits,
+            };
+            let q_sub = q + (r0 * QSA_HEADS * QSA_HEAD_DIM * 2) as u64;
+            let qg_sub = qg + (r0 * QSA_HEADS * 2 * QSA_HEAD_DIM * 2) as u64;
+            let sel_idx_sub = sel.idx + (r0 * max_sel_u * 4) as u64;
+            let sel_cnt_sub = sel.count + (r0 * 4) as u64;
+            let out_sub = out + (r0 * QSA_HEADS * QSA_HEAD_DIM * 2) as u64;
+            self.launch(
+                self.attn_partial_fast,
+                (splits as u32, QSA_KV_HEADS as u32, sub_m as u32),
+                256,
+                0,
+                stream,
+                [
+                    Arg::P(q_sub),
+                    Arg::P(cache.k),
+                    Arg::P(cache.v),
+                    Arg::P(cache.block_table),
+                    Arg::I(cache.page_size),
+                    Arg::P(sel_idx_sub),
+                    Arg::P(sel_cnt_sub),
+                    Arg::I(sel.max_sel),
+                    Arg::P(o_part),
+                    Arg::P(ml_part),
+                    Arg::I(splits as i32),
+                ],
+            )?;
+            self.launch(
+                self.attn_combine_fast,
+                (QSA_HEADS as u32, sub_m as u32, 1),
+                QSA_HEAD_DIM as u32,
+                0,
+                stream,
+                [
+                    Arg::P(o_part),
+                    Arg::P(ml_part),
+                    Arg::P(qg_sub),
+                    Arg::P(out_sub),
+                    Arg::I(sub_m as i32),
+                    Arg::I(splits as i32),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Reference single-batch sparse GQA attention (preserved for bit-exact parity verification).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_sparse_attn_gated_ref(
         &self,
         stream: &CudaStream,
         q: u64,

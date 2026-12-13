@@ -3841,3 +3841,468 @@ fn qwen4_dense_linear_fp8_bf16() {
     }
     rep.finish();
 }
+
+#[test]
+fn qwen4_qsa_stage_all_paths_match_reference_bitexact() {
+    let Some(g) = gpu() else { return };
+    const MAX_POS: usize = 33000;
+    const MAX_BLOCKS: usize = MAX_POS / IDX_RATIO + 32;
+    const BUDGET_BLOCKS: usize = 512;
+    const MAX_SEL: usize = IDX_RATIO * BUDGET_BLOCKS + (IDX_RATIO - 1);
+    const MAX_M: usize = 65;
+
+    let mut rng = Rng(0x5153_4134);
+    let q_ln = up(&bf_bytes(&rng.bf_vec(IDX_HEAD_DIM, 0.25)));
+    let k_ln = up(&bf_bytes(&rng.bf_vec(IDX_HEAD_DIM, 0.25)));
+
+    // Populate 32K+ block_keys, injecting deliberate identical duplicate block keys so radix top-k
+    // selection hits multi-way ties at `kth` and exercises ascending-index tie-breaking.
+    let mut bkeys_f = rng.bf_vec(MAX_BLOCKS * IDX_HEAD_DIM, 1.0);
+    let tie_template: Vec<f32> = (0..IDX_HEAD_DIM)
+        .map(|d| if d % 2 == 0 { 1.75 } else { -1.25 })
+        .collect();
+    for b in (12..2400).step_by(23) {
+        bkeys_f[b * IDX_HEAD_DIM..(b + 1) * IDX_HEAD_DIM].copy_from_slice(&tie_template);
+    }
+    let bkeys_init = bf_bytes(&bkeys_f);
+    let tail_init = bf_bytes(&rng.bf_vec((MAX_M + IDX_RATIO + 16) * IDX_HEAD_DIM, 1.0));
+    let iqk = up(&bf_bytes(&rng.bf_vec(
+        MAX_M * (IDX_HEADS + 1) * IDX_HEAD_DIM,
+        1.0,
+    )));
+    let q_in = up(&bf_bytes(&rng.bf_vec(
+        MAX_M * QSA_HEADS * QSA_HEAD_DIM,
+        1.0,
+    )));
+    let qg_in = up(&bf_bytes(&rng.bf_vec(
+        MAX_M * QSA_HEADS * 2 * QSA_HEAD_DIM,
+        1.0,
+    )));
+
+    // 32K+ contiguous KV cache (33,000 * 1 KiB = ~32.2 MiB K + ~32.2 MiB V > 24 MiB L2).
+    let k_cache_buf = up(&bf_bytes(&rng.bf_vec(
+        MAX_POS * QSA_KV_HEADS * QSA_HEAD_DIM,
+        1.0,
+    )));
+    let v_cache_buf = up(&bf_bytes(&rng.bf_vec(
+        MAX_POS * QSA_KV_HEADS * QSA_HEAD_DIM,
+        1.0,
+    )));
+    let page_size: i32 = 16;
+    let n_pages = MAX_POS.div_ceil(page_size as usize);
+    let page_perm: Vec<i32> = (0..n_pages)
+        .map(|pg| ((pg * 173 + 19) % n_pages) as i32)
+        .collect();
+    let block_table_buf = up(&as_bytes(&page_perm));
+
+    let splits = Qwen4Kernels::qsa_splits(MAX_SEL);
+    let bkeys_ref = up(&bkeys_init);
+    let bkeys_got = up(&bkeys_init);
+    let tail_ref = up(&tail_init);
+    let tail_got = up(&tail_init);
+    let iq_ref = zeros(MAX_M * IDX_HEADS * IDX_HEAD_DIM * 2);
+    let iq_got = zeros(MAX_M * IDX_HEADS * IDX_HEAD_DIM * 2);
+    let sc_ref = zeros(MAX_M * MAX_BLOCKS * 4);
+    let sc_got = zeros(MAX_M * MAX_BLOCKS * 4);
+    let si_ref = zeros(MAX_M * MAX_SEL * 4);
+    let si_got = zeros(MAX_M * MAX_SEL * 4);
+    let cnt_ref = zeros(MAX_M * 4);
+    let cnt_got = zeros(MAX_M * 4);
+    let op_ref = zeros(MAX_M * QSA_HEADS * splits * QSA_HEAD_DIM * 4);
+    let ml_ref = zeros(MAX_M * QSA_HEADS * splits * 2 * 4);
+    let op_got = zeros(MAX_M * QSA_HEADS * splits * QSA_HEAD_DIM * 4);
+    let ml_got = zeros(MAX_M * QSA_HEADS * splits * 2 * 4);
+    let out_ref = zeros(MAX_M * QSA_HEADS * QSA_HEAD_DIM * 2);
+    let out_got = zeros(MAX_M * QSA_HEADS * QSA_HEAD_DIM * 2);
+
+    for &base in &[0i32, 3, 17, 500, 2000, 2048, 8128, 32704] {
+        let d_pos_buf = up(&as_bytes(&[base]));
+        for &(pos_tag, pos) in &[
+            ("host", Pos::Host(base)),
+            ("dev", Pos::Device(p(&d_pos_buf))),
+        ] {
+            for &m in &[1usize, 7, 8, 15, 16, 63, 64, 65] {
+                if pos_tag == "dev" && m > 16 {
+                    continue;
+                }
+                copy_to_device_sync(p(&bkeys_ref), &bkeys_init).unwrap();
+                copy_to_device_sync(p(&bkeys_got), &bkeys_init).unwrap();
+                copy_to_device_sync(p(&tail_ref), &tail_init).unwrap();
+                copy_to_device_sync(p(&tail_got), &tail_init).unwrap();
+
+                let idx_r = QsaIndexer {
+                    q_ln: p(&q_ln),
+                    k_ln: p(&k_ln),
+                    block_keys: p(&bkeys_ref),
+                    raw_tail: p(&tail_ref),
+                    scores: p(&sc_ref),
+                    max_blocks: MAX_BLOCKS as i32,
+                    budget_blocks: BUDGET_BLOCKS as i32,
+                };
+                let sel_r = QsaSelection {
+                    idx: p(&si_ref),
+                    count: p(&cnt_ref),
+                    max_sel: MAX_SEL as i32,
+                };
+                let idx_g = QsaIndexer {
+                    q_ln: p(&q_ln),
+                    k_ln: p(&k_ln),
+                    block_keys: p(&bkeys_got),
+                    raw_tail: p(&tail_got),
+                    scores: p(&sc_got),
+                    max_blocks: MAX_BLOCKS as i32,
+                    budget_blocks: BUDGET_BLOCKS as i32,
+                };
+                let sel_g = QsaSelection {
+                    idx: p(&si_got),
+                    count: p(&cnt_got),
+                    max_sel: MAX_SEL as i32,
+                };
+
+                g.k.qsa_indexer_and_select_ref(
+                    &g.s,
+                    p(&iqk),
+                    p(&iq_ref),
+                    &idx_r,
+                    &sel_r,
+                    m,
+                    pos,
+                    THETA,
+                    EPS,
+                )
+                .unwrap();
+                g.k.qsa_indexer_and_select(
+                    &g.s,
+                    p(&iqk),
+                    p(&iq_got),
+                    &idx_g,
+                    &sel_g,
+                    m,
+                    pos,
+                    THETA,
+                    EPS,
+                )
+                .unwrap();
+
+                let cr = g.dl_i32(p(&cnt_ref), m);
+                let cg = g.dl_i32(p(&cnt_got), m);
+                assert_eq!(
+                    cg, cr,
+                    "sel_count mismatch at base={base} pos={pos_tag} m={m}"
+                );
+                let ir = g.dl_i32(p(&si_ref), m * MAX_SEL);
+                let ig = g.dl_i32(p(&si_got), m * MAX_SEL);
+                for r in 0..m {
+                    let n = cr[r] as usize;
+                    assert_eq!(
+                        &ig[r * MAX_SEL..r * MAX_SEL + n],
+                        &ir[r * MAX_SEL..r * MAX_SEL + n],
+                        "sel_idx mismatch at base={base} pos={pos_tag} m={m} row={r}"
+                    );
+                }
+
+                for &(kv_tag, cache) in &[
+                    (
+                        "contig",
+                        QsaCache {
+                            k: p(&k_cache_buf),
+                            v: p(&v_cache_buf),
+                            block_table: 0,
+                            page_size: 0,
+                        },
+                    ),
+                    (
+                        "paged16",
+                        QsaCache {
+                            k: p(&k_cache_buf),
+                            v: p(&v_cache_buf),
+                            block_table: p(&block_table_buf),
+                            page_size,
+                        },
+                    ),
+                ] {
+                    g.k.qsa_sparse_attn_gated_ref(
+                        &g.s,
+                        p(&q_in),
+                        p(&qg_in),
+                        &cache,
+                        &sel_r,
+                        p(&op_ref),
+                        p(&ml_ref),
+                        p(&out_ref),
+                        m,
+                    )
+                    .unwrap();
+                    let want = g.dl_u16(p(&out_ref), m * QSA_HEADS * QSA_HEAD_DIM);
+
+                    for &sub_rows in &[8usize, 16, 64] {
+                        if kv_tag == "paged16" && sub_rows != QSA_ATTN_SUBROWS {
+                            continue;
+                        }
+                        g.k.qsa_sparse_attn_gated_subrows(
+                            &g.s,
+                            p(&q_in),
+                            p(&qg_in),
+                            &cache,
+                            &sel_g,
+                            p(&op_got),
+                            p(&ml_got),
+                            p(&out_got),
+                            m,
+                            Some(pos),
+                            sub_rows,
+                        )
+                        .unwrap();
+                        let got = g.dl_u16(p(&out_got), m * QSA_HEADS * QSA_HEAD_DIM);
+                        if let Some((idx, (a, b))) =
+                            got.iter().zip(&want).enumerate().find(|(_, (a, b))| a != b)
+                        {
+                            panic!(
+                                "QSA attn mismatch base={base} pos={pos_tag} kv={kv_tag} sub={sub_rows} m={m} at elem {idx}: {a:#06x} != {b:#06x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // GPU CudaEvent microbenchmark across dense (512), 8K, and 32K KV contexts.
+    let cache = QsaCache {
+        k: p(&k_cache_buf),
+        v: p(&v_cache_buf),
+        block_table: 0,
+        page_size: 0,
+    };
+    for &(label, base, m, iters) in &[
+        ("prefill_512_M64", 512i32, 64usize, 40usize),
+        ("prefill_8k_M64", 8128, 64, 30),
+        ("prefill_32k_M64", 32704, 64, 25),
+        ("verify_32k_M8", 32704, 8, 60),
+        ("decode_32k_M1", 32704, 1, 80),
+    ] {
+        let pos = if m <= 8 {
+            let d_pos = up(&as_bytes(&[base]));
+            let us_idx_ref = {
+                let idx = QsaIndexer {
+                    q_ln: p(&q_ln),
+                    k_ln: p(&k_ln),
+                    block_keys: p(&bkeys_ref),
+                    raw_tail: p(&tail_ref),
+                    scores: p(&sc_ref),
+                    max_blocks: MAX_BLOCKS as i32,
+                    budget_blocks: BUDGET_BLOCKS as i32,
+                };
+                let sel = QsaSelection {
+                    idx: p(&si_ref),
+                    count: p(&cnt_ref),
+                    max_sel: MAX_SEL as i32,
+                };
+                time_us(&g, iters, || {
+                    g.k.qsa_indexer_and_select_ref(
+                        &g.s,
+                        p(&iqk),
+                        p(&iq_ref),
+                        &idx,
+                        &sel,
+                        m,
+                        Pos::Device(p(&d_pos)),
+                        THETA,
+                        EPS,
+                    )
+                    .unwrap()
+                })
+            };
+            let idx = QsaIndexer {
+                q_ln: p(&q_ln),
+                k_ln: p(&k_ln),
+                block_keys: p(&bkeys_got),
+                raw_tail: p(&tail_got),
+                scores: p(&sc_got),
+                max_blocks: MAX_BLOCKS as i32,
+                budget_blocks: BUDGET_BLOCKS as i32,
+            };
+            let sel = QsaSelection {
+                idx: p(&si_got),
+                count: p(&cnt_got),
+                max_sel: MAX_SEL as i32,
+            };
+            let us_idx_opt = time_us(&g, iters, || {
+                g.k.qsa_indexer_and_select(
+                    &g.s,
+                    p(&iqk),
+                    p(&iq_got),
+                    &idx,
+                    &sel,
+                    m,
+                    Pos::Device(p(&d_pos)),
+                    THETA,
+                    EPS,
+                )
+                .unwrap()
+            });
+            let us_attn_ref = time_us(&g, iters, || {
+                g.k.qsa_sparse_attn_gated_ref(
+                    &g.s,
+                    p(&q_in),
+                    p(&qg_in),
+                    &cache,
+                    &sel,
+                    p(&op_ref),
+                    p(&ml_ref),
+                    p(&out_ref),
+                    m,
+                )
+                .unwrap()
+            });
+            let us_attn_opt = time_us(&g, iters, || {
+                g.k.qsa_sparse_attn_gated_at(
+                    &g.s,
+                    p(&q_in),
+                    p(&qg_in),
+                    &cache,
+                    &sel,
+                    p(&op_got),
+                    p(&ml_got),
+                    p(&out_got),
+                    m,
+                    Some(Pos::Device(p(&d_pos))),
+                )
+                .unwrap()
+            });
+            println!(
+                "QSA {label:16}: idx {us_idx_ref:6.1} -> {us_idx_opt:6.1} us ({:.2}x) | attn {us_attn_ref:6.1} -> {us_attn_opt:6.1} us ({:.2}x)",
+                us_idx_ref / us_idx_opt,
+                us_attn_ref / us_attn_opt
+            );
+            continue;
+        } else {
+            Pos::Host(base)
+        };
+
+        let idx_r = QsaIndexer {
+            q_ln: p(&q_ln),
+            k_ln: p(&k_ln),
+            block_keys: p(&bkeys_ref),
+            raw_tail: p(&tail_ref),
+            scores: p(&sc_ref),
+            max_blocks: MAX_BLOCKS as i32,
+            budget_blocks: BUDGET_BLOCKS as i32,
+        };
+        let sel_r = QsaSelection {
+            idx: p(&si_ref),
+            count: p(&cnt_ref),
+            max_sel: MAX_SEL as i32,
+        };
+        let idx_g = QsaIndexer {
+            q_ln: p(&q_ln),
+            k_ln: p(&k_ln),
+            block_keys: p(&bkeys_got),
+            raw_tail: p(&tail_got),
+            scores: p(&sc_got),
+            max_blocks: MAX_BLOCKS as i32,
+            budget_blocks: BUDGET_BLOCKS as i32,
+        };
+        let sel_g = QsaSelection {
+            idx: p(&si_got),
+            count: p(&cnt_got),
+            max_sel: MAX_SEL as i32,
+        };
+        let us_idx_ref = time_us(&g, iters, || {
+            g.k.qsa_indexer_and_select_ref(
+                &g.s,
+                p(&iqk),
+                p(&iq_ref),
+                &idx_r,
+                &sel_r,
+                m,
+                pos,
+                THETA,
+                EPS,
+            )
+            .unwrap()
+        });
+        let us_idx_opt = time_us(&g, iters, || {
+            g.k.qsa_indexer_and_select(
+                &g.s,
+                p(&iqk),
+                p(&iq_got),
+                &idx_g,
+                &sel_g,
+                m,
+                pos,
+                THETA,
+                EPS,
+            )
+            .unwrap()
+        });
+        let us_attn_ref = time_us(&g, iters, || {
+            g.k.qsa_sparse_attn_gated_ref(
+                &g.s,
+                p(&q_in),
+                p(&qg_in),
+                &cache,
+                &sel_g,
+                p(&op_ref),
+                p(&ml_ref),
+                p(&out_ref),
+                m,
+            )
+            .unwrap()
+        });
+        let us_sub64 = time_us(&g, iters, || {
+            g.k.qsa_sparse_attn_gated_subrows(
+                &g.s,
+                p(&q_in),
+                p(&qg_in),
+                &cache,
+                &sel_g,
+                p(&op_got),
+                p(&ml_got),
+                p(&out_got),
+                m,
+                Some(pos),
+                64,
+            )
+            .unwrap()
+        });
+        let us_sub16 = time_us(&g, iters, || {
+            g.k.qsa_sparse_attn_gated_subrows(
+                &g.s,
+                p(&q_in),
+                p(&qg_in),
+                &cache,
+                &sel_g,
+                p(&op_got),
+                p(&ml_got),
+                p(&out_got),
+                m,
+                Some(pos),
+                16,
+            )
+            .unwrap()
+        });
+        let us_sub8 = time_us(&g, iters, || {
+            g.k.qsa_sparse_attn_gated_subrows(
+                &g.s,
+                p(&q_in),
+                p(&qg_in),
+                &cache,
+                &sel_g,
+                p(&op_got),
+                p(&ml_got),
+                p(&out_got),
+                m,
+                Some(pos),
+                8,
+            )
+            .unwrap()
+        });
+        println!(
+            "QSA {label:16}: idx {us_idx_ref:6.1} -> {us_idx_opt:6.1} us ({:.2}x) | attn ref {us_attn_ref:6.1} -> sub64 {us_sub64:6.1}, sub16 {us_sub16:6.1} ({:.2}x), sub8 {us_sub8:6.1} ({:.2}x)",
+            us_idx_ref / us_idx_opt,
+            us_attn_ref / us_sub16,
+            us_attn_ref / us_sub8
+        );
+    }
+}
