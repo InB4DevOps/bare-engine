@@ -1898,8 +1898,8 @@ __device__ __forceinline__ void quant_group16(const bf16* src, float s, uint8_t*
 extern "C" __global__ void qwen4_moe_pack_w13(const bf16* x, int topk, const int* ids,
                                                const float* scales, uint8_t* packed) {
     const int p = blockIdx.x, group = threadIdx.x, e = ids[p];
-    const bf16* src = x + (p / topk) * 2048 + group * 16;
-    uint8_t* gate = packed + p * 2 * 1152;
+    const bf16* src = x + (long long)(p / topk) * 2048 + group * 16;
+    uint8_t* gate = packed + (long long)p * 2 * 1152;
     uint8_t* up = gate + 1152;
     const float sg = scales[2 * e], su = scales[2 * e + 1];
     quant_group16(src, sg, gate + group * 8, gate + 1024 + group);

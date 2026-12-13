@@ -142,10 +142,26 @@ pub trait Qwen4Backend: Send {
     fn graph_captures(&self) -> usize {
         0
     }
+    /// Internal test-only prefill pass instrumentation for capacity experiments.
+    fn prefill_pass_stats(&self) -> Option<Qwen4PrefillPassStats> {
+        None
+    }
     /// Waits for all queued device work.
     fn sync(&self) -> Result<(), String> {
         self.stream().synchronize().map_err(cuda_err)
     }
+}
+
+/// Internal test-only instrumentation recording outer prefill capacity and forward-pass widths.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Qwen4PrefillPassStats {
+    pub requested_prefill_rows: usize,
+    pub active_prefill_rows: usize,
+    pub fallback_to_512: bool,
+    pub passes_wide: usize,
+    pub passes_512: usize,
+    pub passes_tail: usize,
+    pub last_passes: Vec<usize>,
 }
 
 /// What a device-resident forward computes.
@@ -407,6 +423,40 @@ impl Qwen4Engine {
             tap_mode,
             guard,
         )
+    }
+
+    /// Internal test-only constructor selecting an explicit outer prefill capacity
+    /// (`512`, `1024`, `2048`, or `4096` rows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_cuda_on_device_with_prefill_rows(
+        dir: &Path,
+        ordinal: i32,
+        max_seq_len: usize,
+        fp8_dense: bool,
+        experts: ExpertMode,
+        tap_layers: Vec<usize>,
+        tap_mode: Qwen4TapMode,
+        guard: &MemoryGuard,
+        prefill_rows: usize,
+    ) -> Result<Self, String> {
+        let device = CudaDevice::get(ordinal).map_err(cuda_err)?;
+        let ctx = CudaContext::primary(&device).map_err(cuda_err)?;
+        let backend = crate::qwen4_cuda_backend::CudaQwen4Backend::load_with_prefill_rows(
+            dir,
+            ctx,
+            max_seq_len,
+            fp8_dense,
+            experts,
+            guard,
+            prefill_rows,
+        )?;
+        let config = backend.weights().config.clone();
+        Self::from_backend(config, Box::new(backend), max_seq_len, tap_layers, tap_mode)
+    }
+
+    /// Internal test-only prefill dispatch statistics from the device backend.
+    pub fn prefill_pass_stats(&self) -> Option<Qwen4PrefillPassStats> {
+        self.backend.prefill_pass_stats()
     }
 
     /// Keep every prefill row's logits for [`Self::logits_rows`] (device backends otherwise

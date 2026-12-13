@@ -625,7 +625,7 @@ impl Qwen4Kernels {
                 Arg::F(1.0 / HC as f32),
             ],
         )?;
-        if m == 512 {
+        if m >= 512 && m.is_multiple_of(16) {
             return self.launch(
                 self.hc_up_mix_prefill,
                 (cdiv(HIDDEN, 8), (m / 16) as u32, 1),
@@ -1462,7 +1462,7 @@ impl Qwen4Kernels {
                     format!("w4a4 kernels are built for H 2048 / I 512, got {hd} / {it}")
                 })?;
                 if stage == 1 {
-                    let (kernel, input) = if m == 512 {
+                    let (kernel, input) = if m >= 512 {
                         // The W2 output is dead until stage 2 on this stream.
                         self.launch(
                             self.pack_w13,

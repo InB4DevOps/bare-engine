@@ -939,3 +939,524 @@ fn qwen4_real_drafter_shortlist_benchmark_and_structured() {
         }
     }
 }
+
+fn write_test_safetensors(path: &Path, tensors: &[(&str, &[usize], &[f32])]) {
+    let mut header = serde_json::Map::new();
+    let mut offset = 0usize;
+    let mut payload = Vec::new();
+    for (name, shape, values) in tensors {
+        let len = values.len() * 4;
+        for &v in *values {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        header.insert(
+            (*name).to_string(),
+            serde_json::json!({
+                "dtype": "F32",
+                "shape": shape,
+                "data_offsets": [offset, offset + len],
+            }),
+        );
+        offset += len;
+    }
+    let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    let mut out = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+    out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&payload);
+    std::fs::write(path, out).unwrap();
+}
+
+fn make_stage1a_synth_lora(dir: &Path) -> bare_model::LoraAdapterSpec {
+    let lora_dir = dir.join("stage1a_test_lora");
+    std::fs::create_dir_all(&lora_dir).unwrap();
+    std::fs::write(
+        lora_dir.join("adapter_config.json"),
+        r#"{"peft_type":"LORA","r":4,"lora_alpha":8}"#,
+    )
+    .unwrap();
+    let vals = |n: usize, seed: u64, scale: f32| -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|i| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407 ^ i as u64);
+                let unit = ((s >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+                unit * scale
+            })
+            .collect()
+    };
+    let r = 4usize;
+    let h = 2048usize;
+    let dn_qkv = 8192usize;
+    let qg_w = 8192usize;
+    let inter = 512usize;
+    let pfx = "base_model.model.model.language_model";
+    let a_dn = vals(r * h, 0x101, 0.03);
+    let b_dn = vals(dn_qkv * r, 0x102, 0.03);
+    let a_qsa = vals(r * h, 0x201, 0.03);
+    let b_qsa = vals(qg_w * r, 0x202, 0.03);
+    let a_sh = vals(r * h, 0x301, 0.03);
+    let b_sh = vals(inter * r, 0x302, 0.03);
+    let a_eg = vals(r * h, 0x401, 0.04);
+    let b_eg = vals(inter * r, 0x402, 0.04);
+    let a_ed = vals(r * inter, 0x501, 0.04);
+    let b_ed = vals(h * r, 0x502, 0.04);
+
+    let tensors: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
+        (
+            format!("{pfx}.layers.0.linear_attn.in_proj_qkv.lora_A.weight"),
+            vec![r, h],
+            a_dn,
+        ),
+        (
+            format!("{pfx}.layers.0.linear_attn.in_proj_qkv.lora_B.weight"),
+            vec![dn_qkv, r],
+            b_dn,
+        ),
+        (
+            format!("{pfx}.layers.3.self_attn.q_proj.lora_A.weight"),
+            vec![r, h],
+            a_qsa,
+        ),
+        (
+            format!("{pfx}.layers.3.self_attn.q_proj.lora_B.weight"),
+            vec![qg_w, r],
+            b_qsa,
+        ),
+        (
+            format!("{pfx}.layers.1.mlp.shared_expert.gate_proj.lora_A.weight"),
+            vec![r, h],
+            a_sh,
+        ),
+        (
+            format!("{pfx}.layers.1.mlp.shared_expert.gate_proj.lora_B.weight"),
+            vec![inter, r],
+            b_sh,
+        ),
+        (
+            format!("{pfx}.layers.0.mlp.experts.0.gate_proj.lora_A.weight"),
+            vec![r, h],
+            a_eg,
+        ),
+        (
+            format!("{pfx}.layers.0.mlp.experts.0.gate_proj.lora_B.weight"),
+            vec![inter, r],
+            b_eg,
+        ),
+        (
+            format!("{pfx}.layers.0.mlp.experts.0.down_proj.lora_A.weight"),
+            vec![r, inter],
+            a_ed,
+        ),
+        (
+            format!("{pfx}.layers.0.mlp.experts.0.down_proj.lora_B.weight"),
+            vec![h, r],
+            b_ed,
+        ),
+    ];
+    let borrowed: Vec<(&str, &[usize], &[f32])> = tensors
+        .iter()
+        .map(|(n, s, v)| (n.as_str(), s.as_slice(), v.as_slice()))
+        .collect();
+    write_test_safetensors(&lora_dir.join("adapter_model.safetensors"), &borrowed);
+    bare_model::LoraAdapterSpec {
+        name: "stage1a".to_string(),
+        dir: lora_dir,
+        scale: 1.0,
+    }
+}
+
+fn assert_snapshots_bitexact(
+    label: &str,
+    a: &bare_model::Qwen4Snapshot,
+    b: &bare_model::Qwen4Snapshot,
+) {
+    assert_eq!(a.tokens, b.tokens, "{label}: snapshot tokens differ");
+    assert_eq!(a.pos, b.pos, "{label}: snapshot pos differs");
+    assert_eq!(
+        bits(&a.logits),
+        bits(&b.logits),
+        "{label}: committed logits bits differ"
+    );
+    assert_eq!(
+        a.linear_conv_bf16, b.linear_conv_bf16,
+        "{label}: DeltaNet conv state bytes differ"
+    );
+    assert_eq!(
+        a.linear_ssm_f32, b.linear_ssm_f32,
+        "{label}: DeltaNet SSM f32 state bytes differ"
+    );
+    assert_eq!(a.qsa_k_bf16, b.qsa_k_bf16, "{label}: QSA K cache bytes differ");
+    assert_eq!(a.qsa_v_bf16, b.qsa_v_bf16, "{label}: QSA V cache bytes differ");
+    assert_eq!(
+        a.qsa_indexer_block_keys_bf16, b.qsa_indexer_block_keys_bf16,
+        "{label}: QSA indexer block_keys bytes differ"
+    );
+    assert_eq!(
+        a.qsa_indexer_raw_tail_bf16, b.qsa_indexer_raw_tail_bf16,
+        "{label}: QSA indexer raw_tail bytes differ"
+    );
+    assert_eq!(
+        a.ple_token_hist_u32, b.ple_token_hist_u32,
+        "{label}: PLE token_hist bytes differ"
+    );
+    assert_eq!(
+        a.ple_conv_hist_bf16, b.ple_conv_hist_bf16,
+        "{label}: PLE conv_hist bytes differ"
+    );
+    assert_eq!(
+        a.drafter_payload, b.drafter_payload,
+        "{label}: DFlash2 drafter ring KV payload bytes differ"
+    );
+}
+
+#[test]
+fn qwen4_stage1a_prefill_1024_matches_512_all_states_taps_logits_and_fallbacks() {
+    use bare_model::qwen4_cuda_backend::validate_prefill_rows;
+    use bare_runtime::mem_guard::{HostMemInfo, MemoryGuardConfig};
+
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = synthetic();
+    let taps_cfg = tap_layers(&dir);
+
+    // 1. Invalid capacity values must fail cleanly.
+    for bad in [0usize, 1, 256, 511, 513, 768, 1536, 8192] {
+        assert!(
+            validate_prefill_rows(bad).is_err(),
+            "expected validate_prefill_rows({bad}) to fail"
+        );
+        let err = match Qwen4Engine::load_cuda_on_device_with_prefill_rows(
+            &dir,
+            0,
+            2560,
+            false,
+            ExpertMode::W4A4,
+            taps_cfg.clone(),
+            Qwen4TapMode::default(),
+            &MemoryGuard::new(Default::default()),
+            bad,
+        ) {
+            Ok(_) => panic!("expected invalid capacity {bad} to fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("invalid Qwen4 prefill capacity"),
+            "unexpected error for {bad}: {err}"
+        );
+    }
+    for good in [512usize, 1024, 2048, 4096] {
+        assert_eq!(validate_prefill_rows(good).unwrap(), good);
+    }
+    assert_eq!(
+        engine(&dir, ExpertMode::W4A4)
+            .prefill_pass_stats()
+            .unwrap()
+            .active_prefill_rows,
+        1024
+    );
+
+    // 2. Tight-memory automatic fallback from 1024 -> 512:
+    // After weights load (~0.8 GiB), 512-row state+scratch is ~155 MiB while 1024-row is ~270 MiB.
+    // Set os_reserve_bytes dynamically after measuring free memory once weights are resident by
+    // loading via `from_shared_weights_with_prefill_rows`.
+    {
+        use bare_cuda::{CudaContext, CudaDevice};
+        use bare_model::qwen4_cuda_backend::CudaQwen4Backend;
+
+        let dev = CudaDevice::get(0).unwrap();
+        let ctx = CudaContext::primary(&dev).unwrap();
+        let open_guard = MemoryGuard::new(Default::default());
+        let weights = CudaQwen4Backend::load_weights(&dir, &ctx, false, &open_guard).unwrap();
+        let mem = HostMemInfo::read_proc_meminfo().unwrap();
+        // Leave 205 MiB of headroom above os_reserve: enough for 512 (~155 MiB), too tight for 1024 (~270 MiB).
+        let reserve = mem.mem_available_bytes.saturating_sub(205 * 1024 * 1024);
+        let tight_guard = MemoryGuard::new(MemoryGuardConfig {
+            max_mem_bytes: None,
+            os_reserve_bytes: Some(reserve),
+        });
+        let fb = CudaQwen4Backend::from_shared_weights_with_prefill_rows(
+            weights,
+            ctx,
+            2560,
+            ExpertMode::W4A4,
+            &tight_guard,
+            false,
+            1024,
+        )
+        .unwrap();
+        let cfg = fb.weights().config.clone();
+        let mut fb_engine = Qwen4Engine::from_backend(
+            cfg,
+            Box::new(fb),
+            2560,
+            taps_cfg.clone(),
+            Qwen4TapMode::default(),
+        )
+        .unwrap();
+        let stats = fb_engine.prefill_pass_stats().unwrap();
+        assert_eq!(stats.requested_prefill_rows, 1024);
+        assert_eq!(stats.active_prefill_rows, 512);
+        assert!(stats.fallback_to_512, "expected tight-memory fallback to 512");
+        let prompt: Vec<u32> = (0..1024).map(|i| ((i * 17 + 5) % 8100 + 1) as u32).collect();
+        fb_engine.prefill(&prompt).unwrap();
+        assert_eq!(
+            fb_engine.prefill_pass_stats().unwrap().last_passes,
+            vec![512, 512]
+        );
+    }
+
+    // 3. Full end-to-end 512 vs 1024 byte-exactness across W4A4/W4A16, BF16/FP8 dense, Base/LoRA,
+    // all tile/chunk boundaries, restored prefix continuation, DFlash2 taps & speculative decode.
+    let lora_spec = make_stage1a_synth_lora(&dir);
+    let fp = checkpoint_fingerprint(&dir).unwrap();
+
+    for (mode, fp8_dense) in [
+        (ExpertMode::W4A4, false),
+        (ExpertMode::W4A4, true),
+        (ExpertMode::W4A16, false),
+    ] {
+        let guard = MemoryGuard::new(Default::default());
+        let mut ref512 = Qwen4Engine::load_cuda_on_device_with_prefill_rows(
+            &dir,
+            0,
+            2560,
+            fp8_dense,
+            mode,
+            taps_cfg.clone(),
+            Qwen4TapMode::default(),
+            &guard,
+            512,
+        )
+        .unwrap();
+        let mut cand1024 = Qwen4Engine::load_cuda_on_device_with_prefill_rows(
+            &dir,
+            0,
+            2560,
+            fp8_dense,
+            mode,
+            taps_cfg.clone(),
+            Qwen4TapMode::default(),
+            &guard,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(ref512.prefill_pass_stats().unwrap().active_prefill_rows, 512);
+        let s1024 = cand1024.prefill_pass_stats().unwrap();
+        assert_eq!(s1024.active_prefill_rows, 1024);
+        assert!(!s1024.fallback_to_512);
+
+        ref512
+            .load_lora_adapters(std::slice::from_ref(&lora_spec), false)
+            .unwrap();
+        cand1024
+            .load_lora_adapters(std::slice::from_ref(&lora_spec), false)
+            .unwrap();
+
+        let mut draft512 =
+            DFlash2Engine::load(&dir.join("Dflash2"), &ref512, &guard, 2560).unwrap();
+        let mut draft1024 =
+            DFlash2Engine::load(&dir.join("Dflash2"), &cand1024, &guard, 2560).unwrap();
+
+        let meta = Qwen4CacheMetadata {
+            checkpoint_fingerprint: fp,
+            fp8_dense,
+            w4a4_experts: matches!(mode, ExpertMode::W4A4),
+            tap_layer_ids: taps_cfg.clone(),
+            tap_mode: 0,
+        };
+
+        let lengths: &[usize] = if matches!(mode, ExpertMode::W4A4) && fp8_dense {
+            // Production GB10 configuration (`--fp8-dense` + NVFP4 `W4A4`): sweep every boundary!
+            &[
+                1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 511, 512, 513, 516, 1023, 1024, 1025, 1029,
+                1536, 1540, 2047, 2048, 2049,
+            ]
+        } else {
+            &[512, 516, 1024, 1025, 1540, 2048]
+        };
+
+        for adapter in [None, Some("stage1a")] {
+            ref512.select_lora(adapter).unwrap();
+            cand1024.select_lora(adapter).unwrap();
+
+            for &n in lengths {
+                let label = format!("{mode:?} fp8={fp8_dense} lora={adapter:?} n={n}");
+                let prompt: Vec<u32> = (0..n)
+                    .map(|i| {
+                        if i == 19 || i == 515 || i == 1024 {
+                            8188 // exercise PLE EOS history resets across chunk boundaries
+                        } else {
+                            (((i * 131 + n * 17 + 7) % 8180) + 1) as u32
+                        }
+                    })
+                    .collect();
+
+                let full_logits = matches!(n, 1 | 8 | 9 | 64 | 512 | 516 | 1024 | 1025 | 1540);
+                ref512.set_full_prefill_logits(full_logits);
+                cand1024.set_full_prefill_logits(full_logits);
+                ref512.reset_caches().unwrap();
+                cand1024.reset_caches().unwrap();
+
+                let tok512 = ref512
+                    .prefill_with_taps(&prompt, &mut |eng, pos, taps_ptr, rows| {
+                        draft512.commit_context(eng, taps_ptr, pos, rows)
+                    })
+                    .unwrap();
+                let tok1024 = cand1024
+                    .prefill_with_taps(&prompt, &mut |eng, pos, taps_ptr, rows| {
+                        draft1024.commit_context(eng, taps_ptr, pos, rows)
+                    })
+                    .unwrap();
+                assert_eq!(tok512, tok1024, "{label}: prefill argmax token differs");
+
+                // Verify dispatch pass widths on key shapes.
+                let p512 = ref512.prefill_pass_stats().unwrap().last_passes;
+                let p1024 = cand1024.prefill_pass_stats().unwrap().last_passes;
+                if n == 1024 {
+                    assert_eq!(p512, vec![512, 512], "{label}: unexpected 512 passes");
+                    assert_eq!(p1024, vec![1024], "{label}: 1024 path did not dispatch!");
+                } else if n == 1540 {
+                    assert_eq!(p512, vec![512, 512, 512, 4]);
+                    assert_eq!(p1024, vec![1024, 512, 4]);
+                } else if n == 2049 {
+                    assert_eq!(p512, vec![512, 512, 512, 512, 1]);
+                    assert_eq!(p1024, vec![1024, 1024, 1]);
+                }
+
+                // Compare BF16 DFlash2 taps written by the last outer prefill block.
+                assert_eq!(
+                    taps_bytes(&ref512, n),
+                    taps_bytes(&cand1024, n),
+                    "{label}: BF16 DFlash2 prefill taps differ"
+                );
+
+                // Compare full prefill logits or committed logits bit-for-bit.
+                if full_logits {
+                    assert_eq!(
+                        bits(ref512.logits_rows()),
+                        bits(cand1024.logits_rows()),
+                        "{label}: full_prefill_logits f32 bits differ"
+                    );
+                }
+                assert_eq!(
+                    bits(ref512.logits()),
+                    bits(cand1024.logits()),
+                    "{label}: committed logits f32 bits differ"
+                );
+
+                // Compare all 6 canonical persistent state views + DFlash2 ring KV byte-for-byte.
+                let snap512 = ref512
+                    .capture_snapshot(Some(&draft512), meta.clone())
+                    .unwrap();
+                let snap1024 = cand1024
+                    .capture_snapshot(Some(&draft1024), meta.clone())
+                    .unwrap();
+                assert_snapshots_bitexact(&label, &snap512, &snap1024);
+
+                // Verify continuation greedy decode & DFlash2 speculative decode on key shapes.
+                if matches!(n, 1024 | 1540) {
+                    let mut t_a = tok512;
+                    let mut t_b = tok1024;
+                    for step in 0..8 {
+                        t_a = ref512.decode_step(t_a).unwrap();
+                        t_b = cand1024.decode_step(t_b).unwrap();
+                        assert_eq!(t_a, t_b, "{label}: decode step {step} token differs");
+                        assert_eq!(
+                            bits(ref512.logits()),
+                            bits(cand1024.logits()),
+                            "{label}: decode step {step} logits differ"
+                        );
+                    }
+
+                    // Speculative DFlash2 greedy continuation from a fresh prefill.
+                    ref512.set_full_prefill_logits(false);
+                    cand1024.set_full_prefill_logits(false);
+                    let spec512 = generate_dflash2_greedy(
+                        &mut ref512,
+                        &mut draft512,
+                        &prompt,
+                        SpecOptions {
+                            max_new_tokens: 16,
+                            draft_steps: 7,
+                        },
+                        None,
+                    )
+                    .unwrap();
+                    let spec1024 = generate_dflash2_greedy(
+                        &mut cand1024,
+                        &mut draft1024,
+                        &prompt,
+                        SpecOptions {
+                            max_new_tokens: 16,
+                            draft_steps: 7,
+                        },
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        spec512.generation.token_ids, spec1024.generation.token_ids,
+                        "{label}: DFlash2 speculative token IDs differ"
+                    );
+                    assert_eq!(
+                        spec512.accepted, spec1024.accepted,
+                        "{label}: DFlash2 accepted draft token count differs"
+                    );
+                }
+            }
+
+            // Nonzero restored-prefix continuation (pos = 37 -> prefill +1029 suffix tokens).
+            if matches!(mode, ExpertMode::W4A4) && fp8_dense {
+                let prefix37: Vec<u32> = (0..37).map(|i| ((i * 29 + 11) % 8100 + 1) as u32).collect();
+                let suffix1029: Vec<u32> =
+                    (0..1029).map(|i| ((i * 73 + 19) % 8100 + 1) as u32).collect();
+                ref512.set_full_prefill_logits(false);
+                cand1024.set_full_prefill_logits(false);
+                ref512.reset_caches().unwrap();
+                ref512
+                    .prefill_with_taps(&prefix37, &mut |eng, pos, taps_ptr, rows| {
+                        draft512.commit_context(eng, taps_ptr, pos, rows)
+                    })
+                    .unwrap();
+                let prefix_snap = ref512
+                    .capture_snapshot(Some(&draft512), meta.clone())
+                    .unwrap();
+
+                ref512.reset_caches().unwrap();
+                cand1024.reset_caches().unwrap();
+                ref512
+                    .restore_snapshot(&prefix_snap, Some(&mut draft512))
+                    .unwrap();
+                cand1024
+                    .restore_snapshot(&prefix_snap, Some(&mut draft1024))
+                    .unwrap();
+
+                let c512 = ref512
+                    .prefill_with_taps(&suffix1029, &mut |eng, pos, taps_ptr, rows| {
+                        draft512.commit_context(eng, taps_ptr, pos, rows)
+                    })
+                    .unwrap();
+                let c1024 = cand1024
+                    .prefill_with_taps(&suffix1029, &mut |eng, pos, taps_ptr, rows| {
+                        draft1024.commit_context(eng, taps_ptr, pos, rows)
+                    })
+                    .unwrap();
+                assert_eq!(c512, c1024, "restored prefix37+1029 argmax differs");
+                assert_eq!(
+                    cand1024.prefill_pass_stats().unwrap().last_passes,
+                    vec![1024, 5]
+                );
+                let s512 = ref512
+                    .capture_snapshot(Some(&draft512), meta.clone())
+                    .unwrap();
+                let s1024 = cand1024
+                    .capture_snapshot(Some(&draft1024), meta.clone())
+                    .unwrap();
+                assert_snapshots_bitexact(
+                    &format!("restored prefix37+1029 lora={adapter:?}"),
+                    &s512,
+                    &s1024,
+                );
+            }
+        }
+    }
+}

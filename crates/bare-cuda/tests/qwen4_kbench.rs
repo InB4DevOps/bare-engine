@@ -1943,6 +1943,173 @@ fn qwen4_w13_full_prefill_tile_matches_split_batches_bitexact() {
 }
 
 #[test]
+fn qwen4_hc_wide_prefill_tiles_1024_2048_match_512_and_256_bitexact() {
+    let Some(g) = gpu() else { return };
+    const BF16_BYTES: usize = std::mem::size_of::<u16>();
+    for rows in [1024usize, 2048] {
+        let mut rng = Rng(0x4843_1024 ^ rows as u64);
+        let normed = up(&bf_bytes(&rng.bf_vec(rows * RESID, 2.0)));
+        let down = up(&bf_bytes(&rng.bf_vec(HC_LOWRANK * RESID, 0.02)));
+        let up_weights = up(&bf_bytes(&rng.bf_vec(RESID * HC_LOWRANK, 0.15)));
+        let scratch = zeros(rows * HC_LOWRANK * BF16_BYTES);
+        let wide = zeros(rows * HIDDEN * BF16_BYTES);
+
+        g.k.hc_mix(
+            &g.s,
+            p(&normed),
+            p(&down),
+            p(&up_weights),
+            p(&scratch),
+            p(&wide),
+            rows,
+        )
+        .unwrap();
+        let wide_bits = g.dl_u16(p(&wide), rows * HIDDEN);
+
+        for chunk in [512usize, 256] {
+            let split = zeros(rows * HIDDEN * BF16_BYTES);
+            for row in (0..rows).step_by(chunk) {
+                g.k.hc_mix(
+                    &g.s,
+                    p(&normed) + (row * RESID * BF16_BYTES) as u64,
+                    p(&down),
+                    p(&up_weights),
+                    p(&scratch),
+                    p(&split) + (row * HIDDEN * BF16_BYTES) as u64,
+                    chunk,
+                )
+                .unwrap();
+            }
+            let split_bits = g.dl_u16(p(&split), rows * HIDDEN);
+            if let Some((index, (got, want))) = wide_bits
+                .iter()
+                .zip(&split_bits)
+                .enumerate()
+                .find(|(_, (a, b))| a != b)
+            {
+                panic!(
+                    "HC mix rows={rows} vs chunk={chunk} differs at row {}, col {}: {got:#06x} != {want:#06x}",
+                    index / HIDDEN,
+                    index % HIDDEN,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn qwen4_w13_wide_prefill_tiles_1024_2048_match_512_and_small_batches_bitexact() {
+    let Some(g) = gpu() else { return };
+    const INTER: usize = 512;
+    const EXPERTS: usize = 16;
+    const TOPK: usize = 8;
+    for total_rows in [1024usize, 2048] {
+        let mut rng = Rng(0x5713_1024 ^ total_rows as u64);
+        let mut bank = Vec::new();
+        let mut experts = rand_experts(&mut rng, EXPERTS, &mut bank);
+        let scales: Vec<f32> = (0..EXPERTS)
+            .flat_map(|e| {
+                let gate = 0.0011 * (2 * e + 1) as f32;
+                let up = if e % 2 == 0 {
+                    gate
+                } else {
+                    0.0011 * (2 * e + 2) as f32
+                };
+                [gate, up]
+            })
+            .collect();
+        let scales = up(&as_bytes(&scales));
+        experts.w13_input_scale = p(&scales);
+        let x = up(&bf_bytes(&rng.bf_vec(total_rows * HIDDEN, 3.0)));
+        let deltas = up(&bf_bytes(&rng.bf_vec(total_rows * TOPK * 2 * INTER, 0.25)));
+        let ids: Vec<i32> = (0..total_rows)
+            .flat_map(|r| {
+                (0..TOPK).map(move |k| ((r * 3 + k * 5 + (r / 64)) % EXPERTS) as i32)
+            })
+            .collect();
+
+        let run = |start: usize, rows: usize, lora: bool, save_h: bool| {
+            let b = moe_bufs(rows, TOPK, EXPERTS, INTER);
+            let pairs = start * TOPK..(start + rows) * TOPK;
+            copy_to_device_sync(b.routing.topk_ids, &as_bytes(&ids[pairs])).unwrap();
+            g.k.moe_align(&g.s, &b.routing, rows, TOPK, EXPERTS)
+                .unwrap();
+            let nbytes = rows * TOPK * INTER * 2;
+            let h_out = save_h.then(|| zeros(nbytes));
+            let delta = if lora {
+                p(&deltas) + (start * TOPK * 2 * INTER * 2) as u64
+            } else {
+                0
+            };
+            g.k.moe_stage_lora(
+                &g.s,
+                MoeMode::W4A4,
+                p(&x) + (start * HIDDEN * 2) as u64,
+                &experts,
+                &b.routing,
+                &b.scratch,
+                rows,
+                TOPK,
+                1,
+                delta,
+                h_out.as_ref().map_or(0, p),
+            )
+            .unwrap();
+            g.k.moe_stage(
+                &g.s,
+                MoeMode::W4A4,
+                p(&x) + (start * HIDDEN * 2) as u64,
+                &experts,
+                &b.routing,
+                &b.scratch,
+                rows,
+                TOPK,
+                2,
+            )
+            .unwrap();
+            let mut outputs = vec![
+                ("packed W2 input", INTER, g.dl(b.scratch.h, nbytes)),
+                (
+                    "BF16 W2 output",
+                    HIDDEN,
+                    g.dl(b.scratch.y, rows * TOPK * HIDDEN * 2),
+                ),
+            ];
+            if let Some(h) = h_out {
+                outputs.push(("BF16 h", INTER, g.dl(p(&h), nbytes)));
+            }
+            outputs
+        };
+
+        for (lora, save_h) in [(false, false), (false, true), (true, true)] {
+            let wide = run(0, total_rows, lora, save_h);
+            let mut splits: Vec<(usize, usize)> = (0..total_rows)
+                .step_by(512)
+                .map(|s| (s, 512))
+                .chain((0..total_rows).step_by(256).map(|s| (s, 256)))
+                .chain((1..=9).map(|rows| (total_rows - rows, rows)))
+                .collect();
+            splits.dedup();
+            for (start, rows) in splits {
+                let batch = run(start, rows, lora, save_h);
+                for ((label, width, whole), (_, _, part)) in wide.iter().zip(&batch) {
+                    let offset = start * TOPK * width * 2;
+                    let actual = &whole[offset..offset + part.len()];
+                    if let Some(byte) = actual.iter().zip(part).position(|(a, b)| a != b) {
+                        panic!(
+                            "total_rows={total_rows} split=({start},{rows}) {label}, LoRA={lora}, byte {}: {} != {}",
+                            offset + byte,
+                            actual[byte],
+                            part[byte]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn qwen4_m1_vs_m8_bitexact() {
     let Some((g, md)) = setup() else { return };
     let mut ex = Exact {
