@@ -397,6 +397,58 @@ pub struct LoraHookRegistry {
 }
 
 impl LoraHookRegistry {
+    /// Device storage of a bank, excluding the target-specific output buffers.
+    /// Parse against the actual hooks: rank padding and fused expert tensors
+    /// make the file size an unreliable estimate of the uploaded slab.
+    pub(crate) fn bank_bytes(
+        &self,
+        specs: &[LoraAdapterSpec],
+        merge: bool,
+    ) -> Result<(usize, usize, bool, bool), String> {
+        let overflow = "LoRA bank size overflow";
+        let mut fixed = 0usize;
+        let mut linear = false;
+        let mut moe = false;
+        for spec in specs {
+            let p = parse_lora_adapter(spec, self, merge)?;
+            if merge {
+                // One module's A and B are staged at a time during the merge.
+                for m in &p.modules {
+                    fixed = fixed.max((m.a.len() + m.b.len()) * 2);
+                }
+                continue;
+            }
+            linear |= !p.modules.is_empty();
+            moe |= !p.moe.is_empty();
+            let tensors = p.modules.iter().flat_map(|m| {
+                [m.a.len(), m.b.len(), m.bias.as_ref().map_or(0, Vec::len)]
+            }).chain(p.moe.iter().flat_map(|m| [m.a.len(), m.b.len()]));
+            let slab = tensors.map(|n| (n * 2).next_multiple_of(256))
+                .try_fold(0usize, usize::checked_add).ok_or(overflow)?;
+            fixed = fixed.checked_add(slab.max(256)).ok_or(overflow)?;
+        }
+        let tables = if merge { 1 } else { 1 + specs.len() };
+        let lin = self.hooks.len() * size_of::<GpuLoraLinearSlot>();
+        let routed = self.moe_hooks.len() * size_of::<GpuLoraMoeSlot>();
+        let mut per_row = 0;
+        if linear {
+            per_row += LoraScratch::bf16_bytes(1);
+        }
+        if moe {
+            let topk = self.moe_hooks.iter().map(|h| h.topk).max().unwrap_or(0);
+            per_row += topk * MAX_LORA_RANK * 4;
+        }
+        fixed = [
+            lin.max(48), routed.max(64),
+            lin.checked_mul(tables).ok_or(overflow)?.max(64),
+            routed.checked_mul(tables).ok_or(overflow)?.max(64),
+            LoraScratch::f32_bytes(),
+            if linear { 0 } else { LoraScratch::bf16_bytes(1) },
+            if moe { 0 } else { 64 },
+        ].into_iter().try_fold(fixed, usize::checked_add).ok_or(overflow)?;
+        Ok((fixed, per_row, linear, moe))
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

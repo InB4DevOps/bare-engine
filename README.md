@@ -182,6 +182,8 @@ client-side wall-clock time:
 | `BARE_NO_TREE` | `0` | Set `1` to force chain-only `DFlash2` verification |
 | `BARE_HOST_ACCEPT` | `0` | Set `1` to use host-side draft walk instead of fused device `verify_accept_commit` |
 | `BARE_BF16_MOE_PREFILL` | `0` | Set `1` to use BF16-dequantized MoE prefill instead of native `sm_121a` FP4/MXFP8 MMA |
+| `BARE_QWEN4_EXP_PREFILL_ROWS` | `4096` | Cap Qwen4 CUDA prefill capacity at `512`, `1024`, `2048`, or `4096` rows. All lanes share the largest tier that fits the context and startup memory budget. |
+| `BARE_QWEN4_EXP_LOG_PASSES` | `0` | Set `1` to log requested capacity, active capacity and actual pass widths for each Qwen4 CUDA prefill chunk. |
 | `BARE_ATTN_V1` | `0` | Set `1` to use legacy Split-K verify attention kernel |
 
 ### Per-Request HTTP API Parameters

@@ -79,6 +79,66 @@ pub struct DFlash2Config {
 }
 
 impl DFlash2Config {
+    /// Arena sizes shared by startup planning and allocation. Quantization adds
+    /// an arena; the original tensors and KV ring stay live.
+    fn arena_sizes(
+        &self,
+        archive: &SafetensorsArchive,
+        max_seq_len: usize,
+        vocab: usize,
+    ) -> Result<(usize, usize, usize), String> {
+        let overflow = "DFlash2 arena size overflow";
+        let product = |terms: &[usize]| {
+            terms.iter().copied().try_fold(1usize, usize::checked_mul).ok_or(overflow)
+        };
+        let sum = |terms: &[usize]| {
+            terms.iter().copied().try_fold(0usize, usize::checked_add).ok_or(overflow)
+        };
+        let h = self.hidden_size;
+        let q = product(&[self.num_attention_heads, self.head_dim])?;
+        let kv = product(&[self.num_key_value_heads, self.head_dim])?;
+        let layers = self.num_hidden_layers;
+        let ring = product(&[layers, 4, self.ctx_ring_len(max_seq_len), kv])?;
+        let base = sum(&[
+            archive.file_size_bytes(), ring, product(&[self.block_size, vocab, 4])?,
+            48 * 1024 * 1024, product(&[sum(&[archive.len(), 48])?, DEFAULT_ARENA_ALIGN])?,
+        ])?;
+        // Q, K, V, O, gate, up and down: one byte per weight + f32 row scales.
+        let i = self.intermediate_size;
+        let weights = product(&[h, sum(&[q, kv, kv, q, i, i, i])?])?;
+        let scales = product(&[4, sum(&[q, kv, kv, h, i, i, h])?])?;
+        let fp8 = sum(&[
+            product(&[h, self.num_taps(), h])?, product(&[h, 4])?,
+            product(&[layers, sum(&[weights, scales])?])?,
+            product(&[sum(&[2, product(&[layers, 14])?])?, DEFAULT_ARENA_ALIGN])?,
+        ])?;
+        Ok((base, fp8, ring))
+    }
+
+    pub(crate) fn qwen4_device_bytes(
+        &self,
+        dir: &Path,
+        max_seq_len: usize,
+        vocab: usize,
+        fp8: bool,
+        shortlist: usize,
+    ) -> Result<usize, String> {
+        let archive = SafetensorsArchive::open(dir.join("model.safetensors"))?;
+        let (base, extra, _) = self.arena_sizes(&archive, max_seq_len, vocab)?;
+        // Qwen4 has no distinct BF16 head alongside the FP8 head, so
+        // Nvfp4Head::load is never called. Include shortlist IDs and scales.
+        let row = if fp8 {
+            self.hidden_size.checked_add(8)
+        } else {
+            self.hidden_size.checked_mul(2).and_then(|n| n.checked_add(4))
+        };
+        row.and_then(|n| n.checked_mul(shortlist))
+            .and_then(|n| n.checked_add(base))
+            .and_then(|n| n.checked_add(if fp8 { extra } else { 0 }))
+            .and_then(|n| n.checked_add((1 + 24 + self.block_size) * 4))
+            .ok_or_else(|| "DFlash2 device size overflow".into())
+    }
+
     /// Hidden-state taps the drafter consumes per context token.
     pub fn num_taps(&self) -> usize {
         self.target_layer_ids.len()
@@ -407,16 +467,8 @@ impl DFlash2Engine {
         }
         let ctx_ring_len = cfg.ctx_ring_len(max_seq_len);
 
-        let total_weight_bytes = archive.file_size_bytes();
-        let tensor_count = archive.len();
-        let kv_bytes = cfg.num_hidden_layers * 2 * ctx_ring_len * kv_dim * 2;
-        let logits_bytes = blk * valid_vocab_size * 4;
-        let scratch_bytes = 48 * 1024 * 1024;
-        let arena_bytes = total_weight_bytes
-            + kv_bytes
-            + logits_bytes
-            + scratch_bytes
-            + (tensor_count + 48) * DEFAULT_ARENA_ALIGN;
+        let (arena_bytes, total_fp8_bytes, kv_bytes) =
+            cfg.arena_sizes(&archive, max_seq_len, valid_vocab_size)?;
 
         let mut arena =
             UnifiedArena::allocate_device(arena_bytes, guard).map_err(|e| e.to_string())?;
@@ -499,13 +551,6 @@ impl DFlash2Engine {
         let fp8_arena = if let Some(fk) = engine.fp8_kernels() {
             let fc_n = h;
             let fc_k = num_taps * h;
-            let per_layer_fp8 =
-                q_dim * h + kv_dim * h + kv_dim * h + h * q_dim + inter * h + inter * h + h * inter;
-            let per_layer_scales = (q_dim + kv_dim + kv_dim + h + inter + inter + h) * 4;
-            let total_fp8_bytes = fc_n * fc_k
-                + fc_n * 4
-                + cfg.num_hidden_layers * (per_layer_fp8 + per_layer_scales)
-                + (2 + cfg.num_hidden_layers * 14) * DEFAULT_ARENA_ALIGN;
             let mut fa =
                 UnifiedArena::allocate_device(total_fp8_bytes, guard).map_err(|e| e.to_string())?;
             let stream = engine.stream();

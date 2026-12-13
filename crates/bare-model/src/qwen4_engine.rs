@@ -18,6 +18,9 @@ use crate::qwen4_cache::{
     Qwen4CacheMetadata, Qwen4DeviceStateView, Qwen4DrafterStateView, Qwen4Snapshot,
 };
 use crate::qwen4_config::{Qwen4Config, Qwen4LayerKind, TEXT_PREFIX};
+use crate::qwen4_cuda_backend::{
+    configured_prefill_rows_from_env, validate_prefill_rows, CudaQwen4Backend, LaneReservations,
+};
 use crate::safetensors::{DType, TensorView};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,6 +36,50 @@ pub enum Qwen4TapMode {
 pub enum ExpertMode {
     W4A16,
     W4A4,
+}
+
+/// Allocations made after the target is loaded. Reserve them when choosing
+/// scratch capacity, before any lane can spend another lane's headroom.
+#[derive(Default)]
+pub struct Qwen4Startup<'a> {
+    pub drafter: Option<(&'a Path, &'a crate::DFlash2Config)>,
+    pub shortlist: Option<&'a crate::DraftShortlist>,
+    pub lora: &'a [crate::lora::LoraAdapterSpec],
+    pub merge: bool,
+}
+
+fn tap_bytes(config: &Qwen4Config, context: usize, layers: usize) -> Result<usize, String> {
+    context.min(MAX_PREFILL_B).checked_mul(layers)
+        .and_then(|n| n.checked_mul(config.hidden_size))
+        .and_then(|n| n.checked_mul(2))
+        .map(|n| n.max(16))
+        .ok_or_else(|| "Qwen4 tap size overflow".into())
+}
+
+impl<'a> Qwen4Startup<'a> {
+    fn reservations(
+        &self,
+        config: &Qwen4Config,
+        context: usize,
+        fp8: bool,
+        taps: usize,
+        page_size: Option<usize>,
+    ) -> Result<LaneReservations<'a>, String> {
+        let draft_bytes = match self.drafter {
+            Some((dir, cfg)) => cfg.qwen4_device_bytes(
+                dir, context, config.vocab_size, fp8,
+                self.shortlist.map_or(0, |sl| sl.token_ids().len()),
+            )?,
+            None => 0,
+        };
+        Ok(LaneReservations {
+            page_size,
+            tap_bytes: tap_bytes(config, context, taps)?,
+            draft_bytes,
+            lora: self.lora,
+            merge: self.merge,
+        })
+    }
 }
 
 pub struct Qwen4Batch {
@@ -349,8 +396,8 @@ impl Qwen4Engine {
             return Err("invalid Qwen4 context length or tap layer".into());
         }
         backend.ctx().set_current().map_err(cuda_err)?;
-        let bytes = max_seq_len.min(MAX_PREFILL_B) * tap_layers.len() * config.hidden_size * 2;
-        let taps = DeviceBuffer::alloc(bytes.max(16)).map_err(cuda_err)?;
+        let bytes = tap_bytes(&config, max_seq_len, tap_layers.len())?;
+        let taps = DeviceBuffer::alloc(bytes).map_err(cuda_err)?;
         backend.configure_taps(taps.as_device_ptr(), &tap_layers, tap_mode);
         let device = backend.device_resident();
         Ok(Self {
@@ -388,16 +435,53 @@ impl Qwen4Engine {
         tap_mode: Qwen4TapMode,
         guard: &MemoryGuard,
     ) -> Result<Self, String> {
-        let backend = crate::qwen4_cuda_backend::CudaQwen4Backend::load(
-            dir,
-            ctx,
-            max_seq_len,
-            fp8_dense,
-            experts,
-            guard,
+        Self::load_cuda_planned(
+            dir, ctx, max_seq_len, fp8_dense, experts, tap_layers, tap_mode, guard,
+            configured_prefill_rows_from_env()?, Qwen4Startup::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_cuda_planned(
+        dir: &Path,
+        ctx: CudaContext,
+        max_seq_len: usize,
+        fp8_dense: bool,
+        experts: ExpertMode,
+        tap_layers: Vec<usize>,
+        tap_mode: Qwen4TapMode,
+        guard: &MemoryGuard,
+        rows: usize,
+        startup: Qwen4Startup<'_>,
+    ) -> Result<Self, String> {
+        validate_prefill_rows(rows)?;
+        let weights = CudaQwen4Backend::load_weights(dir, &ctx, fp8_dense, guard)?;
+        let config = weights.config.clone();
+        let reserve = startup.reservations(&config, max_seq_len, fp8_dense, tap_layers.len(), None)?;
+        let plan = CudaQwen4Backend::plan_prefill(
+            &weights, max_seq_len, experts, guard, false, rows, 1, reserve,
         )?;
-        let config = backend.weights().config.clone();
+        let backend = CudaQwen4Backend::from_plan(weights, ctx, guard, &plan)?;
         Self::from_backend(config, Box::new(backend), max_seq_len, tap_layers, tap_mode)
+    }
+
+    /// Loads a target with headroom reserved for the configured runtime.
+    pub fn load_cuda_for_runtime(
+        dir: &Path,
+        ordinal: i32,
+        max_seq_len: usize,
+        fp8_dense: bool,
+        tap_mode: Qwen4TapMode,
+        guard: &MemoryGuard,
+        startup: Qwen4Startup<'_>,
+    ) -> Result<Self, String> {
+        let device = CudaDevice::get(ordinal).map_err(cuda_err)?;
+        let ctx = CudaContext::primary(&device).map_err(cuda_err)?;
+        let taps = startup.drafter.map_or_else(Vec::new, |(_, cfg)| cfg.target_layer_ids.clone());
+        Self::load_cuda_planned(
+            dir, ctx, max_seq_len, fp8_dense, ExpertMode::W4A4, taps, tap_mode, guard,
+            configured_prefill_rows_from_env()?, startup,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -441,17 +525,10 @@ impl Qwen4Engine {
     ) -> Result<Self, String> {
         let device = CudaDevice::get(ordinal).map_err(cuda_err)?;
         let ctx = CudaContext::primary(&device).map_err(cuda_err)?;
-        let backend = crate::qwen4_cuda_backend::CudaQwen4Backend::load_with_prefill_rows(
-            dir,
-            ctx,
-            max_seq_len,
-            fp8_dense,
-            experts,
-            guard,
-            prefill_rows,
-        )?;
-        let config = backend.weights().config.clone();
-        Self::from_backend(config, Box::new(backend), max_seq_len, tap_layers, tap_mode)
+        Self::load_cuda_planned(
+            dir, ctx, max_seq_len, fp8_dense, experts, tap_layers, tap_mode, guard,
+            prefill_rows, Qwen4Startup::default(),
+        )
     }
 
     /// Internal test-only prefill dispatch statistics from the device backend.
@@ -649,7 +726,7 @@ impl Qwen4Engine {
         use crate::qwen4_batch::{
             Qwen4PagedKvPool, Qwen4PagedLane, Qwen4SpecLane, MAX_QWEN4_LANES,
         };
-        use crate::qwen4_cuda_backend::CudaQwen4Backend;
+        let rows = configured_prefill_rows_from_env()?;
         if !(1..=MAX_QWEN4_LANES).contains(&lanes) {
             return Err(format!(
                 "Qwen4 paged lanes must be 1..={MAX_QWEN4_LANES}, got {lanes}"
@@ -668,11 +745,17 @@ impl Qwen4Engine {
         };
         // one physical KV page pool for every lane (sized so no lane can exhaust it)
         let page_size = if max_seq_len >= 4096 { 256 } else { 64 };
+        let reserve = Qwen4Startup {
+            drafter: drafter_dir.zip(drafter_cfg.as_ref()),
+            shortlist,
+            lora: lora_specs,
+            merge: lora_merge,
+        }.reservations(&cfg, max_seq_len, fp8_dense, tap_layers.len(), Some(page_size))?;
+        let plan = CudaQwen4Backend::plan_prefill(
+            &weights, max_seq_len, experts, guard, true, rows, lanes, reserve,
+        )?;
         let qsa_layers = cfg.full_attention_layers().len();
         let pages = lanes * max_seq_len.div_ceil(page_size);
-        guard
-            .check_headroom((qsa_layers * pages * page_size * 2 * 1024) as u64)
-            .map_err(|err| format!("Qwen4 paged KV pool budget: {err}"))?;
         ctx.set_current().map_err(cuda_err)?;
         let pool = Arc::new(Mutex::new(Qwen4PagedKvPool::new(
             qsa_layers,
@@ -684,14 +767,8 @@ impl Qwen4Engine {
         let mut out: Vec<Box<dyn crate::qwen4_batch::Qwen4ServingLane>> = Vec::with_capacity(lanes);
         for slot in 0..lanes {
             let lane_ctx = CudaContext::primary(&device).map_err(cuda_err)?;
-            let mut backend = CudaQwen4Backend::from_shared_weights(
-                Arc::clone(&weights),
-                lane_ctx,
-                max_seq_len,
-                experts,
-                guard,
-                true,
-            )?;
+            let mut backend =
+                CudaQwen4Backend::from_plan(Arc::clone(&weights), lane_ctx, guard, &plan)?;
             // a static merge rewrites the shared weights once (lane 0)
             let infos = if lora_specs.is_empty() {
                 Vec::new()

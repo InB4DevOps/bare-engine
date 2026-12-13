@@ -1111,6 +1111,93 @@ fn assert_snapshots_bitexact(
 }
 
 #[test]
+fn qwen4_auto_prefill_reserves_all_lanes() {
+    use bare_runtime::mem_guard::MemoryGuardConfig;
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = synthetic();
+    // The tiny target fits, as does a single lane. Four lanes with DFlash2 do not.
+    let guard = MemoryGuard::new(MemoryGuardConfig {
+        max_mem_bytes: Some(1536 * 1024 * 1024),
+        os_reserve_bytes: Some(0),
+    });
+    let load = |lanes| Qwen4Engine::load_paged_cuda_lanes(
+        &dir, 0, lanes, 4096, true, ExpertMode::W4A4, Some(&dir.join("Dflash2")),
+        None, &[], false, &guard,
+    );
+    drop(load(1).unwrap());
+    let err = load(4).err().expect("four lanes exceed the configured budget");
+    assert!(err.contains("512") && err.contains("4 lane"), "{err}");
+}
+
+#[test]
+fn qwen4_auto_prefill_matches_1024_after_restore() {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = synthetic();
+    let guard = MemoryGuard::new(Default::default());
+    let lora = make_stage1a_synth_lora(&dir);
+    for fp8_dense in [true, false] {
+        let taps = tap_layers(&dir);
+        let mut reference = Qwen4Engine::load_cuda_on_device_with_prefill_rows(
+            &dir, 0, 8192, fp8_dense, ExpertMode::W4A4, taps.clone(),
+            Qwen4TapMode::default(), &guard, 1024,
+        ).unwrap();
+        let mut candidate = Qwen4Engine::load_cuda_on_device(
+            &dir, 0, 8192, fp8_dense, ExpertMode::W4A4, taps.clone(),
+            Qwen4TapMode::default(), &guard,
+        ).unwrap();
+        let draft = |e: &mut Qwen4Engine| {
+            e.load_lora_adapters(std::slice::from_ref(&lora), false).unwrap();
+            DFlash2Engine::load(&dir.join("Dflash2"), e, &guard, 8192).unwrap()
+        };
+        let mut dr = draft(&mut reference);
+        let mut dc = draft(&mut candidate);
+        let meta = Qwen4CacheMetadata {
+            checkpoint_fingerprint: checkpoint_fingerprint(&dir).unwrap(),
+            fp8_dense, w4a4_experts: true, tap_layer_ids: taps, tap_mode: 0,
+        };
+        for (n, expected, adapter) in [
+            (4091, vec![2048, 1024, 512, 507], None),
+            (4096, vec![4096], None),
+            (3080, vec![2048, 1024, 8], Some("stage1a")),
+            (3081, vec![2048, 1024, 9], Some("stage1a")),
+            (4096, vec![4096], Some("stage1a")),
+        ] {
+            let label = format!("fp8={fp8_dense} n={n} adapter={adapter:?}");
+            reference.select_lora(adapter).unwrap();
+            candidate.select_lora(adapter).unwrap();
+            reference.reset_caches().unwrap();
+            reference.prefill_with_taps(&[11; 37], &mut |e, p, t, r| {
+                dr.commit_context(e, t, p, r)
+            }).unwrap();
+            let prefix = reference.capture_snapshot(Some(&dr), meta.clone()).unwrap();
+            reference.reset_caches().unwrap();
+            candidate.reset_caches().unwrap();
+            reference.restore_snapshot(&prefix, Some(&mut dr)).unwrap();
+            candidate.restore_snapshot(&prefix, Some(&mut dc)).unwrap();
+            let suffix: Vec<u32> = (0..n).map(|i| ((i * 131 + 7) % 8180 + 1) as u32).collect();
+            let mut a = reference.prefill_with_taps(&suffix, &mut |e, p, t, r| {
+                dr.commit_context(e, t, p, r)
+            }).unwrap();
+            let mut b = candidate.prefill_with_taps(&suffix, &mut |e, p, t, r| {
+                dc.commit_context(e, t, p, r)
+            }).unwrap();
+            assert_eq!(candidate.prefill_pass_stats().unwrap().last_passes, expected, "{label}");
+            assert_eq!(a, b, "{label}");
+            assert!(taps_bytes(&reference, n) == taps_bytes(&candidate, n), "{label} taps");
+            let sa = reference.capture_snapshot(Some(&dr), meta.clone()).unwrap();
+            let sb = candidate.capture_snapshot(Some(&dc), meta.clone()).unwrap();
+            assert_snapshots_bitexact(&label, &sa, &sb);
+            for _ in 0..4 {
+                a = reference.decode_step(a).unwrap();
+                b = candidate.decode_step(b).unwrap();
+                assert_eq!(a, b, "{label}");
+                assert!(bits(reference.logits()) == bits(candidate.logits()), "{label} decode");
+            }
+        }
+    }
+}
+
+#[test]
 fn qwen4_stage1a_prefill_1024_matches_512_all_states_taps_logits_and_fallbacks() {
     use bare_model::qwen4_cuda_backend::validate_prefill_rows;
     use bare_runtime::mem_guard::{HostMemInfo, MemoryGuardConfig};

@@ -79,9 +79,10 @@ taps `[19,23,27,31,35]`, `block_size=8`, `mask_token_id=248077`.
 
 State layout: 64,613,392 B fixed per lane (60 MiB FP32 DeltaNet SSM + conv/PLE
 histories + QSA tail) and 21,120 B per token per lane (20,480 KV + 640 indexer).
-The OS reserve is 8 GiB at ≤72 GB and 12 GiB at 128 GB; 2.5 GiB slab/scratch
-headroom is kept free. Values include the DFlash2 drafter (weights + shared NVFP4
-head + 10 MiB ring) and are *state* totals, not GPU weight totals.
+The OS reserve defaults to 8 GiB at ≤72 GiB and 12 GiB above that. The table
+shows state totals and the initial context estimate, which allows 2.5 GiB for
+scratch and uses a single drafter estimate. Actual startup limits can be lower,
+especially with multiple lanes.
 
 | Machine | Dense mode | Lanes | 262K state | 524K state | 1M state | Max context |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -93,10 +94,18 @@ head + 10 MiB ring) and are *state* totals, not GPU weight totals.
 | 64 GB | `--fp8-dense` | 1 | 5.22 GiB | 10.37 GiB | — | 698,620 |
 | 64 GB | `--fp8-dense` | 8 | — | — | — | 84,650 / lane |
 
-Active text weights: 41.212 GiB (BF16) / 39.054 GiB (`--fp8-dense`, embed kept
-BF16). Drafter: 1.012 GiB (BF16) / 0.644 GiB (`--fp8-dense`). Requesting more
-context than the budget allows fails with the recommended maximum; use
-`--max-seq-len` to choose a smaller tier or `--max-mem-gb` to cap total memory.
+Active text weights (41.212 GiB BF16 / 39.054 GiB `--fp8-dense`) are shared.
+At startup, Qwen4 checks both live memory and `--max-mem-gb` after the OS
+reserve. It budgets each lane's state, taps, adapters, and optional DFlash2
+drafter and shortlist. FP8 drafting retains the original BF16 arena.
+
+All lanes use the largest prefill capacity that fits: 4096 → 2048 → 1024 → 512.
+If 512 cannot fit, reduce `--max-seq-len` or `--batch-lanes`. To limit scratch
+memory, set `BARE_QWEN4_EXP_PREFILL_ROWS=1024` (about 736 MiB less per lane
+than 4096 on this model before adapter scratch). Each pass uses the widest
+tier that fits the remaining tokens, preserving the exact tail below 512.
+For example, 4091 tokens at capacity 4096 run as 2048 + 1024 + 512 + 507.
+Set `BARE_QWEN4_EXP_LOG_PASSES=1` to inspect the actual widths.
 
 ## 4. Streaming weight upload (synthetic fixture measurement)
 
