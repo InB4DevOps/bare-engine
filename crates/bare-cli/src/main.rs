@@ -39,6 +39,7 @@ mod chat_cli;
 mod monitor_cli;
 mod qwen4_cli;
 mod qwen_cli;
+mod theme;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -46,8 +47,9 @@ fn top_level_help() -> String {
     format!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    monitor  Watch live throughput, unified memory, and recent requests\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
-DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version"
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    monitor  Watch live throughput, unified memory, and recent requests\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version\n\n\
+THEME:\n    --theme <dark|light>  Theme for chat, monitor, bench and serve (this run only)\n    BARE_THEME            Same, from the environment\n    bare theme <name>     Save a theme for future runs (default: dark)"
     )
 }
 
@@ -3655,11 +3657,68 @@ fn cache_command(args: &[String], out: &mut impl std::io::Write) -> Result<(), S
     Ok(())
 }
 
+const THEME_HELP: &str = "\
+USAGE
+    bare theme            Show the active theme and where it comes from
+    bare theme dark       Save dark (the default) for future runs
+    bare theme light      Save light for future runs
+
+The saved theme lives in ~/.config/bare/settings (or $XDG_CONFIG_HOME/bare/settings).
+--theme <dark|light> on chat, monitor, bench or serve, or BARE_THEME, overrides it for one run.
+In bare chat use /theme; in bare monitor press t.";
+
+fn run_theme(args: &[String], out: &mut impl std::io::Write) -> Result<(), String> {
+    use theme::{Row, Source, ThemeName, ACCENT, MUTED, STRONG};
+    let color = std::io::IsTerminal::is_terminal(&std::io::stdout()) && env::var_os("NO_COLOR").is_none();
+    let write = |out: &mut dyn std::io::Write, theme: ThemeName, row: Row| -> Result<(), String> {
+        let ink = theme::Ink::new(theme, color);
+        writeln!(out, "{}{}", row.render(&ink), ink.reset()).map_err(|e| e.to_string())
+    };
+    match args {
+        [] => {
+            let (active, source) = theme::resolve(None);
+            let path = theme::settings_path().map(|p| theme::tilde(&p)).unwrap_or_default();
+            let from = match source {
+                Source::Flag => "from --theme".to_owned(),
+                Source::Env => "from BARE_THEME".to_owned(),
+                Source::Saved => format!("saved in {path}"),
+                Source::Default => "default · bare theme light to change".to_owned(),
+            };
+            write(out, active, Row::new().text("● ", ACCENT).text(format!("Theme {}", active.as_str()), STRONG).text(format!("  {from}"), MUTED))
+        }
+        [flag] if flag == "-h" || flag == "--help" => {
+            writeln!(out, "{THEME_HELP}").map_err(|e| e.to_string())
+        }
+        [name] => {
+            let chosen = ThemeName::parse(name)
+                .ok_or_else(|| format!("unknown theme {name}; use dark or light"))?;
+            let path = theme::save(chosen)?;
+            write(out, chosen, Row::new().text("● ", ACCENT).text(format!("Theme {}", chosen.as_str()), STRONG).text(format!("  saved to {}", theme::tilde(&path)), MUTED))?;
+            if let Some(other) = env::var("BARE_THEME").ok().as_deref().and_then(ThemeName::parse) {
+                if other != chosen {
+                    write(out, chosen, Row::new().text(format!("  BARE_THEME={} still overrides it in this shell", other.as_str()), MUTED))?;
+                }
+            }
+            Ok(())
+        }
+        _ => Err("usage: bare theme [dark|light]".into()),
+    }
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         print_help();
         return ExitCode::SUCCESS;
+    }
+    if matches!(args[0].as_str(), "chat" | "monitor" | "bench" | "serve") {
+        match theme::take_theme_flag(&mut args) {
+            Ok(flag) => theme::set_active(theme::resolve(flag).0),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     match args[0].as_str() {
@@ -3722,6 +3781,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "theme" => match run_theme(&args[1..], &mut std::io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         "monitor" => match monitor_cli::run(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
