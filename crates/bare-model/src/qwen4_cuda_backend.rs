@@ -45,8 +45,8 @@ use crate::qwen4_weights::{
     DenseMatrix, Qwen4HcWeights, Qwen4MoeWeights, Qwen4PleWeights, Qwen4StageWeights, Qwen4Weights,
 };
 
-/// Default prefill rows per internal launch (bounds the activation scratch; GB10 L2 optimum).
-pub const PREFILL_ROWS: usize = 1024;
+/// Upper bound before applying the context and startup memory limits.
+pub const PREFILL_ROWS: usize = MAX_PREFILL_B;
 /// Minimum full prefill tile width used for tight-memory fallback and `< 512` tail preservation.
 pub const MIN_PREFILL_ROWS: usize = 512;
 /// QSA rows per sub-launch inside a prefill (bounds the score / split-K scratch).
@@ -66,7 +66,7 @@ pub fn validate_prefill_rows(rows: usize) -> Result<usize, String> {
     }
 }
 
-/// Reads the internal test-only `BARE_QWEN4_EXP_PREFILL_ROWS` capacity selector (default `1024`).
+/// Reads the optional `BARE_QWEN4_EXP_PREFILL_ROWS` capacity ceiling.
 pub fn configured_prefill_rows_from_env() -> Result<usize, String> {
     match std::env::var("BARE_QWEN4_EXP_PREFILL_ROWS") {
         Ok(raw) if !raw.trim().is_empty() => {
@@ -144,25 +144,56 @@ fn prefill_row_scratch_bytes(d: &Dims, ple_embed_dim: usize) -> Result<usize, St
     Ok(per_row)
 }
 
+fn prefill_pass_rows(remaining: usize, capacity: usize) -> usize {
+    if remaining < MIN_PREFILL_ROWS {
+        remaining
+    } else {
+        1 << remaining.min(capacity).ilog2()
+    }
+}
+
+struct PrefillBudget {
+    available: u64,
+    lanes: usize,
+    fixed_per_lane: usize,
+    per_row: usize,
+}
+
+impl PrefillBudget {
+    fn select(&self, requested: usize, max_seq_len: usize) -> Result<usize, String> {
+        let mut rows = prefill_pass_rows(max_seq_len.max(MIN_PREFILL_ROWS), requested);
+        loop {
+            let lane = cadd(self.fixed_per_lane, cmul(rows, self.per_row)?)?;
+            let needed = cmul(self.lanes, lane)? as u64;
+            if needed <= self.available {
+                return Ok(rows);
+            }
+            if rows == MIN_PREFILL_ROWS {
+                return Err(format!(
+                    "Qwen4 CUDA state budget: minimum {rows}-row prefill for {} lane(s) needs \
+                     {needed} bytes, only {} available after OS reserve",
+                    self.lanes, self.available
+                ));
+            }
+            rows /= 2;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn prefill_state_and_scratch_bytes(
+fn fixed_state_and_scratch_bytes(
     d: &Dims,
-    ple_embed_dim: usize,
     total_layers: usize,
     qsa_layers: usize,
     ple_layers: usize,
     max_seq_len: usize,
     splits: usize,
     external_state: bool,
-    rows: usize,
 ) -> Result<usize, String> {
     let alloc_pad = |n: usize| n.max(16);
-    let per_row = prefill_row_scratch_bytes(d, ple_embed_dim)?;
-    // Every `r`-proportional buffer has `rows >= 512`, so `rows * elem_bytes >= 1024 >= 16`.
-    let row_scratch = cmul(rows, per_row)?;
     let linear_layers = total_layers.saturating_sub(qsa_layers);
 
-    let mut total = row_scratch;
+    let mut total = 0;
     for fixed in [
         alloc_pad(cmul(cadd(d.experts, 1)?, 4)?),
         alloc_pad(cmul(d.experts, 4)?),
@@ -603,9 +634,7 @@ impl CudaQwen4Backend {
         )
     }
 
-    /// Internal test-only shared-weights constructor with an explicit outer prefill capacity.
-    /// Automatically falls back to `MIN_PREFILL_ROWS` (`512`) if unified-memory headroom is too tight
-    /// for the requested wider scratch buffers.
+    /// Shared-weights constructor with an explicit outer prefill ceiling.
     pub fn from_shared_weights_with_prefill_rows(
         w: Arc<Qwen4Weights>,
         ctx: CudaContext,
@@ -656,63 +685,29 @@ impl CudaQwen4Backend {
             },
         };
         let splits = Qwen4Kernels::qsa_splits(max_sel);
-        // Budget the state + exact scratch before allocating it, falling back to 512 if tight.
+        // The live ceiling already reflects resident weights; only subtract them from the cap.
         let qsa_layers = w
             .layers
             .iter()
             .filter(|l| matches!(l.stage, Qwen4StageWeights::FullQsa { .. }))
             .count();
         let ple_layer_count = w.layers.iter().filter(|l| l.ple.is_some()).count();
-        let (r, fallback_to_512, budgeted_bytes) = if requested_prefill_rows > MIN_PREFILL_ROWS {
-            let req_bytes = prefill_state_and_scratch_bytes(
-                &d,
-                c.ple_embed_dim,
-                w.layers.len(),
-                qsa_layers,
-                ple_layer_count,
-                max_seq_len,
-                splits,
-                external_state,
-                requested_prefill_rows,
-            )?;
-            match guard.check_headroom(req_bytes as u64) {
-                Ok(_) => (requested_prefill_rows, false, req_bytes),
-                Err(bare_runtime::mem_guard::MemoryGuardError::InsufficientHeadroom { .. }) => {
-                    let base_bytes = prefill_state_and_scratch_bytes(
-                        &d,
-                        c.ple_embed_dim,
-                        w.layers.len(),
-                        qsa_layers,
-                        ple_layer_count,
-                        max_seq_len,
-                        splits,
-                        external_state,
-                        MIN_PREFILL_ROWS,
-                    )?;
-                    guard
-                        .check_headroom(base_bytes as u64)
-                        .map_err(|err| format!("Qwen4 CUDA state budget: {err}"))?;
-                    (MIN_PREFILL_ROWS, true, base_bytes)
-                }
-                Err(err) => return Err(format!("Qwen4 CUDA state budget: {err}")),
-            }
-        } else {
-            let base_bytes = prefill_state_and_scratch_bytes(
-                &d,
-                c.ple_embed_dim,
-                w.layers.len(),
-                qsa_layers,
-                ple_layer_count,
-                max_seq_len,
-                splits,
-                external_state,
-                MIN_PREFILL_ROWS,
-            )?;
-            guard
-                .check_headroom(base_bytes as u64)
-                .map_err(|err| format!("Qwen4 CUDA state budget: {err}"))?;
-            (MIN_PREFILL_ROWS, false, base_bytes)
+        let mem = guard.compute_budget(0).map_err(|err| err.to_string())?;
+        let budget = PrefillBudget {
+            available: mem.hard_ceiling_bytes.min(
+                mem.effective_total_bytes
+                    .saturating_sub(mem.os_reserve_bytes)
+                    .saturating_sub(w.total_gpu_bytes()),
+            ),
+            lanes: 1,
+            fixed_per_lane: fixed_state_and_scratch_bytes(
+                &d, w.layers.len(), qsa_layers, ple_layer_count, max_seq_len, splits, external_state,
+            )?,
+            per_row: prefill_row_scratch_bytes(&d, c.ple_embed_dim)?,
         };
+        let r = budget.select(requested_prefill_rows, max_seq_len)?;
+        let fallback_to_512 = r == MIN_PREFILL_ROWS && requested_prefill_rows > r;
+        let budgeted_bytes = cadd(budget.fixed_per_lane, cmul(r, budget.per_row)?)?;
         let mut keep = Vec::new();
         let mut a = Alloc {
             stream: &stream,
@@ -1103,13 +1098,7 @@ impl CudaQwen4Backend {
             let rem = n - r0;
             // Preserve exact partial-tail width (`rem < 512`) so GEMV (`m <= 8`) vs MMA (`m > 8`)
             // and `w13_stream` vs `w13_w4a4` dispatch identically to `MIN_PREFILL_ROWS = 512`.
-            let m = if self.prefill_rows > MIN_PREFILL_ROWS && rem >= self.prefill_rows {
-                self.prefill_rows
-            } else if rem >= MIN_PREFILL_ROWS {
-                MIN_PREFILL_ROWS
-            } else {
-                rem
-            };
+            let m = prefill_pass_rows(rem, self.prefill_rows);
             if m > MIN_PREFILL_ROWS {
                 self.pass_stats.passes_wide += 1;
             } else if m == MIN_PREFILL_ROWS {
@@ -1141,7 +1130,7 @@ impl CudaQwen4Backend {
                 "[qwen4-exp-prefill] n={n} requested_rows={} active_rows={} fallback={} passes={:?}",
                 self.pass_stats.requested_prefill_rows,
                 self.pass_stats.active_prefill_rows,
-                self.pass_stats.fallback_to_512,
+                self.pass_stats.active_prefill_rows < self.pass_stats.requested_prefill_rows,
                 self.pass_stats.last_passes
             );
         }
@@ -2823,6 +2812,53 @@ impl Qwen4Backend for CudaQwen4Backend {
 
     fn sync(&self) -> Result<(), String> {
         self.net.stream.synchronize().map_err(e)
+    }
+}
+
+#[cfg(test)]
+mod prefill_budget_tests {
+    use super::*;
+
+    #[test]
+    fn four_lanes_fit_exactly_or_step_down() {
+        let mut budget = PrefillBudget {
+            available: 0,
+            lanes: 4,
+            fixed_per_lane: 100,
+            per_row: 2,
+        };
+        for (limit, width, lower) in [
+            (33168, 4096, 2048),
+            (16784, 2048, 1024),
+            (8592, 1024, 512),
+            (4496, 512, 0),
+        ] {
+            budget.available = limit;
+            assert_eq!(budget.select(4096, 8192).unwrap(), width);
+            budget.available -= 1;
+            if lower == 0 {
+                assert!(budget.select(4096, 8192).unwrap_err().contains("512"));
+            } else {
+                assert_eq!(budget.select(4096, 8192).unwrap(), lower);
+            }
+        }
+        budget.available = u64::MAX;
+        assert_eq!(budget.select(1024, 8192).unwrap(), 1024);
+        assert_eq!(budget.select(4096, 4095).unwrap(), 2048);
+        assert_eq!(budget.select(4096, 511).unwrap(), 512);
+        budget.per_row = usize::MAX;
+        assert!(budget.select(4096, 8192).is_err());
+    }
+
+    #[test]
+    fn dispatch_uses_intermediate_widths_and_preserves_partial_tiles() {
+        for (remaining, capacity, expected) in [
+            (4096, 4096, 4096), (4091, 4096, 2048), (4091, 1024, 1024),
+            (1557, 4096, 1024), (1019, 2048, 512), (512, 512, 512),
+            (507, 4096, 507), (9, 4096, 9), (8, 4096, 8),
+        ] {
+            assert_eq!(prefill_pass_rows(remaining, capacity), expected);
+        }
     }
 }
 

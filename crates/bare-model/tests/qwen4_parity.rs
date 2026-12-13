@@ -1152,7 +1152,7 @@ fn qwen4_stage1a_prefill_1024_matches_512_all_states_taps_logits_and_fallbacks()
             .prefill_pass_stats()
             .unwrap()
             .active_prefill_rows,
-        1024
+        512 // This engine has a 512-token context.
     );
 
     // 2. Tight-memory automatic fallback from 1024 -> 512:
