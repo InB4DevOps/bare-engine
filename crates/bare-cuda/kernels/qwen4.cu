@@ -3209,12 +3209,12 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_dense_gemv_grouped(
 }
 
 __device__ __forceinline__ void dense_mma_tile(
-    const bf16* x, long long ldx, const void* w, const float* wscale, void* y,
-    long long ldy, int M, int N, int K, int out_f32, int tile) {
+    const bf16* __restrict__ x, long long ldx, const void* __restrict__ w, const float* __restrict__ wscale,
+    void* __restrict__ y, long long ldy, int M, int N, int K, int out_f32, int m_blk, int tile) {
     __shared__ __align__(16) bf16 As[2][DG_BM * DG_S];
     __shared__ __align__(16) bf16 Bs[2][DG_BN * DG_S];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int m0 = blockIdx.y * DG_BM, n0 = tile * DG_BN;
+    const int m0 = m_blk * DG_BM, n0 = tile * DG_BN;
     const int wm = (warp >> 2) * 32, wn = (warp & 3) * 32;
     const bool fp8 = wscale != nullptr;
     const int a_r = tid >> 2, a_c = (tid & 3) * 8;
@@ -3306,19 +3306,35 @@ __device__ __forceinline__ void dense_mma_tile(
     }
 }
 
+// Swizzle CTAs into 16-row-tile (<= 1024 rows = 4..8 MiB of X) super-strips so all M-tiles
+// share each 128-col weight tile in GB10's 24 MiB L2 instead of cyclically streaming >24 MiB.
+__device__ __forceinline__ void dense_mma_cta_swizzle(int& m_blk, int& tile) {
+    const int grid_n = (int)gridDim.x, grid_m = (int)gridDim.y;
+    const int cta = (int)blockIdx.x + (int)blockIdx.y * grid_n;
+    constexpr int group_m = 16;
+    const int m_base = (cta / (group_m * grid_n)) * group_m;
+    const int rem = cta - m_base * grid_n;
+    const int cur_gm = min(group_m, grid_m - m_base);
+    m_blk = m_base + (rem % cur_gm);
+    tile = rem / cur_gm;
+}
+
 extern "C" __global__ void __launch_bounds__(256) qwen4_dense_gemm_mma(const bf16* __restrict__ x, long long ldx,
                                                                        const void* __restrict__ w,
                                                                        const float* __restrict__ wscale, void* y,
                                                                        long long ldy, int M, int N, int K,
                                                                        int out_f32) {
-    dense_mma_tile(x, ldx, w, wscale, y, ldy, M, N, K, out_f32, blockIdx.x);
+    int m_blk, tile;
+    dense_mma_cta_swizzle(m_blk, tile);
+    dense_mma_tile(x, ldx, w, wscale, y, ldy, M, N, K, out_f32, m_blk, tile);
 }
 
 extern "C" __global__ void __launch_bounds__(256) qwen4_dense_gemm_mma_grouped(
-    const __grid_constant__ DenseGroup group, const bf16* x, long long ldx, int m, int k, int out_f32) {
-    int tile = blockIdx.x;
+    const __grid_constant__ DenseGroup group, const bf16* __restrict__ x, long long ldx, int m, int k, int out_f32) {
+    int m_blk, tile;
+    dense_mma_cta_swizzle(m_blk, tile);
     const auto& d = group.slices[dense_slice(group, tile)];
-    dense_mma_tile(x, ldx, d.w, d.scale, d.y, d.ldy, m, d.n, k, out_f32, tile);
+    dense_mma_tile(x, ldx, d.w, d.scale, d.y, d.ldy, m, d.n, k, out_f32, m_blk, tile);
 }
 
 // Shared expert gate / up for rowwise-FP8 weights (same rounding as the BF16 kernel):
