@@ -2541,7 +2541,7 @@ mod tests {
         assert!(text.contains("75ms"), "{text}");
         assert!(text.contains("model fixture-model"), "{text}");
         assert!(text.contains("quant NVFP4"), "{text}");
-        assert!(text.contains("bare v0.7.0"), "{text}");
+        assert!(text.contains("bare v0.8.0"), "{text}");
         assert!(!text.contains('\u{1b}'));
         assert!(!text.contains("BARE_BENCH_JSON"));
     }

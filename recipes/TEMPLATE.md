@@ -1,4 +1,4 @@
-# Recipe: `<org>/<checkpoint>` on NVIDIA DGX Spark (BARE v0.7)
+# Recipe: `<org>/<checkpoint>` on NVIDIA DGX Spark (BARE v0.8)
 
 <!--
 Copy this file to recipes/<checkpoint-slug>.md and replace every <placeholder>.
