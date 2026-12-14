@@ -769,6 +769,9 @@ impl Qwen4Engine {
             let lane_ctx = CudaContext::primary(&device).map_err(cuda_err)?;
             let mut backend =
                 CudaQwen4Backend::from_plan(Arc::clone(&weights), lane_ctx, guard, &plan)?;
+            if !lora_specs.is_empty() {
+                crate::startup::step(crate::startup::Step::Adapters);
+            }
             // a static merge rewrites the shared weights once (lane 0)
             let infos = if lora_specs.is_empty() {
                 Vec::new()
@@ -790,11 +793,18 @@ impl Qwen4Engine {
             if lora_merge {
                 engine.resident_lora_fp = engine.active_lora_fingerprint();
             }
+            if let Some(stats) = engine.prefill_pass_stats() {
+                crate::startup::report(crate::startup::Event::Prefill(stats.active_prefill_rows));
+            }
+            if drafter_dir.is_some() {
+                crate::startup::step(crate::startup::Step::Dflash);
+            }
             let drafter = match drafter_dir {
                 Some(d) => Some(DFlash2Engine::load(d, &engine, guard, max_seq_len)?),
                 None => None,
             };
             let mut spec = Qwen4SpecLane::new(engine, drafter, shortlist)?;
+            crate::startup::step(crate::startup::Step::Graphs);
             let (accept, verify) = match (&mut spec.drafter, &drafter_cfg) {
                 (Some(d), Some(c)) => {
                     let max_k = c.block_size.saturating_sub(1).max(1);

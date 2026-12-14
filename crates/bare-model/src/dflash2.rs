@@ -264,7 +264,10 @@ impl Nvfp4Head {
             )
             .map_err(|e| e.to_string())?;
         stream.synchronize().map_err(|e| e.to_string())?;
-        eprintln!("DFlash2 drafter NVFP4 head allocated {bytes} device bytes");
+        crate::startup::diagnostic(
+            || format!("DFlash2 drafter NVFP4 head allocated {bytes} device bytes"),
+            |size| format!("DFlash2 drafter NVFP4 head allocated {}", size(bytes as u64)),
+        );
         Ok(Self {
             _arena: arena,
             source,
@@ -649,9 +652,15 @@ impl DFlash2Engine {
         }
         .map_err(|e| e.to_string())?;
         engine.stream().synchronize().map_err(|e| e.to_string())?;
-        eprintln!(
-            "DFlash2 drafter arena {arena_bytes} device bytes (context KV ring {ctx_ring_len} rows x {} layers = {kv_bytes} bytes, {num_taps} taps)",
-            cfg.num_hidden_layers
+        crate::startup::diagnostic(
+            || format!(
+                "DFlash2 drafter arena {arena_bytes} device bytes (context KV ring {ctx_ring_len} rows x {} layers = {kv_bytes} bytes, {num_taps} taps)",
+                cfg.num_hidden_layers
+            ),
+            |size| format!(
+                "DFlash2 drafter arena {} (KV ring {ctx_ring_len} rows × {} layers, {}, {num_taps} taps)",
+                size(arena_bytes as u64), cfg.num_hidden_layers, size(kv_bytes as u64)
+            ),
         );
 
         let ctx_fc_out = alloc(CTX_PREFILL_BATCH * h * 2)?;

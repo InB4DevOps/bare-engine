@@ -2,6 +2,7 @@
 //! shortlist, SuffixLookup, structured output, prefix-cache-assisted serving and
 //! benchmark instrumentation.
 
+use bare_model::startup::{self, Event as LoadEvent, Step};
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicU64, Arc, Mutex};
 use std::time::Instant;
@@ -568,6 +569,7 @@ pub fn load_qwen4_engine(model_dir: &Path, opts: &Qwen4CliOptions) -> Result<Qwe
         os_reserve_bytes: opts.os_reserve_gb.map(|gb| gb * GIB),
     });
     let max_seq_len = plan_max_seq_len(&cfg, opts, &guard)?;
+    startup::report(LoadEvent::Context(max_seq_len));
     let drafter_dir = resolve_drafter_dir(model_dir, opts)?;
     let tap_mode = match std::env::var("BARE_QWEN4_TAP_MODE").ok().as_deref() {
         Some("attn_hc_mix_input") => Qwen4TapMode::AttnHcMixInput,
@@ -586,10 +588,14 @@ pub fn load_qwen4_engine(model_dir: &Path, opts: &Qwen4CliOptions) -> Result<Qwe
         || model_dir.join("tokenizer.json").is_file()
         || model_dir.join("tokenizer-compat/tokenizer.json").is_file();
     let shortlist = if drafter_dir.is_some() && has_tokenizer && !opts.no_shortlist {
-        Some(DraftShortlist::for_qwen4(model_dir, opts.shortlist_len.min(cfg.vocab_size))?)
+        startup::step(Step::Shortlist);
+        let shortlist = DraftShortlist::for_qwen4(model_dir, opts.shortlist_len.min(cfg.vocab_size))?;
+        startup::report(LoadEvent::Shortlist(shortlist.token_ids().len()));
+        Some(shortlist)
     } else {
         None
     };
+    startup::step(Step::Weights);
     let mut engine = Qwen4Engine::load_cuda_for_runtime(
         model_dir,
         0,
@@ -604,21 +610,30 @@ pub fn load_qwen4_engine(model_dir: &Path, opts: &Qwen4CliOptions) -> Result<Qwe
             merge: lora.merge,
         },
     )?;
+    if let Some(stats) = engine.prefill_pass_stats() {
+        startup::report(LoadEvent::Prefill(stats.active_prefill_rows));
+    }
+    if !lora.specs.is_empty() {
+        startup::step(Step::Adapters);
+    }
     engine.set_cuda_graphs(true);
     let _ = engine.load_lora_adapters(&lora.specs, lora.merge)?;
     let lora_fp = activate_lora(&mut engine, &lora, lora.default_name(), |_, _| {})?;
     let mut drafter = None;
     if let Some(dir) = &drafter_dir {
+        startup::step(Step::Dflash);
         let mut d = DFlash2Engine::load(dir, &engine, &guard, max_seq_len)?;
         if let Some(sl) = &shortlist {
             d.attach_shortlist(&engine, sl)?;
         }
         let max_k = d.cfg.block_size.saturating_sub(1).max(1);
         let accept_ms: Vec<(usize, bool)> = (1..=max_k + 1).map(|m| (m, false)).collect();
+        startup::step(Step::Graphs);
         engine.prewarm_accept_graphs(&accept_ms)?;
         d.prewarm_draft_graphs(&engine, 1..=max_k)?;
         drafter = Some(d);
     } else {
+        startup::step(Step::Graphs);
         engine.prewarm_verify_graphs(&[1])?;
     }
     Ok(Qwen4Runtime {
@@ -1173,6 +1188,7 @@ impl Qwen4ServeBackend {
         auto_default: bool,
     ) -> Result<Self, String> {
         let mut rt = load_qwen4_engine(model_dir, opts)?;
+        startup::step(Step::Cache);
         let lora = LoraCliConfig::build(&opts.lora_flags, auto_default)?;
         rt.lora_fp = activate_lora(&mut rt.engine, &lora, lora.default_name(), |_, _| {})?;
         rt.lora = lora.clone();
@@ -1768,13 +1784,18 @@ impl Qwen4MultiLaneServeBackend {
             os_reserve_bytes: opts.os_reserve_gb.map(|gb| gb * GIB),
         });
         let max_seq_len = plan_max_seq_len(&cfg, opts, &guard)?;
+        startup::report(LoadEvent::Context(max_seq_len));
         let lora = LoraCliConfig::build(&opts.lora_flags, false)?;
         let drafter_dir = resolve_drafter_dir(model_dir, opts)?;
         let shortlist = if opts.no_shortlist {
             None
         } else {
-            Some(DraftShortlist::for_qwen4(model_dir, opts.shortlist_len.min(cfg.vocab_size))?)
+            startup::step(Step::Shortlist);
+            let shortlist = DraftShortlist::for_qwen4(model_dir, opts.shortlist_len.min(cfg.vocab_size))?;
+            startup::report(LoadEvent::Shortlist(shortlist.token_ids().len()));
+            Some(shortlist)
         };
+        startup::step(Step::Weights);
         let lanes = Qwen4Engine::load_paged_cuda_lanes(
             model_dir,
             0,
@@ -1788,6 +1809,7 @@ impl Qwen4MultiLaneServeBackend {
             lora.merge,
             &guard,
         )?;
+        startup::step(Step::Cache);
         let tap_layer_ids = match &drafter_dir {
             Some(dir) => DFlash2Config::from_dir(dir)?.target_layer_ids,
             None => Vec::new(),
@@ -1813,9 +1835,11 @@ impl Qwen4MultiLaneServeBackend {
             meta,
             l2,
         )?;
-        eprintln!(
-            "Qwen4 RAM prefix cache: {:.2} GiB budget (--prefix-cache-ram-percent {prefix_cache_ram_percent})",
-            cache.capacity_bytes() as f64 / GIB as f64,
+        let budget = cache.capacity_bytes() as u64;
+        startup::report(LoadEvent::CacheBytes(budget));
+        startup::diagnostic(
+            || format!("Qwen4 RAM prefix cache: {:.2} GiB budget (--prefix-cache-ram-percent {prefix_cache_ram_percent})", budget as f64 / GIB as f64),
+            |size| format!("Qwen4 RAM prefix cache: {} budget ({prefix_cache_ram_percent}%)", size(budget)),
         );
         let mut factory_lanes = lanes.into_iter();
         let inner = Qwen4ServingBackend::from_factory(model_dir, opts.lanes, Some(cache), |_| {

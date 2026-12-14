@@ -54,6 +54,7 @@ dependencies = [
  "crossterm",
  "ratatui",
  "serde_json",
+ "signal-hook",
  "unicode-width 0.2.0",
 ]
 

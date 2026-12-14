@@ -332,6 +332,7 @@ impl Qwen4Weights {
                 }
                 Ok::<(), String>(())
             })?;
+            crate::startup::report(crate::startup::Event::Shards(shard + 1, index.shards.len()));
             // Release this shard's pages; the next shard must not double-charge LPDDR5X.
             if let Ok(file) = File::open(&shard_meta.path) {
                 unsafe {

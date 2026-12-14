@@ -67,9 +67,20 @@ pub struct RecentRequest {
 
 #[derive(Default)]
 struct Activity {
+    served: u64,
     queued: usize,
     active: usize,
     recent: VecDeque<RecentRequest>,
+}
+
+/// Read-only view for the local serving terminal. The lifetime request
+/// count is independent of the bounded history and the number of choices.
+pub struct LiveMonitor(pub(crate) Arc<Monitor>);
+
+impl LiveMonitor {
+    pub fn sample(&self, model: &str) -> (MonitorSnapshot, u64) {
+        self.0.sample(model)
+    }
 }
 
 pub(crate) struct Monitor {
@@ -135,6 +146,10 @@ impl Monitor {
     }
 
     pub(crate) fn snapshot(&self, model: &str) -> MonitorSnapshot {
+        self.sample(model).0
+    }
+
+    fn sample(&self, model: &str) -> (MonitorSnapshot, u64) {
         let memory = UnifiedMemory::read();
         #[cfg(target_os = "linux")]
         let gpu_power_mw = self.power.milliwatts();
@@ -142,7 +157,7 @@ impl Monitor {
         let gpu_power_mw = None;
         let activity = self.activity.lock().unwrap();
         let prefilled = self.prefilled_tokens.load(Relaxed);
-        MonitorSnapshot {
+        let snapshot = MonitorSnapshot {
             instance_id: self.instance_id.clone(),
             sample_ms: self.started.elapsed().as_millis() as u64,
             model: model.to_owned(),
@@ -153,7 +168,8 @@ impl Monitor {
             memory,
             gpu_power_mw,
             recent_requests: activity.recent.iter().rev().cloned().collect(),
-        }
+        };
+        (snapshot, activity.served)
     }
 
     pub(crate) fn request(
@@ -369,6 +385,9 @@ impl MonitoredRequest {
             Phase::Finished => return,
         }
         state.phase = Phase::Finished;
+        if status == RequestStatus::Done {
+            activity.served += 1;
+        }
         if activity.recent.len() == RECENT_LIMIT {
             activity.recent.pop_front();
         }

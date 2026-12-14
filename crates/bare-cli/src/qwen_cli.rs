@@ -1,5 +1,6 @@
 //! `run` / `bench` / `serve` for Qwen3-MoE checkpoints (`model_type: "qwen3_moe"`).
 
+use bare_model::startup::{self, Event as LoadEvent, Step};
 use std::path::Path;
 use std::sync::{atomic::AtomicU64, Arc};
 use std::time::Instant;
@@ -99,6 +100,7 @@ pub fn load_for_serve(
     ssd: Option<SsdCacheConfig>,
 ) -> Result<(LoadedQwen, QwenPrefixCache, usize), String> {
     let (q, guard, total) = load_inner(dir, opts, LoadMode::Serve { slots })?;
+    startup::step(Step::Cache);
     let prefix = QwenPrefixCache::new_with_ssd_config(total, &q.engine, &guard, ssd)?;
     Ok((q, prefix, total))
 }
@@ -122,6 +124,8 @@ fn load_inner(
     };
     let dev = CudaDevice::get(0).map_err(|e| e.to_string())?;
     let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
+    startup::report(LoadEvent::Context(max_seq_len));
+    startup::step(Step::Weights);
     let mut engine = Qwen3MoeEngine::load(dir, ctx, &guard, max_seq_len)?;
     if let Some(n) = opts.prefill_chunk {
         engine.set_prefill_chunk(n);
@@ -492,12 +496,14 @@ pub fn run_serve(
     ssd: Option<SsdCacheConfig>,
 ) -> Result<(), String> {
     let (q, prefix, total) = load_for_serve(dir, opts, prefix_slots, ssd)?;
-    println!(
-        "bare serve listening on http://{bind_addr} (qwen3_moe, loaded in {:.1} ms, max_seq_len={}, prefix_slots={total}, auth={})",
-        q.load_ms,
-        q.engine.max_seq_len,
-        config.api_key.is_some()
-    );
+    if config.on_listening.is_none() {
+        println!(
+            "bare serve listening on http://{bind_addr} (qwen3_moe, loaded in {:.1} ms, max_seq_len={}, prefix_slots={total}, auth={})",
+            q.load_ms,
+            q.engine.max_seq_len,
+            config.api_key.is_some()
+        );
+    }
     serve_http_with_config(bind_addr, QwenBackend::new(q, prefix, model_id)?, config)
 }
 
