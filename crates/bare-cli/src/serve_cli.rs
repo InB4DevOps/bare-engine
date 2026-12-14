@@ -14,9 +14,13 @@ use std::sync::{
     mpsc, Arc,
 };
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const LEFT: usize = 3;
+/// Ready transition: hold the finished checklist, slide it off, reveal the body.
+const HOLD_MS: usize = 500;
+const SLIDE_MS: usize = 55;
+const REVEAL_MS: usize = 32;
 
 fn name(step: Step) -> &'static str {
     match step {
@@ -46,11 +50,15 @@ struct Live {
 
 struct Screen {
     model: String,
+    /// What the user passed: a local path or a Hugging Face repo.
+    path: String,
     bind: String,
     auth: bool,
     lanes: usize,
     quant: String,
+    draft_steps: String,
     adapters: Vec<(String, bool)>,
+    merged: bool,
     warning: Option<String>,
     diagnostics: Vec<String>,
     steps: Vec<Step>,
@@ -65,6 +73,9 @@ struct Screen {
     ready: Option<Duration>,
     live: Live,
 }
+
+/// Column where step details and the right-hand ready column start.
+const DETAIL: usize = 33;
 
 impl Screen {
     fn new(
@@ -88,6 +99,7 @@ impl Screen {
             .to_string_lossy();
         Self {
             model: clean(&short),
+            path: clean(&model.to_string_lossy()),
             bind: clean(bind),
             auth,
             lanes,
@@ -97,7 +109,9 @@ impl Screen {
                 "NVFP4 + BF16"
             }
             .into(),
+            draft_steps: crate::format_draft_steps(opts.draft_steps),
             adapters,
+            merged: flags.merge,
             warning,
             diagnostics: Vec::new(),
             steps: vec![Step::Plan],
@@ -158,18 +172,47 @@ impl Screen {
         }
     }
 
-    fn spec(&self) -> &'static str {
+    fn drafter(&self) -> Option<&'static str> {
         if self.steps.contains(&Step::Dflash) {
-            "DFlash2 spec on"
+            Some("DFlash2")
         } else if self.steps.contains(&Step::Dspark) {
-            "DSpark spec on"
+            Some("DSpark")
         } else {
-            "spec off"
+            None
+        }
+    }
+
+    fn spec(&self) -> String {
+        match self.drafter() {
+            Some(name) => format!("{name} spec on"),
+            None => "spec off".into(),
         }
     }
 
     fn context(&self) -> String {
         self.context.map(group).unwrap_or_else(|| "auto".into())
+    }
+
+    /// `NVFP4 + FP8 · DFlash2 spec on · 262,144 ctx`
+    fn engine_line(&self, sep: &str) -> String {
+        [self.quant.clone(), self.spec(), format!("{} ctx", self.context())].join(sep)
+    }
+
+    fn local(&self) -> bool {
+        ["127.", "localhost", "[::1]"]
+            .iter()
+            .any(|prefix| self.bind.starts_with(prefix))
+    }
+
+    /// `● loading · 3.2s` / `● ready · 17.4s`
+    fn status(&self, now: Duration, spin: &str) -> Row {
+        let (glyph, word, at) = match self.ready {
+            Some(t) => ("●", "ready", t),
+            None => (spin, "loading", now),
+        };
+        Row::new()
+            .text(format!("{glyph} {word}"), ACCENT)
+            .text(format!(" · {:.1}s", at.as_secs_f64()), MUTED)
     }
 
     fn hero(
@@ -181,12 +224,7 @@ impl Screen {
         spin: &str,
     ) -> Vec<Row> {
         let end = w.saturating_sub(LEFT);
-        let (icon, status, elapsed) = match self.ready {
-            Some(t) => ("●", "ready", t),
-            None => (spin, "loading", now),
-        };
-        let short = format!("{icon} {status}");
-        let state = Row::new().text(format!("{short} · {:.1}s", elapsed.as_secs_f64()), ACCENT);
+        let state = self.status(now, spin);
         let rule = || {
             Row::new()
                 .at(LEFT)
@@ -195,217 +233,290 @@ impl Screen {
         if w < 60 || h < 22 {
             let brand = Row::new()
                 .at(LEFT)
-                .text("BARE", STRONG)
-                .text(" / serve", ACCENT_BOLD);
-            let room = end.saturating_sub(brand.width() + width(&short) + 4);
+                .text("BARE", ACCENT_BOLD)
+                .text(" / ", MUTED)
+                .text("serve", MUTED);
+            let room = end.saturating_sub(brand.width() + state.width() + 4);
             return vec![
                 brand
                     .gap(2)
-                    .text(clip(&self.model, room), FG)
-                    .right(Row::new().text(short, ACCENT), end),
+                    .text(clip(&self.model, room), STRONG)
+                    .right(state, end),
                 rule(),
             ];
         }
-        let settings = format!("{} · {} · {} ctx", self.quant, self.spec(), self.context());
-        let mut rows = vec![Row::new(); if h >= 30 { 3 } else { 1 }];
+        let tagline = |left: Row| {
+            let left_w = left.width();
+            if left_w + 16 <= end {
+                left.right(Row::new().text("Run it bare.", ACCENT), end)
+            } else {
+                left
+            }
+        };
+        let mut rows = vec![Row::new()];
         if theme_name == ThemeName::Light && w >= 84 {
             for (i, logo) in theme::logo_rows().into_iter().enumerate() {
                 let left = Row::new().at(6).append(logo).at(30);
-                let field = |label: &str, value: &str| {
+                let field = |label: &str, value: &str, tone| {
                     left.clone()
                         .text(label, MUTED)
                         .at(45)
-                        .text(clip(value, end - 45), STRONG)
+                        .text(clip(value, end - 45), tone)
                 };
                 rows.push(match i {
                     0 => left
                         .text("B A R E   /   S E R V E", STRONG)
                         .right(state.clone(), end),
                     2 => left.text("─".repeat(end - 30), RULE),
-                    4 => field("Model", &self.model),
-                    6 => field("Endpoint", &format!("http://{}", self.bind)),
-                    8 => field(
-                        "Settings",
-                        &format!("{} · {} ctx", self.quant, self.context()),
-                    ),
+                    4 => field("Model", &self.model, STRONG),
+                    6 => field("Endpoint", &format!("http://{}", self.bind), FG),
+                    8 => field("Engine", &self.engine_line(" · "), FG),
                     _ => left,
                 });
             }
-        } else {
-            let side = w >= 88;
-            let col = if side { 54.max(end - 31) } else { 4 };
-            let info = |label: &str, value: Row| Row::new().text(label, MUTED).at(9).append(value);
-            let mut fields = [
-                info(
-                    "model",
-                    Row::new().text(clip(&self.model, end - col - 9), STRONG),
-                ),
-                info(
-                    "listen",
-                    Row::new().text(clip(&self.bind, end - col - 9), STRONG),
-                ),
-                info("status", state.clone()),
-            ]
-            .into_iter();
-            for (i, line) in theme::WORDMARK.iter().enumerate() {
-                let mut row = Row::new().at(4).text(*line, FG);
-                if i == 4 {
-                    row = row.text("   / SERVE", ACCENT_BOLD);
-                }
-                if side && i % 2 == 0 {
-                    row = row.at(col).append(fields.next().unwrap());
-                }
-                rows.push(row);
-            }
-            if !side {
-                rows.push(Row::new());
-                if w >= 72 && h < 30 {
-                    let address = clip(&self.bind, 23);
-                    let room = end.saturating_sub(13 + width(&address) + state.width());
-                    rows.push(
-                        Row::new()
-                            .at(4)
-                            .text(clip(&self.model, room), STRONG)
-                            .text("   ·   ", MUTED)
-                            .text(address, FG)
-                            .right(state, end),
-                    );
-                } else {
-                    rows.extend(fields.map(|field| Row::new().at(col).append(field)));
-                }
-            }
-        }
-        if h >= 30 {
             rows.push(Row::new());
+            rows.push(tagline(
+                Row::new().at(LEFT).text(format!("bare v{VERSION}"), MUTED),
+            ));
+            return rows;
         }
+        let side = w >= 88;
+        let col = if side { 54.max(end - 35) } else { 4 };
+        let room = end.saturating_sub(col + 9);
+        let info = |label: &str, value: Row| Row::new().text(label, MUTED).at(9).append(value);
+        let fields = [
+            Some(info("model", Row::new().text(clip(&self.model, room), STRONG))),
+            None,
+            Some(info("listen", Row::new().text(clip(&self.bind, room), FG))),
+            None,
+            Some(info("status", state.clone())),
+        ];
+        for (i, line) in theme::WORDMARK.iter().enumerate() {
+            let mut row = Row::new().at(4).text(*line, FG);
+            if i == 4 {
+                row = row.text("   / SERVE", ACCENT_BOLD);
+            }
+            if let (true, Some(field)) = (side, &fields[i]) {
+                row = row.at(col).append(field.clone());
+            }
+            rows.push(row);
+        }
+        if !side {
+            rows.push(Row::new());
+            rows.extend(fields.into_iter().flatten().map(|f| Row::new().at(4).append(f)));
+        }
+        rows.push(Row::new());
         rows.push(rule());
-        let settings = format!("v{VERSION} · {settings}");
-        let row = Row::new().at(4);
-        rows.push(if width(&settings) + 18 <= end {
-            row.text(settings, MUTED)
-                .right(Row::new().text("Run it bare.", ACCENT), end)
+        let settings = format!("v{VERSION}   ·   {}", self.engine_line("   ·   "));
+        let settings = if width(&settings) + 16 <= end.saturating_sub(LEFT) {
+            settings
         } else {
-            row.text(clip(&settings, end - 4), MUTED)
-        });
+            format!("v{VERSION} · {}", self.engine_line(" · "))
+        };
+        rows.push(tagline(
+            Row::new()
+                .at(LEFT)
+                .text(clip(&settings, end.saturating_sub(LEFT)), MUTED),
+        ));
         rows
     }
 
-    fn loading(&self, end: usize, now: Duration, spin: &str) -> Vec<Row> {
-        let mut rows = vec![theme::strip("LOADING", "", LEFT, end)];
-        for &step in &self.steps {
-            let done = self.times.iter().find(|(s, _)| *s == step).map(|(_, t)| *t);
-            let active = step == self.current;
-            let (glyph, tone, time) = if active {
-                (
-                    spin,
-                    ACCENT,
-                    Some(done.unwrap_or_default() + now.saturating_sub(self.since)),
-                )
-            } else if done.is_some() {
-                ("✓", ACCENT, done)
-            } else {
-                ("·", RULE, None)
-            };
-            let mut row = Row::new()
-                .at(4)
-                .text(glyph, tone)
-                .gap(2)
-                .text(clip(name(step), end.saturating_sub(15)), FG);
-            if step == Step::Weights && end >= 53 {
-                if let Some((i, n)) = self.progress {
-                    row = row
-                        .at(32)
-                        .append(theme::meter(i as f64 / n as f64, end - 43));
+    /// What a step loaded, once known.
+    fn step_detail(&self, step: Step) -> String {
+        match step {
+            Step::Plan => self.context.map(|n| format!("{} ctx", group(n))).unwrap_or_default(),
+            Step::Shortlist => self
+                .shortlist
+                .map(|n| format!("{} tokens", group(n)))
+                .unwrap_or_default(),
+            Step::Weights => format!("{} dense", self.quant),
+            Step::Adapters => self
+                .adapters
+                .iter()
+                .map(|(name, default)| {
+                    if *default {
+                        format!("{name} (default)")
+                    } else {
+                        name.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            Step::Dflash | Step::Dspark => format!("K {}", self.draft_steps),
+            Step::Graphs => {
+                if self.drafter().is_some() {
+                    "verify + draft".into()
+                } else {
+                    "verify".into()
                 }
             }
-            if let Some(t) = time {
-                row = row.right(
-                    Row::new().text(format!("{:.1}s", t.as_secs_f64()), MUTED),
-                    end,
-                );
+            Step::Cache => self
+                .cache
+                .map(|n| format!("RAM {}", theme::bytes(n)))
+                .unwrap_or_default(),
+        }
+    }
+
+    fn loading(&self, end: usize, now: Duration, spin: &str) -> Vec<Row> {
+        let mut rows = vec![theme::strip("LOADING", &self.path, LEFT, end), Row::new()];
+        for &step in &self.steps {
+            let done = self.times.iter().find(|(s, _)| *s == step).map(|(_, t)| *t);
+            let active = step == self.current && self.ready.is_none();
+            let (glyph, glyph_tone, name_tone) = if active {
+                (spin, ACCENT, STRONG)
+            } else if done.is_some() || self.ready.is_some() {
+                ("✓", ACCENT, FG)
+            } else {
+                ("·", RULE, MUTED)
+            };
+            let mut row = Row::new()
+                .at(LEFT)
+                .text(glyph, glyph_tone)
+                .text(format!(" {}", name(step)), name_tone);
+            let time = if active {
+                Some((done.unwrap_or_default() + now.saturating_sub(self.since), FG))
+            } else {
+                done.map(|t| (t, MUTED))
+            };
+            let time_w = time.map_or(0, |_| 8);
+            let room = end.saturating_sub(DETAIL + time_w + 1);
+            match (active && step == Step::Weights, self.progress) {
+                (true, Some((i, n))) if room >= 30 => {
+                    let fraction = i as f64 / n.max(1) as f64;
+                    row = row
+                        .at(DETAIL)
+                        .append(theme::meter(fraction, 24))
+                        .text(format!("  {:.0}%", fraction * 100.0), ACCENT);
+                }
+                _ if active || done.is_some() || self.ready.is_some() => {
+                    let detail = self.step_detail(step);
+                    if !detail.is_empty() && room >= 8 {
+                        row = row.at(DETAIL).text(clip(&detail, room), MUTED);
+                    }
+                }
+                _ => {}
+            }
+            if let Some((t, tone)) = time {
+                row = row.right(Row::new().text(format!("{:.1}s", t.as_secs_f64()), tone), end);
             }
             rows.push(row);
         }
         rows
     }
 
-    fn details(&self, end: usize, loaded: Duration) -> Vec<Row> {
-        let strip = |title: &str| theme::strip(title, "", LEFT, end);
-        let mut rows = vec![Row::new()
-            .at(4)
-            .text("✓ ", ACCENT)
-            .text(format!("loaded in {:.1}s", loaded.as_secs_f64()), MUTED)];
-        let field = |k: &str, v: String| Row::new().text(k, MUTED).gap(2).text(v, STRONG);
-        let mut fields = vec![
-            field("QUANT", self.quant.clone()),
-            field("DRAFTER", self.spec().into()),
-            field("CONTEXT", self.context()),
-        ];
-        if let Some(n) = self.prefill {
-            fields.push(field("PREFILL", format!("{} rows", group(n))));
-        }
-        fields.push(field(
-            "SHORTLIST",
-            self.shortlist.map(group).unwrap_or_else(|| "off".into()),
+    fn details(&self, end: usize, spin: &str) -> Vec<Row> {
+        let kv = |key: &str, value: String| {
+            Row::new().at(LEFT).text(key, MUTED).at(LEFT + 11).text(value, FG)
+        };
+        let mut left = vec![Row::new().at(LEFT).text("ENGINE", MUTED)];
+        let (weights, dense) = self
+            .quant
+            .split_once(" + ")
+            .unwrap_or((self.quant.as_str(), ""));
+        let quant = if dense.is_empty() {
+            format!("{weights} weights")
+        } else {
+            format!("{weights} weights · {dense} dense")
+        };
+        left.push(kv("quant", quant));
+        left.push(kv(
+            "drafter",
+            match self.drafter() {
+                Some(name) => format!("{name} · spec on · K {}", self.draft_steps),
+                None => "none · spec off".into(),
+            },
         ));
-        fields.push(field("AUTH", if self.auth { "on" } else { "off" }.into()));
-        rows.push(strip("ENGINE"));
-        let mut line = Row::new().at(4);
-        for (index, f) in fields.into_iter().enumerate() {
-            if line.width() > 4 && (line.width() + 5 + f.width() > end || (index == 3 && end >= 74))
-            {
-                rows.push(line);
-                line = Row::new().at(4);
-            }
-            if line.width() > 4 {
-                line = if end >= 96 {
-                    line.at(4 + (index % 3) * 32)
-                } else {
-                    line.gap(5)
-                };
-            }
-            line = line.append(f);
+        left.push(kv("context", format!("{} tokens", self.context())));
+        if let Some(n) = self.prefill {
+            left.push(kv("prefill", format!("{}-row tier", group(n))));
         }
-        rows.push(line);
+        left.push(kv(
+            "shortlist",
+            self.shortlist
+                .map(|n| format!("{} tokens", group(n)))
+                .unwrap_or_else(|| "off".into()),
+        ));
+        left.push(kv(
+            "auth",
+            match (self.auth, self.local()) {
+                (true, _) => "on · API key required".into(),
+                (false, true) => "off · local only".into(),
+                (false, false) => "off · open to the network".into(),
+            },
+        ));
         if self.lanes > 1 {
-            let mut line = Row::new()
-                .at(4)
-                .append(field("LANES", self.lanes.to_string()));
+            let mut lanes = format!("{}", self.lanes);
             if let Some(n) = self.cache {
-                line = line
-                    .at(if end >= 96 { 36 } else { 17 })
-                    .append(field("RAM PREFIX CACHE", theme::bytes(n)));
+                lanes.push_str(&format!(" · RAM cache {}", theme::bytes(n)));
             }
-            rows.push(line);
+            left.push(kv("lanes", lanes));
         }
-        if !self.adapters.is_empty() {
-            rows.push(strip("ADAPTERS"));
-            for (adapter, default) in &self.adapters {
-                let mut line = Row::new()
-                    .at(4)
-                    .text(clip(adapter, end.saturating_sub(16)), STRONG);
-                if *default {
-                    line = line.gap(2).text("● default", ACCENT);
-                }
-                rows.push(line);
-            }
-        }
-        rows.push(strip("MEMORY"));
-        if let Some((used, total)) = self.live.memory {
-            let label = format!("{} / {}", theme::bytes(used), theme::bytes(total));
-            rows.push(
+
+        let mut right = vec![Row::new().text("ADAPTERS", MUTED)];
+        if self.adapters.is_empty() {
+            right.push(
                 Row::new()
-                    .at(4)
-                    .append(theme::meter(
-                        used as f64 / total as f64,
-                        end.saturating_sub(7 + width(&label)),
-                    ))
-                    .right(Row::new().text(label, STRONG), end),
+                    .text("● ", ACCENT)
+                    .text("base", STRONG)
+                    .text("   default", MUTED),
             );
         } else {
-            rows.push(Row::new().at(4).text("Unavailable", MUTED));
+            for (name, default) in &self.adapters {
+                right.push(if *default {
+                    Row::new()
+                        .text("● ", ACCENT)
+                        .text(name.clone(), STRONG)
+                        .text("   default", MUTED)
+                } else {
+                    Row::new().text(format!("○ {name}"), MUTED)
+                });
+            }
+            if !self.merged {
+                right.push(Row::new().text("○ base", MUTED));
+            }
         }
-        rows.push(strip("ENDPOINTS"));
+        right.push(Row::new());
+        right.push(Row::new().text("MEMORY", MUTED));
+        match self.live.memory {
+            Some((used, total)) => {
+                let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
+                right.push(Row::new().text(
+                    format!("{:.1} / {:.1} GiB", gib(used), gib(total)),
+                    STRONG,
+                ));
+                let fraction = used as f64 / total.max(1) as f64;
+                right.push(
+                    theme::meter(fraction, 30)
+                        .text(format!("  {:.0}%", fraction * 100.0), ACCENT),
+                );
+            }
+            None => right.push(Row::new().text("unavailable", MUTED)),
+        }
+
+        let mut rows = Vec::new();
+        let right_col = LEFT + (end.saturating_sub(LEFT)) * 49 / 90;
+        if end >= 84 {
+            for i in 0..left.len().max(right.len()) {
+                let mut row = left.get(i).cloned().unwrap_or_default();
+                if let Some(cell) = right.get(i) {
+                    row = row.at(right_col).append(cell.clone());
+                }
+                rows.push(row);
+            }
+        } else {
+            rows.extend(left);
+            rows.push(Row::new());
+            rows.extend(right.into_iter().map(|r| Row::new().at(LEFT).append(r)));
+        }
+
+        rows.push(Row::new());
+        rows.push(theme::strip(
+            "ENDPOINTS",
+            &format!("http://{}", self.bind),
+            LEFT,
+            end,
+        ));
+        rows.push(Row::new());
         for (group, paths) in [
             (
                 "OpenAI",
@@ -415,7 +526,7 @@ impl Screen {
                 "Anthropic",
                 &["/v1/messages", "/v1/messages/count_tokens"][..],
             ),
-            ("Telemetry", &["/health", "/metrics", "/telemetry/v1"][..]),
+            ("Telemetry", &["/telemetry/v1", "/metrics", "/health"][..]),
         ] {
             let mut line = Row::new().at(4).text(group, MUTED).at(17);
             for path in paths {
@@ -430,51 +541,50 @@ impl Screen {
             }
             rows.push(line);
         }
-        // Leave a little space between the route catalogue and commands.
         rows.push(Row::new());
-        let gap = if end < 74 { 2 } else { 4 };
-        let mut hints = Row::new().at(4);
+        let gap = if end < 84 { 3 } else { 6 };
+        let mut hints = Row::new().at(LEFT);
         for (cmd, label) in [
             ("bare chat", "talk"),
             ("bare monitor", "watch"),
             ("bare bench", "measure"),
             ("ctrl+c", "stop"),
         ] {
-            let mut item = Row::new().text(cmd, ACCENT);
-            if end >= 74 || cmd == "ctrl+c" {
-                item = item.gap(1).text(label, MUTED);
-            }
-            if hints.width() > 4 && hints.width() + gap + item.width() > end {
+            let item = Row::new().text(cmd, ACCENT).text(format!(" {label}"), MUTED);
+            if hints.width() > LEFT && hints.width() + gap + item.width() > end {
                 rows.push(hints);
-                hints = Row::new().at(4);
+                hints = Row::new().at(LEFT);
             }
-            if hints.width() > 4 {
+            if hints.width() > LEFT {
                 hints = hints.gap(gap);
             }
             hints = hints.append(item);
         }
         rows.push(hints);
+        rows.push(Row::new());
         let l = &self.live;
-        let mut line = Row::new().at(4).text("● listening", ACCENT_BOLD);
-        let separator = if end < 62 { "  " } else { " · " };
-        for (value, label) in [
-            (l.active.to_string(), "active"),
-            (l.queued.to_string(), "queued"),
-            (l.served.to_string(), "served"),
-        ] {
-            line = line
-                .text(separator, MUTED)
-                .text(value, ACCENT)
-                .text(format!(" {label}"), FG);
-        }
-        rows.push(line.text(
-            if end < 62 {
-                format!("  {}:{:02}", l.seconds / 60, l.seconds % 60)
-            } else {
-                format!(" · up {}m {}s", l.seconds / 60, l.seconds % 60)
-            },
-            MUTED,
-        ));
+        let (glyph, word) = if l.active > 0 {
+            (spin, " serving  ")
+        } else {
+            ("●", " listening")
+        };
+        rows.push(
+            Row::new()
+                .at(LEFT)
+                .text(glyph, ACCENT)
+                .text(word, FG)
+                .text(
+                    format!(
+                        "    {} active · {} queued · {} served · up {}:{:02}",
+                        l.active,
+                        l.queued,
+                        l.served,
+                        l.seconds / 60,
+                        l.seconds % 60
+                    ),
+                    MUTED,
+                ),
+        );
         rows
     }
 }
@@ -486,22 +596,25 @@ enum Message {
     Stop,
 }
 
-fn stamp(at: SystemTime, text: &str) -> String {
-    let t = at.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let s = t.as_secs();
-    format!(
-        "[{:02}:{:02}:{:02}.{:03} UTC] bare serve: {}",
-        s / 3600 % 24,
-        s / 60 % 60,
-        s % 60,
-        t.subsec_millis(),
-        clean(text)
-    )
+/// One plain startup line: `  [ 12.4s] target weights · NVFP4 + FP8 dense`.
+fn stamp(at: Duration, text: &str) -> String {
+    format!("  [{:>5.1}s] {}", at.as_secs_f64(), clean(text))
+}
+
+fn plain_step(screen: &Screen, step: Step) -> String {
+    let detail = screen.step_detail(step);
+    let name = name(step).to_lowercase();
+    if detail.is_empty() {
+        name
+    } else {
+        format!("{name} · {detail}")
+    }
 }
 
 pub(super) struct Display {
     tx: Option<mpsc::Sender<Message>>,
     worker: Option<thread::JoinHandle<()>>,
+    start: Instant,
     _subscription: startup::Subscription,
 }
 
@@ -519,6 +632,7 @@ impl Display {
         preview: bool,
     ) -> Result<Self, String> {
         let start = Instant::now();
+        let mut plain = None;
         let tty = io::stdout().is_terminal() && !no_color && std::env::var_os("NO_COLOR").is_none();
         let (tx, worker) = if tty {
             let (tx, rx) = mpsc::channel();
@@ -539,31 +653,47 @@ impl Display {
                 .map_err(|e| e.to_string())?;
             (Some(tx), Some(worker))
         } else {
-            if let Some(w) = warning {
+            if let Some(w) = &warning {
                 eprintln!("{w}");
             }
+            let mut screen =
+                Screen::new(model, bind, opts, lanes, config.api_key.is_some(), warning);
             if preview {
-                println!("{}", stamp(SystemTime::now(), "preview only, no listener"));
+                screen.quant = "NVFP4 + FP8".into();
             }
-            println!("{}", stamp(SystemTime::now(), name(Step::Plan)));
+            let mut header = format!("  bare serve v{VERSION} · {}", screen.model);
+            if screen.path != screen.model {
+                header.push_str(&format!(" · {}", screen.path));
+            }
+            if preview {
+                header.push_str(" · preview, no listener");
+            }
+            println!("{header}");
+            println!("{}", stamp(Duration::ZERO, &plain_step(&screen, Step::Plan)));
+            plain = Some(std::cell::RefCell::new(screen));
             (None, None)
         };
         let sender = tx.clone();
         let subscription = startup::observe(verbose, theme::bytes, move |event| {
+            let at = start.elapsed();
             if let Some(tx) = &sender {
-                let _ = tx.send(Message::Load(event, start.elapsed()));
-            } else {
-                let log = |text: &str| println!("{}", stamp(SystemTime::now(), text));
+                let _ = tx.send(Message::Load(event, at));
+            } else if let Some(screen) = &plain {
+                let mut screen = screen.borrow_mut();
                 match event {
-                    Event::Step(s) => log(name(s)),
-                    Event::Diagnostic(s) => log(&s),
-                    _ => {}
+                    Event::Step(step) => {
+                        screen.update(Event::Step(step), at);
+                        println!("{}", stamp(at, &plain_step(&screen, step)));
+                    }
+                    Event::Diagnostic(message) => println!("{}", stamp(at, &message)),
+                    event => screen.update(event, at),
                 }
             }
         });
         Ok(Self {
             tx,
             worker,
+            start,
             _subscription: subscription,
         })
     }
@@ -660,7 +790,7 @@ impl Display {
             let _ = tx.send(Message::Preview);
             pause(10000);
         } else {
-            println!("{}", stamp(SystemTime::now(), "preview ready"));
+            println!("{}", stamp(self.start.elapsed(), "preview ready"));
         }
         Ok(())
     }
@@ -728,6 +858,7 @@ fn paint(
                     memory: Some((61300000000, 130600000000)),
                     ..Default::default()
                 };
+                screen.finish_step(start.elapsed());
                 screen.ready = Some(start.elapsed());
                 reveal = Instant::now();
                 next_sample = reveal + Duration::from_secs(1);
@@ -739,12 +870,13 @@ fn paint(
         if screen.ready.is_none() && timed_out {
             if let Ok(s) = metrics.try_recv() {
                 source = Some(s);
+                screen.finish_step(start.elapsed());
                 screen.ready = Some(start.elapsed());
                 reveal = Instant::now();
             }
         }
         // Keep SIGINT responsive without rebuilding a settled screen every tick.
-        if screen.ready.is_some() && settled && Instant::now() < next_sample {
+        if screen.ready.is_some() && settled && screen.live.active == 0 && Instant::now() < next_sample {
             continue;
         }
         if screen.ready.is_some() && Instant::now() >= next_sample {
@@ -780,19 +912,18 @@ fn paint(
         if h >= 29 {
             rows.push(Row::new());
         }
-        let mut body = if let Some(t) = screen.ready {
-            screen.details(end, t)
-        } else {
+        // After ready: hold the finished checklist, slide it away from the
+        // top, then reveal the serving view line by line.
+        let shown = reveal.elapsed().as_millis() as usize;
+        let checklist = screen.ready.is_none() || shown < HOLD_MS + SLIDE_MS * screen.steps.len().max(1) + SLIDE_MS * 2;
+        let mut body = if checklist {
             screen.loading(end, now, spin)
+        } else {
+            screen.details(end, spin)
         };
         for note in &screen.diagnostics {
-            body.insert(
-                body.len()
-                    .saturating_sub(usize::from(screen.ready.is_some())),
-                Row::new()
-                    .at(4)
-                    .text(clip(note, end.saturating_sub(4)), MUTED),
-            );
+            let at = body.len().saturating_sub(usize::from(!checklist));
+            body.insert(at, Row::new().at(LEFT + 2).text(clip(note, end.saturating_sub(LEFT + 2)), MUTED));
         }
         while rows.len() + body.len() > h {
             if let Some(i) = rows.iter().position(|row| row.width() == 0) {
@@ -803,15 +934,6 @@ fn paint(
                 break;
             }
         }
-        if screen.ready.is_some() && rows.len() + body.len() + 2 <= h {
-            body.insert(1, Row::new());
-            body.insert(
-                body.len() - 1,
-                Row::new()
-                    .at(LEFT)
-                    .text("─".repeat(end.saturating_sub(LEFT)), RULE),
-            );
-        }
         if rows.len() + body.len() > h && rows.len() > 3 {
             rows = screen.hero(ink.palette.name, w, 0, now, spin);
             if let Some(warning) = &screen.warning {
@@ -820,13 +942,19 @@ fn paint(
         }
         delay = Duration::from_millis(80);
         if screen.ready.is_some() {
-            let count = 1 + reveal.elapsed().as_millis() as usize / 30;
-            if count < body.len() {
-                body.truncate(count);
-                delay = Duration::from_millis(30);
+            delay = Duration::from_millis(16);
+            if checklist {
+                let gone = shown.saturating_sub(HOLD_MS).div_ceil(SLIDE_MS);
+                body.drain(..gone.min(body.len()));
             } else {
-                settled = true;
-                delay = Duration::from_millis(100);
+                let since = shown - (HOLD_MS + SLIDE_MS * screen.steps.len().max(1) + SLIDE_MS * 2);
+                let count = 1 + since / REVEAL_MS;
+                if count < body.len() {
+                    body.truncate(count);
+                } else {
+                    settled = true;
+                    delay = Duration::from_millis(if screen.live.active > 0 { 80 } else { 100 });
+                }
             }
         }
         rows.extend(body);
@@ -901,26 +1029,35 @@ mod tests {
     }
 
     #[test]
-    fn dark_and_light_heroes_use_the_shared_marks() {
+    fn dark_and_light_heroes_match_the_mockup() {
         let mut s = fixture();
         let t = Duration::from_millis(12400);
-        let dark = s.hero(ThemeName::Dark, 112, 34, t, "⠏");
-        assert!(dark[3]
+        let dark = s.hero(ThemeName::Dark, 96, 34, t, "⠏");
+        assert_eq!(dark[0].width(), 0);
+        assert!(dark[1]
             .plain()
             .starts_with(&format!("    {}", theme::WORDMARK[0])));
-        assert!(dark[3].plain().ends_with("model    Qwen4-35B-A3B"));
-        assert!(dark[5].plain().ends_with("listen   127.0.0.1:19473"));
-        assert!(dark[7].plain().contains("/ SERVE"));
-        assert!(dark[7].plain().ends_with("⠏ loading · 12.4s"));
+        assert_eq!(dark[1].plain().find("model").map(|i| dark[1].plain()[..i].chars().count()), Some(58));
+        assert!(dark[1].plain().ends_with("model    Qwen4-35B-A3B"));
+        assert!(dark[3].plain().ends_with("listen   127.0.0.1:19473"));
+        assert!(dark[5].plain().contains("/ SERVE"));
+        assert!(dark[5].plain().ends_with("status   ⠏ loading · 12.4s"));
+        assert!(dark[7].plain().trim_start().starts_with("───"));
+        let settings = dark[8].plain();
+        assert!(settings.starts_with("   v"), "{settings}");
+        assert!(settings.contains("   ·   NVFP4 + BF16   ·   spec off   ·   auto ctx"));
+        assert!(settings.ends_with("Run it bare."));
         s.ready = Some(t);
         let light = s.hero(ThemeName::Light, 112, 34, t, "⠏");
-        assert!(light[3].plain().contains("B A R E   /   S E R V E"));
-        assert!(light[3].plain().ends_with("● ready · 12.4s"));
-        assert!(light[9].plain().ends_with("http://127.0.0.1:19473"));
-        assert_eq!(light[3].width(), 109);
+        assert!(light[1].plain().contains("B A R E   /   S E R V E"));
+        assert!(light[1].plain().ends_with("● ready · 12.4s"));
+        assert_eq!(light[1].width(), 109);
+        assert!(light[7].plain().ends_with("http://127.0.0.1:19473"));
+        assert!(light[9].plain().contains("Engine"));
+        assert!(light.last().unwrap().plain().ends_with("Run it bare."));
         for (i, mark) in theme::logo_rows().iter().enumerate() {
             let ink = Ink::test(ThemeName::Light);
-            assert!(light[3 + i].line(&ink).contains(&mark.render(&ink)));
+            assert!(light[1 + i].line(&ink).contains(&mark.render(&ink)));
         }
     }
 
@@ -940,22 +1077,39 @@ mod tests {
     #[test]
     fn running_done_pending_and_shard_progress() {
         let mut s = fixture();
+        s.update(Event::Context(262144), Duration::from_millis(200));
         s.update(Event::Step(Step::Weights), Duration::from_secs(1));
         s.update(Event::Shards(3, 8), Duration::from_secs(2));
-        let rows = s.loading(109, Duration::from_secs(3), "⠸");
-        assert!(rows[1].plain().contains("✓  Config and memory plan"));
-        assert!(rows[1].plain().ends_with("1.0s"));
-        assert!(rows[2].plain().contains("⠸  Target weights"));
-        assert!(rows[2].plain().contains("━━"));
-        assert!(rows[2].plain().ends_with("2.0s"));
-        assert!(rows[3].plain().contains("·  CUDA graphs"));
-        assert!(rows[4].plain().contains("·  Prefix cache"));
+        let rows = s.loading(93, Duration::from_secs(3), "⠸");
+        assert!(rows[0].plain().contains("LOADING"));
+        assert!(rows[0].plain().contains("org/Qwen4-35B-A3B"));
+        assert_eq!(rows[1].width(), 0);
+        let plan = rows[2].plain();
+        assert!(plan.starts_with("   ✓ Config and memory plan"), "{plan}");
+        assert_eq!(plan.find("262,144").map(|i| plan[..i].chars().count()), Some(DETAIL));
+        assert!(plan.ends_with("1.0s"));
+        let weights = rows[3].plain();
+        assert!(weights.starts_with("   ⠸ Target weights"));
+        assert!(weights.contains("━━") && weights.contains("  38%"), "{weights}");
+        assert!(weights.ends_with("2.0s"));
+        assert!(rows[4].plain().starts_with("   · CUDA graphs"));
+        assert!(rows[5].plain().starts_with("   · Prefix cache"));
+        assert!(rows.iter().all(|r| r.width() <= 93));
+        s.finish_step(Duration::from_secs(4));
+        s.ready = Some(Duration::from_secs(4));
+        let done = s.loading(93, Duration::from_secs(4), "⠸");
+        assert!(done[2..].iter().all(|r| r.plain().starts_with("   ✓ ")));
     }
 
     #[test]
     fn ready_has_all_routes_and_live_figures() {
         let mut s = fixture();
-        s.adapters.push(("Hermes".into(), true));
+        s.adapters.push(("hermes".into(), true));
+        s.steps.insert(2, Step::Dflash);
+        s.context = Some(262144);
+        s.prefill = Some(1024);
+        s.shortlist = Some(65536);
+        s.quant = "NVFP4 + FP8".into();
         s.cache = Some(22 << 30);
         s.live = Live {
             active: 2,
@@ -964,39 +1118,48 @@ mod tests {
             seconds: 192,
             memory: Some((57 << 30, 121 << 30)),
         };
-        let rows = s.details(109, Duration::from_millis(17400));
-        let text = rows.iter().map(Row::plain).collect::<Vec<_>>().join("\n");
+        let rows = s.details(93, "⠋");
+        let lines = rows.iter().map(Row::plain).collect::<Vec<_>>();
+        let text = lines.join("\n");
+        assert!(lines[0].starts_with("   ENGINE"));
+        assert_eq!(lines[0].find("ADAPTERS"), Some(52));
         for expected in [
-            "✓ loaded in 17.4s",
-            "Hermes  ● default",
-            "RAM PREFIX CACHE  22.0 GiB",
-            "/v1/chat/completions",
-            "/v1/completions",
-            "/v1/models",
-            "/v1/messages",
-            "/v1/messages/count_tokens",
-            "/health",
-            "/metrics",
-            "/telemetry/v1",
-            "bare chat",
-            "bare monitor",
-            "bare bench",
-            "ctrl+c",
-            "2 active · 3 queued · 91 served · up 3m 12s",
+            "   quant      NVFP4 weights · FP8 dense",
+            "   drafter    DFlash2 · spec on · K auto",
+            "   context    262,144 tokens",
+            "   prefill    1,024-row tier",
+            "   shortlist  65,536 tokens",
+            "   auth       off · local only",
+            "   lanes      2 · RAM cache 22.0 GiB",
+            "● hermes   default",
+            "○ base",
+            "57.0 / 121.0 GiB",
+            "  47%",
+            "http://127.0.0.1:19473",
+            "    OpenAI       /v1/chat/completions   /v1/completions   /v1/models",
+            "    Anthropic    /v1/messages   /v1/messages/count_tokens",
+            "    Telemetry    /telemetry/v1   /metrics   /health",
+            "   bare chat talk      bare monitor watch      bare bench measure      ctrl+c stop",
+            "   ⠋ serving      2 active · 3 queued · 91 served · up 3:12",
         ] {
-            assert!(text.contains(expected), "{expected}");
+            assert!(text.contains(expected), "{expected}\n{text}");
         }
         assert!(!text.contains("LOADING"));
+        assert!(rows.iter().all(|r| r.width() <= 93));
+        s.live.active = 0;
+        let idle = s.details(60, "⠋");
+        assert!(idle.last().unwrap().plain().starts_with("   ● listening    0 active"));
+        assert!(idle.iter().all(|r| r.width() <= 60));
     }
 
     #[test]
-    fn plain_steps_have_utc_timestamps_and_no_escapes() {
-        let line = stamp(
-            UNIX_EPOCH + Duration::from_millis(3723004),
-            "Target weights\x1b\r",
-        );
-        assert_eq!(line, "[01:02:03.004 UTC] bare serve: Target weights");
-        assert!(!line.contains('\x1b'));
+    fn plain_steps_have_relative_timestamps_and_no_escapes() {
+        let line = stamp(Duration::from_millis(12400), "Target weights\x1b\r");
+        assert_eq!(line, "  [ 12.4s] Target weights");
+        let mut s = fixture();
+        s.update(Event::Context(262144), Duration::ZERO);
+        assert_eq!(plain_step(&s, Step::Plan), "config and memory plan · 262,144 ctx");
+        assert_eq!(plain_step(&s, Step::Weights), "target weights · NVFP4 + BF16 dense");
     }
 
     #[test]
