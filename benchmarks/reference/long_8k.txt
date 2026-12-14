@@ -1,0 +1,666 @@
+// Qwen4-35B-A3B (model_type "qwen4_exp") kernels for GB10 (sm_121a).
+//
+// Numerics follow docs/qwen4-spec.md §4 and scripts/qwen4_oracle.py op by op: every BF16
+// rounding point of the oracle is reproduced (F.linear -> bf16, bf16 element-wise ops,
+// fp32 where the oracle casts). Reductions run in fp32 in a fixed per-element order.
+//
+// Row independence: no kernel lets the number of rows in a launch change how a row is
+// computed. Rows are processed by a fixed per-row reduction mapping (warp-per-output dots,
+// block-per-row norms, per-row MMA tiles whose other rows never feed this row), so row 0
+// of an M = 8 launch is bit-identical to an M = 1 launch.
+//
+// Speculative verify / commit: every stateful kernel (PLE history + conv, DeltaNet conv +
+// recurrent state, QSA indexer tail) can run without mutating committed state; a separate
+// commit step then advances the state by `accepted_len` rows, given either as a host
+// scalar or as a device `const int*` (CUDA-graph safe).
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp4.h>
+#include <cuda_fp8.h>
+#include <math.h>
+#include <stdint.h>
+
+typedef uint16_t bf16;
+
+// ----------------------------------------------------------------------------- helpers
+__device__ __forceinline__ float bf(bf16 bits) {
+    return __uint_as_float(((uint32_t)bits) << 16);
+}
+
+__device__ __forceinline__ bf16 f2bf(float v) {
+    __nv_bfloat16 b = __float2bfloat16_rn(v);
+    return __nv_bfloat16_raw(b).x;
+}
+
+// Value of v after a round trip through BF16 (models a BF16 tensor intermediate).
+__device__ __forceinline__ float rbf(float v) { return bf(f2bf(v)); }
+
+__device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
+// torch.nn.functional.softplus(beta = 1, threshold = 20)
+__device__ __forceinline__ float softplus_f(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+    return v;
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
+    return v;
+}
+
+// Sum of N independent values across the block (blockDim.x multiple of 32, <= 1024).
+// `red` needs 32 * N floats. Every thread returns the totals.
+template <int N>
+__device__ __forceinline__ void block_sum_n(float (&v)[N], float* red) {
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+#pragma unroll
+    for (int i = 0; i < N; ++i) v[i] = warp_sum(v[i]);
+    __syncthreads();
+    if (lane == 0) {
+#pragma unroll
+        for (int i = 0; i < N; ++i) red[i * 32 + wid] = v[i];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        float s = 0.0f;
+        for (int w = 0; w < nw; ++w) s += red[i * 32 + w];
+        v[i] = s;
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t bits) {
+    __nv_fp8_e4m3 v;
+    v.__x = bits;
+    return (float)v;
+}
+
+__device__ __forceinline__ uint8_t f32_to_e4m3_sat(float v) {
+    return (uint8_t)__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+}
+
+// E2M1 code (bit 3 = sign, bits 0..2 index {0, .5, 1, 1.5, 2, 3, 4, 6}).
+__device__ __forceinline__ float e2m1_to_f32(uint32_t code) {
+    const float mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    float m = mag[code & 7u];
+    return (code & 8u) ? -m : m;
+}
+
+// Two floats -> one byte of two E2M1 codes (lo = first), round to nearest even, saturating.
+__device__ __forceinline__ uint8_t f32x2_to_e2m1x2(float lo, float hi) {
+    float2 v = make_float2(lo, hi);
+    return (uint8_t)__nv_cvt_float2_to_fp4x2(v, __NV_E2M1, cudaRoundNearest);
+}
+
+__device__ __forceinline__ void load8(const bf16* p, float (&f)[8]) {
+    uint4 u = *reinterpret_cast<const uint4*>(p);
+    uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        f[2 * i] = __uint_as_float(w[i] << 16);
+        f[2 * i + 1] = __uint_as_float(w[i] & 0xFFFF0000u);
+    }
+}
+
+// Lane-strided dot products of one BF16 weight row against up to R BF16 activation rows.
+// Lane l owns elements [k0, k0 + 8) for k0 = 8 l, 8 l + 256, ... (K % 8 == 0, 16-byte
+// aligned rows). The per-lane order and the xor-butterfly are fixed, so the result for a
+// row does not depend on which other rows share the call. Every lane returns the totals.
+template <int R>
+__device__ __forceinline__ void warp_dot_rows(const bf16* __restrict__ w, const bf16* __restrict__ x,
+                                              long long ldx, int nr, int K, float (&acc)[R]) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int k0 = lane * 8; k0 < K; k0 += 256) {
+        float wf[8];
+        load8(w + k0, wf);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r < nr) {
+                float xf[8];
+                load8(x + (long long)r * ldx + k0, xf);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[r] = fmaf(wf[i], xf[i], acc[r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = warp_sum(acc[r]);
+}
+
+__device__ __forceinline__ int resolve_n(int n_host, const int* d_n) { return d_n ? __ldg(d_n) : n_host; }
+
+// RoPE inverse frequency for rotary pair i of a `rot`-dim NeoX rotation: the oracle builds
+// 1 / theta^(2i/rot) in fp32 (pow rounded to fp32, then an fp32 division).
+__device__ __forceinline__ float rope_inv_freq(int i, int rot, float theta) {
+    float p = (float)pow((double)theta, (double)(2 * i) / (double)rot);
+    return 1.0f / p;
+}
+
+// cos / sin as BF16 values (the oracle casts emb.cos() / emb.sin() to BF16).
+__device__ __forceinline__ void rope_cs(int pos, int i, int rot, float theta, float& c, float& s) {
+    float f = (float)pos * rope_inv_freq(i, rot, theta);
+    c = rbf(cosf(f));
+    s = rbf(sinf(f));
+}
+
+// =======================================================================================
+// 4.1 Embedding: x[r] = 4 copies of embed[ids[r]] (hidden 2048 -> residual 8192).
+// grid M, block 256.
+// =======================================================================================
+extern "C" __global__ void qwen4_embed_repeat4_bf16(const int* __restrict__ ids, const bf16* __restrict__ embed,
+                                                    bf16* __restrict__ x, int M, int hidden, int streams) {
+    const int r = blockIdx.x;
+    if (r >= M) return;
+    const long long id = __ldg(ids + r);
+    const uint4* src = reinterpret_cast<const uint4*>(embed + id * hidden);
+    uint4* dst = reinterpret_cast<uint4*>(x + (long long)r * hidden * streams);
+    const int n16 = hidden / 8;
+    for (int i = threadIdx.x; i < n16; i += blockDim.x) {
+        uint4 v = __ldg(src + i);
+        for (int s = 0; s < streams; ++s) dst[s * n16 + i] = v;
+    }
+}
+
+// =======================================================================================
+// 4.2 (1 + w) RMSNorm, grouped: y = bf16((xf * rsqrt(mean_g(xf^2) + eps)) * (1 + w_f32)).
+// `w` has `w_len` entries and is indexed by (channel % w_len), so a per-head weight serves
+// every head of a row. grid (width / group, M), block min(group, 256).
+// =======================================================================================
+extern "C" __global__ void qwen4_rmsnorm_1pw_grouped_bf16(const bf16* __restrict__ x, long long x_stride,
+                                                          const bf16* __restrict__ w, int w_len,
+                                                          bf16* __restrict__ y, long long y_stride, int M,
+                                                          int group, float eps) {
+    __shared__ float red[32];
+    const int r = blockIdx.y, g = blockIdx.x;
+    if (r >= M) return;
+    const bf16* xr = x + r * x_stride + (long long)g * group;
+    bf16* yr = y + r * y_stride + (long long)g * group;
+    float ss[1] = {0.0f};
+    for (int c = threadIdx.x; c < group; c += blockDim.x) {
+        float v = bf(xr[c]);
+        ss[0] = fmaf(v, v, ss[0]);
+    }
+    block_sum_n<1>(ss, red);
+    const float inv = rsqrtf(ss[0] / (float)group + eps);
+    for (int c = threadIdx.x; c < group; c += blockDim.x) {
+        const int wc = (g * group + c) % w_len;
+        yr[c] = f2bf((bf(xr[c]) * inv) * (1.0f + bf(w[wc])));
+    }
+}
+
+// =======================================================================================
+// 4.2 Gated RMSNorm (DeltaNet output): n = bf16(xf * rsqrt(mean(xf^2) + eps));
+// y = bf16(bf16(w * n) * sigmoid(fp32 z)). Rows are heads of `dim` (128) channels.
+// grid rows (= M * heads), block dim.
+// =======================================================================================
+extern "C" __global__ void qwen4_rmsnorm_gated_sigmoid_bf16(const bf16* __restrict__ x, const bf16* __restrict__ z,
+                                                            const bf16* __restrict__ w, bf16* __restrict__ y,
+                                                            int rows, int dim, float eps) {
+    __shared__ float red[32];
+    const long long r = blockIdx.x;
+    if (r >= rows) return;
+    const int c = threadIdx.x;
+    const float v = c < dim ? bf(x[r * dim + c]) : 0.0f;
+    float ss[1] = {v * v};
+    block_sum_n<1>(ss, red);
+    if (c >= dim) return;
+    const float n = rbf(v * rsqrtf(ss[0] / (float)dim + eps));
+    const float wn = rbf(bf(w[c]) * n);
+    y[r * dim + c] = f2bf(wn * sigmoid_f(bf(z[r * dim + c])));
+}
+
+// =======================================================================================
+// Generic skinny BF16 GEMM, y[r, n] = bf16(sum_k x[r, k] W[n, k]) (F.linear). One warp per
+// output column, rows in passes of 8 (grid.y). Row independent. grid (ceil(N / 8),
+// ceil(M / 8)), block 256.
+// =======================================================================================
+extern "C" __global__ void qwen4_gemv_bf16(const bf16* __restrict__ x, long long ldx, const bf16* __restrict__ W,
+                                           bf16* __restrict__ y, long long ldy, int M, int N, int K) {
+    const int n = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int r0 = blockIdx.y * 8;
+    if (n >= N || r0 >= M) return;
+    const int nr = min(8, M - r0);
+    float acc[8];
+    warp_dot_rows<8>(W + (long long)n * K, x + r0 * ldx, ldx, nr, K, acc);
+    if ((threadIdx.x & 31) == 0) {
+        for (int r = 0; r < nr; ++r) y[(r0 + r) * ldy + n] = f2bf(acc[r]);
+    }
+}
+
+// =======================================================================================
+// 4.3 Hyper-connection mix, part 1: t = bf16(silu(bf16(bf16(normed . down^T) / hc))).
+// normed [M, K = 8192], down [N = 256, K].
+// Reference / generic fallback: grid (N / 8, ceil(M / 8)), block 256.
+// =======================================================================================
+extern "C" __global__ void qwen4_hc_down_silu_bf16(const bf16* __restrict__ normed, const bf16* __restrict__ down,
+                                                   bf16* __restrict__ t, int M, int N, int K, float inv_hc) {
+    const int n = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int r0 = blockIdx.y * 8;
+    if (n >= N || r0 >= M) return;
+    const int nr = min(8, M - r0);
+    float acc[8];
+    warp_dot_rows<8>(down + (long long)n * K, normed + (long long)r0 * K, K, nr, K, acc);
+    if ((threadIdx.x & 31) == 0) {
+        for (int r = 0; r < nr; ++r) {
+            float d = rbf(rbf(acc[r]) * inv_hc);
+            t[(long long)(r0 + r) * N + n] = f2bf(silu_f(d));
+        }
+    }
+}
+
+// Decode / verify fast path (M <= 8, N % 2 == 0, K % 256 == 0): 2 warps per CTA
+// (grid (ceil(N / 2), 1), block 64) eliminates the 32-CTA tail-wave stall on 20-SM GB10,
+// pipelines 4x 128-bit weight loads per warp, and evaluates SiLU in parallel across lanes
+// while preserving the exact per-lane k0 FMA and xor-butterfly reduction order.
+extern "C" __global__ void qwen4_hc_down_silu_decode_bf16(
+    const bf16* __restrict__ normed, const bf16* __restrict__ down,
+    bf16* __restrict__ t, int M, int N, int K, float inv_hc) {
+    const int n = blockIdx.x * 2 + (threadIdx.x >> 5);
+    if (n >= N || M <= 0) return;
+    const int nr = min(8, M);
+    const int lane = threadIdx.x & 31;
+    const bf16* wn = down + (long long)n * K;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 4
+    for (int k0 = lane * 8; k0 < K; k0 += 256) {
+        float wf[8];
+        load8(wn + k0, wf);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < nr) {
+                float xf[8];
+                load8(normed + (long long)r * K + k0, xf);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[r] = fmaf(wf[i], xf[i], acc[r]);
+            }
+        }
+    }
+    float my_acc = 0.0f;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float s = warp_sum(acc[r]);
+        if (lane == r) my_acc = s;
+    }
+    if (lane < nr) {
+        float d = rbf(rbf(my_acc) * inv_hc);
+        t[(long long)lane * N + n] = f2bf(silu_f(d));
+    }
+}
+
+// Prefill register-blocked fast path (N = 256, K = 8192, any M > 8):
+// Barrier-free warp-dot tiling: each warp in a 4-warp CTA (block 128) computes
+// 4 output columns x 8 rows (`acc[4][8]` = 32 accumulators, zero shared memory,
+// zero `__syncthreads()` stalls, zero spills), raising FMA-to-load density 3x and
+// cutting per-warp activation loads 4x while keeping exact per-lane k0 FMA order.
+// grid (256 / 16, ceil(M / 8)), block 128.
+extern "C" __global__ void qwen4_hc_down_silu_prefill_bf16(
+    const bf16* __restrict__ normed, const bf16* __restrict__ down,
+    bf16* __restrict__ t, int M, float inv_hc) {
+    constexpr int N = 256, K = 8192;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n0 = blockIdx.x * 16 + warp * 4;
+    const int r0 = blockIdx.y * 8;
+    if (n0 >= N || r0 >= M) return;
+    const int nr = min(8, M - r0);
+
+    float acc[4][8];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) acc[c][r] = 0.0f;
+    }
+
+    if (nr == 8) {
+#pragma unroll 2
+        for (int k0 = lane * 8; k0 < K; k0 += 256) {
+            float wf[4][8];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                load8(down + (long long)(n0 + c) * K + k0, wf[c]);
+            }
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                float xf[8];
+                load8(normed + (long long)(r0 + r) * K + k0, xf);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[c][r] = fmaf(wf[c][i], xf[i], acc[c][r]);
+                }
+            }
+        }
+    } else {
+        for (int k0 = lane * 8; k0 < K; k0 += 256) {
+            float wf[4][8];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                load8(down + (long long)(n0 + c) * K + k0, wf[c]);
+            }
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (r < nr) {
+                    float xf[8];
+                    load8(normed + (long long)(r0 + r) * K + k0, xf);
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) acc[c][r] = fmaf(wf[c][i], xf[i], acc[c][r]);
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        float my_acc = 0.0f;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            float s = warp_sum(acc[c][r]);
+            if (lane == r) my_acc = s;
+        }
+        if (lane < nr) {
+            float d = rbf(rbf(my_acc) * inv_hc);
+            t[(long long)(r0 + lane) * N + n0 + c] = f2bf(silu_f(d));
+        }
+    }
+}
+
+// Part 2: m = bf16(sigmoid(bf16(t . up^T))) [M, hc * H]; mixed = bf16(mean_s bf16(m * normed)).
+// up [hc * H, L = 256]. Generic fallback: grid (H / 8, ceil(M / 8)), block 256.
+extern "C" __global__ void qwen4_hc_up_mix_bf16(const bf16* __restrict__ t, const bf16* __restrict__ up,
+                                                const bf16* __restrict__ normed, bf16* __restrict__ mixed, int M,
+                                                int H, int L, int hc) {
+    const int c = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int r0 = blockIdx.y * 8;
+    if (c >= H || r0 >= M) return;
+    const int nr = min(8, M - r0);
+    const int lane = threadIdx.x & 31;
+    float sum[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) sum[r] = 0.0f;
+    for (int s = 0; s < hc; ++s) {
+        float acc[8];
+        warp_dot_rows<8>(up + (long long)(s * H + c) * L, t + (long long)r0 * L, L, nr, L, acc);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < nr) {
+                float m = rbf(sigmoid_f(rbf(acc[r])));
+                float p = rbf(m * bf(normed[(long long)(r0 + r) * hc * H + s * H + c]));
+                sum[r] += p;
+            }
+        }
+    }
+    if (lane == 0) {
+        for (int r = 0; r < nr; ++r) mixed[(long long)(r0 + r) * H + c] = f2bf(sum[r] / (float)hc);
+    }
+}
+
+// Decode / verify fast path (M <= 8, H = 2048, L = 256, HC = 4):
+// Stages `t[0..nr, 256]` once in shared memory per 4-warp CTA (grid (H / 4, 1), block 128),
+// pipelines all 4 stream weight loads simultaneously, and assigns one lane per (row, stream)
+// pair in the epilogue (cutting redundant `expf` calls 32x) while preserving exact stream
+// addition order `(((0.0f + p0) + p1) + p2) + p3`.
+extern "C" __global__ void qwen4_hc_up_mix_decode_bf16(
+    const bf16* __restrict__ t, const bf16* __restrict__ up,
+    const bf16* __restrict__ normed, bf16* __restrict__ mixed, int M) {
+    constexpr int H = 2048, L = 256, HC = 4;
+    __shared__ __align__(16) uint4 ts[8][32];
+
+    if (M <= 0) return;
+    const int nr = min(8, M);
+    for (int idx = threadIdx.x; idx < nr * 32; idx += 128) {
+        ts[idx >> 5][idx & 31] = reinterpret_cast<const uint4*>(t)[idx];
+    }
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int c = blockIdx.x * 4 + warp;
+
+    float wf[HC][8];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        load8(up + (long long)(s * H + c) * L + lane * 8, wf[s]);
+    }
+
+    float my_dot = 0.0f;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r < nr) {
+            float xf[8];
+            load8(reinterpret_cast<const bf16*>(&ts[r][lane]), xf);
+#pragma unroll
+            for (int s = 0; s < HC; ++s) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) dot = fmaf(wf[s][k], xf[k], dot);
+                dot = warp_sum(dot);
+                if (lane == r * HC + s) my_dot = dot;
+            }
+        }
+    }
+
+    const int r_lane = lane >> 2;
+    const int s_lane = lane & 3;
+    float p = 0.0f;
+    if (r_lane < nr) {
+        const float gate = rbf(sigmoid_f(rbf(my_dot)));
+        p = rbf(gate * bf(normed[((long long)r_lane * HC + s_lane) * H + c]));
+    }
+    const float p1 = __shfl_down_sync(0xFFFFFFFFu, p, 1);
+    const float p2 = __shfl_down_sync(0xFFFFFFFFu, p, 2);
+    const float p3 = __shfl_down_sync(0xFFFFFFFFu, p, 3);
+    if (s_lane == 0 && r_lane < nr) {
+        const float sum = (((0.0f + p) + p1) + p2) + p3;
+        mixed[(long long)r_lane * H + c] = f2bf(sum / float(HC));
+    }
+}
+
+// Prefill tiled fast path (H = 2048, L = 256, HC = 4, any M > 8):
+// Each warp owns a column and reuses its four streams of weights across 32 rows.
+// Reduce eight rows x four streams together so each lane writes a distinct dot.
+// grid (H / 8, ceil(M / 32)), block 256.
+extern "C" __global__ void qwen4_hc_up_mix_prefill_bf16(
+    const bf16* __restrict__ t, const bf16* __restrict__ up,
+    const bf16* __restrict__ normed, bf16* __restrict__ mixed, int M) {
+    constexpr int H = 2048, L = 256, HC = 4, ROWS = 32, COLS = 8;
+    __shared__ __align__(16) uint4 ts[ROWS][32];
+    __shared__ float dots[HC][ROWS][COLS];
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int c0 = blockIdx.x * COLS;
+    const int c = c0 + warp;
+    const int r0 = blockIdx.y * ROWS;
+    if (r0 >= M) return;
+    const int nr = min(ROWS, M - r0);
+
+    for (int r = warp; r < ROWS; r += 8) {
+        ts[r][lane] = r < nr ? *reinterpret_cast<const uint4*>(t + (long long)(r0 + r) * L + lane * 8)
+                             : make_uint4(0, 0, 0, 0);
+    }
+
+    float weights[HC][8];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        load8(up + (long long)(s * H + c) * L + lane * 8, weights[s]);
+    }
+    __syncthreads();
+
+    for (int base = 0; base < nr; base += 8) {
+        float partial[HC * 8];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            float input[8];
+            load8(reinterpret_cast<const bf16*>(&ts[base + r][lane]), input);
+#pragma unroll
+            for (int s = 0; s < HC; ++s) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) dot = fmaf(weights[s][k], input[k], dot);
+                partial[s * 8 + r] = dot;
+            }
+        }
+        // Same XOR partners and FP32 addition order as warp_sum. At each step
+        // keep the half matching this lane's bit and send the other half to
+        // its partner. After five steps lane s*8+r owns just that dot.
+#pragma unroll
+        for (int bit = 16; bit > 0; bit >>= 1) {
+#pragma unroll
+            for (int i = 0; i < bit; ++i) {
+                const float lo = partial[i], hi = partial[i + bit];
+                const float send = (lane & bit) ? lo : hi;
+                partial[i] = ((lane & bit) ? hi : lo) + __shfl_xor_sync(0xFFFFFFFFu, send, bit);
+            }
+        }
+        dots[lane / 8][base + lane % 8][warp] = partial[0];
+    }
+    __syncthreads();
+
+    const int er = threadIdx.x >> 3;
+    const int col = threadIdx.x & 7;
+    if (er < nr) {
+        const long long row = r0 + er;
+        float sum = 0.0f;
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            const float gate = rbf(sigmoid_f(rbf(dots[s][er][col])));
+            sum += rbf(gate * bf(normed[(row * HC + s) * H + c0 + col]));
+        }
+        mixed[row * H + c0 + col] = f2bf(sum / float(HC));
+    }
+}
+
+// =======================================================================================
+// 4.3 Hyper-connection combine (in place):
+//   inj[s] = bf16(2 * bf16(sigmoid(bf16(bf16(normed . inject[s]) / hc))))
+//   x[s*H + c] = bf16(x + bf16(out[c] * inj[s])).
+// grid M, block 256. hc must be 4.
+// =======================================================================================
+extern "C" __global__ void qwen4_hc_combine_bf16(bf16* __restrict__ x, const bf16* __restrict__ normed,
+                                                 const bf16* __restrict__ block_out, const bf16* __restrict__ inject,
+                                                 int M, int H, float inv_hc) {
+    __shared__ float red[32 * 4];
+    const int r = blockIdx.x;
+    if (r >= M) return;
+    const int W = 4 * H;
+    const bf16* nr = normed + (long long)r * W;
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k0 = threadIdx.x * 8; k0 < W; k0 += blockDim.x * 8) {
+        float nf[8];
+        load8(nr + k0, nf);
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            float wf[8];
+            load8(inject + (long long)s * W + k0, wf);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) d[s] = fmaf(nf[i], wf[i], d[s]);
+        }
+    }
+    block_sum_n<4>(d, red);
+    float inj[4];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) inj[s] = rbf(2.0f * rbf(sigmoid_f(rbf(rbf(d[s]) * inv_hc))));
+    bf16* xr = x + (long long)r * W;
+    const bf16* o = block_out + (long long)r * H;
+    for (int c = threadIdx.x; c < H; c += blockDim.x) {
+        const float ov = bf(o[c]);
+#pragma unroll
+        for (int s = 0; s < 4; ++s) xr[s * H + c] = f2bf(bf(xr[s * H + c]) + rbf(ov * inj[s]));
+    }
+}
+
+// Fused Hyper-Connection combine + next sub-layer grouped (1 + w) RMSNorm (H = 2048, hc = 4):
+// Updates `x` in place and holds the rounded BF16 values in 32 registers across one 4-stream
+// block reduction to emit `normed_out` directly (safe when `normed_out == normed_in`),
+// eliminating 79 of 81 global `x` re-reads and 79 kernel launches per forward pass while
+// matching `qwen4_hc_combine_bf16` + `qwen4_rmsnorm_1pw_grouped_bf16` bit-for-bit.
+// grid M, block 256.
+extern "C" __global__ void qwen4_hc_combine_rmsnorm_bf16(
+    bf16* __restrict__ x, const bf16* __restrict__ normed_in,
+    const bf16* __restrict__ block_out, const bf16* __restrict__ inject,
+    const bf16* __restrict__ norm_w, int w_len, bf16* __restrict__ normed_out,
+    int M, float inv_hc, float eps) {
+    constexpr int H = 2048, W = 4 * H;
+    __shared__ float red[32 * 4];
+    const int r = blockIdx.x;
+    if (r >= M) return;
+    const bf16* nr = normed_in + (long long)r * W;
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k0 = threadIdx.x * 8; k0 < W; k0 += 256 * 8) {
+        float nf[8];
+        load8(nr + k0, nf);
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            float wf[8];
+            load8(inject + (long long)s * W + k0, wf);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) d[s] = fmaf(nf[i], wf[i], d[s]);
+        }
+    }
+    block_sum_n<4>(d, red);
+    float inj[4];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) inj[s] = rbf(2.0f * rbf(sigmoid_f(rbf(rbf(d[s]) * inv_hc))));
+
+    bf16* xr = x + (long long)r * W;
+    const bf16* o = block_out + (long long)r * H;
+    float xv[4][8];
+    float ss[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int c = threadIdx.x + j * 256;
+        const float ov = bf(o[c]);
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const bf16 xb = f2bf(bf(xr[s * H + c]) + rbf(ov * inj[s]));
+            xr[s * H + c] = xb;
+            const float v = bf(xb);
+            xv[s][j] = v;
+            ss[s] = fmaf(v, v, ss[s]);
+        }
+    }
+    block_sum_n<4>(ss, red);
+    float inv[4];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) inv[s] = rsqrtf(ss[s] / float(H) + eps);
+
+    bf16* yn = normed_out + (long long)r * W;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int c = threadIdx.x + j * 256;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int wc = (s * H + c) % w_len;
+            yn[s * H + c] = f2bf((xv[s][j] * inv[s]) * (1.0f + bf(norm_w[wc])));
+        }
+    }
+}
+
+// =======================================================================================
+// 4.4 PLE n-gram hash + FP8 gather.
+// Token history: full = hist[0], hist[1], ids[0..M) (hist[1] is the newest committed id).
+// For row t: tok0 = ids[t], tok1 = full[t+1], tok2 = (tok1 == eos) ? eos : full[t].
+// (An eos in the window ends the segment; substituting eos for an eos is a no-op, so only
+// tok2 needs the check.) Bigram heads 0..7: tok0*m0 ^ tok1*m1; trigram heads 8..15 add
+// ^ tok2*m2 (int64 wrap-around). row = (key mod vocab[h]) + offset[h], non-negative.
+// emb[t, 128h + j] = bf16(f32(fp8 table[row, j]) * weight_scale).
+// CTA 0 handles rows 0 and 1 (the only rows that read `hist`), CTA b >= 1 handles row b+1,
+// so CTA 0 can update `hist` after its reads when `commit` != 0. grid max(M - 1, 1),
+// block 256 (16 heads x 16 threads x 8 bytes).
+// =======================================================================================
+__device__ __forceinline__ void ple_row(int t, uint32_t h0, uint32_t h1, const int* __restrict__ ids, int eos,
+                                        const long long* __restrict__ mult, const long long* __restrict__ vocab,
+                                        const long long* __restrict__ offs,
+                                        const unsigned long long* __restrict__ shard_ptrs, long long shard_rows,
+                                        float scale, long long* __restrict__ row_ids, bf16* __restrict__ emb,
+      

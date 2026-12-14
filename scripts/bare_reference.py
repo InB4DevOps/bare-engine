@@ -59,7 +59,7 @@ def save_manifest(path: Path, manifest: dict) -> None:
 def prompt_text(manifest: dict, name: str) -> str:
     spec = manifest["prompts"][name]
     if "file" in spec:
-        return (ROOT / spec["file"]).read_text()
+        return (ROOT / spec["file"]).read_text() + spec.get("suffix", "")
     return spec["text"]
 
 
@@ -187,7 +187,8 @@ def cmd_record(args: argparse.Namespace) -> int:
         log(f"run {case['id']} ({args.mode})")
         data = run_case(args.bare, args.model, manifest, case, args.mode)
         problem = execution_problem(data, args.mode, case)
-        if problem:
+        legacy = args.legacy_binary and args.mode == "exact" and "execution" not in data
+        if problem and not legacy:
             raise SystemExit(f"{case['id']}: {problem}")
         got = str(data["output_hash"])
         old = pins.get(case["id"])
@@ -323,6 +324,8 @@ def main() -> int:
     r.add_argument("--recorded-on", required=True, help="commit or release the pins come from")
     r.add_argument("--force", action="store_true", help="allow replacing EXACT pins")
     r.add_argument("--reason", help="why pins change; kept in the manifest history")
+    r.add_argument("--legacy-binary", action="store_true",
+                   help="allow a reference binary from before --mode (EXACT only)")
 
     a = sub.add_parser("ab", help="interleaved A B B A speed comparison with identical output")
     a.add_argument("--baseline", required=True)
