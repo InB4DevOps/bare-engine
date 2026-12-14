@@ -18,7 +18,7 @@ flock /tmp/bare-gpu.lock "$B" run "$M" --prompt 'Name one planet in the solar sy
 flock /tmp/bare-gpu.lock "$B" serve "$M" --max-seq-len 33024 --max-mem-gb 64 --port 8080
 ```
 
-`run` uses the shipped chat template with thinking enabled; `--reasoning-effort none` disables it. `run --raw` skips chat formatting. On the loopback listener, `/v1/completions` accepts plain text or one flat array of token IDs. Supplying `[198,198]` rather than its decoded text preserves both input positions. The adapter streams text and reasoning separately; `248046` and `248044` both stop generation and count as a completion token without emitting text. It resets KV position, recurrent matrices and convolution history between requests. Images, tools, structured output, prefix reuse and multi-lane inference are outside this backend.
+`run` uses the shipped chat template with thinking enabled; `--reasoning-effort none` disables it. `run --raw` skips chat formatting. On the loopback listener, `/v1/completions` accepts plain text or one flat array of token IDs. Supplying `[198,198]` rather than its decoded text preserves both input positions. The adapter streams text and reasoning separately; `248046` and `248044` both stop generation and count as a completion token without emitting text. It resets KV position, recurrent matrices and convolution history between requests. Images, structured output, prefix reuse and multi-lane inference are outside this backend.
 
 ```bash
 curl -fsS localhost:8080/health
@@ -31,6 +31,35 @@ curl -fsS localhost:8080/v1/messages -H 'Content-Type: application/json' \
 ```
 
 On the pinned model, raw `[42]` returned `ıbrıs Türk Elektrik Kurumu` (1 input, 8 output, zero cached). Chat and Anthropic JSON/SSE with thinking disabled returned `Mars` (20 input, 3 output including EOS); the Anthropic stream ended with `message_stop`. On a decode disconnect the server generated 2 of 1,024 budgeted tokens; replay after both decode and prefill disconnects matched the original response and usage.
+
+## Function tools
+
+Both chat APIs support streaming and buffered calls with the checkpoint's
+`chat_template.jinja`. The client (for example, OpenCode) executes each
+function and sends back its text result. Use `temperature: 0` with SoloSpec.
+
+```bash
+curl -fsS localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model":"unsloth/Qwen3.8-27B-NVFP4",
+  "messages":[{"role":"user","content":"Call lookup for record number 42."}],
+  "tools":[{"type":"function","function":{"name":"lookup",
+    "description":"Look up a record by number.",
+    "parameters":{"type":"object","properties":{"number":{"type":"integer"}},"required":["number"]}}}],
+  "temperature":0,"enable_thinking":false,"max_tokens":256
+}'
+```
+
+For OpenAI, append the returned assistant message with `tool_calls`, followed
+by one `{"role":"tool","tool_call_id":"<id>","content":"..."}` per call.
+For Anthropic `/v1/messages`, declare `name` and `input_schema`, keep the
+assistant's `tool_use` blocks, then return `tool_result` blocks with matching
+`tool_use_id` values in a user turn. `/v1/messages/count_tokens` includes tools.
+
+The default choice is `auto`. Use `none` to hide tools for one turn, or
+`required` (Anthropic `any`) or a named function to request a call. Required
+choices prompt the model and report an error if no matching call completes;
+decoding is not schema-constrained. Return to `auto` for a final text answer.
+Each complete call is streamed as a unit. Reasoning stays separate.
 
 ## SoloSpec greedy decode
 

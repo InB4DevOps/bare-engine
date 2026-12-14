@@ -8,14 +8,14 @@ use bare_model::{
         is_generation_eos, Qwen35Archive, Qwen35Binding, Qwen35Config, Qwen35Engine, PREFILL_CHUNK,
     },
     tokenizer::{ByteLevelDecoder, Qwen35ChatTemplate},
-    BareModelEngine, BareTokenizer, GenOutput, SamplingParams,
+    BareModelEngine, BareTokenizer, GenOutput, Qwen4StreamEvent, Qwen4StreamParser, SamplingParams,
 };
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig};
 use bare_server::{
     serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, RequestValidator,
     ServeConfig, SoloSpecStats, StreamEvent,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
 const DEFAULT_CONTEXT: usize = 32768;
 
@@ -232,6 +232,32 @@ impl Backend {
     }
 }
 
+/// The same set of functions must be visible to the template and the parser.
+fn selected_tools(params: &GenerateParams) -> Result<(&[Value], bool), String> {
+    let tools = params.tools.as_deref().unwrap_or_default();
+    Qwen35ChatTemplate::validate_tools(tools)?;
+    let Some(choice) = &params.tool_choice else {
+        return Ok((tools, false));
+    };
+    match choice.as_str() {
+        Some("none") => Ok((&[], false)),
+        Some("auto") => Ok((tools, false)),
+        Some("required") if !tools.is_empty() => Ok((tools, true)),
+        Some("required") => Err("required tool_choice needs tools".into()),
+        None if choice["type"] == "function" => {
+            let name = choice["function"]["name"]
+                .as_str()
+                .ok_or("missing chosen tool name")?;
+            let tool = tools
+                .iter()
+                .find(|t| t["function"]["name"] == name)
+                .ok_or("tool_choice names an undeclared tool")?;
+            Ok((std::slice::from_ref(tool), true))
+        }
+        _ => Err("unsupported tool_choice".into()),
+    }
+}
+
 fn request_ids<'a>(
     params: &'a GenerateParams,
     tokenizer: &BareTokenizer,
@@ -241,7 +267,16 @@ fn request_ids<'a>(
         return Ok(Cow::Borrowed(ids));
     }
     let text = if params.is_chat {
-        Cow::Owned(template.render(&params.messages, params.reasoning_effort)?)
+        let (tools, required) = selected_tools(params)?;
+        let mut messages = Cow::Borrowed(params.messages.as_slice());
+        if required {
+            messages.to_mut().insert(
+                0,
+                json!({"role":"system",
+                "content":"You must call one of the provided functions in your next response."}),
+            );
+        }
+        Cow::Owned(template.render_with_tools(&messages, params.reasoning_effort, tools)?)
     } else {
         Cow::Borrowed(params.prompt.as_str())
     };
@@ -281,6 +316,7 @@ impl StopText {
 
 struct Output<'a> {
     chat: bool,
+    tools: &'a [Value],
     thinking: bool,
     sampling: &'a SamplingParams,
     max_tokens: usize,
@@ -294,6 +330,8 @@ struct TextStream<'a> {
     stops: &'a [String],
     pending: StopText,
     matched_stop: Option<&'a str>,
+    parser: Option<Qwen4StreamParser<'a>>,
+    has_calls: bool,
     event: &'a mut dyn FnMut(StreamEvent) -> bool,
 }
 
@@ -303,6 +341,7 @@ impl<'a> TextStream<'a> {
         markers: Option<(u32, u32)>,
         thinking: bool,
         stops: &'a [String],
+        tools: &'a [Value],
         event: &'a mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<Self, String> {
         Ok(Self {
@@ -313,17 +352,60 @@ impl<'a> TextStream<'a> {
             stops,
             pending: StopText::default(),
             matched_stop: None,
+            parser: (!tools.is_empty()).then(|| {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Qwen4StreamParser::for_tool_content(
+                    tools,
+                    format!("call_{}_{id}", std::process::id()),
+                )
+            }),
+            has_calls: false,
             event,
         })
     }
 
     fn emit(&mut self, text: String) -> bool {
-        text.is_empty()
-            || (self.event)(if self.thinking {
-                StreamEvent::Reasoning(text)
-            } else {
-                StreamEvent::Content(text)
+        if text.is_empty() {
+            return true;
+        }
+        if self.thinking {
+            return (self.event)(StreamEvent::Reasoning(text));
+        }
+        let Some(parser) = &mut self.parser else {
+            return (self.event)(StreamEvent::Content(text));
+        };
+        let events = parser.push(&text);
+        self.emit_parsed(events)
+    }
+
+    fn emit_parsed(&mut self, events: Vec<Qwen4StreamEvent>) -> bool {
+        events.into_iter().all(|ev| {
+            (self.event)(match ev {
+                Qwen4StreamEvent::ToolCall {
+                    index,
+                    id,
+                    name,
+                    arguments,
+                } => {
+                    self.has_calls = true;
+                    StreamEvent::ToolCall {
+                        index,
+                        id,
+                        name,
+                        arguments,
+                    }
+                }
+                Qwen4StreamEvent::Content(s) => StreamEvent::Content(s),
+                Qwen4StreamEvent::Reasoning(s) => StreamEvent::Reasoning(s),
             })
+        })
+    }
+
+    fn finish_tools(&mut self) -> bool {
+        self.parser
+            .take()
+            .is_none_or(|mut parser| self.emit_parsed(parser.finish()))
     }
 
     fn delta(&mut self, mut text: String) -> bool {
@@ -333,7 +415,14 @@ impl<'a> TextStream<'a> {
         }
         let (ready, stop) = self.pending.push(text, self.stops);
         self.matched_stop = stop;
-        self.emit(ready) && stop.is_none()
+        if !self.emit(ready) {
+            return false;
+        }
+        if stop.is_some() {
+            self.finish_tools();
+            return false;
+        }
+        true
     }
 
     fn finish_field(&mut self) -> bool {
@@ -347,13 +436,21 @@ impl<'a> TextStream<'a> {
 
     fn push(&mut self, id: u32) -> Result<bool, String> {
         if is_generation_eos(id) {
-            self.finish_field();
+            if self.finish_field() {
+                self.finish_tools();
+            }
             return Ok(false);
         }
         if let Some((start, end)) = self.markers {
             if id == start || id == end {
                 if !self.finish_field() {
                     return Ok(false);
+                }
+                if let Some(parser) = &mut self.parser {
+                    let events = parser.end_content_span();
+                    if !self.emit_parsed(events) {
+                        return Ok(false);
+                    }
                 }
                 self.thinking = id == start;
                 self.after_think = !self.thinking;
@@ -412,6 +509,7 @@ impl Backend {
             markers,
             output.thinking,
             &output.sampling.stop,
+            output.tools,
             event,
         )?;
         let mut error = None;
@@ -462,8 +560,8 @@ impl Backend {
         if ttft_ms.is_none() && !(text.event)(StreamEvent::PrefillTokens(tail.len())) {
             return Err("request cancelled".into());
         }
-        if running && !cancelled() {
-            text.finish_field();
+        if running && !cancelled() && text.finish_field() {
+            text.finish_tools();
         }
         gen.prefill_ms += prefix_ms;
         let eos = gen
@@ -475,7 +573,9 @@ impl Backend {
             prompt_tokens: ids.len(),
             completion_tokens: gen.token_ids.len(),
             ttft_ms,
-            finish_reason: if eos || text.matched_stop.is_some() {
+            finish_reason: if text.has_calls {
+                "tool_calls"
+            } else if eos || text.matched_stop.is_some() {
                 "stop"
             } else {
                 "length"
@@ -501,11 +601,6 @@ impl Backend {
                     "unsupported qwen3_5 request options: {}",
                     params.unsupported_options.join(", ")
                 ));
-            }
-            if params.tools.as_ref().is_some_and(|t| !t.is_empty())
-                || params.tool_choice.as_ref().is_some_and(|c| c != "none")
-            {
-                return Err("qwen3_5 tool calling is unsupported".into());
             }
             let ids = request_ids(params, &tokenizer, &template)?;
             if ids.is_empty() || (!count_only && ids.len() > capacity) {
@@ -571,6 +666,7 @@ impl InferenceBackend for Backend {
         event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
         let ids = request_ids(params, &self.tokenizer, &self.template)?;
+        let (tools, required) = selected_tools(params)?;
         let sampling = SamplingParams {
             temperature: params.temperature,
             top_p: params.top_p,
@@ -579,12 +675,16 @@ impl InferenceBackend for Backend {
         };
         let output = Output {
             chat: params.is_chat,
+            tools,
             thinking: params.is_chat && params.reasoning_effort > 0.,
             max_tokens: params.max_tokens,
             sampling: &sampling,
         };
-        self.generate(&ids, output, cancelled, event)
-            .map(|(_, stats)| stats)
+        let (_, stats) = self.generate(&ids, output, cancelled, event)?;
+        if required && stats.finish_reason != "tool_calls" && !cancelled() {
+            return Err("qwen3_5 finished without the requested tool call".into());
+        }
+        Ok(stats)
     }
 }
 
@@ -604,6 +704,7 @@ pub(super) fn run(
     let mut reasoning = String::new();
     let output = Output {
         chat: prompt.effort.is_some(),
+        tools: &[],
         thinking: prompt.effort.is_some_and(|e| e > 0.),
         max_tokens,
         sampling,
@@ -773,6 +874,146 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tool_choice_selects_the_same_schema_for_prompt_and_output() {
+        let tools = vec![
+            json!({"type":"function","function":{"name":"read"}}),
+            json!({"type":"function","function":{"name":"list"}}),
+        ];
+        let mut params = GenerateParams {
+            is_chat: true,
+            tools: Some(tools.clone()),
+            ..Default::default()
+        };
+        assert_eq!(selected_tools(&params).unwrap(), (&tools[..], false));
+        params.tool_choice = Some(json!("none"));
+        assert_eq!(selected_tools(&params).unwrap(), (&tools[..0], false));
+        params.tool_choice = Some(json!({"type":"function","function":{"name":"list"}}));
+        assert_eq!(selected_tools(&params).unwrap(), (&tools[1..], true));
+        params.tool_choice = Some(json!({"type":"function","function":{"name":"other"}}));
+        assert!(selected_tools(&params).is_err());
+        params.tool_choice = Some(json!("bad"));
+        assert!(selected_tools(&params).is_err());
+        params.tool_choice = Some(json!("required"));
+        assert_eq!(selected_tools(&params).unwrap(), (&tools[..], true));
+        params.tools = None;
+        assert!(selected_tools(&params).is_err());
+    }
+
+    #[test]
+    fn tool_choice_rejects_ambiguous_names() {
+        let read = json!({"type":"function","function":{"name":"read"}});
+        let params = GenerateParams {
+            tools: Some(vec![read.clone(), read.clone()]),
+            tool_choice: Some(read),
+            ..Default::default()
+        };
+        assert!(selected_tools(&params).is_err());
+    }
+
+    #[test]
+    fn tool_schema_rejects_invalid_required_lists() {
+        for required in [json!("path"), json!([42]), json!(["path", "path"])] {
+            let params = GenerateParams {
+                tools: Some(vec![json!({"type":"function","function":{
+                    "name":"read","parameters":{"required":required}
+                }})]),
+                ..Default::default()
+            };
+            assert!(selected_tools(&params).is_err(), "{required}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires pinned BARE_QWEN35_MODEL tokenizer (CPU only)"]
+    fn tool_stream_keeps_reasoning_and_stops_out_of_calls() {
+        let tok = BareTokenizer::from_dir(std::env::var("BARE_QWEN35_MODEL").unwrap()).unwrap();
+        let tools = [
+            json!({"type":"function","function":{"name":"read","parameters":{
+                "properties":{"path":{"type":"string"},"line":{"type":"integer"}},"required":["path"]
+            }}}),
+        ];
+        let call = concat!(
+            "<tool_call>\n<function=read>\n<parameter=path>\n42\n</parameter>\n",
+            "<parameter=line>\n7\n</parameter>\n</function>\n</tool_call>"
+        );
+        let render = |text: &str, enabled: bool, stops: &[String]| {
+            let (mut reason, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+            let mut emit = |ev| {
+                match ev {
+                    StreamEvent::Reasoning(r) => reason.push_str(&r),
+                    StreamEvent::Content(c) => content.push_str(&c),
+                    StreamEvent::ToolCall {
+                        index,
+                        id,
+                        name,
+                        arguments,
+                    } => calls.push((index, id, name, arguments)),
+                    _ => panic!("unexpected stream event"),
+                }
+                true
+            };
+            let mut stream = TextStream::new(
+                &tok,
+                Some((248068, 248069)),
+                true,
+                stops,
+                if enabled { &tools } else { &[] },
+                &mut emit,
+            )
+            .unwrap();
+            if tok
+                .encode(text, false)
+                .unwrap()
+                .iter()
+                .all(|&id| stream.push(id).unwrap())
+            {
+                stream.finish_field();
+            }
+            (reason, content, calls)
+        };
+        let (reason, content, calls) = render(
+            &format!("{call}</think>\n\nok{call}\n{call}<|im_end|>"),
+            true,
+            &[],
+        );
+        assert_eq!((reason.as_str(), content.as_str()), (call, "ok"));
+        assert_eq!(calls.len(), 2);
+        assert_ne!(calls[0].1, calls[1].1);
+        for (i, (index, id, name, args)) in calls.iter().enumerate() {
+            assert_eq!(i, *index);
+            assert!(!id.is_empty());
+            assert_eq!(name, "read");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(args).unwrap(),
+                json!({"path":"42","line":7})
+            );
+        }
+        assert_eq!(render(&format!("</think>{call}"), false, &[]).1, call);
+        let interrupted = call.replace("42", "a<think>interruption</think>b");
+        let (reason, _, calls) = render(
+            &format!("</think>{call}{interrupted}{call}<|im_end|>"),
+            true,
+            &[],
+        );
+        assert_eq!(reason, "interruption");
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!((calls[0].0, calls[1].0), (0, 1));
+        assert_eq!(calls[0].3, calls[1].3);
+        assert!(
+            render(&format!("</think>{call}"), true, &["</function>".into()])
+                .2
+                .is_empty()
+        );
+        for bad in [
+            call.replace("read", "other"),
+            call.replace("</parameter>", ""),
+            call.replace("</tool_call>", ""),
+        ] {
+            assert!(render(&format!("</think>{bad}"), true, &[]).2.is_empty());
+        }
+    }
+
+    #[test]
     #[ignore = "requires GB10 and pinned BARE_QWEN35_MODEL"]
     fn qwen35_stream_reports_each_prefill_chunk_and_live_output() {
         let dir = std::env::var("BARE_QWEN35_MODEL").unwrap();
@@ -900,8 +1141,15 @@ mod tests {
                 }
                 true
             };
-            let mut stream =
-                TextStream::new(&tok, Some((248068, 248069)), thinking, stops, &mut emit).unwrap();
+            let mut stream = TextStream::new(
+                &tok,
+                Some((248068, 248069)),
+                thinking,
+                stops,
+                &[],
+                &mut emit,
+            )
+            .unwrap();
             if ids.iter().all(|&id| stream.push(id).unwrap()) {
                 stream.finish_field(); // token limit
             }

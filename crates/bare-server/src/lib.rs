@@ -2225,6 +2225,20 @@ fn deliver<B: BatchInferenceBackend>(
     started: Instant,
     parse_done: Instant,
 ) {
+    let count_only = protocol == Protocol::CountTokens;
+    let guard = if !count_only && params.refusal_guard {
+        refusal_guard::evaluate(&params.messages)
+    } else {
+        refusal_guard::Action::Continue
+    };
+    // Strict text templates require leading system messages and may cache
+    // prompt IDs during validation. Ordered backends append to the wire below.
+    let prepend = B::strict_text_api() && wire.is_none();
+    if let refusal_guard::Action::Nudge(reminder) = &guard {
+        if prepend {
+            params.messages.insert(0, json!({"role":"system","content":reminder}));
+        }
+    }
     if let Err(message) = validate(&mut params) {
         if protocol == Protocol::OpenAi {
             write_openai_error(stream, "400 Bad Request", "invalid_request_error", &message);
@@ -2233,25 +2247,24 @@ fn deliver<B: BatchInferenceBackend>(
         }
         return;
     }
-    let count_only = protocol == Protocol::CountTokens;
-    let mut guard_reply = None;
-    if !count_only && params.refusal_guard {
-        match refusal_guard::evaluate(&params.messages) {
-            refusal_guard::Action::Continue => {}
-            refusal_guard::Action::Nudge(reminder) => {
-                metrics.record_refusal_guard(false);
+    let guard_reply = match guard {
+        refusal_guard::Action::Continue => None,
+        refusal_guard::Action::Nudge(reminder) => {
+            metrics.record_refusal_guard(false);
+            if !prepend {
                 let message = json!({"role":"system","content":reminder});
                 if let Some(wire) = &mut wire {
                     wire.append_message(&message);
                 }
                 params.messages.push(message);
             }
-            refusal_guard::Action::Stop(text) => {
-                metrics.record_refusal_guard(true);
-                guard_reply = Some(text);
-            }
+            None
         }
-    }
+        refusal_guard::Action::Stop(text) => {
+            metrics.record_refusal_guard(true);
+            Some(text)
+        }
+    };
     let choices = params.choice_count;
     let (mut job, connection) = BatchRequest::channel(params, choices, count_only, metrics.clone());
     let timing = RequestTiming::new(started, parse_done, connection.stamps());
@@ -2828,6 +2841,33 @@ mod tests {
         fn generate_stream(&mut self, params: &GenerateParams, event: &mut dyn FnMut(StreamEvent) -> bool) -> Result<GenerateStats, String> {
             Echo.generate_stream(params, event)
         }
+    }
+
+    #[test]
+    fn strict_refusal_reminder_precedes_prompt_encoding() {
+        struct CachedPrompt;
+        impl InferenceBackend for CachedPrompt {
+            fn strict_text_api() -> bool { true }
+            fn model_id(&self) -> &str { "cached" }
+            fn request_validator(&self) -> RequestValidator {
+                Arc::new(|params| {
+                    params.prompt = params.messages[0]["content"].as_str().unwrap().into();
+                    Ok(())
+                })
+            }
+            fn generate_stream(&mut self, params: &GenerateParams, event: &mut dyn FnMut(StreamEvent) -> bool) -> Result<GenerateStats, String> {
+                event(StreamEvent::Content(params.prompt.clone()));
+                Ok(GenerateStats { finish_reason: "stop".into(), ..Default::default() })
+            }
+        }
+        let mut messages = vec![json!({"role":"user","content":"check"})];
+        for id in ["a", "b", "c"] {
+            messages.push(json!({"role":"assistant","tool_calls":[{"id":id,"type":"function",
+                "function":{"name":"read","arguments":"{}"}}]}));
+            messages.push(json!({"role":"tool","tool_call_id":id,"content":"permission denied"}));
+        }
+        let reply = wire_response("/v1/chat/completions", json!({"messages":messages}), CachedPrompt);
+        assert!(reply.contains("read tool was refused 3 times"), "{reply}");
     }
 
     #[test]
