@@ -1149,11 +1149,15 @@ impl Buffer {
         &mut self.lines[self.row]
     }
 
+    /// Inserts typed or pasted text. Terminals send pasted line breaks as
+    /// `\r` (or `\r\n`), so both count as one new line, like `\n`.
     fn insert(&mut self, text: &str) {
+        let mut after_cr = false;
         for ch in text.chars() {
+            let was_cr = std::mem::replace(&mut after_cr, ch == '\r');
             match ch {
-                '\r' => {}
-                '\n' => self.newline(),
+                '\n' if was_cr => {}
+                '\r' | '\n' => self.newline(),
                 '\t' => {
                     for _ in 0..4 {
                         self.insert_char(' ');
@@ -2888,6 +2892,18 @@ mod tests {
         assert_eq!(lines[1], "            six seven eight nine");
         assert!(lines[2].starts_with("─────"), "{text}");
         assert_eq!(lines[3], "let x = 1;");
+    }
+
+    #[test]
+    fn pasted_line_breaks_become_new_lines() {
+        for pasted in ["one\rtwo\rthree", "one\r\ntwo\r\nthree", "one\ntwo\nthree"] {
+            let mut buffer = Buffer::new();
+            buffer.insert(pasted);
+            assert_eq!(buffer.text(), "one\ntwo\nthree", "{pasted:?}");
+        }
+        let mut buffer = Buffer::new();
+        buffer.insert("blank\r\rline");
+        assert_eq!(buffer.text(), "blank\n\nline");
     }
 
     #[test]
