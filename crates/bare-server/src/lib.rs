@@ -66,6 +66,9 @@ pub struct ServeConfig {
     /// `Access-Control-Allow-Origin` value; `None` sends no CORS headers and answers
     /// `OPTIONS` with `405`.
     pub cors_origin: Option<String>,
+    /// `X-Bare-Execution` value sent on every response (execution mode, dense-weight
+    /// precision, reordered ops); `None` sends no such header.
+    pub execution: Option<String>,
 }
 
 impl Default for ServeConfig {
@@ -82,6 +85,7 @@ impl Default for ServeConfig {
             header_timeout: Duration::from_secs(30),
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             cors_origin: None,
+            execution: None,
         }
     }
 }
@@ -1292,7 +1296,23 @@ fn cors_header_block(origin: Option<&str>) -> String {
     )
 }
 
-/// The CORS headers configured for the current connection (possibly empty).
+/// Headers for every response: CORS (when configured) and `X-Bare-Execution`.
+fn response_header_block(config: &ServeConfig) -> String {
+    let mut block = cors_header_block(config.cors_origin.as_deref());
+    if let Some(execution) = config.execution.as_deref() {
+        block.push_str(&format!("X-Bare-Execution: {execution}\r\n"));
+    }
+    block
+}
+
+fn validate_execution(value: &str) -> Result<(), String> {
+    if value.is_empty() || !value.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        return Err(format!("invalid execution label {value:?}: expected printable ASCII"));
+    }
+    Ok(())
+}
+
+/// The response headers configured for the current connection (possibly empty).
 pub(crate) fn cors_headers() -> String {
     CORS_HEADERS.with(|h| h.borrow().clone())
 }
@@ -1485,6 +1505,9 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     if let Some(origin) = config.cors_origin.as_deref() {
         validate_cors_origin(origin)?;
     }
+    if let Some(execution) = config.execution.as_deref() {
+        validate_execution(execution)?;
+    }
     let now = Instant::now();
     for (name, timeout) in [
         ("header timeout", config.header_timeout),
@@ -1514,7 +1537,7 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     let active = Arc::new(AtomicUsize::new(0));
     let peers = Arc::new(Mutex::new(HashMap::new()));
     let drains = Arc::new(AtomicUsize::new(0));
-    let cors = cors_header_block(config.cors_origin.as_deref());
+    let cors = response_header_block(&config);
     for stream in connections.into_iter().flatten() {
         let Some(slot) = ConnectionSlot::acquire(&active, config.max_connections) else {
             reject_connection(stream, &drains, &cors, "connection limit reached");
@@ -1572,7 +1595,7 @@ fn handle_connection<B: BatchInferenceBackend>(
     ordered_chat: bool,
 ) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    CORS_HEADERS.with(|h| *h.borrow_mut() = cors_header_block(config.cors_origin.as_deref()));
+    CORS_HEADERS.with(|h| *h.borrow_mut() = response_header_block(config));
     let started = Instant::now();
     let deadline = started + config.header_timeout;
     let first_byte_deadline = started + config.first_byte_timeout.min(config.header_timeout);
@@ -3098,6 +3121,21 @@ mod tests {
             assert!(response.starts_with("HTTP/1.1 401 Unauthorized"), "{response}");
             assert!(response.contains("authentication_error"), "{response}");
         }
+    }
+
+    #[test]
+    fn execution_header_is_sent_on_every_response() {
+        let label = "mode=exact; dense=fp8; reordered-ops=none";
+        let config = ServeConfig { execution: Some(label.into()), ..Default::default() };
+        let r = serve_raw(config, PanicFixture { panics: 0 }, &[get("/health", ""), chat_request()]);
+        for response in &r {
+            assert!(response.contains(&format!("X-Bare-Execution: {label}\r\n")), "{response}");
+        }
+        let r = serve_raw(ServeConfig::default(), PanicFixture { panics: 0 }, &[get("/health", "")]);
+        assert!(!r[0].contains("X-Bare-Execution"), "{}", r[0]);
+        assert!(validate_execution(label).is_ok());
+        assert!(validate_execution("mode=exact\r\nX-Evil: 1").is_err());
+        assert!(validate_execution("").is_err());
     }
 
     #[test]

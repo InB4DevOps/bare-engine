@@ -29,8 +29,12 @@ use crate::sampling::{logits_to_probs, sample_from_probs, Rng, SamplingParams};
 
 /// Tokens per page of the global KV pool.
 pub const PAGE_TOKENS: usize = KV_PAGE_TOKENS;
-/// Most lanes stepped together (one row each fills a verify-sized block).
-pub const MAX_LANES: usize = MAX_VERIFY_B;
+/// Most lanes stepped together (one row each in a verify-sized block).
+///
+/// Fixed on its own so that widening `MAX_VERIFY_B` leaves lane count and lane
+/// memory unchanged; lanes must still fit in one verify block.
+pub const MAX_LANES: usize = 8;
+const _: () = assert!(MAX_LANES <= MAX_VERIFY_B);
 /// Default pool capacity: 262,144 tokens.
 pub const DEFAULT_POOL_TOKENS: usize = 1 << 18;
 

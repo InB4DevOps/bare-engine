@@ -341,6 +341,8 @@ pub fn activate_lora<E: LoraCapableEngine>(
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen4CliOptions {
     pub fp8_dense: bool,
+    /// EXACT (default) or FAST; reported on every bench line and HTTP response.
+    pub exec_mode: bare_model::ExecMode,
     pub use_spec: bool,
     pub drafter: Option<PathBuf>,
     pub max_seq_len: Option<usize>,
@@ -365,6 +367,7 @@ impl Default for Qwen4CliOptions {
     fn default() -> Self {
         Self {
             fp8_dense: false,
+            exec_mode: bare_model::ExecMode::Exact,
             use_spec: false,
             drafter: None,
             max_seq_len: None,
@@ -1143,13 +1146,14 @@ pub fn bench_qwen4(
         "accept_rate_pct": accept / n,
         "mean_k": mean_k / n,
         "output_hash": output_hash,
+        "execution": crate::execution_json(opts.exec_mode, opts.fp8_dense),
         "rss_mib": peak_rss_mib(),
         "gpu_mib": gpu_memory_mib(),
         "lora": rt.lora.default_name(),
         "lora_merge": rt.lora.merge,
         "lora_scale": rt.lora.scale,
     });
-    let mut tags = Vec::new();
+    let mut tags = vec![opts.exec_mode.as_str()];
     if opts.fp8_dense {
         tags.push("fp8-dense");
     }

@@ -11,6 +11,7 @@ use bare_cuda::{CudaContext, CudaDevice, DeviceBuffer};
 use bare_model::prefix_cache::{ssd_cache, ssd_cache::SsdCacheConfig, SSD_LIMIT_FILE};
 use bare_model::structured::{Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::AdapterFingerprint;
+use bare_model::ExecMode;
 use bare_model::tokenizer::{
     history_before_last_input, render_chat_history, strict_token_prefix, TOK_CONTENT_TEXT,
     TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_END_SAMPLING, TOK_MSG_MODEL,
@@ -49,7 +50,7 @@ fn top_level_help() -> String {
     format!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version\n\n\
 THEME:\n    --theme <dark|light>  Theme for chat, monitor, bench and serve (this run only)\n    BARE_THEME            Same, from the environment\n    bare theme <name>     Save a theme for future runs (default: dark)"
     )
@@ -63,6 +64,11 @@ Model and speed
     --spec  --drafter <dflash2|dspark|path>  --draft-steps <auto|1..=7>
     --fp8-dense  --shortlist-len <N>  --no-shortlist  --exact-prefill
     --max-seq-len <auto|N>  --batch-lanes <1..=8>  --prefix-slots <auto|N>
+
+Execution
+    --mode <exact|fast> (default: exact). EXACT output is bit-identical to the
+    reference. FAST keeps the same precision but may sum in a different order.
+    Every response carries the mode in an X-Bare-Execution header.
 
 LoRA adapters
     --lora <[name=]path> (repeat for more)  --default-lora <name>
@@ -315,6 +321,19 @@ fn qwen4_cli_opts(
         reasoning_effort,
         ..qwen4_cli::Qwen4CliOptions::new()
     }
+}
+
+fn parse_mode_flag(args: &[String], i: &mut usize) -> Result<ExecMode, String> {
+    ExecMode::parse(&parse_str_flag(args, i, "--mode")?)
+}
+
+/// `execution` object of a `BARE_BENCH_JSON` line.
+pub(crate) fn execution_json(mode: ExecMode, fp8_dense: bool) -> serde_json::Value {
+    serde_json::json!({
+        "mode": mode.as_str(),
+        "dense": if fp8_dense { "fp8" } else { "bf16" },
+        "reordered_ops": mode.reordered_ops(),
+    })
 }
 
 /// Wave 2 removed the Wave 1 single-lane clamp: concurrent requests may carry
@@ -1027,6 +1046,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut prefill_chunk: Option<usize> = None;
     let mut exact_prefill = false;
     let mut fp8_dense = false;
+    let mut exec_mode = ExecMode::default();
     let mut use_spec = false;
     let mut drafter_choice = DrafterChoice::Dspark;
     let mut sampling = SamplingParams::default();
@@ -1081,12 +1101,13 @@ fn run_inference(args: &[String]) -> Result<(), String> {
                 mem_cfg.os_reserve_bytes = Some(gb.saturating_mul(GIB));
             }
             "--raw" => raw_prompt = true,
+            "--mode" => exec_mode = parse_mode_flag(args, &mut i)?,
             "--system" => system = Some(parse_str_flag(args, &mut i, "--system")?),
             "--json-schema" => json_schema = Some(parse_str_flag(args, &mut i, "--json-schema")?),
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [--spec | --drafter <dflash2|dspark|path>] [--fp8-dense] [--shortlist-len <N>] [--no-shortlist]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [--spec | --drafter <dflash2|dspark|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N>] [--no-shortlist]"
                 );
                 return Ok(());
             }
@@ -1119,6 +1140,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         opts.draft_steps = draft_steps;
         opts.lora_flags = lora_flags;
         opts.reasoning_effort = Some(reasoning_effort.to_string());
+        opts.exec_mode = exec_mode;
         let req = qwen4_cli::RunRequest {
             prompt: prompt.clone(),
             raw: raw_prompt,
@@ -1365,8 +1387,8 @@ USAGE
                [--max-seq-len <N>] [--draft-steps <auto|1..=7>]
                [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>]
                [--chat [--reasoning-effort <level>]]
-               [--spec | --drafter <dflash2|dspark|path>] [--fp8-dense]
-               [--shortlist-len <N>] [--no-shortlist] [--verify-baseline]
+               [--spec | --drafter <dflash2|dspark|path>] [--fp8-dense] [--mode <exact|fast>]
+               [--shortlist-len <N>] [--no-shortlist] [--verify-baseline (Inkling)]
                [--json-schema <spec>] [--lora [name=]path] [--default-lora <name>]
                [--lora-scale <f32>] [--lora-merge] [--ssd-cache-dir <path>]
                [--max-mem-gb <N>] [--os-reserve-gb <N>] [--json] [--no-color]
@@ -1394,14 +1416,16 @@ BENCHMARK & ENERGY METHODOLOGY
 
 Pass <model_dir_or_hf_repo> to load a standalone engine. --url, --api-key, and
 --model apply only to the live-server form. Engine load flags apply only when a
-model path is given. --json prints a BARE_BENCH_JSON line. --no-color and
-NO_COLOR disable ANSI styling.
+model path is given. --json prints a BARE_BENCH_JSON line, whose `execution`
+object names the mode (exact by default), dense precision and reordered ops.
+--no-color and NO_COLOR disable ANSI styling.
 ";
 
 fn is_local_engine_flag(flag: &str) -> bool {
     matches!(
         flag,
         "--fp8-dense"
+            | "--mode"
             | "--spec"
             | "--drafter"
             | "--exact-prefill"
@@ -1449,6 +1473,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let mut prefill_chunk: Option<usize> = None;
     let mut exact_prefill = false;
     let mut fp8_dense = false;
+    let mut exec_mode = ExecMode::default();
     let mut use_spec = false;
     let mut drafter_choice = DrafterChoice::Dspark;
     let mut mem_cfg = MemoryGuardConfig::default();
@@ -1517,6 +1542,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
                 tokens_set = true;
             }
             "--verify-baseline" => verify_baseline = true,
+            "--mode" => exec_mode = parse_mode_flag(args, &mut i)?,
             "--json-schema" => json_schema = Some(parse_str_flag(args, &mut i, "--json-schema")?),
             "--ssd-cache-dir" => {
                 ssd_dir = Some(PathBuf::from(parse_str_flag(
@@ -1658,6 +1684,9 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let model_spec = model_dir.expect("model path is set");
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec)?;
     if is_qwen4_dir(&dir) {
+        if verify_baseline {
+            return Err("--verify-baseline is not supported for Qwen4; --drafter dflash2 exercises the verify path".into());
+        }
         let mut opts = qwen4_cli_opts(
             fp8_dense,
             use_spec,
@@ -1667,6 +1696,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             &mem_cfg,
             None,
         );
+        opts.exec_mode = exec_mode;
         opts.warmup = warmup;
         opts.iters = iters;
         opts.shortlist_len = shortlist.for_qwen4();
@@ -1906,11 +1936,12 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         "accept_rate_pct": accept_sum / n,
         "output_hash": output_hash,
         "deterministic": deterministic,
+        "execution": execution_json(exec_mode, fp8_dense),
         "lora": lora_cfg.default_name(),
         "lora_merge": lora_cfg.merge,
         "lora_scale": lora_cfg.scale,
     });
-    let mut tags = Vec::new();
+    let mut tags = vec![exec_mode.as_str()];
     if fp8_dense {
         tags.push("fp8-dense");
     }
@@ -3108,6 +3139,7 @@ struct EngineOptions {
     ssd_bytes: Option<u64>,
     exact_prefill: bool,
     fp8_dense: bool,
+    exec_mode: ExecMode,
     draft_steps: usize,
     use_spec: bool,
     drafter_choice: DrafterChoice,
@@ -3125,6 +3157,7 @@ impl Default for EngineOptions {
             ssd_bytes: None,
             exact_prefill: false,
             fp8_dense: false,
+            exec_mode: ExecMode::Exact,
             draft_steps: DRAFT_STEPS_AUTO,
             use_spec: false,
             drafter_choice: DrafterChoice::Dspark,
@@ -3166,6 +3199,7 @@ impl EngineOptions {
             "--draft-steps" => self.draft_steps = parse_draft_steps_flag(args, i)?,
             "--exact-prefill" => self.exact_prefill = true,
             "--fp8-dense" => self.fp8_dense = true,
+            "--mode" => self.exec_mode = parse_mode_flag(args, i)?,
             "--drafter" => {
                 self.drafter_choice = parse_drafter_flag(args, i)?;
                 self.use_spec = true;
@@ -3440,6 +3474,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         model_dir = Some("Qwen4-35B-A3B".into());
     }
 
+    serve_config.execution = Some(engine_options.exec_mode.execution_label(engine_options.fp8_dense));
     let ssd = engine_options.ssd_config()?;
     // Wave 2: multi-lane batching is LoRA-aware for both Inkling and Qwen4.
     batch_lanes = resolve_serve_batch_lanes(engine_options.lora_flags.specs.len(), batch_lanes);
@@ -3468,6 +3503,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             None,
         );
         opts.draft_steps = engine_options.draft_steps;
+        opts.exec_mode = engine_options.exec_mode;
         opts.shortlist_len = engine_options.shortlist_for_qwen4();
         opts.no_shortlist = engine_options.no_shortlist;
         opts.ssd_cache = ssd.clone();

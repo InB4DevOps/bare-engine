@@ -2,6 +2,7 @@ pub mod config;
 pub mod dflash2;
 pub mod dspark;
 pub mod engine;
+pub mod exec_mode;
 pub mod gpu_weights;
 pub mod lookup;
 pub mod lora;
@@ -39,6 +40,7 @@ pub use dspark::{
     StructuredGenOutput, DRAFT_STEPS_AUTO,
 };
 pub use engine::paged_batch::{InklingBatchEngine, PagedKvPool, DEFAULT_POOL_TOKENS, MAX_LANES};
+pub use exec_mode::ExecMode;
 pub use engine::{EngineSnapshot, GenOutput, InklingEngine, DEFAULT_PREFILL_B, MAX_PREFILL_B, MAX_VERIFY_B};
 pub use lookup::SuffixLookup;
 pub use lora::{

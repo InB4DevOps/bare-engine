@@ -58,6 +58,8 @@ struct Screen {
     bind: String,
     auth: bool,
     lanes: usize,
+    /// `EXACT` or `FAST`, first on the engine line.
+    mode: &'static str,
     quant: String,
     draft_steps: String,
     adapters: Vec<(String, bool)>,
@@ -106,6 +108,10 @@ impl Screen {
             bind: clean(bind),
             auth,
             lanes,
+            mode: match opts.exec_mode {
+                bare_model::ExecMode::Exact => "EXACT",
+                bare_model::ExecMode::Fast => "FAST",
+            },
             quant: if opts.fp8_dense {
                 "NVFP4 + FP8"
             } else {
@@ -196,9 +202,15 @@ impl Screen {
         self.context.map(group).unwrap_or_else(|| "auto".into())
     }
 
-    /// `NVFP4 + FP8 · DFlash2 spec on · 262,144 ctx`
+    /// `EXACT · NVFP4 + FP8 · DFlash2 spec on · 262,144 ctx`
     fn engine_line(&self, sep: &str) -> String {
-        [self.quant.clone(), self.spec(), format!("{} ctx", self.context())].join(sep)
+        [
+            self.mode.to_owned(),
+            self.quant.clone(),
+            self.spec(),
+            format!("{} ctx", self.context()),
+        ]
+        .join(sep)
     }
 
     fn local(&self) -> bool {
