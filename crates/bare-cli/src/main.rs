@@ -2390,6 +2390,20 @@ fn expand_request_images<T>(
     Ok((expanded, images))
 }
 
+fn log_prefix_cache(pick: bare_model::PrefixPick, prompt_tokens: usize) {
+    if serve_cli::display_owns_stderr() {
+        return;
+    }
+    let reuse = pick.reuse;
+    if let Some(i) = pick.restored_slot {
+        eprintln!("[prefix-cache] restored slot {i}: reused {reuse} / {prompt_tokens} tokens");
+    } else if reuse > 0 {
+        eprintln!("[prefix-cache] reused {reuse} / {prompt_tokens} tokens");
+    } else if let Some(i) = pick.evicted_slot {
+        eprintln!("[prefix-cache] miss: stored previous conversation in slot {i}");
+    }
+}
+
 impl InferenceBackend for BareBackend {
     fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
         self.engine.set_prefill_counter(counter);
@@ -2487,16 +2501,7 @@ impl InferenceBackend for BareBackend {
                 .prepare(&mut self.engine, self.dspark.as_mut(), &prompt_ids, visual)?
         };
         let reuse = pick.reuse;
-        if reuse > 0 {
-            match pick.restored_slot {
-                Some(i) => eprintln!(
-                    "[prefix-cache] restored slot {i}: reused {reuse} / {prompt_tokens} tokens"
-                ),
-                None => eprintln!("[prefix-cache] reused {reuse} / {prompt_tokens} tokens"),
-            }
-        } else if let Some(i) = pick.evicted_slot {
-            eprintln!("[prefix-cache] miss: stored previous conversation in slot {i}");
-        }
+        log_prefix_cache(pick, prompt_tokens);
         let sampling = SamplingParams {
             temperature: params.temperature,
             top_p: params.top_p,
@@ -3367,6 +3372,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     "USAGE: bare serve <model_dir_or_hf_repo> [--verbose] [--no-color] [--host 127.0.0.1] [--port 8080] [--spec | --drafter <dflash2|dspark|path>] [--draft-steps auto|1..=7] [--fp8-dense] [--shortlist-len <N>] [--no-shortlist] [--batch-lanes 1..=8] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--cors-origin <origin>] [--max-queue 32] [--max-connections 256] [--max-connections-per-ip 32] [--first-byte-timeout-ms 5000] [--body-grace-ms 10000] [--body-min-bytes-per-sec 262144]"
                 );
                 println!("--verbose shows load diagnostics. --no-color or NO_COLOR prints plain timestamped steps.");
+                println!("When listening, press m to toggle the monitor, q or Esc to return, or Ctrl+C to stop serving.");
                 println!("--host defaults to BARE_HOST, else 127.0.0.1; --api-key to BARE_API_KEY; --cors-origin to BARE_CORS_ORIGIN (unset: no CORS headers).");
                 println!("SSD capacity defaults to 32.0 GiB. Flags override BARE_SSD_CACHE_DIR and BARE_SSD_CACHE_GB.");
                 println!("--prefix-cache-ram-percent <0..=95> sets the paged Qwen4 RAM cache ceiling (default: 95% of available RAM after loading, subject to the OS reserve).");

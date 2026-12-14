@@ -449,10 +449,8 @@ pub fn prepare_prefix(
     }
     let mut pick = cache.prepare(engine, prompt)?;
     let reuse = pick.reuse;
-    if let Some(i) = pick.restored_slot {
-        eprintln!("[prefix-cache] restored slot {i}: reused {reuse} / {} tokens", prompt.len());
-    } else if reuse > 0 {
-        eprintln!("[prefix-cache] reused {reuse} / {} tokens", prompt.len());
+    if pick.restored_slot.is_some() || reuse > 0 {
+        crate::log_prefix_cache(pick, prompt.len());
     }
     let mut prefilled = reuse;
     if cache.ssd_tier().is_some() {

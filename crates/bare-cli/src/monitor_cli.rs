@@ -101,19 +101,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                     {
                         return Ok(());
                     }
-                    redraw = match key.code {
-                        KeyCode::Up => dashboard.scroll_recent(-1),
-                        KeyCode::Down => dashboard.scroll_recent(1),
-                        KeyCode::Tab => {
-                            dashboard.more_columns = !dashboard.more_columns;
-                            true
-                        }
-                        KeyCode::Char('t') => {
-                            dashboard.toggle_theme();
-                            true
-                        }
-                        _ => false,
-                    };
+                    redraw = dashboard.handle_key(key.code);
                 }
                 Event::Resize(..) => redraw = true,
                 _ => {}
@@ -135,14 +123,15 @@ impl Drop for RestoreTerminal {
     }
 }
 
-struct Dashboard {
+pub(super) struct Dashboard {
     snapshot: Option<MonitorSnapshot>,
     history: VecDeque<Sample>,
     last_good: Option<Instant>,
     error: Option<String>,
     recent_offset: usize,
     more_columns: bool,
-    ink: Ink,
+    pub(super) ink: Ink,
+    embedded: bool,
     /// A short message in the footer (theme saved), and when it appeared.
     notice: Option<(String, Instant)>,
 }
@@ -157,6 +146,7 @@ impl Default for Dashboard {
             recent_offset: 0,
             more_columns: false,
             ink: Ink::new(ThemeName::Dark, true).truecolor(),
+            embedded: false,
             notice: None,
         }
     }
@@ -172,7 +162,27 @@ struct Sample {
 }
 
 impl Dashboard {
-    fn update(&mut self, snapshot: Result<MonitorSnapshot, String>) {
+    pub(super) fn embedded(ink: Ink) -> Self {
+        Self { ink, embedded: true, ..Self::default() }
+    }
+
+    pub(super) fn handle_key(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Up => self.scroll_recent(-1),
+            KeyCode::Down => self.scroll_recent(1),
+            KeyCode::Tab => {
+                self.more_columns = !self.more_columns;
+                true
+            }
+            KeyCode::Char('t') => {
+                self.toggle_theme();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn update(&mut self, snapshot: Result<MonitorSnapshot, String>) {
         let snapshot = match snapshot {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -241,7 +251,7 @@ impl Dashboard {
         self.notice = Some((message, Instant::now()));
     }
 
-    fn expire(&mut self) -> bool {
+    pub(super) fn expire(&mut self) -> bool {
         if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed() > NOTICE_FOR) {
             self.notice = None;
             return true;
@@ -330,9 +340,10 @@ enum Layout {
 }
 
 /// The whole screen as rows, top to bottom.
-fn screen(dashboard: &Dashboard, url: &str, width: usize, height: usize) -> Vec<Row> {
+pub(super) fn screen(dashboard: &Dashboard, url: &str, width: usize, height: usize) -> Vec<Row> {
     if width < 28 || height < 12 {
-        return vec![Row::new().text("Terminal too small · q detach", MUTED)];
+        let hint = if dashboard.embedded { "m serve" } else { "q detach" };
+        return vec![Row::new().text(format!("Terminal too small · {hint}"), MUTED)];
     }
     let end = width - MARGIN;
     let layout = if width < 66 || height < 20 {
@@ -506,12 +517,20 @@ fn screen(dashboard: &Dashboard, url: &str, width: usize, height: usize) -> Vec<
     let narrow = width < 66;
     let space = if narrow { "  " } else { "   " };
     let key = |row: Row, k: &str, label: &str| row.text(k, ACCENT).text(format!(" {label}{space}"), MUTED);
-    let mut footer = key(Row::new().gap(MARGIN), "↑↓", if narrow { "rows" } else { "scroll" });
+    let mut footer = Row::new().gap(MARGIN);
+    if dashboard.embedded {
+        footer = key(footer, "m", "serve");
+    }
+    footer = key(footer, "↑↓", if narrow { "rows" } else { "scroll" });
     if narrow {
         footer = key(footer, "Tab", "cols");
     }
     footer = key(footer, "t", "theme");
-    footer = key(footer, "q", "detach");
+    if !dashboard.embedded {
+        footer = key(footer, "q", "detach");
+    } else if !narrow {
+        footer = key(footer, "ctrl+c", "stop");
+    }
     if let Some((notice, _)) = &dashboard.notice {
         let room = end.saturating_sub(footer.width() + 1);
         footer = footer.right(Row::new().text(theme::clip(notice, room), MUTED), end);
