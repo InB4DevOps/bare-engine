@@ -23,4 +23,4 @@ signal-hook = "0.3"
 rustix = { version = "0.38", features = ["fs", "process", "termios"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "0.38", features = ["event", "pty"] }
+rustix = { version = "0.38", features = ["event", "pty", "stdio"] }

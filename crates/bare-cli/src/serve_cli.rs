@@ -830,6 +830,10 @@ fn shared_terminal() -> bool {
 }
 
 struct Terminal {
+    #[cfg(target_os = "linux")]
+    output: std::fs::File,
+    #[cfg(not(target_os = "linux"))]
+    output: io::Stdout,
     ink: Ink,
     keyboard: bool,
     signal: Arc<AtomicUsize>,
@@ -838,7 +842,18 @@ struct Terminal {
 
 impl Terminal {
     fn start(ink: Ink) -> io::Result<Self> {
+        // Reopen rather than dup: changing stdout's own file status flags
+        // would also change the shell's terminal and possibly stdin/stderr.
+        #[cfg(target_os = "linux")]
+        let output = {
+            use rustix::fs::{open, Mode, OFlags};
+            let flags = OFlags::WRONLY | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            std::fs::File::from(open("/proc/self/fd/1", flags, Mode::empty())?)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let output = io::stdout();
         let terminal = Self {
+            output,
             ink,
             keyboard: false,
             signal: Arc::new(AtomicUsize::new(0)),
@@ -858,28 +873,37 @@ impl Terminal {
         if !io::stdin().is_terminal() || std::env::var("TERM").as_deref() == Ok("dumb") {
             return;
         }
-        // A background job must not take over the shell's terminal.
+        // Both streams must be our controlling terminal, in the foreground.
+        // A redirected PTY can pass is_terminal but fail tcgetpgrp.
         #[cfg(unix)]
-        if rustix::termios::tcgetpgrp(io::stdin())
-            .is_ok_and(|pg| pg != rustix::process::getpgrp())
         {
-            return;
+            let foreground = Ok(rustix::process::getpgrp());
+            if rustix::termios::tcgetpgrp(io::stdin()) != foreground
+                || rustix::termios::tcgetpgrp(io::stdout()) != foreground
+            {
+                return;
+            }
         }
         self.keyboard = crossterm::terminal::enable_raw_mode().is_ok();
         #[cfg(unix)]
-        if self.keyboard && Self::nonblocking_reads().is_err() {
+        if self.keyboard && Self::configure_input().is_err() {
             let _ = crossterm::terminal::disable_raw_mode();
             self.keyboard = false;
         }
     }
 
     #[cfg(unix)]
-    fn nonblocking_reads() -> io::Result<()> {
-        use rustix::termios::{tcgetattr, tcsetattr, OptionalActions, SpecialCodeIndex};
+    fn configure_input() -> io::Result<()> {
+        use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions, SpecialCodeIndex};
 
+        // Deliver Ctrl+C even inside a partial key sequence. Do not let
+        // Ctrl+Z suspend the painter with the terminal still in raw mode.
+        let mut mode = tcgetattr(io::stdin())?;
+        mode.local_modes.insert(LocalModes::ISIG);
+        mode.special_codes[SpecialCodeIndex::VINTR] = 3;
+        mode.special_codes[SpecialCodeIndex::VSUSP] = 0;
         // Crossterm can read again without polling after a partial escape
         // sequence. Return to the painter instead of blocking shutdown.
-        let mut mode = tcgetattr(io::stdin())?;
         mode.special_codes[SpecialCodeIndex::VMIN] = 0;
         mode.special_codes[SpecialCodeIndex::VTIME] = 0;
         tcsetattr(io::stdin(), OptionalActions::Now, &mode)?;
@@ -904,11 +928,8 @@ impl Drop for Terminal {
         if self.keyboard {
             let _ = crossterm::terminal::disable_raw_mode();
         }
-        {
-            let mut out = io::stdout().lock();
-            let _ = write!(out, "{}\x1b[?25h\r\n", self.ink.reset());
-            let _ = out.flush();
-        }
+        let _ = write!(self.output, "{}\x1b[?25h\r\n", self.ink.reset());
+        let _ = self.output.flush();
         self.inactive.store(true, Ordering::SeqCst);
         let signal = self.signal.load(Ordering::SeqCst);
         if signal != 0 {
@@ -1042,7 +1063,7 @@ fn paint(
         if monitoring {
             dashboard.expire();
             let rows = monitor_cli::screen(&dashboard, &screen.bind, w, h);
-            if display.draw(rows, ink, w, h).is_err() {
+            if display.draw(&mut terminal.output, rows, ink, w, h).is_err() {
                 break;
             }
             delay = Duration::from_millis(80);
@@ -1118,7 +1139,7 @@ fn paint(
             rows.truncate(keep);
             rows.extend(tail);
         }
-        if display.draw(rows, ink, w, h).is_err() {
+        if display.draw(&mut terminal.output, rows, ink, w, h).is_err() {
             break;
         }
     }
@@ -1128,14 +1149,24 @@ fn paint(
 struct FrameBuffer {
     previous: Vec<String>,
     size: (usize, usize),
+    theme: Option<ThemeName>,
 }
 
 impl FrameBuffer {
-    fn draw(&mut self, rows: Vec<Row>, ink: Ink, w: usize, h: usize) -> io::Result<()> {
+    fn draw(
+        &mut self,
+        out: &mut impl Write,
+        rows: Vec<Row>,
+        ink: Ink,
+        w: usize,
+        h: usize,
+    ) -> io::Result<()> {
         let mut frame = String::new();
-        if self.size != (w, h) {
+        // Blank rows contain only an erase command, identical in both themes.
+        if self.size != (w, h) || self.theme != Some(ink.palette.name) {
             frame = format!("{}\x1b[?25l\x1b[H\x1b[2J", ink.base());
             self.size = (w, h);
+            self.theme = Some(ink.palette.name);
             self.previous.clear();
         }
         let lines: Vec<_> = rows
@@ -1159,8 +1190,26 @@ impl FrameBuffer {
         let last_lines = lines.len();
         self.previous = lines;
         if !frame.is_empty() {
-            let mut out = io::stdout().lock();
-            write!(out, "{frame}\x1b[{last_lines};1H")?;
+            frame.push_str(&format!("\x1b[{last_lines};1H"));
+            // Give a slow reader one frame to catch up. After a partial
+            // write, repaint from scratch on the next update.
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let mut bytes = frame.as_bytes();
+            while !bytes.is_empty() {
+                match out.write(bytes) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => bytes = &bytes[n..],
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            *self = Self::default();
+                            return Ok(());
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
             out.flush()?;
         }
         Ok(())
@@ -1178,15 +1227,13 @@ mod tests {
         use std::io::Read;
         use std::process::{Command, Stdio};
 
-        // Raw mode is process-wide. Exercise the real stderr in a child.
+        // Exercise the real stderr in a child, including during startup.
         if std::env::var_os("BARE_TEST_CACHE_TTY").is_some() {
             let pick = bare_model::PrefixPick {
                 reuse: 3840, restored_slot: None, evicted_slot: None,
                 ssd_restored: false, ssd_spilled: false,
             };
-            let mut terminal = Terminal::start(Ink::plain()).unwrap();
-            terminal.enable_keyboard();
-            assert!(terminal.keyboard);
+            let terminal = Terminal::start(Ink::plain()).unwrap();
             crate::log_prefix_cache(pick, 4218);
             drop(terminal);
             crate::log_prefix_cache(pick, 4218);
