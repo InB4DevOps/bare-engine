@@ -299,6 +299,52 @@ macro_rules! args {
     ($($arg:ident),*) => { &mut [$(std::ptr::from_ref(&$arg).cast_mut().cast::<c_void>()),*] };
 }
 
+#[test]
+#[ignore = "needs a GB10 GPU"]
+fn packed_attention_preserves_underflow_across_stripe_boundary() {
+    use crate::{CudaContext, CudaDevice, DeviceBuffer};
+
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    // One 128-query tile crosses key 352. In split 2, constant packed
+    // stripes give logits 0, 64, 128, 128 and values -1, 0, 0, 1.
+    let (position, rows, kv) = (342u32, 20u32, 0u32);
+    let mut query = DeviceBuffer::alloc_managed(rows as usize * 24 * 256 * 2).unwrap();
+    let mut keys = DeviceBuffer::alloc_managed(384 * 256 * 2).unwrap();
+    let mut values = DeviceBuffer::alloc_managed(384 * 256 * 2).unwrap();
+    let partials = DeviceBuffer::alloc_managed(rows as usize * 6 * 4 * 258 * 4).unwrap();
+    unsafe {
+        query.as_host_slice_mut::<u16>().fill(0x3f80); // BF16 1, also the key scale
+        let k = keys.as_host_slice_mut::<u16>();
+        k[..288 * 256].fill(0);
+        k[288 * 256..320 * 256].fill(0x4080); // BF16 4
+        k[320 * 256..].fill(0x4100); // BF16 8
+        let v = values.as_host_slice_mut::<u16>();
+        v.fill(0);
+        v[256 * 256..288 * 256].fill(0xbc00); // FP16 -1
+        v[352 * 256..].fill(0x3c00); // FP16 1
+    }
+    let q = query.as_device_ptr();
+    let k = keys.as_device_ptr();
+    let v = values.as_device_ptr();
+    let out = partials.as_device_ptr();
+    launch(
+        kernels.flash_packed,
+        (1, 4),
+        256,
+        &stream,
+        args![q, k, v, q, position, rows, out, kv],
+    )
+    .unwrap();
+    stream.synchronize().unwrap();
+    let p = unsafe { partials.as_host_slice::<f32>() };
+    // Two rescalings by exp(-64) underflow to -0. A fully masked fourth
+    // accumulation would turn it into +0, which the merge would hide.
+    assert_eq!(p[2 * 258].to_bits(), (-0.0f32).to_bits());
+    assert_eq!(p[(10 * 6 * 4 + 2) * 258], 1.0);
+}
+
 const NVFP4_STAGE_BYTES: u32 = 128 * (128 + 16 + 128 + 16);
 /// Prefill chunks above the small-batch kernels' range on GB10. Keep
 /// packed gate/up output and downstream projection dispatch in sync.
@@ -1306,14 +1352,15 @@ impl Qwen35Kernels {
             let position = position + short;
             let out = out + u64::from(short) * 24 * 256 * 2;
             let q_gate = q_gate + u64::from(short) * 24 * 512 * 2;
-            let tiles = ((u64::from(position) * 6 % 64 + u64::from(rows) * 6).div_ceil(64)) as u32;
             let visible = position + rows;
-            // Pad to the end of the last absolute 64-query tile, then to the
-            // 32-key MMA stripe. Reuse the other three KV heads' partials.
-            let padded = (u64::from(visible) + 10).next_multiple_of(32);
+            // Packed blocks stop at the stripe containing the last live key.
+            // Reuse the other three KV heads' partials for the padded planes.
+            let padded = u64::from(visible).next_multiple_of(32);
             let plane = padded * 256 * 2;
             let available = Self::attention_scratch_bytes(rows) as u64;
             if rows >= 64 && 16 + 2 * plane <= 3 * (available / 4) {
+                let tiles =
+                    (u64::from(position) * 6 % 128 + u64::from(rows) * 6).div_ceil(128) as u32;
                 let pk = (scratch + available / 4).next_multiple_of(16);
                 let pv = pk + plane;
                 for kv in 0..4u32 {
@@ -1327,7 +1374,7 @@ impl Qwen35Kernels {
                     launch(
                         self.flash_packed,
                         (tiles, 4),
-                        128,
+                        256,
                         stream,
                         args![out, pk, pv, k_scale, position, rows, scratch, kv],
                     )?;
@@ -1351,6 +1398,8 @@ impl Qwen35Kernels {
                     (self.flash_verify, tiles, 128)
                 }
             } else {
+                let tiles =
+                    (u64::from(position) * 6 % 64 + u64::from(rows) * 6).div_ceil(64) as u32;
                 (self.flash, tiles, 128)
             };
             launch(

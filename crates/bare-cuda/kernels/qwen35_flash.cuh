@@ -1,4 +1,4 @@
-// Long causal attention. Four warps share the same K/V tile; each warp
+// Long causal attention. Eight packed or four unpacked warps share K/V; each warp
 // computes sixteen queries. Rows are packed in absolute (token, GQA head)
 // order, so a query occupies the same MMA row in prefill and serial decode.
 namespace {
@@ -59,24 +59,30 @@ __device__ __forceinline__ uint2 flash_load(const uint4* p) {
     return b;
 }
 
-// Each 32-token stripe is already in MMA lane order. Four warps copy
-// eight 16-byte vectors per thread and reuse the whole stripe.
+// The packer puts a full 32-token stripe in contiguous MMA lane order.
+// Alternate K (even phase) and V (odd phase) on one transaction barrier.
 __device__ __forceinline__ void flash_stage(uint4 (&tile)[32][32], const uint2* packed,
-                                           size_t start) {
-    const auto* src = reinterpret_cast<const uint4*>(packed) + start * 32;
-#pragma unroll
-    for (int i = 0; i < 32; i += 4) {
-        int row = i + threadIdx.x / 32, lane = threadIdx.x % 32;
-        uint32_t addr = __cvta_generic_to_shared(&tile[row][lane]);
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-                     :: "r"(addr), "l"(src + i * 32 + threadIdx.x) : "memory");
+                                           size_t start, uint32_t bar) {
+    if (threadIdx.x == 0) {
+        uint32_t addr = __cvta_generic_to_shared(tile);
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %3;"
+                     "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%1], [%2], %3, [%0];"
+                     :: "r"(bar), "r"(addr), "l"(packed + start * 64), "n"(sizeof(tile)) : "memory");
     }
-    asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-__device__ __forceinline__ void flash_wait_stage() {
-    asm volatile("cp.async.wait_group 0;" ::: "memory");
-    __syncthreads();
+__device__ __forceinline__ void flash_wait_stage(uint32_t bar, unsigned parity) {
+    // Finish reading the other tile before allowing an async overwrite.
+    // Every warp waits for this copy, but only the issuer must wait for
+    // all readers before starting the next copy (and advancing the phase).
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    asm volatile("{ .reg .pred done; wait_stage: "
+                 "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1; "
+                 "@!done bra wait_stage; }" :: "r"(bar), "r"(parity) : "memory");
+    if (threadIdx.x < 32)
+        asm volatile("barrier.sync 1, 256;" ::: "memory");
+    else
+        asm volatile("barrier.arrive 1, 256;" ::: "memory");
 }
 }  // namespace
 
@@ -124,7 +130,7 @@ __device__ __forceinline__ void flash_body(
     const unsigned split = tail ? 3 : blockIdx.y % 4;
     const size_t query_pos = grouped ? 0 : position;
     const size_t first = query_pos * 6;
-    constexpr int block_threads = ValueWarps == 8 ? 256 : 128;
+    constexpr int block_threads = Packed || ValueWarps == 8 ? 256 : 128;
     constexpr int query_tile = (block_threads / 32 / ValueWarps) * 16;
     const size_t tile = node ? first : first / query_tile * query_tile + size_t(blockIdx.x) * query_tile;
     const size_t base = (grouped ? size_t(position) * 6 : tile) / 64 * 64;
@@ -143,13 +149,16 @@ __device__ __forceinline__ void flash_body(
             q[d][r] = src[d * 8]; q[d][r + 2] = src[d * 8 + 4];
         }
     }
-    // 256 tokens contain an integral number of 64-query tiles. Therefore
+    // 256 tokens contain an integral number of 64- and 128-query tiles. Therefore
     // the four partition spans coincide for every query in this CTA.
     const size_t span = (base / 6 / 256 + 1) * 64;
     // Only the last split can touch the tree. Stop before the first
     // mixed stripe so its softmax and MMA reductions stay in causal order.
     const size_t whole = size_t(prefix) / 32 * 32;
-    const size_t end = min((split + 1) * span, grouped ? whole : (base + 63) / 6 + 1);
+    // Don't read past the packed planes when only part of the last tile is live.
+    const size_t bound = Packed ? min((tile + query_tile - 1) / 6 + 1, size_t(position) + rows)
+                                : (base + 63) / 6 + 1;
+    const size_t end = min((split + 1) * span, grouped ? whole : bound);
     const float scale = float(*k_scale) * (1.f / 16.f);
     const float scale_log2 = scale * 1.4426950408889634f;
     float maxima[2] = {-INFINITY, -INFINITY}, denom[2] = {}, output[channels][4] = {};
@@ -168,16 +177,21 @@ __device__ __forceinline__ void flash_body(
             output[i][1] = p[offset + 1];
         }
     }
+    __shared__ uint64_t ready;
+    uint32_t bar = __cvta_generic_to_shared(&ready);
     if constexpr (Packed) {
         static_assert(ValueWarps == 1 && Mode == FlashMode::Causal);
-        if (split * span < end) flash_stage(sk, keys, split * span);
+        if (t == 0)
+            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1; fence.proxy.async.shared::cta;"
+                         :: "r"(bar) : "memory");
+        __syncthreads();
+        if (split * span < end) flash_stage(sk, keys, split * span, bar);
     }
     for (size_t start = tail ? whole : split * span; start < end; start += 32) {
-        // Wait for K and for all warps to finish using the previous V.
-        // Overlap this stripe's V copy with the score MMAs.
+        // Overlap this stripe's V copy with the score MMAs and softmax.
         if constexpr (Packed) {
-            flash_wait_stage();
-            flash_stage(sv, values, start);
+            flash_wait_stage(bar, 0);
+            flash_stage(sv, values, start, bar);
         }
 #pragma unroll
         for (int i = t; !Packed && i < 32 * 32; i += block_threads) {
@@ -224,11 +238,6 @@ __device__ __forceinline__ void flash_body(
             }
         }
         }
-        if constexpr (Packed) {
-            // V is ready and K is free. Fetch the next K during softmax and PV.
-            flash_wait_stage();
-            if (start + 32 < end) flash_stage(sk, keys, start + 32);
-        }
         uint32_t probabilities[4][2];
         float old[2];
 #pragma unroll
@@ -238,7 +247,12 @@ __device__ __forceinline__ void flash_body(
             for (int n = 0; n < 4; ++n) {
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
-                    if (start + n * 8 + sub * 2 + j >= visible[r])
+                    const int col = n * 8 + sub * 2 + j;
+                    // Only the stripes intersecting the query tile can need
+                    // masking. For those, the signed distance fits in an int
+                    // and may be negative for the first half of a packed tile.
+                    if (Packed ? (start + 32 > tile / 6 && col >= int(int64_t(visible[r]) - int64_t(start)))
+                               : start + col >= visible[r])
                         scores[n][r * 2 + j] = -INFINITY;
                     m = fmaxf(m, scores[n][r * 2 + j]);
                 }
@@ -259,6 +273,15 @@ __device__ __forceinline__ void flash_body(
             sum += __shfl_xor_sync(0xffffffff, sum, 2);
             sum += __shfl_xor_sync(0xffffffff, sum, 1);
             denom[r] = fmaf(denom[r], old[r], sum);
+        }
+        if constexpr (Packed) {
+            // V is ready and K is free. Fetch the next K during PV.
+            flash_wait_stage(bar, 1);
+            if (start + 32 < end) flash_stage(sk, keys, start + 32, bar);
+            // A stripe spans 192 queries, aligned to 16-query warps. Only
+            // the last stripe can be wholly masked for a warp. Leave after
+            // its final barrier so adding zero cannot turn -0 into +0.
+            if (start >= visible[0]) break;
         }
 #pragma unroll
         for (int i = 0; i < channels; ++i) {

@@ -2633,14 +2633,17 @@ fn qwen35_packed_attention_matches_unpacked_appends() {
         eps: 1e-6,
         rope_theta: 10_000_000.,
     };
-    // Repeat the fixture's four projected rows. Both starts leave partial
-    // query tiles, cross a split-width boundary and end in a partial stripe.
+    // Repeat the fixture's four projected rows. The long batches cross a
+    // split-width boundary and end in a partial stripe. At 4576 + 64, the
+    // last 128-query tile crosses the end of the packed planes, with only
+    // 4 KiB of scratch left after V (less than one 16 KiB stripe).
     let qg = upload(4 * 4 * Q, ROWS / 4);
     let k = upload(4 * 2 * KV, ROWS / 4);
     let v = upload(4 * 2 * KV, ROWS / 4);
-    let scratch = DeviceBuffer::alloc(Qwen35Kernels::attention_scratch_bytes(ROWS as u32)).unwrap();
-    for base in [257, 16_387] {
-        let capacity = base + ROWS;
+    for (base, rows) in [(257, ROWS), (4576, 64), (16_387, ROWS)] {
+        let scratch =
+            DeviceBuffer::alloc(Qwen35Kernels::attention_scratch_bytes(rows as u32)).unwrap();
+        let capacity = base + rows;
         let planes = [0, 1].map(|plane| {
             let mut buf = DeviceBuffer::alloc_managed(capacity * KV).unwrap();
             let host = unsafe { buf.as_host_slice_mut::<u8>() };
@@ -2658,8 +2661,8 @@ fn qwen35_packed_attention_matches_unpacked_appends() {
             capacity: capacity as u32,
         };
         let append = |batch: usize| {
-            let out = DeviceBuffer::alloc_managed(ROWS * 2 * Q).unwrap();
-            for row in (0..ROWS).step_by(batch) {
+            let out = DeviceBuffer::alloc_managed(rows * 2 * Q).unwrap();
+            for row in (0..rows).step_by(batch) {
                 unsafe {
                     kernels.full_attention(
                         &stream,
@@ -2669,7 +2672,7 @@ fn qwen35_packed_attention_matches_unpacked_appends() {
                         norm,
                         cache,
                         (base + row) as u32,
-                        batch.min(ROWS - row) as u32,
+                        batch.min(rows - row) as u32,
                         scratch.as_device_ptr(),
                         out.as_device_ptr() + (row * 2 * Q) as u64,
                     )
@@ -2681,7 +2684,7 @@ fn qwen35_packed_attention_matches_unpacked_appends() {
         };
         // 52-row appends use the unpacked kernel with the same absolute positions.
         let reference = append(52);
-        let packed = append(ROWS);
+        let packed = append(rows);
         if let Some(i) = packed.iter().zip(reference).position(|(a, b)| *a != b) {
             panic!(
                 "packed attention differs at token {}, channel {}",

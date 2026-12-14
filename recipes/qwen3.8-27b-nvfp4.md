@@ -300,21 +300,23 @@ record the measured binaries and raw result locations.
 ## Uncached prefill vs SGLang on GB10
 
 Both engines ran **`unsloth/Qwen3.8-27B-NVFP4`** on the same DGX Spark.
-At 128K, BARE with staged attention returned the first token in **81.16 s**
+At 128K, BARE `36325aa` returned the first token in **79.91 s**
 versus **172.16 s** for SGLang `0.5.24.dev1+gcd1dc28`, a difference of
-**90.99 s**. Times are medians with ranges at 16K and 32K; **128K is one
-run per engine**. The last column compares effective prefill throughput.
+**92.25 s**. Times are medians with ranges at 16K and 32K; **128K is one
+run per engine in this table**. The last column compares effective
+prefill throughput.
 
 | Prompt tokens | BARE TTFT, s | SGLang TTFT, s | BARE tok/s | SGLang tok/s | BARE / SGLang |
 |---:|---:|---:|---:|---:|---:|
-| 16,384 | 5.906 (5.902–5.912) | 13.276 (13.243–13.311) | 2,774 | 1,234 | 2.25× |
-| 32,768 | 12.975 (12.964–13.007) | 28.814 (28.743–28.945) | 2,526 | 1,137 | 2.22× |
-| 131,072 | 81.163 | 172.156 | 1,615 | 761 | 2.12× |
+| 16,384 | 5.881 (5.870–5.895) | 13.276 (13.243–13.311) | 2,786 | 1,234 | 2.26× |
+| 32,768 | 12.896 (12.890–12.906) | 28.814 (28.743–28.945) | 2,541 | 1,137 | 2.23× |
+| 131,072 | 79.908 | 172.156 | 1,640 | 761 | 2.15× |
 
 Both used the same weights (revision `f0b7c9e722f5565102fff8481c99e4d86ae099c7`),
 FP8 E4M3 KV, a 131,360-token context, batch size one and no drafter. Each
-loaded once and ran alone. After an 8,192-token warmup, each ran three
-16K/32K pairs and one 128K request. The prompts repeat the 31 IDs from the
+loaded once per sweep and ran alone on the GPU. After an 8,192-token
+warmup, each ran three 16K/32K pairs and one 128K request. The prompts
+repeat the 31 IDs from the
 [drafter sweep](../crates/bare-model/examples/qwen35_drafter_sweep.rs)
 (`PROSE` then `RUST`), truncated to length.
 
@@ -338,7 +340,7 @@ prediction. See the [individual measurements](qwen3.8-prefill-sglang.csv).
 We repeated the original BARE `66c1646` workload with staged attention,
 using the same SGLang measurements for comparison. In the
 [raw CSV](qwen3.8-prefill-sglang.csv), `BARE` is the original baseline and
-`BARE-staged` is the version in the table above. At 128K the kernel change
+`BARE-staged` is `252cabd`. At 128K the kernel change
 saved **38.35 s** relative to the BARE baseline.
 
 | Prompt tokens | Baseline TTFT, s | Staged TTFT, s | TTFT reduction | Throughput gain |
@@ -356,30 +358,80 @@ tokens and 18.70 s for the last 16K. All other kernels combined took 5.14 s
 and 5.48 s respectively. For the first 16K, FP8 projections and the
 NVFP4 gate/up and down projections together accounted for 59% of kernel time.
 
-The [staged kernel](../crates/bare-cuda/kernels/qwen35_flash.cuh) copies
-each 32-token stripe into shared memory once per block. Four warps each
-compute 16 queries, overlapping the value copy with attention scores and
-the next key copy with softmax and value accumulation. This removes the
-duplicate score calculation in the old long-context kernel. The FP8 KV
-cache, causal mask, four softmax splits and reduction order stay the same.
+At `252cabd`, each block copied a 32-token stripe into shared memory
+once. Four warps each computed 16 queries, overlapping the value copy
+with attention scores and the next key copy with softmax and value
+accumulation. This removed duplicate score calculation in the old
+long-context kernel.
 
-After timing the 128K request, we continued greedy decoding in BARE to
+### Bulk K/V copies for 128 queries
+
+We measured BARE before (`a081b3c`) and after (`36325aa`) this change.
+In the first sweep, a CPU build overlapped some of the new binary's
+16K/32K requests. We repeated the comparison in reverse order with the
+same binaries and no concurrent build. The SGLang comparison above uses
+that repeat and the original matched SGLang trials. In the
+[CSV](qwen3.8-prefill-sglang.csv), `BARE-a081b3c` and `BARE-stripe`
+requests 1–7 are the first sweep and 8–14 are the repeat.
+
+| Prompt tokens | First: before, s | First: after, s | Repeat: before, s | Repeat: after, s | Repeat TTFT change |
+|---:|---:|---:|---:|---:|---:|
+| 16,384 | 5.881 | 6.056 | 5.905 | 5.881 | -0.40% |
+| 32,768 | 12.939 | 13.118 | 12.980 | 12.896 | -0.65% |
+| 131,072 | 81.216 | 79.305 | 83.108 | 79.908 | -3.85% |
+
+At 128K, TTFT fell by 1.91 s (2.35%) in the first sweep and 3.20 s
+(3.85%) in the repeat. With one 128K trial per build per sweep, the
+size of the gain is uncertain. At 16K and 32K the direction changed
+between sweeps.
+
+The [packed kernel](../crates/bare-cuda/kernels/qwen35_flash.cuh) at
+`36325aa` shares the same stripe across eight warps. One thread issues
+alternating 16 KiB key and value copies. Each warp starts computing as
+soon as its data arrives. Only the issuing warp waits for all readers
+before reusing a buffer. The last block stops at the stripe containing
+the last live key. When a tile crosses a stripe boundary, warps with
+no visible keys in the last stripe finish synchronization and skip
+that value accumulation. This preserves even the sign of underflowed
+zeros. The FP8 KV cache, causal mask, four softmax splits and reduction
+order stay the same.
+
+We timed the packed kernel alone for one KV head using CUDA events,
+alternating the two builds for 17 samples each per position. The sum
+of the five medians fell **5.93%**. Each sample averages 30 launches
+at the first two positions, three at 24,576 and two at the last two.
+The raw FP32 partials matched byte for byte at these positions and on
+14 additional edge cases, including unaligned appends and empty splits.
+Output guards were intact.
+
+| Prefix tokens | Appended tokens | `a081b3c`, ms | `36325aa`, ms |
+|---:|---:|---:|---:|
+| 4,096 | 512 | 0.245 | 0.242 |
+| 15,360 | 512 | 0.656 | 0.626 |
+| 24,576 | 2,048 | 3.996 | 3.864 |
+| 65,536 | 2,048 | 9.948 | 9.398 |
+| 129,024 | 2,048 | 19.227 | 17.922 |
+
+After timing each 128K request, we continued greedy decoding in BARE to
 256 tokens total. All 256 IDs matched the original BARE target-only
 drafter sweep (SHA-256 of the little-endian `u32` IDs:
 `2b440dc8483ee64bb909abed843f5ea081b15d0f83597d104d30a365727c9f7c`).
-To check packed against unpacked attention on unaligned prefixes without
-the model weights, run:
+To check unaligned appends against unpacked attention and exercise
+signed-zero underflow in the raw split output without model weights, run:
 
 ```bash
 flock /tmp/bare-gpu.lock cargo test --locked -p bare-cuda --test kbench \
   qwen35_packed_attention_matches_unpacked_appends -- --ignored --exact
+flock /tmp/bare-gpu.lock cargo test --locked -p bare-cuda --lib \
+  packed_attention_preserves_underflow_across_stripe_boundary -- --ignored
 ```
 
 <details>
 <summary>Reproduce the offline timings</summary>
 
-For BARE, use `66c1646` for the baseline or `252cabd` for staged
-attention. Set `BARE_QWEN35_MODEL` as above. Save this as
+For BARE, use `a081b3c` before bulk copies or `36325aa` after them.
+For the earlier comparison use `66c1646` and `252cabd`.
+Set `BARE_QWEN35_MODEL` as above. Save this as
 `crates/bare-model/examples/qwen35_prefill.rs` and run
 `flock /tmp/bare-gpu.lock cargo run --locked --release -p bare-model --example qwen35_prefill`.
 Both snippets print prompt length, seconds, tokens/s and first token ID.
@@ -525,8 +577,34 @@ use full 2,048-row chunks. TTFT was 5.920, 12.975 and 81.480 s respectively,
 within 0.4% of `252cabd` at all three lengths. All 256 greedy IDs after the
 single 128K request matched the digest above.
 
+<details>
+<summary>Short-prompt controls before and after bulk K/V copies</summary>
+
+We repeated the 33 BARE requests at `a081b3c` and `36325aa`, using
+the same SGLang trials. All 264 greedy IDs matched the BARE hashes,
+and all 33 first IDs matched SGLang. Median TTFT stayed within 2% of
+`a081b3c` at every length. BARE had lower medians than SGLang at nine
+of 11 lengths. SGLang led by 4.8 ms at 257 tokens and 0.27 ms at 511.
+
+| Tokens | `a081b3c`, s | `36325aa`, s | SGLang, s | vs SGLang |
+|---:|---:|---:|---:|---:|
+| 128 | 0.110456 | 0.110498 | 0.117483 | 1.06× |
+| 257 | 0.147948 | 0.150834 | 0.146022 | 0.97× |
+| 511 | 0.195047 | 0.197392 | 0.197124 | 1.00× |
+| 512 | 0.192482 | 0.193145 | 0.197882 | 1.02× |
+| 1,000 | 0.345936 | 0.344727 | 0.380068 | 1.10× |
+| 1,024 | 0.344846 | 0.347472 | 0.384094 | 1.11× |
+| 1,537 | 0.538514 | 0.536106 | 0.584394 | 1.09× |
+| 2,047 | 0.689047 | 0.690173 | 0.814350 | 1.18× |
+| 2,048 | 0.684353 | 0.684026 | 0.816108 | 1.19× |
+| 3,072 | 1.012369 | 1.017320 | 1.343336 | 1.32× |
+| 4,095 | 1.378951 | 1.371176 | 2.038411 | 1.49× |
+
+</details>
+
 To reproduce the short sweep with the offline snippets above, use
-`252cabd`, `306041b` (projections only) and `5d49be8` for BARE.
+`252cabd`, `306041b` (projections only) and `5d49be8` for the first
+table, or `a081b3c` and `36325aa` for the bulk-copy controls.
 In both engines, run `8192` once as warmup, then repeat the table
 lengths in order three times. In Rust, replace `if n == 131072`
 with `if n != 8192`, change the decode limit
