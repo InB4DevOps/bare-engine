@@ -850,10 +850,53 @@ fn load_schema(spec: &str) -> Result<Schema, String> {
     Schema::compile(&value)
 }
 
+/// Holds back decoded tokens while their bytes end part-way through a UTF-8
+/// character. A speculative step can end in the middle of a multi-byte
+/// character (such as `√` or an emoji); decoding that step on its own turned
+/// each half into U+FFFD. The held tokens are decoded together with the next
+/// step's, so the character streams whole.
+#[derive(Default)]
+struct Utf8Hold {
+    ids: Vec<u32>,
+    held_steps: usize,
+}
+
+impl Utf8Hold {
+    /// A UTF-8 character is at most 4 bytes, so at most 3 more steps can
+    /// complete it; past that the replacement character is real and is sent.
+    const MAX_HELD_STEPS: usize = 3;
+
+    fn push(&mut self, text: &Qwen4Text, ids: &[u32]) -> Option<String> {
+        self.ids.extend_from_slice(ids);
+        let Ok(decoded) = text.decode(&self.ids) else {
+            self.ids.clear();
+            self.held_steps = 0;
+            return None;
+        };
+        if decoded.ends_with('\u{fffd}') && self.held_steps < Self::MAX_HELD_STEPS {
+            self.held_steps += 1;
+            return None;
+        }
+        self.ids.clear();
+        self.held_steps = 0;
+        Some(decoded)
+    }
+
+    /// Decodes whatever is still held, at the end of a generation.
+    fn flush(&mut self, text: &Qwen4Text) -> Option<String> {
+        if self.ids.is_empty() {
+            return None;
+        }
+        self.held_steps = 0;
+        text.decode(&std::mem::take(&mut self.ids)).ok()
+    }
+}
+
 fn emit_ids(
     text: &Qwen4Text,
     eos_ids: &[u32],
     parser: &mut Qwen4StreamParser<'_>,
+    hold: &mut Utf8Hold,
     on_event: &mut dyn FnMut(Qwen4StreamEvent),
     first: &mut Option<Instant>,
     ids: &[u32],
@@ -866,9 +909,22 @@ fn emit_ids(
     if visible.is_empty() {
         return;
     }
-    if let Ok(delta) = text.decode(&visible) {
+    if let Some(delta) = hold.push(text, &visible) {
         for event in parser.push(&delta) {
             first.get_or_insert_with(Instant::now);
+            on_event(event);
+        }
+    }
+}
+
+fn flush_hold(
+    hold: &mut Utf8Hold,
+    text: &Qwen4Text,
+    parser: &mut Qwen4StreamParser<'_>,
+    on_event: &mut dyn FnMut(Qwen4StreamEvent),
+) {
+    if let Some(rest) = hold.flush(text) {
+        for event in parser.push(&rest) {
             on_event(event);
         }
     }
@@ -892,6 +948,7 @@ fn generate_with_text(
     let mut first: Option<Instant> = None;
     let mut lookup = SuffixLookup::new(prompt);
     let spec_opts = SpecOptions { max_new_tokens: max_new, draft_steps: opts.draft_steps };
+    let mut hold = Utf8Hold::default();
 
     if let Some(draft) = drafter.as_mut() {
         if let Some((schema, vocab)) = schema {
@@ -919,7 +976,7 @@ fn generate_with_text(
         let eos_ids = engine.eos_token_ids().to_vec();
         let mut on_toks = |ids: &[u32]| {
             output.extend_from_slice(ids);
-            emit_ids(text, &eos_ids, parser, on_event, &mut first, ids);
+            emit_ids(text, &eos_ids, parser, &mut hold, on_event, &mut first, ids);
             true
         };
         let out = if sampling.is_greedy() {
@@ -927,6 +984,7 @@ fn generate_with_text(
         } else {
             generate_dflash2_sampled_stream(engine, draft, prompt, spec_opts, sampling, &mut on_toks)?
         };
+        flush_hold(&mut hold, text, parser, on_event);
         let (accept, mean_k) = spec_stats(&out);
         return Ok(GenerationResult {
             gen: out.generation, accept, mean_k,
@@ -981,10 +1039,11 @@ fn generate_with_text(
         engine, prompt, max_new, sampling,
         &mut |ids| {
             output.extend_from_slice(ids);
-            emit_ids(text, &eos_ids, parser, on_event, &mut first, ids);
+            emit_ids(text, &eos_ids, parser, &mut hold, on_event, &mut first, ids);
             !ids.iter().any(|id| eos_ids.contains(id))
         },
     )?;
+    flush_hold(&mut hold, text, parser, on_event);
     Ok(GenerationResult {
         gen, accept: None, mean_k: None,
         ttft_ms: first.map(|t| t.duration_since(t_start).as_secs_f64() * 1000.0),
@@ -1357,6 +1416,7 @@ impl Qwen4ServeBackend {
         };
         let tools: Vec<Value> = params.tools.clone().unwrap_or_default();
         let mut parser = Qwen4StreamParser::new(&tools, "qwen4-serve", effort != "off");
+        let mut hold = Utf8Hold::default();
         let mut reasoning = Qwen4ReasoningCounter::new(effort != "off");
         let schema = match &params.response_format {
             ResponseFormat::Text => None,
@@ -1392,6 +1452,7 @@ impl Qwen4ServeBackend {
                         &eos_ids,
                         &self.text,
                         &mut parser,
+                        &mut hold,
                         &mut reasoning,
                         on_event,
                         &mut stats,
@@ -1496,7 +1557,7 @@ impl Qwen4ServeBackend {
                 let g = generate_stream(engine, &prompt[reuse..], max_new, &sampling, &mut |ids| {
                     out_ids.extend_from_slice(ids);
                     collect_events(
-                        ids, &eos_ids, &self.text, &mut parser, &mut reasoning, on_event, &mut stats,
+                        ids, &eos_ids, &self.text, &mut parser, &mut hold, &mut reasoning, on_event, &mut stats,
                         &t_request, &mut first,
                     ) && !ids.iter().any(|id| eos_ids.contains(id))
                 })?;
@@ -1507,7 +1568,8 @@ impl Qwen4ServeBackend {
             }
         };
         if stats.finish_reason != "cancelled" {
-            for ev in parser.finish() {
+            let rest = hold.flush(&self.text).map(|rest| parser.push(&rest)).unwrap_or_default();
+            for ev in rest.into_iter().chain(parser.finish()) {
                 if matches!(ev, Qwen4StreamEvent::ToolCall { .. }) {
                     stats.finish_reason = "tool_calls".into();
                 }
@@ -1666,6 +1728,7 @@ fn collect_events(
     eos_ids: &[u32],
     text: &Qwen4Text,
     parser: &mut Qwen4StreamParser<'_>,
+    hold: &mut Utf8Hold,
     reasoning: &mut Qwen4ReasoningCounter,
     on_event: &mut dyn FnMut(StreamEvent) -> bool,
     stats: &mut GenerateStats,
@@ -1696,7 +1759,7 @@ fn collect_events(
     if visible.is_empty() {
         return true;
     }
-    if let Ok(delta) = text.decode(&visible) {
+    if let Some(delta) = hold.push(text, &visible) {
         for ev in parser.push(&delta) {
             if !emit_server_event(ev, on_event, stats, t_request) {
                 return false;
@@ -2273,6 +2336,7 @@ mod tests {
             &text,
             &eos_ids,
             &mut parser,
+            &mut Utf8Hold::default(),
             &mut |ev| {
                 if let Qwen4StreamEvent::Content(s) = ev {
                     rendered.push_str(&s);
@@ -2288,6 +2352,45 @@ mod tests {
         }
         assert!(!rendered.contains("<|im_end|>"), "leaked EOS: {rendered:?}");
         assert!(!rendered.contains("t248046"), "leaked byte-fallback EOS: {rendered:?}");
+    }
+
+    #[test]
+    fn multibyte_characters_stream_whole_one_token_at_a_time() {
+        let dir = Path::new("/home/decapostos/Qwen4-35B-A3B");
+        let text = if dir.join("tiktoken.model").is_file() {
+            Qwen4Text::from_dir(dir, 248_320)
+        } else {
+            Qwen4Text::Byte { vocab: 248_320 }
+        };
+        let source = "up to √n and 6k±1, déjà vu 🙂 日本語";
+        let ids = text.encode(source).unwrap();
+        let mut parser = Qwen4StreamParser::new(&[], "test", false);
+        let mut hold = Utf8Hold::default();
+        let mut rendered = String::new();
+        let mut first = None;
+        let mut push = |ev| {
+            if let Qwen4StreamEvent::Content(s) = ev {
+                rendered.push_str(&s);
+            }
+        };
+        for id in &ids {
+            emit_ids(&text, &[], &mut parser, &mut hold, &mut push, &mut first, &[*id]);
+        }
+        flush_hold(&mut hold, &text, &mut parser, &mut push);
+        for ev in parser.finish() {
+            push(ev);
+        }
+        assert!(!rendered.contains('\u{fffd}'), "split character: {rendered:?}");
+        assert_eq!(rendered, text.decode(&ids).unwrap());
+    }
+
+    #[test]
+    fn utf8_hold_releases_a_real_replacement_character() {
+        let text = Qwen4Text::Byte { vocab: 248_320 };
+        let mut hold = Utf8Hold::default();
+        // Byte fallback never ends in U+FFFD, so nothing is held.
+        assert_eq!(hold.push(&text, &[1, 2]).as_deref(), Some("t1 t2 "));
+        assert!(hold.flush(&text).is_none());
     }
 
     fn test_cfg(names: &[&str], default: Option<&str>, merge: bool) -> LoraCliConfig {
