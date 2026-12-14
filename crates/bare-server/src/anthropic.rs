@@ -98,10 +98,31 @@ fn push_user(parts: &mut Vec<Value>, messages: &mut Vec<Value>) {
     }
 }
 
+/// System text, either a string or text blocks; used for the top-level
+/// `system` field and for `system` turns inside `messages`.
+fn system_content(system: &Value) -> Result<Value, String> {
+    if system.is_string() {
+        return Ok(system.clone());
+    }
+    let parts = array(system)?;
+    if parts.iter().any(|block| block["type"] != "text") {
+        return Err("system blocks must be text".into());
+    }
+    Ok(Value::Array(
+        parts.iter().map(content_block).collect::<Result<_, _>>()?,
+    ))
+}
+
 fn translate_message(msg: &Value, messages: &mut Vec<Value>) -> Result<(), String> {
     let role = field(msg, "role")?;
+    if role == "system" {
+        // Claude Code sends mid-conversation reminders as `system` turns.
+        let content = system_content(&msg["content"])?;
+        messages.push(json!({"role":"system","content":content}));
+        return Ok(());
+    }
     if !matches!(role, "user" | "assistant") {
-        return Err("messages role must be user or assistant".into());
+        return Err("messages role must be user, assistant or system".into());
     }
     if let Some(content) = msg["content"].as_str() {
         messages.push(json!({"role":role,"content":content}));
@@ -271,16 +292,7 @@ pub(crate) fn parse(body: &[u8], count_only: bool) -> Result<Parsed, String> {
 
     let mut messages = Vec::new();
     if let Some(system) = req.system {
-        let content = if system.is_string() {
-            system
-        } else {
-            let parts = array(&system)?;
-            if parts.iter().any(|block| block["type"] != "text") {
-                return Err("system blocks must be text".into());
-            }
-            Value::Array(parts.iter().map(content_block).collect::<Result<_, _>>()?)
-        };
-        messages.push(json!({"role":"system","content":content}));
+        messages.push(json!({"role":"system","content":system_content(&system)?}));
     }
     for msg in &req.messages {
         translate_message(msg, &mut messages)?;
@@ -859,6 +871,79 @@ mod tests {
         assert_eq!(params.stop, ["finished"]);
         assert_eq!(params.reasoning_effort, 0.0);
         assert!(params.tools.is_none());
+    }
+
+    #[test]
+    fn accepts_system_turns_inside_messages_like_claude_code() {
+        // Shape of a Claude Code 2.1.x request: top-level system blocks, a user
+        // turn, then a `system` turn, plus adaptive thinking and an effort.
+        let body = json!({
+            "model":"fixture","max_tokens":32000,"stream":true,
+            "system":[{"type":"text","text":"You are Claude Code.","cache_control":{"type":"ephemeral"}}],
+            "messages":[
+                {"role":"user","content":[
+                    {"type":"text","text":"<system-reminder>context</system-reminder>"},
+                    {"type":"text","text":"Reply with exactly: BARE OK","cache_control":{"type":"ephemeral"}}
+                ]},
+                {"role":"system","content":[{"type":"text","text":"Reminder for this turn."}]}
+            ],
+            "thinking":{"type":"adaptive","display":"omitted"},
+            "context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]},
+            "output_config":{"effort":"high"},
+            "metadata":{"user_id":"fixture"}
+        });
+        let parsed = parse(body.to_string().as_bytes(), false).unwrap();
+        let messages = &parsed.params.messages;
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[2]["role"], "system");
+        assert_eq!(messages[2]["content"][0]["text"], "Reminder for this turn.");
+        assert_eq!(
+            parsed.params.prompt,
+            "<system-reminder>context</system-reminder>Reply with exactly: BARE OK"
+        );
+        assert!(parsed.stream);
+
+        let plain = json!({"model":"fixture","max_tokens":8,
+            "messages":[{"role":"user","content":"hi"},{"role":"system","content":"Be brief."}]});
+        let messages = parse(plain.to_string().as_bytes(), false).unwrap().params.messages;
+        assert_eq!(messages[1], json!({"role":"system","content":"Be brief."}));
+
+        for bad in [
+            json!({"model":"fixture","max_tokens":8,"messages":[{"role":"user","content":"hi"},
+                {"role":"system","content":[{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]}]}),
+            json!({"model":"fixture","max_tokens":8,"messages":[{"role":"user","content":"hi"},{"role":"tool","content":"x"}]}),
+        ] {
+            assert!(parse(bad.to_string().as_bytes(), false).is_err());
+        }
+        let only_system = json!({"model":"fixture","max_tokens":8,
+            "messages":[{"role":"system","content":"Be brief."}]});
+        assert_eq!(
+            parse(only_system.to_string().as_bytes(), false).err().as_deref(),
+            Some("messages must include a user turn")
+        );
+    }
+
+    #[test]
+    fn claude_code_system_turn_streams_over_http() {
+        let body = json!({
+            "model":"fixture","max_tokens":32000,"stream":true,
+            "system":[{"type":"text","text":"You are Claude Code."}],
+            "messages":[
+                {"role":"user","content":[{"type":"text","text":"Reply with exactly: BARE OK"}]},
+                {"role":"system","content":"Reminder."}
+            ],
+            "thinking":{"type":"adaptive"},
+            "output_config":{"effort":"high"}
+        });
+        let (status, sse) = request("/v1/messages", "x-api-key: secret\r\n", &body);
+        assert_eq!(status, "HTTP/1.1 200 OK", "{sse}");
+        assert!(sse.contains("event: message_start"));
+        assert!(sse.contains("Reply with exactly: BARE OK"));
+        // The fixture echoes a trailing system turn, so it reached the backend.
+        assert!(sse.contains("Reminder."));
+        assert!(sse.contains("event: message_stop"));
     }
 
     #[test]
