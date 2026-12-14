@@ -131,7 +131,7 @@ impl Options {
                 arg if !arg.starts_with('-') && options.model_path.is_none() => {
                     options.model_path = Some(arg.into())
                 }
-                arg => return Err(format!("unexpected argument for bare chat: {arg}")),
+                arg => return Err(format!("unexpected argument for `bare chat`: {arg}")),
             }
             i += 1;
         }

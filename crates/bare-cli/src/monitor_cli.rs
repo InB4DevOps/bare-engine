@@ -18,10 +18,11 @@ use crate::parse_str_flag;
 
 const HELP: &str = "\
 USAGE
-    bare monitor [--url <http://host:port>]
+    bare monitor [--url <http://host:port>] [--api-key <key>] [--no-color]
 
 Attach to a running bare server. Defaults to http://127.0.0.1:8080
-and uses BARE_API_KEY when set. Use ↑/↓ to browse recent requests and
+and uses --api-key, else BARE_API_KEY when set. --no-color or NO_COLOR
+draws without colour. Use ↑/↓ to browse recent requests and
 Tab for extra columns in narrow terminals. Press t to switch between the
 dark and light theme (saved for next time). Press q, Esc, or Ctrl+C to detach.";
 const INTERVAL: Duration = Duration::from_secs(1);
@@ -31,26 +32,54 @@ const MARGIN: usize = 3;
 const NOTICE_FOR: Duration = Duration::from_secs(4);
 const GIB: f64 = (1_u64 << 30) as f64;
 
-pub(crate) fn run(args: &[String]) -> Result<(), String> {
-    let mut url = DEFAULT_URL.to_owned();
+#[derive(Debug, PartialEq)]
+struct Options {
+    url: String,
+    api_key: Option<String>,
+    color: bool,
+}
+
+/// `None` means --help was printed.
+fn parse_options(args: &[String]) -> Result<Option<Options>, String> {
+    let mut options = Options {
+        url: DEFAULT_URL.to_owned(),
+        api_key: None,
+        color: true,
+    };
     let mut i = 0;
     while let Some(flag) = args.get(i) {
         match flag.as_str() {
-            "--url" => url = parse_str_flag(args, &mut i, flag)?,
+            "--url" => options.url = parse_str_flag(args, &mut i, flag)?,
+            "--api-key" => options.api_key = Some(parse_str_flag(args, &mut i, flag)?),
+            "--no-color" => options.color = false,
             "-h" | "--help" => {
                 println!("{HELP}");
-                return Ok(());
+                return Ok(None);
             }
-            _ => return Err(format!("unexpected argument for bare monitor: {flag}")),
+            _ => return Err(format!("unexpected argument for `bare monitor`: {flag}")),
         }
         i += 1;
     }
+    options.api_key = options.api_key.or_else(|| env::var("BARE_API_KEY").ok());
+    options.color &= env::var_os("NO_COLOR").is_none();
+    Ok(Some(options))
+}
+
+pub(crate) fn run(args: &[String]) -> Result<(), String> {
+    let Some(Options {
+        url,
+        api_key,
+        color,
+    }) = parse_options(args)?
+    else {
+        return Ok(());
+    };
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("bare monitor requires an interactive terminal".into());
     }
 
     let timeout = Duration::from_secs(2);
-    let connection = HttpConnection::new(&url, env::var("BARE_API_KEY").ok(), timeout, timeout)?;
+    let connection = HttpConnection::new(&url, api_key, timeout, timeout)?;
     let (snapshots, received) = mpsc::sync_channel(1);
     let (_stop, stopped) = mpsc::channel::<()>();
     std::thread::Builder::new()
@@ -76,7 +105,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let _restore = RestoreTerminal;
     let mut terminal = ratatui::try_init().map_err(|error| error.to_string())?;
     let mut dashboard = Dashboard {
-        ink: Ink::new(theme::active(), env::var_os("NO_COLOR").is_none()),
+        ink: Ink::new(theme::active(), color),
         ..Dashboard::default()
     };
     let mut redraw = true;
@@ -828,6 +857,21 @@ pub(crate) fn duration(ms: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_accepts_api_key_and_no_color_like_chat_and_bench() {
+        let args = ["--url", "http://h:1", "--api-key", "k", "--no-color"].map(String::from);
+        assert_eq!(
+            parse_options(&args).unwrap(),
+            Some(Options {
+                url: "http://h:1".into(),
+                api_key: Some("k".into()),
+                color: false,
+            })
+        );
+        let error = parse_options(&["--bogus".to_owned()]).unwrap_err();
+        assert_eq!(error, "unexpected argument for `bare monitor`: --bogus");
+    }
     use bare_server::monitor::UnifiedMemory;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;

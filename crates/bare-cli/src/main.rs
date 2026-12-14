@@ -55,6 +55,59 @@ THEME:\n    --theme <dark|light>  Theme for chat, monitor, bench and serve (this
     )
 }
 
+const SERVE_HELP: &str = "\
+USAGE
+    bare serve <model_dir_or_hf_repo> [options]
+
+Model and speed
+    --spec  --drafter <dflash2|dspark|path>  --draft-steps <auto|1..=7>
+    --fp8-dense  --shortlist-len <N>  --no-shortlist  --exact-prefill
+    --max-seq-len <auto|N>  --batch-lanes <1..=8>  --prefix-slots <auto|N>
+
+LoRA adapters
+    --lora <[name=]path> (repeat for more)  --default-lora <name>
+    --lora-scale <f32>  --lora-merge
+
+Prefix cache
+    --ssd-cache-dir <path>  --ssd-cache-gb <float> (default 32.0)
+    --prefix-cache-ram-percent <0..=95> (default 95% of the RAM left after loading,
+    minus the OS reserve)
+
+Network and limits
+    --host <addr> (default: BARE_HOST, else 127.0.0.1)  --port <N> (default: 8080)
+    --api-key <key> (default: BARE_API_KEY)
+    --cors-origin <origin> (default: BARE_CORS_ORIGIN; unset sends no CORS headers)
+    --max-queue 32  --max-connections 256  --max-connections-per-ip 32
+    --first-byte-timeout-ms 5000  --body-grace-ms 10000  --body-min-bytes-per-sec 262144
+
+Display
+    --verbose  --no-color  --theme <dark|light>
+
+--verbose shows load diagnostics. --no-color or NO_COLOR prints plain timestamped steps.
+When listening, press m to toggle the monitor, q or Esc to return, or Ctrl+C to stop.
+The SSD flags override BARE_SSD_CACHE_DIR and BARE_SSD_CACHE_GB.
+To keep it running after you close the terminal, use bare service.";
+
+const DIAG_HELP: &str = "\
+USAGE
+    bare diag [--max-mem-gb <N>] [--os-reserve-gb <N>]
+
+Checks the GB10 CUDA driver, unified memory and the Anti-Zombie memory budget
+that models load into.
+
+    --max-mem-gb <N>     Simulate or cap total unified memory in GiB (e.g. 64)
+    --os-reserve-gb <N>  OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)";
+
+const CACHE_HELP: &str = "\
+USAGE
+    bare cache status [--dir <path>]   Validate and list the NVMe prefix-cache files
+    bare cache clear  [--dir <path>]   Delete every prefix-cache file
+    bare cache prune  [--dir <path>] [--keep-fingerprint <32-hex>]
+                                       Delete corrupt files and, with --keep-fingerprint,
+                                       every file from another model
+
+--dir defaults to BARE_SSD_CACHE_DIR. Only .bssd cache files are touched.";
+
 fn print_help() {
     println!("{}", top_level_help());
 }
@@ -529,10 +582,10 @@ fn run_diag(args: &[String]) -> Result<(), String> {
                 cfg.os_reserve_bytes = Some(gb.saturating_mul(GIB));
             }
             "-h" | "--help" => {
-                print_help();
+                println!("{DIAG_HELP}");
                 return Ok(());
             }
-            other => return Err(format!("unknown option for `bare diag`: {other}")),
+            other => return Err(format!("unexpected argument for `bare diag`: {other}")),
         }
         i += 1;
     }
@@ -3368,14 +3421,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 }
             }
             "-h" | "--help" => {
-                println!(
-                    "USAGE: bare serve <model_dir_or_hf_repo> [--verbose] [--no-color] [--host 127.0.0.1] [--port 8080] [--spec | --drafter <dflash2|dspark|path>] [--draft-steps auto|1..=7] [--fp8-dense] [--shortlist-len <N>] [--no-shortlist] [--batch-lanes 1..=8] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--cors-origin <origin>] [--max-queue 32] [--max-connections 256] [--max-connections-per-ip 32] [--first-byte-timeout-ms 5000] [--body-grace-ms 10000] [--body-min-bytes-per-sec 262144]"
-                );
-                println!("--verbose shows load diagnostics. --no-color or NO_COLOR prints plain timestamped steps.");
-                println!("When listening, press m to toggle the monitor, q or Esc to return, or Ctrl+C to stop serving.");
-                println!("--host defaults to BARE_HOST, else 127.0.0.1; --api-key to BARE_API_KEY; --cors-origin to BARE_CORS_ORIGIN (unset: no CORS headers).");
-                println!("SSD capacity defaults to 32.0 GiB. Flags override BARE_SSD_CACHE_DIR and BARE_SSD_CACHE_GB.");
-                println!("--prefix-cache-ram-percent <0..=95> sets the paged Qwen4 RAM cache ceiling (default: 95% of available RAM after loading, subject to the OS reserve).");
+                println!("{SERVE_HELP}");
                 return Ok(());
             }
             other if !other.starts_with('-') && model_dir.is_none() => {
@@ -3566,17 +3612,20 @@ const SSD_MAGIC: &[u8; 8] = b"BARESSD1";
 
 fn cache_command(args: &[String], out: &mut impl std::io::Write) -> Result<(), String> {
     use std::io::Read;
-    let usage =
-        "USAGE: bare cache <status|clear|prune> [--dir <path>] [--keep-fingerprint <32-hex>]";
     let action = match args.first().map(String::as_str) {
         Some("status") => "status",
         Some("clear") => "clear",
         Some("prune") => "prune",
         Some("--help" | "-h") => {
-            writeln!(out, "{usage}").map_err(|e| e.to_string())?;
+            writeln!(out, "{CACHE_HELP}").map_err(|e| e.to_string())?;
             return Ok(());
         }
-        _ => return Err(usage.into()),
+        Some(other) => {
+            return Err(format!(
+                "unknown cache action {other}; use status, clear or prune (see bare cache --help)"
+            ))
+        }
+        None => return Err("bare cache needs an action: status, clear or prune (see bare cache --help)".into()),
     };
     let mut dir: Option<PathBuf> = None;
     let mut keep: Option<String> = None;
@@ -3598,7 +3647,7 @@ fn cache_command(args: &[String], out: &mut impl std::io::Write) -> Result<(), S
                 keep = Some(ssd_cache::normalize_fingerprint_hex(value)?);
                 i += 1;
             }
-            other => return Err(format!("unknown option for `bare cache {action}`: {other}")),
+            other => return Err(format!("unexpected argument for `bare cache {action}`: {other}")),
         }
         i += 1;
     }
@@ -4221,6 +4270,37 @@ mod inkling_cli_tests {
         }
         assert_eq!(options.lora_flags.specs.len(), 2);
         assert!(run_serve(&["--batch-lanes".into(), "9".into()]).is_err());
+    }
+
+    #[test]
+    fn serve_help_lists_every_serve_flag_and_lines_stay_short() {
+        for flag in [
+            "--spec", "--drafter", "--draft-steps", "--fp8-dense", "--shortlist-len",
+            "--no-shortlist", "--exact-prefill", "--max-seq-len", "--batch-lanes",
+            "--prefix-slots", "--lora", "--default-lora", "--lora-scale", "--lora-merge",
+            "--ssd-cache-dir", "--ssd-cache-gb", "--prefix-cache-ram-percent", "--host",
+            "--port", "--api-key", "--cors-origin", "--max-queue", "--max-connections",
+            "--max-connections-per-ip", "--first-byte-timeout-ms", "--body-grace-ms",
+            "--body-min-bytes-per-sec", "--verbose", "--no-color", "--theme",
+        ] {
+            assert!(SERVE_HELP.contains(flag), "{flag}");
+        }
+        for help in [SERVE_HELP, DIAG_HELP, CACHE_HELP] {
+            assert!(help.lines().all(|line| line.chars().count() <= 90), "{help}");
+        }
+        assert!(run_serve(&["--help".to_owned()]).is_ok());
+        assert!(run_diag(&["--help".to_owned()]).is_ok());
+    }
+
+    #[test]
+    fn cache_without_an_action_explains_the_choices() {
+        let mut out = Vec::new();
+        let error = cache_command(&[], &mut out).unwrap_err();
+        assert!(error.contains("status, clear or prune"), "{error}");
+        let error = cache_command(&["wipe".to_owned()], &mut out).unwrap_err();
+        assert!(error.starts_with("unknown cache action wipe"), "{error}");
+        cache_command(&["--help".to_owned()], &mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("bare cache prune"));
     }
 
     #[test]
