@@ -4,13 +4,16 @@ use crate::theme::{
     self, clip, group, width, Ink, Row, ThemeName, ACCENT, ACCENT_BOLD, FG, MUTED, RULE, STRONG,
     WARN,
 };
-use crate::{qwen4_cli, DrafterChoice, EngineOptions, VERSION};
+use crate::{monitor_cli, qwen4_cli, DrafterChoice, EngineOptions, VERSION};
 use bare_model::startup::{self, Event, Step};
-use bare_server::{monitor::LiveMonitor, ServeConfig};
+use bare_server::monitor::{LiveMonitor, MonitorSnapshot, UnifiedMemory};
+use bare_server::ServeConfig;
+use crossterm::event::{self, Event as Input, KeyCode, KeyEventKind, KeyModifiers};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc, Arc,
 };
 use std::thread;
@@ -404,7 +407,7 @@ impl Screen {
         rows
     }
 
-    fn details(&self, end: usize, spin: &str) -> Vec<Row> {
+    fn details(&self, end: usize, spin: &str, interactive: bool) -> Vec<Row> {
         let kv = |key: &str, value: String| {
             Row::new().at(LEFT).text(key, MUTED).at(LEFT + 11).text(value, FG)
         };
@@ -546,7 +549,7 @@ impl Screen {
         let mut hints = Row::new().at(LEFT);
         for (cmd, label) in [
             ("bare chat", "talk"),
-            ("bare monitor", "watch"),
+            if interactive { ("m", "monitor") } else { ("bare monitor", "watch") },
             ("bare bench", "measure"),
             ("ctrl+c", "stop"),
         ] {
@@ -807,13 +810,127 @@ impl Drop for Display {
     }
 }
 
-struct Terminal(Ink);
+// Incremental rendering cannot repair lines scrolled by routine cache hits.
+// Only suppress notices that would actually go to the serving terminal.
+static DISPLAY_OWNS_STDERR: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn display_owns_stderr() -> bool {
+    DISPLAY_OWNS_STDERR.load(Ordering::Relaxed)
+}
+
+fn shared_terminal() -> bool {
+    if !io::stderr().is_terminal() {
+        return false;
+    }
+    #[cfg(unix)]
+    if let (Ok(out), Ok(err)) = (rustix::fs::fstat(io::stdout()), rustix::fs::fstat(io::stderr())) {
+        return out.st_rdev == err.st_rdev;
+    }
+    true
+}
+
+struct Terminal {
+    ink: Ink,
+    keyboard: bool,
+    signal: Arc<AtomicUsize>,
+    inactive: Arc<AtomicBool>,
+}
+
+impl Terminal {
+    fn start(ink: Ink) -> io::Result<Self> {
+        let terminal = Self {
+            ink,
+            keyboard: false,
+            signal: Arc::new(AtomicUsize::new(0)),
+            inactive: Arc::new(AtomicBool::new(false)),
+        };
+        // The server can outlive an output failure. Unregistering the last
+        // signal-hook callback alone would leave the signal ignored.
+        for sig in [SIGINT, SIGTERM, SIGHUP, SIGQUIT] {
+            signal_hook::flag::register_conditional_default(sig, terminal.inactive.clone())?;
+            signal_hook::flag::register_usize(sig, terminal.signal.clone(), sig as usize)?;
+        }
+        DISPLAY_OWNS_STDERR.store(shared_terminal(), Ordering::Relaxed);
+        Ok(terminal)
+    }
+
+    fn enable_keyboard(&mut self) {
+        if !io::stdin().is_terminal() || std::env::var("TERM").as_deref() == Ok("dumb") {
+            return;
+        }
+        // A background job must not take over the shell's terminal.
+        #[cfg(unix)]
+        if rustix::termios::tcgetpgrp(io::stdin())
+            .is_ok_and(|pg| pg != rustix::process::getpgrp())
+        {
+            return;
+        }
+        self.keyboard = crossterm::terminal::enable_raw_mode().is_ok();
+        #[cfg(unix)]
+        if self.keyboard && Self::nonblocking_reads().is_err() {
+            let _ = crossterm::terminal::disable_raw_mode();
+            self.keyboard = false;
+        }
+    }
+
+    #[cfg(unix)]
+    fn nonblocking_reads() -> io::Result<()> {
+        use rustix::termios::{tcgetattr, tcsetattr, OptionalActions, SpecialCodeIndex};
+
+        // Crossterm can read again without polling after a partial escape
+        // sequence. Return to the painter instead of blocking shutdown.
+        let mut mode = tcgetattr(io::stdin())?;
+        mode.special_codes[SpecialCodeIndex::VMIN] = 0;
+        mode.special_codes[SpecialCodeIndex::VTIME] = 0;
+        tcsetattr(io::stdin(), OptionalActions::Now, &mode)?;
+        Ok(())
+    }
+
+    fn input(&self) -> io::Result<Option<Input>> {
+        if !io::stdin().is_terminal() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        // Crossterm's tty reader skips even buffered events at zero timeout.
+        if event::poll(Duration::from_millis(1))? {
+            return event::read().map(Some);
+        }
+        Ok(None)
+    }
+}
+
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let mut out = io::stdout().lock();
-        let _ = write!(out, "{}\x1b[?25h\r\n", self.0.reset());
-        let _ = out.flush();
+        DISPLAY_OWNS_STDERR.store(false, Ordering::Relaxed);
+        if self.keyboard {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+        {
+            let mut out = io::stdout().lock();
+            let _ = write!(out, "{}\x1b[?25h\r\n", self.ink.reset());
+            let _ = out.flush();
+        }
+        self.inactive.store(true, Ordering::SeqCst);
+        let signal = self.signal.load(Ordering::SeqCst);
+        if signal != 0 {
+            let _ = signal_hook::low_level::emulate_default_handler(signal as i32);
+        }
     }
+}
+
+fn preview_sample(model: &str, seconds: u64) -> (MonitorSnapshot, u64) {
+    let snapshot = MonitorSnapshot {
+        instance_id: "preview".into(),
+        sample_ms: seconds * 1000,
+        model: model.into(),
+        output_tokens_total: 0,
+        prefill_tokens_total: None,
+        active_requests: 0,
+        queued_requests: 0,
+        memory: Some(UnifiedMemory { total_bytes: 130600000000, available_bytes: 69300000000 }),
+        gpu_power_mw: None,
+        recent_requests: Vec::new(),
+    };
+    (snapshot, 12)
 }
 
 fn paint(
@@ -823,21 +940,17 @@ fn paint(
     metrics: mpsc::Receiver<LiveMonitor>,
     start: Instant,
 ) {
-    use signal_hook::consts::SIGINT;
-    let interrupted = Arc::new(AtomicBool::new(false));
-    let Ok(id) = signal_hook::flag::register(SIGINT, interrupted.clone()) else {
-        return;
-    };
-    let terminal = Terminal(ink);
+    let Ok(mut terminal) = Terminal::start(ink) else { return };
+    let mut dashboard = monitor_cli::Dashboard::embedded(ink);
+    let mut monitoring = false;
     let mut source = None;
-    let mut previous = Vec::<String>::new();
-    let mut size = (0, 0);
+    let mut display = FrameBuffer::default();
     let mut reveal = Instant::now();
     let mut next_sample = Instant::now();
     let mut settled = false;
     let mut delay = Duration::ZERO;
     loop {
-        if interrupted.load(Ordering::Relaxed) {
+        if terminal.signal.load(Ordering::Relaxed) != 0 {
             break;
         }
         let received = rx.recv_timeout(delay);
@@ -852,16 +965,11 @@ fn paint(
                 }
             }
             Ok(Message::Preview) => {
-                screen.live = Live {
-                    served: 12,
-                    seconds: 192,
-                    memory: Some((61300000000, 130600000000)),
-                    ..Default::default()
-                };
+                screen.live.seconds = 191;
                 screen.finish_step(start.elapsed());
                 screen.ready = Some(start.elapsed());
                 reveal = Instant::now();
-                next_sample = reveal + Duration::from_secs(1);
+                terminal.enable_keyboard();
             }
             Ok(Message::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -873,31 +981,73 @@ fn paint(
                 screen.finish_step(start.elapsed());
                 screen.ready = Some(start.elapsed());
                 reveal = Instant::now();
+                terminal.enable_keyboard();
             }
         }
-        // Keep SIGINT responsive without rebuilding a settled screen every tick.
-        if screen.ready.is_some() && settled && screen.live.active == 0 && Instant::now() < next_sample {
+        let mut redraw = false;
+        // Drain bursts promptly, but bound work per frame under continuous input.
+        for _ in 0..256 {
+            if !terminal.keyboard {
+                break;
+            }
+            match terminal.input() {
+                Ok(Some(Input::Key(key))) if key.kind == KeyEventKind::Press => {
+                    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                        terminal.signal.store(SIGINT as usize, Ordering::Relaxed);
+                        return;
+                    }
+                    if key.code == KeyCode::Char('m')
+                        || (monitoring && matches!(key.code, KeyCode::Char('q') | KeyCode::Esc))
+                    {
+                        monitoring = !monitoring;
+                        redraw = true;
+                    } else if monitoring {
+                        redraw |= dashboard.handle_key(key.code);
+                    }
+                }
+                Ok(Some(Input::Resize(..))) => redraw = true,
+                Ok(None) => break,
+                Err(_) => {
+                    let _ = crossterm::terminal::disable_raw_mode();
+                    terminal.keyboard = false;
+                    monitoring = false;
+                    redraw = true;
+                }
+                _ => {}
+            }
+        }
+        // Always check input before skipping an idle frame.
+        if !redraw && (monitoring || (settled && screen.live.active == 0)) && Instant::now() < next_sample {
             continue;
         }
         if screen.ready.is_some() && Instant::now() >= next_sample {
-            if let Some(s) = &source {
-                let (snap, served) = s.sample(&screen.model);
-                screen.live = Live {
-                    active: snap.active_requests,
-                    queued: snap.queued_requests,
-                    served,
-                    seconds: snap.sample_ms / 1000,
-                    memory: snap
-                        .memory
-                        .map(|m| (m.total_bytes - m.available_bytes, m.total_bytes)),
-                };
-            } else {
-                screen.live.seconds += 1;
-            }
+            let (snap, served) = match &source {
+                Some(s) => s.sample(&screen.model),
+                None => preview_sample(&screen.model, screen.live.seconds + 1),
+            };
+            screen.live = Live {
+                active: snap.active_requests,
+                queued: snap.queued_requests,
+                served,
+                seconds: snap.sample_ms / 1000,
+                memory: snap.memory.as_ref().map(|m| (m.total_bytes - m.available_bytes, m.total_bytes)),
+            };
+            // Keep the graph history warm even while the summary is visible.
+            dashboard.update(Ok(snap));
             next_sample = Instant::now() + Duration::from_secs(1);
         }
         let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
         let (w, h) = (usize::from(w).max(1), usize::from(h).max(1));
+        let ink = dashboard.ink;
+        if monitoring {
+            dashboard.expire();
+            let rows = monitor_cli::screen(&dashboard, &screen.bind, w, h);
+            if display.draw(rows, ink, w, h).is_err() {
+                break;
+            }
+            delay = Duration::from_millis(80);
+            continue;
+        }
         let end = w.saturating_sub(LEFT);
         let now = start.elapsed();
         let spin = theme::SPINNER[(now.as_millis() / 80) as usize % theme::SPINNER.len()];
@@ -919,7 +1069,7 @@ fn paint(
         let mut body = if checklist {
             screen.loading(end, now, spin)
         } else {
-            screen.details(end, spin)
+            screen.details(end, spin, terminal.keyboard)
         };
         for note in &screen.diagnostics {
             let at = body.len().saturating_sub(usize::from(!checklist));
@@ -968,11 +1118,25 @@ fn paint(
             rows.truncate(keep);
             rows.extend(tail);
         }
+        if display.draw(rows, ink, w, h).is_err() {
+            break;
+        }
+    }
+}
+
+#[derive(Default)]
+struct FrameBuffer {
+    previous: Vec<String>,
+    size: (usize, usize),
+}
+
+impl FrameBuffer {
+    fn draw(&mut self, rows: Vec<Row>, ink: Ink, w: usize, h: usize) -> io::Result<()> {
         let mut frame = String::new();
-        if size != (w, h) {
+        if self.size != (w, h) {
             frame = format!("{}\x1b[?25l\x1b[H\x1b[2J", ink.base());
-            size = (w, h);
-            previous.clear();
+            self.size = (w, h);
+            self.previous.clear();
         }
         let lines: Vec<_> = rows
             .iter()
@@ -985,35 +1149,75 @@ fn paint(
             })
             .collect();
         for (i, line) in lines.iter().enumerate() {
-            if previous.get(i) != Some(line) {
+            if self.previous.get(i) != Some(line) {
                 frame.push_str(&format!("\x1b[{};1H{line}", i + 1));
             }
         }
-        if previous.len() > lines.len() {
+        if self.previous.len() > lines.len() {
             frame.push_str(&format!("\x1b[{};1H\x1b[J", lines.len() + 1));
         }
         let last_lines = lines.len();
-        previous = lines;
+        self.previous = lines;
         if !frame.is_empty() {
             let mut out = io::stdout().lock();
-            if write!(out, "{frame}\x1b[{last_lines};1H")
-                .and_then(|_| out.flush())
-                .is_err()
-            {
-                break;
-            }
+            write!(out, "{frame}\x1b[{last_lines};1H")?;
+            out.flush()?;
         }
-    }
-    drop(terminal);
-    signal_hook::low_level::unregister(id);
-    if interrupted.load(Ordering::Relaxed) {
-        let _ = signal_hook::low_level::emulate_default_handler(SIGINT);
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cache_diagnostics_respect_the_display_terminal() {
+        use rustix::pty::{ioctl_tiocgptpeer, openpt, unlockpt, OpenptFlags};
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        // Raw mode is process-wide. Exercise the real stderr in a child.
+        if std::env::var_os("BARE_TEST_CACHE_TTY").is_some() {
+            let pick = bare_model::PrefixPick {
+                reuse: 3840, restored_slot: None, evicted_slot: None,
+                ssd_restored: false, ssd_spilled: false,
+            };
+            let mut terminal = Terminal::start(Ink::plain()).unwrap();
+            terminal.enable_keyboard();
+            assert!(terminal.keyboard);
+            crate::log_prefix_cache(pick, 4218);
+            drop(terminal);
+            crate::log_prefix_cache(pick, 4218);
+            return;
+        }
+        for redirect in [false, true] {
+            let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+            let mut master = std::fs::File::from(openpt(flags).unwrap());
+            unlockpt(&master).unwrap();
+            let slave = ioctl_tiocgptpeer(&master, flags).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "serve_cli::tests::cache_diagnostics_respect_the_display_terminal", "--nocapture"])
+                .env("BARE_TEST_CACHE_TTY", "1")
+                .env("TERM", "xterm-256color")
+                .stdin(slave.try_clone().unwrap())
+                .stderr(if redirect { Stdio::piped() } else { slave.try_clone().unwrap().into() })
+                .stdout(slave)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let mut bytes = Vec::new();
+            // Linux returns EIO after the last slave closes.
+            let _ = master.read_to_end(&mut bytes);
+            let screen = String::from_utf8_lossy(&bytes);
+            let (active, after) = screen.split_once("\x1b[?25h").unwrap();
+            assert!(!active.contains("[prefix-cache]"));
+            assert_eq!(after.contains("[prefix-cache]"), !redirect);
+            let logs = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(logs.matches("[prefix-cache]").count(), if redirect { 2 } else { 0 });
+        }
+    }
 
     fn fixture() -> Screen {
         let mut screen = Screen::new(
@@ -1118,7 +1322,7 @@ mod tests {
             seconds: 192,
             memory: Some((57 << 30, 121 << 30)),
         };
-        let rows = s.details(93, "⠋");
+        let rows = s.details(93, "⠋", false);
         let lines = rows.iter().map(Row::plain).collect::<Vec<_>>();
         let text = lines.join("\n");
         assert!(lines[0].starts_with("   ENGINE"));
@@ -1147,7 +1351,8 @@ mod tests {
         assert!(!text.contains("LOADING"));
         assert!(rows.iter().all(|r| r.width() <= 93));
         s.live.active = 0;
-        let idle = s.details(60, "⠋");
+        let idle = s.details(60, "⠋", true);
+        assert!(idle.iter().any(|r| r.plain().contains("m monitor")));
         assert!(idle.last().unwrap().plain().starts_with("   ● listening    0 active"));
         assert!(idle.iter().all(|r| r.width() <= 60));
     }

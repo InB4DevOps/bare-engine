@@ -97,7 +97,12 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 | `bare theme [dark\|light]` | Show or save the terminal theme used by `chat`, `monitor`, `bench`, and `serve` |
 | `bare cache <status\|clear\|prune>` | Validate, inspect, clear, or fingerprint-prune `.bssd` NVMe prefix-cache files |
 
-Run `bare monitor` in a second terminal while `bare serve` is running. It polls
+Once `bare serve` is listening in an interactive terminal, press `m` to
+switch between the serving screen and the full monitor. The monitor uses
+the server's live stats directly. `q` or Esc returns to the serving screen;
+Ctrl+C stops the server from either view.
+
+You can also run `bare monitor` in a second terminal. It polls
 `http://127.0.0.1:8080` once a second by default and uses `BARE_API_KEY` if set.
 Live output tok/s is the total across concurrent requests. Unified memory is
 system-wide; prefill speed appears when prompt chunks finish. Recent requests

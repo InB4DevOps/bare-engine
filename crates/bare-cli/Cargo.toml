@@ -12,8 +12,15 @@ bare-cuda = { path = "../bare-cuda" }
 bare-runtime = { path = "../bare-runtime" }
 bare-model = { path = "../bare-model" }
 bare-server = { path = "../bare-server" }
-crossterm = "0.28"
+# The default mio reader in 0.28 can loop indefinitely on terminal EOF.
+crossterm = { version = "0.28", features = ["use-dev-tty"] }
 ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 serde_json = "1"
 unicode-width = "0.2"
 signal-hook = "0.3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "0.38", features = ["fs", "process", "termios"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "0.38", features = ["event", "pty"] }
