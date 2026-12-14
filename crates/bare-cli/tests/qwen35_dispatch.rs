@@ -3,7 +3,7 @@ use std::{fs, process::Command};
 #[test]
 fn rejects_silent_drafter_substitution_before_model_lookup() {
     for (cmd, flags, expected) in [
-        ("chat", &["solospec"][..], "SoloSpec requires bare run"),
+        ("chat", &["solospec", "--drafter", "dspark"][..], "conflicting --drafter"),
         (
             "run",
             &["solospec", "--drafter", "dflash2"],
@@ -35,7 +35,7 @@ fn rejects_silent_drafter_substitution_before_model_lookup() {
 
 #[test]
 fn numeric_mtp_depth_parses_before_model_lookup() {
-    for cmd in ["run", "bench", "inspect", "serve"] {
+    for cmd in ["run", "bench", "inspect", "serve", "chat"] {
         for flag in ["-mtp", "--mtp"] {
             let call = |depth: &str| {
                 let out = Command::new(env!("CARGO_BIN_EXE_bare"))
@@ -70,7 +70,7 @@ fn qwen35_dispatches_local_directory_and_cached_repo() {
         fs::write(snapshot.join(file), "").unwrap();
     }
     for spec in [snapshot.to_str().unwrap(), "test/renamed"] {
-        for cmd in ["run", "bench", "serve"] {
+        for cmd in ["run", "bench", "serve", "chat"] {
             let solo = Command::new(env!("CARGO_BIN_EXE_bare"))
                 .args([cmd, spec, "--drafter", "solospec"])
                 .env("HOME", &home)
@@ -124,6 +124,18 @@ fn qwen35_dispatches_local_directory_and_cached_repo() {
                 "{stderr}"
             );
         }
+    }
+    for (flags, expected) in [
+        (&["--draft-steps", "2"][..], "does not support --draft-steps"),
+        (&["--system", "--draft-steps"][..], "SoloSpec checkpoint /absent"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_bare"))
+            .args(["chat", snapshot.to_str().unwrap(), "--drafter", "solospec:/absent"])
+            .args(flags)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && error.contains(expected), "{error}");
     }
     for slots in ["1", "2"] {
         let output = Command::new(env!("CARGO_BIN_EXE_bare"))
@@ -188,5 +200,11 @@ fn qwen35_dispatches_local_directory_and_cached_repo() {
         .unwrap();
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains(snapshot.join("model_mtp.safetensors").to_str().unwrap()));
+    fs::write(snapshot.join("config.json"), r#"{"model_type":"qwen3_moe"}"#).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_bare"))
+        .args(["chat", snapshot.to_str().unwrap(), "--drafter", "solospec"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("SoloSpec requires qwen3_5"));
     fs::remove_dir_all(home).unwrap();
 }

@@ -25,7 +25,8 @@ use crate::theme::{
     self, Ink, Role, Row, ThemeName, Tone, ACCENT, ACCENT_BOLD, ERROR, FG, MUTED, RULE, STRONG,
 };
 use crate::{
-    load_inkling_backend, parse_str_flag, qwen_cli, resolve_model_dir, warn_no_spec, EngineOptions,
+    load_inkling_backend, parse_str_flag, qwen35_cli, qwen_cli, resolve_decode_model, warn_no_spec,
+    EngineOptions,
 };
 
 pub(crate) const DEFAULT_URL: &str = "http://127.0.0.1:8080";
@@ -49,7 +50,9 @@ Chat options
     --theme <dark|light>  (this run only; /theme or `bare theme` saves it)
 
 Standalone engine options
-    --spec  --drafter <dflash2|dspark|path>  --draft-steps <auto|1..=7>
+    --spec  --drafter <dflash2|dspark|solospec[:dir]|path>  --draft-steps <auto|1..=7>
+    Qwen3.8: --drafter solospec uses greedy decoding; sampling uses the target.
+    --mtp <1..=3> (qwen3_5, mutually exclusive with --drafter)
     --fp8-dense  --shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling)  --no-shortlist
     --max-seq-len <N>  --exact-prefill  --max-mem-gb <N>
     --ssd-cache-dir <path>  --ssd-cache-gb <float>
@@ -88,6 +91,8 @@ impl Default for Settings {
 struct Options {
     settings: Settings,
     engine: EngineOptions,
+    qwen35_flags: qwen35_cli::TargetOnlyFlags,
+    mtp: usize,
     model_path: Option<String>,
     url: Option<String>,
     api_key: Option<String>,
@@ -127,7 +132,14 @@ impl Options {
                     options.help = true;
                     return Ok(options);
                 }
-                _ if options.engine.parse_flag(args, &mut i)? => options.engine_flag = true,
+                "--mtp" | "-mtp" => {
+                    options.mtp = crate::parse_mtp_flag(args, &mut i)?;
+                    options.engine_flag = true;
+                }
+                _ if options.engine.parse_flag(args, &mut i)? => {
+                    options.qwen35_flags.observe(flag);
+                    options.engine_flag = true;
+                }
                 arg if !arg.starts_with('-') && options.model_path.is_none() => {
                     options.model_path = Some(arg.into())
                 }
@@ -199,14 +211,20 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             .as_deref()
             .expect("standalone has a model path");
         let engine = &options.engine;
-        if matches!(engine.drafter_choice, crate::DrafterChoice::SoloSpec(_)) {
-            return Err("SoloSpec requires bare run or bare serve; connect bare chat to the server".into());
-        }
+        let (dir, kind) = resolve_decode_model(
+            Path::new(model), &engine.drafter_choice, engine.use_spec, options.mtp,
+        )?;
         let ssd = engine.ssd_config()?;
-        let dir = resolve_model_dir(model, engine.use_spec, false)?;
-        let (backend, max_seq_len): (Box<dyn InferenceBackend>, _) = match ModelKind::detect(&dir)?
-        {
-            ModelKind::Qwen35 => return Err("for qwen3_5 use bare run or connect bare chat to bare serve".into()),
+        let (backend, max_seq_len): (Box<dyn InferenceBackend>, _) = match kind {
+            ModelKind::Qwen35 => {
+                options.qwen35_flags.check()?;
+                let accelerator = crate::qwen_accelerator(
+                    &engine.drafter_choice, engine.use_spec, options.mtp,
+                )?;
+                qwen35_cli::load_chat(
+                    &dir, model.to_owned(), engine.max_seq_len, engine.mem_cfg.clone(), &accelerator,
+                )?
+            }
             ModelKind::Inkling => {
                 let (backend, _) = load_inkling_backend(dir, engine, Some(1), 1, ssd)?;
                 let max_seq_len = backend.engine.max_seq_len;

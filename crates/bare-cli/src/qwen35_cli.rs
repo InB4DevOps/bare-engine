@@ -21,10 +21,10 @@ const DEFAULT_CONTEXT: usize = 32768;
 
 /// Record explicit flags during parsing (a prompt or path may itself look like a flag).
 #[derive(Default)]
-pub(super) struct TargetOnlyFlags<'a>(Option<&'a str>);
+pub(super) struct TargetOnlyFlags(Option<String>);
 
-impl<'a> TargetOnlyFlags<'a> {
-    pub fn observe(&mut self, flag: &'a str) {
+impl TargetOnlyFlags {
+    pub fn observe(&mut self, flag: &str) {
         if matches!(
             flag,
             "--draft-steps"
@@ -44,12 +44,12 @@ impl<'a> TargetOnlyFlags<'a> {
                 | "--json-schema"
                 | "--verify-baseline"
         ) {
-            self.0.get_or_insert(flag);
+            self.0.get_or_insert_with(|| flag.to_owned());
         }
     }
 
     pub fn check(&self) -> Result<(), String> {
-        if let Some(flag) = self.0 {
+        if let Some(flag) = &self.0 {
             return Err(format!(
                 "qwen3_5 target-only text inference does not support {flag}"
             ));
@@ -605,6 +605,19 @@ pub(super) fn bench(
     }
     println!("Output Hash: {:016x}", super::fnv1a_tokens(&gen.token_ids));
     Ok(())
+}
+
+pub(super) fn load_chat(
+    dir: &Path,
+    model_id: String,
+    context: Option<usize>,
+    mem: MemoryGuardConfig,
+    accelerator: &Accelerator,
+) -> Result<(Box<dyn InferenceBackend>, usize), String> {
+    let mut backend = Backend::load(dir, context, mem, accelerator)?;
+    backend.model_id = model_id;
+    let capacity = backend.engine.max_seq_len();
+    Ok((Box::new(backend), capacity))
 }
 
 pub(super) fn serve(
