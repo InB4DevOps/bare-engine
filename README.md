@@ -48,9 +48,9 @@ bare chat
 ```
 
 <p align="center">
-  <img src="assets/readme/bare-chat.gif" alt="bare chat answering a Rust question at about 105 tokens per second" width="780">
+  <img src="assets/readme/bare-chat.gif" alt="bare chat writing a Rust Stack at 180 tokens per second, then rewriting it at 200.6 tokens per second" width="780">
   <br>
-  <sub>Real recording: <code>bare chat</code> against the server above, with speed and draft acceptance after each answer.</sub>
+  <sub>Real, unedited recording: <code>bare chat</code> against the server above. It writes a generic <code>Stack&lt;T&gt;</code> with tests at 180 tok/s, then renames it at 200.6 tok/s with 99.3% draft acceptance.</sub>
 </p>
 
 The first `bare serve` downloads the model from Hugging Face. For other models, the background service and every flag, see [Supported models](#supported-models--weight-formats), [Background server](#background-server) and the [CLI reference](#complete-cli--configuration-reference).
