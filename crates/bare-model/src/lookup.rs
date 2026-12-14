@@ -21,18 +21,43 @@ pub struct SuffixLookup {
     occurrences: [HashMap<[u32; 10], Occurrences>; 4],
     retry_at: usize,
     misses: u32,
+    verify_width: usize,
+    max_verify_width: usize,
 }
 
 impl SuffixLookup {
+    const MIN_VERIFY_WIDTH: usize = 8;
+    const BACKOFF_BELOW: usize = 4;
+
     pub fn new(prompt: &[u32]) -> Self {
         let mut lookup = Self {
             tokens: Vec::with_capacity(prompt.len()),
             occurrences: std::array::from_fn(|_| HashMap::new()),
             retry_at: 0,
             misses: 0,
+            verify_width: Self::MIN_VERIFY_WIDTH,
+            max_verify_width: Self::MIN_VERIFY_WIDTH,
         };
         lookup.push_tokens(prompt);
         lookup
+    }
+
+    pub fn with_max_verify_width(mut self, max_width: usize) -> Self {
+        self.set_max_verify_width(max_width);
+        self
+    }
+
+    pub fn set_max_verify_width(&mut self, max_width: usize) {
+        self.max_verify_width = max_width.max(Self::MIN_VERIFY_WIDTH);
+        self.verify_width = self.verify_width.min(self.max_verify_width);
+    }
+
+    pub fn verify_width(&self) -> usize {
+        self.verify_width
+    }
+
+    pub fn proposal_limit(&self, cap: usize) -> usize {
+        self.verify_width.saturating_sub(1).min(cap)
     }
 
     fn key(tokens: &[u32], length: usize) -> [u32; 10] {
@@ -129,9 +154,23 @@ impl SuffixLookup {
     }
 
     /// A failed proposal backs off for the next 8, 16, 32, then 64 verified
-    /// tokens. A partial match still costs a verify step and increases the backoff.
+    /// tokens. Full matches grow the proposal width up to `max_verify_width`
+    /// when the current full width was proposed; any partial match or miss
+    /// resets the width to 8, and backs off only when fewer than 4 proposed
+    /// tokens were accepted.
     pub fn observe(&mut self, matched: usize, proposed: usize) {
         if matched == proposed {
+            if proposed > 0 && proposed >= self.verify_width.saturating_sub(1) {
+                self.verify_width = self
+                    .verify_width
+                    .saturating_mul(2)
+                    .min(self.max_verify_width);
+            }
+            self.misses = 0;
+            return;
+        }
+        self.verify_width = Self::MIN_VERIFY_WIDTH;
+        if matched >= Self::BACKOFF_BELOW {
             self.misses = 0;
             return;
         }
@@ -202,5 +241,70 @@ mod tests {
         assert_eq!(lookup.retry_at, at + 16);
         lookup.observe(2, 2);
         assert_eq!(lookup.misses, 0);
+    }
+
+    #[test]
+    fn partial_match_of_at_least_four_does_not_back_off() {
+        let mut lookup = SuffixLookup::new(&[7, 1, 2, 3, 4, 9, 10, 11, 12, 13, 14, 15, 7, 1, 2, 3, 4]);
+        let at = lookup.tokens.len();
+        lookup.observe(3, 7);
+        assert_eq!(lookup.retry_at, at + 8);
+        assert_eq!(lookup.misses, 1);
+        assert_eq!(lookup.propose(7), None);
+
+        lookup.push_tokens(&[99, 100, 101, 7, 1, 2, 3, 4]);
+        assert!(lookup.propose(7).is_some());
+
+        let at = lookup.tokens.len();
+        lookup.observe(4, 7);
+        assert_eq!(lookup.misses, 0);
+        assert!(lookup.retry_at <= at);
+        assert!(lookup.propose(7).is_some());
+
+        lookup.observe(5, 7);
+        assert_eq!(lookup.misses, 0);
+        assert!(lookup.propose(7).is_some());
+
+        lookup.observe(2, 7);
+        assert_eq!(lookup.retry_at, at + 8);
+        assert_eq!(lookup.misses, 1);
+    }
+
+    #[test]
+    fn width_ramp_grows_on_full_acceptance_and_resets_on_miss() {
+        let mut capped = SuffixLookup::new(&[]);
+        assert_eq!(capped.verify_width(), 8);
+        assert_eq!(capped.proposal_limit(31), 7);
+        capped.observe(7, 7);
+        assert_eq!(capped.verify_width(), 8);
+        assert_eq!(capped.proposal_limit(31), 7);
+
+        let mut ramped = SuffixLookup::new(&[]).with_max_verify_width(32);
+        assert_eq!(ramped.verify_width(), 8);
+        assert_eq!(ramped.proposal_limit(31), 7);
+
+        ramped.observe(5, 5);
+        assert_eq!(ramped.verify_width(), 8);
+
+        ramped.observe(7, 7);
+        assert_eq!(ramped.verify_width(), 16);
+        assert_eq!(ramped.proposal_limit(31), 15);
+
+        ramped.observe(15, 15);
+        assert_eq!(ramped.verify_width(), 32);
+        assert_eq!(ramped.proposal_limit(31), 31);
+
+        ramped.observe(31, 31);
+        assert_eq!(ramped.verify_width(), 32);
+
+        ramped.observe(4, 31);
+        assert_eq!(ramped.verify_width(), 8);
+        assert_eq!(ramped.misses, 0);
+
+        ramped.observe(7, 7);
+        assert_eq!(ramped.verify_width(), 16);
+        ramped.observe(1, 15);
+        assert_eq!(ramped.verify_width(), 8);
+        assert_eq!(ramped.misses, 1);
     }
 }
