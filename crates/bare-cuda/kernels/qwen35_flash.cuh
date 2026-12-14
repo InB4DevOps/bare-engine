@@ -89,19 +89,25 @@ extern "C" __global__ void qwen35_flash_pack(const uint2* keys, const uint2* val
     }
 }
 
-template <bool Packed, int ValueWarps = 1, bool SharedScores = false, bool Solo = false>
+enum class FlashMode { Causal, Node, Prefix, Tail };
+
+template <bool Packed, int ValueWarps = 1, bool SharedScores = false, FlashMode Mode = FlashMode::Causal>
 __device__ __forceinline__ void flash_body(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
     uint32_t position, uint32_t rows, float* partials, unsigned kv,
     uint32_t prefix = 0, const int* path = nullptr
 ) {
     const int t = threadIdx.x, warp = t / 32, lane = t % 32, group = lane / 4, sub = lane % 4;
-    const unsigned split = blockIdx.y % 4;
-    const size_t first = size_t(position) * 6;
+    constexpr bool grouped = Mode == FlashMode::Prefix;
+    constexpr bool tail = Mode == FlashMode::Tail;
+    constexpr bool node = Mode == FlashMode::Node || tail;
+    const unsigned split = tail ? 3 : blockIdx.y % 4;
+    const size_t query_pos = grouped ? 0 : position;
+    const size_t first = query_pos * 6;
     constexpr int block_threads = ValueWarps == 8 ? 256 : 128;
     constexpr int query_tile = (block_threads / 32 / ValueWarps) * 16;
-    const size_t tile = Solo ? first : first / query_tile * query_tile + size_t(blockIdx.x) * query_tile;
-    const size_t base = tile / 64 * 64;
+    const size_t tile = node ? first : first / query_tile * query_tile + size_t(blockIdx.x) * query_tile;
+    const size_t base = (grouped ? size_t(position) * 6 : tile) / 64 * 64;
     const size_t index = tile + (warp / ValueWarps) * 16 + group;
     constexpr int channels = 32 / ValueWarps;
     uint32_t q[16][4];
@@ -109,9 +115,9 @@ __device__ __forceinline__ void flash_body(
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const size_t head = index + r * 8;
-        visible[r] = head / 6 + 1;
+        visible[r] = grouped ? prefix : head / 6 + 1;
         const size_t safe = min(max(head, first), first + size_t(rows) * 6 - 1);
-        const auto* src = query + ((safe / 6 - position) * 24 + kv * 6 + safe % 6) * 128 + sub;
+        const auto* src = query + ((safe / 6 - query_pos) * 24 + kv * 6 + safe % 6) * 128 + sub;
 #pragma unroll
         for (int d = 0; d < 16; ++d) {
             q[d][r] = src[d * 8]; q[d][r + 2] = src[d * 8 + 4];
@@ -120,18 +126,34 @@ __device__ __forceinline__ void flash_body(
     // 256 tokens contain an integral number of 64-query tiles. Therefore
     // the four partition spans coincide for every query in this CTA.
     const size_t span = (base / 6 / 256 + 1) * 64;
-    const size_t end = min((split + 1) * span, (base + 63) / 6 + 1);
+    // Only the last split can touch the tree. Stop before the first
+    // mixed stripe so its softmax and MMA reductions stay in causal order.
+    const size_t whole = size_t(prefix) / 32 * 32;
+    const size_t end = min((split + 1) * span, grouped ? whole : (base + 63) / 6 + 1);
     const float scale = float(*k_scale) * (1.f / 16.f);
     const float scale_log2 = scale * 1.4426950408889634f;
     float maxima[2] = {-INFINITY, -INFINITY}, denom[2] = {}, output[channels][4] = {};
     __shared__ uint4 sk[32][32], sv[32][32];
     __shared__ float4 score_tile[SharedScores ? 4 : 1][32];
-    for (size_t start = split * span; start < end; start += 32) {
+    if constexpr (tail) {
+        // One node, six real heads. The prefix left the unscaled running
+        // maximum and FP32 accumulators in the usual split-3 output slots.
+        const float* p = partials + ((kv * 6 + min(group, 5)) * 4 + split) * 258;
+        maxima[0] = p[256];
+        denom[0] = p[257];
+#pragma unroll
+        for (int i = 0; i < channels; ++i) {
+            int offset = ((warp % ValueWarps) * channels + i) * 8 + sub * 2;
+            output[i][0] = p[offset];
+            output[i][1] = p[offset + 1];
+        }
+    }
+    for (size_t start = tail ? whole : split * span; start < end; start += 32) {
 #pragma unroll
         for (int i = t; !Packed && i < 32 * 32; i += block_threads) {
             int row = i / 32, chunk = i % 32;
             size_t pos = start + row;
-            size_t source = Solo && pos < size_t(position) + rows ? solo_row(pos, prefix, path) : pos;
+            size_t source = node && pos < size_t(position) + rows ? solo_row(pos, prefix, path) : pos;
             size_t offset = (source * 4 + kv) * 32 + chunk;
             uint2 zero = make_uint2(0, 0);
             sk[row][chunk ^ (row % 8)] = flash_unpack8(pos < size_t(position) + rows ? keys[offset] : zero);
@@ -233,8 +255,10 @@ __device__ __forceinline__ void flash_body(
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const size_t head = index + r * 8;
-        if (head < first || head >= first + size_t(rows) * 6) continue;
-        size_t slot = (head / 6 - position) * (Packed ? 6 : 24) + (Packed ? 0 : kv * 6) + head % 6;
+        if constexpr (!grouped) {
+            if (head < first || head >= first + size_t(rows) * 6) continue;
+        }
+        size_t slot = (head / 6 - query_pos) * (Packed ? 6 : 24) + (Packed ? 0 : kv * 6) + head % 6;
         float* out = partials + (slot * 4 + split) * 258;
 #pragma unroll
         for (int i = 0; i < channels; ++i) {
@@ -242,7 +266,10 @@ __device__ __forceinline__ void flash_body(
             out[c * 8 + sub * 2] = output[i][r * 2];
             out[c * 8 + sub * 2 + 1] = output[i][r * 2 + 1];
         }
-        if (sub == 0 && warp % ValueWarps == 0) { out[256] = maxima[r] * scale; out[257] = denom[r]; }
+        if (sub == 0 && warp % ValueWarps == 0) {
+            out[256] = grouped && split == 3 ? maxima[r] : maxima[r] * scale;
+            out[257] = denom[r];
+        }
     }
 }
 

@@ -27,8 +27,23 @@ extern "C" __global__ void solo_long(const uint32_t* query, const uint2* keys,
     const int* path = paths ? paths + blockIdx.x * 33 : nullptr;
     unsigned position = prefix + (path ? path[0] : 31);
     if (position < 256) return;
-    flash_body<false, 4, false, true>(query + blockIdx.x * 24 * 128, keys, values,
+    flash_body<false, 4, false, FlashMode::Node>(query + blockIdx.x * 24 * 128, keys, values,
         ks, position, 1, partials + blockIdx.x * 24 * 4 * 258, blockIdx.y / 4, prefix, path);
+}
+
+extern "C" __global__ void solo_prefix(const uint32_t* query, const uint2* keys,
+    const uint2* values, const SoloBF* ks, unsigned prefix, const int* paths, float* partials) {
+    // All queries have the same four split boundaries for this launch.
+    flash_body<false, 2, false, FlashMode::Prefix>(query, keys, values, ks,
+        paths ? prefix : prefix + 31, 32, partials, blockIdx.y / 4, prefix);
+}
+
+extern "C" __global__ void solo_tail(const uint32_t* query, const uint2* keys,
+    const uint2* values, const SoloBF* ks, unsigned prefix, const int* paths, float* partials) {
+    const int* path = paths ? paths + blockIdx.x * 33 : nullptr;
+    unsigned position = prefix + (path ? path[0] : 31);
+    flash_body<false, 4, false, FlashMode::Tail>(query + blockIdx.x * 24 * 128, keys, values,
+        ks, position, 1, partials + blockIdx.x * 24 * 4 * 258, blockIdx.y, prefix, path);
 }
 
 extern "C" __global__ void solo_add(SoloBF* branch, const SoloBF* update) {
@@ -76,6 +91,20 @@ __device__ float4 solo_update(const SoloDelta* d, float4 s, int t, int v, int la
 }
 }
 
+// The draft is a single chain. Keep its state in registers instead of
+// reserving the verifier's 16 KiB of shared parent states per warp.
+extern "C" __global__ void solo_draft_recur(const SoloDelta* d, const float4* matrix,
+    SoloBF* out) {
+    int lane = threadIdx.x % 32, v = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    float4 s = matrix[v * 32 + lane];
+#pragma unroll 4
+    for (int t = 0; t < 32; ++t) {
+        s = solo_update(d, s, t, v, lane);
+        float y = delta_dot(s, d->qk[t][v / head_width / 3 * 32 + lane]);
+        if (!lane) out[t * value_width + v] = __float2bfloat16_rn(y);
+    }
+}
+
 extern "C" __global__ void solo_recur(const SoloDelta* d, const float4* matrix,
     const int* paths, SoloBF* out) {
     // Each lane reads only its own previous writes. A warp owns a value row.
@@ -83,10 +112,10 @@ extern "C" __global__ void solo_recur(const SoloDelta* d, const float4* matrix,
     int lane = threadIdx.x, v = blockIdx.x;
     float4 s = matrix[v * 32 + lane];
     for (int t = 0; t < 32; ++t) {
-        const int* path = paths ? paths + t * 33 : nullptr;
-        if (path && t) s = states[path[path[0]]][lane];
+        const int* path = paths + t * 33;
+        if (t) s = states[path[path[0]]][lane];
         s = solo_update(d, s, t, v, lane);
-        if (path) states[t][lane] = s;
+        states[t][lane] = s;
         float y = delta_dot(s, d->qk[t][v / head_width / 3 * 32 + lane]);
         if (!lane) out[t * value_width + v] = __float2bfloat16_rn(y);
     }

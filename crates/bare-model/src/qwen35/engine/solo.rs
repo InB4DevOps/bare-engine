@@ -570,12 +570,14 @@ mod tests {
             Path::new(&dir),
             ctx,
             &MemoryGuard::new(Default::default()),
-            384,
+            1344,
             Path::new(&pair),
         )
         .unwrap();
         check_draft_distribution(&mut e);
-        for n in [13, 253, 257] {
+        // Include a mixed cached/tree stripe and a tree spanning two
+        // different attention split widths on the grouped draft path.
+        for n in [13, 253, 257, 1053, 1277] {
             let prompt = vec![42; n];
             e.reset_caches().unwrap();
             e.prepare_generation(false);

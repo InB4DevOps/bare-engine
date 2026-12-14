@@ -12,8 +12,11 @@ pub const WORK_BYTES: usize =
 pub(super) struct Kernels {
     short: CUfunction,
     long: CUfunction,
+    prefix: CUfunction,
+    tail: CUfunction,
     add: CUfunction,
     conv: CUfunction,
+    draft_recur: CUfunction,
     recur: CUfunction,
     commit: CUfunction,
     compact: CUfunction,
@@ -30,8 +33,11 @@ impl Kernels {
         Ok(Self {
             short: get("solo_short")?,
             long: get("solo_long")?,
+            prefix: get("solo_prefix")?,
+            tail: get("solo_tail")?,
             add: get("solo_add")?,
             conv: get("solo_conv")?,
+            draft_recur: get("solo_draft_recur")?,
             recur: get("solo_recur")?,
             commit: get("solo_commit")?,
             compact: get("solo_compact")?,
@@ -91,7 +97,26 @@ impl Qwen35Kernels {
                 args![out, kc, vc, ks, vs, pos, paths, scratch],
             )?;
         }
-        if pos + 32 > 256 {
+        // Split widths increase every 256 positions. A draft has one
+        // visibility limit, but a tree straddling a boundary may have two.
+        // At >=1024 all tree keys are guaranteed to fall in the fourth split.
+        if pos >= 1024 && (paths == 0 || pos % 256 <= 224) {
+            // Six tiles of 32 queries cover 32 nodes x six heads per KV head.
+            launch(
+                self.solo.prefix,
+                (6, 16),
+                128,
+                stream,
+                args![out, kc, vc, ks, pos, paths, scratch],
+            )?;
+            launch(
+                self.solo.tail,
+                (32, 4),
+                128,
+                stream,
+                args![out, kc, vc, ks, pos, paths, scratch],
+            )?;
+        } else if pos + 32 > 256 {
             launch(
                 self.solo.long,
                 (32, 16),
@@ -149,13 +174,23 @@ impl Qwen35Kernels {
             stream,
             args![filtered, a, b, a_log, dt_bias, qk, gates],
         )?;
-        launch(
-            self.solo.recur,
-            (6144, 1),
-            32,
-            stream,
-            args![d, matrix, paths, out],
-        )?;
+        if paths == 0 {
+            launch(
+                self.solo.draft_recur,
+                (6144 / 4, 1),
+                128,
+                stream,
+                args![d, matrix, out],
+            )?;
+        } else {
+            launch(
+                self.solo.recur,
+                (6144, 1),
+                32,
+                stream,
+                args![d, matrix, paths, out],
+            )?;
+        }
         launch(
             self.delta_norm,
             (32, 48),
