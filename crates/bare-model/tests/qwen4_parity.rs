@@ -1750,3 +1750,36 @@ fn qwen4_tail_skip_is_bitexact() {
         eprintln!("{mode:?} fp8={fp8}: tail skip == full tail over 3 prefill passes (0 ULP)");
     }
 }
+
+#[test]
+fn qwen4_fast_prefill_is_opt_in_and_repeatable() {
+    use bare_model::{exec_mode::FAST_OPS, ExecMode};
+    let _serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if bare_cuda::CudaDevice::count().unwrap_or(0) == 0 {
+        return;
+    }
+    let label = ExecMode::Fast.execution_label(false);
+    assert!(!FAST_OPS.is_empty() && label.ends_with(&FAST_OPS.join(",")));
+    let mut model = engine(&synthetic(), ExpertMode::W4A4);
+    let input = fixture("t150").prompt_ids;
+    let run = |model: &mut Qwen4Engine| {
+        model.prefill(&input).unwrap();
+        let mut trace = bits(model.logits());
+        for &token in &input[..4] {
+            model.decode_step(token).unwrap();
+            trace.extend(bits(model.logits()));
+        }
+        trace
+    };
+    let default = run(&mut model);
+    assert!(model.set_exec_mode(ExecMode::Fast).is_err());
+    model.reset_caches().unwrap();
+    model.set_exec_mode(ExecMode::Fast).unwrap();
+    let fast = run(&mut model);
+    assert!(fast != default, "FAST dispatch was not exercised");
+    model.reset_caches().unwrap();
+    assert!(fast == run(&mut model));
+    model.reset_caches().unwrap();
+    model.set_exec_mode(ExecMode::Exact).unwrap();
+    assert!(default == run(&mut model));
+}

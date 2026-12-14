@@ -533,6 +533,7 @@ struct TapCfg {
 
 /// Everything a captured sequence reads. Immutable while graphs exist.
 struct Net {
+    exec_mode: crate::ExecMode,
     k: Qwen4Kernels,
     stream: CudaStream,
     w: Arc<Qwen4Weights>,
@@ -952,6 +953,7 @@ impl CudaQwen4Backend {
             .collect::<Result<Vec<_>, _>>()?;
         let mut backend = Self {
             net: Net {
+                exec_mode: crate::ExecMode::Exact,
                 skip_unused_tail: true,
                 moe_shared_input_scale,
                 k,
@@ -1770,7 +1772,8 @@ impl Net {
         Ok(())
     }
 
-    fn mix(&self, hc: &Qwen4HcWeights, m: usize) -> Result<(), CudaError> {
+    fn mix(&self, hc: &Qwen4HcWeights, st: &Step) -> Result<(), CudaError> {
+        let m = st.m;
         let (k, s, sc) = (&self.k, &self.stream, &self.s);
         let wl = hc.hc_norm_bf16.len_bytes() / 2;
         k.rmsnorm_1pw_grouped(
@@ -1786,11 +1789,20 @@ impl Net {
             HIDDEN,
             self.d.eps,
         )?;
-        self.mix_normed(hc, m)
+        self.mix_normed(hc, st)
     }
 
-    fn mix_normed(&self, hc: &Qwen4HcWeights, m: usize) -> Result<(), CudaError> {
+    fn mix_normed(&self, hc: &Qwen4HcWeights, st: &Step) -> Result<(), CudaError> {
         let sc = &self.s;
+        let m = st.m;
+        if self.exec_mode == crate::ExecMode::Fast && st.phase == Phase::Prefill && m >= 64 {
+            // dn_pre is dead at each HC boundary and holds exactly M x RESID BF16.
+            const _: () = assert!(DN_CONV_DIM == RESID);
+            return self.k.hc_mix_fast(
+                &self.stream, sc.normed, p(&hc.mix_down_bf16), p(&hc.mix_up_bf16),
+                sc.hc_t, sc.dn_pre, sc.mixed, m,
+            );
+        }
         self.k.hc_mix(
             &self.stream,
             sc.normed,
@@ -1847,9 +1859,9 @@ impl Net {
                 normed_ready = false;
             }
             if normed_ready {
-                self.mix_normed(&lw.attn_hc, st.m)?;
+                self.mix_normed(&lw.attn_hc, st)?;
             } else {
-                self.mix(&lw.attn_hc, st.m)?;
+                self.mix(&lw.attn_hc, st)?;
             }
             match self.taps.mode {
                 Qwen4TapMode::AttnHcMixInput => self.tap(st, l, sc.mixed, HIDDEN, false)?,
@@ -1872,7 +1884,7 @@ impl Net {
                 return Ok(());
             }
             self.combine_and_norm(&lw.attn_hc, sc.block_out, &lw.mlp_hc, st.m)?;
-            self.mix_normed(&lw.mlp_hc, st.m)?;
+            self.mix_normed(&lw.mlp_hc, st)?;
             self.moe(l, &lw.moe, st.m)?;
             let next_norm_hc = if l + 1 < n_layers {
                 self.w.layers[l + 1]
@@ -1896,9 +1908,9 @@ impl Net {
             }
         }
         if normed_ready {
-            self.mix_normed(&self.w.final_hc, st.m)?;
+            self.mix_normed(&self.w.final_hc, st)?;
         } else {
-            self.mix(&self.w.final_hc, st.m)?;
+            self.mix(&self.w.final_hc, st)?;
         }
         if self.taps.mode == Qwen4TapMode::AttnHcMixNext {
             self.tap(st, n_layers - 1, sc.mixed, HIDDEN, false)?;
@@ -2120,6 +2132,9 @@ impl Net {
         k.deltanet_conv_silu(s, pre, post, p(&dn.conv), p(conv1d_bf16), m, commit)?;
         let inp = self.dn_in(stage, post, a, b);
         match st.phase {
+            Phase::Prefill if self.exec_mode == crate::ExecMode::Fast && m >= 64 => {
+                k.deltanet_prefill_chunk64_fast(s, &inp, p(&dn.ssm), sc.dn_o, m)?
+            }
             Phase::Prefill => k.deltanet_prefill_chunk64(s, &inp, p(&dn.ssm), sc.dn_o, m)?,
             Phase::Decode => k.deltanet_step_in_place(s, &inp, p(&dn.ssm), sc.dn_o)?,
             Phase::Verify => k.deltanet_verify_m8(s, &inp, p(&dn.ssm), sc.dn_o, m)?,
@@ -2867,6 +2882,11 @@ impl Qwen4Backend for CudaQwen4Backend {
         self.last_verify = 0;
         self.upload_i32(|io| &mut io.pos, pos as i32)?;
         self.net.stream.synchronize().map_err(e)
+    }
+
+    fn set_exec_mode(&mut self, mode: crate::ExecMode) -> Result<(), String> {
+        self.net.exec_mode = mode;
+        Ok(())
     }
 
     fn set_cuda_graphs(&mut self, on: bool) {

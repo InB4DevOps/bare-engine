@@ -619,6 +619,7 @@ pub fn load_qwen4_engine(model_dir: &Path, opts: &Qwen4CliOptions) -> Result<Qwe
     if !lora.specs.is_empty() {
         startup::step(Step::Adapters);
     }
+    engine.set_exec_mode(opts.exec_mode)?;
     engine.set_cuda_graphs(true);
     let _ = engine.load_lora_adapters(&lora.specs, lora.merge)?;
     let lora_fp = activate_lora(&mut engine, &lora, lora.default_name(), |_, _| {})?;
@@ -1146,7 +1147,7 @@ pub fn bench_qwen4(
         "accept_rate_pct": accept / n,
         "mean_k": mean_k / n,
         "output_hash": output_hash,
-        "execution": crate::execution_json(opts.exec_mode, opts.fp8_dense),
+        "execution": crate::execution_json(opts.exec_mode, opts.fp8_dense, true),
         "rss_mib": peak_rss_mib(),
         "gpu_mib": gpu_memory_mib(),
         "lora": rt.lora.default_name(),
@@ -1178,9 +1179,21 @@ pub fn bench_qwen4(
 // HTTP / chat backend
 // ---------------------------------------------------------------------------------------
 
+// FAST state must never be restored into an EXACT conversation, or vice versa.
+// Keep the original EXACT cache key unchanged.
+fn cache_fingerprint(dir: &Path, mode: bare_model::ExecMode) -> Result<[u8; 16], String> {
+    let mut fp = checkpoint_fingerprint(dir)?;
+    if mode == bare_model::ExecMode::Fast {
+        for (byte, salt) in fp.iter_mut().zip(*b"q4-fast-hc-wy-v1") {
+            *byte ^= salt;
+        }
+    }
+    Ok(fp)
+}
+
 fn cache_metadata(rt: &Qwen4Runtime) -> Result<Qwen4CacheMetadata, String> {
     Ok(Qwen4CacheMetadata {
-        checkpoint_fingerprint: checkpoint_fingerprint(&rt.model_dir)?,
+        checkpoint_fingerprint: cache_fingerprint(&rt.model_dir, rt.opts.exec_mode)?,
         fp8_dense: rt.opts.fp8_dense,
         w4a4_experts: true,
         tap_layer_ids: rt.engine.tap_layer_ids().to_vec(),
@@ -1864,7 +1877,7 @@ impl Qwen4MultiLaneServeBackend {
             Some(shortlist)
         };
         startup::step(Step::Weights);
-        let lanes = Qwen4Engine::load_paged_cuda_lanes(
+        let lanes = Qwen4Engine::load_paged_cuda_lanes_in_mode(
             model_dir,
             0,
             opts.lanes,
@@ -1876,6 +1889,7 @@ impl Qwen4MultiLaneServeBackend {
             &lora.specs,
             lora.merge,
             &guard,
+            opts.exec_mode,
         )?;
         startup::step(Step::Cache);
         let tap_layer_ids = match &drafter_dir {
@@ -1883,7 +1897,7 @@ impl Qwen4MultiLaneServeBackend {
             None => Vec::new(),
         };
         let meta = Qwen4CacheMetadata {
-            checkpoint_fingerprint: checkpoint_fingerprint(model_dir)?,
+            checkpoint_fingerprint: cache_fingerprint(model_dir, opts.exec_mode)?,
             fp8_dense: opts.fp8_dense,
             w4a4_experts: true,
             tap_layer_ids,
@@ -2256,6 +2270,23 @@ mod tests {
         let result = Qwen4MultiLaneServeBackend::load_http_multilane(&dir, "test".into(), &opts, 0);
         std::fs::remove_dir_all(dir).unwrap();
         assert!(matches!(result, Err(e) if e.contains("paged lanes")));
+    }
+
+    #[test]
+    fn fast_cache_is_separate_and_bench_reports_only_qwen4_ops() {
+        use bare_model::{exec_mode::FAST_OPS, ExecMode};
+        let dir = Path::new("/tmp/qwen4-synth");
+        let base = checkpoint_fingerprint(dir).unwrap();
+        assert_eq!(base, cache_fingerprint(dir, ExecMode::Exact).unwrap());
+        assert_ne!(base, cache_fingerprint(dir, ExecMode::Fast).unwrap());
+        for (qwen4, mode, expected) in [
+            (true, ExecMode::Fast, FAST_OPS),
+            (true, ExecMode::Exact, &[][..]),
+            (false, ExecMode::Fast, &[][..]),
+        ] {
+            let json = crate::execution_json(mode, false, qwen4);
+            assert_eq!(json["reordered_ops"], serde_json::json!(expected));
+        }
     }
 
     #[test]

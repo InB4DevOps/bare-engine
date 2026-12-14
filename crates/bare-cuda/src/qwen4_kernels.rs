@@ -329,6 +329,10 @@ pub struct Qwen4Kernels {
     dn_conv_commit: *mut c_void,
     dn_recurrent: *mut c_void,
     dn_prefill: *mut c_void,
+    dn_fast: *mut c_void,
+    hc_partial: *mut c_void,
+    hc_fast_down: *mut c_void,
+    hc_fast_up: *mut c_void,
     qsa_prep: *mut c_void,
     idx_prep: *mut c_void,
     idx_block_keys: *mut c_void,
@@ -396,6 +400,10 @@ impl Qwen4Kernels {
             dn_conv: get("qwen4_deltanet_conv_silu_bf16")?,
             dn_conv_commit: get("qwen4_deltanet_conv_commit_bf16")?,
             dn_recurrent: get("qwen4_deltanet_recurrent_m8")?,
+            dn_fast: get("qwen4_deltanet_prefill_chunk64_fast")?,
+            hc_partial: get("qwen4_hc_down_partial")?,
+            hc_fast_down: get("qwen4_hc_down_silu_fast")?,
+            hc_fast_up: get("qwen4_hc_up_mix_fast")?,
             dn_prefill: get("qwen4_deltanet_prefill_chunk64")?,
             qsa_prep: get("qwen4_qsa_qkv_prep_bf16")?,
             idx_prep: get("qwen4_qsa_indexer_prep_bf16")?,
@@ -435,21 +443,23 @@ impl Qwen4Kernels {
             qwen4_dense_gemm_mma_grouped: get("qwen4_dense_gemm_mma_grouped")?,
             _module: module,
         };
-        // SAFETY: `dn_prefill` is a live function handle of the module owned by `k`.
-        let code = unsafe {
-            cuFuncSetAttribute(
-                k.dn_prefill,
-                CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                DNP_SMEM as c_int,
-            )
-        };
-        if code != crate::ffi::CUDA_SUCCESS {
-            return Err(CudaError {
-                code,
-                name: format!("CUresult({code})"),
-                message: String::from("qwen4 prefill shared-memory opt-in failed"),
-                op: "cuFuncSetAttribute",
-            });
+        for kernel in [k.dn_prefill, k.dn_fast] {
+            // SAFETY: kernel is a live function handle of the module owned by `k`.
+            let code = unsafe {
+                cuFuncSetAttribute(
+                    kernel,
+                    CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    DNP_SMEM as c_int,
+                )
+            };
+            if code != crate::ffi::CUDA_SUCCESS {
+                return Err(CudaError {
+                    code,
+                    name: format!("CUresult({code})"),
+                    message: String::from("qwen4 prefill shared-memory opt-in failed"),
+                    op: "cuFuncSetAttribute",
+                });
+            }
         }
         Ok(k)
     }
@@ -759,6 +769,22 @@ impl Qwen4Kernels {
             }
         }
         Ok(())
+    }
+
+    /// Opt-in prefill only. dots is a dead M x RESID BF16 scratch region.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_fast(
+        &self, stream: &CudaStream, normed: u64, down: u64, up: u64,
+        t: u64, dots: u64, mixed: u64, m: usize,
+    ) -> Result<(), CudaError> {
+        self.launch(self.hc_partial, (2, cdiv(m, 64), 8), 256, 0, stream,
+            [Arg::P(normed), Arg::P(down), Arg::P(dots), Arg::I(m as i32)])?;
+        self.launch(self.hc_fast_down, (m as u32, 1, 1), 256, 0, stream,
+            [Arg::P(dots), Arg::P(t), Arg::I(m as i32)])?;
+        self.dense_gemm_mma(stream, t, HC_LOWRANK, Dense::bf16(up), dots,
+            RESID, m, RESID, HC_LOWRANK, false)?;
+        self.launch(self.hc_fast_up, (cdiv(HIDDEN, 256), m as u32, 1), 256, 0, stream,
+            [Arg::P(dots), Arg::P(normed), Arg::P(mixed), Arg::I(m as i32)])
     }
 
     /// Reference generic 8x8 warp-dot HC mix (`qwen4_hc_down_silu_bf16` + `qwen4_hc_up_mix_bf16`),
@@ -1169,8 +1195,31 @@ impl Qwen4Kernels {
         o: u64,
         m: usize,
     ) -> Result<(), CudaError> {
+        self.launch_wy(self.dn_prefill, stream, inp, state, o, m)
+    }
+
+    pub fn deltanet_prefill_chunk64_fast(
+        &self,
+        stream: &CudaStream,
+        inp: &DeltaNetIn,
+        state: u64,
+        o: u64,
+        m: usize,
+    ) -> Result<(), CudaError> {
+        self.launch_wy(self.dn_fast, stream, inp, state, o, m)
+    }
+
+    fn launch_wy(
+        &self,
+        kernel: *mut c_void,
+        stream: &CudaStream,
+        inp: &DeltaNetIn,
+        state: u64,
+        o: u64,
+        m: usize,
+    ) -> Result<(), CudaError> {
         self.launch(
-            self.dn_prefill,
+            kernel,
             (
                 DN_V_HEADS as u32,
                 (DN_HEAD_DIM / 32) as u32,
