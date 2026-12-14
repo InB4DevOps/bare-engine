@@ -322,6 +322,15 @@ impl CudaEvent {
         )
     }
 
+    /// Enqueues a device-side wait on `stream` until the most recent `record` of this
+    /// event has completed. No host sync: the two streams stay concurrent and ordered.
+    pub fn wait_on_stream(&self, stream: &CudaStream) -> Result<(), CudaError> {
+        check(
+            unsafe { cuStreamWaitEvent(stream.raw(), self.event, 0) },
+            "cuStreamWaitEvent",
+        )
+    }
+
     pub fn synchronize(&self) -> Result<(), CudaError> {
         check(
             unsafe { cuEventSynchronize(self.event) },

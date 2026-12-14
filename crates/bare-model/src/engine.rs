@@ -57,6 +57,10 @@ pub const NUM_TAP_LAYERS: usize = 4;
 /// sliding-window KV rings for this many rows when the memory budget allows it (see
 /// `InklingEngine::new`), else for DEFAULT_PREFILL_B.
 pub const MAX_PREFILL_B: usize = 4096;
+/// Largest outer prefill chunk for the Qwen4 target. Qwen4 sizes its CUDA scratch, token
+/// upload and drafter taps separately from the Inkling engines, so growing this to 8192
+/// leaves the other models' `MAX_PREFILL_B`-based `MemoryGuard` budgets unchanged.
+pub const QWEN4_MAX_PREFILL_B: usize = 8192;
 /// Batched-prefill chunk on tight memory budgets (the 64 GB profile, or too little headroom).
 pub const DEFAULT_PREFILL_B: usize = 2048;
 /// Unified memory the 4096-row prefill arena must leave free (FP8 dense weights, drafter,

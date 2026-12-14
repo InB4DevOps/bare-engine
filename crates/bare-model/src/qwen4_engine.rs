@@ -11,7 +11,7 @@ use bare_cuda::{CudaContext, CudaDevice, CudaStream, DeviceBuffer};
 use bare_runtime::mem_guard::MemoryGuard;
 
 use crate::dflash2::DFlash2Engine;
-use crate::engine::{argmax_f32, AcceptOutcome, MAX_PREFILL_B, MAX_VERIFY_B};
+use crate::engine::{argmax_f32, AcceptOutcome, QWEN4_MAX_PREFILL_B, MAX_VERIFY_B};
 use crate::model_engine::{BareModelEngine, SpecTargetEngine, TapSink};
 use crate::qwen3_moe::ShardedSafetensors;
 use crate::qwen4_cache::{
@@ -49,7 +49,7 @@ pub struct Qwen4Startup<'a> {
 }
 
 fn tap_bytes(config: &Qwen4Config, context: usize, layers: usize) -> Result<usize, String> {
-    context.min(MAX_PREFILL_B).checked_mul(layers)
+    context.min(QWEN4_MAX_PREFILL_B).checked_mul(layers)
         .and_then(|n| n.checked_mul(config.hidden_size))
         .and_then(|n| n.checked_mul(2))
         .map(|n| n.max(16))
@@ -513,7 +513,7 @@ impl Qwen4Engine {
     }
 
     /// Internal test-only constructor selecting an explicit outer prefill capacity
-    /// (`512`, `1024`, `2048`, or `4096` rows).
+    /// (`512`, `1024`, `2048`, `4096`, or `8192` rows).
     #[allow(clippy::too_many_arguments)]
     pub fn load_cuda_on_device_with_prefill_rows(
         dir: &Path,
@@ -1185,7 +1185,7 @@ impl Qwen4Engine {
         }
         self.pending.clear();
         let mut next = 0;
-        for chunk in tokens.chunks(MAX_PREFILL_B) {
+        for chunk in tokens.chunks(QWEN4_MAX_PREFILL_B) {
             let base = self.pos();
             if self.device {
                 let kind = if chunk.len() == 1 {
