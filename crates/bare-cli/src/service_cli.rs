@@ -608,7 +608,7 @@ fn logs(name: &str, rest: &[String]) -> Result<(), String> {
                 lines.parse::<usize>().map_err(|_| format!("-n needs a number, got {lines}"))?;
                 i += 1;
             }
-            other => return Err(format!("unknown option {other} for bare service logs")),
+            other => return Err(format!("unexpected argument for `bare service logs`: {other}")),
         }
         i += 1;
     }

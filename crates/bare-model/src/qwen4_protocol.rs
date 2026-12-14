@@ -304,7 +304,7 @@ pub fn normalize_thinking_controls(
             Err(format!("unsupported reasoning_effort: {effort:?}"))
         }
         (Some(enabled), Some(effort)) if enabled == (effort == "off") => Err(format!(
-            "conflict thinking settings: enable_thinking={enabled} reasoning_effort={effort:?}"
+            "conflicting thinking settings: enable_thinking={enabled} reasoning_effort={effort:?}"
         )),
         (_, Some(effort)) => Ok(effort),
     }

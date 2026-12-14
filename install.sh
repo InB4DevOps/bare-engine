@@ -18,13 +18,23 @@ Environment: BARE_VERSION (default ${VERSION}), BARE_RELEASE_URL (override the d
 USAGE
 }
 
+need_value() {
+  if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+    echo "error: $1 needs a value." >&2
+    usage >&2
+    exit 1
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --local)
+      need_value "$@"
       LOCAL_TARBALL="$2"
       shift 2
       ;;
     --prefix)
+      need_value "$@"
       PREFIX="$2"
       shift 2
       ;;
@@ -33,7 +43,8 @@ while [[ $# -gt 0 ]]; do
       exit 0
       ;;
     *)
-      echo "Unknown option: $1" >&2
+      echo "error: unknown option: $1" >&2
+      usage >&2
       exit 1
       ;;
   esac
@@ -113,3 +124,13 @@ if [[ ":${PATH}:" != *":${PREFIX}:"* ]]; then
 fi
 
 "${PREFIX}/bare" diag
+
+# A running background server keeps the old binary until it restarts.
+if command -v systemctl >/dev/null 2>&1; then
+  RUNNING="$(systemctl --user list-units --type=service --state=running --no-legend 'bare*.service' 2>/dev/null | awk '{print $1}' || true)"
+  for UNIT in $RUNNING; do
+    if systemctl --user show -p ExecStart --value "$UNIT" 2>/dev/null | grep -qF "${PREFIX}/bare "; then
+      echo "Note: ${UNIT} is still running the previous bare. Run: bare service restart --unit ${UNIT}"
+    fi
+  done
+fi

@@ -788,7 +788,39 @@ fn parse_token_limit(value: Option<&Value>, field: &str, default: usize) -> Resu
 fn parse_completion_request(body: &[u8]) -> Result<(CompletionReq, usize), String> {
     let parsed: CompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     let max_tokens = parse_token_limit(parsed.max_tokens.as_ref(), "max_tokens", default_max_tokens())?;
+    validate_sampling(parsed.temperature, parsed.top_p)?;
     Ok((parsed, max_tokens))
+}
+
+/// OpenAI's ranges: temperature 0..=2 (0 is greedy) and top_p 0..=1.
+fn validate_sampling(temperature: Option<f32>, top_p: Option<f32>) -> Result<(), String> {
+    if temperature.is_some_and(|t| !(0.0..=2.0).contains(&t)) {
+        return Err("temperature must be between 0 and 2".into());
+    }
+    if top_p.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
+        return Err("top_p must be between 0 and 1".into());
+    }
+    Ok(())
+}
+
+/// Reject what would otherwise generate from an empty or partial prompt.
+fn validate_chat_messages(messages: &[Value]) -> Result<(), String> {
+    if messages.is_empty() {
+        return Err("messages must be a nonempty array".into());
+    }
+    for (i, message) in messages.iter().enumerate() {
+        let role = message.get("role").and_then(Value::as_str).unwrap_or_default();
+        if !matches!(role, "system" | "developer" | "user" | "assistant" | "tool") {
+            return Err(format!(
+                "messages[{i}].role must be system, developer, user, assistant or tool"
+            ));
+        }
+        // Assistant turns may carry only tool_calls or reasoning; every other turn needs content.
+        if role != "assistant" && !matches!(message.get("content"), Some(Value::String(_) | Value::Array(_))) {
+            return Err(format!("messages[{i}].content is required for {role} messages"));
+        }
+    }
+    Ok(())
 }
 
 fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(GenerateParams, bool), String> {
@@ -808,6 +840,8 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
     let max_tokens = max_completion_tokens
         .or(legacy_max_tokens)
         .unwrap_or_else(default_chat_max_tokens);
+    validate_chat_messages(&parsed.messages)?;
+    validate_sampling(parsed.temperature, parsed.top_p)?;
     validate_choices(parsed.n, parsed.stream, parsed.temperature.unwrap_or(0.0))?;
     let thinking = parsed.chat_template_kwargs.unwrap_or_default();
     let reasoning_effort = thinking.resolve(
@@ -907,7 +941,7 @@ impl ChatTemplateKwargs {
         ];
         for flag in flags.into_iter().flatten() {
             if enabled.is_some_and(|previous| previous != flag) {
-                return Err("conflict thinking settings: enable_thinking values disagree".into());
+                return Err("conflicting thinking settings: enable_thinking values disagree".into());
             }
             enabled = Some(flag);
         }
@@ -917,7 +951,7 @@ impl ChatTemplateKwargs {
             .transpose()?;
         if let (Some(enabled), Some(effort)) = (enabled, explicit) {
             if enabled != (effort > 0.0) {
-                return Err("conflict thinking settings: enable_thinking disagrees with reasoning_effort".into());
+                return Err("conflicting thinking settings: enable_thinking disagrees with reasoning_effort".into());
             }
         }
         let default = match enabled {
@@ -2686,6 +2720,49 @@ mod tests {
             let (_, body) = response.split_once("\r\n\r\n").unwrap();
             let error: Value = serde_json::from_str(body).unwrap();
             assert_eq!(error["error"]["type"], "invalid_request_error");
+        }
+    }
+
+    #[test]
+    fn openai_requests_with_empty_messages_or_bad_sampling_are_http_400() {
+        let user = json!([{"role":"user","content":"hi"}]);
+        let cases = [
+            ("/v1/chat/completions", json!({"messages":[]}), "messages must be a nonempty array"),
+            ("/v1/chat/completions", json!({"messages":[{"role":"wizard","content":"hi"}]}), "messages[0].role must be"),
+            ("/v1/chat/completions", json!({"messages":[{"role":"user"}]}), "messages[0].content is required for user messages"),
+            ("/v1/chat/completions", json!({"messages":[{"role":"user","content":"a"},{"role":"tool","content":null}]}), "messages[1].content is required for tool messages"),
+            ("/v1/chat/completions", json!({"messages":user,"temperature":-1}), "temperature must be between 0 and 2"),
+            ("/v1/chat/completions", json!({"messages":user,"temperature":2.5}), "temperature must be between 0 and 2"),
+            ("/v1/chat/completions", json!({"messages":user,"top_p":1.5}), "top_p must be between 0 and 1"),
+            ("/v1/completions", json!({"prompt":"hi","temperature":3}), "temperature must be between 0 and 2"),
+            ("/v1/completions", json!({"prompt":"hi","top_p":-0.1}), "top_p must be between 0 and 1"),
+        ];
+        let requests: Vec<String> = cases
+            .iter()
+            .map(|(path, body, _)| {
+                let body = body.to_string();
+                format!("POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+            })
+            .collect();
+        let responses = serve_raw(ServeConfig::default(), PanicFixture { panics: 0 }, &requests);
+        for ((_, _, expected), response) in cases.iter().zip(responses) {
+            assert!(response.starts_with("HTTP/1.1 400 Bad Request"), "{response}");
+            assert!(response.contains(expected), "expected {expected:?} in {response}");
+        }
+    }
+
+    #[test]
+    fn openai_accepts_assistant_tool_call_turns_and_edge_sampling_values() {
+        let messages = json!([
+            {"role":"developer","content":"Be brief."},
+            {"role":"user","content":[{"type":"text","text":"hi"}]},
+            {"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"c","content":"ok"}
+        ]);
+        for extra in [json!({}), json!({"temperature":0,"top_p":0}), json!({"temperature":2,"top_p":1})] {
+            let mut body = json!({"messages":messages});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            assert!(parse_chat_request::<PanicFixture>(body.to_string().as_bytes()).is_ok(), "{body}");
         }
     }
 
