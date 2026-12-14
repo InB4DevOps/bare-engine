@@ -297,6 +297,179 @@ To reproduce the Bare run, use the command above with `n=32768` and add
 on the vLLM side. [Trial results](../docs/superpowers/plans/2026-12-05-qwen35-32k-attention.md)
 record the measured binaries and raw result locations.
 
+## Uncached prefill vs SGLang on GB10
+
+Both engines ran **`unsloth/Qwen3.8-27B-NVFP4`** on the same DGX Spark.
+At 128K, BARE with staged attention returned the first token in **81.16 s**
+versus **172.16 s** for SGLang `0.5.24.dev1+gcd1dc28`, a difference of
+**90.99 s**. Times are medians with ranges at 16K and 32K; **128K is one
+run per engine**. The last column compares effective prefill throughput.
+
+| Prompt tokens | BARE TTFT, s | SGLang TTFT, s | BARE tok/s | SGLang tok/s | BARE / SGLang |
+|---:|---:|---:|---:|---:|---:|
+| 16,384 | 5.906 (5.902–5.912) | 13.276 (13.243–13.311) | 2,774 | 1,234 | 2.25× |
+| 32,768 | 12.975 (12.964–13.007) | 28.814 (28.743–28.945) | 2,526 | 1,137 | 2.22× |
+| 131,072 | 81.163 | 172.156 | 1,615 | 761 | 2.12× |
+
+Both used the same weights (revision `f0b7c9e722f5565102fff8481c99e4d86ae099c7`),
+FP8 E4M3 KV, a 131,360-token context, batch size one and no drafter. Each
+loaded once and ran alone. After an 8,192-token warmup, each ran three
+16K/32K pairs and one 128K request. The prompts repeat the 31 IDs from the
+[drafter sweep](../crates/bare-model/examples/qwen35_drafter_sweep.rs)
+(`PROSE` then `RUST`), truncated to length.
+
+BARE used 2,048-token prefill chunks, subdividing full attention into
+512-token tiles for the first 16K. SGLang's settings resolved to
+8,192-token chunks, FlashInfer for full attention and Triton for linear
+attention. SGLang ran with CUDA graphs disabled. These measurements apply
+to this configuration and workload.
+
+Time to first token (TTFT) runs from submitting the IDs to receiving one
+greedy token. It includes native request handling and first-token selection.
+Loading, input construction, tokenization, HTTP and subsequent decode are
+excluded. Effective prefill throughput is prompt tokens divided by TTFT.
+BARE reset its caches and checked for zero prefix reuse. SGLang reported
+zero cached tokens and no retractions. The first token matched in all seven
+pairs: `43112` at 16K and `279` at 32K and 128K. This checks only the first
+prediction. See the [individual measurements](qwen3.8-prefill-sglang.csv).
+
+### Sharing packed K/V across warps
+
+We repeated the original BARE `66c1646` workload with staged attention,
+using the same SGLang measurements for comparison. In the
+[raw CSV](qwen3.8-prefill-sglang.csv), `BARE` is the original baseline and
+`BARE-staged` is the version in the table above. At 128K the kernel change
+saved **38.35 s** relative to the BARE baseline.
+
+| Prompt tokens | Baseline TTFT, s | Staged TTFT, s | TTFT reduction | Throughput gain |
+|---:|---:|---:|---:|---:|
+| 16,384 | 6.162 | 5.906 | 4.2% | 1.04× |
+| 32,768 | 14.489 | 12.975 | 10.5% | 1.12× |
+| 131,072 | 119.511 | 81.163 | 32.1% | 1.47× |
+
+**Where the baseline spent time.** A separate Nsight Systems trace of the 128K
+request after the same 8K warmup took 119.47 s. Of 119.31 s of CUDA kernel
+time, `qwen35_flash_packed_long` alone took **76.06 s (63.8%)**.
+KV packing took 1.76 s and merging partials
+took 1.03 s. The packed attention kernels took 0.97 s for the first 16K
+tokens and 18.70 s for the last 16K. All other kernels combined took 5.14 s
+and 5.48 s respectively. For the first 16K, FP8 projections and the
+NVFP4 gate/up and down projections together accounted for 59% of kernel time.
+
+The [staged kernel](../crates/bare-cuda/kernels/qwen35_flash.cuh) copies
+each 32-token stripe into shared memory once per block. Four warps each
+compute 16 queries, overlapping the value copy with attention scores and
+the next key copy with softmax and value accumulation. This removes the
+duplicate score calculation in the old long-context kernel. The FP8 KV
+cache, causal mask, four softmax splits and reduction order stay the same.
+
+After timing the 128K request, we continued greedy decoding in BARE to
+256 tokens total. All 256 IDs matched the original BARE target-only
+drafter sweep (SHA-256 of the little-endian `u32` IDs:
+`2b440dc8483ee64bb909abed843f5ea081b15d0f83597d104d30a365727c9f7c`).
+To check packed against unpacked attention on unaligned prefixes without
+the model weights, run:
+
+```bash
+flock /tmp/bare-gpu.lock cargo test --locked -p bare-cuda --test kbench \
+  qwen35_packed_attention_matches_unpacked_appends -- --ignored --exact
+```
+
+<details>
+<summary>Reproduce the offline timings</summary>
+
+For BARE, use `66c1646` for the baseline or this revision for staged
+attention. Set `BARE_QWEN35_MODEL` as above. Save this as
+`crates/bare-model/examples/qwen35_prefill.rs` and run
+`flock /tmp/bare-gpu.lock cargo run --locked --release -p bare-model --example qwen35_prefill`.
+Both snippets print prompt length, seconds, tokens/s and first token ID.
+
+```rust
+use bare_cuda::{CudaContext, CudaDevice};
+use bare_model::{generate_stream, qwen35::Qwen35Engine, BareModelEngine, SamplingParams};
+use bare_runtime::mem_guard::MemoryGuard;
+use sha2::{Digest, Sha256};
+use std::{env, path::PathBuf, time::Instant};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = PathBuf::from(env::var("BARE_QWEN35_MODEL")?);
+    let ctx = CudaContext::primary(&CudaDevice::get(0)?)?;
+    let guard = MemoryGuard::new(Default::default());
+    let mut engine = Qwen35Engine::load_with_mtp_depth(&model, ctx, &guard, 131360, 0)?;
+    let seq = [
+        5836, 279, 10849, 11, 279, 2545, 13159, 4661, 279, 6522, 8556, 2542, 625, 39507, 51532,
+        25, 43112, 72, 18, 17, 2387, 1411, 585, 18, 17, 313, 198, 262, 11604, 18879, 363,
+    ];
+    let greedy = SamplingParams::default();
+    for n in [8192, 16384, 32768, 16384, 32768, 16384, 32768, 131072] {
+        let ids: Vec<_> = seq.iter().copied().cycle().take(n).collect();
+        engine.reset_caches()?;
+        assert_eq!(engine.pos(), 0);
+        assert_eq!(engine.prefix_reuse_len(&ids), 0);
+        let start = Instant::now();
+        let out = generate_stream(&mut engine, &ids, 1, &greedy, &mut |_| true)?;
+        let seconds = start.elapsed().as_secs_f64();
+        assert_eq!(engine.pos(), n);
+        assert_eq!(out.token_ids.len(), 1);
+        if n != 8192 {
+            println!("{n} {seconds} {} {}", n as f64 / seconds, out.token_ids[0]);
+        }
+        if n == 131072 {
+            let mut ids = out.token_ids;
+            while ids.len() < 256 {
+                ids.push(engine.decode_step(*ids.last().unwrap())?);
+            }
+            let mut hash = Sha256::new();
+            for id in ids {
+                hash.update(id.to_le_bytes());
+            }
+            eprintln!("128K greedy SHA-256: {:x}", hash.finalize());
+        }
+    }
+    Ok(())
+}
+```
+
+Check the printed SHA-256 against the BARE digest above.
+
+For SGLang `0.5.24.dev1+gcd1dc28` (PyTorch `2.14.1+cu130`), run the following
+as a Python file in the ARM64 image
+`docker.io/lmsysorg/sglang@sha256:a574b8c4d271459718a64f9dacd5ba373fcd4e75ee99770abeab4203557eccbd`.
+Give the container GPU access, 4 GiB shared memory and the same model files
+at `/weights` (resolve any symlinks into the Hugging Face cache).
+
+```python
+import time
+import sglang as sgl
+
+if __name__ == "__main__":
+    seq = [5836, 279, 10849, 11, 279, 2545, 13159, 4661, 279, 6522,
+           8556, 2542, 625, 39507, 51532, 25, 43112, 72, 18, 17, 2387,
+           1411, 585, 18, 17, 313, 198, 262, 11604, 18879, 363]
+    engine = sgl.Engine(
+        model_path="/weights", language_only=True, skip_tokenizer_init=True,
+        context_length=131360, max_total_tokens=139264, max_running_requests=1,
+        disable_radix_cache=True, mem_fraction_static=0.65,
+        kv_cache_dtype="fp8_e4m3", disable_cuda_graph=True,
+    )
+    try:
+        for n in [8192, 16384, 32768, 16384, 32768, 16384, 32768, 131072]:
+            ids = (seq * (n // len(seq) + 1))[:n]
+            params = dict(temperature=0, max_new_tokens=1)
+            start = time.perf_counter()
+            out = engine.generate(input_ids=ids, sampling_params=params)
+            seconds = time.perf_counter() - start
+            meta = out["meta_info"]
+            assert meta["cached_tokens"] == 0 and meta["prompt_tokens"] == n
+            assert len(out["output_ids"]) == meta["completion_tokens"] == 1
+            if n != 8192:
+                print(n, seconds, n / seconds, out["output_ids"][0])
+    finally:
+        engine.shutdown()
+```
+
+</details>
+
 ## Accuracy against the checkpoint
 
 The independent reference is vLLM 0.29.0, PyTorch 2.13.0+cu130, FlashInfer 0.6.18, compressed-tensors 0.17.0, Transformers 5.16.1 and tokenizers 0.23.2. The reference loads the same compressed-tensors weights: group-16 NVFP4 W4A4 MLPs at layers 0–55; dynamic per-token activation / per-channel weight FP8 projections in attention, the final eight MLPs and the LM head. The 16 full-attention layers use static E4M3 KV with the checkpoint's per-layer K/V scales. The 48 gated delta-rule layers use FP32 recurrent state and BF16 convolution history.

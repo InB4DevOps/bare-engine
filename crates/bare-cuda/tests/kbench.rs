@@ -2607,6 +2607,93 @@ fn kbench_qwen35_projection() {
 
 #[test]
 #[ignore = "needs a GB10 GPU"]
+fn qwen35_packed_attention_matches_unpacked_appends() {
+    use bare_cuda::qwen35_kernels::{AttentionCache, AttentionNorm, Qwen35Kernels};
+
+    const ROWS: usize = 260;
+    const Q: usize = 24 * 256;
+    const KV: usize = 4 * 256;
+    let dev = CudaDevice::get(0).unwrap();
+    let _ctx = CudaContext::primary(&dev).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    let mut fixture = &include_bytes!("fixtures/qwen35/attention.bin")[..];
+    let mut upload = |bytes, copies| {
+        let data = fixture.split_off(..bytes).unwrap().repeat(copies);
+        let buf = DeviceBuffer::alloc(data.len()).unwrap();
+        bare_cuda::copy_to_device_sync(buf.as_device_ptr(), &data).unwrap();
+        buf
+    };
+    let scales = upload(4, 1);
+    let qw = upload(512, 1);
+    let kw = upload(512, 1);
+    let norm = AttentionNorm {
+        q_weight: qw.as_device_ptr(),
+        k_weight: kw.as_device_ptr(),
+        eps: 1e-6,
+        rope_theta: 10_000_000.,
+    };
+    // Repeat the fixture's four projected rows. Both starts leave partial
+    // query tiles, cross a split-width boundary and end in a partial stripe.
+    let qg = upload(4 * 4 * Q, ROWS / 4);
+    let k = upload(4 * 2 * KV, ROWS / 4);
+    let v = upload(4 * 2 * KV, ROWS / 4);
+    let scratch = DeviceBuffer::alloc(Qwen35Kernels::attention_scratch_bytes(ROWS as u32)).unwrap();
+    for base in [257, 16_387] {
+        let capacity = base + ROWS;
+        let planes = [0, 1].map(|plane| {
+            let mut buf = DeviceBuffer::alloc_managed(capacity * KV).unwrap();
+            let host = unsafe { buf.as_host_slice_mut::<u8>() };
+            for (i, byte) in host[..base * KV].iter_mut().enumerate() {
+                // Finite E4M3 values that vary across stripes and channels.
+                *byte = ((i / KV + i * (plane + 1)) % 121) as u8;
+            }
+            buf
+        });
+        let cache = AttentionCache {
+            key: planes[0].as_device_ptr(),
+            value: planes[1].as_device_ptr(),
+            k_scale: scales.as_device_ptr(),
+            v_scale: scales.as_device_ptr() + 2,
+            capacity: capacity as u32,
+        };
+        let append = |batch: usize| {
+            let out = DeviceBuffer::alloc_managed(ROWS * 2 * Q).unwrap();
+            for row in (0..ROWS).step_by(batch) {
+                unsafe {
+                    kernels.full_attention(
+                        &stream,
+                        qg.as_device_ptr() + (row * 4 * Q) as u64,
+                        k.as_device_ptr() + (row * 2 * KV) as u64,
+                        v.as_device_ptr() + (row * 2 * KV) as u64,
+                        norm,
+                        cache,
+                        (base + row) as u32,
+                        batch.min(ROWS - row) as u32,
+                        scratch.as_device_ptr(),
+                        out.as_device_ptr() + (row * 2 * Q) as u64,
+                    )
+                }
+                .unwrap();
+            }
+            stream.synchronize().unwrap();
+            unsafe { out.as_host_slice::<u16>() }.to_vec()
+        };
+        // 52-row appends use the unpacked kernel with the same absolute positions.
+        let reference = append(52);
+        let packed = append(ROWS);
+        if let Some(i) = packed.iter().zip(reference).position(|(a, b)| *a != b) {
+            panic!(
+                "packed attention differs at token {}, channel {}",
+                base + i / Q,
+                i % Q
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GB10 GPU"]
 fn kbench_qwen35_full_attention() {
     check_qwen35_full_attention(
         include_bytes!("fixtures/qwen35/attention.bin"),

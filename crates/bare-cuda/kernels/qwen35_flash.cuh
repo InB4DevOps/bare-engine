@@ -58,6 +58,26 @@ __device__ __forceinline__ uint2 flash_load(const uint4* p) {
             : "=r"(b.x), "=r"(b.y) : "r"(addr) : "memory");
     return b;
 }
+
+// Each 32-token stripe is already in MMA lane order. Four warps copy
+// eight 16-byte vectors per thread and reuse the whole stripe.
+__device__ __forceinline__ void flash_stage(uint4 (&tile)[32][32], const uint2* packed,
+                                           size_t start) {
+    const auto* src = reinterpret_cast<const uint4*>(packed) + start * 32;
+#pragma unroll
+    for (int i = 0; i < 32; i += 4) {
+        int row = i + threadIdx.x / 32, lane = threadIdx.x % 32;
+        uint32_t addr = __cvta_generic_to_shared(&tile[row][lane]);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                     :: "r"(addr), "l"(src + i * 32 + threadIdx.x) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+__device__ __forceinline__ void flash_wait_stage() {
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+}
 }  // namespace
 
 // Pack a KV head once per prompt chunk in the lane layout of the two MMA
@@ -148,7 +168,17 @@ __device__ __forceinline__ void flash_body(
             output[i][1] = p[offset + 1];
         }
     }
+    if constexpr (Packed) {
+        static_assert(ValueWarps == 1 && Mode == FlashMode::Causal);
+        if (split * span < end) flash_stage(sk, keys, split * span);
+    }
     for (size_t start = tail ? whole : split * span; start < end; start += 32) {
+        // Wait for K and for all warps to finish using the previous V.
+        // Overlap this stripe's V copy with the score MMAs.
+        if constexpr (Packed) {
+            flash_wait_stage();
+            flash_stage(sv, values, start);
+        }
 #pragma unroll
         for (int i = t; !Packed && i < 32 * 32; i += block_threads) {
             int row = i / 32, chunk = i % 32;
@@ -185,8 +215,7 @@ __device__ __forceinline__ void flash_body(
             for (int n = 0; n < 4; ++n) {
                 uint2 k;
                 if constexpr (Packed) {
-                    size_t off = ((start / 16 + n / 2) * 16 + d) * 32 + lane;
-                    uint4 v = reinterpret_cast<const uint4*>(keys)[off];
+                    uint4 v = sk[(n / 2) * 16 + d][lane];
                     k = n % 2 ? make_uint2(v.z, v.w) : make_uint2(v.x, v.y);
                 } else {
                     k = flash_load<false>(&sk[n * 8 + lane % 8][(2 * d + lane / 8 % 2) ^ (lane % 8)]);
@@ -194,6 +223,11 @@ __device__ __forceinline__ void flash_body(
                 flash_mma(scores[n], q[d][0], q[d][1], q[d][2], q[d][3], k);
             }
         }
+        }
+        if constexpr (Packed) {
+            // V is ready and K is free. Fetch the next K during softmax and PV.
+            flash_wait_stage();
+            if (start + 32 < end) flash_stage(sk, keys, start + 32);
         }
         uint32_t probabilities[4][2];
         float old[2];
@@ -234,8 +268,7 @@ __device__ __forceinline__ void flash_body(
             for (int k = 0; k < 2; ++k) {
                 uint2 v;
                 if constexpr (Packed) {
-                    size_t off = ((start / 16 + k) * 16 + c / 2) * 32 + lane;
-                    uint4 x = reinterpret_cast<const uint4*>(values)[off];
+                    uint4 x = sv[k * 16 + c / 2][lane];
                     v = c % 2 ? make_uint2(x.z, x.w) : make_uint2(x.x, x.y);
                 } else {
                     v = flash_load<true>(&sv[k * 16 + lane % 16][c ^ (lane % 8)]);
@@ -283,12 +316,6 @@ extern "C" __global__ void qwen35_flash_packed(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
     uint32_t position, uint32_t rows, float* partials, uint32_t kv) {
     flash_body<true>(query, keys, values, k_scale, position, rows, partials, kv);
-}
-
-extern "C" __global__ void qwen35_flash_packed_long(
-    const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
-    uint32_t position, uint32_t rows, float* partials, uint32_t kv) {
-    flash_body<true, 2>(query, keys, values, k_scale, position, rows, partials, kv);
 }
 
 // For small query batches, spend four warps on the value channels of a
