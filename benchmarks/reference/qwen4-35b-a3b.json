@@ -1,0 +1,178 @@
+{
+  "about": "Pinned greedy output hashes for Qwen4-35B-A3B on GB10. EXACT pins never change except with --force --reason (see scripts/bare_reference.py). FAST pins are separate; while FAST has no reordered kernels it must equal EXACT.",
+  "model": "Qwen4-35B-A3B",
+  "base_flags": [
+    "--chat",
+    "--reasoning-effort",
+    "off"
+  ],
+  "prompts": {
+    "code": {
+      "text": "Write a generic LRU cache in Rust with get, put and capacity eviction, using a HashMap and a VecDeque. Answer with code only.",
+      "tokens": 256
+    },
+    "copy": {
+      "file": "benchmarks/v0.9-qwen4/copy_prompt.txt",
+      "tokens": 384
+    },
+    "prose": {
+      "text": "Write a technical essay about how unified memory changes LLM inference on small desktop machines.",
+      "tokens": 256
+    },
+    "json": {
+      "text": "Return 8 European cities with their country, population and a one-sentence description.",
+      "tokens": 256
+    }
+  },
+  "adapters": {
+    "hermes": {
+      "path": "~/.cache/bare/loras/dymoo--Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA"
+    }
+  },
+  "cases": [
+    {
+      "id": "base/code/plain",
+      "prompt": "code",
+      "flags": []
+    },
+    {
+      "id": "base/code/dflash2",
+      "prompt": "code",
+      "flags": [
+        "--drafter",
+        "dflash2"
+      ]
+    },
+    {
+      "id": "base/copy/plain",
+      "prompt": "copy",
+      "flags": []
+    },
+    {
+      "id": "base/copy/dflash2",
+      "prompt": "copy",
+      "flags": [
+        "--drafter",
+        "dflash2"
+      ]
+    },
+    {
+      "id": "base/prose/plain",
+      "prompt": "prose",
+      "flags": []
+    },
+    {
+      "id": "base/prose/dflash2",
+      "prompt": "prose",
+      "flags": [
+        "--drafter",
+        "dflash2"
+      ]
+    },
+    {
+      "id": "base/json/plain",
+      "prompt": "json",
+      "flags": []
+    },
+    {
+      "id": "base/json/dflash2",
+      "prompt": "json",
+      "flags": [
+        "--drafter",
+        "dflash2"
+      ]
+    },
+    {
+      "id": "hermes/code/plain",
+      "prompt": "code",
+      "flags": [],
+      "adapter": "hermes"
+    },
+    {
+      "id": "hermes/code/dflash2",
+      "prompt": "code",
+      "flags": [
+        "--drafter",
+        "dflash2"
+      ],
+      "adapter": "hermes"
+    },
+    {
+      "id": "hermes/copy/plain",
+      "prompt": "copy",
+      "flags": [],
+      "adapter": "hermes"
+    },
+    {
+      "id": "hermes/copy/dflash2",
+      "prompt": "copy",
+      "flags": [
+        "--drafter",
+        "dflash2"
+      ],
+      "adapter": "hermes"
+    },
+    {
+      "id": "hermes/prose/plain",
+      "prompt": "prose",
+      "flags": [],
+      "adapter": "hermes"
+    },
+    {
+      "id": "hermes/prose/dflash2",
+      "prompt": "prose",
+      "flags": [
+        "--drafter",
+        "dflash2"
+      ],
+      "adapter": "hermes"
+    },
+    {
+      "id": "hermes/json/plain",
+      "prompt": "json",
+      "flags": [],
+      "adapter": "hermes"
+    },
+    {
+      "id": "hermes/json/dflash2",
+      "prompt": "json",
+      "flags": [
+        "--drafter",
+        "dflash2"
+      ],
+      "adapter": "hermes"
+    },
+    {
+      "id": "base/code/plain-bf16",
+      "prompt": "code",
+      "dense": "bf16",
+      "flags": []
+    }
+  ],
+  "expected": {
+    "exact": {
+      "base/code/plain": "975921900103185955",
+      "base/code/dflash2": "975921900103185955",
+      "base/copy/plain": "8701385742737536510",
+      "base/copy/dflash2": "8701385742737536510",
+      "base/prose/plain": "7192270025290680985",
+      "base/prose/dflash2": "7192270025290680985",
+      "base/json/plain": "14764193249012084143",
+      "base/json/dflash2": "14764193249012084143",
+      "hermes/code/plain": "4695734347444000232",
+      "hermes/code/dflash2": "4695734347444000232",
+      "hermes/copy/plain": "1602964326327458529",
+      "hermes/copy/dflash2": "1602964326327458529",
+      "hermes/prose/plain": "6260087173929138598",
+      "hermes/prose/dflash2": "6260087173929138598",
+      "hermes/json/plain": "2095213536199305506",
+      "hermes/json/dflash2": "2095213536199305506",
+      "base/code/plain-bf16": "7828385594748209589"
+    },
+    "fast": {}
+  },
+  "recorded_on": {
+    "exact": "v0.9.1 (8054215), 2026-12-14"
+  },
+  "history": []
+}

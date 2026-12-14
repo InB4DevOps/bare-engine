@@ -5,9 +5,15 @@ BARE is a single-target engine: Rust + the CUDA Driver API on NVIDIA GB10
 
 - `cargo clippy --workspace --all-targets --locked -- -D warnings` is clean (zero warnings).
 - `cargo test --workspace --locked` passes on a GB10 (GPU tests included).
-- No quality regressions: greedy token hashes stay identical unless a change is
-  intentionally numeric, in which case the PR reports NLL against a reference.
-- No speed regressions: include before/after `bare bench` numbers for hot paths.
+- No quality regressions. BARE EXACT, the default, is bit-for-bit identical to
+  the pinned reference: `qwen4_pinned_engine_digests` (in `cargo test`) and
+  `python3 scripts/bare_reference.py check` must both pass unchanged. A kernel
+  that sums in a different order at the same precision belongs only in BARE FAST
+  (`--mode fast`), with its own pins and quality limits fixed before measuring.
+  Nothing may lower precision or approximate in either mode. EXACT pins change
+  only with `record --force --reason`, and the PR says why.
+- No speed regressions: include before/after numbers for hot paths, from
+  `python3 scripts/bare_reference.py ab` (interleaved A B B A, identical output).
 - `crates/bare-server` stays free of CUDA and `bare-model` (serde + serde_json only).
 - Run GPU work under `flock /tmp/bare-gpu.lock <cmd>` on shared machines.
 

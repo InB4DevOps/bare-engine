@@ -1555,3 +1555,134 @@ fn qwen4_stage1a_prefill_1024_matches_512_all_states_taps_logits_and_fallbacks()
         }
     }
 }
+
+/// FNV-1a 64 over every byte the engine produced: one value that changes if any bit does.
+struct Digest(u64);
+
+impl Digest {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+    fn bytes(&mut self, data: &[u8]) {
+        for &b in data {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn words(&mut self, data: &[u32]) {
+        for w in data {
+            self.bytes(&w.to_le_bytes());
+        }
+    }
+    fn hex(&self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
+/// Every byte the synthetic engine produces on a fixed trace: long prefill, verify
+/// blocks, commit, decode, device accept and DFlash2 greedy generation.
+fn engine_digest(dir: &Path, mode: ExpertMode, fp8: bool) -> String {
+    let mut d = Digest::new();
+    let mut engine = engine_with(dir, mode, fp8);
+    let t67 = fixture("t67").prompt_ids;
+    let t301 = fixture("t301").prompt_ids;
+    let logits = |d: &mut Digest, e: &Qwen4Engine| d.words(&bits(e.logits()));
+
+    engine.reset_caches().unwrap();
+    d.words(&[engine.prefill(&t301).unwrap()]);
+    logits(&mut d, &engine);
+    for _ in 0..4 {
+        let next = engine.decode_step(*t301.last().unwrap()).unwrap();
+        d.words(&[next]);
+        logits(&mut d, &engine);
+        d.bytes(&taps_bytes(&engine, 1));
+    }
+
+    engine.reset_caches().unwrap();
+    engine.prefill(&t67[..21]).unwrap();
+    logits(&mut d, &engine);
+    let (argmax, _) = engine.verify_block_argmax(&t67[21..29]).unwrap();
+    d.words(&argmax);
+    logits(&mut d, &engine);
+    d.bytes(&taps_bytes(&engine, 8));
+    engine.commit_verified(3).unwrap();
+    for &t in &t67[24..27] {
+        d.words(&[engine.decode_step(t).unwrap()]);
+        logits(&mut d, &engine);
+    }
+    let out = engine.verify_accept_commit(&t67[27..35], None, 8).unwrap();
+    d.words(&out.emitted);
+    logits(&mut d, &engine);
+    d.bytes(&taps_bytes(&engine, 8));
+
+    engine.reset_caches().unwrap();
+    let guard = MemoryGuard::new(Default::default());
+    let mut draft = DFlash2Engine::load(&dir.join("Dflash2"), &engine, &guard, 512).unwrap();
+    let options = SpecOptions {
+        max_new_tokens: 24,
+        draft_steps: 4,
+    };
+    let spec = generate_dflash2_greedy(&mut engine, &mut draft, &t67, options, None).unwrap();
+    d.words(&spec.generation.token_ids);
+    d.hex()
+}
+
+#[derive(serde::Serialize, Deserialize, Default)]
+struct PinnedDigests {
+    /// `checkpoint_fingerprint` of the synthetic checkpoint the digests were taken on.
+    checkpoint: String,
+    /// Commit (or release) the digests were recorded on.
+    recorded_on: String,
+    digests: std::collections::BTreeMap<String, String>,
+}
+
+/// EXACT gate below the kernel level: the synthetic engine's output bytes must equal
+/// the digests pinned in `fixtures/qwen4_synth/digests.json`, bit for bit, so any
+/// kernel or scheduling change that moves one bit fails here. Record new pins only on
+/// the reference commit: `BARE_RECORD_DIGESTS=<commit> cargo test ... pinned`.
+#[test]
+fn qwen4_pinned_engine_digests() {
+    let _serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if bare_cuda::CudaDevice::count().unwrap_or(0) == 0 {
+        return;
+    }
+    let dir = synthetic();
+    let path = fixtures().join("digests.json");
+    let checkpoint: String = checkpoint_fingerprint(&dir)
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut got = std::collections::BTreeMap::new();
+    for (mode, fp8) in [
+        (ExpertMode::W4A4, false),
+        (ExpertMode::W4A4, true),
+        (ExpertMode::W4A16, false),
+        (ExpertMode::W4A16, true),
+    ] {
+        let key = format!("{mode:?} fp8_dense={fp8}");
+        let first = engine_digest(&dir, mode, fp8);
+        assert_eq!(engine_digest(&dir, mode, fp8), first, "{key}: not deterministic run to run");
+        got.insert(key, first);
+    }
+    if let Ok(commit) = std::env::var("BARE_RECORD_DIGESTS") {
+        let pins = PinnedDigests { checkpoint, recorded_on: commit, digests: got };
+        let text = serde_json::to_string_pretty(&pins).unwrap();
+        std::fs::write(&path, format!("{text}\n")).unwrap();
+        eprintln!("recorded {}", path.display());
+        return;
+    }
+    let pins: PinnedDigests = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| panic!("no pinned digests at {}: record them on the reference commit", path.display()));
+    assert_eq!(
+        pins.checkpoint, checkpoint,
+        "the synthetic checkpoint differs from the one the digests were pinned on; regenerate it with scripts/gen_qwen4_synth.py --seed 20261208 (same torch) or re-pin on the reference commit"
+    );
+    for (key, want) in &pins.digests {
+        let have = got.get(key).unwrap_or_else(|| panic!("{key}: no longer run"));
+        assert_eq!(have, want, "{key}: output bytes differ from the pinned reference ({})", pins.recorded_on);
+    }
+    assert_eq!(got.len(), pins.digests.len(), "unpinned configurations: record them on the reference commit");
+    eprintln!("{} configurations match the pinned digests ({})", got.len(), pins.recorded_on);
+}
