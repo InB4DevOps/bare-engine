@@ -236,7 +236,6 @@ pub(crate) struct BenchView {
     /// `Some` selects the local prompt caption (`cold load`).
     cold_load_ms: Option<f64>,
     output_hash: Option<String>,
-    endpoint_host: Option<String>,
     emit_json: bool,
     json: Value,
 }
@@ -257,13 +256,6 @@ struct Observation {
     first_token_ms: Option<f64>,
     last_token_ms: Option<f64>,
     took_ms: f64,
-}
-
-struct Tile {
-    title: String,
-    value: String,
-    detail: String,
-    caption: String,
 }
 
 pub(crate) fn path_label(dir: &Path) -> String {
@@ -332,7 +324,6 @@ pub(crate) fn render_local(report: LocalReport) -> String {
         gpu_power_mw: snapshot_mw,
         cold_load_ms: Some(report.cold_load_ms),
         output_hash: report.output_hash,
-        endpoint_host: None,
         emit_json: report.presentation.json,
         json,
     };
@@ -1011,7 +1002,6 @@ pub(crate) fn benchmark_ctx_sweep(opts: &HttpBench) -> Result<BenchView, String>
         gpu_power_mw: None,
         cold_load_ms: None,
         output_hash: None,
-        endpoint_host: Some(endpoint_host(&endpoint)),
         emit_json: opts.json && opts.json_out.is_none(),
         json,
     })
@@ -2089,7 +2079,6 @@ fn view_from_http_suite(
         gpu_power_mw: snapshot.and_then(|shot| shot.gpu_power_mw),
         cold_load_ms: None,
         output_hash: None,
-        endpoint_host: Some(endpoint_host(endpoint)),
         emit_json: opts.json && opts.json_out.is_none(),
         json,
     }
@@ -2173,7 +2162,6 @@ fn view_from_http(
         gpu_power_mw: snapshot.and_then(|shot| shot.gpu_power_mw),
         cold_load_ms: None,
         output_hash: None,
-        endpoint_host: Some(endpoint_host(endpoint)),
         emit_json: opts.json && opts.json_out.is_none(),
         json,
     }
@@ -2190,18 +2178,6 @@ fn memory_from_snapshot(snapshot: &MonitorSnapshot) -> Option<MemoryStats> {
         total_bytes: memory.total_bytes,
         available_bytes: available,
     })
-}
-
-fn endpoint_host(endpoint: &str) -> String {
-    let authority = endpoint.strip_prefix("http://").unwrap_or(endpoint);
-    if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']')
-            .next()
-            .map(|host| format!("[{host}]"))
-            .unwrap_or_else(|| authority.to_owned())
-    } else {
-        authority.split(':').next().unwrap_or(authority).to_owned()
-    }
 }
 
 fn host_memory() -> Option<MemoryStats> {
@@ -2364,7 +2340,6 @@ mod tests {
             gpu_power_mw: power,
             cold_load_ms: local.then_some(1500.0),
             output_hash: local.then_some("abcdef0123456789".into()),
-            endpoint_host: (!local).then_some("127.0.0.1".into()),
             emit_json: false,
             json: json!({"decode_tok_s": 146.0}),
         }
