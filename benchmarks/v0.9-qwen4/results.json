@@ -1,6 +1,6 @@
 {
  "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
- "version": "0.9.0",
+ "version": "0.9.1",
  "decode_status": "Single-stream · temp 0.0 · 256–384 tok · speculative output = plain output",
  "decode": [
   {
