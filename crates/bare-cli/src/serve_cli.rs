@@ -754,8 +754,9 @@ impl Display {
         }
         if opts.use_spec {
             match opts.drafter_choice {
-                DrafterChoice::Dspark => steps.push(Step::Dspark),
+                DrafterChoice::Auto | DrafterChoice::Dspark => steps.push(Step::Dspark),
                 DrafterChoice::Dflash2(_) => steps.push(Step::Dflash),
+                DrafterChoice::SoloSpec(_) => steps.push(Step::Adapters),
             }
             steps.push(Step::Graphs);
         }

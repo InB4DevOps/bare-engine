@@ -89,17 +89,18 @@ extern "C" __global__ void qwen35_flash_pack(const uint2* keys, const uint2* val
     }
 }
 
-template <bool Packed, int ValueWarps = 1, bool SharedScores = false>
+template <bool Packed, int ValueWarps = 1, bool SharedScores = false, bool Solo = false>
 __device__ __forceinline__ void flash_body(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
-    uint32_t position, uint32_t rows, float* partials, unsigned kv
+    uint32_t position, uint32_t rows, float* partials, unsigned kv,
+    uint32_t prefix = 0, const int* path = nullptr
 ) {
     const int t = threadIdx.x, warp = t / 32, lane = t % 32, group = lane / 4, sub = lane % 4;
     const unsigned split = blockIdx.y % 4;
     const size_t first = size_t(position) * 6;
     constexpr int block_threads = ValueWarps == 8 ? 256 : 128;
     constexpr int query_tile = (block_threads / 32 / ValueWarps) * 16;
-    const size_t tile = first / query_tile * query_tile + size_t(blockIdx.x) * query_tile;
+    const size_t tile = Solo ? first : first / query_tile * query_tile + size_t(blockIdx.x) * query_tile;
     const size_t base = tile / 64 * 64;
     const size_t index = tile + (warp / ValueWarps) * 16 + group;
     constexpr int channels = 32 / ValueWarps;
@@ -130,7 +131,8 @@ __device__ __forceinline__ void flash_body(
         for (int i = t; !Packed && i < 32 * 32; i += block_threads) {
             int row = i / 32, chunk = i % 32;
             size_t pos = start + row;
-            size_t offset = (pos * 4 + kv) * 32 + chunk;
+            size_t source = Solo && pos < size_t(position) + rows ? solo_row(pos, prefix, path) : pos;
+            size_t offset = (source * 4 + kv) * 32 + chunk;
             uint2 zero = make_uint2(0, 0);
             sk[row][chunk ^ (row % 8)] = flash_unpack8(pos < size_t(position) + rows ? keys[offset] : zero);
             sv[row][chunk ^ (row % 8)] = flash_values8(pos < size_t(position) + rows ? values[offset] : zero);

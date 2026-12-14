@@ -11,8 +11,15 @@ use std::path::Path;
 pub const PREFILL_CHUNK: usize = 2048;
 mod draft;
 mod flash;
+mod solo;
 use draft::Draft;
 use flash::Flash;
+use solo::{Solo, Pass};
+
+enum Drafter<'a> {
+    Flash(&'a Path),
+    Solo(&'a Path),
+}
 
 fn cuda(e: CudaError) -> String {
     e.to_string()
@@ -40,6 +47,8 @@ pub struct Qwen35Engine {
     // Graphs retain device addresses. Drop them before the stream and arenas.
     flash: Option<Flash>,
     flash_active: bool,
+    solo: Option<Solo>,
+    solo_active: bool,
     decode_graphs: Vec<std::sync::OnceLock<bare_cuda::CudaGraphExec>>,
     kernels: Qwen35Kernels,
     stream: CudaStream,
@@ -106,7 +115,16 @@ impl Qwen35Engine {
         max_seq_len: usize,
         drafter: &Path,
     ) -> Result<Self, String> {
-        Self::load_configured(dir, ctx, guard, max_seq_len, 0, Some(drafter))
+        Self::load_configured(dir, ctx, guard, max_seq_len, 0, Some(Drafter::Flash(drafter)))
+    }
+    pub fn load_with_solospec(
+        dir: &Path,
+        ctx: CudaContext,
+        guard: &MemoryGuard,
+        max_seq_len: usize,
+        pair: &Path,
+    ) -> Result<Self, String> {
+        Self::load_configured(dir, ctx, guard, max_seq_len, 0, Some(Drafter::Solo(pair)))
     }
     fn load_configured(
         dir: &Path,
@@ -114,11 +132,11 @@ impl Qwen35Engine {
         guard: &MemoryGuard,
         max_seq_len: usize,
         depth: usize,
-        drafter: Option<&Path>,
+        drafter: Option<Drafter<'_>>,
     ) -> Result<Self, String> {
         let config = Qwen35Config::from_file(dir.join("config.json"))?;
-        let sampleable_vocab =
-            crate::tokenizer::BareTokenizer::from_dir(dir)?.contiguous_vocab_size(VOCAB)?;
+        let tokenizer = crate::tokenizer::BareTokenizer::from_dir(dir)?;
+        let sampleable_vocab = tokenizer.contiguous_vocab_size(VOCAB)?;
         if sampleable_vocab <= 248_046 {
             return Err("Qwen35 tokenizer is missing required generation EOS IDs".into());
         }
@@ -131,9 +149,17 @@ impl Qwen35Engine {
         if let Some(binding) = &draft {
             binding.include_depth(&mut plan, max_seq_len, chunk, depth)?;
         }
-        if let Some(dir) = drafter {
+        if let Some(Drafter::Flash(dir)) = drafter {
             Flash::budget(dir, &mut plan, max_seq_len, chunk, sampleable_vocab)?;
         }
+        let pair = if let Some(Drafter::Solo(path)) = drafter {
+            if tokenizer.encode("<|fim_pad|>", false)? != [solo::MASK] || sampleable_vocab <= solo::MASK as usize {
+                return Err("SoloSpec requires the Qwen3.8 <|fim_pad|> token".into());
+            }
+            Some(solo::Pair::open(path, &binding, &mut plan)?)
+        } else {
+            None
+        };
         plan.guarded_budget(guard)?;
         ctx.set_current().map_err(cuda)?;
         let alloc = |n: u64| DeviceBuffer::alloc(n as usize).map_err(cuda);
@@ -149,6 +175,8 @@ impl Qwen35Engine {
         let mut engine = Self {
             flash: None,
             flash_active: false,
+            solo: None,
+            solo_active: false,
             decode_graphs: (0..LAYERS).map(|_| Default::default()).collect(),
             kernels: Qwen35Kernels::load().map_err(cuda)?,
             stream: CudaStream::new().map_err(cuda)?,
@@ -171,8 +199,11 @@ impl Qwen35Engine {
             draft_active: depth != 0,
             ctx,
         };
-        if let Some(dir) = drafter {
+        if let Some(Drafter::Flash(dir)) = drafter {
             engine.flash = Some(Flash::load(&engine, dir, guard, chunk)?);
+        }
+        if let Some(pair) = pair {
+            engine.solo = Some(pair.load(&engine)?);
         }
         engine.reset_caches()?;
         Ok(engine)
@@ -275,6 +306,7 @@ impl Qwen35Engine {
         // resetting the entire hybrid state. Commit only after the logits transfer.
         self.valid = false;
         self.finish_flash_block()?;
+        self.finish_solo_block()?;
         if let Some(d) = self.draft.as_mut() {
             d.pending.clear();
             d.prepared = None;
@@ -389,6 +421,10 @@ impl BareModelEngine for Qwen35Engine {
     fn reset_caches(&mut self) -> Result<(), String> {
         self.valid = false;
         self.flash_active = self.flash.is_some();
+        self.solo_active = self.solo.is_some();
+        if let Some(s) = &mut self.solo {
+            s.clear();
+        }
         if let Some(f) = &mut self.flash {
             f.clear();
         }
@@ -418,6 +454,7 @@ impl BareModelEngine for Qwen35Engine {
         self.prefill(&[token])
     }
     fn prepare_generation(&mut self, greedy: bool) {
+        self.solo_active = greedy && self.solo.is_some();
         self.flash_active =
             self.flash.is_some() && greedy && (self.position == 0 || self.flash_active);
         // A live target-only prefix has no draft KV and cannot switch to MTP.
@@ -427,13 +464,17 @@ impl BareModelEngine for Qwen35Engine {
     fn greedy_step(&mut self, token: u32, remaining: usize) -> Result<u32, String> {
         if self.flash_active {
             self.flash_step(token, remaining)
+        } else if self.solo_active {
+            self.solo_step(token, remaining)
         } else {
             self.decode_greedy_step(token, remaining)
         }
     }
     fn logits(&self) -> &[f32] {
         if self.valid && self.position > 0 {
-            self.flash.as_ref().and_then(|f| f.logits_at(self.position)).unwrap_or(&self.logits)
+            self.flash.as_ref().and_then(|f| f.logits_at(self.position))
+                .or_else(|| self.solo.as_ref()?.logits_at(self.position))
+                .unwrap_or(&self.logits)
         } else {
             &[]
         }
@@ -474,6 +515,7 @@ enum LastLayerRows {
 
 struct Chunk<'a> {
     e: &'a Qwen35Engine,
+    solo: Option<Pass>,
     rows: u32,
     residual: u64,
     branch: u64,
@@ -511,6 +553,8 @@ impl<'a> Chunk<'a> {
         }
         let graphs = if checkpoint || !layers.is_empty() || e.draft.is_some() {
             None
+        } else if let Some(pass) = self.solo {
+            Some(&e.solo.as_ref().unwrap().graphs[pass as usize])
         } else if self.rows == 1 {
             Some(&e.decode_graphs)
         } else if self.rows == 8 && e.flash_active {
@@ -526,7 +570,7 @@ impl<'a> Chunk<'a> {
                 let prune = i + 1 == e.weights.layers.len()
                     && last_layer_rows != LastLayerRows::All
                     && !(e.flash_active && e.flash.as_ref().unwrap().taps.contains(&i));
-                self.full(w, full, pos, prune).map_err(cuda)?;
+                self.full(w, full, pos, prune, i).map_err(cuda)?;
                 if prune {
                     // Every layer's KV is now complete. Only the prompt's
                     // final query can reach the LM head; earlier rows have
@@ -540,7 +584,7 @@ impl<'a> Chunk<'a> {
                             rows: 1,
                             ..*self
                         };
-                        last.full(w, full, pos + self.rows as usize - 1, false).map_err(cuda)?;
+                        last.full(w, full, pos + self.rows as usize - 1, false, i).map_err(cuda)?;
                         match &layer.mlp {
                             Mlp::Fp8(w) => last.mlp(w, layer.post_attention_norm),
                             Mlp::Nvfp4(w) => last.mlp(w, layer.post_attention_norm),
@@ -553,7 +597,7 @@ impl<'a> Chunk<'a> {
             let enqueue = || {
                 if let Attention::Linear(w) = &layer.attention {
                     self.norm(layer.input_norm, branch)?;
-                    self.linear(w, linear, checkpoint)?;
+                    self.linear(w, linear, checkpoint, i)?;
                 }
                 match &layer.mlp {
                     Mlp::Fp8(w) => self.mlp(w, layer.post_attention_norm),
@@ -602,6 +646,7 @@ impl<'a> Chunk<'a> {
         let operands = residual + 4 * stride;
         Self {
             e,
+            solo: None,
             rows: rows as u32,
             residual,
             branch: residual + stride,
@@ -652,6 +697,7 @@ impl<'a> Chunk<'a> {
         w: &LinearAttention,
         ordinal: usize,
         checkpoint: bool,
+        layer: usize,
     ) -> Result<(), CudaError> {
         let e = self.e;
         let qkv = self.operands;
@@ -686,6 +732,15 @@ impl<'a> Chunk<'a> {
             eps: e.config.rms_norm_eps,
         };
         let quantized = self.rows >= 64;
+        if let Some(pass) = self.solo {
+            let s = e.solo.as_ref().unwrap();
+            unsafe {
+                e.kernels.solo_delta(&e.stream, DeltaInputs { qkv, z, a, b }, weights, state,
+                    s.delta(ordinal), gated, s.paths(pass))?;
+            }
+            self.project(Some(gated), &w.out, LINEAR_VALUES, HIDDEN, self.branch)?;
+            return self.add_lora(layer, gated);
+        }
         unsafe {
             e.kernels.delta_checkpoint(
                 &e.stream,
@@ -710,7 +765,7 @@ impl<'a> Chunk<'a> {
         }
         self.project((!quantized).then_some(gated), &w.out, LINEAR_VALUES, HIDDEN, self.branch)
     }
-    fn full(&self, w: &FullAttention, ordinal: usize, position: usize, cache_only: bool) -> Result<(), CudaError> {
+    fn full(&self, w: &FullAttention, ordinal: usize, position: usize, cache_only: bool, layer: usize) -> Result<(), CudaError> {
         const Q: usize = QUERY_HEADS * HEAD_DIM;
         const KV: usize = KV_HEADS * HEAD_DIM;
         let e = self.e;
@@ -742,6 +797,14 @@ impl<'a> Chunk<'a> {
             return unsafe {
                 e.kernels.append_kv(&e.stream, key, value, norm, cache, position as u32, self.rows)
             };
+        }
+        if let Some(pass) = self.solo {
+            unsafe {
+                e.kernels.solo_attention(&e.stream, q, key, value, norm, cache, position as u32,
+                    self.scratch, gated, e.solo.as_ref().unwrap().paths(pass))?;
+            }
+            self.project(Some(gated), &w.o, Q, HIDDEN, self.branch)?;
+            return self.add_lora(layer, gated);
         }
         // Smaller tiles limit the working set at short prefixes. For long
         // prefixes, amortize KV packing over the entire projection chunk.

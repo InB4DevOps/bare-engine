@@ -32,6 +32,57 @@ curl -fsS localhost:8080/v1/messages -H 'Content-Type: application/json' \
 
 On the pinned model, raw `[42]` returned `ıbrıs Türk Elektrik Kurumu` (1 input, 8 output, zero cached). Chat and Anthropic JSON/SSE with thinking disabled returned `Mars` (20 input, 3 output including EOS); the Anthropic stream ended with `message_stop`. On a decode disconnect the server generated 2 of 1,024 budgeted tokens; replay after both decode and prefill disconnects matched the original response and usage.
 
+## SoloSpec greedy decode
+
+The native [two-pass SoloSpec implementation](https://github.com/NVlabs/SoloSpec/tree/f8fde52a36ac362b4ccab41fe8e07f3feba1e1de)
+uses the target above for both passes. Download NVIDIA's matched rank-128
+LoRA adapter and LiteTree head once:
+
+```bash
+SOLO_REV=2e1c77c5e46b2553cb15bafde6ea8a33852eb879
+export BARE_QWEN35_SOLOSPEC="$(hf download nvidia/Qwen3.8-27B-SoloSpec --revision "$SOLO_REV" \
+    adapter_config.json adapter_model.safetensors litetree/config.json litetree/head.safetensors --quiet)"
+prompt=$'fn sum_squares(xs: &[i32]) -> i32 {\n    xs.iter()'
+flock /tmp/bare-gpu.lock "$B" bench "$M" --drafter solospec --prompt "$prompt" --tokens 64 --max-seq-len 384
+flock /tmp/bare-gpu.lock "$B" run "$M" --drafter solospec --raw --prompt "$prompt" --max-tokens 64
+flock /tmp/bare-gpu.lock "$B" serve "$M" --drafter solospec --max-seq-len 4352 --port 8080
+```
+
+`--drafter solospec` looks in the Hugging Face cache at the pinned revision.
+For a local copy, pass `--drafter "solospec:$BARE_QWEN35_SOLOSPEC"` pointing to
+the directory containing `adapter_config.json` and `litetree/`. The loader
+checks SHA-256 for all four files and the target embedding. The Unsloth
+compressed-tensors target shares that embedding with NVIDIA's ModelOpt base;
+the greedy reference here is **BARE running Unsloth**.
+
+The adapter drafts 31 masked positions alongside the last emitted token.
+LiteTree scores the top 20 candidates per position and selects 31 nodes.
+The unadapted target verifies the tree in one batch, following matching
+greedy predictions and committing only the consumed path. `bench` counts all
+31 non-root nodes per tree as proposals, including sibling alternatives.
+Leave at least 32 context rows free for each tree; near capacity the engine
+finishes with ordinary target decoding. Use `temperature: 0` for greedy HTTP
+requests. Sampled requests use target sampling. Select one of SoloSpec,
+DFlash2 or MTP at a time.
+
+GB10 release decode throughput (tok/s), one run per mode using the two raw
+prompts under **Reproduce the speed runs**, `--tokens 64 --max-seq-len 384`.
+Loading, prefill and the first token are excluded; graph capture is included.
+All four modes matched the output hash for each prompt.
+
+| Prompt | Target | SoloSpec | MTP 3 | DFlash2 | SoloSpec accepted / trees | Output hash |
+|---|---:|---:|---:|---:|---:|---|
+| Rust (63 emitted, EOS) | 11.63 | 37.89 | 26.34 | 49.62 | 55 / 7 | `5ad927f6d758b503` |
+| Prose (64 emitted) | 11.66 | 18.18 | 15.01 | 12.31 | 48 / 15 | `67e5f6ef6b883167` |
+
+To check exact logits, non-contiguous paths, interrupted generation, reset,
+token limits and EOS with the pinned files:
+
+```bash
+flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-model --lib \
+    solo_tree_logits_commit_reset_and_budget -- --ignored
+```
+
 ## DFlash2 greedy decode
 
 Download the native BF16 drafter once. `--drafter dflash2` resolves the pinned
@@ -50,8 +101,8 @@ The drafter consumes five target hidden layers and proposes seven continuation
 IDs per block. The target verifies a bounded prefix. `bench` reports accepted
 and proposed tokens; proposals beyond the remaining token budget are excluded.
 Use `temperature: 0` for greedy HTTP requests. Sampled requests use ordinary
-target sampling. MTP and DFlash2 are mutually exclusive. When neither is
-selected, no speculative weights or rollback buffers are allocated.
+target sampling. Without a drafter or MTP, the engine allocates no speculative
+weights or rollback buffers.
 
 On GB10, the integrated CLI comparison after the sliding-window correction matched `d0daada`'s entire
 greedy output in all 21 trials. The table gives median decode tokens/s from

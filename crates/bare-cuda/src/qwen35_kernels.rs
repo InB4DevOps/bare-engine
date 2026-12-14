@@ -144,6 +144,7 @@ impl From<u64> for DeltaOutput {
 }
 
 pub struct Qwen35Kernels {
+    solo: solo::Kernels,
     capture_feature: CUfunction,
     _module: CudaModule,
     quant_fp8: CUfunction,
@@ -284,6 +285,7 @@ macro_rules! args {
 }
 
 const NVFP4_STAGE_BYTES: u32 = 128 * (128 + 16 + 128 + 16);
+pub mod solo;
 
 struct TmaMatrix {
     weights: u64,
@@ -338,6 +340,7 @@ impl Qwen35Kernels {
             "fp8 prefill TMA barriers",
         )?;
         Ok(Self {
+            solo: solo::Kernels::load(&module)?,
             capture_feature: get("qwen35_capture_feature")?,
             quant_fp8: get("qwen35_quant_fp8")?,
             row_major: ProjectionFunctions {
@@ -543,7 +546,7 @@ impl Qwen35Kernels {
         out: impl Into<GateUpOutput>,
     ) -> Result<bool, CudaError> {
         let warps: u32 = match rows {
-            64 | 512 | 2048 => 4,
+            32 | 64 | 512 | 2048 => 4,
             8 => 1,
             _ => return Ok(false),
         };
@@ -918,6 +921,8 @@ impl Qwen35Kernels {
                     && scales.is_multiple_of(16)
                 {
                     match (rows, k, n) {
+                        (32, 5120, 17408) => (self.nvfp4_mlp, (1, n / 32), 128),
+                        (32, 17408, 5120) => (self.nvfp4_mlp, (1, n / 32), 128),
                         (64, 5120, 17408) => (self.nvfp4_mlp, (2, n / 32), 128),
                         (64, 17408, 5120) => (self.nvfp4_mlp, (4, n / 64), 256),
                         (512 | 2048, 17408, 5120) if (packed | block_scale).is_multiple_of(16) =>
@@ -1157,7 +1162,7 @@ impl Qwen35Kernels {
             stream,
             args![
                 null, key, value, q_weight, k_weight, k_scale, v_scale, position, eps, rope_theta,
-                kc, vc, null
+                kc, vc, null, null
             ],
         )
     }
@@ -1212,6 +1217,7 @@ impl Qwen35Kernels {
             ..
         } = cache;
         let splits = if position + rows <= 256 { 1 } else { 4 };
+        let null = 0u64;
         launch(
             self.prepare_qkv,
             (rows, 28),
@@ -1219,7 +1225,7 @@ impl Qwen35Kernels {
             stream,
             args![
                 q_gate, key, value, q_weight, k_weight, k_scale, v_scale, position, eps,
-                rope_theta, kc, vc, out
+                rope_theta, kc, vc, out, null
             ],
         )?;
         let short = 256u32.saturating_sub(position).min(rows);

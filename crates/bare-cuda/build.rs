@@ -63,6 +63,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/nvfp4_mma.cuh");
     println!("cargo:rerun-if-changed=kernels/qwen35_nvfp4_tma.cuh");
     println!("cargo:rerun-if-changed=kernels/qwen35_flash.cuh");
+    println!("cargo:rerun-if-changed=kernels/qwen35_solo.cuh");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let nvcc = find_nvcc();

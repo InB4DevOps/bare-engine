@@ -131,6 +131,7 @@ pub(super) enum Accelerator {
     Target,
     Mtp(usize),
     Dflash2(std::path::PathBuf),
+    SoloSpec(std::path::PathBuf),
 }
 
 struct Backend {
@@ -164,6 +165,9 @@ impl Backend {
         let guard = MemoryGuard::new(mem);
         let cap = context.unwrap_or(DEFAULT_CONTEXT);
         let engine = match accelerator {
+            Accelerator::SoloSpec(path) => {
+                Qwen35Engine::load_with_solospec(dir, ctx, &guard, cap, path)?
+            }
             Accelerator::Dflash2(path) => {
                 Qwen35Engine::load_with_dflash2(dir, ctx, &guard, cap, path)?
             }
@@ -594,6 +598,10 @@ pub(super) fn bench(
     if matches!(accelerator, Accelerator::Dflash2(_)) {
         let (p, a) = engine.dflash2_counts();
         println!("DFlash2 drafts accepted: {a}/{p}");
+    }
+    if matches!(accelerator, Accelerator::SoloSpec(_)) {
+        let (p, a) = engine.solospec_counts();
+        println!("SoloSpec drafts accepted: {a}/{p} ({} trees)", p / 31);
     }
     println!("Output Hash: {:016x}", super::fnv1a_tokens(&gen.token_ids));
     Ok(())

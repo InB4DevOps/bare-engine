@@ -53,7 +53,7 @@ fn top_level_help() -> String {
     format!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=16>             Qwen4 paged lanes (Inkling maximum 8)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|solospec[:dir]|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=16>             Qwen4 paged lanes (Inkling maximum 8)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version\n\n\
 THEME:\n    --theme <dark|light>  Theme for chat, monitor, bench and serve (this run only)\n    BARE_THEME            Same, from the environment\n    bare theme <name>     Save a theme for future runs (default: dark)"
     )
@@ -64,7 +64,7 @@ USAGE
     bare serve <model_dir_or_hf_repo> [options]
 
 Model and speed
-    --spec  --drafter <dflash2|dspark|path>  --draft-steps <auto|1..=7>
+    --spec  --drafter <dflash2|dspark|solospec[:dir]|path>  --draft-steps <auto|1..=7>
     -mtp <1..=3>  (qwen3_5; --mtp defaults to 1)
     --fp8-dense  --shortlist-len <N>  --no-shortlist  --exact-prefill
     --max-seq-len <N|512K|1M>  --batch-lanes <1..=16>  --prefix-slots <auto|N>
@@ -190,20 +190,35 @@ fn parse_prefill_chunk_flag(args: &[String], idx: &mut usize) -> Result<usize, S
     Ok(n)
 }
 
-/// Qwen3-MoE has no DSpark draft model: speculative flags are ignored.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum DrafterChoice {
+    Auto,
     Dspark,
     Dflash2(Option<PathBuf>),
+    SoloSpec(Option<PathBuf>),
 }
 
-fn parse_drafter_flag(args: &[String], idx: &mut usize) -> Result<DrafterChoice, String> {
+fn parse_drafter_flag(
+    args: &[String],
+    idx: &mut usize,
+    current: &mut DrafterChoice,
+) -> Result<(), String> {
     let v = parse_str_flag(args, idx, "--drafter")?;
-    match v.as_str() {
-        "dspark" => Ok(DrafterChoice::Dspark),
-        "dflash2" => Ok(DrafterChoice::Dflash2(None)),
-        other => Ok(DrafterChoice::Dflash2(Some(PathBuf::from(other)))),
+    let choice = match v.as_str() {
+        "dspark" => DrafterChoice::Dspark,
+        "dflash2" => DrafterChoice::Dflash2(None),
+        "solospec" => DrafterChoice::SoloSpec(None),
+        "solospec:" => return Err("expected a SoloSpec checkpoint path after 'solospec:'".into()),
+        other if other.starts_with("solospec:") => {
+            DrafterChoice::SoloSpec(Some(other["solospec:".len()..].into()))
+        }
+        other => DrafterChoice::Dflash2(Some(PathBuf::from(other))),
+    };
+    if *current != DrafterChoice::Auto && *current != choice {
+        return Err("conflicting --drafter selections; choose one drafter".into());
     }
+    *current = choice;
+    Ok(())
 }
 
 const DEFAULT_INKLING_SHORTLIST_LEN: usize = 131_072;
@@ -254,6 +269,29 @@ fn parse_bench_timing_flag(
     Ok(true)
 }
 
+fn resolve_decode_model(
+    spec: &Path,
+    choice: &DrafterChoice,
+    use_spec: bool,
+    mtp: usize,
+) -> Result<(PathBuf, ModelKind), String> {
+    // Reject incompatible modes before cache resolution can download an MTP shard.
+    if use_spec && mtp != 0 {
+        return Err("--drafter and --mtp cannot be combined".into());
+    }
+    let dir = resolve_model_dir(&spec.to_string_lossy(), use_spec, mtp != 0)?;
+    let kind = ModelKind::detect(&dir)?;
+    if kind != ModelKind::Qwen35 {
+        if matches!(choice, DrafterChoice::SoloSpec(_)) {
+            return Err("SoloSpec requires qwen3_5".into());
+        }
+        if mtp != 0 {
+            return Err("--mtp requires qwen3_5".into());
+        }
+    }
+    Ok((dir, kind))
+}
+
 fn qwen_accelerator(
     choice: &DrafterChoice,
     enabled: bool,
@@ -267,12 +305,27 @@ fn qwen_accelerator(
             Accelerator::Mtp(mtp)
         });
     }
-    if mtp != 0 {
-        return Err("--drafter and --mtp cannot be combined".into());
+    if let DrafterChoice::SoloSpec(explicit) = choice {
+        let path = explicit.clone().unwrap_or_else(|| {
+            hf_hub_dir().join(
+                "models--nvidia--Qwen3.8-27B-SoloSpec/snapshots/2e1c77c5e46b2553cb15bafde6ea8a33852eb879",
+            )
+        });
+        for file in [
+            "adapter_model.safetensors",
+            "adapter_config.json",
+            "litetree/head.safetensors",
+            "litetree/config.json",
+        ] {
+            if !path.join(file).is_file() {
+                return Err(format!("SoloSpec checkpoint {} missing {file}", path.display()));
+            }
+        }
+        return Ok(Accelerator::SoloSpec(path));
     }
     let DrafterChoice::Dflash2(explicit) = choice else {
         return Err(
-            "qwen3_5 speculation requires --drafter dflash2 or a Qwen DFlash2 checkpoint path"
+            "qwen3_5 speculation requires --drafter dflash2, solospec or a Qwen DFlash2 checkpoint path"
                 .into(),
         );
     };
@@ -323,7 +376,8 @@ fn load_drafter(
     no_shortlist: bool,
 ) -> Result<SpecDrafter, String> {
     match choice {
-        DrafterChoice::Dspark => {
+        DrafterChoice::SoloSpec(_) => Err("SoloSpec requires qwen3_5".into()),
+        DrafterChoice::Auto | DrafterChoice::Dspark => {
             let mtp_st = SafetensorsArchive::open(target_dir.join("mtp.safetensors"))?;
             let dspark_w =
                 DsparkWeights::bind(&mtp_st, &cfg.mtp_config, cfg.text_config.vocab_size)?;
@@ -984,7 +1038,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut fp8_dense = false;
     let mut exec_mode = ExecMode::default();
     let mut use_spec = false;
-    let mut drafter_choice = DrafterChoice::Dspark;
+    let mut drafter_choice = DrafterChoice::Auto;
     let mut sampling = SamplingParams::default();
     let mut reasoning_effort = None;
     let mut mem_cfg = MemoryGuardConfig::default();
@@ -1019,7 +1073,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--exact-prefill" => exact_prefill = true,
             "--fp8-dense" => fp8_dense = true,
             "--drafter" => {
-                drafter_choice = parse_drafter_flag(args, &mut i)?;
+                parse_drafter_flag(args, &mut i, &mut drafter_choice)?;
                 use_spec = true;
             }
             "--temperature" => {
@@ -1047,7 +1101,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N>] [--no-shortlist]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N>] [--no-shortlist]"
                 );
                 return Ok(());
             }
@@ -1060,11 +1114,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     }
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
-    let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec, mtp != 0)?;
-    let kind = ModelKind::detect(&dir)?;
-    if mtp != 0 && kind != ModelKind::Qwen35 {
-        return Err("--mtp requires qwen3_5".into());
-    }
+    let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
     if kind == ModelKind::Qwen35 {
         qwen35_flags.check()?;
         let accelerator = qwen_accelerator(&drafter_choice, use_spec, mtp)?;
@@ -1350,7 +1400,7 @@ USAGE
                [--max-seq-len <N>] [--draft-steps <auto|1..=7>]
                [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>]
                [--chat [--reasoning-effort <level>]] [--mtp <1..=3> (qwen3_5)]
-               [--spec | --drafter <dflash2|dspark|path>] [--fp8-dense] [--mode <exact|fast>]
+               [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>]
                [--shortlist-len <N>] [--no-shortlist] [--verify-baseline (Inkling)]
                [--json-schema <spec>] [--lora [name=]path] [--default-lora <name>]
                [--lora-scale <f32>] [--lora-merge] [--ssd-cache-dir <path>]
@@ -1441,7 +1491,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let mut fp8_dense = false;
     let mut exec_mode = ExecMode::default();
     let mut use_spec = false;
-    let mut drafter_choice = DrafterChoice::Dspark;
+    let mut drafter_choice = DrafterChoice::Auto;
     let mut mem_cfg = MemoryGuardConfig::default();
     let mut warmup: usize = 0;
     let mut iters: usize = 1;
@@ -1530,7 +1580,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             "--exact-prefill" => exact_prefill = true,
             "--fp8-dense" => fp8_dense = true,
             "--drafter" => {
-                drafter_choice = parse_drafter_flag(args, &mut i)?;
+                parse_drafter_flag(args, &mut i, &mut drafter_choice)?;
                 use_spec = true;
             }
             "--prompt" => {
@@ -1651,11 +1701,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         .transpose()?
         .unwrap_or(0.9);
     let model_spec = model_dir.expect("model path is set");
-    let dir = resolve_model_dir(&model_spec.to_string_lossy(), use_spec, mtp != 0)?;
-    let kind = ModelKind::detect(&dir)?;
-    if mtp != 0 && kind != ModelKind::Qwen35 {
-        return Err("--mtp requires qwen3_5".into());
-    }
+    let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
     if kind == ModelKind::Qwen35 {
         qwen35_flags.check()?;
         let accelerator = qwen_accelerator(&drafter_choice, use_spec, mtp)?;
@@ -3150,7 +3196,7 @@ impl Default for EngineOptions {
             exec_mode: ExecMode::Exact,
             draft_steps: DRAFT_STEPS_AUTO,
             use_spec: false,
-            drafter_choice: DrafterChoice::Dspark,
+            drafter_choice: DrafterChoice::Auto,
             mem_cfg: MemoryGuardConfig::default(),
             shortlist_len: None,
             no_shortlist: false,
@@ -3191,7 +3237,7 @@ impl EngineOptions {
             "--fp8-dense" => self.fp8_dense = true,
             "--mode" => self.exec_mode = parse_mode_flag(args, i)?,
             "--drafter" => {
-                self.drafter_choice = parse_drafter_flag(args, i)?;
+                parse_drafter_flag(args, i, &mut self.drafter_choice)?;
                 self.use_spec = true;
             }
             "--spec" => self.use_spec = true,
@@ -3314,7 +3360,8 @@ fn load_inkling_backend(
 
     let mut dspark = if options.use_spec {
         startup::step(match options.drafter_choice {
-            DrafterChoice::Dspark => Step::Dspark,
+            DrafterChoice::SoloSpec(_) => return Err("SoloSpec requires qwen3_5".into()),
+            DrafterChoice::Auto | DrafterChoice::Dspark => Step::Dspark,
             DrafterChoice::Dflash2(_) => Step::Dflash,
         });
         Some(load_drafter(
@@ -3482,11 +3529,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     if preview {
         return ui.preview();
     }
-    let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec, mtp != 0)?;
-    let kind = ModelKind::detect(&dir)?;
-    if mtp != 0 && kind != ModelKind::Qwen35 {
-        return Err("--mtp requires qwen3_5".into());
-    }
+    let (dir, kind) = resolve_decode_model(
+        &model_spec,
+        &engine_options.drafter_choice,
+        engine_options.use_spec,
+        mtp,
+    )?;
     let qwen4 = is_qwen4_dir(&dir);
     if !qwen4 {
         if batch_lanes > MAX_LANES {

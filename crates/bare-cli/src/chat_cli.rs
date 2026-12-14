@@ -199,6 +199,9 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             .as_deref()
             .expect("standalone has a model path");
         let engine = &options.engine;
+        if matches!(engine.drafter_choice, crate::DrafterChoice::SoloSpec(_)) {
+            return Err("SoloSpec requires bare run or bare serve; connect bare chat to the server".into());
+        }
         let ssd = engine.ssd_config()?;
         let dir = resolve_model_dir(model, engine.use_spec, false)?;
         let (backend, max_seq_len): (Box<dyn InferenceBackend>, _) = match ModelKind::detect(&dir)?

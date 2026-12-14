@@ -1,6 +1,39 @@
 use std::{fs, process::Command};
 
 #[test]
+fn rejects_silent_drafter_substitution_before_model_lookup() {
+    for (cmd, flags, expected) in [
+        ("chat", &["solospec"][..], "SoloSpec requires bare run"),
+        (
+            "run",
+            &["solospec", "--drafter", "dflash2"],
+            "conflicting --drafter",
+        ),
+        (
+            "bench",
+            &["dflash2", "--drafter", "solospec"],
+            "conflicting --drafter",
+        ),
+        (
+            "serve",
+            &["dspark", "--drafter", "solospec"],
+            "conflicting --drafter",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_bare"))
+            .args([cmd, "/no/such/model", "--drafter"])
+            .args(flags)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains(expected),
+            "{cmd}: {error}"
+        );
+    }
+}
+
+#[test]
 fn numeric_mtp_depth_parses_before_model_lookup() {
     for cmd in ["run", "bench", "inspect", "serve"] {
         for flag in ["-mtp", "--mtp"] {
@@ -38,6 +71,44 @@ fn qwen35_dispatches_local_directory_and_cached_repo() {
     }
     for spec in [snapshot.to_str().unwrap(), "test/renamed"] {
         for cmd in ["run", "bench", "serve"] {
+            let solo = Command::new(env!("CARGO_BIN_EXE_bare"))
+                .args([cmd, spec, "--drafter", "solospec"])
+                .env("HOME", &home)
+                .env_remove("HF_HUB_CACHE")
+                .env_remove("HF_HOME")
+                .env("PATH", "")
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&solo.stderr);
+            assert!(
+                !solo.status.success()
+                    && error.contains("Qwen3.8-27B-SoloSpec")
+                    && error.contains("adapter_model.safetensors"),
+                "{error}"
+            );
+            for (flags, expected) in [
+                (
+                    &["solospec:/no/such/pair"][..],
+                    "SoloSpec checkpoint /no/such/pair",
+                ),
+                (&["solospec:"][..], "expected a SoloSpec checkpoint path"),
+                (&["solospec", "--mtp"][..], "cannot be combined"),
+            ] {
+                let out = Command::new(env!("CARGO_BIN_EXE_bare"))
+                    .args([cmd, spec, "--drafter"])
+                    .args(flags)
+                    .env("HOME", &home)
+                    .env_remove("HF_HUB_CACHE")
+                    .env_remove("HF_HOME")
+                    .env("PATH", "")
+                    .output()
+                    .unwrap();
+                let error = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    !out.status.success() && error.contains(expected),
+                    "{cmd}: {error}"
+                );
+            }
             let output = Command::new(env!("CARGO_BIN_EXE_bare"))
                 .args([cmd, spec, "--drafter", "dflash2"])
                 .env("HOME", &home)

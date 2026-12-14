@@ -1401,6 +1401,7 @@ published specifications and methods.
 - [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) documents the `inkling2_loop` architecture and provides the checkpoint layout and `chat_template.jinja`.
 - MIT Han Lab's [Four Over Six](https://github.com/mit-han-lab/fouroversix) describes the adaptive NVFP4 block-scale method followed by `fouroversix_mae`. The reference implementation is MIT-licensed.
 - [DFlash](https://github.com/z-lab/dflash) describes the block-diffusion drafting method. The reference implementation is MIT-licensed. [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) provides the compatible DFlash2 checkpoint.
+- NVIDIA's [SoloSpec](https://github.com/NVlabs/SoloSpec/tree/f8fde52a36ac362b4ccab41fe8e07f3feba1e1de) describes two-pass drafting and learned LiteTree scoring. The reference implementation is [MIT-licensed](https://github.com/NVlabs/SoloSpec/blob/f8fde52a36ac362b4ccab41fe8e07f3feba1e1de/LICENSE). [nvidia/Qwen3.8-27B-SoloSpec](https://huggingface.co/nvidia/Qwen3.8-27B-SoloSpec) provides the matched LoRA adapter and LiteTree head.
 - [nvidia/Qwen3-30B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen3-30B-A3B-NVFP4) uses the Qwen team's `qwen3_moe` architecture and NVIDIA's ModelOpt NVFP4 checkpoint layout. The upstream model card identifies its license as Apache-2.0.
 
 ## Model weights

@@ -521,6 +521,8 @@ extern "C" __global__ void qwen35_project_nvfp4_mlp(
         nvfp4_mlp_tile<17408, 5120, 512, 1, 8, 4>(aq, w, as, ws, out, input_global, weight_global);
     else if (rows == 64)
         nvfp4_mlp_tile<17408, 5120, 64, 1, 8, 4>(aq, w, as, ws, out, input_global, weight_global);
+    else if (rows == 32)
+        nvfp4_mlp_tile<17408, 5120, 32, 2, 4, 2>(aq, w, as, ws, out, input_global, weight_global);
     else
         nvfp4_mlp_tile<17408, 5120, 8, 1, 4, 4>(aq, w, as, ws, out, input_global, weight_global);
 }
@@ -767,7 +769,7 @@ extern "C" __global__ void qwen35_prepare_qkv(
     const __nv_bfloat16* qw, const __nv_bfloat16* kw,
     const __nv_bfloat16* k_scale, const __nv_bfloat16* v_scale,
     uint32_t position, float eps, float theta,
-    uint8_t* k_cache, uint8_t* v_cache, __nv_bfloat16* query
+    uint8_t* k_cache, uint8_t* v_cache, __nv_bfloat16* query, const int* paths
 ) {
     bool is_k = !q_gate || blockIdx.y >= 24;
     int head = q_gate && is_k ? blockIdx.y - 24 : blockIdx.y;
@@ -791,7 +793,8 @@ extern "C" __global__ void qwen35_prepare_qkv(
     if (t < 64) {
         float freq = 1.f / powf(theta, float(t % 32) / 32.f);
         float s, c;
-        sincosf(float(position + row) * freq, &s, &c);
+        size_t depth = paths ? paths[row * 33] : row;
+        sincosf(float(position + depth) * freq, &s, &c);
         s = float(__float2bfloat16_rn(s));
         c = float(__float2bfloat16_rn(c));
         a = float(__float2bfloat16_rn(a * c + (t < 32 ? -s : s) * norm[t ^ 32]));
@@ -825,9 +828,15 @@ __device__ __forceinline__ uint32_t kv_pair(const __nv_fp8_e4m3* p, int stride) 
            (uint32_t(__bfloat16_as_ushort(__float2bfloat16(float(p[stride])))) << 16);
 }
 
+// The verifier stores nodes in proposal order but must reduce K/V in
+// absolute causal order, including across 32/64-key tile boundaries.
+__device__ __forceinline__ size_t solo_row(size_t pos, size_t prefix, const int* path) {
+    return path && pos >= prefix ? prefix + path[1 + pos - prefix] : pos;
+}
+
 __device__ void attention_short(const __nv_bfloat16* query, const __nv_fp8_e4m3* keys,
                                 const __nv_fp8_e4m3* values, size_t visible, float scale,
-                                float* out) {
+                                float* out, size_t prefix = 0, const int* path = nullptr) {
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     int pair = (lane % 4) * 2, key = warp * 8 + lane / 4;
     constexpr int stride = 4 * 256;
@@ -842,7 +851,7 @@ __device__ void attention_short(const __nv_bfloat16* query, const __nv_fp8_e4m3*
             const uint32_t* qa = reinterpret_cast<const uint32_t*>(query + k + pair);
             uint32_t b0 = 0, b1 = 0;
             if (key < count) {
-                const auto* kb = keys + start * stride + key * stride + k + pair;
+                const auto* kb = keys + solo_row(start + key, prefix, path) * stride + k + pair;
                 b0 = kv_pair(kb, 1);
                 b1 = kv_pair(kb + 8, 1);
             }
@@ -891,7 +900,13 @@ __device__ void attention_short(const __nv_bfloat16* query, const __nv_fp8_e4m3*
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     int row = k + pair + j * 8;
-                    if (row + 1 < count)
+                    if (path && row < count) {
+                        auto at = [&](int r) {
+                            return uint32_t(__bfloat16_as_ushort(__float2bfloat16(
+                                float(values[solo_row(start + r, prefix, path) * stride + channel]))));
+                        };
+                        b[j] = at(row) | (row + 1 < count ? at(row + 1) << 16 : 0u);
+                    } else if (row + 1 < count)
                         b[j] = kv_pair(values + (start + row) * stride + channel, stride);
                     else if (row < count)
                         b[j] = __bfloat16_as_ushort(
@@ -1261,6 +1276,8 @@ extern "C" __global__ void qwen35_delta_recur(
     else
         delta_recur_values<1>(filtered, qk, gates, matrix, rows, out, first, second, third);
 }
+
+#include "qwen35_solo.cuh"
 
 namespace {
 constexpr int recur_lanes = 2;

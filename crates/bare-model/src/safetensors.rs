@@ -357,6 +357,10 @@ impl SafetensorsArchive {
         self.mmap.len()
     }
 
+    pub fn raw_file_slice(&self) -> &[u8] {
+        self.mmap.as_slice()
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
     }
