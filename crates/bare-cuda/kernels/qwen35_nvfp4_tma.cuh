@@ -32,7 +32,7 @@ __device__ __forceinline__ void tile_load(void *dst, const CUtensorMap *map, int
 template<bool Fused, bool Quantize = false>
 __device__ __forceinline__ void project(
     const Maps *maps, const float *ig, const float *wg, const float *ug, __nv_bfloat16 *out,
-    const float *down_global = nullptr) {
+    int rows, const float *down_global = nullptr) {
     constexpr int k = Fused ? 5120 : 17408, n = Fused ? 17408 : 5120;
     constexpr int channels = Fused ? 64 : 128;
     const int first = blockIdx.x * 128, col = blockIdx.y * channels;
@@ -113,7 +113,8 @@ __device__ __forceinline__ void project(
     const float alpha = (1.f / *ig) * (1.f / *wg);
     const float up_alpha = Fused ? (1.f / *ig) * (1.f / *ug) : 0.f;
     if constexpr (Quantize) {
-        store_quantized_gate_up(acc, alpha, up_alpha, out, down_global, gridDim.x * 128,
+        // Scales immediately follow the live packed rows, without tile padding.
+        store_quantized_gate_up(acc, alpha, up_alpha, out, down_global, rows,
                                 first + token, col + channel);
     } else {
 #pragma unroll
@@ -127,7 +128,7 @@ __device__ __forceinline__ void project(
                     auto v = __float2bfloat16_rn(acc[r][Fused ? 2 * c : c][j] * alpha);
                     if constexpr (Fused)
                         v = swiglu_product(v, __float2bfloat16_rn(acc[r][2 * c + 1][j] * up_alpha));
-                    out[row * n + ch] = v;
+                    if (row < rows) out[row * n + ch] = v;
                 }
             }
         }
@@ -137,16 +138,16 @@ __device__ __forceinline__ void project(
 
 extern "C" __global__ __launch_bounds__(288) void qwen35_nvfp4_gate_up_tma(
     const __grid_constant__ nvfp4_tma::Maps maps, const float *ig, const float *wg,
-    const float *ug, __nv_bfloat16 *out) {
-    nvfp4_tma::project<true>(&maps, ig, wg, ug, out);
+    const float *ug, __nv_bfloat16 *out, int rows) {
+    nvfp4_tma::project<true>(&maps, ig, wg, ug, out, rows);
 }
 extern "C" __global__ __launch_bounds__(288) void qwen35_nvfp4_down_tma(
     const __grid_constant__ nvfp4_tma::Maps maps, const float *ig, const float *wg,
-    const float *ug, __nv_bfloat16 *out) {
-    nvfp4_tma::project<false>(&maps, ig, wg, nullptr, out);
+    const float *ug, __nv_bfloat16 *out, int rows) {
+    nvfp4_tma::project<false>(&maps, ig, wg, nullptr, out, rows);
 }
 extern "C" __global__ __launch_bounds__(288) void qwen35_nvfp4_gate_up_quantized_tma(
     const __grid_constant__ nvfp4_tma::Maps maps, const float *ig, const float *wg,
-    const float *ug, __nv_bfloat16 *out, const float *down_global) {
-    nvfp4_tma::project<true, true>(&maps, ig, wg, ug, out, down_global);
+    const float *ug, __nv_bfloat16 *out, int rows, const float *down_global) {
+    nvfp4_tma::project<true, true>(&maps, ig, wg, ug, out, rows, down_global);
 }

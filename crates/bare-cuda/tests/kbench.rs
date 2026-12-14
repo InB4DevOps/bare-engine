@@ -2886,6 +2886,128 @@ fn check_qwen35_full_attention(mut fixture: &[u8], bases: &[usize], prefix_rows:
 }
 
 #[test]
+#[ignore = "requires GB10 for prefill vs decode delta comparison"]
+fn qwen35_delta_tail_matches_decode() {
+    use bare_cuda::qwen35_kernels::{DeltaInputs, DeltaState, DeltaWeights, Qwen35Kernels};
+
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    let input = |n: usize, seed: usize| {
+        let host: Vec<u8> = (0..n)
+            .flat_map(|i| {
+                let f = ((i * 13 + i / 11 + seed) % 79) as f32 - 39.;
+                (((f / 256.).to_bits() >> 16) as u16).to_le_bytes()
+            })
+            .collect();
+        let buf = DeviceBuffer::alloc(host.len()).unwrap();
+        bare_cuda::copy_to_device_sync(buf.as_device_ptr(), &host).unwrap();
+        buf
+    };
+    // At 79 rows the gate projection has 15 rows left and recurrence has 7.
+    const ROWS: usize = 79;
+    let x = input(ROWS * 5120, 1);
+    let wa = input(48 * 5120, 2);
+    let wb = input(48 * 5120, 3);
+    let qkv = input(ROWS * 10240, 4);
+    let z = input(ROWS * 6144, 5);
+    let conv = input(10240 * 4, 6);
+    let log = input(48, 7);
+    let bias = input(48, 8);
+    let norm = input(128, 9);
+    let weights = DeltaWeights {
+        conv: conv.as_device_ptr(),
+        a_log: log.as_device_ptr(),
+        dt_bias: bias.as_device_ptr(),
+        norm: norm.as_device_ptr(),
+        eps: 1e-6,
+    };
+    let scratch = DeviceBuffer::alloc(Qwen35Kernels::delta_scratch_bytes(ROWS as u32)).unwrap();
+    let initial_matrix = (0..6144 * 128)
+        .flat_map(|i| (((i % 31) as f32 - 15.) / 128.).to_le_bytes())
+        .collect::<Vec<_>>();
+    let run = |chunk: usize, total: usize, snapshots: [Option<DeltaState>; 3]| {
+        // Distinct initial contents expose skipped output rows.
+        let a = input(ROWS * 48, chunk);
+        let b = input(ROWS * 48, chunk + 1);
+        let out = input(ROWS * 6144, chunk + 2);
+        let matrix = DeviceBuffer::alloc(initial_matrix.len()).unwrap();
+        bare_cuda::copy_to_device_sync(matrix.as_device_ptr(), &initial_matrix).unwrap();
+        let history = input(3 * 10240, 10);
+        let state = DeltaState {
+            matrix: matrix.as_device_ptr(),
+            history: history.as_device_ptr(),
+        };
+        for start in (0..total).step_by(chunk) {
+            let rows = (total - start).min(chunk) as u32;
+            let at =
+                |buf: &DeviceBuffer, width: usize| buf.as_device_ptr() + (start * width * 2) as u64;
+            let inputs = DeltaInputs {
+                qkv: at(&qkv, 10240),
+                z: at(&z, 6144),
+                a: at(&a, 48),
+                b: at(&b, 48),
+            };
+            unsafe {
+                kernels
+                    .delta_ab(
+                        &stream,
+                        rows,
+                        at(&x, 5120),
+                        wa.as_device_ptr(),
+                        wb.as_device_ptr(),
+                        inputs.a,
+                        inputs.b,
+                    )
+                    .unwrap();
+                kernels
+                    .delta_checkpoint(
+                        &stream,
+                        inputs,
+                        weights,
+                        state,
+                        rows,
+                        scratch.as_device_ptr(),
+                        at(&out, 6144),
+                        snapshots,
+                    )
+                    .unwrap();
+            }
+        }
+        stream.synchronize().unwrap();
+        [a, b, out, matrix, history].map(|buf| {
+            let mut bytes = vec![0; buf.len_bytes()];
+            bare_cuda::copy_from_device_sync(&mut bytes, buf.as_device_ptr()).unwrap();
+            bytes
+        })
+    };
+    let decode = run(1, ROWS, [None; 3]);
+    let matrix = DeviceBuffer::alloc(initial_matrix.len()).unwrap();
+    let history = DeviceBuffer::alloc(3 * 10240 * 2).unwrap();
+    let third = DeltaState {
+        matrix: matrix.as_device_ptr(),
+        history: history.as_device_ptr(),
+    };
+    for (chunk, snapshot) in [(65, None), (72, None), (ROWS, None), (ROWS, Some(third))] {
+        let names = ["a", "b", "output", "matrix", "history"];
+        let result = run(chunk, ROWS, [None, None, snapshot]);
+        for ((name, actual), expected) in names.into_iter().zip(result).zip(&decode) {
+            assert!(
+                &actual == expected,
+                "delta {name} differs for chunk {chunk}"
+            );
+        }
+    }
+    // A checkpoint is relative to the whole call, not the seven-row tail.
+    let [_, _, _, m, h] = run(1, 3, [None; 3]);
+    for (buf, expected) in [(matrix, m), (history, h)] {
+        let mut bytes = vec![0; buf.len_bytes()];
+        bare_cuda::copy_from_device_sync(&mut bytes, buf.as_device_ptr()).unwrap();
+        assert!(bytes == expected, "wrong state at the third token");
+    }
+}
+
+#[test]
 #[ignore = "GB10; optionally set BARE_QWEN35_DELTA to the pinned layer fixture directory"]
 fn kbench_qwen35_delta() {
     use std::collections::BTreeMap;

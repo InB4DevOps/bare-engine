@@ -239,6 +239,22 @@ fn launch_shared(
 // Three one-producer transaction barriers sit just beyond the 48 KiB operand tile.
 const FP8_BARRIER_BYTES: u32 = 3 * size_of::<u64>() as u32;
 
+fn fp8_prefill_eligible(rows: u32, k: u32, scratch: u64) -> bool {
+    // fp8_stage indexes 512 channels with signed int offsets in uint4s.
+    // Keep larger matrices on the general kernel's size_t indexing.
+    const MAX_K: u32 = (i32::MAX as u32 + 1) / (512 / 16);
+    k <= MAX_K && TMA_PREFILL_ROWS.contains(&rows) && scratch.is_multiple_of(16)
+}
+
+#[test]
+fn fp8_prefill_requires_representable_weight_offsets() {
+    // At 64 MiB per row the last stripe still starts below 2^31 uint4s.
+    let width = 64 * 1024 * 1024;
+    assert!(fp8_prefill_eligible(65, width, 16));
+    assert!(!fp8_prefill_eligible(65, width + 64, 16));
+    assert!(!fp8_prefill_eligible(2048, 2 * width + 64, 16));
+}
+
 fn fp8_activation_map(
     scratch: u64,
     rows: u32,
@@ -284,6 +300,9 @@ macro_rules! args {
 }
 
 const NVFP4_STAGE_BYTES: u32 = 128 * (128 + 16 + 128 + 16);
+/// Prefill chunks above the small-batch kernels' range on GB10. Keep
+/// packed gate/up output and downstream projection dispatch in sync.
+pub const TMA_PREFILL_ROWS: std::ops::RangeInclusive<u32> = 65..=2048;
 pub mod solo;
 
 struct TmaMatrix {
@@ -317,9 +336,16 @@ fn launch_nvfp4_tma(
     ];
     let wg = matrix.divisor;
     let dg = down_global.unwrap_or_default();
-    let args = args![maps, input_divisor, wg, ug, out, dg];
-    let argc = if down_global.is_some() { 6 } else { 5 };
-    launch_shared(func, (rows / 128, n / channels), 288, stream, &mut args[..argc], 2 * NVFP4_STAGE_BYTES)
+    let args = args![maps, input_divisor, wg, ug, out, rows, dg];
+    let argc = if down_global.is_some() { 7 } else { 6 };
+    launch_shared(
+        func,
+        (rows.div_ceil(128), n / channels),
+        288,
+        stream,
+        &mut args[..argc],
+        2 * NVFP4_STAGE_BYTES,
+    )
 }
 
 impl Qwen35Kernels {
@@ -482,18 +508,28 @@ impl Qwen35Kernels {
         a: u64,
         b: u64,
     ) -> Result<(), CudaError> {
-        if rows >= 64 && rows.is_multiple_of(16) {
-            return launch(
+        // Keep complete 16-token tiles on the prefill kernel. Only the
+        // remaining rows need the single-token dot products.
+        let tiled = if rows >= 64 { rows / 16 * 16 } else { 0 };
+        if tiled != 0 {
+            launch(
                 self.delta_ab_prefill,
-                (rows / 16, 12),
+                (tiled / 16, 12),
                 64,
                 stream,
                 args![x, wa, wb, a, b],
-            );
+            )?;
+            if tiled == rows {
+                return Ok(());
+            }
         }
+        let offset = u64::from(tiled) * 2;
+        let x = x + offset * 5120;
+        let a = a + offset * 48;
+        let b = b + offset * 48;
         launch(
             self.delta_ab,
-            (rows, 12),
+            (rows - tiled, 12),
             256,
             stream,
             args![x, wa, wb, a, b],
@@ -543,11 +579,10 @@ impl Qwen35Kernels {
         scratch: u64,
         out: impl Into<GateUpOutput>,
     ) -> Result<bool, CudaError> {
-        let warps: u32 = match rows {
-            32 | 64 | 512 | 2048 => 4,
-            8 => 1,
-            _ => return Ok(false),
-        };
+        let prefill = TMA_PREFILL_ROWS.contains(&rows);
+        if !prefill && !matches!(rows, 8 | 32 | 64) {
+            return Ok(false);
+        }
         let (
             ProjectionWeights::Nvfp4 {
                 packed: g,
@@ -572,7 +607,7 @@ impl Qwen35Kernels {
             return Ok(false);
         }
         let out = out.into();
-        if matches!(out, GateUpOutput::Nvfp4 { .. }) && rows < 512 {
+        if matches!(out, GateUpOutput::Nvfp4 { .. }) && !prefill {
             return Ok(false);
         }
         let k = 5120u32;
@@ -590,7 +625,7 @@ impl Qwen35Kernels {
                        args![residual, branch, weight, eps, scratch, scales, ig])?;
             }
         }
-        if rows >= 512 {
+        if prefill {
             let (func, dst, down_global) = match out {
                 GateUpOutput::Bf16(ptr) => (self.nvfp4_gate_up_prefill, ptr, None),
                 GateUpOutput::Nvfp4 { scratch, input_global } => (self.nvfp4_gate_up_quantized, scratch, Some(input_global)),
@@ -601,6 +636,7 @@ impl Qwen35Kernels {
             return Ok(true);
         }
         let GateUpOutput::Bf16(out) = out else { unreachable!() };
+        let warps = if rows == 8 { 1 } else { 4 };
         launch(
             self.nvfp4_gate_up,
             (rows.div_ceil(16), 17408 / (8 * warps)),
@@ -854,14 +890,11 @@ impl Qwen35Kernels {
                         args![x, scratch, scales, k],
                     )?;
                 }
-                if functions.fp8 == self.wide.fp8
-                    && matches!(rows, 512 | 2048)
-                    && scratch.is_multiple_of(16)
-                {
+                if functions.fp8 == self.wide.fp8 && fp8_prefill_eligible(rows, k, scratch) {
                     let map = fp8_activation_map(scratch, rows, k)?;
                     return launch_shared(
                         self.fp8_prefill,
-                        (rows / 128, n / 128),
+                        (rows.div_ceil(128), n / 128),
                         256,
                         stream,
                         args![map, weight, scales, channel_scale, rows, k, n, out, wide],
@@ -912,7 +945,7 @@ impl Qwen35Kernels {
                     )?;
                 }
                 // Only the tiled-scale layout can use the full-stripe MLP kernel.
-                // Tails, wider outputs and 4-byte-only scratch retain the general path.
+                // Wider outputs and 4-byte-only scratch retain the general path.
                 let general = (functions.nvfp4, grid, 128);
                 let (kernel, grid, threads) = if std::ptr::eq(functions, &self.wide_tiled_scales)
                     && wide == 0
@@ -923,11 +956,26 @@ impl Qwen35Kernels {
                         (32, 17408, 5120) => (self.nvfp4_mlp, (1, n / 32), 128),
                         (64, 5120, 17408) => (self.nvfp4_mlp, (2, n / 32), 128),
                         (64, 17408, 5120) => (self.nvfp4_mlp, (4, n / 64), 256),
-                        (512 | 2048, 17408, 5120) if (packed | block_scale).is_multiple_of(16) =>
-                            return launch_nvfp4_tma(self.nvfp4_down_prefill, stream, rows,
-                                scratch, input_global_scale,
-                                TmaMatrix { weights: packed, scales: block_scale, divisor: weight_global_scale },
-                                None, out, None),
+                        (_, 17408, 5120)
+                            if TMA_PREFILL_ROWS.contains(&rows)
+                                && (packed | block_scale).is_multiple_of(16) =>
+                        {
+                            return launch_nvfp4_tma(
+                                self.nvfp4_down_prefill,
+                                stream,
+                                rows,
+                                scratch,
+                                input_global_scale,
+                                TmaMatrix {
+                                    weights: packed,
+                                    scales: block_scale,
+                                    divisor: weight_global_scale,
+                                },
+                                None,
+                                out,
+                                None,
+                            )
+                        }
                         (8, 17408, 5120) => (self.nvfp4_mlp, (1, n / 32), 128),
                         _ => general,
                     }
@@ -1072,31 +1120,41 @@ impl Qwen35Kernels {
             stream,
             args![scratch, a, b, a_log, dt_bias, qk, gates],
         )?;
-        if rows >= 64
-            && rows.is_multiple_of(8)
-            && first_matrix == 0
-            && second_matrix == 0
-            && third_matrix == 0
-        {
+        // Checkpoints refer to the first three rows of the whole call.
+        // Without them, the tail can resume from the matrix written by
+        // the complete eight-token stripes on this same stream.
+        let tiled = if rows >= 64 && first_matrix == 0 && second_matrix == 0 && third_matrix == 0 {
+            rows / 8 * 8
+        } else {
+            0
+        };
+        if tiled != 0 {
             launch(
                 self.delta_recur_prefill,
                 (2, 48),
                 128,
                 stream,
-                args![scratch, qk, gates, matrix, rows, out],
+                args![scratch, qk, gates, matrix, tiled, out],
             )?;
-        } else {
+        }
+        if tiled < rows {
+            let offset = u64::from(tiled);
+            let filtered = scratch + offset * 10240 * 2;
+            let qk = qk + offset * 4096 * 4;
+            let gates = gates + offset * 48 * 8;
+            let out = out + offset * 6144 * 2;
+            let remaining = rows - tiled;
             launch(
                 self.delta_recur,
-                (if rows >= 64 { 8 } else { 32 }, 48),
+                (if remaining >= 64 { 8 } else { 32 }, 48),
                 128,
                 stream,
                 args![
-                    scratch,
+                    filtered,
                     qk,
                     gates,
                     matrix,
-                    rows,
+                    remaining,
                     out,
                     first_matrix,
                     second_matrix,

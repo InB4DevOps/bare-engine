@@ -378,7 +378,7 @@ flock /tmp/bare-gpu.lock cargo test --locked -p bare-cuda --test kbench \
 <details>
 <summary>Reproduce the offline timings</summary>
 
-For BARE, use `66c1646` for the baseline or this revision for staged
+For BARE, use `66c1646` for the baseline or `252cabd` for staged
 attention. Set `BARE_QWEN35_MODEL` as above. Save this as
 `crates/bare-model/examples/qwen35_prefill.rs` and run
 `flock /tmp/bare-gpu.lock cargo run --locked --release -p bare-model --example qwen35_prefill`.
@@ -469,6 +469,78 @@ if __name__ == "__main__":
 ```
 
 </details>
+
+### Prefill with a short final chunk
+
+BARE divides each prompt into chunks of up to 2,048 tokens. In `252cabd`,
+only chunks of exactly 512 or 2,048 rows used the tiled TMA projections.
+For example, 4,095 tokens meant one fast chunk followed by 2,047 rows on
+the slow path. The FP8 and NVFP4 kernels now handle 65–2,048 rows. They
+load 128-row tiles using the actual input height, store only live rows
+and put quantization scales immediately after the packed values. No
+padding tokens enter attention or recurrent state.
+
+The 48 linear-attention layers also used to switch the entire chunk to
+slower kernels if its length was uneven. For chunks of at least 64 rows,
+BARE now projects gates in groups of 16 rows and updates the recurrent
+state in groups of eight. Only the remaining rows use the generic kernels.
+The recurrence resumes on the same CUDA stream from the state left by
+the last complete group. Calls that need intermediate state snapshots
+still run the recurrence unsplit.
+
+We timed the same Qwen3.8 weights and repeated raw IDs as above. The
+[33 trials](qwen3.8-prefill-tails.csv) include two controls, 512 and
+2,048 tokens, that already used the fast path. We report **median TTFT**
+in seconds over three trials. The first SGLang trials at 128 and 257
+tokens were slower (0.588 and 0.403 s) and are included. Speedups are
+the other engine or revision's median TTFT divided by the new BARE median.
+
+| Tokens | BARE `252cabd` | BARE `5d49be8` | SGLang | vs `252cabd` | vs SGLang |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 0.241 | 0.110 | 0.117 | 2.18× | 1.06× |
+| 257 | 0.493 | 0.151 | 0.146 | 3.27× | 0.97× |
+| 511 | 0.948 | 0.195 | 0.197 | 4.85× | 1.01× |
+| 512 | 0.191 | 0.194 | 0.198 | 0.98× | 1.02× |
+| 1,000 | 1.796 | 0.345 | 0.380 | 5.21× | 1.10× |
+| 1,024 | 1.818 | 0.347 | 0.384 | 5.23× | 1.11× |
+| 1,537 | 2.878 | 0.536 | 0.584 | 5.37× | 1.09× |
+| 2,047 | 3.939 | 0.690 | 0.814 | 5.71× | 1.18× |
+| 2,048 | 0.680 | 0.688 | 0.816 | 0.99× | 1.19× |
+| 3,072 | 2.483 | 1.017 | 1.343 | 2.44× | 1.32× |
+| 4,095 | 4.629 | 1.372 | 2.038 | 3.37× | 1.49× |
+
+At 2,047 tokens, tiled projections alone (`306041b`) brought TTFT down
+to 0.863 s. Splitting the linear-attention work saved another 0.173 s,
+bringing TTFT within 2 ms of the 2,048-token median. SGLang had the
+lower median at 257 tokens by 5 ms. Both BARE controls were within 2%
+of their previous medians.
+
+BARE matched all eight greedy IDs from `252cabd` on every trial. The
+first ID matched SGLang on all 33 requests, with no cached tokens or
+retractions. Only the first token was timed.
+
+For a long-context control, we repeated the 16K/32K/128K sweep at
+`5d49be8` ([`BARE-tail` rows](qwen3.8-prefill-sglang.csv)). These lengths
+use full 2,048-row chunks. TTFT was 5.920, 12.975 and 81.480 s respectively,
+within 0.4% of `252cabd` at all three lengths. All 256 greedy IDs after the
+single 128K request matched the digest above.
+
+To reproduce the short sweep with the offline snippets above, use
+`252cabd`, `306041b` (projections only) and `5d49be8` for BARE.
+In both engines, run `8192` once as warmup, then repeat the table
+lengths in order three times. In Rust, replace `if n == 131072`
+with `if n != 8192`, change the decode limit
+from `256` to `8` and replace `128K` in the hash label with `{n}`.
+Compare the resulting hashes with `bare_8_ids_sha256` in the CSV.
+
+To check the projections and recurrent state without model weights, run:
+
+```bash
+flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-model --lib -- \
+  --ignored --test-threads=1 fp8_prefill_partial_tiles nvfp4_mlp_tiles fused_gate_up_matches
+flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-cuda --test kbench \
+  qwen35_delta_tail_matches_decode -- --ignored --exact
+```
 
 ## Accuracy against the checkpoint
 

@@ -833,7 +833,9 @@ impl<'a> Chunk<'a> {
         let gate = self.operands;
         let down = w.down.device(self.e);
         let down_input = match down {
-            ProjectionWeights::Nvfp4 { input_global_scale, .. } if self.rows >= 512 => Some(input_global_scale),
+            ProjectionWeights::Nvfp4 {
+                input_global_scale, ..
+            } if TMA_PREFILL_ROWS.contains(&self.rows) => Some(input_global_scale),
             _ => None,
         };
         let fused = unsafe {

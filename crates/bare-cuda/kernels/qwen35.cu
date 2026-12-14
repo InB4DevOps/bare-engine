@@ -399,7 +399,9 @@ extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
     // Recycle the operand buffers for coalesced stores of a full BF16 tile.
     // XOR whole 16-byte vectors so simultaneous writes to eight different
     // output rows do not all target the same shared-memory banks.
-    if (!wide && (reinterpret_cast<uintptr_t>(out) & 15) == 0) {
+    // TMA zero-fills missing activations, but the scale and output arrays
+    // have only m rows. Use the bounds-checked epilogue for a partial tile.
+    if (first_row + 128 <= m && !wide && (reinterpret_cast<uintptr_t>(out) & 15) == 0) {
         __syncthreads();
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -434,6 +436,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen35_project_fp8_prefill(
 #pragma unroll
             for (int d = 0; d < 4; ++d) {
                 uint32_t r = first_row + warp_row + i * 16 + lane / 4 + (d / 2) * 8;
+                if (r >= m) continue;
                 uint32_t c = first_col + warp_col + j * 8 + (lane % 4) * 2 + d % 2;
                 __nv_bfloat16 v = __float2bfloat16_rn(acc[i][j][d] * __bfloat162float(ws[c]) * as[r]);
                 size_t index = size_t(r) * n + c;
@@ -643,6 +646,8 @@ __device__ __forceinline__ void store_quantized_gate_up(
             const __nv_fp8_e4m3 sf(global * (peak * reciprocal_ftz(6.f)));
             const float mul = sf.__x ? reciprocal_ftz(float(sf) * reciprocal_ftz(global)) : 0.f;
             const int row = first + 16 * r + lane / 4 + half * 8;
+            // All lanes must participate in the scale shuffles above.
+            if (row >= total_rows) continue;
             const size_t base = size_t(row) * n + col;
             if (lane % 4 == 0) scales[base / 16] = sf.__x;
 #pragma unroll
