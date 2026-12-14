@@ -8,18 +8,79 @@
 
 # BARE — Blackwell Accelerated Runtime Engine
 
-**A single ARM64 Rust + native Blackwell CUDA (`sm_121a`) inference engine built exclusively for NVIDIA GB10 (DGX Spark & ASUS Ascent GX10, 64 GB & 128 GB).**
-
-Zero Python. Zero PyTorch. Zero cuBLAS/cuDNN. Zero Docker. One ~12 MB native binary with custom `sm_121a` Tensor-Core prefill, CUDA-graphed `DFlash2` / `DSpark` speculative decoding with lossless 64K/128K draft shortlists, native Multi-LoRA hot-swapping on frozen 4-bit `NVFP4`/`MXFP8` checkpoints (dense trunk + full routed MoE experts), a shared 262K paged KV pool, zero-copy `O_DIRECT` NVMe SSD prefix caching, and native OpenAI + Anthropic (`/v1/messages`) HTTP/SSE serving.
+<p align="center">
+  <b>Fast, lightweight LLM inference built only for NVIDIA DGX Spark (GB10).</b><br>
+  One Rust binary · native <code>sm_121a</code> CUDA kernels · no Python, PyTorch or Docker
+</p>
 
 <p align="center">
-  <img src="benchmarks/bare-qwen4-decode-benchmark.png" alt="BARE v0.7 Qwen4-35B-A3B Decode Benchmark" width="49%">
-  <img src="benchmarks/bare-decode-benchmark.png" alt="BARE v0.7 Inkling-2-Mini Decode Benchmark" width="49%">
+  <a href="https://github.com/thefullctx/bare-engine/releases/latest"><img src="https://img.shields.io/github/v/release/thefullctx/bare-engine?label=release&color=22d3ee" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/thefullctx/bare-engine?color=22d3ee" alt="License"></a>
+  <a href="https://github.com/thefullctx/bare-engine/actions/workflows/ci.yml"><img src="https://github.com/thefullctx/bare-engine/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/NVIDIA-GB10%20%C2%B7%20DGX%20Spark-76B900?logo=nvidia&logoColor=white" alt="NVIDIA GB10 / DGX Spark">
 </p>
+
 <p align="center">
-  <img src="benchmarks/bare-qwen4-prefill-benchmark.png" alt="BARE v0.7 Qwen4-35B-A3B Prefill Benchmark" width="49%">
-  <img src="benchmarks/bare-prefill-benchmark.png" alt="BARE v0.7 Inkling-2-Mini Prefill Benchmark" width="49%">
+  <img src="assets/readme/bare-serve.gif" alt="bare serve loading Qwen4-35B-A3B on a DGX Spark and becoming ready in about 17 seconds" width="820">
+  <br>
+  <sub>Real recording on one DGX Spark: <code>bare serve</code> loads Qwen4-35B-A3B with the DFlash2 drafter and a LoRA, ready in 17 s.</sub>
 </p>
+
+## Why BARE
+
+- **Built for one chip.** Every kernel is written for GB10's Blackwell `sm_121a`: block-scaled NVFP4 and MXFP8 Tensor-Core math, with no cuBLAS and no generic fallbacks.
+- **Fast without cutting corners.** On Qwen4-35B-A3B, v0.8.0 measured cold prefill at up to 2,678 tok/s (2K tokens) and 2,429 tok/s at 32K, and decode at 134–136 tok/s on code. Speculative decoding is checked token by token, so the output is the same as without it.
+- **Small and simple.** One ~16 MB binary, installed with one command. Keep it running in the background with `bare service`.
+- **Fits your tools.** OpenAI and Anthropic APIs, hot-swappable LoRA adapters, 262K context and an NVMe prefix cache.
+
+## Quickstart
+
+```bash
+# 1. Install the prebuilt GB10 binary (SHA-256 verified)
+curl -fsSL https://raw.githubusercontent.com/thefullctx/bare-engine/master/install.sh | bash
+export PATH="$HOME/.local/bin:$PATH"
+
+# 2. Start the server: OpenAI + Anthropic APIs on http://127.0.0.1:8080
+bare serve RadixArk/Qwen4-35B-A3B-NVFP4 --fp8-dense --spec
+
+# 3. In another terminal, chat with it
+bare chat
+```
+
+<p align="center">
+  <img src="assets/readme/bare-chat.gif" alt="bare chat answering a Rust question at about 105 tokens per second" width="780">
+  <br>
+  <sub>Real recording: <code>bare chat</code> against the server above, with speed and draft acceptance after each answer.</sub>
+</p>
+
+The first `bare serve` downloads the model from Hugging Face. For other models, the background service and every flag, see [Supported models](#supported-models--weight-formats), [Background server](#background-server) and the [CLI reference](#complete-cli--configuration-reference).
+
+### Use it from your code
+
+The model name is the one you passed to `bare serve`; `curl http://127.0.0.1:8080/v1/models` lists it along with any LoRA adapters.
+
+```python
+# pip install openai
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="bare-local")
+stream = client.chat.completions.create(
+    model="RadixArk/Qwen4-35B-A3B-NVFP4",
+    messages=[{"role": "user", "content": "Say hello in five words."}],
+    stream=True,
+)
+for chunk in stream:
+    print(chunk.choices[0].delta.content or "", end="", flush=True)
+```
+
+```bash
+# Anthropic Messages API
+curl http://127.0.0.1:8080/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{"model": "RadixArk/Qwen4-35B-A3B-NVFP4", "max_tokens": 256,
+       "messages": [{"role": "user", "content": "Say hello in five words."}]}'
+```
 
 ---
 
@@ -38,7 +99,7 @@ Zero Python. Zero PyTorch. Zero cuBLAS/cuDNN. Zero Docker. One ~12 MB native bin
 
 ---
 
-## Quickstart
+## Setup in detail
 
 ```bash
 # 1. Install the prebuilt GB10 binary (SHA-256 verified)
@@ -76,6 +137,21 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 - **Lossless Speculative Decoding:** Position-pointer CUDA-graphed `DFlash2` and `DSpark` drafters, depth-1 runner-up token-tree verification, zero-VRAM 10-gram verbatim suffix lookup, fused on-device `verify_accept_commit` graphs, and exact speculative rejection sampling (`temperature > 0`) — 100% lossless (`0` token drift) across both base models and active LoRA adapters.
 - **Tiered Memory & 262K Paged KV Pool:** Anti-Zombie `MemoryGuard` (auto-sizing for 64 GB and 128 GB systems), shared 64-token paged global KV pool (`--batch-lanes 1..=8` up to `262,144` tokens), multi-slot L1 GPU LRU prefix cache, message-boundary & disconnect checkpoints, and zero-copy `O_DIRECT` NVMe SSD spill/restore (`DEVICEMAP` unified memory, 0 differing bytes).
 - **Agentic HTTP/SSE Server:** OpenAI (`/v1/chat/completions`, `/v1/completions`, `n = 1..=8`, `response_format` JSON Schema with GPU `argmax` fast-path, `tool_calls`, vision) + native Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), stateless tool-refusal loop guard, HTTP `429` queue backpressure, and Prometheus `/metrics`.
+
+---
+
+## Benchmarks
+
+<p align="center">
+  <img src="benchmarks/bare-qwen4-decode-benchmark.png" alt="BARE v0.7 Qwen4-35B-A3B Decode Benchmark" width="49%">
+  <img src="benchmarks/bare-decode-benchmark.png" alt="BARE v0.7 Inkling-2-Mini Decode Benchmark" width="49%">
+</p>
+<p align="center">
+  <img src="benchmarks/bare-qwen4-prefill-benchmark.png" alt="BARE v0.7 Qwen4-35B-A3B Prefill Benchmark" width="49%">
+  <img src="benchmarks/bare-prefill-benchmark.png" alt="BARE v0.7 Inkling-2-Mini Prefill Benchmark" width="49%">
+</p>
+
+<sub>These charts were measured on v0.7.0. Later releases are faster: v0.8.0 raised Qwen4-35B-A3B prefill by 40–44%. See the [v0.8.0 release notes](https://github.com/thefullctx/bare-engine/releases/tag/v0.8.0) and [benchmarks/README.md](benchmarks/README.md).</sub>
 
 ---
 
