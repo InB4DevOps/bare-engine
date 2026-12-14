@@ -95,7 +95,8 @@ pub fn logits_to_probs(logits: &[f32], unpadded_vocab: usize, temperature: f32, 
         *p *= inv_sum;
     }
 
-    if top_p < 1.0 && top_p > 0.0 {
+    // top_p <= 0 keeps only the most likely token (nearly greedy), never the whole vocabulary.
+    if top_p < 1.0 {
         let mut candidates: Vec<(usize, f32)> = probs
             .iter()
             .enumerate()
@@ -207,6 +208,16 @@ mod tests {
         assert_eq!(p[3], 0.0);
         let sum: f32 = p.iter().sum();
         assert!((sum - 1.0).abs() < 1e-5, "sum={sum}");
+    }
+
+    #[test]
+    fn top_p_zero_keeps_only_the_most_likely_token() {
+        let logits = [1.0f32, 3.0, 2.0, 0.5];
+        for top_p in [0.0f32, -1.0] {
+            assert_eq!(logits_to_probs(&logits, 4, 0.7, top_p), [0.0, 1.0, 0.0, 0.0], "top_p={top_p}");
+        }
+        let full = logits_to_probs(&logits, 4, 0.7, 1.0);
+        assert!(full.iter().all(|&p| p > 0.0));
     }
 
     #[test]
