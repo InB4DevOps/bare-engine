@@ -1,0 +1,1 @@
+{"type":"object","properties":{"cities":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"country":{"type":"string"},"population":{"type":"integer"},"description":{"type":"string"}},"required":["name","country","population","description"],"additionalProperties":false}}},"required":["cities"],"additionalProperties":false}

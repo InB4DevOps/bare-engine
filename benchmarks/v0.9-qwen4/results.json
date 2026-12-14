@@ -1,0 +1,100 @@
+{
+ "model": "RadixArk/Qwen4-35B-A3B-NVFP4",
+ "version": "0.9.0",
+ "decode_status": "Single-stream · temp 0.0 · 256–384 tok · speculative output = plain output",
+ "decode": [
+  {
+   "label": "COPY / EDIT",
+   "desc": "SuffixLookup + DFlash2 · 384 tok",
+   "tok_s": 224.5,
+   "tok_step": 7.529411764705881,
+   "speedup": 4.227082598128778,
+   "right": "99.1%",
+   "right_unit": "accept"
+  },
+  {
+   "label": "JSON SCHEMA",
+   "desc": "DFA-constrained · strict schema · 256 tok",
+   "tok_s": 141.4,
+   "tok_step": 4.129032258064516,
+   "speedup": 2.6629997412822033,
+   "right": "80.1%",
+   "right_unit": "accept"
+  },
+  {
+   "label": "CODE (RUST)",
+   "desc": "LRU cache · effort=off · 256 tok",
+   "tok_s": 138.1,
+   "tok_step": 4.129032258064516,
+   "speedup": 2.599339465022066,
+   "right": "81.8%",
+   "right_unit": "accept"
+  },
+  {
+   "label": "REASONING",
+   "desc": "Proofs · effort=high · 384 tok",
+   "tok_s": 103.8,
+   "tok_step": 2.953846153846154,
+   "speedup": 1.9541372894557392,
+   "right": "70.1%",
+   "right_unit": "accept"
+  },
+  {
+   "label": "PROSE",
+   "desc": "Technical essay · effort=off · 256 tok",
+   "tok_s": 78.0,
+   "tok_step": 2.0317460317460316,
+   "speedup": 1.4677376011940728,
+   "right": "55.6%",
+   "right_unit": "accept"
+  },
+  {
+   "label": "PLAIN TARGET",
+   "desc": "No drafter baseline · top-8 W4A4 experts + FP8 dense",
+   "tok_s": 53.1,
+   "right": "1.00×",
+   "right_unit": "base"
+  }
+ ],
+ "decode_footer": [
+  "Throughput — verified decode tok/s on 1× GB10, median of 3 runs, base model, no LoRA. Every speculative token is",
+  "verified against the full 248,320-vocab target head; DFlash2 output hash matches the plain run (0 token drift)."
+ ],
+ "prefill_status": "2k, 8k, 32k, 128k ctx · cold, no prefix reuse · median of 3",
+ "prefill": [
+  {
+   "label": "2k",
+   "tokens": 2048,
+   "tok_s": 3115.3,
+   "ttft_s": 0.657391395,
+   "decode_tok_s": 169.7869435658761
+  },
+  {
+   "label": "8k",
+   "tokens": 8192,
+   "tok_s": 2987.2,
+   "ttft_s": 2.742324968,
+   "decode_tok_s": 169.4094456673742
+  },
+  {
+   "label": "32k",
+   "tokens": 32768,
+   "tok_s": 2836.9,
+   "ttft_s": 11.550744326,
+   "decode_tok_s": 143.0926113105422
+  },
+  {
+   "label": "128k",
+   "tokens": 131072,
+   "tok_s": 2539.7,
+   "ttft_s": 51.609786939,
+   "decode_tok_s": 117.16712228110056
+  }
+ ],
+ "prefill_footer": [
+  "Prefill — native sm_121a chunk-64 DeltaNet + QSA sparse-indexer throughput, cache hits excluded (0% prefix reuse).",
+  "TTFT — cold time to first token at the exact prompt size."
+ ],
+ "lossless": true,
+ "plain_hash": "975921900103185955"
+}
