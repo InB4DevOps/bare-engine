@@ -90,6 +90,7 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 | `bare run <model>` | Single-prompt CLI generation (chat or `--raw`, text or `--image`) |
 | `bare bench [<model>]` | Benchmark a running HTTP server or a locally loaded model |
 | `bare serve <model>` | Run the OpenAI- and Anthropic-compatible HTTP/SSE server |
+| `bare service [start\|stop\|restart\|logs]` | Run `bare serve` in the background as a systemd user service and check on it |
 | `bare monitor [--url <url>]` | Open the live serving dashboard for throughput, unified memory, and recent request stats |
 | `bare chat` | Start an interactive chat with a running HTTP server |
 | `bare chat <model>` | Run an interactive chat with a locally loaded model |
@@ -108,6 +109,26 @@ short history. It shows `—` if the driver doesn't report a fresh reading.
 Use the arrow keys to browse older rows and `Tab` for extra columns in narrow
 terminals. Recent request decode speed is shown when a request has a single
 measured decode rate; the headline always aggregates concurrent output.
+
+#### Background server
+
+`bare serve` stops when you close its terminal. To keep it running, set it up
+as a systemd user service (for example `~/.config/systemd/user/bare-qwen4.service`
+with `ExecStart=… bare serve <model> …` and `Restart=always`), then manage it
+with `bare service`:
+
+| Command | What it does |
+| :--- | :--- |
+| `bare service` | Shows whether it is running, its uptime, endpoint, model and whether it starts after a reboot |
+| `bare service start` | Starts it and waits, with the current loading step, until it answers |
+| `bare service stop` | Stops it; requests in flight are dropped |
+| `bare service restart` | Restarts it, for example after installing a new `bare` |
+| `bare service logs [-f] [-n N]` | Shows the server log; `-f` keeps following it until Ctrl+C |
+
+It manages `bare-qwen4.service`, or the only `bare*.service` you have; pick
+another with `--unit <name>` or `BARE_SERVICE`. `bare service start` refuses to
+start while something else (such as a `bare serve` started by hand) already
+answers on the same port.
 
 #### Terminal theme
 
@@ -194,6 +215,7 @@ client-side wall-clock time:
 | `HF_TOKEN` | unset | Hugging Face token for gated/private model & LoRA auto-downloads |
 | `BARE_HOST` | `127.0.0.1` | Default `bare serve` bind address when `--host` is omitted |
 | `BARE_THEME` | saved, else `dark` | Terminal theme for this run (`dark` or `light`); see Terminal theme |
+| `BARE_SERVICE` | `bare-qwen4.service` | systemd user unit managed by `bare service` |
 | `BARE_API_KEY` | unset | Default bearer / `x-api-key` secret for `bare serve`, and the key used by `bare monitor` and `bare chat` |
 | `BARE_CORS_ORIGIN` | unset | Default `--cors-origin`; unset sends no CORS headers |
 | `BARE_SSD_CACHE_DIR` | unset | Default NVMe SSD prefix-cache directory |
