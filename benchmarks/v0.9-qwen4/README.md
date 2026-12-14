@@ -1,6 +1,6 @@
-# Qwen4-35B-A3B on BARE v0.9.0
+# Qwen4-35B-A3B on BARE v0.9.1
 
-Measured on 2026-12-14 on one NVIDIA DGX Spark (GB10, 128 GB unified memory), with BARE v0.9.0 (commit `6d5aea9`).
+Measured on 2026-12-14 on one NVIDIA DGX Spark (GB10, 128 GB unified memory), with the v0.9.1 code: master at commit `6d5aea9`, which has every v0.9.1 engine change. The binary still reported 0.9.0 because the version bump came later, so the raw reports say `0.9.0`.
 
 The model was `RadixArk/Qwen4-35B-A3B-NVFP4`, the base model with no LoRA, run with `--fp8-dense` and the DFlash2 drafter (64K FP8 shortlist). Each number is the median of 3 runs at temperature 0.
 
