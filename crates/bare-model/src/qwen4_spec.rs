@@ -254,6 +254,7 @@ fn generate(
     output.generation.prefill_ms = prefill_start.elapsed().as_secs_f64() * 1_000.0;
     output.generation.token_ids.push(first);
     if let Some(lookup) = lookup.as_deref_mut() {
+        lookup.set_max_verify_width(MAX_VERIFY_B);
         lookup.push_tokens(&[first]);
     }
     if !policy.emit(first)? || eos.contains(&first) {
@@ -294,9 +295,10 @@ fn generate(
         let lookup_proposal = lookup
             .as_deref()
             .and_then(|index| {
+                let lookup_limit = index.proposal_limit(max_draft);
                 index
-                    .propose_skip_drafter(max_draft)
-                    .or_else(|| index.propose(max_draft))
+                    .propose_skip_drafter(lookup_limit)
+                    .or_else(|| index.propose(lookup_limit))
             })
             .filter(|ids| ids.len() > k);
         let from_lookup = lookup_proposal.is_some();
