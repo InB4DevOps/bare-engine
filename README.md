@@ -29,9 +29,9 @@
 ## Why BARE
 
 - **Built for one chip.** Every kernel is written for GB10's Blackwell `sm_121a`: block-scaled NVFP4 and MXFP8 Tensor-Core math, with no cuBLAS and no generic fallbacks.
-- **Fast without cutting corners.** On Qwen4-35B-A3B, v0.8.0 measured cold prefill at up to 2,678 tok/s (2K tokens) and 2,429 tok/s at 32K, and decode at 134–136 tok/s on code. Speculative decoding is checked token by token, so the output is the same as without it.
+- **Fast without cutting corners.** On Qwen4-35B-A3B, v0.9.0 prefills cold prompts at 3,115 tok/s (2K tokens) and still 2,540 tok/s at 128K, and decodes at 138 tok/s on code and 224 tok/s on copy-and-edit. Speculative decoding is checked token by token, so the output is the same as without it.
 - **Small and simple.** One ~16 MB binary, installed with one command. Keep it running in the background with `bare service`.
-- **Fits your tools.** OpenAI and Anthropic APIs, hot-swappable LoRA adapters, 262K context and an NVMe prefix cache.
+- **Fits your tools.** OpenAI and Anthropic APIs, so Claude Code runs on it fully local, plus hot-swappable LoRA adapters, 262K context and an NVMe prefix cache.
 
 ## Quickstart
 
@@ -81,6 +81,19 @@ curl http://127.0.0.1:8080/v1/messages \
   -d '{"model": "RadixArk/Qwen4-35B-A3B-NVFP4", "max_tokens": 256,
        "messages": [{"role": "user", "content": "Say hello in five words."}]}'
 ```
+
+### Run Claude Code on your Spark
+
+BARE speaks the Anthropic Messages API, so Claude Code can use it as its backend, tool calls included:
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \
+ANTHROPIC_API_KEY=bare-local \
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=262144 \
+claude --model RadixArk/Qwen4-35B-A3B-NVFP4
+```
+
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` tells Claude Code the context window BARE serves (262,144 tokens), because it doesn't know the model name. To use a LoRA adapter, pass its name from `/v1/models` as the model. Tested with Claude Code 2.1.346.
 
 ---
 
@@ -143,15 +156,11 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 ## Benchmarks
 
 <p align="center">
-  <img src="benchmarks/bare-qwen4-decode-benchmark.png" alt="BARE v0.7 Qwen4-35B-A3B Decode Benchmark" width="49%">
-  <img src="benchmarks/bare-decode-benchmark.png" alt="BARE v0.7 Inkling-2-Mini Decode Benchmark" width="49%">
-</p>
-<p align="center">
-  <img src="benchmarks/bare-qwen4-prefill-benchmark.png" alt="BARE v0.7 Qwen4-35B-A3B Prefill Benchmark" width="49%">
-  <img src="benchmarks/bare-prefill-benchmark.png" alt="BARE v0.7 Inkling-2-Mini Prefill Benchmark" width="49%">
+  <img src="benchmarks/bare-qwen4-decode-benchmark.png" alt="BARE v0.9 Qwen4-35B-A3B decode benchmark: 224.5 tok/s copy/edit, 141.4 JSON schema, 138.1 code, 103.8 reasoning, 78.0 prose, 53.1 without a drafter" width="49%">
+  <img src="benchmarks/bare-qwen4-prefill-benchmark.png" alt="BARE v0.9 Qwen4-35B-A3B prefill benchmark: 3,115 tok/s at 2K, 2,987 at 8K, 2,837 at 32K, 2,540 at 128K" width="49%">
 </p>
 
-<sub>These charts were measured on v0.7.0. Later releases are faster: v0.8.0 raised Qwen4-35B-A3B prefill by 40–44%. See the [v0.8.0 release notes](https://github.com/thefullctx/bare-engine/releases/tag/v0.8.0) and [benchmarks/README.md](benchmarks/README.md).</sub>
+<sub>Measured on v0.9.0 on one DGX Spark, median of 3 runs. The prompts, raw reports and the script are in [benchmarks/v0.9-qwen4](benchmarks/v0.9-qwen4/README.md). The older Inkling-2-Mini charts (v0.7) and the version history are in [benchmarks/README.md](benchmarks/README.md).</sub>
 
 ---
 
@@ -350,6 +359,7 @@ Supported dynamically per request without restarting `bare serve`:
 # Connect Claude Code directly to local BARE (base model or any loaded --lora name)
 ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \
 ANTHROPIC_API_KEY=bare-local \
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=262144 \
 claude --model <served-model-or-lora-id>
 ```
 
