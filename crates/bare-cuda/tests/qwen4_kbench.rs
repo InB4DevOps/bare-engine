@@ -693,6 +693,7 @@ impl Model {
                 n_experts: e_n as i32,
                 hidden: HIDDEN as i32,
                 inter: 512,
+                w13_shared_input_scale: false,
             },
             shared: SharedExpert {
                 gate: self.w(&format!("{pl}.shared_expert.gate_proj.weight")),
@@ -3060,6 +3061,7 @@ fn rand_experts(rng: &mut Rng, e: usize, bufs: &mut Vec<DeviceBuffer>) -> NvFp4E
         n_experts: e as i32,
         hidden: h as i32,
         inter: it as i32,
+        w13_shared_input_scale: false,
     }
 }
 
@@ -4420,5 +4422,82 @@ fn grouped_dense_bitexact() {
                 }
             }
         }
+    }
+}
+
+/// Quantizing each token once (shared input scales) gives the same packed W2 input,
+/// BF16 W2 output and LoRA `h` bytes as quantizing once per routed pair.
+#[test]
+fn qwen4_w13_token_pack_matches_pair_pack_bitexact() {
+    let Some(g) = gpu() else { return };
+    const INTER: usize = 512;
+    const EXPERTS: usize = 64;
+    const TOPK: usize = 8;
+    for (rows, skewed, same_gate_up) in
+        [(512usize, false, true), (512, true, false), (4096, false, false), (4096, true, true)]
+    {
+        let mut rng = Rng(0x7041_4b00 ^ rows as u64 ^ (skewed as u64) << 20);
+        let mut bank = Vec::new();
+        let mut experts = rand_experts(&mut rng, EXPERTS, &mut bank);
+        let (gate, upv) = (0.0017f32, if same_gate_up { 0.0017f32 } else { 0.0023 });
+        let scales = up(&as_bytes(&(0..EXPERTS).flat_map(|_| [gate, upv]).collect::<Vec<f32>>()));
+        experts.w13_input_scale = p(&scales);
+        let x = up(&bf_bytes(&rng.bf_vec(rows * HIDDEN, 3.0)));
+        let deltas = up(&bf_bytes(&rng.bf_vec(rows * TOPK * 2 * INTER, 0.25)));
+        let ids: Vec<i32> = (0..rows)
+            .flat_map(|r| {
+                (0..TOPK).map(move |k| {
+                    if skewed && k < 3 {
+                        (k * 5) as i32 // three hot experts in every token
+                    } else {
+                        ((r * 7 + k * 13 + r / 3) % EXPERTS) as i32
+                    }
+                })
+            })
+            .collect();
+        // Distinct experts within each token, as the router guarantees.
+        let ids: Vec<i32> = ids
+            .chunks(TOPK)
+            .flat_map(|t| {
+                let mut seen = Vec::with_capacity(TOPK);
+                for &e in t {
+                    let mut e = e;
+                    while seen.contains(&e) {
+                        e = (e + 1) % EXPERTS as i32;
+                    }
+                    seen.push(e);
+                }
+                seen
+            })
+            .collect();
+        let run = |token_pack: bool, lora: bool| {
+            let mut ex = experts;
+            ex.w13_shared_input_scale = token_pack;
+            let b = moe_bufs(rows, TOPK, EXPERTS, INTER);
+            copy_to_device_sync(b.routing.topk_ids, &as_bytes(&ids)).unwrap();
+            g.k.moe_align(&g.s, &b.routing, rows, TOPK, EXPERTS).unwrap();
+            let nbytes = rows * TOPK * INTER * 2;
+            let h_out = zeros(nbytes);
+            g.k.moe_stage_lora(
+                &g.s, MoeMode::W4A4, p(&x), &ex, &b.routing, &b.scratch, rows, TOPK, 1,
+                if lora { p(&deltas) } else { 0 }, p(&h_out),
+            )
+            .unwrap();
+            let h = g.dl(b.scratch.h, nbytes);
+            g.k.moe_stage(&g.s, MoeMode::W4A4, p(&x), &ex, &b.routing, &b.scratch, rows, TOPK, 2)
+                .unwrap();
+            [("packed W2 input", h), ("BF16 h", g.dl(p(&h_out), nbytes)),
+             ("BF16 W2 output", g.dl(b.scratch.y, rows * TOPK * HIDDEN * 2))]
+        };
+        for lora in [false, true] {
+            let pair = run(false, lora);
+            let token = run(true, lora);
+            for ((label, a), (_, b)) in pair.iter().zip(&token) {
+                if let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) {
+                    panic!("{label}, rows {rows}, skewed {skewed}, LoRA {lora}, byte {i}: {} != {}", a[i], b[i]);
+                }
+            }
+        }
+        eprintln!("rows {rows} skewed {skewed} gate==up {same_gate_up}: token pack == pair pack (0 bytes differ)");
     }
 }

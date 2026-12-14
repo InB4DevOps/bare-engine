@@ -175,6 +175,9 @@ pub struct NvFp4Experts {
     pub n_experts: i32,
     pub hidden: i32,
     pub inter: i32,
+    /// Every expert shares one gate and one up input scale, bit for bit (W4A4 prefill
+    /// then quantizes each token once instead of once per routed pair; same bytes).
+    pub w13_shared_input_scale: bool,
 }
 
 /// Router output and expert grouping buffers for `M` rows.
@@ -345,7 +348,9 @@ pub struct Qwen4Kernels {
     w13_w4a4: *mut c_void,
     w13_stream: *mut c_void,
     pack_w13: *mut c_void,
+    pack_w13_tokens: *mut c_void,
     w13_prepacked: *mut c_void,
+    w13_prepacked_tokens: *mut c_void,
     w2_w4a4: *mut c_void,
     w2_stream: *mut c_void,
     shared_gate_up: *mut c_void,
@@ -411,7 +416,9 @@ impl Qwen4Kernels {
             w13_w4a4: get("qwen4_moe_w13_w4a4")?,
             w13_stream: get("qwen4_moe_w13_stream")?,
             pack_w13: get("qwen4_moe_pack_w13")?,
+            pack_w13_tokens: get("qwen4_moe_pack_w13_tokens")?,
             w13_prepacked: get("qwen4_moe_w13_prepacked")?,
+            w13_prepacked_tokens: get("qwen4_moe_w13_prepacked_tokens")?,
             w2_w4a4: get("qwen4_moe_w2_w4a4")?,
             w2_stream: get("qwen4_moe_w2_stream")?,
             shared_gate_up: get("qwen4_shared_gate_up_bf16")?,
@@ -1923,7 +1930,22 @@ impl Qwen4Kernels {
                     format!("w4a4 kernels are built for H 2048 / I 512, got {hd} / {it}")
                 })?;
                 if stage == 1 {
-                    let (kernel, input) = if m >= 512 {
+                    let (kernel, input) = if m >= 512 && experts.w13_shared_input_scale {
+                        // One quantized copy per token; the W2 output is dead until stage 2.
+                        self.launch(
+                            self.pack_w13_tokens,
+                            (m as u32, 1, 1),
+                            128,
+                            0,
+                            stream,
+                            [
+                                Arg::P(x),
+                                Arg::P(experts.w13_input_scale),
+                                Arg::P(scratch.y),
+                            ],
+                        )?;
+                        (self.w13_prepacked_tokens, scratch.y)
+                    } else if m >= 512 {
                         // The W2 output is dead until stage 2 on this stream.
                         self.launch(
                             self.pack_w13,

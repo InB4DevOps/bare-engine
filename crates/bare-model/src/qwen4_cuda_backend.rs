@@ -553,6 +553,11 @@ struct Net {
     /// `[PREFILL_ROWS * topk, I]` BF16 activations for the LoRA down.
     moe_delta_gu: Option<DeviceBuffer>,
     moe_h_out: Option<DeviceBuffer>,
+    /// Skip the last layer's work after its attention when no row of the pass is read:
+    /// no logits and no tap of the last layer. Exact: the skipped outputs are never used.
+    skip_unused_tail: bool,
+    /// Per layer: all routed experts share one gate and one up input scale, bit for bit.
+    moe_shared_input_scale: Vec<bool>,
     _scratch: Vec<DeviceBuffer>,
 }
 
@@ -940,8 +945,15 @@ impl CudaQwen4Backend {
         }
         io.eos.copy_from_host(bytes_of(&eos), &stream).map_err(e)?;
         stream.synchronize().map_err(e)?;
+        let moe_shared_input_scale = w
+            .layers
+            .iter()
+            .map(|lw| shared_input_scale(&lw.moe.w13_input_scale, d.experts))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut backend = Self {
             net: Net {
+                skip_unused_tail: true,
+                moe_shared_input_scale,
                 k,
                 stream,
                 w,
@@ -1256,6 +1268,18 @@ impl CudaQwen4Backend {
             qsa_max_attended: attended,
         })
     }
+}
+
+/// Whether every expert's gate input scale is one value and every up input scale is
+/// one value, bit for bit (`[experts][gate, up]` f32 on the device).
+fn shared_input_scale(scales: &DeviceBuffer, experts: usize) -> Result<bool, String> {
+    let mut bytes = vec![0u8; experts * 2 * 4];
+    if scales.len_bytes() < bytes.len() {
+        return Ok(false);
+    }
+    bare_cuda::copy_from_device_sync(&mut bytes, scales.as_device_ptr()).map_err(e)?;
+    let bits: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+    Ok(bits.as_chunks::<2>().0.iter().all(|gu| gu[0] == bits[0] && gu[1] == bits[1]))
 }
 
 fn check_config(c: &Qwen4Config, dir: &Path) -> Result<(), String> {
@@ -1649,6 +1673,16 @@ impl Qwen4Weights {
 }
 
 impl Net {
+    /// No row of this pass's last-layer output is read: no logits, and no tap taken at
+    /// or after the last layer's attention.
+    fn tail_unused(&self, st: &Step) -> bool {
+        let last = self.w.layers.len() - 1;
+        let tapped = self.taps.ptr != 0
+            && self.taps.mode != Qwen4TapMode::AttnHcMixInput
+            && self.taps.layers.contains(&last);
+        self.skip_unused_tail && st.logits == 0 && !tapped
+    }
+
     /// Whether routed-expert hook `which` (0 gate, 1 up, 2 down) of layer `l` is adapted.
     fn moe_lora_hooked(&self, l: usize, which: usize) -> bool {
         match (&self.lora, self.moe_ids.get(l)) {
@@ -1831,6 +1865,11 @@ impl Net {
                 Qwen4StageWeights::FullQsa { .. } => {
                     self.qsa(l, &lw.stage, rt.qsa.as_ref().expect("QSA state"), st)?
                 }
+            }
+            if l + 1 == n_layers && self.tail_unused(st) {
+                // The attention above committed this pass's KV / recurrent state; nothing
+                // reads the MoE, combine, final norm or head output of a non-final chunk.
+                return Ok(());
             }
             self.combine_and_norm(&lw.attn_hc, sc.block_out, &lw.mlp_hc, st.m)?;
             self.mix_normed(&lw.mlp_hc, st.m)?;
@@ -2275,6 +2314,7 @@ impl Net {
             n_experts: d.experts as i32,
             hidden: HIDDEN as i32,
             inter: d.inter as i32,
+            w13_shared_input_scale: self.moe_shared_input_scale[l],
         };
         let shared = SharedExpert {
             gate: mw.shared_gate.weight_ptr(),
@@ -2834,6 +2874,10 @@ impl Qwen4Backend for CudaQwen4Backend {
         if !on {
             self.graphs.clear();
         }
+    }
+
+    fn set_skip_unused_tail(&mut self, on: bool) {
+        self.net.skip_unused_tail = on;
     }
 
     fn bind_serving_state(

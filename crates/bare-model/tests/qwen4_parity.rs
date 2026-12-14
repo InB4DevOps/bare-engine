@@ -1686,3 +1686,67 @@ fn qwen4_pinned_engine_digests() {
     assert_eq!(got.len(), pins.digests.len(), "unpinned configurations: record them on the reference commit");
     eprintln!("{} configurations match the pinned digests ({})", got.len(), pins.recorded_on);
 }
+
+/// Skipping the last layer's unread tail on non-final prefill chunks is exact: a
+/// multi-pass prefill gives bit-identical last-row logits, drafter taps for every
+/// prompt row, following decode logits and DFlash2 output with the skip on and off.
+#[test]
+fn qwen4_tail_skip_is_bitexact() {
+    let _serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if bare_cuda::CudaDevice::count().unwrap_or(0) == 0 {
+        return;
+    }
+    let dir = synthetic();
+    let mut prompt = Vec::new();
+    for _ in 0..4 {
+        prompt.extend_from_slice(&fixture("t301").prompt_ids);
+    }
+    prompt.truncate(1204);
+    for (mode, fp8) in [(ExpertMode::W4A4, true), (ExpertMode::W4A16, false)] {
+        let mut engine = Qwen4Engine::load_cuda_on_device_with_prefill_rows(
+            &dir,
+            0,
+            2048,
+            fp8,
+            mode,
+            tap_layers(&dir),
+            Qwen4TapMode::AttnHcMixNext,
+            &MemoryGuard::new(Default::default()),
+            512,
+        )
+        .unwrap();
+        let rows = engine.num_tap_layers() * engine.hidden_size() * 2;
+        let run = |engine: &mut Qwen4Engine, skip: bool| {
+            engine.set_skip_unused_tail(skip);
+            engine.reset_caches().unwrap();
+            let mut trace = Vec::new();
+            let mut chunks = 0;
+            let first = engine
+                .prefill_with_taps(&prompt, &mut |_, _, _, _| {
+                    chunks += 1;
+                    Ok(())
+                })
+                .unwrap();
+            // One engine chunk (<= MAX_PREFILL_B): its taps cover every prompt row.
+            assert_eq!(chunks, 1);
+            let taps = vec![taps_bytes(engine, prompt.len())];
+            trace.push(vec![first]);
+            trace.push(bits(engine.logits()));
+            let mut next = first;
+            for _ in 0..4 {
+                next = engine.decode_step(next).unwrap();
+                trace.push(vec![next]);
+                trace.push(bits(engine.logits()));
+            }
+            (trace, taps)
+        };
+        let off = run(&mut engine, false);
+        let on = run(&mut engine, true);
+        assert!(engine.prefill_pass_stats().is_some_and(|s| s.last_passes.len() == 3));
+        assert_eq!(on.1.iter().map(Vec::len).sum::<usize>(), prompt.len() * rows);
+        assert!(on.0 == off.0, "{mode:?} fp8={fp8}: logits or tokens differ with the tail skip");
+        assert!(on.1 == off.1, "{mode:?} fp8={fp8}: drafter taps differ with the tail skip");
+        engine.set_skip_unused_tail(true);
+        eprintln!("{mode:?} fp8={fp8}: tail skip == full tail over 3 prefill passes (0 ULP)");
+    }
+}

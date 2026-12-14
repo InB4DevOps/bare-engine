@@ -2689,6 +2689,25 @@ extern "C" __global__ void qwen4_moe_pack_w13(const bf16* x, int topk, const int
     }
 }
 
+// Every routed expert of this layer shares one gate and one up input scale (checked
+// bit for bit on the host), so each token is quantized once instead of once per
+// routed pair. Same bytes as qwen4_moe_pack_w13 for each of the token's pairs.
+// grid M, block 128: packed [M][gate 1152 | up 1152].
+extern "C" __global__ void qwen4_moe_pack_w13_tokens(const bf16* x, const float* scales, uint8_t* packed) {
+    const int t = blockIdx.x, group = threadIdx.x;
+    const bf16* src = x + (long long)t * 2048 + group * 16;
+    uint8_t* gate = packed + (long long)t * 2 * 1152;
+    uint8_t* up = gate + 1152;
+    const float sg = scales[0], su = scales[1];
+    quant_group16(src, sg, gate + group * 8, gate + 1024 + group);
+    if (__float_as_uint(sg) == __float_as_uint(su)) {
+        reinterpret_cast<uint2*>(up)[group] = reinterpret_cast<const uint2*>(gate)[group];
+        up[1024 + group] = gate[1024 + group];
+    } else {
+        quant_group16(src, su, up + group * 8, up + 1024 + group);
+    }
+}
+
 // A verification batch fits in one 8-row expert tile. Stream its packed
 // weights with evict-first priority. Larger batches can reuse the weights
 // across tiles and keep the ordinary read-only loads.
@@ -2698,7 +2717,7 @@ __device__ __forceinline__ uint4 expert_weight(const uint8_t* p) {
     return streaming ? __ldcs(v) : __ldg(v);
 }
 
-template<bool prepacked, bool streaming = false>
+template<bool prepacked, bool streaming = false, bool by_token = false>
 __device__ __forceinline__ void w13_w4a4_impl(
     const void* __restrict__ input, int topk, const int* __restrict__ expert_start, const int* __restrict__ pair_list,
     const int* __restrict__ active, const int* __restrict__ n_active, MoeW13 w, const float* __restrict__ w2_in,
@@ -2752,7 +2771,8 @@ __device__ __forceinline__ void w13_w4a4_impl(
             const int pair = rr < nr ? pair_list[q0 + rr] : 0;
 #pragma unroll
             for (int v = 0; v < 2; ++v) {
-                const uint8_t* row = static_cast<const uint8_t*>(input) + (pair * 2 + v) * 1152;
+                const int src = by_token ? pair / topk : pair;
+                const uint8_t* row = static_cast<const uint8_t*>(input) + ((long long)src * 2 + v) * 1152;
                 uint4* dst = reinterpret_cast<uint4*>(Aq[v] + rr * W13_AS);
 #pragma unroll
                 for (int s = seg; s < 64; s += 8) {
@@ -2856,6 +2876,13 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w13_prepacked(
     const uint8_t* x, int topk, const int* starts, const int* pairs, const int* active, const int* n_active,
     MoeW13 w, const float* w2_in, uint8_t* hq, int H, int I, const bf16* delta_gu, bf16* h_out) {
     w13_w4a4_impl<true>(x, topk, starts, pairs, active, n_active, w, w2_in, hq, H, I, delta_gu, h_out);
+}
+
+// qwen4_moe_w13_prepacked over per-token packed rows (qwen4_moe_pack_w13_tokens).
+extern "C" __global__ void __launch_bounds__(128) qwen4_moe_w13_prepacked_tokens(
+    const uint8_t* x, int topk, const int* starts, const int* pairs, const int* active, const int* n_active,
+    MoeW13 w, const float* w2_in, uint8_t* hq, int H, int I, const bf16* delta_gu, bf16* h_out) {
+    w13_w4a4_impl<true, false, true>(x, topk, starts, pairs, active, n_active, w, w2_in, hq, H, I, delta_gu, h_out);
 }
 
 // y = W4A4 down GEMM over the pre-quantized hq rows (see qwen4_moe_w13_w4a4). grid

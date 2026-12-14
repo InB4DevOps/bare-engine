@@ -154,6 +154,9 @@ pub trait Qwen4Backend: Send {
     }
     /// Enables or disables CUDA graph replay (eager launches are bit-identical).
     fn set_cuda_graphs(&mut self, _on: bool) {}
+    /// Enables or disables skipping the last layer's unread tail on non-final prefill
+    /// chunks (on by default; output is bit-identical either way).
+    fn set_skip_unused_tail(&mut self, _on: bool) {}
     /// Rebinds the sequence state to a paged serving lane (see
     /// [`crate::qwen4_batch::Qwen4PagedEngine`]).
     fn bind_serving_state(
@@ -545,6 +548,11 @@ impl Qwen4Engine {
     /// Enables or disables CUDA graph replay of the device backend.
     pub fn set_cuda_graphs(&mut self, on: bool) {
         self.backend.set_cuda_graphs(on);
+    }
+
+    /// See [`Qwen4Backend::set_skip_unused_tail`]; for parity tests.
+    pub fn set_skip_unused_tail(&mut self, on: bool) {
+        self.backend.set_skip_unused_tail(on);
     }
 
     pub fn is_device_resident(&self) -> bool {
