@@ -255,42 +255,64 @@ extern "C" __global__ void qwen4_hc_down_silu_bf16(const bf16* __restrict__ norm
     }
 }
 
-// Decode / verify fast path (M <= 8, N % 2 == 0, K % 256 == 0): 2 warps per CTA
-// (grid (ceil(N / 2), 1), block 64) eliminates the 32-CTA tail-wave stall on 20-SM GB10,
-// pipelines 4x 128-bit weight loads per warp, and evaluates SiLU in parallel across lanes
-// while preserving the exact per-lane k0 FMA and xor-butterfly reduction order.
+__device__ __forceinline__ void unpack8(const uint4 u, float (&f)[8]) {
+    const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        f[2 * i] = __uint_as_float(w[i] << 16);
+        f[2 * i + 1] = __uint_as_float(w[i] & 0xFFFF0000u);
+    }
+}
+
+constexpr int HC_DOWN_DEC_WARPS = 2;   // warps per CTA (Rust: HC_DOWN_DEC_WARPS)
+constexpr int HC_DOWN_DEC_DEPTH = 16;  // 16-byte weight loads in flight per lane
+
+// Decode / verify fast path (1 <= M <= 8, K % 256 == 0): one warp per (column n, row r),
+// warp w = blockIdx.x * HC_DOWN_DEC_WARPS + warp id -> n = w / M, r = w % M; grid
+// ceil(N * M / HC_DOWN_DEC_WARPS), block 32 * HC_DOWN_DEC_WARPS.
+// Lane l accumulates k0 = 8 l + 256 j (j ascending, i = 0..7) into one fp32 chain and the warp
+// reduces it with warp_sum, exactly the per-output order of v0 (which ran the M chains of a
+// column in one warp). Giving each chain its own warp keeps the per-warp instruction stream
+// short (v0 slowed down ~linearly in M), and HC_DOWN_DEC_DEPTH loads per lane keep enough
+// bytes in flight; the M - 1 re-reads of a weight row hit L2. Byte-identical to
+// qwen4_hc_down_silu_decode_v0_bf16 (kbench: qwen4_hc_decode_kernels_match_v0_bitexact).
 extern "C" __global__ void qwen4_hc_down_silu_decode_bf16(
     const bf16* __restrict__ normed, const bf16* __restrict__ down,
     bf16* __restrict__ t, int M, int N, int K, float inv_hc) {
-    const int n = blockIdx.x * 2 + (threadIdx.x >> 5);
-    if (n >= N || M <= 0) return;
-    const int nr = min(8, M);
+    if (M <= 0 || M > 8) return;
+    const int w = blockIdx.x * HC_DOWN_DEC_WARPS + (threadIdx.x >> 5);
+    const int n = w / M, r = w % M;
+    if (n >= N) return;
     const int lane = threadIdx.x & 31;
-    const bf16* wn = down + (long long)n * K;
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll 4
-    for (int k0 = lane * 8; k0 < K; k0 += 256) {
-        float wf[8];
-        load8(wn + k0, wf);
+    const int kv = K >> 3;  // 16-byte vectors per row
+    const uint4* wn = reinterpret_cast<const uint4*>(down + (long long)n * K) + lane;
+    const uint4* xr = reinterpret_cast<const uint4*>(normed + (long long)r * K) + lane;
+    float acc = 0.0f;
+    int v0 = 0;
+    for (; v0 + 32 * HC_DOWN_DEC_DEPTH <= kv; v0 += 32 * HC_DOWN_DEC_DEPTH) {
+        uint4 wv[HC_DOWN_DEC_DEPTH];
 #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            if (r < nr) {
-                float xf[8];
-                load8(normed + (long long)r * K + k0, xf);
+        for (int u = 0; u < HC_DOWN_DEC_DEPTH; ++u) wv[u] = __ldg(wn + v0 + 32 * u);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) acc[r] = fmaf(wf[i], xf[i], acc[r]);
-            }
+        for (int u = 0; u < HC_DOWN_DEC_DEPTH; ++u) {
+            float wf[8], xf[8];
+            unpack8(wv[u], wf);
+            unpack8(xr[v0 + 32 * u], xf);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc = fmaf(wf[i], xf[i], acc);
         }
     }
-    float my_acc = 0.0f;
+    for (; v0 < kv; v0 += 32) {
+        float wf[8], xf[8];
+        unpack8(__ldg(wn + v0), wf);
+        unpack8(xr[v0], xf);
 #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        float s = warp_sum(acc[r]);
-        if (lane == r) my_acc = s;
+        for (int i = 0; i < 8; ++i) acc = fmaf(wf[i], xf[i], acc);
     }
-    if (lane < nr) {
-        float d = rbf(rbf(my_acc) * inv_hc);
-        t[(long long)lane * N + n] = f2bf(silu_f(d));
+    const float sum = warp_sum(acc);
+    if (lane == 0) {
+        float d = rbf(rbf(sum) * inv_hc);
+        t[(long long)r * N + n] = f2bf(silu_f(d));
     }
 }
 
@@ -404,12 +426,141 @@ extern "C" __global__ void qwen4_hc_up_mix_bf16(const bf16* __restrict__ t, cons
     }
 }
 
-// Decode / verify fast path (M <= 8, H = 2048, L = 256, HC = 4):
-// Stages `t[0..nr, 256]` once in shared memory per 4-warp CTA (grid (H / 4, 1), block 128),
-// pipelines all 4 stream weight loads simultaneously, and assigns one lane per (row, stream)
-// pair in the epilogue (cutting redundant `expf` calls 32x) while preserving exact stream
-// addition order `(((0.0f + p0) + p1) + p2) + p3`.
+// Sum of v[j] over the 32 lanes for all 32 slots at once; lane l returns slot l. Level o pairs
+// lane l with lane l ^ o and adds (own + partner) exactly as warp_sum does, but each lane keeps
+// only the slots whose bit o matches its own lane bit o and ships the other half to its partner.
+// Every slot therefore goes through the same pairing tree as warp_sum(v[j]) (fp32 addition is
+// commutative, so own + partner on either side of a pair is the same value): bit-identical,
+// with 31 shuffles instead of 32 x 5.
+__device__ __forceinline__ float warp_sum_transpose32(float (&v)[32], int lane) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const bool hi = lane & o;
+#pragma unroll
+        for (int j = 0; j < o; ++j) {
+            const float send = hi ? v[j] : v[j + o];
+            const float keep = hi ? v[j + o] : v[j];
+            v[j] = keep + __shfl_xor_sync(0xFFFFFFFFu, send, o);
+        }
+    }
+    return v[0];
+}
+
+constexpr int HC_UP_DEC_COLS = 2;   // columns per warp (Rust: HC_UP_DEC_COLS)
+constexpr int HC_UP_DEC_WARPS = 8;  // warps per CTA (Rust: HC_UP_DEC_WARPS)
+
+// Decode / verify fast path (1 <= M <= 8, H = 2048, L = 256, HC = 4): grid
+// (H / (HC_UP_DEC_COLS * HC_UP_DEC_WARPS)), block 32 * HC_UP_DEC_WARPS. `t[0..M, 256]` is staged
+// once per CTA in shared memory; each warp issues all HC_UP_DEC_COLS x 4 stream weight loads up
+// front. Per (row r, stream s) the dot is the same 8-FMA lane chain as v0 followed by the
+// warp_sum tree (via warp_sum_transpose32, which lands dot (r, s) on lane 4 r + s like v0), and
+// streams are added in the same order (((0 + p0) + p1) + p2) + p3. Byte-identical to
+// qwen4_hc_up_mix_decode_v0_bf16 (kbench: qwen4_hc_decode_kernels_match_v0_bitexact).
 extern "C" __global__ void qwen4_hc_up_mix_decode_bf16(
+    const bf16* __restrict__ t, const bf16* __restrict__ up,
+    const bf16* __restrict__ normed, bf16* __restrict__ mixed, int M) {
+    constexpr int H = 2048, L = 256, HC = 4;
+    __shared__ __align__(16) uint4 ts[8][32];
+
+    if (M <= 0) return;
+    const int nr = min(8, M);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int c0 = (blockIdx.x * HC_UP_DEC_WARPS + warp) * HC_UP_DEC_COLS;
+
+    uint4 wv[HC_UP_DEC_COLS][HC];
+#pragma unroll
+    for (int cc = 0; cc < HC_UP_DEC_COLS; ++cc) {
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            wv[cc][s] = __ldcs(reinterpret_cast<const uint4*>(up + (long long)(s * H + c0 + cc) * L) + lane);
+        }
+    }
+    for (int idx = threadIdx.x; idx < nr * 32; idx += 32 * HC_UP_DEC_WARPS) {
+        ts[idx >> 5][idx & 31] = reinterpret_cast<const uint4*>(t)[idx];
+    }
+    const int r_lane = lane >> 2;
+    const int s_lane = lane & 3;
+    float nv[HC_UP_DEC_COLS];
+#pragma unroll
+    for (int cc = 0; cc < HC_UP_DEC_COLS; ++cc) {
+        nv[cc] = r_lane < nr ? bf(normed[((long long)r_lane * HC + s_lane) * H + c0 + cc]) : 0.0f;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int cc = 0; cc < HC_UP_DEC_COLS; ++cc) {
+        float v[32];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            float xf[8];
+            if (r < nr) load8(reinterpret_cast<const bf16*>(&ts[r][lane]), xf);
+#pragma unroll
+            for (int s = 0; s < HC; ++s) {
+                float wf[8];
+                unpack8(wv[cc][s], wf);
+                float dot = 0.0f;
+                if (r < nr) {
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) dot = fmaf(wf[k], xf[k], dot);
+                }
+                v[r * HC + s] = dot;
+            }
+        }
+        const float my_dot = warp_sum_transpose32(v, lane);
+        float p = 0.0f;
+        if (r_lane < nr) {
+            const float gate = rbf(sigmoid_f(rbf(my_dot)));
+            p = rbf(gate * nv[cc]);
+        }
+        const float p1 = __shfl_down_sync(0xFFFFFFFFu, p, 1);
+        const float p2 = __shfl_down_sync(0xFFFFFFFFu, p, 2);
+        const float p3 = __shfl_down_sync(0xFFFFFFFFu, p, 3);
+        if (s_lane == 0 && r_lane < nr) {
+            const float sum = (((0.0f + p) + p1) + p2) + p3;
+            mixed[(long long)r_lane * H + c0 + cc] = f2bf(sum / float(HC));
+        }
+    }
+}
+
+// Frozen copies of the pre-Phase-4 decode HC kernels (commit 2ea931b). Kept only as the
+// byte-equality oracle for the optimized decode kernels in qwen4_kbench; never dispatched.
+extern "C" __global__ void qwen4_hc_down_silu_decode_v0_bf16(
+    const bf16* __restrict__ normed, const bf16* __restrict__ down,
+    bf16* __restrict__ t, int M, int N, int K, float inv_hc) {
+    const int n = blockIdx.x * 2 + (threadIdx.x >> 5);
+    if (n >= N || M <= 0) return;
+    const int nr = min(8, M);
+    const int lane = threadIdx.x & 31;
+    const bf16* wn = down + (long long)n * K;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 4
+    for (int k0 = lane * 8; k0 < K; k0 += 256) {
+        float wf[8];
+        load8(wn + k0, wf);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < nr) {
+                float xf[8];
+                load8(normed + (long long)r * K + k0, xf);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[r] = fmaf(wf[i], xf[i], acc[r]);
+            }
+        }
+    }
+    float my_acc = 0.0f;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        float s = warp_sum(acc[r]);
+        if (lane == r) my_acc = s;
+    }
+    if (lane < nr) {
+        float d = rbf(rbf(my_acc) * inv_hc);
+        t[(long long)lane * N + n] = f2bf(silu_f(d));
+    }
+}
+
+extern "C" __global__ void qwen4_hc_up_mix_decode_v0_bf16(
     const bf16* __restrict__ t, const bf16* __restrict__ up,
     const bf16* __restrict__ normed, bf16* __restrict__ mixed, int M) {
     constexpr int H = 2048, L = 256, HC = 4;
