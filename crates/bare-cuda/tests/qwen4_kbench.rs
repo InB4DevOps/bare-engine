@@ -1870,7 +1870,7 @@ fn qwen4_w13_full_prefill_tile_matches_split_batches_bitexact() {
     let Some(g) = gpu() else { return };
     const ROWS: usize = 512;
     const INTER: usize = 512;
-    const EXPERTS: usize = 7;
+    const EXPERTS: usize = 11;
     const TOPK: usize = 2;
     let mut rng = Rng(0x5713_0512);
     let mut bank = Vec::new();
@@ -1887,8 +1887,17 @@ fn qwen4_w13_full_prefill_tile_matches_split_batches_bitexact() {
     experts.w13_input_scale = p(&scales);
     let x = up(&bf_bytes(&rng.bf_vec(ROWS * HIDDEN, 3.0)));
     let deltas = up(&bf_bytes(&rng.bf_vec(ROWS * TOPK * 2 * INTER, 0.25)));
+    // Keep hot experts, plus groups of 15, 16, 17 and zero pairs in one launch.
     let ids: Vec<i32> = (0..ROWS)
-        .flat_map(|r| [r % EXPERTS, (r + 3) % EXPERTS])
+        .flat_map(|r| {
+            let second = match r {
+                0..15 => 7,
+                15..31 => 8,
+                31..48 => 9,
+                _ => (r + 3) % 7,
+            };
+            [r % 7, second]
+        })
         .map(|e| e as i32)
         .collect();
 
@@ -1928,6 +1937,7 @@ fn qwen4_w13_full_prefill_tile_matches_split_batches_bitexact() {
         // first batch above the small-batch dispatch boundary.
         let splits = [(0, ROWS / 2), (ROWS / 2, ROWS / 2)]
             .into_iter()
+            .chain((0..48).step_by(8).map(|start| (start, 8)))
             .chain((1..=9).map(|rows| (ROWS - rows, rows)));
         for (start, rows) in splits {
             let batch = run(start, rows, lora, save_h);
@@ -2016,11 +2026,14 @@ fn qwen4_hc_stage3_all_paths_match_reference_bitexact() {
 
     for &m in &[
         0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 77, 256, 511, 512, 513,
-        1024, 1025,
+        512 + 23, 512 + 24, 512 + 25, 1024, 1025,
     ] {
         let scratch_got = zeros(m.max(1) * HC_LOWRANK * BF16_BYTES);
         let scratch_ref = zeros(m.max(1) * HC_LOWRANK * BF16_BYTES);
-        let mixed_got = zeros(m.max(1) * HIDDEN * BF16_BYTES);
+        // A final group of eight may be padded internally, but must never store its padding.
+        let out_bytes = m * HIDDEN * BF16_BYTES;
+        let guard = 8 * HIDDEN * BF16_BYTES;
+        let mixed_got = up(&vec![0xa5; out_bytes + guard]);
         let mixed_ref = zeros(m.max(1) * HIDDEN * BF16_BYTES);
 
         g.k.hc_mix(
@@ -2044,6 +2057,8 @@ fn qwen4_hc_stage3_all_paths_match_reference_bitexact() {
         )
         .unwrap();
 
+        let tail = g.dl(p(&mixed_got) + out_bytes as u64, guard);
+        assert!(tail.iter().all(|&b| b == 0xa5), "hc_up_mix overran M={m}");
         if m == 0 {
             continue;
         }

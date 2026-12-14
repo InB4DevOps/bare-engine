@@ -466,10 +466,8 @@ extern "C" __global__ void qwen4_hc_up_mix_decode_bf16(
 }
 
 // Prefill tiled fast path (H = 2048, L = 256, HC = 4, any M > 8):
-// CTA = 256 threads (8 warps = COLS 8), ROWS = 32 per CTA (~58 regs/thread -> high SM occupancy,
-// 0 spills): stages `t[r0..r0+nr, 256]` once in 16 KiB shared memory (cutting global `t` reads 8x),
-// reuses `weights[4][8]` across 32 rows (cutting global `up` reads 2x vs 16-row stock), and keeps
-// all 256 threads active (`32 x 8 = 256`) in the gate + stream-mix epilogue.
+// Each warp owns a column and reuses its four streams of weights across 32 rows.
+// Reduce eight rows x four streams together so each lane writes a distinct dot.
 // grid (H / 8, ceil(M / 32)), block 256.
 extern "C" __global__ void qwen4_hc_up_mix_prefill_bf16(
     const bf16* __restrict__ t, const bf16* __restrict__ up,
@@ -486,8 +484,9 @@ extern "C" __global__ void qwen4_hc_up_mix_prefill_bf16(
     if (r0 >= M) return;
     const int nr = min(ROWS, M - r0);
 
-    for (int r = warp; r < nr; r += 8) {
-        ts[r][lane] = *reinterpret_cast<const uint4*>(t + (long long)(r0 + r) * L + lane * 8);
+    for (int r = warp; r < ROWS; r += 8) {
+        ts[r][lane] = r < nr ? *reinterpret_cast<const uint4*>(t + (long long)(r0 + r) * L + lane * 8)
+                             : make_uint4(0, 0, 0, 0);
     }
 
     float weights[HC][8];
@@ -497,20 +496,33 @@ extern "C" __global__ void qwen4_hc_up_mix_prefill_bf16(
     }
     __syncthreads();
 
-#pragma unroll 4
-    for (int r = 0; r < nr; ++r) {
-        float input[8];
-        load8(reinterpret_cast<const bf16*>(&ts[r][lane]), input);
+    for (int base = 0; base < nr; base += 8) {
+        float partial[HC * 8];
 #pragma unroll
-        for (int s = 0; s < HC; ++s) {
-            float dot = 0.0f;
+        for (int r = 0; r < 8; ++r) {
+            float input[8];
+            load8(reinterpret_cast<const bf16*>(&ts[base + r][lane]), input);
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                dot = fmaf(weights[s][k], input[k], dot);
+            for (int s = 0; s < HC; ++s) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) dot = fmaf(weights[s][k], input[k], dot);
+                partial[s * 8 + r] = dot;
             }
-            dot = warp_sum(dot);
-            if (lane == 0) dots[s][r][warp] = dot;
         }
+        // Same XOR partners and FP32 addition order as warp_sum. At each step
+        // keep the half matching this lane's bit and send the other half to
+        // its partner. After five steps lane s*8+r owns just that dot.
+#pragma unroll
+        for (int bit = 16; bit > 0; bit >>= 1) {
+#pragma unroll
+            for (int i = 0; i < bit; ++i) {
+                const float lo = partial[i], hi = partial[i + bit];
+                const float send = (lane & bit) ? lo : hi;
+                partial[i] = ((lane & bit) ? hi : lo) + __shfl_xor_sync(0xFFFFFFFFu, send, bit);
+            }
+        }
+        dots[lane / 8][base + lane % 8][warp] = partial[0];
     }
     __syncthreads();
 
@@ -2637,13 +2649,26 @@ __device__ __forceinline__ void quant_group16(const bf16* src, float s, uint8_t*
     *sdst = bs8;
 }
 
-#define W4_ROWS 8  // activation rows per MMA pass (MMA rows 8..15 are zero)
+// Fill both halves of m16n8k64 on prefill. The 8-row path keeps the smaller
+// shared tile and supplies zeros for the upper fragment and its scales.
+template<int Rows, int Stride, int ScaleStride>
+__device__ __forceinline__ uint32_t activation_fragment(uint32_t (&a)[4], const uint8_t* data,
+                                                        const uint8_t* scales, int gid, int tq, int kc) {
+    const uint8_t* p = data + gid * Stride + kc * 32 + tq * 4;
+    a[0] = *reinterpret_cast<const uint32_t*>(p);
+    a[1] = Rows == 16 ? *reinterpret_cast<const uint32_t*>(p + 8 * Stride) : 0u;
+    a[2] = *reinterpret_cast<const uint32_t*>(p + 16);
+    a[3] = Rows == 16 ? *reinterpret_cast<const uint32_t*>(p + 8 * Stride + 16) : 0u;
+    const int row = gid + 8 * (tq & 1);
+    return row < Rows ? *reinterpret_cast<const uint32_t*>(scales + row * ScaleStride + kc * 4) : 0u;
+}
+
 // h = W4A4 gate / up GEMM + silu-mul (optional pre-SiLU LoRA delta_gu [pairs, 2 I]; optional
 // BF16 copy h_out [pairs, I] for the routed-expert LoRA down), emitted already quantized for the down projection:
 // hq row p (stride 2 I bytes) = e2m1 packed [I / 2] then ue4m3 group scales [I / 16]
 // (w2 input scale w2_in[e]). grid (I / 32, max_active), block 128 (warp w: gate columns
 // 8 w .. 8 w + 7 and the matching up columns of the CTA's 32).
-// smem: two quantized copies of up to 8 activation rows (gate / up input scale).
+// smem: two quantized copies of 16 prepacked or 8 raw rows (gate / up input scale).
 #define W13_AS (1024 + 16)  // bytes per quantized row (H = 2048) + pad
 // Two packed rows per routed pair, one per expert input scale. Stage 1 borrows
 // the lane's W2 output buffer (2304 bytes per pair out of 4096 available).
@@ -2678,11 +2703,11 @@ __device__ __forceinline__ void w13_w4a4_impl(
     const void* __restrict__ input, int topk, const int* __restrict__ expert_start, const int* __restrict__ pair_list,
     const int* __restrict__ active, const int* __restrict__ n_active, MoeW13 w, const float* __restrict__ w2_in,
     uint8_t* __restrict__ hq, int H, int I, const bf16* __restrict__ delta_gu, bf16* __restrict__ h_out) {
+    constexpr int W4_ROWS = prepacked ? 16 : 8;
     __shared__ __align__(16) uint8_t Aq[2][W4_ROWS * W13_AS];
     __shared__ __align__(16) bf16 Hs[W4_ROWS][32 + 8];
     __shared__ __align__(16) uint8_t As[2][W4_ROWS * 128];
-    // Four K-chunks per stage keep the block below 32 KiB of shared memory,
-    // allowing three resident blocks per GB10 SM instead of two.
+    // Four K-chunks keep raw tiles below 32 KiB and prepacked tiles below 48 KiB.
     constexpr int CHUNKS = 4;  // one uint4 of scales per weight row
     constexpr int W13_BS = CHUNKS * 32 + 16;  // 128 weight bytes per row + padding
     constexpr int SEGMENTS = CHUNKS * 32 / 16;  // uint4 loads per row
@@ -2723,18 +2748,18 @@ __device__ __forceinline__ void w13_w4a4_impl(
         __syncthreads();
         if (tid < W4_ROWS) prow[tid] = tid < nr ? pair_list[q0 + tid] : -1;
         if (prepacked) {
-            const int rr = tid / 16, seg = tid % 16;
+            const int rr = tid / 8, seg = tid % 8;
             const int pair = rr < nr ? pair_list[q0 + rr] : 0;
 #pragma unroll
             for (int v = 0; v < 2; ++v) {
                 const uint8_t* row = static_cast<const uint8_t*>(input) + (pair * 2 + v) * 1152;
                 uint4* dst = reinterpret_cast<uint4*>(Aq[v] + rr * W13_AS);
 #pragma unroll
-                for (int s = seg; s < 64; s += 16) {
+                for (int s = seg; s < 64; s += 8) {
                     dst[s] = rr < nr ? reinterpret_cast<const uint4*>(row)[s] : make_uint4(0,0,0,0);
                 }
-                reinterpret_cast<uint2*>(As[v] + rr * 128)[seg] =
-                    rr < nr ? reinterpret_cast<const uint2*>(row + 1024)[seg] : make_uint2(0,0);
+                reinterpret_cast<uint4*>(As[v] + rr * 128)[seg] =
+                    rr < nr ? reinterpret_cast<const uint4*>(row + 1024)[seg] : make_uint4(0,0,0,0);
             }
         } else for (int i = tid; i < W4_ROWS * (H / 16); i += 128) {
             const int rr = i / (H / 16), gq = i % (H / 16);
@@ -2774,13 +2799,10 @@ __device__ __forceinline__ void w13_w4a4_impl(
             const uint32_t sbu[CHUNKS] = {su.x, su.y, su.z, su.w};
 #pragma unroll
             for (int b = 0; b < CHUNKS; ++b) {
-                const int kc = kc0 + b, kb = kc * 32 + tq * 4, lb = b * 32 + tq * 4;
-                const uint32_t ag[4] = {*reinterpret_cast<const uint32_t*>(Aq[0] + gid * W13_AS + kb), 0u,
-                                        *reinterpret_cast<const uint32_t*>(Aq[0] + gid * W13_AS + kb + 16), 0u};
-                const uint32_t au[4] = {*reinterpret_cast<const uint32_t*>(Aq[1] + gid * W13_AS + kb), 0u,
-                                        *reinterpret_cast<const uint32_t*>(Aq[1] + gid * W13_AS + kb + 16), 0u};
-                const uint32_t sag = (tq & 1) ? 0u : *reinterpret_cast<const uint32_t*>(As[0] + gid * 128 + kc * 4);
-                const uint32_t sau = (tq & 1) ? 0u : *reinterpret_cast<const uint32_t*>(As[1] + gid * 128 + kc * 4);
+                const int kc = kc0 + b, lb = b * 32 + tq * 4;
+                uint32_t ag[4], au[4];
+                const uint32_t sag = activation_fragment<W4_ROWS, W13_AS, 128>(ag, Aq[0], As[0], gid, tq, kc);
+                const uint32_t sau = activation_fragment<W4_ROWS, W13_AS, 128>(au, Aq[1], As[1], gid, tq, kc);
                 const uint32_t g0 = *reinterpret_cast<const uint32_t*>(sg_t + gid * W13_BS + lb);
                 const uint32_t g1 = *reinterpret_cast<const uint32_t*>(sg_t + gid * W13_BS + lb + 16);
                 const uint32_t u0 = *reinterpret_cast<const uint32_t*>(su_t + gid * W13_BS + lb);
@@ -2791,20 +2813,18 @@ __device__ __forceinline__ void w13_w4a4_impl(
         }
         const float fg = s_in[0] * s2[0], fu = s_in[1] * s2[1];
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const int rr = gid;
+        for (int q = 0; q < W4_ROWS / 4; ++q) {
+            const int rr = gid + (q / 2) * 8;
             const int col = jcol + 2 * tq + (q & 1);
-            if (q < 2) {
-                float g = rbf(cg[q] * fg), u = rbf(cu[q] * fu);
-                if (delta_gu && rr < nr) {  // LoRA pre-activation deltas [pairs, 2 I]
-                    const bf16* d = delta_gu + (long long)prow[rr] * 2 * I;
-                    g = rbf(g + bf(d[col]));
-                    u = rbf(u + bf(d[I + col]));
-                }
-                const bf16 hb = f2bf(rbf(silu_f(g)) * u);
-                Hs[rr][col - blockIdx.x * 32] = hb;
-                if (h_out && rr < nr) h_out[(long long)prow[rr] * I + col] = hb;  // BF16 h for the LoRA down
+            float g = rbf(cg[q] * fg), u = rbf(cu[q] * fu);
+            if (delta_gu && rr < nr) {  // LoRA pre-activation deltas [pairs, 2 I]
+                const bf16* d = delta_gu + (long long)prow[rr] * 2 * I;
+                g = rbf(g + bf(d[col]));
+                u = rbf(u + bf(d[I + col]));
             }
+            const bf16 hb = f2bf(rbf(silu_f(g)) * u);
+            Hs[rr][col - blockIdx.x * 32] = hb;
+            if (h_out && rr < nr) h_out[(long long)prow[rr] * I + col] = hb;  // BF16 h for the LoRA down
         }
         // fused down-projection activation quantization: the CTA's 32 h columns are two
         // 16-wide ue4m3 groups per row (identical to quantizing the BF16 h row in w2).
@@ -2846,6 +2866,7 @@ template<bool streaming>
 __device__ __forceinline__ void w2_w4a4_impl(
     const uint8_t* __restrict__ hq, const int* __restrict__ expert_start, const int* __restrict__ pair_list,
     const int* __restrict__ active, const int* __restrict__ n_active, MoeW2 w, bf16* __restrict__ y, int H, int I) {
+    constexpr int W4_ROWS = streaming ? 8 : 16;
     __shared__ __align__(16) uint8_t Aq[W4_ROWS * W2_AS];
     __shared__ __align__(16) uint8_t As[W4_ROWS * 32];
     constexpr int W4_BS = 256 + 16;  // staged weight row: 8 K-chunks of 32 B + pad
@@ -2898,9 +2919,8 @@ __device__ __forceinline__ void w2_w4a4_impl(
 #pragma unroll
         for (int kc = 0; kc < 8; ++kc) {
             const int kb = kc * 32 + tq * 4;
-            const uint32_t a[4] = {*reinterpret_cast<const uint32_t*>(Aq + gid * W2_AS + kb), 0u,
-                                   *reinterpret_cast<const uint32_t*>(Aq + gid * W2_AS + kb + 16), 0u};
-            const uint32_t sa = (tq & 1) ? 0u : *reinterpret_cast<const uint32_t*>(As + gid * 32 + kc * 4);
+            uint32_t a[4];
+            const uint32_t sa = activation_fragment<W4_ROWS, W2_AS, 32>(a, Aq, As, gid, tq, kc);
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 const uint8_t* br = bt + (nt * 8 + gid) * W4_BS;
@@ -2913,9 +2933,9 @@ __device__ __forceinline__ void w2_w4a4_impl(
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt)
 #pragma unroll
-            for (int q = 0; q < 2; ++q) {
-                const int rr = gid;
-                const int col = n0 + nt * 8 + 2 * tq + q;
+            for (int q = 0; q < W4_ROWS / 4; ++q) {
+                const int rr = gid + (q / 2) * 8;
+                const int col = n0 + nt * 8 + 2 * tq + (q & 1);
                 if (rr < nr) y[(long long)prow[rr] * H + col] = f2bf(c[nt][q] * f);
             }
     }
