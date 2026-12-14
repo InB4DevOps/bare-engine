@@ -29,6 +29,18 @@ pub(super) struct Flash {
 }
 
 impl Flash {
+    pub(super) fn context_regions(&self, pos: usize) -> Vec<(u64, usize)> {
+        self.model.as_ref().unwrap().ssd_ctx_regions(pos, pos)
+    }
+
+    // Verification writes accepted rows to the ring eagerly. If generation
+    // stopped mid-block those rows may have displaced still-visible history.
+    pub(super) fn context_committed(&self, pos: usize) -> bool {
+        self.block
+            .as_ref()
+            .is_none_or(|b| b.start + b.verified_rows == pos)
+    }
+
     pub(super) fn first_visible_context(&self, position: usize) -> usize {
         let window = self.model.as_ref().unwrap().cfg.sliding_window;
         if window == 0 { 0 } else { position.saturating_sub(window) }
@@ -390,6 +402,51 @@ mod tests {
     #[ignore = "requires GB10 and pinned Qwen target and DFlash2 checkpoints"]
     fn flash_rejection_preserves_the_next_target_logits() {
         check_rejection_logits(&[42, 314, 26], &[0, 3, 6, 7]);
+    }
+
+    #[test]
+    #[ignore = "requires GB10 and pinned Qwen target and DFlash2 checkpoints"]
+    fn flash_prefix_settles_rejection_before_reporting_reuse() {
+        let mut engine = load(true);
+        engine.configure_prefix_cache(Some(1)).unwrap();
+        let prompt = [42, 314, 26];
+        let anchor = engine.prefill(&prompt).unwrap();
+        let accepted = engine.decode_step(anchor).unwrap();
+        let correction = engine.decode_step(accepted).unwrap();
+        let expected = engine.decode_step(correction).unwrap();
+        let logits = engine.logits().to_vec();
+        let output = [anchor, accepted, correction];
+        let next = [prompt, output].concat();
+
+        for stop_before_correction in [false, true] {
+            engine.reset_caches().unwrap();
+            engine.prefill(&prompt).unwrap();
+            engine.checkpoint().unwrap();
+            let wrong = (correction + 1) % engine.vocab_size() as u32;
+            let proposal = vec![anchor, accepted, wrong];
+            assert_eq!(
+                engine.verify_flash_inputs(anchor, proposal, 3).unwrap(),
+                accepted
+            );
+            if !stop_before_correction {
+                assert_eq!(engine.greedy_step(accepted, 1).unwrap(), correction);
+            }
+            let emitted = if stop_before_correction { 2 } else { 3 };
+            engine.finish_request(&prompt, &output[..emitted]).unwrap();
+            if !stop_before_correction {
+                // Starting the next request must not replay counted target rows.
+                assert!(engine.flash.as_ref().unwrap().block.is_none());
+                assert_eq!(
+                    sampleable_argmax(engine.logits(), engine.vocab_size()),
+                    correction
+                );
+            }
+            let cached = engine.begin_request(&next, true).unwrap();
+            let consumed = if stop_before_correction { 0 } else { 2 };
+            assert_eq!(cached, prompt.len() + consumed);
+            assert_eq!(engine.prefill(&next[cached..]).unwrap(), expected);
+            assert_eq!(engine.logits(), logits);
+        }
     }
 
     #[test]

@@ -192,14 +192,14 @@ fn qwen35_dispatches_local_directory_and_cached_repo() {
         let error = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && error.contains("qwen3_5 supports reasoning_effort"), "{cmd}: {error}");
     }
-    for slots in ["1", "2"] {
+    for slots in ["0", "1", "2", "auto"] {
         let output = Command::new(env!("CARGO_BIN_EXE_bare"))
             .args(["serve", snapshot.to_str().unwrap(), "--prefix-slots", slots])
             .output()
             .unwrap();
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(
-            !output.status.success() && error.contains("--prefix-slots"),
+            !output.status.success() && !error.contains("--prefix-slots"),
             "{error}"
         );
     }

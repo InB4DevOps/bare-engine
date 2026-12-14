@@ -11,6 +11,7 @@ use std::path::Path;
 pub const PREFILL_CHUNK: usize = 2048;
 mod draft;
 mod flash;
+mod prefix;
 mod solo;
 use draft::Draft;
 use flash::Flash;
@@ -67,6 +68,7 @@ pub struct Qwen35Engine {
     valid: bool,
     draft: Option<Draft>,
     draft_active: bool,
+    prefix: prefix::PrefixCache,
     ctx: CudaContext,
 }
 
@@ -160,7 +162,7 @@ impl Qwen35Engine {
         } else {
             None
         };
-        plan.guarded_budget(guard)?;
+        let budget = plan.guarded_budget(guard)?;
         crate::startup::report(crate::startup::Event::Context(max_seq_len));
         crate::startup::step(crate::startup::Step::Weights);
         ctx.set_current().map_err(cuda)?;
@@ -202,6 +204,7 @@ impl Qwen35Engine {
                 })
                 .transpose()?,
             draft_active: depth != 0,
+            prefix: prefix::PrefixCache::new(budget.hard_ceiling_bytes - plan.total_bytes),
             ctx,
         };
         if let Some(Drafter::Flash(dir)) = drafter {
@@ -427,21 +430,11 @@ impl BareModelEngine for Qwen35Engine {
     }
     fn reset_caches(&mut self) -> Result<(), String> {
         self.valid = false;
+        self.prefix.clear();
         self.flash_active = self.flash.is_some();
         self.solo_active = self.solo.is_some();
-        if let Some(s) = &mut self.solo {
-            s.clear();
-        }
-        if let Some(f) = &mut self.flash {
-            f.clear();
-        }
         self.draft_active = self.draft.is_some();
-        if let Some(d) = self.draft.as_mut() {
-            d.pending.clear();
-            d.prepared = None;
-            d.proposed.fill(0);
-            d.accepted.fill(0);
-        }
+        self.clear_verifiers();
         self.ctx.set_current().map_err(cuda)?;
         self.histories.memset_zero(&self.stream).map_err(cuda)?;
         self.matrices.memset_zero(&self.stream).map_err(cuda)?;
@@ -451,8 +444,17 @@ impl BareModelEngine for Qwen35Engine {
         self.valid = true;
         Ok(())
     }
-    fn prefix_reuse_len(&self, _prompt: &[u32]) -> usize {
-        0
+    fn prefix_reuse_len(&self, prompt: &[u32]) -> usize {
+        // The trait only supports appending to live state. begin_request
+        // additionally handles rewinds and replay from saved logits.
+        if self.live_prefix()
+            && prompt.len() > self.position
+            && prompt.starts_with(&self.prefix.tokens)
+        {
+            self.position
+        } else {
+            0
+        }
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
         self.prefill_observed(tokens, &[], |_, _| Ok(()))

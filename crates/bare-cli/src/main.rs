@@ -3622,18 +3622,15 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         if batch_lanes != 1 {
             return Err("qwen3_5 supports one live sequence".into());
         }
-        if prefix_slots.is_some_and(|n| n > 0) {
-            return Err("qwen3_5 cannot reuse a prefix; use --prefix-slots 0 or auto".into());
-        }
         ui.qwen35(&accelerator);
         return qwen35_cli::serve(
             &dir,
-            engine_options.max_seq_len,
-            engine_options.mem_cfg,
+            engine_options,
             &bind_addr,
             model_spec.to_string_lossy().into_owned(),
             serve_config,
             &accelerator,
+            prefix_slots,
         );
     }
     if kind == ModelKind::Qwen3Moe {

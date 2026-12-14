@@ -18,7 +18,34 @@ flock /tmp/bare-gpu.lock "$B" run "$M" --prompt 'Name one planet in the solar sy
 flock /tmp/bare-gpu.lock "$B" serve "$M" --max-seq-len 33024 --max-mem-gb 64 --port 8080
 ```
 
-`run` uses the shipped chat template with thinking enabled; `--reasoning-effort none` disables it. `run --raw` skips chat formatting. On the loopback listener, `/v1/completions` accepts plain text or one flat array of token IDs. Supplying `[198,198]` rather than its decoded text preserves both input positions. The adapter streams text and reasoning separately; `248046` and `248044` both stop generation and count as a completion token without emitting text. It resets KV position, recurrent matrices and convolution history between requests. Images, structured output, prefix reuse and multi-lane inference are outside this backend.
+`run` uses the shipped chat template with thinking enabled; `--reasoning-effort none` disables it. `run --raw` skips chat formatting. On the loopback listener, `/v1/completions` accepts plain text or one flat array of token IDs. Supplying `[198,198]` rather than its decoded text preserves both input positions. The adapter streams text and reasoning separately; `248046` and `248044` both stop generation and count as a completion token without emitting text. Images, structured output and multi-lane inference are outside this backend.
+
+### Prefix reuse
+
+`serve` and local `chat` reuse matching token IDs from the last successful
+request. A continuation can skip the prompt and the part of the reply already
+fed back to the model. An exact repeat can start from saved logits without
+prefill. Edited histories and tool calls can resume at the last matching saved
+boundary. The monitor's **Reused** column counts only tokens actually skipped;
+the same count appears in OpenAI `usage.prompt_tokens_details.cached_tokens`
+and Anthropic `usage.cache_read_input_tokens`.
+
+`serve --prefix-slots auto` (default) keeps up to four checkpoints within the
+memory budget. Each costs about 148 MiB, plus up to 40 MiB for DFlash2's
+context ring. Use `--prefix-slots N` for an explicit count or `--prefix-slots 0`
+to disable reuse. Slots hold prefill chunk ends (up to 2,048 tokens per chunk)
+and prompt ends along **one** sequence. With at least two slots, thinking
+chat also saves a boundary before the trailing newline so clients can omit
+the previous reasoning and still reuse the prompt. Rewinding drops later checkpoints;
+unrelated requests start cold. Returning from sampling to greedy MTP or
+DFlash2 also starts cold to rebuild draft history. `bench` always starts
+each iteration with empty caches.
+
+On GB10, a target-only release build serving `/v1/completions` took 797 ms
+to first token for a cold 2,051-token prompt and 3.4 ms on exact replay.
+Appending one token reused 2,051 tokens and took 93 ms. Changing the suffix
+after token 2,048 reused 2,048 tokens and took 92 ms. These are single-request
+measurements with three slots, a 4,352-token context and five output tokens.
 
 ```bash
 curl -fsS localhost:8080/health

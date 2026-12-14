@@ -167,6 +167,22 @@ pub fn generate_stream(
     if prompt.is_empty() {
         return Err(String::from("prompt cannot be empty"));
     }
+    let started = Instant::now();
+    engine.prepare_generation(sampling.is_greedy());
+    let first = engine.prefill(prompt)?;
+    generate_prefilled_stream(engine, first, max_new_tokens, sampling, on_tokens, started)
+}
+
+/// Decode after a caller-managed prefill or a restore of the prompt's logits.
+/// `first` is the greedy prediction at that boundary, ignored when sampling.
+pub fn generate_prefilled_stream(
+    engine: &mut dyn BareModelEngine,
+    first: u32,
+    max_new_tokens: usize,
+    sampling: &SamplingParams,
+    on_tokens: &mut dyn FnMut(&[u32]) -> bool,
+    started: Instant,
+) -> Result<GenOutput, String> {
     let mut rng = Rng::from_seed(sampling.seed);
     let vocab = engine.vocab_size();
     let pick = |engine: &dyn BareModelEngine, greedy_tok: u32, rng: &mut Rng| -> u32 {
@@ -177,12 +193,9 @@ pub fn generate_stream(
             sample_from_probs(&probs, rng)
         }
     };
-    let t_pre = Instant::now();
-    engine.prepare_generation(sampling.is_greedy());
-    let g = engine.prefill(prompt)?;
     let max_new_tokens = max_new_tokens.min(engine.remaining_output_tokens());
-    let mut next = pick(engine, g, &mut rng);
-    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+    let mut next = pick(engine, first, &mut rng);
+    let prefill_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let mut generated = Vec::with_capacity(max_new_tokens.min(engine.max_seq_len()));
     let t_dec = Instant::now();

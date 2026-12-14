@@ -4,6 +4,7 @@ use std::{borrow::Cow, path::Path, sync::Arc, time::Instant};
 use bare_cuda::{CudaContext, CudaDevice};
 use bare_model::{
     generate_stream,
+    model_engine::generate_prefilled_stream,
     qwen35::{
         is_generation_eos, Qwen35Archive, Qwen35Binding, Qwen35Config, Qwen35Engine, PREFILL_CHUNK,
     },
@@ -182,6 +183,16 @@ impl Backend {
         mem: MemoryGuardConfig,
         accelerator: &Accelerator,
     ) -> Result<Self, String> {
+        Self::load_with_slots(dir, context, mem, accelerator, None)
+    }
+
+    fn load_with_slots(
+        dir: &Path,
+        context: Option<usize>,
+        mem: MemoryGuardConfig,
+        accelerator: &Accelerator,
+        prefix_slots: Option<usize>,
+    ) -> Result<Self, String> {
         let start = Instant::now();
         let tokenizer = BareTokenizer::from_dir(dir)?;
         tokenizer.byte_level_decoder()?;
@@ -196,7 +207,7 @@ impl Backend {
         let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
         let guard = MemoryGuard::new(mem);
         let cap = context.unwrap_or(DEFAULT_CONTEXT);
-        let engine = match accelerator {
+        let mut engine = match accelerator {
             Accelerator::SoloSpec(path) => {
                 Qwen35Engine::load_with_solospec(dir, ctx, &guard, cap, path)?
             }
@@ -208,12 +219,18 @@ impl Backend {
             }
             Accelerator::Target => Qwen35Engine::load(dir, ctx, &guard, cap)?,
         };
+        engine.configure_prefix_cache(prefix_slots)?;
         let load = format!(
-            "Cold load: {:.1} ms (qwen3_5, context={}, chunk={}{})",
+            "Cold load: {:.1} ms (qwen3_5, context={}, chunk={}, prefix_slots={}{})",
             start.elapsed().as_secs_f64() * 1000.,
             engine.max_seq_len(),
             PREFILL_CHUNK.min(engine.max_seq_len()),
-            if engine.solospec_trees().is_some() { ", SoloSpec loaded" } else { "" },
+            engine.prefix_slots(),
+            if engine.solospec_trees().is_some() {
+                ", SoloSpec loaded"
+            } else {
+                ""
+            },
         );
         bare_model::startup::diagnostic(|| load.clone(), |_| load.clone());
         Ok(Self {
@@ -462,6 +479,15 @@ impl<'a> TextStream<'a> {
     }
 }
 
+fn prefill_chunks(suffix: &[u32], thinking: bool, slots: usize) -> impl Iterator<Item = &[u32]> {
+    // The newline after <think> merges with the next newline if the client
+    // omits reasoning on the following turn. Save the stable boundary too,
+    // but give the prompt end priority when there's only one slot.
+    let tail = usize::from(thinking && slots >= 2 && !suffix.is_empty());
+    let (body, end) = suffix.split_at(suffix.len() - tail);
+    body.chunks(PREFILL_CHUNK).chain(end.chunks(PREFILL_CHUNK))
+}
+
 impl Backend {
     fn generate(
         &mut self,
@@ -478,31 +504,41 @@ impl Backend {
             ));
         }
         let started = Instant::now();
+        let cached_tokens = self
+            .engine
+            .begin_request(ids, output.sampling.is_greedy())?;
         if !event(StreamEvent::Start {
             prompt_tokens: ids.len(),
-            cached_tokens: 0,
+            cached_tokens,
         }) {
             return Err("request cancelled".into());
         }
-        self.engine.reset_caches()?;
-        self.engine.prepare_generation(output.sampling.is_greedy());
-        // Bound in-flight prefill on disconnect. The engine synchronizes each append;
-        // reset before the next request discards every component of the old sequence.
-        let mut tail = ids;
-        while tail.len() > PREFILL_CHUNK {
+        let mut first = None;
+        for chunk in prefill_chunks(
+            &ids[cached_tokens..],
+            output.thinking,
+            self.engine.prefix_slots(),
+        ) {
             if cancelled() {
                 return Err("request cancelled".into());
             }
-            self.engine.prefill(&tail[..PREFILL_CHUNK])?;
-            if !event(StreamEvent::PrefillTokens(PREFILL_CHUNK)) {
+            first = Some(self.engine.prefill(chunk)?);
+            if !event(StreamEvent::PrefillTokens(chunk.len())) {
                 return Err("request cancelled".into());
             }
-            tail = &tail[PREFILL_CHUNK..];
+            self.engine.checkpoint()?;
         }
         if cancelled() {
             return Err("request cancelled".into());
         }
-        let prefix_ms = started.elapsed().as_secs_f64() * 1000.;
+        let first = first.unwrap_or_else(|| {
+            bare_model::engine::argmax_f32(&self.engine.logits()[..self.engine.vocab_size()]) as u32
+        });
+        let mut connected = true;
+        let mut send = |ev| {
+            connected = connected && event(ev);
+            connected
+        };
         let markers = output.chat.then_some((self.think_start, self.think_end));
         let mut text = TextStream::new(
             &self.tokenizer,
@@ -510,14 +546,14 @@ impl Backend {
             output.thinking,
             &output.sampling.stop,
             output.tools,
-            event,
+            &mut send,
         )?;
         let mut error = None;
         let mut ttft_ms = None;
         let mut running = true;
-        let mut gen = generate_stream(
+        let gen = generate_prefilled_stream(
             &mut self.engine,
-            tail,
+            first,
             output.max_tokens,
             output.sampling,
             &mut |tokens| {
@@ -525,14 +561,8 @@ impl Backend {
                     if cancelled() {
                         return false;
                     }
-                    // generate_stream owns the final prefill chunk. Its first
-                    // token is the first point at which that chunk is complete.
                     if ttft_ms.is_none() {
                         ttft_ms = Some(started.elapsed().as_secs_f64() * 1000.);
-                        if !(text.event)(StreamEvent::PrefillTokens(tail.len())) {
-                            error = Some("request cancelled".into());
-                            return false;
-                        }
                     }
                     if !(text.event)(StreamEvent::OutputTokens(1)) {
                         running = false;
@@ -552,18 +582,14 @@ impl Backend {
                 }
                 true
             },
+            started,
         )?;
         if let Some(e) = error {
             return Err(e);
         }
-        // A prompt filling the entire context has no first output token.
-        if ttft_ms.is_none() && !(text.event)(StreamEvent::PrefillTokens(tail.len())) {
-            return Err("request cancelled".into());
-        }
         if running && !cancelled() && text.finish_field() {
             text.finish_tools();
         }
-        gen.prefill_ms += prefix_ms;
         let eos = gen
             .token_ids
             .last()
@@ -571,6 +597,8 @@ impl Backend {
         let stats = GenerateStats {
             solospec: solospec_stats(&self.engine, output.sampling),
             prompt_tokens: ids.len(),
+            cached_tokens,
+            prefix_cache_hit: (self.engine.prefix_slots() > 0).then_some(cached_tokens > 0),
             completion_tokens: gen.token_ids.len(),
             ttft_ms,
             finish_reason: if text.has_calls {
@@ -585,6 +613,9 @@ impl Backend {
             decode_tok_s: Some(gen.decode_tok_s),
             ..Default::default()
         };
+        if connected && !cancelled() {
+            self.engine.finish_request(ids, &gen.token_ids)?;
+        }
         Ok((gen, stats))
     }
 }
@@ -682,6 +713,7 @@ impl InferenceBackend for Backend {
         };
         let (_, stats) = self.generate(&ids, output, cancelled, event)?;
         if required && stats.finish_reason != "tool_calls" && !cancelled() {
+            self.engine.reset_caches()?;
             return Err("qwen3_5 finished without the requested tool call".into());
         }
         Ok(stats)
@@ -698,7 +730,7 @@ pub(super) fn run(
     accelerator: &Accelerator,
 ) -> Result<(), String> {
     prompt.validate()?;
-    let mut backend = Backend::load(dir, context, mem, accelerator)?;
+    let mut backend = Backend::load_with_slots(dir, context, mem, accelerator, Some(0))?;
     let ids = prompt.encode(&backend)?;
     let mut text = String::new();
     let mut reasoning = String::new();
@@ -760,7 +792,7 @@ pub(super) fn bench(
     use crate::bench_cli;
     prompt.validate()?;
     let start = Instant::now();
-    let mut backend = Backend::load(dir, context, mem, accelerator)?;
+    let mut backend = Backend::load_with_slots(dir, context, mem, accelerator, Some(0))?;
     let cold_load_ms = start.elapsed().as_secs_f64() * 1000.;
     let ids = prompt.encode(&backend)?;
     let sampling = SamplingParams::default();
@@ -854,14 +886,20 @@ pub(super) fn load_chat(
 
 pub(super) fn serve(
     dir: &Path,
-    context: Option<usize>,
-    mem: MemoryGuardConfig,
+    opts: super::EngineOptions,
     bind: &str,
     model_id: String,
     config: ServeConfig,
     accelerator: &Accelerator,
+    prefix_slots: Option<usize>,
 ) -> Result<(), String> {
-    let mut backend = Backend::load(dir, context, mem, accelerator)?;
+    let mut backend = Backend::load_with_slots(
+        dir,
+        opts.max_seq_len,
+        opts.mem_cfg,
+        accelerator,
+        prefix_slots,
+    )?;
     backend.model_id = model_id;
     if config.on_listening.is_none() {
         println!("bare serve listening on http://{bind} (qwen3_5 text, {accelerator:?})");
@@ -872,6 +910,174 @@ pub(super) fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen35_thinking_turn_retains_the_stable_chat_prefix() {
+        // The pinned template appends <think>\n. When the client omits the
+        // reasoning, the next prompt instead contains <think>\n\n</think>.
+        let prompt = [248045, 74455, 198, 248068, 198];
+        let next = [248045, 74455, 198, 248068, 271, 248069, 271];
+        let common = prompt
+            .iter()
+            .zip(next.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let chunks: Vec<_> = prefill_chunks(&prompt, true, 2).collect();
+        assert_eq!(chunks[0], &prompt[..common]);
+        assert_eq!(chunks.concat(), prompt);
+        assert_eq!(prefill_chunks(&prompt, true, 1).count(), 1);
+        assert_eq!(prefill_chunks(&prompt, false, 2).count(), 1);
+        assert_eq!(prefill_chunks(&[], true, 2).count(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires GB10 and pinned Qwen3.8 target"]
+    fn qwen35_prefix_reuse() {
+        check_prefix_reuse(Accelerator::Target);
+    }
+
+    #[test]
+    #[ignore = "requires GB10 and pinned Qwen3.8 target"]
+    fn qwen35_prefix_chat_without_returned_reasoning() {
+        let dir = std::env::var("BARE_QWEN35_MODEL").unwrap();
+        let mut backend = Backend::load(
+            Path::new(&dir),
+            Some(512),
+            Default::default(),
+            &Accelerator::Target,
+        )
+        .unwrap();
+        let mut params = GenerateParams {
+            is_chat: true,
+            messages: vec![json!({"role":"user","content":"Name one planet."})],
+            reasoning_effort: 0.9,
+            max_tokens: 4,
+            ..Default::default()
+        };
+        let first = backend.generate_stream(&params, &mut |_| true).unwrap();
+        params.messages.extend([
+            json!({"role":"assistant","content":"Mars."}),
+            json!({"role":"user","content":"And another?"}),
+        ]);
+        let next = backend.generate_stream(&params, &mut |_| true).unwrap();
+        assert!(next.cached_tokens >= first.prompt_tokens - 1, "{next:?}");
+        backend.engine.configure_prefix_cache(Some(0)).unwrap();
+        for _ in 0..2 {
+            let uncached = backend.generate_stream(&params, &mut |_| true).unwrap();
+            assert_eq!(uncached.cached_tokens, 0);
+            assert_eq!(uncached.prefix_cache_hit, None);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GB10, Qwen3.8, SoloSpec and DFlash2"]
+    fn qwen35_prefix_reuse_drafters() {
+        check_prefix_reuse(Accelerator::Mtp(3));
+        check_prefix_reuse(Accelerator::SoloSpec(
+            std::env::var("BARE_QWEN35_SOLOSPEC").unwrap().into(),
+        ));
+        check_prefix_reuse(Accelerator::Dflash2(
+            std::env::var("BARE_QWEN35_DFLASH2").unwrap().into(),
+        ));
+    }
+
+    fn check_prefix_reuse(accelerator: Accelerator) {
+        let dir = std::env::var("BARE_QWEN35_MODEL").unwrap();
+        let mut backend = Backend::load(
+            Path::new(&dir),
+            Some(2304),
+            Default::default(),
+            &accelerator,
+        )
+        .unwrap();
+        let mut prompt = vec![198; 2048];
+        prompt.extend(
+            backend
+                .tokenizer
+                .encode("Count to 100: 1, 2, 3,", false)
+                .unwrap(),
+        );
+        let run = |backend: &mut Backend, ids: &[u32], expected: usize| {
+            let mut start = None;
+            let mut work = 0;
+            let output = Output {
+                chat: false,
+                tools: &[],
+                thinking: false,
+                max_tokens: 12,
+                sampling: &SamplingParams {
+                    temperature: 0.,
+                    ..Default::default()
+                },
+            };
+            let (gen, stats) = backend
+                .generate(ids, output, &|| false, &mut |event| {
+                    match event {
+                        StreamEvent::Start {
+                            prompt_tokens,
+                            cached_tokens,
+                        } => start = Some((prompt_tokens, cached_tokens)),
+                        StreamEvent::PrefillTokens(n) => work += n,
+                        _ => {}
+                    }
+                    true
+                })
+                .unwrap();
+            eprintln!(
+                "{accelerator:?}: {} prompt, {} cached, {:.2} ms TTFT",
+                ids.len(),
+                stats.cached_tokens,
+                stats.ttft_ms.unwrap()
+            );
+            assert_eq!(stats.cached_tokens, expected);
+            assert_eq!(stats.prefix_cache_hit, Some(expected > 0));
+            assert_eq!(start, Some((ids.len(), expected)));
+            assert_eq!(work, ids.len() - expected);
+            assert_eq!(backend.engine.pos(), ids.len() + gen.token_ids.len() - 1);
+            (gen.token_ids, stats.solospec)
+        };
+        let cold = run(&mut backend, &prompt, 0);
+        assert_eq!(run(&mut backend, &prompt, prompt.len()), cold);
+        let mut longer = prompt.clone();
+        longer.extend(&cold.0);
+        longer.extend([11, 220]);
+        let continued = run(&mut backend, &longer, prompt.len() + cold.0.len() - 1);
+        let mut branch = prompt.clone();
+        branch[2048] = 42;
+        let branched = run(&mut backend, &branch, 2048);
+        backend.engine.reset_caches().unwrap();
+        assert_eq!(run(&mut backend, &branch, 0).0, branched.0);
+        backend.engine.reset_caches().unwrap();
+        assert_eq!(run(&mut backend, &longer, 0).0, continued.0);
+
+        let params = GenerateParams {
+            prompt_ids: Some(prompt.clone()),
+            max_tokens: 4,
+            ..Default::default()
+        };
+        backend.engine.reset_caches().unwrap();
+        // Disconnect after one checkpoint has already been copied.
+        assert!(backend
+            .generate_stream(&params, &mut |ev| !matches!(
+                ev,
+                StreamEvent::PrefillTokens(n) if n < PREFILL_CHUNK
+            ))
+            .is_err());
+        assert_eq!(run(&mut backend, &prompt, 0), cold);
+        let _ = backend.generate_stream(&params, &mut |ev| {
+            !matches!(ev, StreamEvent::OutputTokens(_))
+        });
+        assert_eq!(run(&mut backend, &prompt, 0), cold);
+        if matches!(accelerator, Accelerator::Mtp(_) | Accelerator::Dflash2(_)) {
+            let sampled = GenerateParams {
+                temperature: 0.7,
+                top_p: 1.,
+                ..params
+            };
+            backend.generate_stream(&sampled, &mut |_| true).unwrap();
+            assert_eq!(run(&mut backend, &prompt, 0), cold);
+        }
+    }
 
     #[test]
     fn tool_choice_selects_the_same_schema_for_prompt_and_output() {
@@ -1018,8 +1224,12 @@ mod tests {
     fn qwen35_stream_reports_each_prefill_chunk_and_live_output() {
         let dir = std::env::var("BARE_QWEN35_MODEL").unwrap();
         let mut backend = Backend::load(
-            Path::new(&dir), Some(PREFILL_CHUNK + 32), Default::default(), &Accelerator::Target,
-        ).unwrap();
+            Path::new(&dir),
+            Some(PREFILL_CHUNK + 32),
+            Default::default(),
+            &Accelerator::Target,
+        )
+        .unwrap();
         let mut ids = vec![198; PREFILL_CHUNK];
         ids.extend([16, 11, 220]);
         let params = GenerateParams {
@@ -1028,14 +1238,16 @@ mod tests {
             ..Default::default()
         };
         let mut counts = Vec::new();
-        let stats = backend.generate_stream(&params, &mut |event| {
-            match event {
-                StreamEvent::PrefillTokens(n) => counts.push(("prompt", n)),
-                StreamEvent::OutputTokens(n) => counts.push(("output", n)),
-                _ => {}
-            }
-            true
-        }).unwrap();
+        let stats = backend
+            .generate_stream(&params, &mut |event| {
+                match event {
+                    StreamEvent::PrefillTokens(n) => counts.push(("prompt", n)),
+                    StreamEvent::OutputTokens(n) => counts.push(("output", n)),
+                    _ => {}
+                }
+                true
+            })
+            .unwrap();
         let mut expected = vec![("prompt", PREFILL_CHUNK), ("prompt", 3)];
         assert!(stats.completion_tokens > 0);
         expected.extend(vec![("output", 1); stats.completion_tokens]);
@@ -1046,14 +1258,17 @@ mod tests {
             ..params
         };
         let mut chunks = Vec::new();
-        let stats = backend.generate_stream(&full, &mut |event| {
-            if let StreamEvent::PrefillTokens(n) = event {
-                chunks.push(n);
-            }
-            true
-        }).unwrap();
+        let stats = backend
+            .generate_stream(&full, &mut |event| {
+                if let StreamEvent::PrefillTokens(n) = event {
+                    chunks.push(n);
+                }
+                true
+            })
+            .unwrap();
         assert_eq!(stats.completion_tokens, 0);
-        assert_eq!(chunks, [PREFILL_CHUNK, 32]);
+        assert_eq!(stats.cached_tokens, PREFILL_CHUNK);
+        assert_eq!(chunks, [32]);
     }
 
     #[test]
