@@ -572,7 +572,7 @@ fn settings_parts(settings: &Settings) -> [String; 3] {
     ]
 }
 
-/// `BARE / chat   model                      ●  127.0.0.1:8080`, a rule, a blank.
+/// `BARE / CHAT   model                      ●  127.0.0.1:8080`, a rule, a blank.
 fn header_rows(transport: &Transport, settings: &Settings, display: &Display) -> Vec<Row> {
     let end = display.end();
     let model = transport.active_model_label(settings.model.as_deref());
@@ -587,7 +587,7 @@ fn header_rows(transport: &Transport, settings: &Settings, display: &Display) ->
             .gap(MARGIN)
             .text("BARE", ACCENT_BOLD)
             .text(" / ", MUTED)
-            .text("chat", MUTED)
+            .text("CHAT", MUTED)
             .at(model_col)
             .text(theme::clip(&model, room), STRONG)
             .right(right, end),
@@ -2858,7 +2858,7 @@ mod tests {
     fn compact_header_and_turn_rows_follow_the_gutter() {
         let display = Display { color: true, width: 96, ink: Ink::test(ThemeName::Dark), ..Display::default() };
         let header = screen(&header_rows(&fixture_http("Qwen4-35B-A3B"), &Settings::default(), &display));
-        assert!(header.contains("   BARE / chat   Qwen4-35B-A3B"), "{header}");
+        assert!(header.contains("   BARE / CHAT   Qwen4-35B-A3B"), "{header}");
         assert!(header.lines().nth(1).unwrap().ends_with("●  127.0.0.1:8080"), "{header}");
         let you = screen(&you_rows("how are you", &display));
         assert_eq!(you, "   YOU      how are you");
@@ -3048,7 +3048,7 @@ mod tests {
         );
 
         let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("BARE / chat"));
+        assert!(output.contains("BARE / CHAT"));
         assert!(output.contains("●  127.0.0.1:"));
         assert!(output.contains(&url));
         assert!(output.contains("fixture-model"));

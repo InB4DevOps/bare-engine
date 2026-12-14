@@ -276,7 +276,7 @@ fn header(unit: &Unit, state: State, end: usize) -> Vec<Row> {
             .at(MARGIN)
             .text("BARE", ACCENT_BOLD)
             .text(" / ", MUTED)
-            .text("service", MUTED)
+            .text("SERVICE", MUTED)
             .at(UNIT_COL)
             .text(clip(&unit.name, room), STRONG)
             .right(right, end),
@@ -721,7 +721,7 @@ ExecStart={ path=/home/me/bare-engine/target/release/bare ; argv[]=/home/me/bare
     fn status_card_reads_like_the_other_screens() {
         let rows = status_rows(&unit(), Some(4980), true, 93);
         let text: Vec<String> = rows.iter().map(Row::plain).collect();
-        assert!(text[1].starts_with("   BARE / service   bare-qwen4.service"));
+        assert!(text[1].starts_with("   BARE / SERVICE   bare-qwen4.service"));
         assert!(text[1].ends_with("● running"));
         assert_eq!(rows[1].width(), 93);
         assert!(text[2].trim_start().starts_with("───"));
