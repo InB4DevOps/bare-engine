@@ -18,6 +18,36 @@ const PATH_WORDS: usize = BLOCK * (BLOCK + 1);
 const PATH_BYTES: usize = (PATH_WORDS + BLOCK) * 4;
 const DELTAS: usize = 48 * DELTA_BYTES;
 
+// The temporary tree may extend beyond the caller's context, but never
+// beyond the model's positional range. Leave invalid limits for estimate().
+fn kv_capacity(limit: usize, model_max: usize) -> usize {
+    if (1..=model_max).contains(&limit) {
+        limit.saturating_add(BLOCK - 1).min(model_max)
+    } else {
+        limit
+    }
+}
+
+impl Qwen35Binding<'_> {
+    pub(in crate::qwen35) fn estimate_solo(
+        &self,
+        limit: usize,
+        chunk: usize,
+    ) -> Result<(usize, MemoryEstimate), String> {
+        let stride = kv_capacity(limit, self.max_context);
+        let mut plan = self.estimate(stride, chunk.max(BLOCK))?;
+        // Host history shares the GB10 memory budget, but only stores consumed IDs.
+        let history = limit
+            .checked_mul(size_of::<u32>())
+            .ok_or("SoloSpec history size overflow")?;
+        plan.total_bytes = plan
+            .total_bytes
+            .checked_add(history as u64)
+            .ok_or("SoloSpec memory size overflow")?;
+        Ok((stride, plan))
+    }
+}
+
 fn check_hash(name: &str, data: &[u8], expected: &str) -> Result<(), String> {
     let hash = format!("{:x}", Sha256::digest(data));
     if hash != expected {
@@ -179,6 +209,8 @@ impl Pair {
             work: alloc(WORK_BYTES)?,
             top: managed(TOP_BYTES)?,
             lattice: managed(LATTICE_BYTES)?,
+            history: Vec::with_capacity(e.capacity),
+            lookup_hits: 0,
             block: None,
             proposed: 0,
             accepted: 0,
@@ -214,6 +246,22 @@ impl Tree {
         path[0] += 1;
         path[path[0] as usize + 1] = node as u32;
         self.paths[node] = path;
+    }
+
+    // When the current suffix repeats verbatim, verify its previous
+    // continuation directly. A match can overlap the suffix (periodic text).
+    fn lookup(history: &[u32]) -> Option<Self> {
+        const MATCH: usize = 16;
+        let suffix = history.last_chunk::<MATCH>()?;
+        let start = history[..history.len() - 1]
+            .windows(MATCH)
+            .rposition(|window| window == suffix)?;
+        let continuation = &history[start + MATCH..];
+        let mut tree = Self::new(suffix[MATCH - 1]);
+        for (parent, &token) in continuation.iter().cycle().take(BLOCK - 1).enumerate() {
+            tree.push(parent, token);
+        }
+        Some(tree)
     }
 
     // Visit smaller subtrees first, then let the largest child overwrite
@@ -293,6 +341,9 @@ pub(super) struct Solo {
     work: DeviceBuffer,
     top: DeviceBuffer,
     lattice: DeviceBuffer,
+    // Only consumed inputs, including the current root during lookup.
+    pub(super) history: Vec<u32>,
+    lookup_hits: usize,
     block: Option<Verified>,
     proposed: usize,
     accepted: usize,
@@ -300,6 +351,8 @@ pub(super) struct Solo {
 
 impl Solo {
     pub(super) fn clear(&mut self) {
+        self.history.clear();
+        self.lookup_hits = 0;
         self.block = None;
         self.proposed = 0;
         self.accepted = 0;
@@ -350,6 +403,11 @@ impl Qwen35Engine {
     /// every node except the root, including siblings off the accepted path.
     pub fn solospec_trees(&self) -> Option<usize> {
         self.solo.as_ref().map(|s| s.proposed / (BLOCK - 1))
+    }
+
+    /// Trees proposed from token history instead of the adapter this request.
+    pub fn solospec_lookup_hits(&self) -> usize {
+        self.solo.as_ref().map_or(0, |s| s.lookup_hits)
     }
 
     pub fn solospec_counts(&self) -> (usize, usize) {
@@ -442,7 +500,7 @@ impl Qwen35Engine {
 
     fn verify_solo(&mut self, tree: Tree, remaining: usize) -> Result<(), String> {
         let s = self.solo.as_mut().unwrap();
-        // The draft synchronization also completed the previous path commit.
+        // The previous path commit must finish before these managed writes.
         let (paths, order) = unsafe { s.paths.as_host_slice_mut::<u32>() }.split_at_mut(PATH_WORDS);
         paths.copy_from_slice(tree.paths.as_flattened());
         order.copy_from_slice(&tree.recurrence_order());
@@ -498,7 +556,7 @@ impl Qwen35Engine {
                     self.matrices.as_device_ptr(),
                     self.histories.as_device_ptr(),
                     self.kv.as_device_ptr(),
-                    self.capacity as u32,
+                    self.kv_capacity as u32,
                     block.start as u32,
                     s.paths.as_device_ptr() + (last * (BLOCK + 1) * 4) as u64,
                 )
@@ -514,21 +572,33 @@ impl Qwen35Engine {
         {
             return Err("invalid Qwen SoloSpec decode position or token".into());
         }
-        if let Some(b) = &self.solo.as_ref().unwrap().block {
+        let s = self.solo.as_mut().unwrap();
+        if let Some(b) = &s.block {
             if let Some(&node) = b.path.get(self.position - b.start) {
                 if b.tree.tokens[node] == token {
+                    s.history.push(token);
                     self.position += 1;
                     return Ok(b.winners[node]);
                 }
             }
         }
-        if remaining < 2 || self.capacity - self.position < BLOCK {
+        let remaining = remaining.min(self.capacity - self.position);
+        if remaining < 2 || self.kv_capacity - self.position < BLOCK {
             return self.decode_step(token);
         }
         self.ctx.set_current().map_err(cuda)?;
         self.valid = false;
         self.finish_solo_block()?;
-        let tree = self.draft_solo(token)?;
+        let s = self.solo.as_mut().unwrap();
+        s.history.push(token);
+        let tree = if let Some(tree) = Tree::lookup(&s.history) {
+            s.lookup_hits += 1;
+            // Normally draft_solo synchronizes before verify_solo reuses paths.
+            self.stream.synchronize().map_err(cuda)?;
+            tree
+        } else {
+            self.draft_solo(token)?
+        };
         self.verify_solo(tree, remaining)?;
         self.position += 1;
         self.valid = true;
@@ -539,6 +609,46 @@ impl Qwen35Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solo_kv_padding_respects_model_limit_and_preserves_invalid_inputs() {
+        assert_eq!(kv_capacity(1, 128), BLOCK);
+        assert_eq!(kv_capacity(64, 128), 95);
+        assert_eq!(kv_capacity(127, 128), 128);
+        assert_eq!(kv_capacity(128, 128), 128);
+        // The memory planner must still reject zero and oversized requests.
+        assert_eq!(kv_capacity(0, 128), 0);
+        assert_eq!(kv_capacity(129, 128), 129);
+    }
+
+    #[test]
+    fn solo_lookup_requires_a_matching_suffix_and_handles_overlap() {
+        let mut history: Vec<u32> = (0..80).collect();
+        assert!(Tree::lookup(&history).is_none());
+        history.extend(8..23);
+        assert!(Tree::lookup(&history).is_none());
+        history.push(23);
+        let copy = Tree::lookup(&history).unwrap();
+        assert_eq!(copy.tokens, (23..55).collect::<Vec<_>>());
+        assert_eq!(copy.paths[31][0], 31);
+        assert_eq!(
+            copy.paths[31][1..],
+            std::array::from_fn::<_, BLOCK, _>(|i| i as u32)
+        );
+        *history.last_mut().unwrap() = 99;
+        assert!(Tree::lookup(&history).is_none());
+
+        let repeat: Vec<_> = (1..=3).cycle().take(21).collect();
+        let tree = Tree::lookup(&repeat).unwrap();
+        assert_eq!(
+            tree.tokens,
+            [3, 1, 2]
+                .into_iter()
+                .cycle()
+                .take(BLOCK)
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn solo_recurrence_keeps_each_parent_live_in_five_slots() {
@@ -660,6 +770,81 @@ mod tests {
         assert_eq!(got.iter().zip(&expected).position(|(a, b)| a != b), None);
     }
 
+    fn check_consecutive_lookups(e: &mut Qwen35Engine) {
+        // The repeated prose/Rust cycle from the drafter sweep. Accept a full
+        // chain, start a second lookup, then commit a partial chain to decode.
+        let cycle = [
+            5836, 279, 10849, 11, 279, 2545, 13159, 4661, 279, 6522, 8556, 2542, 625, 39507, 51532,
+            25, 43112, 72, 18, 17, 2387, 1411, 585, 18, 17, 313, 198, 262, 11604, 18879, 363,
+        ];
+        let prompt: Vec<_> = cycle.into_iter().cycle().take(1024).collect();
+        e.reset_caches().unwrap();
+        let mut token = e.prefill(&prompt).unwrap();
+        let mut expected = Vec::new();
+        for _ in 0..BLOCK + 4 {
+            token = e.decode_step(token).unwrap();
+            expected.push((token, e.logits().to_vec()));
+        }
+        e.reset_caches().unwrap();
+        token = e.prefill(&prompt).unwrap();
+        for (i, (winner, logits)) in expected.into_iter().enumerate() {
+            token = if i == BLOCK + 3 {
+                e.decode_step(token).unwrap()
+            } else {
+                e.greedy_step(token, BLOCK + 4 - i).unwrap()
+            };
+            assert_eq!(token, winner);
+            assert_eq!(e.logits(), logits);
+            if i == 0 || i == BLOCK {
+                let block = e.solo.as_ref().unwrap().block.as_ref().unwrap();
+                assert_eq!(block.tree.paths[BLOCK - 1][0], (BLOCK - 1) as u32);
+            }
+        }
+        assert_eq!(e.solospec_trees(), Some(2));
+    }
+
+    fn check_lookup_commit_and_reuse(e: &mut Qwen35Engine) {
+        // A forced root completes a 16-token match with less than one tree
+        // of free space. Diverge from its only branch on the very next row.
+        let prompt: Vec<u32> = (0..(e.capacity - 19) as u32).chain(0..15).collect();
+        e.reset_caches().unwrap();
+        e.prefill(&prompt).unwrap();
+        let first = e.decode_step(15).unwrap();
+        let first_logits = e.logits().to_vec();
+        let second = e.decode_step(99).unwrap();
+        let second_logits = e.logits().to_vec();
+
+        e.configure_prefix_cache(Some(1)).unwrap();
+        assert_eq!(e.begin_request(&prompt, true).unwrap(), 0);
+        e.prefill(&prompt).unwrap();
+        e.checkpoint().unwrap();
+        assert_eq!(e.greedy_step(15, 4).unwrap(), first);
+        assert_eq!(e.logits(), first_logits);
+        assert_eq!(e.solospec_trees(), Some(1));
+        let block = e.solo.as_ref().unwrap().block.as_ref().unwrap();
+        assert_eq!(block.tree.tokens, (15..47).collect::<Vec<_>>());
+        assert_eq!(e.greedy_step(99, 3).unwrap(), second);
+        assert_eq!(e.logits(), second_logits);
+        assert_eq!(e.solospec_trees(), Some(2));
+        e.finish_request(&prompt, &[15, 99, second]).unwrap();
+        let mut next = prompt.clone();
+        next.extend([15, 99, second]);
+        let live = e.begin_request(&next, true).unwrap();
+        assert_eq!(live, prompt.len() + 2);
+        assert_eq!(e.solo.as_ref().unwrap().history, next[..live]);
+        e.prefill(&next[live..]).unwrap();
+        e.finish_request(&next, &[]).unwrap();
+        assert_eq!(e.begin_request(&prompt, true).unwrap(), prompt.len());
+        assert_eq!(e.solo.as_ref().unwrap().history, prompt);
+        assert_eq!(e.greedy_step(15, 4).unwrap(), first);
+        assert_eq!(e.logits(), first_logits);
+        e.greedy_step(99, 3).unwrap();
+        e.greedy_step(42, 2).unwrap();
+        e.greedy_step(77, 1).unwrap();
+        assert_eq!(e.remaining_output_tokens(), 0);
+        assert!(e.greedy_step(0, 1).is_err());
+    }
+
     #[test]
     #[ignore = "requires GB10 and pinned Qwen and SoloSpec checkpoints"]
     fn solo_tree_logits_commit_reset_and_budget() {
@@ -709,7 +894,11 @@ mod tests {
             }
             assert_eq!(e.decode_step(ids[5]).unwrap(), ids[6]);
             assert_eq!(e.logits(), logits[5]);
+            let mut consumed = prompt.clone();
+            consumed.extend_from_slice(&ids[..6]);
+            assert_eq!(e.solo.as_ref().unwrap().history, consumed);
             e.reset_caches().unwrap();
+            assert!(e.solo.as_ref().unwrap().history.is_empty());
             let mut token = e.prefill(&prompt).unwrap();
             for i in 0..10 {
                 token = e.greedy_step(token, 10 - i).unwrap();
@@ -755,5 +944,7 @@ mod tests {
             assert_eq!(e.pos(), prompt.len() + expected.len() - 1);
             assert_eq!(e.solospec_counts().0 == 0, limit == 1);
         }
+        check_consecutive_lookups(&mut e);
+        check_lookup_commit_and_reuse(&mut e);
     }
 }

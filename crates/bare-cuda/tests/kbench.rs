@@ -2912,6 +2912,21 @@ fn qwen35_delta_tail_matches_decode() {
     let x = input(ROWS * 5120, 1);
     let wa = input(48 * 5120, 2);
     let wb = input(48 * 5120, 3);
+    // Channel zero sums the inputs. In each 32-row block, cancel 1 and -1
+    // before adding 2^-26, first within lane 0 and then across lanes 0/16.
+    // Reversing either reduction loses the small term even before BF16 rounding.
+    let bf16 = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+    bare_cuda::copy_to_device_sync(wa.as_device_ptr(), &bf16(1.).repeat(5120)).unwrap();
+    let small = bf16(2.0f32.powi(-26));
+    let mut rows = vec![[0; 2]; 2 * 5120];
+    for (row, negative, tiny) in [(0, 32, 64), (1, 16, 1)] {
+        rows[row * 5120] = bf16(1.);
+        rows[row * 5120 + negative] = bf16(-1.);
+        rows[row * 5120 + tiny] = small;
+    }
+    for offset in [0, 32 * 5120 * 2] {
+        bare_cuda::copy_to_device_sync(x.as_device_ptr() + offset, rows.as_flattened()).unwrap();
+    }
     let qkv = input(ROWS * 10240, 4);
     let z = input(ROWS * 6144, 5);
     let conv = input(10240 * 4, 6);
@@ -2985,13 +3000,23 @@ fn qwen35_delta_tail_matches_decode() {
         })
     };
     let decode = run(1, ROWS, [None; 3]);
+    for row in [0, 1, 32, 33] {
+        let start = row * 48 * 2;
+        assert_eq!(decode[0][start..start + 2], small);
+    }
     let matrix = DeviceBuffer::alloc(initial_matrix.len()).unwrap();
     let history = DeviceBuffer::alloc(3 * 10240 * 2).unwrap();
     let third = DeltaState {
         matrix: matrix.as_device_ptr(),
         history: history.as_device_ptr(),
     };
-    for (chunk, snapshot) in [(65, None), (72, None), (ROWS, None), (ROWS, Some(third))] {
+    for (chunk, snapshot) in [
+        (32, None),
+        (65, None),
+        (72, None),
+        (ROWS, None),
+        (ROWS, Some(third)),
+    ] {
         let names = ["a", "b", "output", "matrix", "history"];
         let result = run(chunk, ROWS, [None, None, snapshot]);
         for ((name, actual), expected) in names.into_iter().zip(result).zip(&decode) {

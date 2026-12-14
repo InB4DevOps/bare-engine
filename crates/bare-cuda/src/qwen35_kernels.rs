@@ -185,6 +185,7 @@ pub struct Qwen35Kernels {
     embed_prompt: CUfunction,
     hidden_norm_nvfp4: CUfunction,
     delta_ab: CUfunction,
+    delta_ab_block: CUfunction,
     delta_ab_prefill: CUfunction,
     swiglu: CUfunction,
 }
@@ -463,6 +464,7 @@ impl Qwen35Kernels {
             delta_norm: get("qwen35_delta_norm")?,
             delta_norm_quant: get("qwen35_delta_norm_quant")?,
             delta_ab: get("qwen35_delta_ab")?,
+            delta_ab_block: get("qwen35_delta_ab_block")?,
             delta_ab_prefill: get("qwen35_delta_ab_prefill")?,
             hidden_norm: get("qwen35_hidden_norm")?,
             hidden_norm_vector: get("qwen35_hidden_norm_vector")?,
@@ -556,6 +558,15 @@ impl Qwen35Kernels {
         a: u64,
         b: u64,
     ) -> Result<(), CudaError> {
+        if rows == 32 {
+            return launch(
+                self.delta_ab_block,
+                (16, 48),
+                32,
+                stream,
+                args![x, wa, wb, a, b],
+            );
+        }
         // Keep complete 16-token tiles on the prefill kernel. Only the
         // remaining rows need the single-token dot products.
         let tiled = if rows >= 64 { rows / 16 * 16 } else { 0 };

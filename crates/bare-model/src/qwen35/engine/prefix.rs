@@ -175,6 +175,9 @@ impl Qwen35Engine {
                 }
             }
             self.clear_verifiers();
+            if let Some(s) = &mut self.solo {
+                s.history.extend_from_slice(&prompt[..reuse]);
+            }
             self.valid = true;
         }
         self.prepare_generation(greedy);

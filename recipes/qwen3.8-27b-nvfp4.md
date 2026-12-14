@@ -147,23 +147,31 @@ checks SHA-256 for all four files and the target embedding. The Unsloth
 compressed-tensors target shares that embedding with NVIDIA's ModelOpt base;
 the greedy reference here is **BARE running Unsloth**.
 
-The adapter drafts 31 masked positions alongside the last emitted token.
+Normally the adapter drafts 31 masked positions alongside the last emitted token.
 LiteTree scores the top 20 candidates per position and selects 31 nodes.
-The unadapted target verifies the tree in one batch, following matching
-greedy predictions and committing only the consumed path. `bench` counts all
-31 non-root nodes per tree as proposals, including sibling alternatives.
-Leave at least 32 context rows free for each tree; near capacity the engine
-finishes with ordinary target decoding. Use `temperature: 0` for greedy HTTP
-requests. Sampled requests use target sampling. Select one of SoloSpec,
-DFlash2 or MTP at a time.
+If the last 16 token IDs occur earlier in the sequence, SoloSpec skips
+the adapter and proposes a single chain from the most recent match.
+The unadapted target verifies either proposal in one batch, following matching
+greedy predictions and committing only the consumed path. `bench` counts
+all 31 non-root nodes per tree as proposals, including sibling alternatives.
+
+Set `--max-seq-len` to the prompt length plus the generation budget.
+SoloSpec budgets four bytes per token for lookup history and up to 31
+extra temporary KV rows (992 KiB) so verification can run near that limit.
+The rows never extend the requested output budget. Trees that would exceed
+the model's positional limit fall back to ordinary target decoding. Use
+`temperature: 0` for greedy HTTP requests. Sampled requests use target
+sampling. Select one of SoloSpec, DFlash2 or MTP at a time.
 
 To check exact logits, non-contiguous paths, interrupted generation, reset,
-token limits and EOS with the pinned files:
+prefix reuse, token limits and EOS with the pinned files:
 
 ```bash
 flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-model --lib \
     -- --ignored --test-threads=1 solo_tree_logits_commit_reset_and_budget \
     fp8_prefill_partial_tiles_match_row_major
+flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-cuda --test kbench \
+    qwen35_delta_tail_matches_decode -- --ignored --exact
 ```
 
 ### SoloSpec kernel tuning on GB10
@@ -175,7 +183,7 @@ across both 16-row tiles of the 31- or 32-row batch.
 
 Median greedy decode (tokens/s), excluding load and prefill:
 
-| Prompt | `7f1222a` | Tuned | Gain | Accepted / trees per run |
+| Prompt | `7f1222a` | `66efb3f` | Gain | Accepted / trees per run |
 |---|---:|---:|---:|---:|
 | Rust | 40.31 | 44.70 | 10.9% | 55 / 7 |
 | Python | 41.05 | 45.48 | 10.8% | 113 / 14 |
@@ -189,7 +197,7 @@ averaged over the six rounds after the first. The verifier's recurrent update
 fell from 19.7 to 4.7 ms and the LoRA down projection from 8.7 to 3.5 ms.
 FP8 and NVFP4 projections still took about 170 ms combined.
 
-To reproduce, build the release CLI at `7f1222a` and with these changes.
+To reproduce, build the release CLI at `7f1222a` and `66efb3f`.
 Run each build separately on an idle GPU. Compare the median `decode_tok_s`
 in `samples` from `BARE_BENCH_JSON`; omit `--drafter solospec` to check the
 target-only token hash.
@@ -203,6 +211,66 @@ solo_bench $'fn sum_squares(xs: &[i32]) -> i32 {\n    xs.iter()' 64 5
 solo_bench $'def merge_sorted(a: list[int], b: list[int]) -> list[int]:\n    """Merge two sorted lists in linear time."""\n    ' 128 3
 solo_bench 'After the rain, the little garden behind the library' 64 5
 ```
+
+### Repeated code and tight contexts
+
+The second pass adds suffix lookup, reserves temporary verification rows
+and reuses gate weights across pairs of rows in 32-row batches. For the
+repeated prompts, the target can verify a whole continuation without
+running the adapter. If the continuation changes, the first disagreement
+ends that path. Repeated inputs are a favorable case for lookup.
+
+Median greedy decode on GB10 (tokens/s, one warmup, excluding prefill):
+
+| Prompt | Context limit | Runs | `66efb3f` | Second pass | Gain |
+|---|---:|---:|---:|---:|---:|
+| Rust, tight context | 85 | 3 | 27.08 | 45.01 | 66.2% |
+| Repeated Rust helper | 384 | 5 | 96.42 | 133.67 | 38.6% |
+| Repeated prose and Rust (16,895 IDs) | 18,432 | 3 | 133.93 | 257.76 | 92.5% |
+| Rust | 384 | 5 | 44.70 | 44.92 | 0.5% |
+| Python | 384 | 3 | 45.48 | 45.34 | −0.3% |
+| Prose | 384 | 5 | 21.26 | 21.36 | 0.4% |
+
+The first three rows use the rerun after preallocating lookup history.
+All 24 measured runs matched the target-only output hashes. With an 85-token
+context, Rust now uses the same seven trees as with 384 tokens. The longer
+repeated input still accepted 123 tokens in four trees. On the three short
+prompts with room to spare, the differences were below 1%.
+
+In a separate [warmed sweep](#warmed-decode-including-long-contexts), the
+second pass matched all 895 target-only token IDs across five prompts.
+The synthetic 16K, 32K and 128K repeats reached 291.27, 264.78 and 167.13
+tokens/s respectively (one run each, 247 accepted tokens in eight trees).
+At 128K, prefill took 79.43 seconds and decode took 1.53 seconds.
+
+Use the three short prompts above and these additional cases with `66efb3f`
+and the current build. Bash command substitution strips trailing newlines;
+the helper below adds the final newline explicitly.
+
+````bash
+rust=$'fn sum_squares(xs: &[i32]) -> i32 {\n    xs.iter()'
+flock /tmp/bare-gpu.lock "$B" bench "$M" --drafter solospec --prompt "$rust" \
+    --tokens 64 --max-seq-len 85 --warmup 1 --iters 3 --json
+helper=$(cat <<'RUST'
+// Reproduce this Rust helper exactly, including its body.
+```rust
+pub fn split_at_first<T: PartialEq>(xs: &[T], needle: &T) -> Option<(&[T], &[T])> {
+    let i = xs.iter().position(|x| x == needle)?;
+    Some((&xs[..i], &xs[i + 1..]))
+}
+```
+// Here is the same helper again:
+```rust
+pub fn split_at_first<T: PartialEq>(xs: &[T], needle: &T) -> Option<(&[T], &[T])> {
+RUST
+)
+solo_bench "$helper"$'\n' 40 5
+long=$(for i in {1..512}; do
+    printf 'After the rain, the little garden behind the library\n%s\n' "$rust"
+done)
+flock /tmp/bare-gpu.lock "$B" bench "$M" --drafter solospec --prompt "$long" \
+    --tokens 128 --max-seq-len 18432 --warmup 1 --iters 3 --json
+````
 
 ## DFlash2 vs SoloSpec on DGX Spark
 
@@ -254,7 +322,7 @@ reports coding speedups of 4.83× for DFlash2, 4.49× for two-pass SoloSpec
 and 5.51× for an earlier one-pass checkpoint on GB10. Those results cover
 71 prompts at temperature 1. This sweep uses greedy decoding and the released
 two-pass adapter, so the single Rust result cannot reproduce that average.
-BARE also starts each tree with fresh masks. The paper describes carrying
+BARE starts each adapter draft with fresh masks. The paper describes carrying
 forward a weighted mix of the previous verifier's top predictions, which
 increased accepted length by 2–4% in their experiments.
 

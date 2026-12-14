@@ -698,6 +698,15 @@ fn context_budget_and_guard_boundary() {
     assert!(upload_limited.check_budget(&budget).is_err());
     upload_limited.upload_peak_bytes -= 1;
     upload_limited.check_budget(&budget).unwrap();
+    // Include both the verifier's extra KV rows and the host lookup history
+    // before allocating adapter weights or distributing spare prefix slots.
+    let (stride, solo) = b.estimate_solo(131072, 64).unwrap();
+    assert_eq!(stride, 131072 + 31);
+    let mut budget = budget;
+    budget.hard_ceiling_bytes = m.total_bytes + 31 * 32768 + 131072 * 4;
+    solo.check_budget(&budget).unwrap();
+    budget.hard_ceiling_bytes -= 1;
+    assert!(solo.check_budget(&budget).is_err());
     info.mem_available_bytes = 112 * GIB;
     for (cap, ceiling) in [(Some(64 * GIB), 56 * GIB), (None, 100 * GIB)] {
         let guard = MemoryGuard::new(MemoryGuardConfig {

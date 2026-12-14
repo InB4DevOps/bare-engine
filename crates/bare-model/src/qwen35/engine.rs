@@ -65,6 +65,8 @@ pub struct Qwen35Engine {
     sampleable_vocab: usize,
     position: usize,
     capacity: usize,
+    // Physical stride in tokens, including temporary SoloSpec verification rows.
+    kv_capacity: usize,
     valid: bool,
     draft: Option<Draft>,
     draft_active: bool,
@@ -144,9 +146,13 @@ impl Qwen35Engine {
         }
         let archive = Qwen35Archive::open_dir(dir)?;
         let binding = Qwen35Binding::bind(&config, &archive)?;
-        u32::try_from(max_seq_len).map_err(|_| "context exceeds CUDA position range")?;
         let chunk = PREFILL_CHUNK.min(max_seq_len);
-        let mut plan = binding.estimate(max_seq_len, chunk)?;
+        let (kv_capacity, mut plan) = if matches!(drafter, Some(Drafter::Solo(_))) {
+            binding.estimate_solo(max_seq_len, chunk)?
+        } else {
+            (max_seq_len, binding.estimate(max_seq_len, chunk)?)
+        };
+        u32::try_from(kv_capacity).map_err(|_| "context exceeds CUDA position range")?;
         let draft = (depth != 0).then(|| MtpBinding::open(dir)).transpose()?;
         if let Some(binding) = &draft {
             binding.include_depth(&mut plan, max_seq_len, chunk, depth)?;
@@ -196,6 +202,7 @@ impl Qwen35Engine {
             sampleable_vocab,
             position: 0,
             capacity: max_seq_len,
+            kv_capacity,
             valid: false,
             draft: draft
                 .map(|binding| {
@@ -399,6 +406,9 @@ impl Qwen35Engine {
             )
         };
         copy_from_device_sync(bytes, self.scores.as_device_ptr()).map_err(cuda)?;
+        if let Some(s) = &mut self.solo {
+            s.history.extend_from_slice(tokens);
+        }
         self.position = end;
         self.valid = true;
         Ok(sampleable_argmax(&self.logits, self.sampleable_vocab))
@@ -795,14 +805,14 @@ impl<'a> Chunk<'a> {
         }
         self.project(cache_only.then_some(self.normed), &w.k, HIDDEN, KV, key)?;
         self.project(None, &w.v, HIDDEN, KV, value)?;
-        let plane = (e.capacity * KV) as u64;
+        let plane = (e.kv_capacity * KV) as u64;
         let kc = e.kv.as_device_ptr() + 2 * ordinal as u64 * plane;
         let cache = AttentionCache {
             key: kc,
             value: kc + plane,
             k_scale: e.ptr(w.k_scale),
             v_scale: e.ptr(w.v_scale),
-            capacity: e.capacity as u32,
+            capacity: e.kv_capacity as u32,
         };
         let norm = AttentionNorm {
             q_weight: e.ptr(w.q_norm),
