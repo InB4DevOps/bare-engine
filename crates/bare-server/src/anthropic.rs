@@ -563,17 +563,21 @@ pub(crate) fn generate(
         }) {
             Ok((stats, _energy)) => {
                 timing.set_header();
+                let mut final_usage = usage(
+                    stats.prompt_tokens,
+                    stats.completion_tokens,
+                    stats.cached_tokens,
+                );
+                if let Some(counts) = stats.solospec {
+                    final_usage["solospec"] = json!(counts);
+                }
                 let body = message(
                     &id,
                     model,
                     blocks.iter().map(|b| b.content(true)).collect(),
                     Some(stop_reason(&stats, tools)),
                     stats.stop_sequence.as_deref(),
-                    usage(
-                        stats.prompt_tokens,
-                        stats.completion_tokens,
-                        stats.cached_tokens,
-                    ),
+                    final_usage,
                 );
                 crate::write_json_response(stream, "200 OK", &body.to_string());
             }
@@ -769,6 +773,9 @@ mod tests {
                 prompt_tokens: 17,
                 cached_tokens: 11,
                 completion_tokens: 6,
+                solospec: Some(crate::SoloSpecStats {
+                    proposed: 31, accepted: 4, trees: 1, sampled: false,
+                }),
                 finish_reason: "tool_calls".into(),
                 ..Default::default()
             })
@@ -829,6 +836,7 @@ mod tests {
         assert_eq!(full["stop_reason"], "tool_use");
         assert_eq!(full["usage"]["cache_read_input_tokens"], 11);
         assert_eq!(full["usage"]["input_tokens"], 6);
+        assert_eq!(full["usage"]["solospec"]["accepted"], 4);
         assert_eq!(full["content"][0]["thinking"], "checking");
         assert_eq!(full["content"][1]["text"], "Weather?");
         assert_eq!(full["content"][2]["input"], json!({"city":"Oslo"}));
@@ -871,6 +879,7 @@ mod tests {
         assert_eq!(events[5].1["delta"]["type"], "text_delta");
         assert_eq!(events[8].1["delta"]["partial_json"], r#"{"city":"Oslo"}"#);
         assert_eq!(events[10].1["usage"]["output_tokens"], 6);
+        assert_eq!(events[10].1["usage"]["solospec"], full["usage"]["solospec"]);
 
         body.as_object_mut().unwrap().remove("max_tokens");
         let (_, count) = request("/v1/messages/count_tokens", key, &body);

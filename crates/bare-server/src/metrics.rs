@@ -103,6 +103,9 @@ pub struct ServerMetrics {
     last_decode_tok_s: GaugeF64,
     last_ttft_ms: GaugeF64,
     dspark_accept_rate_pct: GaugeF64,
+    solospec_proposed: AtomicU64,
+    solospec_accepted: AtomicU64,
+    solospec_trees: AtomicU64,
     last_mean_k: GaugeF64,
     /// Stage timings summed across completed requests, in nanoseconds as u64,
     /// plus the number of requests that contributed a timing sample.
@@ -252,6 +255,11 @@ impl ServerMetrics {
         if let Some(v) = s.accept_rate_pct {
             self.dspark_accept_rate_pct.set(v);
         }
+        if let Some(counts) = s.solospec {
+            self.solospec_proposed.fetch_add(counts.proposed as u64, Ordering::Relaxed);
+            self.solospec_accepted.fetch_add(counts.accepted as u64, Ordering::Relaxed);
+            self.solospec_trees.fetch_add(counts.trees as u64, Ordering::Relaxed);
+        }
         if let Some(v) = s.mean_k {
             self.last_mean_k.set(v);
         }
@@ -291,6 +299,9 @@ impl ServerMetrics {
             let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {v}\n");
         };
         counter("bare_requests_total", "Generation requests processed.", load(&self.requests_total));
+        counter("bare_solospec_proposed_nodes_total", "SoloSpec draft nodes including siblings.", load(&self.solospec_proposed));
+        counter("bare_solospec_accepted_nodes_total", "SoloSpec nodes accepted by the target.", load(&self.solospec_accepted));
+        counter("bare_solospec_trees_total", "SoloSpec trees verified.", load(&self.solospec_trees));
         counter("bare_request_errors_total", "Generation requests that failed.", load(&self.request_errors_total));
         counter("bare_tokens_generated_total", "Completion tokens generated.", load(&self.tokens_generated_total));
         counter("bare_prompt_tokens_total", "Prompt tokens received.", load(&self.prompt_tokens_total));
@@ -366,6 +377,14 @@ pub struct MetricsBackend<'a> {
 }
 
 impl InferenceBackend for MetricsBackend<'_> {
+    fn solospec_loaded(&self) -> bool {
+        self.inner.solospec_loaded()
+    }
+
+    fn max_seq_len(&self) -> Option<usize> {
+        self.inner.max_seq_len()
+    }
+
     fn model_id(&self) -> &str {
         self.inner.model_id()
     }
@@ -431,6 +450,14 @@ mod tests {
     }
 
     #[test]
+    fn solospec_has_separate_node_and_tree_counters() {
+        let text = ServerMetrics::new().render_with_mem(None);
+        for name in ["proposed_nodes", "accepted_nodes", "trees"] {
+            assert!(text.contains(&format!("bare_solospec_{name}_total 0\n")));
+        }
+    }
+
+    #[test]
     fn renders_valid_prometheus_text() {
         let m = ServerMetrics::new();
         m.record(&Ok(GenerateStats {
@@ -447,6 +474,7 @@ mod tests {
             mean_k: Some(6.91),
             prefix_cache_hit: Some(false),
             reasoning_tokens: Some(37),
+            solospec: None,
         }));
         m.record(&Ok(GenerateStats {
             prompt_tokens: 40,

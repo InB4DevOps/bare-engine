@@ -228,6 +228,7 @@ pub fn run_bench(
             model_id: crate::bench_cli::path_label(dir),
             mode_summary: crate::bench_cli::join_mode("local", tags, 1, 1),
             iterations: vec![crate::bench_cli::IterStat {
+                solospec: None,
                 prompt_tokens: ids.len(),
                 cached_tokens: 0,
                 output_tokens: gen.token_ids.len(),
@@ -430,6 +431,7 @@ impl InferenceBackend for QwenBackend {
             mean_k: None,
             prefix_cache_hit: Some(reuse > 0),
             reasoning_tokens: None,
+            solospec: None,
         })
     }
 }

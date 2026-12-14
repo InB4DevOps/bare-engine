@@ -13,11 +13,36 @@ use bare_model::{
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig};
 use bare_server::{
     serve_http_with_config, GenerateParams, GenerateStats, InferenceBackend, RequestValidator,
-    ServeConfig, StreamEvent,
+    ServeConfig, SoloSpecStats, StreamEvent,
 };
 use serde_json::json;
 
 const DEFAULT_CONTEXT: usize = 32768;
+
+pub(super) fn solospec_label(stats: SoloSpecStats) -> String {
+    if stats.sampled {
+        "SoloSpec · target only (sampled)".into()
+    } else if stats.proposed == 0 {
+        "SoloSpec · no proposals".into()
+    } else {
+        let unit = if stats.trees == 1 { "tree" } else { "trees" };
+        format!(
+            "SoloSpec · {}/{} nodes · {} {unit}",
+            stats.accepted, stats.proposed, stats.trees
+        )
+    }
+}
+
+fn solospec_stats(engine: &Qwen35Engine, sampling: &SamplingParams) -> Option<SoloSpecStats> {
+    let trees = engine.solospec_trees()?;
+    let (proposed, accepted) = engine.solospec_counts();
+    Some(SoloSpecStats {
+        proposed,
+        accepted,
+        trees,
+        sampled: !sampling.is_greedy(),
+    })
+}
 
 /// Record explicit flags during parsing (a prompt or path may itself look like a flag).
 #[derive(Default)]
@@ -116,6 +141,13 @@ pub(super) struct Prompt<'a> {
 }
 
 impl Prompt<'_> {
+    fn validate(&self) -> Result<(), String> {
+        if let Some(effort) = self.effort {
+            Qwen35ChatTemplate::validate_effort(effort)?;
+        }
+        Ok(())
+    }
+
     fn encode(&self, backend: &Backend) -> Result<Vec<u32>, String> {
         if let Some(effort) = self.effort {
             let messages = [json!({"role":"user","content":self.text})];
@@ -176,12 +208,14 @@ impl Backend {
             }
             Accelerator::Target => Qwen35Engine::load(dir, ctx, &guard, cap)?,
         };
-        println!(
-            "Cold load: {:.1} ms (qwen3_5, context={}, chunk={})",
+        let load = format!(
+            "Cold load: {:.1} ms (qwen3_5, context={}, chunk={}{})",
             start.elapsed().as_secs_f64() * 1000.,
             engine.max_seq_len(),
-            PREFILL_CHUNK.min(engine.max_seq_len())
+            PREFILL_CHUNK.min(engine.max_seq_len()),
+            if engine.solospec_trees().is_some() { ", SoloSpec loaded" } else { "" },
         );
+        bare_model::startup::diagnostic(|| load.clone(), |_| load.clone());
         Ok(Self {
             engine,
             tokenizer: Arc::new(tokenizer),
@@ -363,6 +397,9 @@ impl Backend {
                 return Err("request cancelled".into());
             }
             self.engine.prefill(&tail[..PREFILL_CHUNK])?;
+            if !event(StreamEvent::PrefillTokens(PREFILL_CHUNK)) {
+                return Err("request cancelled".into());
+            }
             tail = &tail[PREFILL_CHUNK..];
         }
         if cancelled() {
@@ -390,7 +427,19 @@ impl Backend {
                     if cancelled() {
                         return false;
                     }
-                    ttft_ms.get_or_insert_with(|| started.elapsed().as_secs_f64() * 1000.);
+                    // generate_stream owns the final prefill chunk. Its first
+                    // token is the first point at which that chunk is complete.
+                    if ttft_ms.is_none() {
+                        ttft_ms = Some(started.elapsed().as_secs_f64() * 1000.);
+                        if !(text.event)(StreamEvent::PrefillTokens(tail.len())) {
+                            error = Some("request cancelled".into());
+                            return false;
+                        }
+                    }
+                    if !(text.event)(StreamEvent::OutputTokens(1)) {
+                        running = false;
+                        return false;
+                    }
                     match text.push(id) {
                         Ok(true) => {}
                         Ok(false) => {
@@ -409,6 +458,10 @@ impl Backend {
         if let Some(e) = error {
             return Err(e);
         }
+        // A prompt filling the entire context has no first output token.
+        if ttft_ms.is_none() && !(text.event)(StreamEvent::PrefillTokens(tail.len())) {
+            return Err("request cancelled".into());
+        }
         if running && !cancelled() {
             text.finish_field();
         }
@@ -418,6 +471,7 @@ impl Backend {
             .last()
             .is_some_and(|&id| is_generation_eos(id));
         let stats = GenerateStats {
+            solospec: solospec_stats(&self.engine, output.sampling),
             prompt_tokens: ids.len(),
             completion_tokens: gen.token_ids.len(),
             ttft_ms,
@@ -474,6 +528,14 @@ impl Backend {
 }
 
 impl InferenceBackend for Backend {
+    fn max_seq_len(&self) -> Option<usize> {
+        Some(self.engine.max_seq_len())
+    }
+
+    fn solospec_loaded(&self) -> bool {
+        self.engine.solospec_trees().is_some()
+    }
+
     fn strict_text_api() -> bool {
         true
     }
@@ -535,6 +597,7 @@ pub(super) fn run(
     sampling: &SamplingParams,
     accelerator: &Accelerator,
 ) -> Result<(), String> {
+    prompt.validate()?;
     let mut backend = Backend::load(dir, context, mem, accelerator)?;
     let ids = prompt.encode(&backend)?;
     let mut text = String::new();
@@ -545,7 +608,7 @@ pub(super) fn run(
         max_tokens,
         sampling,
     };
-    let (gen, _) = backend.generate(&ids, output, &|| false, &mut |ev| {
+    let (gen, stats) = backend.generate(&ids, output, &|| false, &mut |ev| {
         match ev {
             StreamEvent::Content(s) => text.push_str(&s),
             StreamEvent::Reasoning(s) => reasoning.push_str(&s),
@@ -554,6 +617,9 @@ pub(super) fn run(
         true
     })?;
     print_metrics(ids.len(), &gen);
+    if let Some(counts) = stats.solospec {
+        println!("{}", solospec_label(counts));
+    }
     println!("Token IDs: {:?}", gen.token_ids);
     if !reasoning.is_empty() {
         println!("Reasoning: {reasoning}");
@@ -573,38 +639,103 @@ fn print_metrics(prompt_tokens: usize, gen: &GenOutput) {
     );
 }
 
+pub(super) struct BenchOptions<'a> {
+    pub tokens: usize,
+    pub warmup: usize,
+    pub iters: usize,
+    pub presentation: crate::bench_cli::Presentation,
+    pub json_out: Option<&'a str>,
+    pub model: &'a Path,
+}
+
 pub(super) fn bench(
     dir: &Path,
     context: Option<usize>,
     mem: MemoryGuardConfig,
     prompt: Prompt,
-    tokens: usize,
     accelerator: &Accelerator,
-) -> Result<(), String> {
+    opts: BenchOptions<'_>,
+) -> Result<String, String> {
+    use crate::bench_cli;
+    prompt.validate()?;
+    let start = Instant::now();
     let mut backend = Backend::load(dir, context, mem, accelerator)?;
+    let cold_load_ms = start.elapsed().as_secs_f64() * 1000.;
     let ids = prompt.encode(&backend)?;
     let sampling = SamplingParams::default();
     let engine = &mut backend.engine;
-    generate_stream(engine, &ids[..ids.len().min(16)], 2, &sampling, &mut |_| {
-        true
-    })?;
-    engine.reset_caches()?;
-    let gen = generate_stream(engine, &ids, tokens, &sampling, &mut |_| true)?;
-    print_metrics(ids.len(), &gen);
-    if matches!(accelerator, Accelerator::Mtp(_)) {
-        let (proposed, accepted) = engine.mtp_counts();
-        println!("MTP drafts accepted: {accepted}/{proposed}");
+    for _ in 0..opts.warmup {
+        engine.reset_caches()?;
+        generate_stream(engine, &ids, opts.tokens.min(16), &sampling, &mut |_| true)?;
     }
-    if matches!(accelerator, Accelerator::Dflash2(_)) {
-        let (p, a) = engine.dflash2_counts();
-        println!("DFlash2 drafts accepted: {a}/{p}");
+    let mut iterations = Vec::new();
+    let mut hashes = Vec::new();
+    let (mut proposed, mut accepted) = (0, 0);
+    for _ in 0..opts.iters {
+        engine.reset_caches()?;
+        let gen = generate_stream(engine, &ids, opts.tokens, &sampling, &mut |_| true)?;
+        hashes.push(format!("{:016x}", super::fnv1a_tokens(&gen.token_ids)));
+        let (p, a) = match accelerator {
+            Accelerator::Mtp(_) => engine.mtp_counts(),
+            Accelerator::Dflash2(_) => engine.dflash2_counts(),
+            _ => (0, 0),
+        };
+        proposed += p;
+        accepted += a;
+        iterations.push(bench_cli::IterStat {
+            solospec: solospec_stats(engine, &sampling),
+            prompt_tokens: ids.len(),
+            cached_tokens: 0,
+            output_tokens: gen.token_ids.len(),
+            decode_tok_s: gen.decode_tok_s,
+            ttft_ms: gen.prefill_ms,
+            took_ms: gen.prefill_ms + gen.decode_ms,
+            prefill_tok_s: ids.len() as f64 * 1000. / gen.prefill_ms.max(f64::EPSILON),
+            accept_rate_pct: 100. * a as f64 / p.max(1) as f64,
+            mean_k: 0.,
+            decode_gpu_joules: None,
+            decode_gpu_watts: None,
+            gpu_tok_per_j: None,
+            gpu_energy_method: None,
+        });
     }
-    if matches!(accelerator, Accelerator::SoloSpec(_)) {
-        let (p, a) = engine.solospec_counts();
-        println!("SoloSpec drafts accepted: {a}/{p} ({} trees)", p / 31);
+    let linear = match accelerator {
+        Accelerator::Mtp(_) => Some("MTP"),
+        Accelerator::Dflash2(_) => Some("DFlash2"),
+        _ => None,
+    };
+    let mut provenance = bench_cli::local_provenance(dir, linear.is_some());
+    provenance.linear_drafter = linear;
+    provenance.model = bench_cli::path_label(opts.model);
+    provenance.max_ctx = Some(engine.max_seq_len());
+    let mut json = bench_cli::single_json(&iterations, opts.warmup, &mut provenance);
+    json["cold_load_ms"] = json!(cold_load_ms);
+    json["output_hashes"] = json!(hashes);
+    let hash = if hashes.iter().all(|h| h == &hashes[0]) {
+        hashes[0].clone()
+    } else {
+        "varies".to_owned()
+    };
+    json["output_hash"] = json!(hash);
+    let mut prefix = format!("Output Hash: {hash}\n");
+    if let Some(name) = linear {
+        prefix.push_str(&format!("{name} drafts accepted: {accepted}/{proposed}\n"));
     }
-    println!("Output Hash: {:016x}", super::fnv1a_tokens(&gen.token_ids));
-    Ok(())
+    let report = bench_cli::LocalReport {
+        model_id: provenance.model.clone(),
+        mode_summary: bench_cli::join_mode("local", &[], opts.warmup, opts.iters),
+        iterations,
+        cold_load_ms,
+        output_hash: Some(hash),
+        provenance,
+        json,
+        presentation: opts.presentation,
+    };
+    let text = match opts.json_out {
+        Some(path) => bench_cli::render_local_file(report, path)?,
+        None => bench_cli::render_local(report),
+    };
+    Ok(prefix + &text)
 }
 
 pub(super) fn load_chat(
@@ -631,13 +762,58 @@ pub(super) fn serve(
 ) -> Result<(), String> {
     let mut backend = Backend::load(dir, context, mem, accelerator)?;
     backend.model_id = model_id;
-    println!("bare serve listening on http://{bind} (qwen3_5 text, {accelerator:?})");
+    if config.on_listening.is_none() {
+        println!("bare serve listening on http://{bind} (qwen3_5 text, {accelerator:?})");
+    }
     serve_http_with_config(bind, backend, config)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires GB10 and pinned BARE_QWEN35_MODEL"]
+    fn qwen35_stream_reports_each_prefill_chunk_and_live_output() {
+        let dir = std::env::var("BARE_QWEN35_MODEL").unwrap();
+        let mut backend = Backend::load(
+            Path::new(&dir), Some(PREFILL_CHUNK + 32), Default::default(), &Accelerator::Target,
+        ).unwrap();
+        let mut ids = vec![198; PREFILL_CHUNK];
+        ids.extend([16, 11, 220]);
+        let params = GenerateParams {
+            prompt_ids: Some(ids),
+            max_tokens: 4,
+            ..Default::default()
+        };
+        let mut counts = Vec::new();
+        let stats = backend.generate_stream(&params, &mut |event| {
+            match event {
+                StreamEvent::PrefillTokens(n) => counts.push(("prompt", n)),
+                StreamEvent::OutputTokens(n) => counts.push(("output", n)),
+                _ => {}
+            }
+            true
+        }).unwrap();
+        let mut expected = vec![("prompt", PREFILL_CHUNK), ("prompt", 3)];
+        assert!(stats.completion_tokens > 0);
+        expected.extend(vec![("output", 1); stats.completion_tokens]);
+        assert_eq!(counts, expected);
+
+        let full = GenerateParams {
+            prompt_ids: Some(vec![198; PREFILL_CHUNK + 32]),
+            ..params
+        };
+        let mut chunks = Vec::new();
+        let stats = backend.generate_stream(&full, &mut |event| {
+            if let StreamEvent::PrefillTokens(n) = event {
+                chunks.push(n);
+            }
+            true
+        }).unwrap();
+        assert_eq!(stats.completion_tokens, 0);
+        assert_eq!(chunks, [PREFILL_CHUNK, 32]);
+    }
 
     #[test]
     #[ignore = "requires GB10 and pinned BARE_QWEN35_MODEL"]
@@ -661,7 +837,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             bare_server::serve_connections(
-                listener.incoming().take(3),
+                listener.incoming().take(4),
                 backend,
                 ServeConfig::default(),
             )
@@ -684,6 +860,13 @@ mod tests {
             response
         };
         let count = "/v1/messages/count_tokens";
+        let mut socket = TcpStream::connect(addr).unwrap();
+        write!(socket, "GET /telemetry/v1 HTTP/1.1\r\n\r\n").unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        let snapshot: serde_json::Value =
+            serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(snapshot["max_seq_len"], capacity);
         let mut body = json!({"model":"fixture","messages":messages,"max_tokens":1});
         let reply = post("/v1/messages", body.clone());
         assert!(

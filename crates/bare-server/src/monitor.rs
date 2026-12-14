@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::{metrics::parse_meminfo_bytes, GenerateStats};
+use crate::{metrics::parse_meminfo_bytes, GenerateStats, SoloSpecStats};
 
 pub const MONITOR_PATH: &str = "/telemetry/v1";
 const RECENT_LIMIT: usize = 32;
@@ -16,6 +16,10 @@ pub struct MonitorSnapshot {
     pub instance_id: String,
     pub sample_ms: u64,
     pub model: String,
+    #[serde(default)]
+    pub solospec_loaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seq_len: Option<usize>,
     pub output_tokens_total: u64,
     pub prefill_tokens_total: Option<u64>,
     pub active_requests: usize,
@@ -54,6 +58,8 @@ pub enum RequestStatus {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RecentRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solospec: Option<SoloSpecStats>,
     pub finished_at_ms: u64,
     pub status: RequestStatus,
     pub prompt_tokens: Option<usize>,
@@ -67,6 +73,8 @@ pub struct RecentRequest {
 
 #[derive(Default)]
 struct Activity {
+    solospec_loaded: bool,
+    max_seq_len: Option<usize>,
     served: u64,
     queued: usize,
     active: usize,
@@ -145,6 +153,12 @@ impl Monitor {
         }
     }
 
+    pub(crate) fn set_engine(&self, solospec_loaded: bool, max_seq_len: Option<usize>) {
+        let mut activity = self.activity.lock().unwrap();
+        activity.solospec_loaded = solospec_loaded;
+        activity.max_seq_len = max_seq_len;
+    }
+
     pub(crate) fn snapshot(&self, model: &str) -> MonitorSnapshot {
         self.sample(model).0
     }
@@ -161,6 +175,8 @@ impl Monitor {
             instance_id: self.instance_id.clone(),
             sample_ms: self.started.elapsed().as_millis() as u64,
             model: model.to_owned(),
+            solospec_loaded: activity.solospec_loaded,
+            max_seq_len: activity.max_seq_len,
             output_tokens_total: self.output_tokens.load(Relaxed),
             prefill_tokens_total: (prefilled > 0).then_some(prefilled),
             active_requests: activity.active,
@@ -198,6 +214,7 @@ impl Monitor {
                 cached: None,
                 output: None,
                 rate: None,
+                solospec: None,
                 first_output_ms: None,
             }),
         }
@@ -227,6 +244,7 @@ struct RequestState {
     cached: Option<usize>,
     output: Option<usize>,
     rate: Option<f64>,
+    solospec: Option<SoloSpecStats>,
     first_output_ms: Option<f64>,
 }
 
@@ -342,6 +360,9 @@ impl MonitoredRequest {
                     state.cached = Some(stats.cached_tokens);
                 }
                 let unreported = stats.completion_tokens.saturating_sub(observed);
+                if let Some(counts) = stats.solospec {
+                    state.solospec = Some(state.solospec.map_or(counts, |prev| prev.combine(counts)));
+                }
                 *state.output.get_or_insert(0) += unreported;
                 self.monitor.output_tokens.fetch_add(unreported as u64, Relaxed);
                 if state.choices.len() == 1 {
@@ -401,6 +422,7 @@ impl MonitoredRequest {
             cached_tokens: state.cached,
             output_tokens: state.output,
             decode_tok_s: state.rate,
+            solospec: state.solospec,
             ttft_ms: state.first_output_ms,
             duration_ms: self.started.elapsed().as_millis() as u64,
         });

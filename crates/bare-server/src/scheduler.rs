@@ -433,6 +433,8 @@ impl Drop for ConnectionEvents {
 }
 
 pub trait BatchInferenceBackend {
+    fn solospec_loaded(&self) -> bool { false }
+    fn max_seq_len(&self) -> Option<usize> { None }
     fn strict_text_api() -> bool where Self: Sized { false }
     fn model_id(&self) -> &str;
     fn listed_models(&self) -> Vec<crate::ServedModelInfo> {
@@ -486,6 +488,8 @@ pub trait BatchInferenceBackend {
 }
 
 impl<B: InferenceBackend> BatchInferenceBackend for B {
+    fn solospec_loaded(&self) -> bool { InferenceBackend::solospec_loaded(self) }
+    fn max_seq_len(&self) -> Option<usize> { InferenceBackend::max_seq_len(self) }
     fn strict_text_api() -> bool { B::strict_text_api() }
     fn request_validator(&self) -> crate::RequestValidator {
         InferenceBackend::request_validator(self)

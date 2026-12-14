@@ -10,6 +10,8 @@ pub enum Step {
     Adapters,
     Dflash,
     Dspark,
+    SoloSpec,
+    Mtp(usize),
     Graphs,
     Cache,
 }

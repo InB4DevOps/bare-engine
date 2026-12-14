@@ -1,6 +1,51 @@
 use std::{fs, process::Command};
 
 #[test]
+#[ignore = "requires GB10 and pinned BARE_QWEN35_MODEL"]
+fn local_bench_identifies_native_mtp_in_shared_report() {
+    let target = std::env::var("BARE_QWEN35_MODEL").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_bare"))
+        .args(["bench", &target, "--mtp", "1", "--max-seq-len", "256"])
+        .args(["--prompt", "Count to 100: 1, 2, 3,", "--tokens", "16", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("MTP drafts accepted:"));
+    assert!(!text.contains("DFlash2") && !text.contains("spec off"), "{text}");
+    assert!(text.contains(r#""drafter":"mtp""#));
+}
+
+#[test]
+#[ignore = "requires GB10 and pinned BARE_QWEN35_MODEL and BARE_QWEN35_SOLOSPEC"]
+fn solospec_local_bench_counts_only_measured_trees() {
+    let target = std::env::var("BARE_QWEN35_MODEL").unwrap();
+    let pair = std::env::var("BARE_QWEN35_SOLOSPEC").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_bare"))
+        .args(["bench", &target, "--drafter", &format!("solospec:{pair}")])
+        .args(["--max-seq-len", "256", "--prompt", "Count to 100: 1, 2, 3,"])
+        .args(["--tokens", "16", "--warmup", "1", "--iters", "2", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    let line = text.lines().find_map(|s| s.strip_prefix("BARE_BENCH_JSON "))
+        .unwrap_or_else(|| panic!("{text}"));
+    let report: serde_json::Value = serde_json::from_str(line).unwrap();
+    let samples = report["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 2);
+    let first = &samples[0]["solospec"];
+    assert_eq!(*first, samples[1]["solospec"]);
+    assert!(first["trees"].as_u64().unwrap() > 0);
+    for key in ["trees", "proposed", "accepted"] {
+        assert_eq!(report["solospec"][key], first[key].as_u64().unwrap() * 2);
+    }
+    let totals = &report["solospec"];
+    assert!(text.contains(&format!("SoloSpec · {}/{} nodes · {} trees",
+        totals["accepted"], totals["proposed"], totals["trees"])));
+}
+
+#[test]
 fn rejects_silent_drafter_substitution_before_model_lookup() {
     for (cmd, flags, expected) in [
         ("chat", &["solospec", "--drafter", "dspark"][..], "conflicting --drafter"),
@@ -136,6 +181,16 @@ fn qwen35_dispatches_local_directory_and_cached_repo() {
             .unwrap();
         let error = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && error.contains(expected), "{error}");
+    }
+    for cmd in ["run", "bench", "chat"] {
+        let mut call = Command::new(env!("CARGO_BIN_EXE_bare"));
+        call.args([cmd, snapshot.to_str().unwrap(), "--reasoning-effort", "minimal"]);
+        if cmd == "bench" {
+            call.arg("--chat");
+        }
+        let out = call.output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && error.contains("qwen3_5 supports reasoning_effort"), "{cmd}: {error}");
     }
     for slots in ["1", "2"] {
         let output = Command::new(env!("CARGO_BIN_EXE_bare"))

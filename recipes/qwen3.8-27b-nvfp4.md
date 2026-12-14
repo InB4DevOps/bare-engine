@@ -18,7 +18,7 @@ flock /tmp/bare-gpu.lock "$B" run "$M" --prompt 'Name one planet in the solar sy
 flock /tmp/bare-gpu.lock "$B" serve "$M" --max-seq-len 33024 --max-mem-gb 64 --port 8080
 ```
 
-Default chat uses the shipped generation template with thinking enabled; `--reasoning-effort none` disables it. `run --raw` skips chat formatting. On the loopback listener, `/v1/completions` accepts plain text or one flat array of token IDs. Supplying `[198,198]` rather than its decoded text preserves both input positions. The adapter streams text and reasoning separately; `248046` and `248044` both stop generation and count as a completion token without emitting text. It resets KV position, recurrent matrices and convolution history between requests. Images, tools, structured output, prefix reuse and multi-lane inference are outside this backend.
+`run` uses the shipped chat template with thinking enabled; `--reasoning-effort none` disables it. `run --raw` skips chat formatting. On the loopback listener, `/v1/completions` accepts plain text or one flat array of token IDs. Supplying `[198,198]` rather than its decoded text preserves both input positions. The adapter streams text and reasoning separately; `248046` and `248044` both stop generation and count as a completion token without emitting text. It resets KV position, recurrent matrices and convolution history between requests. Images, tools, structured output, prefix reuse and multi-lane inference are outside this backend.
 
 ```bash
 curl -fsS localhost:8080/health
@@ -42,11 +42,47 @@ LoRA adapter and LiteTree head once:
 SOLO_REV=2e1c77c5e46b2553cb15bafde6ea8a33852eb879
 export BARE_QWEN35_SOLOSPEC="$(hf download nvidia/Qwen3.8-27B-SoloSpec --revision "$SOLO_REV" \
     adapter_config.json adapter_model.safetensors litetree/config.json litetree/head.safetensors --quiet)"
+```
+
+**Standalone chat** loads both checkpoints in one process. Run this in one
+terminal, with no server:
+
+```bash
+./target/release/bare chat unsloth/Qwen3.8-27B-NVFP4 \
+    --drafter solospec --max-seq-len 131072 --temperature 0 --show-thinking
+```
+
+`--show-thinking` displays reasoning when generated. Interactive chat starts
+with reasoning off; use `/effort high` to enable it. `/temp 0.7` switches to
+target sampling and `/temp 0` restores greedy decoding. `/exit` releases the GPU.
+
+**Local benchmark, single prompt and server** (run separately):
+
+```bash
 prompt=$'fn sum_squares(xs: &[i32]) -> i32 {\n    xs.iter()'
-flock /tmp/bare-gpu.lock "$B" bench "$M" --drafter solospec --prompt "$prompt" --tokens 64 --max-seq-len 384
+flock /tmp/bare-gpu.lock "$B" bench "$M" --drafter solospec --prompt "$prompt" --tokens 64 \
+    --max-seq-len 384 --warmup 1 --iters 2 --json
 flock /tmp/bare-gpu.lock "$B" run "$M" --drafter solospec --raw --prompt "$prompt" --max-tokens 64
 flock /tmp/bare-gpu.lock "$B" serve "$M" --drafter solospec --max-seq-len 4352 --port 8080
 ```
+
+While serving, press `m` to toggle the embedded monitor, or use these
+clients in another terminal:
+
+```bash
+./target/release/bare monitor --url http://127.0.0.1:8080
+./target/release/bare chat --url http://127.0.0.1:8080 --temperature 0
+./target/release/bare bench --url http://127.0.0.1:8080 --prompt 'Count to 100.' \
+    --tokens 64 --warmup 1 --iters 2 --json
+```
+
+Both monitors show the first visible request. `SoloSpec loaded` indicates
+configuration; `target only (sampled)` and `no proposals` distinguish sampling
+from a short greedy turn. `55/217 nodes · 7 trees` means the target accepted
+55 of 217 proposed nodes. The denominator includes sibling alternatives
+across all seven trees. The same counts appear
+in OpenAI `usage.solospec` (request `stream_options.include_usage` for SSE)
+and `/telemetry/v1` under `recent_requests[].solospec`. Bench totals exclude warmup.
 
 `--drafter solospec` looks in the Hugging Face cache at the pinned revision.
 For a local copy, pass `--drafter "solospec:$BARE_QWEN35_SOLOSPEC"` pointing to
@@ -429,8 +465,28 @@ flock /tmp/bare-gpu.lock cargo test --locked -p bare-cuda --lib \
 <details>
 <summary>Reproduce the offline timings</summary>
 
-For BARE, use `a081b3c` before bulk copies or `36325aa` after them.
-For the earlier comparison use `66c1646` and `252cabd`.
+The CSV and tables identify the original measurement builds. To reproduce
+the kernel changes on the branch rebased onto upstream `8054215`, use the
+corresponding revisions below. The rebased builds include newer upstream
+code and were not the binaries used for the recorded timings.
+
+| BARE change | Measured | Rebased |
+|---|---|---|
+| Original prefill | `66c1646` | `ba5850e` |
+| Staged attention | `252cabd` | `4a3a805` |
+| Tiled projections | `306041b` | `78494f2` |
+| Linear attention tails | `5d49be8` | `32cfb1a` |
+| Before bulk copies | `a081b3c` | `e44bacc` |
+| After bulk copies | `36325aa` | `1831a4d` |
+
+For the original builds, the pre-rebase history ends at
+`03e20017b735610d4fafe839d435639611602c48`. If your clone lacks those
+objects, fetch that commit from the measurement fork:
+
+```bash
+git fetch https://github.com/InB4DevOps/bare-engine.git 03e20017b735610d4fafe839d435639611602c48
+```
+
 Set `BARE_QWEN35_MODEL` as above. Save this as
 `crates/bare-model/examples/qwen35_prefill.rs` and run
 `flock /tmp/bare-gpu.lock cargo run --locked --release -p bare-model --example qwen35_prefill`.

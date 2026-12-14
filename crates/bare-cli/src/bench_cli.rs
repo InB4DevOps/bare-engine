@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bare_runtime::mem_guard::HostMemInfo;
 use bare_server::monitor::{MonitorSnapshot, MONITOR_PATH};
+use bare_server::SoloSpecStats;
 use serde_json::{json, Value};
 
 use crate::chat_cli::{next_sse_payload, HttpConnection};
@@ -53,6 +54,9 @@ pub(crate) struct Provenance {
     pub model: String,
     pub quant: String,
     pub spec: bool,
+    pub linear_drafter: Option<&'static str>,
+    solospec_loaded: bool,
+    solospec: Option<SoloSpecStats>,
     pub version: String,
     pub date: String,
     pub max_ctx: Option<usize>,
@@ -69,29 +73,53 @@ impl Provenance {
             model,
             quant,
             spec,
+            linear_drafter: None,
+            solospec_loaded: false,
+            solospec: None,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             date: utc_date(),
             max_ctx,
         }
     }
 
-    fn spec_label(&self) -> &'static str {
-        if self.spec {
-            "DFlash2 / spec on"
+    fn record_solospec<'a>(&mut self, runs: impl Iterator<Item = &'a IterStat>) {
+        self.solospec = runs
+            .filter_map(|run| run.solospec)
+            .reduce(SoloSpecStats::combine);
+        if let Some(counts) = self.solospec {
+            self.solospec_loaded = true;
+            self.spec = counts.trees > 0;
+        }
+    }
+
+    fn spec_label(&self) -> String {
+        if self.solospec_loaded {
+            "SoloSpec loaded".into()
+        } else if self.spec {
+            format!("{} / spec on", self.linear_drafter.unwrap_or("DFlash2"))
         } else {
-            "spec off"
+            "spec off".into()
         }
     }
 
     fn as_json(&self) -> Value {
-        json!({
+        let mut report = json!({
             "model": self.model,
             "quant": self.quant,
             "spec": self.spec,
             "bare_version": self.version,
             "date": self.date,
             "max_ctx": self.max_ctx,
-        })
+        });
+        if self.solospec_loaded {
+            report["drafter"] = json!("solospec");
+        } else if let Some(name) = self.linear_drafter {
+            report["drafter"] = json!(name.to_ascii_lowercase());
+        }
+        if let Some(counts) = self.solospec {
+            report["solospec"] = json!(counts);
+        }
+        report
     }
 }
 
@@ -171,6 +199,7 @@ pub(crate) struct SweepReport {
 
 #[derive(Clone, Debug)]
 pub(crate) struct IterStat {
+    pub solospec: Option<SoloSpecStats>,
     pub prompt_tokens: usize,
     pub cached_tokens: usize,
     pub output_tokens: usize,
@@ -199,6 +228,7 @@ struct SuiteSummary {
 
 #[derive(Clone, Debug)]
 struct WorkloadAvg {
+    solospec: Option<SoloSpecStats>,
     label: &'static str,
     is_prefill_only: bool,
     prompt_tokens: usize,
@@ -242,6 +272,7 @@ pub(crate) struct BenchView {
 
 #[derive(Default)]
 struct Observation {
+    solospec: Option<SoloSpecStats>,
     prompt_tokens: usize,
     cached_tokens: usize,
     completion_tokens: usize,
@@ -308,11 +339,24 @@ pub(crate) struct LocalReport {
 }
 
 pub(crate) fn render_local(report: LocalReport) -> String {
+    let color = color_enabled(report.presentation.no_color);
+    format_report(&local_view(report), color, terminal_cols())
+}
+
+pub(crate) fn render_local_file(report: LocalReport, path: &str) -> Result<String, String> {
+    let color = color_enabled(report.presentation.no_color);
+    let mut view = local_view(report);
+    write_json_file(path, &view.json)?;
+    view.emit_json = false;
+    Ok(format_report(&view, color, terminal_cols()))
+}
+
+fn local_view(report: LocalReport) -> BenchView {
     let integrated = runs_have_integrated(&report.iterations);
     let snapshot_mw = sample_gpu_power_mw();
     let mut json = report.json;
     merge_json(&mut json, energy_provenance(integrated, snapshot_mw.is_some()));
-    let view = BenchView {
+    BenchView {
         model_id: clean(&report.model_id),
         mode_summary: report.mode_summary,
         iterations: report.iterations,
@@ -326,12 +370,7 @@ pub(crate) fn render_local(report: LocalReport) -> String {
         output_hash: report.output_hash,
         emit_json: report.presentation.json,
         json,
-    };
-    format_report(
-        &view,
-        color_enabled(report.presentation.no_color),
-        terminal_cols(),
-    )
+    }
 }
 
 fn next_nonce() -> String {
@@ -476,6 +515,9 @@ fn progress(message: &str) {
 
 fn is_context_length_error(error: &str) -> bool {
     let text = error.to_ascii_lowercase();
+    if text.contains("prompt length ") && text.contains(" outside 1..=") {
+        return true;
+    }
     [
         "context length",
         "context window",
@@ -507,6 +549,7 @@ fn count_tokens(connection: &HttpConnection, model: &str, prompt: &str) -> Resul
 
 fn workload_json(workload: &WorkloadAvg) -> Value {
     json!({
+        "solospec": workload.solospec,
         "label": workload.label,
         "is_prefill_only": workload.is_prefill_only,
         "ctx_start": workload.prompt_tokens,
@@ -536,6 +579,7 @@ fn merge_json(target: &mut Value, extra: Value) {
 
 fn iter_json(sample: &IterStat) -> Value {
     json!({
+        "solospec": sample.solospec,
         "prompt_tokens": sample.prompt_tokens,
         "cached_tokens": sample.cached_tokens,
         "completion_tokens": sample.output_tokens,
@@ -705,6 +749,7 @@ struct ServerMeta {
     max_ctx: Option<usize>,
     quant: String,
     spec_hint: bool,
+    solospec_loaded: bool,
 }
 
 fn quant_from_config(config: &Value) -> String {
@@ -826,6 +871,7 @@ fn discover_server_meta(
             quant
         },
         spec_hint,
+        solospec_loaded: telemetry.is_some_and(|s| s["solospec_loaded"] == true),
     }
 }
 
@@ -960,12 +1006,14 @@ pub(crate) fn benchmark_ctx_sweep(opts: &HttpBench) -> Result<BenchView, String>
             samples,
         });
     }
-    let provenance = Provenance::new(
+    let mut provenance = Provenance::new(
         display_model(&model).to_owned(),
         meta.quant,
         observed_spec,
         meta.max_ctx,
     );
+    provenance.solospec_loaded = meta.solospec_loaded;
+    provenance.record_solospec(rows.iter().flat_map(|row| &row.samples));
     let json = sweep_json(&endpoint, opts, &provenance, &rows);
     if let Some(path) = &opts.json_out {
         write_json_file(path, &json)?;
@@ -1093,12 +1141,13 @@ pub(crate) fn benchmark_http(opts: &HttpBench) -> Result<BenchView, String> {
     let endpoint = connection.endpoint_url();
     let (model, models) = discover_models(&connection, &endpoint, opts.model.clone())?;
     let meta = discover_server_meta(&connection, &models, &model, opts.max_ctx);
-    let provenance = Provenance::new(
+    let mut provenance = Provenance::new(
         display_model(&model).to_owned(),
         meta.quant,
         meta.spec_hint,
         meta.max_ctx,
     );
+    provenance.solospec_loaded = meta.solospec_loaded;
     let iters = opts.iters.max(1);
     let warmup_tokens = opts.tokens.min(16);
 
@@ -1211,6 +1260,11 @@ fn format_report_with(view: &BenchView, ink: &Ink, width: usize) -> String {
     let width = width.clamp(60, 112);
     let end = width - MARGIN;
     let mut rows = header_rows(view, end);
+    if let Some(counts) = view.provenance.solospec {
+        let label = crate::qwen35_cli::solospec_label(counts);
+        rows.push(Row::new().gap(MARGIN).text(theme::clip(&label, end - MARGIN), ACCENT));
+        rows.push(Row::new());
+    }
     if let Some(sweep) = &view.sweep {
         rows.extend(sweep_rows(sweep, width));
     } else if let Some(suite) = &view.suite {
@@ -1286,7 +1340,7 @@ fn header_rows(view: &BenchView, end: usize) -> Vec<Row> {
         .text(theme::clip(display_model(&view.model_id), room), STRONG)
         .right(status, end);
     let provenance = &view.provenance;
-    let mut config = vec![provenance.quant.clone(), provenance.spec_label().to_owned()];
+    let mut config = vec![provenance.quant.clone(), provenance.spec_label()];
     if let Some(ctx) = provenance.max_ctx {
         config.push(format!("max ctx {}", group_count(ctx)));
     }
@@ -1824,6 +1878,9 @@ fn read_observation(reader: &mut impl BufRead, started: Instant) -> Result<Obser
 }
 
 fn apply_usage(usage: &Value, observation: &mut Observation) {
+    if let Some(counts) = usage.get("solospec") {
+        observation.solospec = serde_json::from_value(counts.clone()).ok();
+    }
     if let Some(count) = usage["prompt_tokens"].as_u64() {
         observation.prompt_tokens = count as usize;
     }
@@ -1879,6 +1936,7 @@ fn iter_from_observation(observation: &Observation) -> IterStat {
         .server_decode_tok_s
         .unwrap_or_else(|| fallback_decode(observation));
     IterStat {
+        solospec: observation.solospec,
         prompt_tokens: observation.prompt_tokens,
         cached_tokens: observation.cached_tokens,
         output_tokens: observation.completion_tokens,
@@ -1974,6 +2032,10 @@ fn average_workload(
             }
         });
     WorkloadAvg {
+        solospec: runs
+            .iter()
+            .filter_map(|s| s.solospec)
+            .reduce(SoloSpecStats::combine),
         label,
         is_prefill_only,
         prompt_tokens: shared_count(runs.iter().map(|r| r.prompt_tokens)),
@@ -2015,6 +2077,8 @@ fn view_from_http_suite(
     let took_ms = prefill.took_ms + code.took_ms + prose.took_ms;
     let tok_tag = format!("{} tok", opts.tokens);
     provenance.spec |= spec;
+    provenance.solospec_loaded |= snapshot.is_some_and(|s| s.solospec_loaded);
+    provenance.record_solospec(prefill_runs.iter().chain(&code_runs).chain(&prose_runs));
     let mut json = json!({
         "model": model,
         "endpoint": endpoint,
@@ -2084,15 +2148,11 @@ fn view_from_http_suite(
     }
 }
 
-fn view_from_http(
-    opts: &HttpBench,
-    endpoint: &str,
-    model: &str,
-    samples: Vec<IterStat>,
-    snapshot: Option<&MonitorSnapshot>,
-    iters: usize,
-    mut provenance: Provenance,
-) -> BenchView {
+pub(crate) fn single_json(
+    samples: &[IterStat],
+    warmup: usize,
+    provenance: &mut Provenance,
+) -> Value {
     let n = samples.len().max(1) as f64;
     let mean = |field: fn(&IterStat) -> f64| samples.iter().map(field).sum::<f64>() / n;
     let prompt_tokens = samples
@@ -2123,12 +2183,10 @@ fn view_from_http(
     let mean_watts = mean_opt(&watts);
     let mean_tok_per_j = mean_opt(&tok_per_j);
     provenance.spec |= spec;
+    provenance.record_solospec(samples.iter());
     let mut json = json!({
-        "model": model,
-        "endpoint": endpoint,
-        "spec": spec,
-        "warmup": opts.warmup,
-        "iters": iters,
+        "warmup": warmup,
+        "iters": samples.len(),
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
         "completion_tokens": completion_tokens,
@@ -2147,7 +2205,22 @@ fn view_from_http(
         "samples": samples.iter().map(iter_json).collect::<Vec<_>>(),
     });
     merge_json(&mut json, provenance.as_json());
-    let integrated = joules.len() + watts.len() + tok_per_j.len() > 0;
+    json
+}
+
+fn view_from_http(
+    opts: &HttpBench,
+    endpoint: &str,
+    model: &str,
+    samples: Vec<IterStat>,
+    snapshot: Option<&MonitorSnapshot>,
+    iters: usize,
+    mut provenance: Provenance,
+) -> BenchView {
+    provenance.solospec_loaded |= snapshot.is_some_and(|s| s.solospec_loaded);
+    let mut json = single_json(&samples, opts.warmup, &mut provenance);
+    json["endpoint"] = json!(endpoint);
+    let integrated = runs_have_integrated(&samples);
     let has_snapshot = snapshot.and_then(|shot| shot.gpu_power_mw).is_some();
     merge_json(&mut json, energy_provenance(integrated, has_snapshot));
     BenchView {
@@ -2299,6 +2372,13 @@ fn clean(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_skips_qwen_prompt_overflow_but_surfaces_other_errors() {
+        assert!(is_context_length_error("HTTP 400: prompt length 8192 outside 1..=4096"));
+        assert!(!is_context_length_error("invalid prompt length field"));
+        assert!(!is_context_length_error("token ID outside 1..=4096"));
+    }
     use crate::theme::ThemeName;
 
     fn sample(decode: f64, mean_k: f64, accept: f64, cached: usize) -> IterStat {
@@ -2312,6 +2392,7 @@ mod tests {
             prefill_tok_s: if cached >= 42 { 0.0 } else { 426.666 },
             accept_rate_pct: accept,
             mean_k,
+            solospec: None,
             decode_gpu_joules: None,
             decode_gpu_watts: None,
             gpu_tok_per_j: None,
@@ -2350,6 +2431,63 @@ mod tests {
     }
 
     #[test]
+    fn solospec_bench_totals_measured_samples_without_linear_drafter_label() {
+        let opts = HttpBench {
+            url: "http://localhost".into(),
+            api_key: None,
+            model: None,
+            prompt: Some("hi".into()),
+            ctx_sizes: vec![],
+            max_ctx: None,
+            tokens: 64,
+            warmup: 1,
+            iters: 2,
+            reasoning_effort: "off".into(),
+            json: false,
+            json_out: None,
+        };
+        let mut obs = Observation::default();
+        apply_usage(&json!({"completion_tokens":64,"solospec":{
+            "proposed":217,"accepted":55,"trees":7,"sampled":false
+        }}), &mut obs);
+        let provenance = Provenance::new("Qwen3.8".into(), "NVFP4".into(), false, None);
+        let report = view_from_http(
+            &opts,
+            &opts.url,
+            "Qwen3.8",
+            vec![iter_from_observation(&obs); 2],
+            None,
+            2,
+            provenance.clone(),
+        );
+        let text = plain(&report, 80);
+        assert!(text.contains("SoloSpec") && text.contains("110/434 nodes · 14 trees"), "{text}");
+        assert!(!text.contains("DFlash2"));
+        assert_eq!(report.json["spec"], true);
+        assert_eq!(report.json["solospec"]["trees"], 14);
+        assert_eq!(report.json["samples"][0]["solospec"]["accepted"], 55);
+
+        let snapshot: MonitorSnapshot = serde_json::from_value(json!({
+            "instance_id":"mock", "sample_ms":1, "model":"Qwen3.8", "output_tokens_total":0,
+            "active_requests":0, "queued_requests":0, "recent_requests":[], "solospec_loaded":true
+        })).unwrap();
+        let missing = view_from_http(
+            &opts,
+            &opts.url,
+            "Qwen3.8",
+            vec![iter_from_observation(&Observation::default())],
+            Some(&snapshot),
+            1,
+            provenance,
+        );
+        let header = plain(&missing, 92);
+        assert!(header.contains("SoloSpec loaded"), "{header}");
+        assert!(!header.contains("no proposals"));
+        assert_eq!(missing.json["drafter"], "solospec");
+        assert!(missing.json["solospec"].is_null());
+    }
+
+    #[test]
     fn iteration_table_matches_the_monitor_columns() {
         let text = plain(&view(vec![sample(146.0, 0.0, 0.0, 0)], None, true), 100);
         assert!(text.contains("Context start → end"), "{text}");
@@ -2383,6 +2521,7 @@ mod tests {
             json_out: None,
         };
         let prefill = vec![IterStat {
+            solospec: None,
             prompt_tokens: 2088,
             cached_tokens: 0,
             output_tokens: 1,
@@ -2398,6 +2537,7 @@ mod tests {
             gpu_energy_method: None,
         }];
         let code = vec![IterStat {
+            solospec: None,
             prompt_tokens: 58,
             cached_tokens: 0,
             output_tokens: 256,
@@ -2413,6 +2553,7 @@ mod tests {
             gpu_energy_method: None,
         }];
         let prose = vec![IterStat {
+            solospec: None,
             prompt_tokens: 54,
             cached_tokens: 0,
             output_tokens: 256,
@@ -2540,6 +2681,7 @@ mod tests {
     #[test]
     fn iter_json_uses_server_usage_not_text_estimates() {
         let stat = IterStat {
+            solospec: None,
             prompt_tokens: 86,
             cached_tokens: 0,
             output_tokens: 256,
@@ -2669,6 +2811,7 @@ mod tests {
     #[test]
     fn server_usage_wins_and_cached_prefixes_are_not_divided_by_ttft() {
         let server = iter_from_observation(&Observation {
+            solospec: None,
             prompt_tokens: 42,
             cached_tokens: 10,
             completion_tokens: 128,
@@ -2689,6 +2832,7 @@ mod tests {
         assert!((server.prefill_tok_s - (32.0 / 0.075)).abs() < 1e-6);
 
         let fallback = iter_from_observation(&Observation {
+            solospec: None,
             prompt_tokens: 8,
             cached_tokens: 0,
             completion_tokens: 5,
@@ -2749,6 +2893,7 @@ mod tests {
             json_out: None,
         };
         let energy = |joules, watts, eff| IterStat {
+            solospec: None,
             prompt_tokens: 58,
             cached_tokens: 0,
             output_tokens: 256,
@@ -2764,6 +2909,7 @@ mod tests {
             gpu_energy_method: Some("nvml_integrated".into()),
         };
         let prefill = vec![IterStat {
+            solospec: None,
             prompt_tokens: 2088,
             cached_tokens: 0,
             output_tokens: 1,
@@ -2875,6 +3021,7 @@ mod tests {
             json_out: None,
         };
         let run = IterStat {
+            solospec: None,
             prompt_tokens: 58,
             cached_tokens: 0,
             output_tokens: 256,

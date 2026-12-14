@@ -314,6 +314,12 @@ impl Chunk<'_> {
 }
 
 impl Qwen35Engine {
+    /// `None` when no SoloSpec weights are loaded. Each verification proposes
+    /// every node except the root, including siblings off the accepted path.
+    pub fn solospec_trees(&self) -> Option<usize> {
+        self.solo.as_ref().map(|s| s.proposed / (BLOCK - 1))
+    }
+
     pub fn solospec_counts(&self) -> (usize, usize) {
         self.solo
             .as_ref()

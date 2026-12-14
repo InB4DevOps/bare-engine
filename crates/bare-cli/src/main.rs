@@ -65,6 +65,7 @@ USAGE
 
 Model and speed
     --spec  --drafter <dflash2|dspark|solospec[:dir]|path>  --draft-steps <auto|1..=7>
+    Qwen3.8 SoloSpec: use temperature 0 for greedy drafts. Press m to see counts.
     -mtp <1..=3>  (qwen3_5; --mtp defaults to 1)
     --fp8-dense  --shortlist-len <N>  --no-shortlist  --exact-prefill
     --max-seq-len <N|512K|1M>  --batch-lanes <1..=16>  --prefix-slots <auto|N>
@@ -1416,6 +1417,8 @@ accepted), decoding --tokens (default 256) at each size with 3 median iters
 unless --iters is given. Sizes that exceed the context limit are SKIPPED.
 Bare --json prints a BARE_BENCH_JSON line; --json <file> or --json-out <file>
 writes a pretty-printed report to a file for charting.
+SoloSpec reports accepted/proposed nodes (including siblings) and trees
+across measured iterations only. For HTTP, select --drafter solospec at serve time.
 
 BENCHMARK & ENERGY METHODOLOGY
     Every tok/s row reports the exact context window measured, `ctx start → end`,
@@ -1713,9 +1716,16 @@ fn bench_output(args: &[String]) -> Result<String, String> {
                 text: &prompt,
                 effort: chat.then_some(reasoning_effort),
             },
-            tokens,
             &accelerator,
-        ).map(|()| String::new());
+            qwen35_cli::BenchOptions {
+                tokens,
+                warmup,
+                iters: iters.max(1),
+                presentation,
+                json_out: json_out.as_deref(),
+                model: &model_spec,
+            },
+        );
     }
     if is_qwen4_dir(&dir) {
         if verify_baseline {
@@ -1887,6 +1897,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             generated += gen.token_ids.len();
             hashes.push(fnv1a_tokens(&gen.token_ids));
             samples.push(bench_cli::IterStat {
+                solospec: None,
                 prompt_tokens: prompt_ids.len(),
                 cached_tokens: 0,
                 output_tokens: gen.token_ids.len(),
@@ -1928,6 +1939,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             generated += gen.token_ids.len();
             hashes.push(fnv1a_tokens(&gen.token_ids));
             samples.push(bench_cli::IterStat {
+                solospec: None,
                 prompt_tokens: prompt_ids.len(),
                 cached_tokens: 0,
                 output_tokens: gen.token_ids.len(),
@@ -2755,6 +2767,7 @@ impl InferenceBackend for BareBackend {
                         .then(|| generated.drafted as f64 / generated.steps as f64),
                     prefix_cache_hit: Some(reuse > 0),
                     reasoning_tokens: None,
+                    solospec: None,
                 })
             } else {
                 (|| {
@@ -2923,6 +2936,7 @@ impl InferenceBackend for BareBackend {
             mean_k,
             prefix_cache_hit: Some(reuse > 0),
             reasoning_tokens: None,
+            solospec: None,
         })
     }
 }
@@ -3611,6 +3625,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         if prefix_slots.is_some_and(|n| n > 0) {
             return Err("qwen3_5 cannot reuse a prefix; use --prefix-slots 0 or auto".into());
         }
+        ui.qwen35(&accelerator);
         return qwen35_cli::serve(
             &dir,
             engine_options.max_seq_len,

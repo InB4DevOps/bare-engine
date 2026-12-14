@@ -403,8 +403,31 @@ pub enum StreamEvent {
     },
 }
 
+/// LiteTree counts include sibling alternatives, not just a linear draft.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SoloSpecStats {
+    pub proposed: usize,
+    pub accepted: usize,
+    pub trees: usize,
+    /// Sampling bypassed the loaded drafter. A short greedy turn can also have zero trees.
+    pub sampled: bool,
+}
+
+impl SoloSpecStats {
+    /// Sum choices or measured iterations using the same sampling settings.
+    pub fn combine(self, other: Self) -> Self {
+        Self {
+            proposed: self.proposed.saturating_add(other.proposed),
+            accepted: self.accepted.saturating_add(other.accepted),
+            trees: self.trees.saturating_add(other.trees),
+            sampled: self.sampled && other.sampled,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GenerateStats {
+    pub solospec: Option<SoloSpecStats>,
     pub prompt_tokens: usize,
     pub cached_tokens: usize,
     pub ssd_spilled: bool,
@@ -624,6 +647,9 @@ pub(crate) fn add_generation_metrics(
     stats: &GenerateStats,
     energy: Option<&scheduler::DecodeGpuEnergy>,
 ) {
+    if let Some(counts) = stats.solospec {
+        usage["solospec"] = json!(counts);
+    }
     for (name, value) in [
         ("ttft_ms", stats.ttft_ms),
         ("decode_tok_s", stats.decode_tok_s),
@@ -656,6 +682,11 @@ pub trait InferenceBackend {
     /// Opt in to strict text request options, template thinking control, and
     /// completion SSE finish/usage frames. Existing backends retain their wire format.
     fn strict_text_api() -> bool where Self: Sized { false }
+
+    fn solospec_loaded(&self) -> bool { false }
+
+    /// Configured serving capacity, which can be smaller than the model limit.
+    fn max_seq_len(&self) -> Option<usize> { None }
 
     fn request_validator(&self) -> RequestValidator {
         text_prompt_validator()
@@ -1720,6 +1751,7 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     let validate_count = backend.count_tokens_validator().unwrap_or_else(|| validate.clone());
     let (queue, rx) = RequestQueue::new(config.max_queue.max(1));
     let metrics = Arc::new(ServerMetrics::new());
+    metrics.monitor.set_engine(backend.solospec_loaded(), backend.max_seq_len());
     if let Some(meter) = power::take_energy_meter_override() {
         metrics.set_energy_meter(meter);
     }
@@ -2439,6 +2471,7 @@ fn handle_generation(
         // Summed over choices; reported only when every choice counted exactly.
         let mut reasoning = Some(0usize);
         let mut single_stats: Option<GenerateStats> = None;
+        let mut solospec: Option<SoloSpecStats> = None;
         let mut single_energy: Option<scheduler::DecodeGpuEnergy> = None;
         while finished < choices {
             match scheduler::receive(stream, rx) {
@@ -2473,6 +2506,8 @@ fn handle_generation(
                     if choices == 1 {
                         single_energy = energy;
                         single_stats = Some(stats);
+                    } else if let Some(counts) = stats.solospec {
+                        solospec = Some(solospec.map_or(counts, |prev| prev.combine(counts)));
                     }
                     finished += 1;
                 }
@@ -2514,6 +2549,8 @@ fn handle_generation(
         }
         if let Some(s) = single_stats.as_ref() {
             add_generation_metrics(&mut usage, s, single_energy.as_ref());
+        } else if let Some(counts) = solospec {
+            usage["solospec"] = json!(counts);
         }
         let body = json!({"id":id,"object":if is_chat { "chat.completion" } else { "text_completion" },
             "model":model.get(),"choices":output,"usage":usage});
@@ -2835,6 +2872,29 @@ mod tests {
                 assert_eq!(last["usage"]["completion_tokens"], 1);
             }
         }
+    }
+
+    #[test]
+    fn solospec_usage_and_telemetry_sum_choices_and_keep_legacy_usage_clean() {
+        let solo = SoloSpecStats { proposed: 217, accepted: 55, trees: 7, sampled: false };
+        let stats = GenerateStats { solospec: Some(solo), ..Default::default() };
+        let mut usage = json!({});
+        add_generation_metrics(&mut usage, &GenerateStats::default(), None);
+        assert!(usage.get("solospec").is_none());
+        add_generation_metrics(&mut usage, &stats, None);
+        assert_eq!(usage["solospec"], json!(solo));
+        assert!(usage.get("accept_rate_pct").is_none());
+        let metrics = ServerMetrics::new();
+        let request = metrics.monitor.request(2, Arc::default());
+        request.activate();
+        for i in [1, 0] {
+            request.finish(i, &Ok(stats.clone()));
+            metrics.record(&Ok(stats.clone()));
+        }
+        let snapshot = json!(metrics.monitor.snapshot("test"));
+        assert_eq!(snapshot["recent_requests"][0]["solospec"],
+            json!({"accepted":110, "proposed":434, "trees":14, "sampled":false}));
+        assert!(metrics.render().contains("bare_solospec_accepted_nodes_total 110\n"));
     }
 
     #[test]

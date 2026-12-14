@@ -77,6 +77,10 @@ impl Qwen35ChatTemplate {
                 _ => return Err("qwen3_5 message content must be text or text parts".into()),
             }
         }
+        Self::validate_effort(effort)
+    }
+
+    pub fn validate_effort(effort: f32) -> Result<&'static str, String> {
         match effort {
             0.0 | 0.9 | 0.99 => Ok("xhigh"),
             0.7 => Ok("medium"),

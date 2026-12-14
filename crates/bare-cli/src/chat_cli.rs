@@ -62,6 +62,7 @@ Enter /help in chat for interactive commands. End a line with \\ to continue it.
 
 struct Settings {
     system: Option<String>,
+    qwen35: bool,
     effort: f32,
     temperature: f32,
     top_p: f32,
@@ -76,6 +77,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             system: None,
+            qwen35: false,
             effort: 0.0,
             temperature: 0.0,
             top_p: 1.0,
@@ -185,7 +187,7 @@ fn max_tokens(text: &str) -> Result<usize, String> {
 }
 
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
-    let options = Options::parse(args)?;
+    let mut options = Options::parse(args)?;
     if options.help {
         println!("{HELP}");
         return Ok(());
@@ -218,6 +220,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         let (backend, max_seq_len): (Box<dyn InferenceBackend>, _) = match kind {
             ModelKind::Qwen35 => {
                 options.qwen35_flags.check()?;
+                bare_model::tokenizer::Qwen35ChatTemplate::validate_effort(options.settings.effort)?;
+                options.settings.qwen35 = true;
                 let accelerator = crate::qwen_accelerator(
                     &engine.drafter_choice, engine.use_spec, options.mtp,
                 )?;
@@ -942,7 +946,12 @@ fn command(
         "/effort" => match if arg.is_empty() {
             Ok(settings.effort)
         } else {
-            parse_reasoning_effort_str(arg)
+            parse_reasoning_effort_str(arg).and_then(|effort| {
+                if settings.qwen35 {
+                    bare_model::tokenizer::Qwen35ChatTemplate::validate_effort(effort)?;
+                }
+                Ok(effort)
+            })
         } {
             Ok(effort) => {
                 settings.effort = effort;
@@ -2100,7 +2109,11 @@ fn render_turn_stats(
                 },
                 MUTED,
             ),
-    )
+    )?;
+    if let Some(counts) = stats.solospec {
+        display.put(out, Row::new().gap(GUTTER).text(qwen35_cli::solospec_label(counts), MUTED))?;
+    }
+    Ok(())
 }
 
 struct TurnOutput {
@@ -2573,11 +2586,21 @@ impl HttpClient {
         settings: &Settings,
         event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
+        // Avoid widening 0.99f32 past the server's 0.99 upper bound.
+        let effort = match settings.effort {
+            0.0 => json!("none"),
+            0.1 => json!("minimal"),
+            0.2 => json!("low"),
+            0.7 => json!("medium"),
+            0.9 => json!("high"),
+            0.99 => json!("xhigh"),
+            other => json!(other),
+        };
         let request = json!({
             "model":self.model, "messages":history, "stream":true,
             "stream_options":{"include_usage":true},
             "temperature":settings.temperature, "top_p":settings.top_p,
-            "reasoning_effort":settings.effort, "max_tokens":settings.max_tokens,
+            "reasoning_effort":effort, "max_tokens":settings.max_tokens,
         });
         let body = self
             .connection
@@ -2776,6 +2799,9 @@ fn apply_sse_payload(
         stats.finish_reason = reason.to_owned();
     }
     let usage = &payload["usage"];
+    if let Some(counts) = usage.get("solospec") {
+        stats.solospec = serde_json::from_value(counts.clone()).ok();
+    }
     if let Some(count) = usage["prompt_tokens"].as_u64() {
         stats.prompt_tokens = count as usize;
     }
@@ -3039,7 +3065,7 @@ mod tests {
         let client =
             HttpClient::connect(&format!("{url}/v1/"), Some("fixture-secret".into()), None)
                 .unwrap();
-        let mut input = &b"/effort high\n/temp 0.5\n/temp NaN\n/max-tokens 23\nfirst line \\\n  second line\n/think\nfollow up\nfail this turn\nrecover\n/clear\n/stats\nfresh\n/system clear\nsystem gone\n/exit\nignored\n"[..];
+        let mut input = &b"/effort xhigh\n/temp 0.5\n/temp NaN\n/max-tokens 23\nfirst line \\\n  second line\n/think\nfollow up\nfail this turn\nrecover\n/clear\n/stats\nfresh\n/system clear\nsystem gone\n/exit\nignored\n"[..];
         let mut output = Vec::new();
         repl(
             Transport::Http(client),
@@ -3056,7 +3082,7 @@ mod tests {
         let turns: Vec<_> = requests.into_iter().collect();
         assert_eq!(turns.len(), 6);
         assert_eq!(turns[0].prompt, "first line \n  second line");
-        assert_eq!(turns[0].reasoning_effort, 0.9);
+        assert_eq!(turns[0].reasoning_effort, 0.99);
         assert_eq!(turns[0].max_tokens, 23);
         assert_eq!(turns[0].temperature, 0.5);
         assert_eq!(
@@ -3459,6 +3485,23 @@ mod tests {
         }
         turn.finish(&mut out, start).unwrap();
         (String::from_utf8(out).unwrap(), turn, stats)
+    }
+
+    #[test]
+    fn solospec_sse_distinguishes_sampling_from_short_greedy_turns() {
+        for (sampled, proposed, label) in [
+            (false, 217, "55/217 nodes · 7 trees"),
+            (false, 0, "no proposals"),
+            (true, 0, "target only"),
+        ] {
+            let (_, turn, stats) = render_sse_turn(&[json!({"choices":[],"usage":{
+                "completion_tokens":64, "solospec":{"sampled":sampled, "proposed":proposed,
+                "accepted":if proposed == 0 {0} else {55}, "trees":proposed / 31}
+            }})]);
+            let line = stats_line(&turn, &stats);
+            assert!(line.contains("SoloSpec") && line.contains(label), "{line}");
+            assert!(!line.contains("% accept"));
+        }
     }
 
     #[test]

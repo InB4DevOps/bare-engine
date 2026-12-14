@@ -161,6 +161,8 @@ impl Qwen35Engine {
             None
         };
         plan.guarded_budget(guard)?;
+        crate::startup::report(crate::startup::Event::Context(max_seq_len));
+        crate::startup::step(crate::startup::Step::Weights);
         ctx.set_current().map_err(cuda)?;
         let alloc = |n: u64| DeviceBuffer::alloc(n as usize).map_err(cuda);
         let arena = alloc(plan.weight_arena_bytes)?;
@@ -194,15 +196,20 @@ impl Qwen35Engine {
             capacity: max_seq_len,
             valid: false,
             draft: draft
-                .map(|binding| Draft::load(binding, &plan, max_seq_len, chunk, depth))
+                .map(|binding| {
+                    crate::startup::step(crate::startup::Step::Mtp(depth));
+                    Draft::load(binding, &plan, max_seq_len, chunk, depth)
+                })
                 .transpose()?,
             draft_active: depth != 0,
             ctx,
         };
         if let Some(Drafter::Flash(dir)) = drafter {
+            crate::startup::step(crate::startup::Step::Dflash);
             engine.flash = Some(Flash::load(&engine, dir, guard, chunk)?);
         }
         if let Some(pair) = pair {
+            crate::startup::step(crate::startup::Step::SoloSpec);
             engine.solo = Some(pair.load(&engine)?);
         }
         engine.reset_caches()?;
