@@ -2,7 +2,7 @@
 //!
 //! A conversation evicted from the last GPU slot is written to disk; a later prompt that
 //! strictly extends it (same rule as the GPU slots) restores it instead of re-prefilling.
-//! Transfers go through one `RegisteredStagingBuffer`: on GB10 its host pages and its
+//! Synchronous transfers go through one `RegisteredStagingBuffer`: on GB10 its host pages and its
 //! device pointer alias the same unified LPDDR5X, so a spill is device copies into the
 //! staging pointer followed by a file write of the very same bytes, and a restore is a
 //! file read followed by device copies straight out of the staging pointer (no separate
@@ -35,6 +35,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime};
 
 use bare_cuda::ffi::memory::{RegisteredStagingBuffer, STAGING_ALIGN};
@@ -147,6 +148,10 @@ pub struct SsdStats {
     pub direct_io: bool,
 }
 
+// One slot includes the active write. No queue of waiting snapshots.
+const MAX_SPILL_BYTES: usize = 2 << 30;
+type SpillResult = Result<(Entry, bool, std::time::Duration), String>;
+
 /// LRU-capped directory of spilled conversation states for one fingerprint.
 pub struct SsdPrefixTier {
     cfg: SsdCacheConfig,
@@ -154,6 +159,9 @@ pub struct SsdPrefixTier {
     entries: Vec<Entry>,
     clock: u64,
     staging: Option<RegisteredStagingBuffer>,
+    writer: Option<JoinHandle<SpillResult>>,
+    #[cfg(test)]
+    before_publish: Option<std::sync::mpsc::SyncSender<()>>,
     stats: SsdStats,
     active_adapter_fp: AdapterFingerprint,
     active_adapter_tag: Option<String>,
@@ -204,11 +212,18 @@ impl SsdPrefixTier {
             entries,
             clock,
             staging: None,
+            writer: None,
+            #[cfg(test)]
+            before_publish: None,
             stats: SsdStats { rejected, ..Default::default() },
             active_adapter_fp: BASE_ADAPTER_FP,
             active_adapter_tag: None,
         };
-        tier.enforce_budget(None);
+        let mut paths = Vec::new();
+        tier.evict_over_budget(0, &mut paths);
+        for path in paths {
+            let _ = fs::remove_file(path);
+        }
         Ok(tier)
     }
 
@@ -318,15 +333,76 @@ impl SsdPrefixTier {
         (tokens > 0 && file_bytes as u64 <= self.cfg.max_bytes).then_some((header, file_bytes))
     }
 
-    /// Additional registered memory for an eligible spill.
-    pub(crate) fn spill_staging_growth(
-        &self,
-        tokens: usize,
+    /// Total owned host storage, including alignment slack and the token copy.
+    pub(crate) fn spill_memory(&self, tokens: usize, payload: usize, adapter: AdapterFingerprint) -> Option<usize> {
+        if self.writer.is_some() || payload > MAX_SPILL_BYTES || tokens > MAX_SPILL_BYTES / 4 {
+            return None;
+        }
+        let (_, bytes) = self.spill_file_size(tokens, payload, adapter)?;
+        let total = bytes + STAGING_ALIGN - 1 + tokens * size_of::<u32>();
+        (total <= MAX_SPILL_BYTES).then_some(total)
+    }
+
+    /// Capture directly into owned host pages. Only the capture callback can touch
+    /// device state. The worker owns immutable history and never locks the engine.
+    pub(crate) fn enqueue_spill(
+        &mut self,
+        tokens: &[u32],
         payload: usize,
         adapter: AdapterFingerprint,
-    ) -> Option<usize> {
-        let (_, file_bytes) = self.spill_file_size(tokens, payload, adapter)?;
-        Some(self.staging_growth(file_bytes))
+        capture: impl FnOnce(&mut [u8]) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        self.poll_spill();
+        if self.spill_memory(tokens.len(), payload, adapter).is_none() {
+            return Ok(false);
+        }
+        let start = Instant::now();
+        let header = header_block_bytes(tokens.len(), &adapter);
+        let len = header + align_up(payload, STAGING_ALIGN);
+        let mut storage = Vec::<u8>::new();
+        if storage.try_reserve_exact(len + STAGING_ALIGN - 1).is_err() {
+            return Ok(false);
+        }
+        let offset = storage.as_ptr().align_offset(STAGING_ALIGN);
+        storage.resize(offset + len, 0);
+        capture(&mut storage[offset + header..offset + header + payload])?;
+
+        let mut entry = self.new_entry(tokens.to_vec(), adapter, header, payload);
+        let evicted = self.make_room(&entry);
+        let fp = self.fp;
+        #[cfg(test)]
+        let pause = self.before_publish.take();
+        self.writer = Some(std::thread::Builder::new().name("bssd".into()).spawn(move || {
+            for path in evicted {
+                let _ = fs::remove_file(path);
+            }
+            let bytes = &mut storage[offset..];
+            entry.payload_sum = checksum(&bytes[header..header + payload]);
+            entry.encode_header(bytes, fp);
+            #[cfg(test)]
+            if let Some(sender) = pause {
+                let _ = sender.send(());
+            }
+            let direct = publish(&entry.path, bytes)?;
+            Ok((entry, direct, start.elapsed()))
+        }).map_err(|e| e.to_string())?);
+        Ok(true)
+    }
+
+    pub(crate) fn poll_spill(&mut self) {
+        if self.writer.as_ref().is_some_and(JoinHandle::is_finished) {
+            if let Err(error) = self.finish_spill() {
+                eprintln!("SSD spill failed: {error}");
+            }
+        }
+    }
+
+    pub(crate) fn finish_spill(&mut self) -> Result<(), String> {
+        if let Some(writer) = self.writer.take() {
+            let (entry, direct, elapsed) = writer.join().map_err(|_| "SSD writer panicked")??;
+            self.record_spill(entry, direct, elapsed);
+        }
+        Ok(())
     }
 
     /// Reused tokens and additional registered memory for the best disk hit.
@@ -355,51 +431,66 @@ impl SsdPrefixTier {
         else {
             return Ok(false);
         };
-        let file_bytes = file_bytes as u64;
-        let fp = self.fp;
-        let buf = self.staging(file_bytes as usize)?;
-        let dev = buf.device_ptr();
-        src.ssd_gather(dev + header as u64)?;
-        let bytes = buf.as_mut_slice();
-        bytes[header + payload..file_bytes as usize].fill(0);
-        let payload_sum = checksum(&bytes[header..header + payload]);
-        write_header(&mut bytes[..header], fp, &adapter, pos, &tokens, payload as u64, payload_sum);
-
-        // Same history already stored under the same adapter: replace it.
-        if let Some(i) = self.entries.iter().position(|e| e.adapter_fp == adapter && e.tokens == tokens) {
-            let old = self.entries.swap_remove(i);
-            let _ = fs::remove_file(&old.path);
+        self.poll_spill();
+        if self.writer.is_some() {
+            return Ok(false);
         }
-        // Make room first so the cap holds while the new file is written.
-        self.enforce_budget(Some(file_bytes));
+        let mut entry = self.new_entry(tokens, adapter, header, payload);
+        let fp = self.fp;
+        let buf = self.staging(file_bytes)?;
+        src.ssd_gather(buf.device_ptr() + header as u64)?;
+        let bytes = buf.as_mut_slice();
+        bytes[header + payload..file_bytes].fill(0);
+        entry.payload_sum = checksum(&bytes[header..header + payload]);
+        entry.encode_header(bytes, fp);
+        for path in self.make_room(&entry) {
+            let _ = fs::remove_file(path);
+        }
+        let data = &self.staging.as_ref().unwrap().as_slice()[..file_bytes];
+        let direct = publish(&entry.path, data)?;
+        self.record_spill(entry, direct, t0.elapsed());
+        Ok(true)
+    }
+
+    fn new_entry(&self, tokens: Vec<u32>, adapter: AdapterFingerprint, header: usize, payload: usize) -> Entry {
+        let pos = tokens.len();
         let name = format!(
             "{:016x}-{:08x}-{}.{FILE_EXT}",
             checksum_u32s(&tokens) ^ adapter_mix(&adapter),
             pos,
             unique_suffix()
         );
-        let path = self.cfg.dir.join(&name);
-        let tmp = self.cfg.dir.join(format!("{name}.tmp"));
-        let data = &self.staging.as_ref().unwrap().as_slice()[..file_bytes as usize];
-        let direct = write_file(&tmp, data)?;
-        fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-        self.clock += 1;
-        self.entries.push(Entry {
-            path,
-            file_bytes,
+        Entry {
+            path: self.cfg.dir.join(name),
+            file_bytes: (header + align_up(payload, STAGING_ALIGN)) as u64,
             header_bytes: header,
             payload_bytes: payload as u64,
-            payload_sum,
+            payload_sum: 0,
             pos,
             tokens,
-            last_used: self.clock,
+            last_used: 0,
             adapter_fp: adapter,
-        });
+        }
+    }
+
+    // Remove victims from the index immediately. Unlink on the writing thread.
+    fn make_room(&mut self, incoming: &Entry) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Some(i) = self.entries.iter().position(|e| e.adapter_fp == incoming.adapter_fp && e.tokens == incoming.tokens) {
+            paths.push(self.entries.swap_remove(i).path);
+        }
+        self.evict_over_budget(incoming.file_bytes, &mut paths);
+        paths
+    }
+
+    fn record_spill(&mut self, mut entry: Entry, direct: bool, elapsed: std::time::Duration) {
+        self.clock += 1;
+        entry.last_used = self.clock;
         self.stats.spills += 1;
-        self.stats.bytes_written += file_bytes;
+        self.stats.bytes_written += entry.file_bytes;
         self.stats.direct_io = direct;
-        self.stats.last_spill_ms = t0.elapsed().as_secs_f64() * 1e3;
-        Ok(true)
+        self.stats.last_spill_ms = elapsed.as_secs_f64() * 1e3;
+        self.entries.push(entry);
     }
 
     /// Restores the active adapter's best entry for `prompt` into `dst`'s live state. Returns the reusable
@@ -443,14 +534,40 @@ impl SsdPrefixTier {
     }
 
     /// Evicts least recently used entries until `incoming` more bytes fit the cap.
-    fn enforce_budget(&mut self, incoming: Option<u64>) {
-        let need = incoming.unwrap_or(0);
+    fn evict_over_budget(&mut self, need: u64, paths: &mut Vec<PathBuf>) {
         while !self.entries.is_empty() && self.used_bytes() + need > self.cfg.max_bytes {
             let lru = (0..self.entries.len()).min_by_key(|&i| self.entries[i].last_used).unwrap();
-            self.drop_entry(lru);
+            paths.push(self.entries.swap_remove(lru).path);
             self.stats.evictions += 1;
         }
     }
+}
+
+impl Drop for SsdPrefixTier {
+    fn drop(&mut self) {
+        if let Err(error) = self.finish_spill() {
+            eprintln!("SSD spill failed: {error}");
+        }
+    }
+}
+
+impl Entry {
+    fn encode_header(&self, bytes: &mut [u8], fp: SsdFingerprint) {
+        write_header(&mut bytes[..self.header_bytes], fp, &self.adapter_fp, self.pos,
+                     &self.tokens, self.payload_bytes, self.payload_sum);
+    }
+}
+
+fn publish(path: &Path, bytes: &[u8]) -> Result<bool, String> {
+    let tmp = path.with_extension("bssd.tmp");
+    let result = write_file(&tmp, bytes).and_then(|direct| {
+        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        Ok(direct)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 fn align_up(x: usize, a: usize) -> usize {
@@ -886,8 +1003,68 @@ mod tests {
         let dir = tmpdir("spill-preflight");
         let src = FakeSource::new(vec![1], 4096);
         let tier = SsdPrefixTier::open(SsdCacheConfig::new(&dir, 8192), src.fp).unwrap();
-        assert_eq!(tier.spill_staging_growth(1, 4096, BASE_ADAPTER_FP), Some(8192));
-        assert_eq!(tier.spill_staging_growth(1, 4097, BASE_ADAPTER_FP), None);
+        assert_eq!(tier.spill_memory(1, 4096, BASE_ADAPTER_FP), Some(8192 + STAGING_ALIGN - 1 + 4));
+        assert_eq!(tier.spill_memory(1, 4097, BASE_ADAPTER_FP), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn in_flight_lookup_misses_and_shutdown_publishes_exact_bytes() {
+        let dir = tmpdir("in-flight");
+        let src = FakeSource::new(vec![10, 11, 12], 1517);
+        let cfg = SsdCacheConfig::new(&dir, u64::MAX);
+        let mut tier = SsdPrefixTier::open(cfg.clone(), src.fp).unwrap();
+        let (pause, resume) = std::sync::mpsc::sync_channel(0);
+        tier.before_publish = Some(pause);
+        assert!(!tier.enqueue_spill(&src.tokens, MAX_SPILL_BYTES, BASE_ADAPTER_FP, |_| panic!("over cap")).unwrap());
+        assert!(tier.enqueue_spill(&src.tokens, src.state.len(), BASE_ADAPTER_FP, |bytes| {
+            bytes.copy_from_slice(&src.state);
+            Ok(())
+        }).unwrap());
+        let prompt = [10, 11, 12, 13];
+        let mut dst = FakeSource::new(vec![99], src.row);
+        let original = dst.state.clone();
+        tier.poll_spill();
+        assert_eq!(tier.restore(&mut dst, &prompt, false).unwrap(), 0);
+        assert_eq!(dst.state, original);
+        assert!(!tier.enqueue_spill(&[1], 128, BASE_ADAPTER_FP, |_| panic!("busy")).unwrap());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        resume.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        drop(tier);
+
+        let reopened = SsdPrefixTier::open(cfg, src.fp).unwrap();
+        assert_eq!(reopened.best_reuse(&prompt, false), src.pos);
+        let entry = &reopened.entries[0];
+        let bytes = fs::read(&entry.path).unwrap();
+        assert_eq!(&bytes[entry.header_bytes..entry.header_bytes + src.state.len()], &src.state);
+        assert_eq!(entry.payload_sum, checksum(&src.state));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_publish_removes_temp_file_and_releases_slot() {
+        let dir = tmpdir("publish-error");
+        let src = FakeSource::new(vec![1], 8);
+        let mut tier = SsdPrefixTier::open(SsdCacheConfig::new(&dir, 8192), src.fp).unwrap();
+        let blocked = dir.join("existing.bssd");
+        fs::create_dir(&blocked).unwrap();
+        assert!(publish(&blocked, &[0; 4096]).is_err());
+        assert!(!blocked.with_extension("bssd.tmp").exists());
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(tier.enqueue_spill(&[1], 8, BASE_ADAPTER_FP, |_| Ok(())).unwrap());
+        assert!(tier.finish_spill().is_err());
+        assert!(tier.is_empty());
+        fs::create_dir(&dir).unwrap();
+        assert!(tier.enqueue_spill(&[1], 8, BASE_ADAPTER_FP, |_| Ok(())).unwrap());
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while tier.is_empty() {
+            assert!(Instant::now() < deadline, "completed spill never became visible");
+            std::thread::yield_now();
+            tier.poll_spill();
+        }
+        assert_eq!(tier.best_reuse(&[1, 2], false), 1);
+        assert_eq!(tier.stats().spills, 1);
         fs::remove_dir_all(dir).unwrap();
     }
 

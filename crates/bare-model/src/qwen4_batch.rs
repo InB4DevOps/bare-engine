@@ -463,16 +463,13 @@ impl Qwen4LaneState {
         let staging_bytes = 2 * view.num_qsa * view.pos * KV_ROW_BYTES;
         // Capture holds one page-aligned packed payload and separate logits scratch.
         let capture_bytes = payload.next_multiple_of(STAGING_ALIGN) + view.vocab_size * size_of::<f32>();
+        cache.poll_l2();
         let spill_growth = cache
             .ssd_tier()
-            .and_then(|tier| tier.spill_staging_growth(tokens.len(), payload, cache.active_adapter()));
+            .and_then(|tier| tier.spill_memory(tokens.len(), payload, cache.active_adapter()));
         let ram_scratch = capture_bytes + spill_growth.map_or(0, |_| staging_bytes);
         let save_in_ram = cache.prepare_memory(snapshot_bytes, ram_scratch);
-        let spill = spill_growth.is_some_and(|growth| {
-            // Packing also needs one payload and copies of the token history.
-            let transfer_bytes = growth + payload + 3 * std::mem::size_of_val(tokens);
-            cache.has_headroom(staging_bytes + transfer_bytes)
-        });
+        let spill = spill_growth.is_some_and(|bytes| cache.has_headroom(staging_bytes + bytes));
         if !spill {
             if save_in_ram {
                 let snapshot = pool.capture_paged(lane, stream, &view, tokens, cache.metadata())?;
@@ -483,8 +480,8 @@ impl Qwen4LaneState {
 
         let (staging, view) = self.staging(view)?;
         pool.transfer(lane, &staging, tokens.len(), stream, false)?;
-        let spilled = cache.spill_to_l2(&view, tokens, tokens.len())?;
-        // L2 can grow its registered staging buffer, so recheck host headroom.
+        let spilled = cache.enqueue_l2(&view, tokens, tokens.len())?;
+        // L2 may still own the snapshot, so recheck host headroom.
         if save_in_ram && cache.prepare_memory(snapshot_bytes, capture_bytes) {
             let snapshot = Qwen4Snapshot::capture_from_device(&view, tokens, cache.metadata(), None)?;
             cache.put(snapshot)?;
@@ -508,6 +505,7 @@ impl Qwen4LaneState {
         };
         let l1 = cache.best(prompt, use_);
         let ram_rows = l1.map_or(0, |(_, rows)| rows);
+        cache.poll_l2();
         let disk = cache
             .ssd_tier()
             .and_then(|tier| tier.restore_staging_growth(prompt, false))
@@ -537,7 +535,7 @@ impl Qwen4LaneState {
                 staging,
                 || {
                     if from_ssd {
-                        cache.restore_from_l2(&mut view, prompt, use_)
+                        cache.restore_indexed_l2(&mut view, prompt, use_)
                     } else {
                         cache.restore_latest(&mut view).map(Some)
                     }
@@ -2069,6 +2067,7 @@ mod tests {
                 from_ssd: false
             }
         );
+        drop(cache); // Drain the background spill before reopening the directory.
         let mut cold = Qwen4PrefixCache::new(
             0,
             metadata.clone(),

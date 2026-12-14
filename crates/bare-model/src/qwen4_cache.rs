@@ -137,6 +137,18 @@ impl Qwen4DeviceStateView {
         Ok(())
     }
 
+    fn gather_into(&self, pos: usize, payload: &mut [u8]) -> Result<(), String> {
+        let mut at = 0usize;
+        for (ptr, bytes) in self.segments(pos) {
+            if bytes > 0 {
+                copy_from_device_sync(&mut payload[at..at + bytes], ptr)
+                    .map_err(|e| e.to_string())?;
+            }
+            at += bytes;
+        }
+        Ok(())
+    }
+
     /// Canonical order of device regions in a `.bssd` payload.
     fn sources(&self, pos: usize) -> Vec<(CheckpointSource, usize)> {
         use CheckpointSource::{Device, PagedKv};
@@ -857,16 +869,47 @@ impl Qwen4PrefixCache {
         tokens: &[u32],
         pos: usize,
     ) -> Result<bool, String> {
-        let Some(tier) = self.l2.as_mut() else { return Ok(false) };
-        let mut view_copy = view.clone();
-        let source = Qwen4SsdSource {
-            view: &mut view_copy,
-            tokens: tokens.to_vec(),
-            pos,
-            metadata: self.metadata.clone(),
-            restored: None,
+        let accepted = self.enqueue_l2(view, tokens, pos)?;
+        if accepted {
+            self.l2.as_mut().unwrap().finish_spill()?;
+        }
+        Ok(accepted)
+    }
+
+    /// Incorporate a completed write before comparing L1 and L2 hits. Never wait for I/O.
+    pub fn poll_l2(&mut self) {
+        if let Some(tier) = &mut self.l2 {
+            tier.poll_spill();
+        }
+    }
+
+    /// Request path. A true result means accepted, not necessarily durable.
+    pub fn enqueue_l2(
+        &mut self,
+        view: &Qwen4DeviceStateView,
+        tokens: &[u32],
+        pos: usize,
+    ) -> Result<bool, String> {
+        if tokens.is_empty() || tokens.len() != pos || self.l2.is_none() {
+            return Ok(false);
+        }
+        self.poll_l2();
+        view.check_dims(false)?;
+        let payload = view.payload_bytes(pos);
+        let adapter = self.active_adapter_fp;
+        let tier = self.l2.as_ref().unwrap();
+        let Some(bytes) = tier.spill_memory(pos, payload, adapter) else { return Ok(false) };
+        // Single-lane serving has no batch-specific floor. Still reserve OS headroom.
+        let fits = match self.host_memory_floor {
+            Some(_) => self.has_headroom(bytes),
+            None => MemoryGuard::new(Default::default()).check_headroom(bytes as u64).is_ok(),
         };
-        let spilled = tier.spill_for_adapter(&source, self.active_adapter_fp)?;
+        if !fits {
+            return Ok(false);
+        }
+        let spilled = self.l2.as_mut().unwrap().enqueue_spill(tokens, payload, adapter, |dst| {
+            view.gather_into(pos, dst)
+        })?;
         if spilled {
             self.stats.l2_spills += 1;
         }
@@ -876,6 +919,18 @@ impl Qwen4PrefixCache {
     /// Restores the active adapter's best `.bssd` entry. `use_.min_trailing == 0` also
     /// accepts an exact prefix hit by matching against a sentinel extension token.
     pub fn restore_from_l2(
+        &mut self,
+        view: &mut Qwen4DeviceStateView,
+        prompt: &[u32],
+        use_: Qwen4CacheUse,
+    ) -> Result<Option<(Vec<u32>, usize)>, String> {
+        self.poll_l2();
+        self.restore_indexed_l2(view, prompt, use_)
+    }
+
+    /// Paged callers already polled before sizing their staging buffers. Publishing
+    /// another hit here could select more rows than those buffers can hold.
+    pub(crate) fn restore_indexed_l2(
         &mut self,
         view: &mut Qwen4DeviceStateView,
         prompt: &[u32],
@@ -970,14 +1025,7 @@ impl SsdStateSource for Qwen4SsdSource<'_> {
     fn ssd_gather(&self, dst: u64) -> Result<(), String> {
         self.view.check_dims(false)?;
         let mut payload = vec![0u8; self.view.payload_bytes(self.pos)];
-        let mut at = 0usize;
-        for (ptr, bytes) in self.view.segments(self.pos) {
-            if bytes > 0 {
-                copy_from_device_sync(&mut payload[at..at + bytes], ptr)
-                    .map_err(|e| e.to_string())?;
-            }
-            at += bytes;
-        }
+        self.view.gather_into(self.pos, &mut payload)?;
         copy_to_device_sync(dst, &payload).map_err(|e| e.to_string())
     }
 

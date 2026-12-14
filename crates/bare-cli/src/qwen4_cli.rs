@@ -1307,7 +1307,7 @@ impl Qwen4ServeBackend {
             if let Ok(view) = rt.engine.state_view(rt.drafter.as_ref()) {
                 let committed = rt.engine.tokens();
                 return cache
-                    .spill_to_l2(&view, committed, committed.len())
+                    .enqueue_l2(&view, committed, committed.len())
                     .unwrap_or(false);
             }
         }
@@ -1371,6 +1371,7 @@ impl Qwen4ServeBackend {
             let mut cache = self.cache.lock().unwrap();
             let l1 = cache.best(&prompt, cache_use);
             let l1_len = l1.map_or(0, |(_, n)| n);
+            cache.poll_l2();
             let l2_len = cache
                 .ssd_tier()
                 .map_or(0, |tier| tier.best_reuse(&prompt, false));
