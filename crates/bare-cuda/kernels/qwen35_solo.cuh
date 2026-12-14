@@ -46,6 +46,28 @@ extern "C" __global__ void solo_tail(const uint32_t* query, const uint2* keys,
         ks, position, 1, partials + blockIdx.x * 24 * 4 * 258, blockIdx.y, prefix, path);
 }
 
+// The 32x128 LoRA down projection fits in just one generic prefill CTA.
+// Spread its 16x8 tiles across SMs without splitting the K reduction.
+extern "C" __global__ void solo_lora_down(const uint32_t* x, const uint32_t* w, SoloBF* out) {
+    constexpr int stride = 6144 / 2;
+    int group = threadIdx.x / 4, sub = threadIdx.x % 4;
+    int row = blockIdx.x * 16 + group, channel = blockIdx.y * 8;
+    x += row * stride + sub;
+    w += (channel + group) * stride + sub;
+    float c[4] = {};
+#pragma unroll 16
+    for (int i = 0; i < stride; i += 8) {
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                     "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                     : "r"(x[i]), "r"(x[i + 8 * stride]), "r"(x[i + 4]),
+                       "r"(x[i + 8 * stride + 4]), "r"(w[i]), "r"(w[i + 4]));
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        out[(row + i / 2 * 8) * 128 + channel + sub * 2 + i % 2] = __float2bfloat16_rn(c[i]);
+}
+
 extern "C" __global__ void solo_add(SoloBF* branch, const SoloBF* update) {
     int i = blockIdx.x * 256 + threadIdx.x;
     branch[i] = __float2bfloat16_rn(float(branch[i]) + 2.f * float(update[i]));
@@ -91,8 +113,7 @@ __device__ float4 solo_update(const SoloDelta* d, float4 s, int t, int v, int la
 }
 }
 
-// The draft is a single chain. Keep its state in registers instead of
-// reserving the verifier's 16 KiB of shared parent states per warp.
+// The draft is a single chain. Keep its state in registers.
 extern "C" __global__ void solo_draft_recur(const SoloDelta* d, const float4* matrix,
     SoloBF* out) {
     int lane = threadIdx.x % 32, v = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
@@ -106,16 +127,21 @@ extern "C" __global__ void solo_draft_recur(const SoloDelta* d, const float4* ma
 }
 
 extern "C" __global__ void solo_recur(const SoloDelta* d, const float4* matrix,
-    const int* paths, SoloBF* out) {
-    // Each lane reads only its own previous writes. A warp owns a value row.
-    __shared__ float4 states[32][32];
-    int lane = threadIdx.x, v = blockIdx.x;
-    float4 s = matrix[v * 32 + lane];
-    for (int t = 0; t < 32; ++t) {
-        const int* path = paths + t * 33;
-        if (t) s = states[path[path[0]]][lane];
+    const uchar4* order, SoloBF* out) {
+    // Tree::recurrence_order needs at most five live states per value row.
+    // Unroll slot selection so the compiler keeps them in registers.
+    int lane = threadIdx.x % 32, v = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    float4 states[5] = {matrix[v * 32 + lane]};
+#pragma unroll 4
+    for (int i = 0; i < 32; ++i) {
+        uchar4 step = order[i];
+        int t = step.x;
+        float4 s = states[0];
+#pragma unroll
+        for (int j = 1; j < 5; ++j) if (step.y == j) s = states[j];
         s = solo_update(d, s, t, v, lane);
-        states[t][lane] = s;
+#pragma unroll
+        for (int j = 0; j < 5; ++j) if (step.z == j) states[j] = s;
         float y = delta_dot(s, d->qk[t][v / head_width / 3 * 32 + lane]);
         if (!lane) out[t * value_width + v] = __float2bfloat16_rn(y);
     }

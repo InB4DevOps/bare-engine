@@ -156,7 +156,7 @@ fn fp8_prefill_partial_tiles_match_row_major() {
     }
 
     const K: usize = 5120;
-    const N: usize = 1024;
+    const N: usize = 5120;
     let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
     let stream = CudaStream::new().unwrap();
     let kernels = Qwen35Kernels::load().unwrap();
@@ -180,17 +180,25 @@ fn fp8_prefill_partial_tiles_match_row_major() {
             })
             .collect::<Vec<_>>(),
     );
-    // Single and multi-tile tails, scalar BF16 stores, and generic projection
-    // fallbacks for 4-byte-aligned scratch and batches above the chunk limit.
-    for (rows, wide, offset, scratch_offset) in [
-        (65, false, 0, 0),
-        (129, false, 0, 0),
-        (511, true, 0, 0),
-        (257, false, 2, 0),
-        (129, false, 0, 4),
-        (2049, false, 0, 0),
+    // Both decode tiles and narrow fallbacks, prefill tails, scalar BF16
+    // stores, and batches above the chunk limit. The first 1024 channels
+    // are a whole number of tiles in either weight layout.
+    for (rows, n, wide, offset, scratch_offset) in [
+        (7, N, false, 0, 0),
+        (8, N, true, 0, 0),
+        (31, N, true, 0, 0),
+        (32, N, true, 0, 0),
+        (32, N, false, 2, 4),
+        (31, 1024, true, 0, 0),
+        (32, 1024, false, 0, 0),
+        (65, 1024, false, 0, 0),
+        (129, 1024, false, 0, 0),
+        (511, 1024, true, 0, 0),
+        (257, 1024, false, 2, 0),
+        (129, 1024, false, 0, 4),
+        (2049, 1024, false, 0, 0),
     ] {
-        let len = rows as usize * N * if wide { 4 } else { 2 };
+        let len = rows as usize * n * if wide { 4 } else { 2 };
         let run = |matrix: &DeviceBuffer, target: bool| {
             let weights = ProjectionWeights::Fp8 {
                 weight: matrix.as_device_ptr(),
@@ -199,7 +207,7 @@ fn fp8_prefill_partial_tiles_match_row_major() {
             let size = weights.scratch_bytes(rows, K as u32);
             let scratch = DeviceBuffer::alloc(size + scratch_offset).unwrap();
             let guard = if target { 0xff } else { 0 };
-            let mut bytes = vec![guard; offset + len + 128 * N * 4];
+            let mut bytes = vec![guard; offset + len + 128 * n * 4];
             let dst = upload(&bytes);
             let ptr = dst.as_device_ptr() + offset as u64;
             let out = if wide {
@@ -209,7 +217,7 @@ fn fp8_prefill_partial_tiles_match_row_major() {
             };
             let x = input.as_device_ptr();
             let tmp = scratch.as_device_ptr() + scratch_offset as u64;
-            let (k, n) = (K as u32, N as u32);
+            let (k, n) = (K as u32, n as u32);
             unsafe {
                 if target {
                     kernels.project_target(&stream, Some(x), weights, rows, k, n, tmp, out)
@@ -227,7 +235,7 @@ fn fp8_prefill_partial_tiles_match_row_major() {
         let expected = run(&row_major, false);
         let actual = run(&packed, true);
         let mismatch = actual.iter().zip(&expected).position(|(a, b)| a != b);
-        assert_eq!(mismatch, None, "{rows} rows: first mismatched byte");
+        assert_eq!(mismatch, None, "{rows}x{n}: first mismatched byte");
     }
 }
 

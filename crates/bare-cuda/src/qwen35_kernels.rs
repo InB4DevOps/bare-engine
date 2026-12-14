@@ -155,6 +155,7 @@ pub struct Qwen35Kernels {
     wide_tiled_scales: ProjectionFunctions,
     fp8_prefill: CUfunction,
     fp8_decode: CUfunction,
+    fp8_block: CUfunction,
     nvfp4_mlp: CUfunction,
     nvfp4_gate_up: CUfunction,
     nvfp4_gate_up_prefill: CUfunction,
@@ -434,6 +435,7 @@ impl Qwen35Kernels {
             nvfp4_mlp: get("qwen35_project_nvfp4_mlp")?,
             fp8_prefill,
             fp8_decode: get("qwen35_project_fp8_decode")?,
+            fp8_block: get("qwen35_project_fp8_block")?,
             nvfp4_gate_up: get("qwen35_nvfp4_gate_up")?,
             nvfp4_gate_up_prefill,
             nvfp4_gate_up_quantized,
@@ -953,6 +955,13 @@ impl Qwen35Kernels {
                 {
                     let warps = if n <= 6144 { 1 } else { 4 };
                     (self.fp8_decode, (n / (warps * 8), 1), 32 * warps)
+                } else if functions.fp8 == self.wide.fp8
+                    && matches!(rows, 31 | 32)
+                    && k.is_multiple_of(256)
+                    && n >= 5120
+                {
+                    // Narrow K/V projections need the parallelism of two row tiles.
+                    (self.fp8_block, (n / 32, 1), 128)
                 } else {
                     (functions.fp8, grid, 128)
                 };

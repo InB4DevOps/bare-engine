@@ -14,6 +14,7 @@ pub(super) struct Kernels {
     long: CUfunction,
     prefix: CUfunction,
     tail: CUfunction,
+    lora_down: CUfunction,
     add: CUfunction,
     conv: CUfunction,
     draft_recur: CUfunction,
@@ -35,6 +36,7 @@ impl Kernels {
             long: get("solo_long")?,
             prefix: get("solo_prefix")?,
             tail: get("solo_tail")?,
+            lora_down: get("solo_lora_down")?,
             add: get("solo_add")?,
             conv: get("solo_conv")?,
             draft_recur: get("solo_draft_recur")?,
@@ -137,7 +139,10 @@ impl Qwen35Kernels {
 
     /// # Safety
     /// As `delta` for 32 rows, with DELTA_BYTES of retained scratch per
-    /// layer and the same paths as `solo_attention`. State is read-only.
+    /// layer and the same paths as `solo_attention`. For non-null paths,
+    /// `order` points to 32 aligned [node, source slot, destination slot, 0]
+    /// byte tuples in parent-first order, with node < 32 and slots < 5.
+    /// Slot zero holds the initial state. State is read-only.
     pub unsafe fn solo_delta(
         &self,
         stream: &CudaStream,
@@ -147,6 +152,7 @@ impl Qwen35Kernels {
         d: u64,
         out: u64,
         paths: u64,
+        order: u64,
     ) -> Result<(), CudaError> {
         let DeltaInputs { qkv, z, a, b } = inputs;
         let DeltaWeights {
@@ -185,10 +191,10 @@ impl Qwen35Kernels {
         } else {
             launch(
                 self.solo.recur,
-                (6144, 1),
-                32,
+                (6144 / 4, 1),
+                128,
                 stream,
-                args![d, matrix, paths, out],
+                args![d, matrix, order, out],
             )?;
         }
         launch(
@@ -231,8 +237,9 @@ impl Qwen35Kernels {
     }
 
     /// # Safety
-    /// BF16 input [32,6144], A [128,6144], B [5120,128], branch [32,5120],
-    /// and temporary space for 32*(128+5120) BF16s, disjoint and stream ordered.
+    /// BF16 input [32,6144] and A [128,6144] aligned to 4 bytes, B [5120,128]
+    /// and temporary space for 32*(128+5120) BF16s aligned to 16 bytes, and
+    /// BF16 branch [32,5120]. All buffers are disjoint and stream ordered.
     pub unsafe fn solo_lora(
         &self,
         stream: &CudaStream,
@@ -243,7 +250,7 @@ impl Qwen35Kernels {
         temp: u64,
     ) -> Result<(), CudaError> {
         let update = temp + 32 * 128 * 2;
-        dense.linear_bf16_batched(stream, x, a, 32, 6144, 128, temp)?;
+        launch(self.solo.lora_down, (2, 16), 32, stream, args![x, a, temp])?;
         dense.linear_bf16_batched(stream, temp, b, 32, 128, 5120, update)?;
         launch(
             self.solo.add,

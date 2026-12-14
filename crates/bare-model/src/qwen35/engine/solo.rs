@@ -13,7 +13,9 @@ const ADAPTER_HASH: &str = "a8c07111557f60dbfb6fa4e1bece2b190c51642e7afb17a08d4f
 const HEAD_HASH: &str = "7d72bf77a43307689bc143a4146c797711ee59ba44f6830c8f2e330d83b8a43f";
 const EMBED_HASH: &str = "a158f24c6ad72736067768b4255e70a384e2e931f601b12f853e98ce83ec6bbe";
 const SCORE_BYTES: usize = BLOCK * VOCAB * 4;
-const PATH_BYTES: usize = BLOCK * (BLOCK + 1) * 4;
+// Append one packed recurrence instruction per node to the attention paths.
+const PATH_WORDS: usize = BLOCK * (BLOCK + 1);
+const PATH_BYTES: usize = (PATH_WORDS + BLOCK) * 4;
 const DELTAS: usize = 48 * DELTA_BYTES;
 
 fn check_hash(name: &str, data: &[u8], expected: &str) -> Result<(), String> {
@@ -108,9 +110,11 @@ impl Pair {
                 let bytes = if narrow {
                     converted = view
                         .data
-                        .chunks_exact(4)
-                        .map(|x| {
-                            let bits = u32::from_le_bytes(x.try_into().unwrap());
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&x| {
+                            let bits = u32::from_le_bytes(x);
                             ((bits.wrapping_add(0x7fff + ((bits >> 16) & 1))) >> 16) as u16
                         })
                         .map(u16::to_le_bytes)
@@ -211,6 +215,31 @@ impl Tree {
         path[path[0] as usize + 1] = node as u32;
         self.paths[node] = path;
     }
+
+    // Visit smaller subtrees first, then let the largest child overwrite
+    // its parent's state. Each extra slot at least halves the subtree size:
+    // 32 -> 15 -> 7 -> 3 -> 1. Keep original node IDs for attention and KV.
+    fn recurrence_order(&self) -> [u32; BLOCK] {
+        let mut children: [Vec<usize>; BLOCK] = std::array::from_fn(|_| Vec::new());
+        let mut size = [1; BLOCK];
+        for node in (1..BLOCK).rev() {
+            let path = &self.paths[node];
+            let parent = path[path[0] as usize] as usize;
+            children[parent].push(node);
+            size[parent] += size[node];
+        }
+        let mut stack = vec![(0, 0u8, 0u8)];
+        std::array::from_fn(|_| {
+            let (node, src, dst) = stack.pop().unwrap();
+            let kids = &mut children[node];
+            kids.sort_unstable_by_key(|&child| size[child]);
+            for (i, &child) in kids.iter().rev().enumerate() {
+                stack.push((child, dst, dst + u8::from(i != 0)));
+            }
+            u32::from_le_bytes([node as u8, src, dst, 0])
+        })
+    }
+
     fn build(root: u32, ids: &[u32], scores: &[f32]) -> Result<Self, String> {
         if !scores.iter().all(|v| v.is_finite()) {
             return Err("non-finite LiteTree scores".into());
@@ -281,6 +310,9 @@ impl Solo {
         } else {
             self.paths.as_device_ptr()
         }
+    }
+    pub(super) fn recurrence_order(&self) -> u64 {
+        self.paths.as_device_ptr() + (PATH_WORDS * 4) as u64
     }
     pub(super) fn delta(&self, layer: usize) -> u64 {
         self.deltas.as_device_ptr() + (layer * DELTA_BYTES) as u64
@@ -397,7 +429,9 @@ impl Qwen35Engine {
         let top = unsafe { s.top.as_host_slice::<u32>() };
         let scores = unsafe { s.lattice.as_host_slice::<f32>() };
         let tokens: Vec<_> = top
-            .chunks_exact(TOP_WORDS)
+            .as_chunks::<TOP_WORDS>()
+            .0
+            .iter()
             .flat_map(|row| row[..K].iter().copied())
             .collect();
         if tokens.iter().any(|&id| id == MASK || id as usize >= VOCAB) {
@@ -409,7 +443,9 @@ impl Qwen35Engine {
     fn verify_solo(&mut self, tree: Tree, remaining: usize) -> Result<(), String> {
         let s = self.solo.as_mut().unwrap();
         // The draft synchronization also completed the previous path commit.
-        unsafe { s.paths.as_host_slice_mut::<u32>() }.copy_from_slice(tree.paths.as_flattened());
+        let (paths, order) = unsafe { s.paths.as_host_slice_mut::<u32>() }.split_at_mut(PATH_WORDS);
+        paths.copy_from_slice(tree.paths.as_flattened());
+        order.copy_from_slice(&tree.recurrence_order());
         self.solo_forward(&tree.tokens, Pass::Verify)?;
         let s = self.solo.as_mut().unwrap();
         let mut bytes = [[0; 4]; BLOCK];
@@ -505,6 +541,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn solo_recurrence_keeps_each_parent_live_in_five_slots() {
+        // A chain, a fan, a full binary tree and two interleaved chains.
+        for shape in 0..4 {
+            let mut tree = Tree::new(0);
+            let mut parents = [None; BLOCK];
+            for (i, parent) in parents.iter_mut().enumerate().skip(1) {
+                let p = match shape {
+                    0 => i - 1,
+                    1 => 0,
+                    2 => (i - 1) / 2,
+                    _ => i.saturating_sub(2),
+                };
+                *parent = Some(p);
+                tree.push(p, i as u32);
+            }
+            let mut slots = [None; 5];
+            let mut visited = [false; BLOCK];
+            for step in tree.recurrence_order() {
+                let [node, src, dst, _] = step.to_le_bytes().map(usize::from);
+                assert!(!visited[node]);
+                if node == 0 {
+                    assert_eq!(src, 0);
+                }
+                assert_eq!(slots[src], parents[node]);
+                slots[dst] = Some(node);
+                visited[node] = true;
+            }
+            assert!(visited.into_iter().all(|v| v));
+        }
+    }
+
+    #[test]
     fn solo_best_first_expands_siblings_and_breaks_ties_by_rank() {
         let ids: Vec<_> = (10..630).collect();
         let mut scores = vec![-100.; 31 * 21 * 20];
@@ -531,7 +599,7 @@ mod tests {
         // a tail too small to survive adding log(sum) to the row maximum.
         unsafe {
             let logits = s.scores.as_host_slice_mut::<f32>();
-            for row in logits.chunks_exact_mut(VOCAB) {
+            for row in logits.as_chunks_mut::<VOCAB>().0 {
                 row.fill(-50.);
                 row[MASK as usize] = 100.;
                 row[0] = 80.;
@@ -566,6 +634,32 @@ mod tests {
         assert_eq!(&top[..2], &[0, VOCAB as u32 - 1]);
     }
 
+    fn check_lora_projection(e: &Qwen35Engine) {
+        let s = e.solo.as_ref().unwrap();
+        // Use a contiguous slice of real BF16 embeddings as a 32x6144 input.
+        let x = e.ptr(e.weights.embed);
+        let bytes = BLOCK * 128 * 2;
+        let reference = DeviceBuffer::alloc(bytes).unwrap();
+        let branch = DeviceBuffer::alloc(BLOCK * HIDDEN * 2).unwrap();
+        let (dst, branch_ptr) = (reference.as_device_ptr(), branch.as_device_ptr());
+        let temp = s.work.as_device_ptr();
+        copy_to_device_sync(branch_ptr, &vec![0; BLOCK * HIDDEN * 2]).unwrap();
+        s.dense
+            .linear_bf16_batched(&e.stream, x, s.lora[0][0], 32, 6144, 128, dst)
+            .unwrap();
+        unsafe {
+            e.kernels
+                .solo_lora(&e.stream, &s.dense, x, s.lora[0], branch_ptr, temp)
+                .unwrap();
+        }
+        e.stream.synchronize().unwrap();
+        let mut expected = vec![0; bytes];
+        let mut got = vec![0; bytes];
+        copy_from_device_sync(&mut expected, dst).unwrap();
+        copy_from_device_sync(&mut got, temp).unwrap();
+        assert_eq!(got.iter().zip(&expected).position(|(a, b)| a != b), None);
+    }
+
     #[test]
     #[ignore = "requires GB10 and pinned Qwen and SoloSpec checkpoints"]
     fn solo_tree_logits_commit_reset_and_budget() {
@@ -580,6 +674,7 @@ mod tests {
             Path::new(&pair),
         )
         .unwrap();
+        check_lora_projection(&e);
         check_draft_distribution(&mut e);
         // Include a mixed cached/tree stripe and a tree spanning two
         // different attention split widths on the grouped draft path.

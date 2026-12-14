@@ -162,7 +162,46 @@ token limits and EOS with the pinned files:
 
 ```bash
 flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-model --lib \
-    solo_tree_logits_commit_reset_and_budget -- --ignored
+    -- --ignored --test-threads=1 solo_tree_logits_commit_reset_and_budget \
+    fp8_prefill_partial_tiles_match_row_major
+```
+
+### SoloSpec kernel tuning on GB10
+
+The verifier now visits smaller subtrees first, keeping at most five live
+recurrent states per value row in registers. The draft spreads the rank-128
+LoRA down projection across 32 warps. Large FP8 projections reuse weights
+across both 16-row tiles of the 31- or 32-row batch.
+
+Median greedy decode (tokens/s), excluding load and prefill:
+
+| Prompt | `7f1222a` | Tuned | Gain | Accepted / trees per run |
+|---|---:|---:|---:|---:|
+| Rust | 40.31 | 44.70 | 10.9% | 55 / 7 |
+| Python | 41.05 | 45.48 | 10.8% | 113 / 14 |
+| Prose | 19.17 | 21.26 | 10.9% | 48 / 15 |
+
+Every measured run matched the target-only token hash. Accepted token and
+tree counts were identical across builds.
+
+On the Rust prompt, Nsight Systems measured **221 → 199 ms per tree**
+averaged over the six rounds after the first. The verifier's recurrent update
+fell from 19.7 to 4.7 ms and the LoRA down projection from 8.7 to 3.5 ms.
+FP8 and NVFP4 projections still took about 170 ms combined.
+
+To reproduce, build the release CLI at `7f1222a` and with these changes.
+Run each build separately on an idle GPU. Compare the median `decode_tok_s`
+in `samples` from `BARE_BENCH_JSON`; omit `--drafter solospec` to check the
+target-only token hash.
+
+```bash
+solo_bench() {
+    flock /tmp/bare-gpu.lock "$B" bench "$M" --drafter solospec --prompt "$1" \
+        --tokens "$2" --max-seq-len 384 --warmup 1 --iters "$3" --json
+}
+solo_bench $'fn sum_squares(xs: &[i32]) -> i32 {\n    xs.iter()' 64 5
+solo_bench $'def merge_sorted(a: list[int], b: list[int]) -> list[int]:\n    """Merge two sorted lists in linear time."""\n    ' 128 3
+solo_bench 'After the rain, the little garden behind the library' 64 5
 ```
 
 ## DFlash2 vs SoloSpec on DGX Spark

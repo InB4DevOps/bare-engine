@@ -744,8 +744,16 @@ impl<'a> Chunk<'a> {
         if let Some(pass) = self.solo {
             let s = e.solo.as_ref().unwrap();
             unsafe {
-                e.kernels.solo_delta(&e.stream, DeltaInputs { qkv, z, a, b }, weights, state,
-                    s.delta(ordinal), gated, s.paths(pass))?;
+                e.kernels.solo_delta(
+                    &e.stream,
+                    DeltaInputs { qkv, z, a, b },
+                    weights,
+                    state,
+                    s.delta(ordinal),
+                    gated,
+                    s.paths(pass),
+                    s.recurrence_order(),
+                )?;
             }
             self.project(Some(gated), &w.out, LINEAR_VALUES, HIDDEN, self.branch)?;
             return self.add_lora(layer, gated);
