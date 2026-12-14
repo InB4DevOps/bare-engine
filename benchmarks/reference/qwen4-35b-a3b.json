@@ -203,12 +203,16 @@
       "hermes/prose/dflash2": "6260087173929138598",
       "hermes/json/plain": "2095213536199305506",
       "hermes/json/dflash2": "2095213536199305506",
-      "base/code/plain-bf16": "7828385594748209589"
+      "base/code/plain-bf16": "7828385594748209589",
+      "base/long8k/plain": "5880012553370861994",
+      "base/long8k/dflash2": "5880012553370861994",
+      "base/long24k/plain": "11973915552160164256",
+      "base/long24k/dflash2": "11973915552160164256"
     },
     "fast": {}
   },
   "recorded_on": {
-    "exact": "v0.9.1 (8054215), 2026-12-14"
+    "exact": "v0.9.1 (8054215)"
   },
   "history": []
 }
