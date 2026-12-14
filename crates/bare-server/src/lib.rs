@@ -45,6 +45,8 @@ pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
+    /// Optional one-shot notification after binding and starting the scheduler.
+    pub on_listening: Option<mpsc::Sender<monitor::LiveMonitor>>,
     pub api_key: Option<String>,
     pub max_queue: usize,
     /// At most this many connections can hold a handler thread.
@@ -69,6 +71,7 @@ pub struct ServeConfig {
 impl Default for ServeConfig {
     fn default() -> Self {
         Self {
+            on_listening: None,
             api_key: None,
             max_queue: 32,
             max_connections: DEFAULT_MAX_CONNECTIONS,
@@ -1469,6 +1472,9 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     backend.set_prefill_counter(metrics.monitor.prefill_counter());
     let worker_metrics = metrics.clone();
     std::thread::spawn(move || scheduler::run(backend, rx, &worker_metrics));
+    if let Some(ready) = &config.on_listening {
+        let _ = ready.send(monitor::LiveMonitor(metrics.monitor.clone()));
+    }
 
     let config = Arc::new(config);
     let active = Arc::new(AtomicUsize::new(0));
@@ -2763,8 +2769,9 @@ mod tests {
 
     #[test]
     fn telemetry_requires_auth_and_records_one_stats_only_row_per_request() {
+        let (ready, live) = mpsc::channel();
         let response = serve_raw(
-            ServeConfig { api_key: Some("secret".into()), ..Default::default() },
+            ServeConfig { api_key: Some("secret".into()), on_listening: Some(ready), ..Default::default() },
             PanicFixture { panics: 0 },
             &[
                 get("/telemetry/v1", ""),
@@ -2790,6 +2797,10 @@ mod tests {
         };
         let before = snapshot(&response[2]);
         let after = snapshot(&response[4]);
+        let (local, served) = live.try_recv().unwrap().sample("panic-fixture");
+        assert_eq!(served, 1, "two choices still count as one request");
+        assert_eq!(local.instance_id, after["instance_id"]);
+        assert_eq!((local.active_requests, local.queued_requests), (0, 0));
         assert_eq!(before["recent_requests"], json!([]));
         let power = before.get("gpu_power_mw").expect("power is part of the telemetry schema");
         assert!(power.is_null() || power.is_u64());

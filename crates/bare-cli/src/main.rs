@@ -39,6 +39,7 @@ mod chat_cli;
 mod monitor_cli;
 mod qwen4_cli;
 mod qwen_cli;
+mod serve_cli;
 mod theme;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -224,13 +225,12 @@ fn load_drafter(
                 && shortlist_len < vocab
                 && target_dir.join("tokenizer.json").is_file()
             {
+                bare_model::startup::step(bare_model::startup::Step::Shortlist);
                 let sl = DraftShortlist::for_inkling(target_dir, shortlist_len)?;
                 drafter.attach_shortlist(engine, &sl)?;
-                eprintln!(
-                    "DFlash2 shortlist active: {} / {} tokens",
-                    sl.token_ids().len(),
-                    vocab
-                );
+                let message = || format!("DFlash2 shortlist active: {} / {} tokens", sl.token_ids().len(), vocab);
+                bare_model::startup::diagnostic(message, |_| message());
+                bare_model::startup::report(bare_model::startup::Event::Shortlist(sl.token_ids().len()));
             }
             Ok(drafter)
         }
@@ -3022,10 +3022,12 @@ fn run_qwen_serve(
     let think_end = single("</think>");
     let mut stop_ids = vec![q.engine.config().eos_token_id];
     stop_ids.extend(single("<|endoftext|>"));
-    println!(
-        "bare serve listening on http://{bind} (qwen3_moe, loaded in {:.1} ms, max_seq_len={}, prefix_slots={total}, auth={})",
-        q.load_ms, q.engine.max_seq_len, config.api_key.is_some()
-    );
+    if config.on_listening.is_none() {
+        println!(
+            "bare serve listening on http://{bind} (qwen3_moe, loaded in {:.1} ms, max_seq_len={}, prefix_slots={total}, auth={})",
+            q.load_ms, q.engine.max_seq_len, config.api_key.is_some()
+        );
+    }
     serve_http_with_config(
         bind,
         QwenServingBackend {
@@ -3165,6 +3167,7 @@ fn load_inkling_backend(
     batch_lanes: usize,
     ssd: Option<SsdCacheConfig>,
 ) -> Result<(BareBackend, usize), String> {
+    use bare_model::startup::{self, Event, Step};
     let cfg = InklingModelConfig::from_file(dir.join("config.json"))?;
     let quant = QuantConfig::from_file(dir.join("hf_quant_config.json"))?;
     let main_st = SafetensorsArchive::open(dir.join("model-00001-of-00001.safetensors"))?;
@@ -3196,6 +3199,16 @@ fn load_inkling_backend(
     let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
     let comm = Arc::new(NoopCommunicator);
 
+    use bare_model::weights::ExpertWeights;
+    let nvfp4 = text_weights.layers.iter().any(|l| matches!(l.experts, ExpertWeights::Nvfp4 { .. }));
+    let mxfp8 = text_weights.layers.iter().any(|l| matches!(l.experts, ExpertWeights::Mxfp8 { .. }));
+    startup::report(Event::Experts(match (nvfp4, mxfp8) {
+        (true, true) => "NVFP4/MXFP8",
+        (false, true) => "MXFP8",
+        _ => "NVFP4",
+    }));
+    startup::report(Event::Context(eff_max_seq_len));
+    startup::step(Step::Weights);
     let mut engine = InklingEngine::new(
         ctx,
         &main_st,
@@ -3206,6 +3219,9 @@ fn load_inkling_backend(
         eff_max_seq_len,
     )?;
     let lora_cfg = qwen4_cli::LoraCliConfig::build(&options.lora_flags, false)?;
+    if !lora_cfg.specs.is_empty() {
+        startup::step(Step::Adapters);
+    }
     let _ = engine.load_lora_adapters(&lora_cfg.specs, lora_cfg.merge)?;
     if options.fp8_dense {
         engine.enable_fp8_dense(&guard)?;
@@ -3214,6 +3230,10 @@ fn load_inkling_backend(
     engine.set_exact_prefill(options.exact_prefill);
 
     let mut dspark = if options.use_spec {
+        startup::step(match options.drafter_choice {
+            DrafterChoice::Dspark => Step::Dspark,
+            DrafterChoice::Dflash2(_) => Step::Dflash,
+        });
         Some(load_drafter(
             &options.drafter_choice,
             &dir,
@@ -3228,9 +3248,11 @@ fn load_inkling_backend(
         None
     };
     if let Some(drafter) = dspark.as_mut() {
+        startup::step(Step::Graphs);
         bare_model::prewarm_speculative_graphs(&mut engine, drafter, options.draft_steps)?;
     }
 
+    startup::step(Step::Cache);
     let prefix =
         PrefixCache::new_with_ssd_config(prefix_slots, &engine, dspark.as_ref(), &guard, ssd)?;
     let mut backend = BareBackend {
@@ -3253,16 +3275,19 @@ fn load_inkling_backend(
             lora_cfg.default_name(),
             |fp, tag| backend.prefix.set_active_adapter(fp, tag),
         )?;
-        eprintln!(
+        let message = || format!(
             "Inkling LoRA loaded: {} adapters (initial {})",
             lora_cfg.infos.len(),
             qwen4_cli::adapter_hex(&fp)
         );
+        startup::diagnostic(message, |_| message());
     }
     Ok((backend, prefix_slots))
 }
 
 fn run_serve(args: &[String]) -> Result<(), String> {
+    let mut verbose = false;
+    let mut no_color = false;
     let mut model_dir: Option<PathBuf> = None;
     // Loopback unless the operator opts in to network exposure (--host or BARE_HOST).
     let mut host = env::var("BARE_HOST")
@@ -3287,6 +3312,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             continue;
         }
         match args[i].as_str() {
+            "--verbose" => verbose = true,
+            "--no-color" => no_color = true,
             "--host" => host = parse_str_flag(args, &mut i, "--host")?,
             "--port" => port = parse_u64_flag(args, &mut i, "--port")?,
             "--prefix-slots" => {
@@ -3336,8 +3363,9 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare serve <model_dir_or_hf_repo> [--host 127.0.0.1] [--port 8080] [--spec | --drafter <dflash2|dspark|path>] [--draft-steps auto|1..=7] [--fp8-dense] [--shortlist-len <N>] [--no-shortlist] [--batch-lanes 1..=8] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--cors-origin <origin>] [--max-queue 32] [--max-connections 256] [--max-connections-per-ip 32] [--first-byte-timeout-ms 5000] [--body-grace-ms 10000] [--body-min-bytes-per-sec 262144]"
+                    "USAGE: bare serve <model_dir_or_hf_repo> [--verbose] [--no-color] [--host 127.0.0.1] [--port 8080] [--spec | --drafter <dflash2|dspark|path>] [--draft-steps auto|1..=7] [--fp8-dense] [--shortlist-len <N>] [--no-shortlist] [--batch-lanes 1..=8] [--max-seq-len <auto>] [--prefix-slots <auto|N>] [--exact-prefill] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--api-key <key>] [--cors-origin <origin>] [--max-queue 32] [--max-connections 256] [--max-connections-per-ip 32] [--first-byte-timeout-ms 5000] [--body-grace-ms 10000] [--body-min-bytes-per-sec 262144]"
                 );
+                println!("--verbose shows load diagnostics. --no-color or NO_COLOR prints plain timestamped steps.");
                 println!("--host defaults to BARE_HOST, else 127.0.0.1; --api-key to BARE_API_KEY; --cors-origin to BARE_CORS_ORIGIN (unset: no CORS headers).");
                 println!("SSD capacity defaults to 32.0 GiB. Flags override BARE_SSD_CACHE_DIR and BARE_SSD_CACHE_GB.");
                 println!("--prefix-cache-ram-percent <0..=95> sets the paged Qwen4 RAM cache ceiling (default: 95% of available RAM after loading, subject to the OS reserve).");
@@ -3353,8 +3381,10 @@ fn run_serve(args: &[String]) -> Result<(), String> {
 
     let port = u16::try_from(port).map_err(|_| format!("--port must be 0..=65535, got {port}"))?;
     let bind_addr = bare_server::bind_address(&host, port);
-    if let Some(warning) = bare_server::network_auth_warning(&host, port, &serve_config) {
-        eprintln!("{warning}");
+    let warning = bare_server::network_auth_warning(&host, port, &serve_config);
+    let preview = env::var("BARE_SERVE_UI_PREVIEW").as_deref() == Ok("1");
+    if preview && model_dir.is_none() {
+        model_dir = Some("Qwen4-35B-A3B".into());
     }
 
     let ssd = engine_options.ssd_config()?;
@@ -3362,6 +3392,13 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     batch_lanes = resolve_serve_batch_lanes(engine_options.lora_flags.specs.len(), batch_lanes);
     let model_spec =
         model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
+    let ui = serve_cli::Display::start(
+        &model_spec, &bind_addr, &engine_options, batch_lanes, &mut serve_config,
+        no_color, verbose, warning, preview,
+    )?;
+    if preview {
+        return ui.preview();
+    }
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec)?;
     let qwen4 = is_qwen4_dir(&dir);
     if prefix_cache_ram_percent.is_some() && (!qwen4 || batch_lanes == 1) {
@@ -3386,6 +3423,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             .to_string_lossy()
             .trim_end_matches('/')
             .to_string();
+        ui.qwen4(&dir, &opts);
         if batch_lanes > 1 {
             if let Some(multi) = qwen4_cli::Qwen4MultiLaneServeBackend::load_http_multilane(
                 &dir,
@@ -3393,12 +3431,14 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                 &opts,
                 prefix_cache_ram_percent.unwrap_or(qwen4_cli::DEFAULT_PREFIX_CACHE_RAM_PERCENT),
             )? {
-                println!(
-                    "bare serve listening on http://{bind_addr} (qwen4_moe multi-lane, batch_lanes={batch_lanes}, spec={}, shortlist={}, auth={})",
-                    engine_options.use_spec,
-                    if opts.no_shortlist { "off" } else { "on" },
-                    serve_config.api_key.is_some()
-                );
+                if serve_config.on_listening.is_none() {
+                    println!(
+                        "bare serve listening on http://{bind_addr} (qwen4_moe multi-lane, batch_lanes={batch_lanes}, spec={}, shortlist={}, auth={})",
+                        engine_options.use_spec,
+                        if opts.no_shortlist { "off" } else { "on" },
+                        serve_config.api_key.is_some()
+                    );
+                }
                 return serve_http_with_config(&bind_addr, multi, serve_config);
             }
             if prefix_cache_ram_percent.is_some() {
@@ -3406,15 +3446,18 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
         }
         let (backend, max_seq_len) = qwen4_cli::load_http_serve_backend(&dir, model_id, &opts)?;
-        println!(
-            "bare serve listening on http://{bind_addr} (qwen4_moe, max_seq_len={max_seq_len}, spec={}, shortlist={}, auth={})",
-            engine_options.use_spec,
-            if opts.no_shortlist { "off" } else { "on" },
-            serve_config.api_key.is_some()
-        );
+        if serve_config.on_listening.is_none() {
+            println!(
+                "bare serve listening on http://{bind_addr} (qwen4_moe, max_seq_len={max_seq_len}, spec={}, shortlist={}, auth={})",
+                engine_options.use_spec,
+                if opts.no_shortlist { "off" } else { "on" },
+                serve_config.api_key.is_some()
+            );
+        }
         return serve_http_with_config(&bind_addr, backend, serve_config);
     }
     if ModelKind::detect(&dir)? == ModelKind::Qwen3Moe {
+        ui.qwen3();
         warn_no_spec(engine_options.use_spec, engine_options.draft_steps);
         let opts = engine_options.qwen_options();
         let model_id = model_spec
@@ -3431,6 +3474,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             ssd,
         );
     }
+    ui.inkling(&engine_options, batch_lanes);
     let t_load = Instant::now();
 
     let (backend, prefix_slots) =
@@ -3449,20 +3493,22 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         None
     };
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-    if let Some(ref b) = batch {
-        println!(
-            "bare serve listening on http://{bind_addr} (loaded in {load_ms:.1} ms, batch_lanes={batch_lanes}, paged_kv_pool={} tok ({:.2} GiB), spec={use_spec}, K={}, max_seq_len={eff_max_seq_len}, prefix_slots={prefix_slots}, auth={})",
-            b.pool().capacity_tokens(),
-            b.pool().bytes() as f64 / GIB as f64,
-            format_draft_steps(draft_steps),
-            serve_config.api_key.is_some()
-        );
-    } else {
-        println!(
-            "bare serve listening on http://{bind_addr} (loaded in {load_ms:.1} ms, spec={use_spec}, K={}, max_seq_len={eff_max_seq_len}, prefix_slots={prefix_slots}, auth={})",
-            format_draft_steps(draft_steps),
-            serve_config.api_key.is_some()
-        );
+    if serve_config.on_listening.is_none() {
+        if let Some(ref b) = batch {
+            println!(
+                "bare serve listening on http://{bind_addr} (loaded in {load_ms:.1} ms, batch_lanes={batch_lanes}, paged_kv_pool={} tok ({:.2} GiB), spec={use_spec}, K={}, max_seq_len={eff_max_seq_len}, prefix_slots={prefix_slots}, auth={})",
+                b.pool().capacity_tokens(),
+                b.pool().bytes() as f64 / GIB as f64,
+                format_draft_steps(draft_steps),
+                serve_config.api_key.is_some()
+            );
+        } else {
+            println!(
+                "bare serve listening on http://{bind_addr} (loaded in {load_ms:.1} ms, spec={use_spec}, K={}, max_seq_len={eff_max_seq_len}, prefix_slots={prefix_slots}, auth={})",
+                format_draft_steps(draft_steps),
+                serve_config.api_key.is_some()
+            );
+        }
     }
 
     if let Some(batch) = batch {

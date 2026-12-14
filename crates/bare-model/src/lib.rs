@@ -19,6 +19,7 @@ pub mod qwen4_spec;
 pub mod qwen4_weights;
 pub mod safetensors;
 pub mod sampling;
+pub mod startup;
 pub mod structured;
 pub mod tokenizer;
 pub mod vision;
