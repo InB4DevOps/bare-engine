@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import shlex
+import signal
 import socket
 import statistics
 import subprocess
@@ -270,7 +271,8 @@ def cmd_lanes(args: argparse.Namespace) -> int:
     cmd = ["flock", GPU_LOCK, args.bare, "serve", args.model, "--port", str(port),
            "--batch-lanes", str(args.lanes), "--mode", args.mode, "--no-color",
            *shlex.split(args.serve_flags)]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Own process group: stopping it must stop bare serve too, not just flock, or the GPU lock stays held.
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
         deadline = time.monotonic() + 900
         while time.monotonic() < deadline:
@@ -288,8 +290,12 @@ def cmd_lanes(args: argparse.Namespace) -> int:
         with concurrent.futures.ThreadPoolExecutor(len(prompts)) as pool:
             together = dict(zip(names, pool.map(lambda x: chat(url, x[1], x[2]), prompts)))
     finally:
-        proc.terminate()
-        proc.wait()
+        os.killpg(proc.pid, signal.SIGINT)
+        try:
+            proc.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
     failures = [n for n in names if alone[n] != together[n]]
     for n in names:
         digest = hashlib.sha256(alone[n].encode()).hexdigest()[:16]

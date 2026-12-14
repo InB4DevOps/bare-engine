@@ -1,0 +1,10 @@
+{
+  "checkpoint": "ceee723005f0fc8f39f24be8d9d95f68",
+  "recorded_on": "v0.9.1 kernels (8054215)",
+  "digests": {
+    "W4A16 fp8_dense=false": "2f52ac0f0162d08a",
+    "W4A16 fp8_dense=true": "b95d85ed7a2c9050",
+    "W4A4 fp8_dense=false": "29b753f87c999cde",
+    "W4A4 fp8_dense=true": "b380224f455c4b33"
+  }
+}
