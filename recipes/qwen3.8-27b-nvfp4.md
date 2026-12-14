@@ -65,22 +65,135 @@ finishes with ordinary target decoding. Use `temperature: 0` for greedy HTTP
 requests. Sampled requests use target sampling. Select one of SoloSpec,
 DFlash2 or MTP at a time.
 
-GB10 release decode throughput (tok/s), one run per mode using the two raw
-prompts under **Reproduce the speed runs**, `--tokens 64 --max-seq-len 384`.
-Loading, prefill and the first token are excluded; graph capture is included.
-All four modes matched the output hash for each prompt.
-
-| Prompt | Target | SoloSpec | MTP 3 | DFlash2 | SoloSpec accepted / trees | Output hash |
-|---|---:|---:|---:|---:|---:|---|
-| Rust (63 emitted, EOS) | 11.63 | 37.89 | 26.34 | 49.62 | 55 / 7 | `5ad927f6d758b503` |
-| Prose (64 emitted) | 11.66 | 18.18 | 15.01 | 12.31 | 48 / 15 | `67e5f6ef6b883167` |
-
 To check exact logits, non-contiguous paths, interrupted generation, reset,
 token limits and EOS with the pinned files:
 
 ```bash
 flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-model --lib \
     solo_tree_logits_commit_reset_and_budget -- --ignored
+```
+
+## DFlash2 vs SoloSpec on DGX Spark
+
+### Warmed decode, including long contexts
+
+**DFlash2 led on Rust. SoloSpec led on prose and all three repeated inputs.**
+At 128K, sharing the cached prefix across tree queries helped bring SoloSpec
+from 16.37 to 47.88 tok/s. That cut decode from 15.57 to 5.33 seconds for
+256 outputs; prefill still took about 119 seconds.
+
+![Warmed GB10 decode throughput before and after SoloSpec tuning](../assets/qwen3.8-drafters-warm.svg)
+
+| Input | Target only | DFlash2 | SoloSpec before | SoloSpec after | After / before |
+|---|---:|---:|---:|---:|---:|
+| Rust | 11.61 | **49.58** | 38.28 | 40.20 | 1.05× |
+| Prose | 11.61 | 12.26 | 18.36 | **19.19** | 1.05× |
+| 16K repeated | 10.31 | 65.62 | 79.05 | **113.77** | 1.44× |
+| 32K repeated | 9.83 | 63.41 | 57.35 | **102.09** | 1.78× |
+| 128K repeated | 7.31 | 38.78 | 16.37 | **47.88** | 2.92× |
+
+These are decode tokens/s from **one warmed run per cell**. Target, DFlash2
+and SoloSpec before tuning used `cbdee10`; SoloSpec after tuning used
+`2690ad4`. Every emitted ID matched target-only. SoloSpec accepted the same
+number of tokens in the same number of trees before and after tuning.
+See the [20 measurements, counters and output hashes](qwen3.8-drafters-warm.csv).
+
+The short inputs are the raw Rust and prose prompts below. For 16K, 32K and
+128K, the benchmark cycles the 10 prose IDs followed by the 21 Rust IDs,
+truncating at the requested length. These synthetic prompts produce highly
+predictable continuations. They measure the cost of reading a long KV cache
+and are a poor predictor of acceptance on new code or documents.
+
+Each mode loads once, warms up with a 40-token Rust request and resets the
+cache before each measured request. Capacity is 131,360 in every mode so even
+at 128K there is room for 256 outputs and a full 32-node tree. Decode rate is
+the number of emitted tokens after the first divided by decode time. It
+excludes loading and prefill.
+
+On Rust, SoloSpec needed seven trees for 62 timed tokens both before and
+after tuning. Keeping the draft's recurrent state in registers reduced
+average time per tree from 231 to 220 ms. Reaching 50 tok/s with the same
+acceptance would require **177 ms per tree**. In the original Nsight Systems
+trace, the six rounds after the first spent 98 ms per round on FP8 projections
+and 74 ms on NVFP4 MLP projections. The gap between scoring and verification
+averaged 0.14 ms.
+
+For comparison, [NVIDIA's Table 6](https://nvlabs.github.io/SoloSpec/downloads/SoloSpec.pdf#page=22)
+reports coding speedups of 4.83× for DFlash2, 4.49× for two-pass SoloSpec
+and 5.51× for an earlier one-pass checkpoint on GB10. Those results cover
+71 prompts at temperature 1. This sweep uses greedy decoding and the released
+two-pass adapter, so the single Rust result cannot reproduce that average.
+BARE also starts each tree with fresh masks. The paper describes carrying
+forward a weighted mix of the previous verifier's top predictions, which
+increased accepted length by 2–4% in their experiments.
+
+To run the [sweep](../crates/bare-model/examples/qwen35_drafter_sweep.rs),
+set the target and SoloSpec variables above, then run the commands below.
+For the before-tuning comparison, copy the example to the same path in a
+checkout of `cbdee10` and run it there as well.
+
+```bash
+export BARE_QWEN35_DFLASH2="$(hf download z-lab/Qwen3.8-27B-DFlash2 config.json model.safetensors \
+    --revision 50307d4c4cde6860d4eee73e2547cd786fe8e8a4 --quiet)"
+cargo build --locked --release -p bare-model --example qwen35_drafter_sweep
+for mode in target dflash2 solospec; do
+    flock /tmp/bare-gpu.lock "${CARGO_TARGET_DIR:-target}/release/examples/qwen35_drafter_sweep" \
+        "$mode" > "$mode.jsonl"
+done
+python3 - <<'PY'
+import json
+reference = {}
+for mode in ("target", "dflash2", "solospec"):
+    rows = [json.loads(line) for line in open(mode + ".jsonl")]
+    assert [r["prompt"] for r in rows] == [21, 10, 16384, 32768, 131072]
+    for r in rows:
+        n, ids = r["prompt"], r["output_ids"]
+        assert r["mode"] == mode and len(ids) == {21: 63, 10: 64}.get(n, 256)
+        assert reference.setdefault(n, ids) == ids, (mode, n)
+        print(mode, n, round(r["decode_tok_s"], 2), "tok/s")
+PY
+```
+
+### Original short-prompt comparison before tuning
+
+On the initial implementation, DFlash2 was 31.5% faster than SoloSpec on
+Rust and SoloSpec was 47.6% faster than DFlash2 on prose. The winner was
+the same in all three trials for each prompt.
+
+![Median greedy decode speed by prompt and drafter, in tokens per second](../assets/qwen3.8-drafters.svg)
+
+| Raw prompt | Target only | DFlash2 | SoloSpec | Output hash |
+|---|---:|---:|---:|---|
+| Rust (21 input, 63 emitted including EOS) | 11.64 | **49.69** | 37.80 | `5ad927f6d758b503` |
+| Prose (10 input, 64 emitted) | 11.65 | 12.31 | **18.17** | `67e5f6ef6b883167` |
+
+These are median decode tokens/s on GB10, release build `5e93498`, with
+three fresh processes per mode and prompt. All [18 trials](qwen3.8-drafters.csv)
+matched their prompt's target-only hash. Timing excludes loading, prefill
+and the first token, and includes decode graph capture.
+
+DFlash2 accepted 53 of 62 proposals on Rust but only 36 of 178 on prose.
+SoloSpec accepted 55 tokens across 7 trees on Rust and 48 across 15 trees
+on prose. SoloSpec counts sibling alternatives as proposals, so comparing
+acceptance percentages directly would penalize the tree.
+
+To reproduce the original timings, build `5e93498` and download both pinned drafters.
+Rotate the order so each mode runs first, second and third once per prompt:
+
+```bash
+modes=(target dflash2 solospec)
+for trial in 0 1 2; do
+    for text in $'fn sum_squares(xs: &[i32]) -> i32 {\n    xs.iter()' \
+                'After the rain, the little garden behind the library'; do
+        for offset in 0 1 2; do
+            mode=${modes[(trial + offset) % 3]}
+            flags=()
+            if [[ $mode != target ]]; then flags=(--drafter "$mode"); fi
+            flock /tmp/bare-gpu.lock "$B" bench "$M" --prompt "$text" \
+                --tokens 64 --max-seq-len 384 "${flags[@]}"
+        done
+    done
+done
 ```
 
 ## DFlash2 greedy decode

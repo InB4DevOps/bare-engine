@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="610" viewBox="0 0 1060 610"
+     role="img" aria-labelledby="title description" font-family="DejaVu Sans, sans-serif" fill="#16293e">
+  <title id="title">DFlash2 vs SoloSpec on Qwen3.8-27B NVFP4</title>
+  <desc id="description">Median greedy decode tokens per second on DGX Spark GB10.
+    Rust: target 11.64, DFlash2 49.69, SoloSpec 37.80.
+    Prose: target 11.65, DFlash2 12.31, SoloSpec 18.17.
+    Each bar represents three fresh runs. Higher is better.</desc>
+  <rect width="1060" height="610" rx="16" fill="#f8fafc"/>
+  <text x="36" y="52" font-size="32" font-weight="bold">DFlash2 vs SoloSpec</text>
+  <text x="1024" y="49" font-size="19" text-anchor="end">Qwen3.8-27B NVFP4 · DGX Spark GB10</text>
+  <text x="36" y="86" font-size="19" fill="#485d74">Greedy decode · Median of 3 runs per mode · Higher is faster</text>
+  <path d="M36 112H1024 M36 345H1024 M36 550H1024" stroke="#cbd5e1"/>
+  <g font-size="17" fill="#495e76" text-anchor="end">
+    <text x="886" y="147">tok/s</text>
+    <text x="1024" y="147">vs target</text>
+  </g>
+  <g font-size="21" font-weight="bold">
+    <text x="36" y="147">Rust</text>
+    <text x="36" y="379">Prose</text>
+  </g>
+  <g font-size="17" text-anchor="middle" fill="#495e76">
+    <text x="176" y="147">0</text>
+    <text x="296" y="147">10</text>
+    <text x="416" y="147">20</text>
+    <text x="536" y="147">30</text>
+    <text x="656" y="147">40</text>
+    <text x="776" y="147">50</text>
+  </g>
+  <path stroke="#d7e0e9" d="M176 162V320 M296 162V320 M416 162V320 M536 162V320 M656 162V320 M776 162V320
+                           M176 388V534 M296 388V534 M416 388V534 M536 388V534 M656 388V534 M776 388V534"/>
+  <g font-size="20">
+    <text x="36" y="195">Target only</text>
+    <text x="36" y="247">DFlash2</text>
+    <text x="36" y="299">SoloSpec</text>
+    <text x="36" y="416">Target only</text>
+    <text x="36" y="468">DFlash2</text>
+    <text x="36" y="520">SoloSpec</text>
+  </g>
+  <!-- Common scale: 12 pixels per token/s, origin x=176. -->
+  <g id="bars">
+    <rect x="176" y="172" width="139.68" height="32" rx="4" fill="#8496ac"/>
+    <rect x="176" y="224" width="596.28" height="32" rx="4" fill="#365bd7"/>
+    <rect x="176" y="276" width="453.60" height="32" rx="4" fill="#008275"/>
+    <rect x="176" y="393" width="139.80" height="32" rx="4" fill="#8496ac"/>
+    <rect x="176" y="445" width="147.72" height="32" rx="4" fill="#365bd7"/>
+    <rect x="176" y="497" width="218.04" height="32" rx="4" fill="#008275"/>
+  </g>
+  <g id="rates" font-size="22" text-anchor="end">
+    <text x="886" y="195">11.64</text>
+    <text x="886" y="247" fill="#2848b4" font-weight="bold">49.69</text>
+    <text x="886" y="299">37.80</text>
+    <text x="886" y="416">11.65</text>
+    <text x="886" y="468">12.31</text>
+    <text x="886" y="520" fill="#006c61" font-weight="bold">18.17</text>
+  </g>
+  <g id="speedups" font-size="20" text-anchor="end" fill="#485d74">
+    <text x="1024" y="195">1.00×</text>
+    <text x="1024" y="247">4.27×</text>
+    <text x="1024" y="299">3.25×</text>
+    <text x="1024" y="416">1.00×</text>
+    <text x="1024" y="468">1.06×</text>
+    <text x="1024" y="520">1.56×</text>
+  </g>
+  <text x="36" y="586" font-size="17" fill="#485d74">64-token budget · 384-token context · All 18 output hashes matched their prompt’s target.</text>
+</svg>
