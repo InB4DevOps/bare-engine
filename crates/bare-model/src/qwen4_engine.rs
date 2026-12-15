@@ -1222,49 +1222,85 @@ impl Qwen4Engine {
         Ok(next)
     }
 
-    // Traverse the matched branch with tentative chain verification. This is a
-    // reference path for backends that don't implement a native tree kernel.
+    /// Evaluate a parent-before-child tree without committing any node. Each
+    /// leaf uses one causal verify block. Siblings never share tentative state.
+    /// The visitor sees each node once, in path order within each leaf, and
+    /// can inspect logits and taps at the supplied row before scratch is reused.
+    pub fn verify_tree_nodes(
+        &mut self,
+        tokens: &[u32],
+        parents: &[i32],
+        mut visit: impl FnMut(&Self, usize, usize),
+    ) -> Result<Vec<u32>, String> {
+        let n = tokens.len();
+        if !(1..=MAX_VERIFY_B).contains(&n) || parents.len() != n || parents[0] != -1
+            || parents.iter().enumerate().skip(1).any(|(i, &p)| p < 0 || p as usize >= i)
+            || tokens.iter().any(|&t| t as usize >= self.vocab_size())
+            || !self.pending.is_empty()
+        {
+            return Err("invalid Qwen4 verification tree or pending block".into());
+        }
+        let mut tops = vec![0; n];
+        let mut seen = [false; MAX_VERIFY_B];
+        let mut path = Vec::with_capacity(n);
+        let mut chain = Vec::with_capacity(n);
+        for leaf in 0..n {
+            if parents.contains(&(leaf as i32)) {
+                continue;
+            }
+            path.clear();
+            let mut node = leaf as i32;
+            while node >= 0 {
+                path.push(node as usize);
+                node = parents[node as usize];
+            }
+            path.reverse();
+            if path.len() > self.max_seq_len - self.pos() {
+                return Err("Qwen4 tree path exceeds context".into());
+            }
+            chain.clear();
+            chain.extend(path.iter().map(|&i| tokens[i]));
+            let (ids, _) = self.verify_block_argmax(&chain)?;
+            for (row, &i) in path.iter().enumerate() {
+                if !seen[i] {
+                    visit(self, i, row);
+                    tops[i] = ids[row];
+                    seen[i] = true;
+                }
+            }
+            self.commit_verified(0)?;
+        }
+        Ok(tops)
+    }
+
     fn verify_tree(
         &mut self,
         tokens: &[u32],
         parents: &[i32],
         budget: usize,
     ) -> Result<AcceptOutcome, String> {
-        self.prewarm_verify_graphs(&[tokens.len()])?;
-        if parents.len() != tokens.len()
-            || parents[0] != -1
-            || parents
-                .iter()
-                .enumerate()
-                .skip(1)
-                .any(|(i, &p)| p < 0 || p as usize >= i)
-        {
-            return Err("invalid Qwen4 verification tree".into());
-        }
+        let tops = self.verify_tree_nodes(tokens, parents, |_, _, _| {})?;
         let mut path = vec![0];
-        let mut chain = vec![tokens[0]];
         let mut emitted = Vec::new();
-        let (hit_stop, taps) = loop {
-            let (top, taps) = self.verify_block_argmax(&chain)?;
-            let token = top[top.len() - 1];
+        let hit_stop = loop {
+            let node = *path.last().unwrap();
+            let token = tops[node];
             emitted.push(token);
-            let stop = self.eos_token_ids().contains(&token) || emitted.len() == budget;
-            let parent = path[path.len() - 1] as i32;
-            let child = (1..tokens.len()).find(|&i| parents[i] == parent && tokens[i] == token);
-            if let Some(child) = child.filter(|_| !stop) {
-                path.push(child);
-                chain.push(token);
-            } else {
-                break (stop, taps);
+            if self.eos_token_ids().contains(&token) || emitted.len() == budget {
+                break true;
             }
+            let Some(child) = (node + 1..tokens.len())
+                .find(|&i| parents[i] == node as i32 && tokens[i] == token)
+            else {
+                break false;
+            };
+            path.push(child);
         };
+        // Replay only the accepted path to compact KV, taps and recurrent state.
+        let chain: Vec<_> = path.iter().map(|&i| tokens[i]).collect();
+        let (_, taps) = self.verify_block_argmax(&chain)?;
         self.commit_verified(path.len())?;
-        Ok(AcceptOutcome {
-            path,
-            emitted,
-            hit_stop,
-            taps,
-        })
+        Ok(AcceptOutcome { path, emitted, hit_stop, taps })
     }
 }
 

@@ -1750,3 +1750,122 @@ fn qwen4_tail_skip_is_bitexact() {
         eprintln!("{mode:?} fp8={fp8}: tail skip == full tail over 3 prefill passes (0 ULP)");
     }
 }
+
+#[test]
+fn qwen4_fixed_suffix_chi_square() {
+    use bare_model::{sampling::sample_fixed_proposal, Rng};
+    const N: usize = 150_000;
+    let suffix = [10, 11, 12, 13, 14];
+    let mut prompt = suffix.to_vec();
+    prompt.extend([0, 1, 2, 3, 4, 5, 0]);
+    prompt.extend(suffix);
+    let lookup = SuffixLookup::new(&prompt);
+    let draft = lookup.propose(7).unwrap();
+    assert_eq!(draft, [0, 1, 2, 3, 4, 5, 0]);
+    for (pos, &candidate) in draft.iter().enumerate() {
+        let mut p = [0.4, 0.25, 0.2, 0.1, 0.05, 0.0];
+        p[..5].rotate_left(pos % 5);
+        let mut counts = [0usize; 6];
+        let mut rng = Rng::from_seed(Some(0x715a_6000 + pos as u64));
+        for _ in 0..N {
+            counts[sample_fixed_proposal(&p, candidate, &mut rng) as usize] += 1;
+        }
+        assert_eq!(counts[5], 0);
+        let chi: f64 = (0..5).map(|i| {
+            let expected = f64::from(p[i]) * N as f64;
+            (counts[i] as f64 - expected).powi(2) / expected
+        }).sum();
+        // Five supported bins, no fitted parameters. Exact chi-square(4) survival.
+        let prob = (-chi / 2.0).exp() * (1.0 + chi / 2.0);
+        eprintln!("pos={pos} N={N} chi2={chi:.6} p={prob:.8} counts={counts:?}");
+        assert!(prob >= 0.01, "position {pos} p={prob}");
+    }
+}
+
+#[test]
+fn qwen4_tree_every_node_equals_plain_path() {
+    let _serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = synthetic();
+    let prompt = fixture("t67").prompt_ids;
+    let mut e = engine_with(&dir, ExpertMode::W4A4, true);
+    e.set_cuda_graphs(true);
+    let mut next = e.prefill(&prompt).unwrap();
+    let mut greedy = Vec::new();
+    for _ in 0..5 {
+        greedy.push(next);
+        next = e.decode_step(next).unwrap();
+    }
+    let parents = [-1, 0, 0, 1, 2, 2, 4, 6];
+    let tokens = [greedy[0], greedy[1] ^ 1, greedy[1], 12, greedy[2], greedy[2] ^ 1, greedy[3], greedy[4]];
+    let mut expected = Vec::new();
+    for node in 0..tokens.len() {
+        e.reset_caches().unwrap();
+        e.prefill(&prompt).unwrap();
+        let mut path = vec![node];
+        while *path.last().unwrap() != 0 {
+            path.push(parents[*path.last().unwrap()] as usize);
+        }
+        for &i in path.iter().rev() {
+            next = e.decode_step(tokens[i]).unwrap();
+        }
+        expected.push((next, bits(e.logits()), taps_bytes(&e, 1)));
+    }
+    e.reset_caches().unwrap();
+    e.prefill(&prompt).unwrap();
+    let mut visited = [0; 8];
+    let tops = e.verify_tree_nodes(&tokens, &parents, |engine, i, row| {
+        visited[i] += 1;
+        let (_, logits, taps) = &expected[i];
+        let start = row * logits.len();
+        assert!(bits(&engine.logits()[start..start + logits.len()]) == *logits, "node {i} logits");
+        assert_eq!(&taps_bytes(engine, row + 1)[row * taps.len()..], taps);
+    }).unwrap();
+    assert_eq!(visited, [1; 8]);
+    assert_eq!(tops, expected.iter().map(|x| x.0).collect::<Vec<_>>());
+    assert_eq!(e.pos(), prompt.len());
+    assert!(e.verify_tree_nodes(&[1, 2], &[-1, 1], |_, _, _| {}).is_err());
+    let out = e.verify_accept_commit(&tokens, Some(&parents), 5).unwrap();
+    assert_eq!(out.path, [0, 2, 4, 6, 7]);
+    assert_eq!(out.emitted, [greedy[1], greedy[2], greedy[3], greedy[4], expected[7].0]);
+    assert!(bits(e.logits()) == expected[7].1);
+    let token = expected[7].0;
+    e.decode_step(token).unwrap();
+    let actual = bits(e.logits());
+    e.reset_caches().unwrap();
+    e.prefill(&prompt).unwrap();
+    for t in greedy.into_iter().chain([token]) {
+        e.decode_step(t).unwrap();
+    }
+    assert!(bits(e.logits()) == actual);
+    eprintln!("8/8 tree nodes identical, committed path and continuation identical");
+}
+
+#[test]
+fn qwen4_sampled_lookup_accepts_and_rejects() {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = synthetic();
+    let mut target = engine(&dir, ExpertMode::W4A4);
+    let mut draft = DFlash2Engine::load(&dir.join("Dflash2"), &target,
+        &MemoryGuard::new(Default::default()), 512).unwrap();
+    let prompt = fixture("t67").prompt_ids;
+    let mut plain = vec![target.prefill(&prompt).unwrap()];
+    while plain.len() < 9 {
+        plain.push(target.decode_step(*plain.last().unwrap()).unwrap());
+    }
+    for reject in [false, true] {
+        let mut history = prompt.clone();
+        let mut source = plain.clone();
+        if reject { source[3] ^= 1; }
+        history.extend(source);
+        history.extend_from_slice(&prompt);
+        target.reset_caches().unwrap();
+        let out = bare_model::qwen4_spec::generate_dflash2_sampled_with_lookup(
+            &mut target, &mut draft, &prompt, SpecOptions { max_new_tokens: 9, draft_steps: 7 },
+            &bare_model::SamplingParams { temperature: 1.0, top_p: 0.0, seed: Some(42), stop: vec![] },
+            &mut SuffixLookup::new(&history), &mut |_| true,
+        ).unwrap();
+        assert_eq!(out.lookup_steps, 1);
+        assert_eq!(out.steps == 1, !reject);
+        assert_eq!(out.generation.token_ids, plain);
+    }
+}

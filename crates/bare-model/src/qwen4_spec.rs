@@ -60,12 +60,27 @@ pub fn generate_dflash2_sampled_stream(
     sampling: &SamplingParams,
     on_tokens: &mut dyn FnMut(&[u32]) -> bool,
 ) -> Result<DflashOutput, String> {
+    generate_dflash2_sampled_with_lookup(
+        target, drafter, prompt, options, sampling, &mut SuffixLookup::new(prompt), on_tokens,
+    )
+}
+
+/// Reuse the caller's verified history index for fixed proposals.
+pub fn generate_dflash2_sampled_with_lookup(
+    target: &mut dyn SpecTargetEngine,
+    drafter: &mut DFlash2Engine,
+    prompt: &[u32],
+    options: SpecOptions,
+    sampling: &SamplingParams,
+    lookup: &mut SuffixLookup,
+    on_tokens: &mut dyn FnMut(&[u32]) -> bool,
+) -> Result<DflashOutput, String> {
     generate(
         target,
         drafter,
         prompt,
         options,
-        None,
+        Some(lookup),
         &mut Policy::new(sampling, None, on_tokens),
     )
 }
@@ -124,7 +139,7 @@ impl<'a, 'schema> Policy<'a, 'schema> {
         vocab: usize,
         logits: &[f32],
         greedy: u32,
-        proposal: Option<(u32, &[f32])>,
+        proposal: Option<(u32, Option<&[f32]>)>,
     ) -> Result<u32, String> {
         if self.sampling.is_greedy() {
             return match &mut self.structured {
@@ -144,7 +159,13 @@ impl<'a, 'schema> Policy<'a, 'schema> {
             ),
         };
         Ok(match proposal {
-            Some((candidate, q)) => {
+            Some((candidate, None)) => {
+                if candidate as usize >= p.len() {
+                    return Err("lookup token outside Qwen4 vocabulary".into());
+                }
+                crate::sampling::sample_fixed_proposal(&p, candidate, &mut self.rng)
+            }
+            Some((candidate, Some(q))) => {
                 let index = candidate as usize;
                 if q[index] > 0.0 && self.rng.next_f32() * q[index] < p[index] {
                     candidate
@@ -300,7 +321,7 @@ fn generate(
                     .propose_skip_drafter(lookup_limit)
                     .or_else(|| index.propose(lookup_limit))
             })
-            .filter(|ids| ids.len() > k);
+            .filter(|ids| ids.len() > k || (!policy.sampling.is_greedy() && ids.len() == k));
         let from_lookup = lookup_proposal.is_some();
         let (draft, q) = if let Some(ids) = lookup_proposal {
             (
@@ -362,7 +383,11 @@ fn generate(
                 for (row, &top) in greedy.iter().enumerate() {
                     let logits = &all_logits[row * vocab..(row + 1) * vocab];
                     let candidate = draft.get(row + 1).copied();
-                    let proposal = candidate.zip(q.get(row).map(Vec::as_slice));
+                    let proposal = if from_lookup {
+                        candidate.map(|id| (id, None))
+                    } else {
+                        candidate.zip(q.get(row).map(|v| Some(v.as_slice())))
+                    };
                     let token = policy.select(vocab, logits, top, proposal)?;
                     let matched = candidate == Some(token);
                     examined += usize::from(candidate.is_some());
