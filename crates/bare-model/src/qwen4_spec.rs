@@ -257,6 +257,31 @@ fn lookup_extend_draft(
     (extended, appended)
 }
 
+/// Lookup continuation that replaces the neural drafter, if any.
+///
+/// Greedy mode skips DFlash2 only when the match is strictly longer than `k`.
+/// A shorter continuation stays on the drafter and is appended into spare
+/// verify rows by [`lookup_extend_draft`]. Sampled mode also accepts a fixed
+/// proposal of length `k` (exact speculative sampling).
+fn lookup_replaces_drafter(
+    index: &SuffixLookup,
+    lookup_limit: usize,
+    k: usize,
+    greedy: bool,
+) -> Option<&[u32]> {
+    if greedy {
+        index
+            .propose_skip_drafter(lookup_limit)
+            .or_else(|| index.propose(lookup_limit))
+            .filter(|ids| ids.len() > k)
+    } else {
+        index
+            .propose_skip_drafter(lookup_limit)
+            .or_else(|| index.propose(lookup_limit))
+            .filter(|ids| ids.len() >= k)
+    }
+}
+
 /// Host-side, one-step-ahead draft-length selector for ordinary Qwen4 decode.
 ///
 /// The K for the upcoming verify step is chosen from the acceptance history
@@ -410,20 +435,17 @@ fn generate(
         let k = adapted_k
             .min(drafter.cfg.block_size - 1)
             .min(max_draft);
-        // A high-confidence verbatim match skips the neural drafter entirely.
-        // In greedy mode, shorter lookup continuations are appended to the DFlash2
-        // draft below instead of replacing it (A3). In sampled mode, fixed suffix
-        // proposals of length >= k are used for exact speculative sampling (Phase 6).
+        // A lookup continuation longer than the neural draft skips DFlash2.
+        // Greedy mode requires a strict surplus (`> k`); a shorter match stays
+        // on the drafter and is appended into spare verify rows below (A3).
+        // Sampled mode also accepts a fixed proposal of length `k`.
         let lookup_proposal = lookup.as_deref().and_then(|index| {
-            let lookup_limit = index.proposal_limit(max_draft);
-            if policy.sampling.is_greedy() {
-                index.propose_skip_drafter(lookup_limit)
-            } else {
-                index
-                    .propose_skip_drafter(lookup_limit)
-                    .or_else(|| index.propose(lookup_limit))
-                    .filter(|ids| ids.len() >= k)
-            }
+            lookup_replaces_drafter(
+                index,
+                index.proposal_limit(max_draft),
+                k,
+                policy.sampling.is_greedy(),
+            )
         });
         let from_lookup = lookup_proposal.is_some();
         let (draft, q) = if let Some(ids) = lookup_proposal {
@@ -712,6 +734,44 @@ mod lookup_extension_tests {
             lookup_extend_draft(mismatched.clone(), Some(&lookup()), 7, false),
             (mismatched, 0)
         );
+    }
+
+    #[test]
+    fn greedy_skips_drafter_when_propose_exceeds_k_and_extends_at_or_below() {
+        let index = lookup();
+        let proposal = index.propose(7).expect("4-token suffix continuation");
+        assert_eq!(proposal, &[1, 2, 3, 4, 20, 21, 22][..]);
+        // This fixture is a short idiom, not a 10-token skip, so the drafter
+        // skip has to come from `propose()`.
+        assert_eq!(index.propose_skip_drafter(7), None);
+
+        // Longer than k: replace the drafter with the lookup continuation.
+        assert!(proposal.len() > 4);
+        assert_eq!(lookup_replaces_drafter(&index, 7, 4, true), Some(proposal));
+        let replaced: Vec<u32> = std::iter::once(50)
+            .chain(proposal.iter().copied())
+            .collect();
+        // The replacement already fills the proposal, so A3 does not append.
+        assert_eq!(
+            lookup_extend_draft(replaced.clone(), Some(&index), 7, true),
+            (replaced, 0)
+        );
+
+        // Not longer than k: keep the drafter. Sampled mode still takes equality.
+        assert_eq!(
+            lookup_replaces_drafter(&index, 7, proposal.len(), true),
+            None
+        );
+        assert_eq!(
+            lookup_replaces_drafter(&index, 7, proposal.len(), false),
+            Some(proposal)
+        );
+        // With the drafter kept, A3 appends the continuation past an agreeing
+        // prefix when spare verify rows remain.
+        let (extended, appended) =
+            lookup_extend_draft(vec![50, 1, 2, 3, 4], Some(&index), 7, false);
+        assert_eq!(extended, vec![50, 1, 2, 3, 4, 20, 21, 22]);
+        assert_eq!(appended, 3);
     }
 
     #[test]

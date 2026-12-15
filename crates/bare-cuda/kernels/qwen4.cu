@@ -672,8 +672,10 @@ extern "C" __global__ void qwen4_hc_up_mix_decode_bf16(
     }
 }
 
-// Frozen copies of the pre-Phase-4 decode HC kernels (commit 2ea931b). Kept only as the
-// byte-equality oracle for the optimized decode kernels in qwen4_kbench; never dispatched.
+// Frozen copies of the pre-Phase-4 decode HC kernels (commit 2ea931b).
+// `qwen4_hc_down_silu_decode_v0_bf16` is the byte-equality oracle only.
+// `qwen4_hc_up_mix_decode_v0_bf16` is that oracle for m >= 2, and the kernel
+// `hc_up_mix_decode` launches when m == 1 (the 256-thread CTA is slower here).
 extern "C" __global__ void qwen4_hc_down_silu_decode_v0_bf16(
     const bf16* __restrict__ normed, const bf16* __restrict__ down,
     bf16* __restrict__ t, int M, int N, int K, float inv_hc) {
