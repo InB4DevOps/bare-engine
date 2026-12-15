@@ -804,7 +804,6 @@ impl Qwen4Kernels {
         Ok(())
     }
 
-<<<<<<< HEAD
     /// Decode HC part 1 (`m` in 1..=8): `scratch [m, 256] = silu(bf16(bf16(normed . down^T) / 4))`.
     /// One warp per (column, row).
     pub fn hc_down_decode(
