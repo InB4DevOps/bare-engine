@@ -149,13 +149,22 @@ the greedy reference here is **BARE running Unsloth**.
 
 The adapter drafts 31 positions alongside the last emitted token. The first
 draft uses all masks. After a completed adapter tree, up to 16 overlapping
-positions start with the previous draft's top prediction for that position.
-These hints affect only the next draft. A history lookup, an interrupted
-path or a forced token resets them.
+positions start with the previous draft's top prediction. Where the last
+tree covered that position, the highest-ranked parent's target prediction
+takes precedence. These hints affect only the next draft. A lookup, an
+interrupted path or a forced token resets them.
 LiteTree scores the top 20 candidates per position and selects 31 nodes.
+
 If the last 16 token IDs occur earlier in the sequence, SoloSpec skips
 the adapter and proposes a single chain from the most recent match.
-The unadapted target verifies either proposal in one batch, following matching
+Otherwise, after an uninterrupted greedy path, SoloSpec can propose a
+branching tree from recent verifier predictions and matching sequences in
+the consumed text. It tries this when accepted paths across all trees in
+the request average at most five tokens including the root.
+Both methods count as lookup hits. If the branching proposal cannot fill
+all 31 nodes, the adapter drafts instead. Predictions from rejected branches
+can suggest tokens, but their KV and recurrent state are discarded.
+The unadapted target verifies every proposal in one batch, following matching
 greedy predictions and committing only the consumed path. `bench` counts
 all 31 non-root nodes per tree as proposals, including sibling alternatives.
 
@@ -177,8 +186,9 @@ copying a second cache. The automatic policy changes proposals, so speed
 depends on how often the adapter needs distant context.
 
 Set `--max-seq-len` to the prompt length plus the generation budget.
-SoloSpec budgets four bytes per token for lookup history and up to 31
-extra temporary KV rows (992 KiB) so verification can run near that limit.
+SoloSpec budgets four bytes per token for lookup history, 416 KiB for
+up to 4,096 verifier rows per request, and up to 31 extra temporary KV
+rows (992 KiB) so verification can run near that limit.
 The rows never extend the requested output budget. Trees that would exceed
 the model's positional limit fall back to ordinary target decoding. Use
 `temperature: 0` for greedy HTTP requests. Sampled requests use target
@@ -194,6 +204,33 @@ flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-model --lib \
 flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-cuda --test kbench \
     qwen35_delta_tail_matches_decode -- --ignored --exact
 ```
+
+### 2K prose on GB10
+
+Branching lookup raised median greedy decode from **17.26 to 20.72 tokens/s**
+on a 2,048-token passage of *Pride and Prejudice*. All three runs exceeded
+20 tokens/s (20.71–20.73, versus 17.26–17.27 at `3c74bcd`). The two
+held-out passages together improved from 15.96 to 19.35 tokens/s (+21.2%),
+pooling by total decode time within each pair.
+
+| Prompt | `3c74bcd` (tokens/s) | Branching lookup (tokens/s) | Change | Trees | Adapter calls |
+|---|---:|---:|---:|---:|---:|
+| 2K prose, ending at token 32,773 | 17.26 | 20.72 | +20.1% | 76 → 127 | 76 → 1 |
+| 2K held out, ending at 65,536 | 15.72 | 18.81 | +19.6% | 84 → 139 | 84 → 2 |
+| 2K held out, ending at 98,304 | 16.21 | 19.93 | +23.0% | 81 → 131 | 81 → 1 |
+| 16K prose, ending at 32,773 | 15.52 | 18.02 | +16.1% | 81 → 138 | 81 → 2 |
+| 16K coding, new implementation | 46.85 | 46.80 | −0.1% | 27 → 27 | 27 → 27 |
+
+On the first passage the target accepted fewer proposed nodes (178 → 128).
+Timed tokens per tree fell from 3.36 to 2.01, but skipping 75 adapter calls
+cut average time per tree from 194.40 to 96.89 ms. The coding turn kept
+its longer adapter paths.
+
+These are medians from three alternating pairs of release builds (AB/BA/AB).
+Each build warmed up on each prompt, then restored the prompt checkpoint
+and generated 256 tokens. Timing covers the 255 tokens after the first
+prediction. All 30 warmups and 30 timed generations matched the greedy
+target's token IDs and stop reasons.
 
 ### 16K coding turns on GB10
 

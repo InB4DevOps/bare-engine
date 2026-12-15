@@ -5,6 +5,8 @@ use crate::{DType, SafetensorsArchive};
 use bare_cuda::kernels::InklingKernels;
 use bare_cuda::qwen35_kernels::solo::*;
 use sha2::{Digest, Sha256};
+mod transitions;
+use transitions::Transitions;
 
 const BLOCK: usize = 32;
 const K: usize = 20;
@@ -114,6 +116,7 @@ impl Pair {
             WORK_BYTES,
             TOP_BYTES,
             LATTICE_BYTES,
+            Transitions::BYTES,
         ]
         .iter()
         .map(|n| n.next_multiple_of(256) as u64)
@@ -210,6 +213,7 @@ impl Pair {
             top: managed(TOP_BYTES)?,
             lattice: managed(LATTICE_BYTES)?,
             history: Vec::with_capacity(e.capacity),
+            transitions: Transitions::default(),
             lookup_hits: 0,
             block: None,
             proposed: 0,
@@ -334,6 +338,11 @@ struct Verified {
 }
 
 impl Verified {
+    fn continues(&self, position: usize, root: u32) -> bool {
+        position == self.start + self.path.len()
+            && root == self.winners[self.path[self.path.len() - 1]]
+    }
+
     // Seed up to half of the new draft with overlapping predictions. The
     // root replaces the prediction at its position; later rows are hints
     // only and must still go through both the adapter and the verifier.
@@ -341,7 +350,7 @@ impl Verified {
         let mut ids = [MASK; BLOCK];
         ids[0] = root;
         let consumed = self.path.len();
-        if position == self.start + consumed && root == self.winners[self.path[consumed - 1]] {
+        if self.continues(position, root) {
             let count = (BLOCK - 1).saturating_sub(consumed).min(BLOCK / 2);
             if count > 0 && self.tree.predictions[0] != MASK {
                 ids[1..=count].copy_from_slice(&self.tree.predictions[consumed..consumed + count]);
@@ -374,6 +383,7 @@ pub(super) struct Solo {
     lattice: DeviceBuffer,
     // Only consumed inputs, including the current root during lookup.
     pub(super) history: Vec<u32>,
+    transitions: Transitions,
     lookup_hits: usize,
     block: Option<Verified>,
     proposed: usize,
@@ -383,6 +393,7 @@ pub(super) struct Solo {
 impl Solo {
     pub(super) fn clear(&mut self) {
         self.history.clear();
+        self.transitions.clear();
         self.lookup_hits = 0;
         self.block = None;
         self.proposed = 0;
@@ -436,7 +447,7 @@ impl Qwen35Engine {
         self.solo.as_ref().map(|s| s.proposed / (BLOCK - 1))
     }
 
-    /// Trees proposed from token history instead of the adapter this request.
+    /// Trees proposed from token history or verifier rows instead of the adapter.
     pub fn solospec_lookup_hits(&self) -> usize {
         self.solo.as_ref().map_or(0, |s| s.lookup_hits)
     }
@@ -494,6 +505,14 @@ impl Qwen35Engine {
                     )
                     .map_err(cuda)?;
             } else {
+                self.kernels
+                    .solo_verify_top(
+                        &self.stream,
+                        s.scores.as_device_ptr(),
+                        s.work.as_device_ptr(),
+                        s.lattice.as_device_ptr(),
+                    )
+                    .map_err(cuda)?;
                 s.dense
                     .argmax_rows_strided(
                         &self.stream,
@@ -530,14 +549,25 @@ impl Qwen35Engine {
     fn verify_solo(&mut self, tree: Tree, remaining: usize) -> Result<(), String> {
         let s = self.solo.as_mut().unwrap();
         // The previous path commit must finish before these managed writes.
-        let (paths, order) = unsafe { s.paths.as_host_slice_mut::<u32>() }.split_at_mut(PATH_WORDS);
-        paths.copy_from_slice(tree.paths.as_flattened());
-        order.copy_from_slice(&tree.recurrence_order());
+        let (paths, order) = unsafe { s.paths.as_host_slice_mut::<std::mem::MaybeUninit<u32>>() }
+            .split_at_mut(PATH_WORDS);
+        paths.write_copy_of_slice(tree.paths.as_flattened());
+        order.write_copy_of_slice(&tree.recurrence_order());
         self.solo_forward(&tree.tokens, Pass::Verify)?;
         let s = self.solo.as_mut().unwrap();
         let mut bytes = [[0; 4]; BLOCK];
         copy_from_device_sync(bytes.as_flattened_mut(), s.work.as_device_ptr()).map_err(cuda)?;
         let winners = bytes.map(u32::from_ne_bytes);
+        // The verifier pass has synchronized, and its argmax still comes
+        // independently from the full, sampleable target vocabulary.
+        // A first-round lookup may skip drafting, leaving the rest of the
+        // lattice uninitialized. solo_verify_top writes exactly BLOCK rows.
+        let top = unsafe {
+            s.lattice.as_host_slice::<std::mem::MaybeUninit<u32>>()[..BLOCK * TOP_WORDS]
+                .assume_init_ref()
+        };
+        s.transitions
+            .record(&tree.tokens, top, self.sampleable_vocab);
         let mut path = vec![0];
         while path.len() < remaining {
             let parent = *path.last().unwrap();
@@ -566,15 +596,20 @@ impl Qwen35Engine {
     // The logical cursor may stop anywhere (EOS, caller cancellation or
     // a forced token). Replay only consumed delta factors, never rejected KV.
     pub(super) fn finish_solo_block(&mut self) -> Result<(), String> {
+        self.commit_solo_block().map(drop)
+    }
+
+    // Keep the CPU tree for proposal scoring while the GPU commits the path.
+    fn commit_solo_block(&mut self) -> Result<Option<Verified>, String> {
         let Some(s) = &mut self.solo else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(block) = s.block.take() else {
-            return Ok(());
+            return Ok(None);
         };
         let count = self.position - block.start;
         if count == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let last = block.path[count - 1];
         unsafe {
@@ -589,8 +624,9 @@ impl Qwen35Engine {
                     block.start as u32,
                     s.paths.as_device_ptr() + (last * (BLOCK + 1) * 4) as u64,
                 )
-                .map_err(cuda)
+                .map_err(cuda)?;
         }
+        Ok(Some(block))
     }
 
     pub(super) fn solo_step(&mut self, token: u32, remaining: usize) -> Result<u32, String> {
@@ -615,25 +651,35 @@ impl Qwen35Engine {
         if remaining < 2 || self.kv_capacity - self.position < BLOCK {
             return self.decode_step(token);
         }
-        let ids = match &s.block {
-            Some(b) => b.draft_ids(self.position, token),
-            None => {
-                let mut ids = [MASK; BLOCK];
-                ids[0] = token;
-                ids
-            }
-        };
         self.ctx.set_current().map_err(cuda)?;
         self.valid = false;
-        self.finish_solo_block()?;
+        let previous = self.commit_solo_block()?;
         let s = self.solo.as_mut().unwrap();
         s.history.push(token);
-        let tree = if let Some(tree) = Tree::lookup(&s.history) {
+        let lookup = Tree::lookup(&s.history).or_else(|| {
+            let block = previous.as_ref()?;
+            // Count accepted children across all verified trees, including
+            // lookups. Keep drafting when paths average over five tokens.
+            let rounds = s.proposed / (BLOCK - 1);
+            if s.accepted > 4 * rounds || !block.continues(self.position, token) {
+                return None;
+            }
+            s.transitions.propose(&s.history, block)
+        });
+        let tree = if let Some(tree) = lookup {
             s.lookup_hits += 1;
             // Normally draft_solo synchronizes before verify_solo reuses paths.
             self.stream.synchronize().map_err(cuda)?;
             tree
         } else {
+            let ids = match &previous {
+                Some(b) => b.draft_ids(self.position, token),
+                None => {
+                    let mut ids = [MASK; BLOCK];
+                    ids[0] = token;
+                    ids
+                }
+            };
             self.draft_solo(&ids)?
         };
         self.verify_solo(tree, remaining)?;
@@ -763,6 +809,111 @@ mod tests {
     }
 
     #[test]
+    fn solo_transition_tree_backs_off_to_the_overlapping_position() {
+        let mut transitions = Transitions::default();
+        let mut tree = Tree::new(1);
+        for token in 2..=BLOCK as u32 {
+            tree.push(0, token);
+        }
+        let mut top = [[MASK; TOP_WORDS]; BLOCK];
+        for row in &mut top {
+            row[0] = 3;
+            row[K] = 0f32.to_bits();
+        }
+        // Token 90 won, but was never verified as an input. Candidate 2
+        // predicts 77, while the rest of the overlapping rows predict 3.
+        top[0][0] = 90;
+        top[0][1] = 2;
+        top[1][0] = 77;
+        transitions.record(&tree.tokens, top.as_flattened(), 100);
+        let block = Verified {
+            start: 5,
+            tree,
+            winners: [90; BLOCK],
+            path: vec![0],
+        };
+        let history = [40, 40, 41, 42, 43, 1, 90];
+        let proposed = transitions.propose(&history, &block).unwrap();
+        assert_eq!(&proposed.tokens[..2], &[90, 3]);
+        assert!(proposed.tokens.contains(&77));
+        assert!(!proposed.tokens.contains(&40));
+        transitions.clear();
+        assert!(transitions.propose(&history, &block).is_none());
+        // A single reachable edge (90 -> 77) cannot fill the verifier.
+        // Discard the partial tree so the adapter can draft instead.
+        transitions.record(&[90], &top[1], 100);
+        assert!(transitions.propose(&history, &block).is_none());
+    }
+
+    #[test]
+    fn solo_transition_tree_weights_recent_rows_and_bounds_fanout() {
+        let mut transitions = Transitions::default();
+        let mut top = [[0u32; TOP_WORDS]; BLOCK];
+        for (i, row) in top.iter_mut().enumerate() {
+            for rank in 0..K {
+                row[rank] = (K * i + rank) as u32;
+                row[K + rank] = (-(rank as f32)).to_bits();
+            }
+        }
+        let block = Verified {
+            start: 0,
+            tree: Tree::new(1),
+            winners: [1; BLOCK],
+            path: vec![0],
+        };
+        transitions.record(&[1; BLOCK], top.as_flattened(), 10000);
+        let history: Vec<_> = (1000..3000).flat_map(|x| [x, 1]).collect();
+        let tree = transitions.propose(&history, &block).unwrap();
+        assert_eq!(tree.tokens[1], ((BLOCK - 1) * K) as u32);
+        assert_eq!(tree.tokens.len(), BLOCK);
+        for node in 1..BLOCK {
+            assert_eq!(tree.paths[node][0], 1);
+            assert!(tree.tokens[node] >= ((BLOCK - 4) * K) as u32);
+            assert!(!tree.tokens[..node].contains(&tree.tokens[node]));
+        }
+    }
+
+    #[test]
+    fn solo_transition_tree_requires_a_continuation_and_rechecks_every_edge() {
+        let mut tree = Tree::new(1);
+        for token in 2..=BLOCK as u32 {
+            tree.push(0, token);
+        }
+        let block = Verified {
+            start: 10,
+            tree,
+            winners: [2; BLOCK],
+            path: vec![0],
+        };
+        assert!(block.continues(11, 2));
+        assert!(!block.continues(10, 2));
+        assert!(!block.continues(11, 3));
+        let mut transitions = Transitions::default();
+        assert!(transitions.propose(&[1, 2], &block).is_none());
+        let mut top = [[0u32; TOP_WORDS]; BLOCK];
+        for row in &mut top {
+            for rank in 0..K {
+                row[rank] = rank as u32 + 3;
+                row[K + rank] = (-(rank as f32)).to_bits();
+            }
+        }
+        // The root row's most likely token is padding. The first valid
+        // candidate must be used instead, even on an off-path row.
+        top[1][0] = 100;
+        transitions.record(&block.tree.tokens, top.as_flattened(), 100);
+        let proposed = transitions.propose(&[1, 2], &block).unwrap();
+        assert_eq!(&proposed.tokens[..2], &[2, 4]);
+        assert_eq!(proposed.predictions, [MASK; BLOCK - 1]);
+        assert_eq!(proposed.tokens.len(), BLOCK);
+        for (i, path) in proposed.paths.iter().enumerate().skip(1) {
+            assert!(proposed.tokens[i] < 100);
+            assert!((path[path[0] as usize] as usize) < i);
+        }
+        transitions.clear();
+        assert!(transitions.propose(&[2, 3], &block).is_none());
+    }
+
+    #[test]
     fn solo_rejects_mismatched_checkpoint() {
         assert!(check_hash("adapter", &[1, 2, 3], ADAPTER_HASH).is_err());
     }
@@ -807,6 +958,27 @@ mod tests {
             "padded row log p={lp}, concentrated row log p={sharp}"
         );
         assert_eq!(&top[..2], &[0, VOCAB as u32 - 1]);
+        // Verification needs one additional row and must not overwrite
+        // either the draft top rows or the full target logits.
+        unsafe {
+            s.scores.as_host_slice_mut::<f32>()[31 * VOCAB + 77] = 90.;
+            e.kernels
+                .solo_verify_top(
+                    &e.stream,
+                    s.scores.as_device_ptr(),
+                    s.work.as_device_ptr(),
+                    s.lattice.as_device_ptr(),
+                )
+                .unwrap();
+        }
+        e.stream.synchronize().unwrap();
+        let verified = unsafe { s.lattice.as_host_slice::<u32>() };
+        assert_eq!(&verified[..31 * TOP_WORDS], top);
+        assert_eq!(verified[31 * TOP_WORDS], 77);
+        assert_eq!(
+            unsafe { s.scores.as_host_slice::<f32>() }[31 * VOCAB + 77],
+            90.
+        );
     }
 
     fn check_lora_projection(e: &Qwen35Engine) {
@@ -1052,6 +1224,32 @@ mod tests {
                 logits.push(e.logits().to_vec());
             }
             assert_eq!(e.solospec_counts(), (0, 0));
+            if n == 13 {
+                // With only 16 tokens at the next root, a preceding 16-token
+                // match is impossible even if the model keeps repeating 42.
+                // Place the next root on a rejected branch. Its distribution
+                // can suggest a tree, but even its first logit must be recomputed.
+                e.reset_caches().unwrap();
+                e.prefill(&prompt).unwrap();
+                let mut tree = Tree::new(ids[0]);
+                tree.push(0, ids[1]);
+                tree.push(1, (ids[2] + 1) % 10000);
+                tree.push(2, ids[2]);
+                for parent in 3..BLOCK - 1 {
+                    tree.push(parent, 77);
+                }
+                e.verify_solo(tree, 10).unwrap();
+                for i in 0..3 {
+                    assert_eq!(e.greedy_step(ids[i], 10 - i).unwrap(), ids[i + 1]);
+                    assert_eq!(e.logits(), logits[i]);
+                }
+                assert_eq!(e.solospec_trees(), Some(2));
+                assert_eq!(e.solospec_lookup_hits(), 1);
+                assert!(Tree::lookup(&e.solo.as_ref().unwrap().history).is_none());
+                // Interrupt that proposal after the root, committing only it.
+                assert_eq!(e.decode_step(ids[3]).unwrap(), ids[4]);
+                assert_eq!(e.logits(), logits[3]);
+            }
             e.reset_caches().unwrap();
             assert_eq!(e.prefill(&prompt).unwrap(), ids[0]);
             // Force a non-contiguous path through siblings, then interrupt it.
