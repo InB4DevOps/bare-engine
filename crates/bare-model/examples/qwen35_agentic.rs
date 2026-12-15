@@ -12,6 +12,17 @@ use std::{env, path::PathBuf, time::Instant};
 #[path = "qwen35_agentic/fixtures.rs"]
 mod fixtures;
 
+const MODES: &str = "expected target|mtp1|dflash2|solospec";
+const RUST: &[u32] = &[
+    8556, 2542, 625, 39507, 51532, 25, 43112, 72, 18, 17, 2387, 1411, 585, 18, 17, 313, 198, 262,
+    11604, 18879, 363,
+];
+
+fn repeat(n: usize) -> Vec<u32> {
+    let prose = [5836, 279, 10849, 11, 279, 2545, 13159, 4661, 279, 6522];
+    prose.iter().chain(RUST).copied().cycle().take(n).collect()
+}
+
 fn hash(ids: &[u32]) -> String {
     let mut h = Sha256::new();
     for id in ids {
@@ -20,23 +31,31 @@ fn hash(ids: &[u32]) -> String {
     format!("{:x}", h.finalize())
 }
 
-fn load(solo: bool) -> Result<Qwen35Engine, Box<dyn std::error::Error>> {
+fn load(mode: &str) -> Result<Qwen35Engine, Box<dyn std::error::Error>> {
     let model = PathBuf::from(env::var("BARE_QWEN35_MODEL")?);
     let ctx = CudaContext::primary(&CudaDevice::get(0)?)?;
     let guard = MemoryGuard::new(MemoryGuardConfig {
         max_mem_bytes: Some(64 << 30),
         ..Default::default()
     });
-    let mut e = if solo {
-        Qwen35Engine::load_with_solospec(
+    let mut e = match mode {
+        "target" => Qwen35Engine::load_with_mtp_depth(&model, ctx, &guard, 262144, 0)?,
+        "mtp1" => Qwen35Engine::load_with_mtp_depth(&model, ctx, &guard, 262144, 1)?,
+        "dflash2" => Qwen35Engine::load_with_dflash2(
+            &model,
+            ctx,
+            &guard,
+            262144,
+            &PathBuf::from(env::var("BARE_QWEN35_DFLASH2")?),
+        )?,
+        "solospec" => Qwen35Engine::load_with_solospec(
             &model,
             ctx,
             &guard,
             262144,
             &PathBuf::from(env::var("BARE_QWEN35_SOLOSPEC")?),
-        )?
-    } else {
-        Qwen35Engine::load_with_mtp_depth(&model, ctx, &guard, 262144, 0)?
+        )?,
+        _ => return Err(MODES.into()),
     };
     e.configure_prefix_cache(Some(2))?;
     Ok(e)
@@ -51,6 +70,8 @@ fn turn(
 ) -> Result<(GenOutput, (u32, Vec<f32>)), String> {
     let started = Instant::now();
     let mut used = e.begin_request(ids, true)?;
+    assert_eq!(e.mtp_counts(), (0, 0));
+    assert_eq!(e.dflash2_counts(), (0, 0));
     assert_eq!(e.solospec_counts(), (0, 0));
     assert_eq!(e.solospec_lookup_hits(), 0);
     let first = if let Some((id, logits)) = saved {
@@ -69,6 +90,11 @@ fn turn(
         prediction
     };
     let logits = e.logits().to_vec();
+    // Finish asynchronous checkpoint copies outside the decode timer.
+    CudaDevice::get(0)
+        .and_then(|device| CudaContext::primary(&device))
+        .and_then(|ctx| ctx.synchronize())
+        .map_err(|err| err.to_string())?;
     let out = generate_prefilled_stream(
         e,
         first,
@@ -83,26 +109,21 @@ fn turn(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
-    let mode = args.next().ok_or("expected target|solospec")?;
-    let n = args.next().ok_or("expected length|controls")?;
+    let mode = args.next().ok_or(MODES)?;
+    let n = args
+        .next()
+        .ok_or("expected length|controls|repeat16k|repeat32k")?;
     let repeats: usize = args.next().ok_or("expected replays")?.parse()?;
     let model = PathBuf::from(env::var("BARE_QWEN35_MODEL")?);
     let tok = BareTokenizer::from_dir(&model)?;
-    let cases = if n == "controls" {
-        let rust = vec![
-            8556, 2542, 625, 39507, 51532, 25, 43112, 72, 18, 17, 2387, 1411, 585, 18, 17, 313,
-            198, 262, 11604, 18879, 363,
-        ];
-        let prose = vec![5836, 279, 10849, 11, 279, 2545, 13159, 4661, 279, 6522];
-        let repeat = prose
-            .into_iter()
-            .chain(rust.iter().copied())
-            .cycle()
-            .take(32768)
-            .collect();
-        vec![("rust".to_string(), rust), ("repeat".to_string(), repeat)]
-    } else {
-        fixtures::cases(&model, n.parse()?)?
+    let cases = match n.as_str() {
+        "controls" => vec![
+            ("rust".to_string(), RUST.to_vec()),
+            ("repeat".to_string(), repeat(32768)),
+        ],
+        "repeat16k" => vec![("repeat".to_string(), repeat(16384))],
+        "repeat32k" => vec![("repeat".to_string(), repeat(32768))],
+        _ => fixtures::cases(&model, n.parse()?)?,
     };
     let common = cases
         .iter()
@@ -112,11 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(0)
         / 2048
         * 2048;
-    let mut engine = load(match mode.as_str() {
-        "solospec" => true,
-        "target" => false,
-        _ => return Err("expected target|solospec".into()),
-    })?;
+    let mut engine = load(&mode)?;
     for (case, ids) in cases {
         let budget = if case == "rust" { 64 } else { 256 };
         let mut saved = None;
@@ -125,6 +142,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             saved = Some(first);
             let trees = engine.solospec_trees().unwrap_or(0);
             let hits = engine.solospec_lookup_hits();
+            let (proposed, accepted) = match mode.as_str() {
+                "mtp1" => engine.mtp_counts(),
+                "dflash2" => engine.dflash2_counts(),
+                _ => engine.solospec_counts(),
+            };
             let stop = if engine.is_stop_token(*out.token_ids.last().unwrap()) {
                 "eos"
             } else {
@@ -144,7 +166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "mode": mode, "case": case, "hash": hash(&ids), "length": ids.len(),
                     "run": run, "warmup": run == 0, "stop": stop, "ids": out.token_ids,
                     "decode_ms": out.decode_ms, "decode_tok_s": out.decode_tok_s,
-                    "trees": trees, "accepted": engine.solospec_counts().1,
+                    "trees": trees, "proposed": proposed, "accepted": accepted,
                     "hits": hits, "adapter_calls": trees - hits
                 })
             );
@@ -156,6 +178,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_lengths() {
+        let short = repeat(16384);
+        let long = repeat(32768);
+        assert_eq!(long[..16384], short);
+        // Pin both prompts to the prose/Rust cycle in qwen35_drafter_sweep.
+        assert_eq!(
+            hash(&short),
+            "56a6fa581a1329cf5950b880164ca61ab8fcbb83c1746f1d9eb68c6dad5a4161"
+        );
+        assert_eq!(
+            hash(&long),
+            "f9b4add45b4a160f2d9cd2cfd1822079149d53eb206602580c05e89b41a06fbc"
+        );
+    }
 
     #[test]
     #[ignore = "pinned tokenizer, source revision"]
@@ -188,7 +226,7 @@ mod tests {
     #[test]
     #[ignore = "pinned GB10 SoloSpec"]
     fn cold_and_restored_turns() {
-        let mut engine = load(true).unwrap();
+        let mut engine = load("solospec").unwrap();
         let mut ids: Vec<u32> = (0..2400).collect();
         let (cold, first) = turn(&mut engine, &ids, 2048, None, 45).unwrap();
         assert!(engine.solospec_lookup_hits() <= engine.solospec_trees().unwrap());

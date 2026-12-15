@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="820" viewBox="0 0 1200 820" font-family="DejaVu Sans, sans-serif" role="img" aria-labelledby="title description">
+<title id="title">Qwen3.8-27B NVFP4 — Agentic coding on DGX Spark GB10</title>
+<desc id="description">16,384 input tokens: Target only 10.40, MTP-1 16.82, DFlash2 32.27, SoloSpec 60.90 tok/s. 32,768 input tokens: Target only 9.96, MTP-1 15.99, DFlash2 28.10, SoloSpec 51.52 tok/s. Each run pools decoded tokens and time across all four tasks. Every output matched target-only decoding.</desc>
+<rect x="0" y="0" width="1200" height="820" rx="0" fill="#FFFFFF"/>
+<rect x="0" y="0" width="1200" height="158" rx="0" fill="#10243D"/>
+<rect x="40" y="36" width="6" height="9" rx="2" fill="#51DDC3"/>
+<rect x="49" y="30" width="6" height="15" rx="2" fill="#51DDC3"/>
+<rect x="58" y="23" width="6" height="22" rx="2" fill="#51DDC3"/>
+<text x="79" y="44" text-anchor="start" font-size="18" fill="#77E6D1" font-weight="700" letter-spacing="1.4">QWEN3.8-27B   /   NVFP4</text>
+<text x="1158" y="44" text-anchor="end" font-size="19" fill="#CFDCEA" font-weight="400" letter-spacing="0">NVIDIA DGX Spark  ·  GB10</text>
+<text x="38" y="97" text-anchor="start" font-size="40" fill="#FFFFFF" font-weight="700" letter-spacing="0">Agentic coding</text>
+<text x="40" y="133" text-anchor="start" font-size="20" fill="#CBD9EA" font-weight="400" letter-spacing="0">Decode throughput across four Rust tasks: new code, function edit, compiler fix and documentation.</text>
+<text x="40" y="205" text-anchor="start" font-size="15" fill="#50647B" font-weight="700" letter-spacing="1.1">INPUT</text>
+<text x="165" y="205" text-anchor="start" font-size="15" fill="#50647B" font-weight="700" letter-spacing="1.1">MODE</text>
+<text x="1022" y="205" text-anchor="end" font-size="15" fill="#50647B" font-weight="700" letter-spacing="1.1">TOK/S</text>
+<text x="1158" y="205" text-anchor="end" font-size="15" fill="#50647B" font-weight="700" letter-spacing="1.1">SPEEDUP</text>
+<text x="335.0" y="205" text-anchor="middle" font-size="17" fill="#50647B" font-weight="400" letter-spacing="0">0</text>
+<text x="415.0" y="205" text-anchor="middle" font-size="17" fill="#50647B" font-weight="400" letter-spacing="0">10</text>
+<text x="495.0" y="205" text-anchor="middle" font-size="17" fill="#50647B" font-weight="400" letter-spacing="0">20</text>
+<text x="575.0" y="205" text-anchor="middle" font-size="17" fill="#50647B" font-weight="400" letter-spacing="0">30</text>
+<text x="655.0" y="205" text-anchor="middle" font-size="17" fill="#50647B" font-weight="400" letter-spacing="0">40</text>
+<text x="735.0" y="205" text-anchor="middle" font-size="17" fill="#50647B" font-weight="400" letter-spacing="0">50</text>
+<text x="815.0" y="205" text-anchor="middle" font-size="17" fill="#50647B" font-weight="400" letter-spacing="0">60</text>
+<text x="895.0" y="205" text-anchor="middle" font-size="17" fill="#50647B" font-weight="400" letter-spacing="0">70</text>
+<path d="M40 224L1160 224" stroke="#D3DFEA"/>
+<text x="40" y="282" text-anchor="start" font-size="31" fill="#112844" font-weight="700" letter-spacing="0">16K</text>
+<text x="40" y="310" text-anchor="start" font-size="16" fill="#50647B" font-weight="400" letter-spacing="0">16,384</text>
+<text x="40" y="332" text-anchor="start" font-size="16" fill="#50647B" font-weight="400" letter-spacing="0">tokens</text>
+<path d="M335.0 243L335.0 447" stroke="#A9BBCE"/>
+<path d="M415.0 243L415.0 447" stroke="#E1E9F1"/>
+<path d="M495.0 243L495.0 447" stroke="#E1E9F1"/>
+<path d="M575.0 243L575.0 447" stroke="#E1E9F1"/>
+<path d="M655.0 243L655.0 447" stroke="#E1E9F1"/>
+<path d="M735.0 243L735.0 447" stroke="#E1E9F1"/>
+<path d="M815.0 243L815.0 447" stroke="#E1E9F1"/>
+<path d="M895.0 243L895.0 447" stroke="#E1E9F1"/>
+<g id="target-16384">
+<rect x="335" y="254" width="83.167" height="26" rx="4" fill="#8798AE"/>
+<text x="165" y="274" text-anchor="start" font-size="21" fill="#112844" font-weight="400" letter-spacing="0">Target only</text>
+<text x="1022" y="275" text-anchor="end" font-size="23" fill="#112844" font-weight="700" letter-spacing="0">10.40</text>
+<rect x="1044" y="249" width="116" height="36" rx="9" fill="#F0F4F9"/>
+<text x="1102" y="274" text-anchor="middle" font-size="20" fill="#50647B" font-weight="400" letter-spacing="0">1.00×</text>
+</g>
+<g id="mtp1-16384">
+<rect x="335" y="306" width="134.593" height="26" rx="4" fill="#8A63D7"/>
+<text x="165" y="326" text-anchor="start" font-size="21" fill="#112844" font-weight="400" letter-spacing="0">MTP-1</text>
+<text x="1022" y="327" text-anchor="end" font-size="23" fill="#112844" font-weight="700" letter-spacing="0">16.82</text>
+<rect x="1044" y="301" width="116" height="36" rx="9" fill="#F0F4F9"/>
+<text x="1102" y="326" text-anchor="middle" font-size="20" fill="#50647B" font-weight="400" letter-spacing="0">1.62×</text>
+</g>
+<g id="dflash2-16384">
+<rect x="335" y="358" width="258.165" height="26" rx="4" fill="#3474DC"/>
+<text x="165" y="378" text-anchor="start" font-size="21" fill="#112844" font-weight="400" letter-spacing="0">DFlash2</text>
+<text x="1022" y="379" text-anchor="end" font-size="23" fill="#112844" font-weight="700" letter-spacing="0">32.27</text>
+<rect x="1044" y="353" width="116" height="36" rx="9" fill="#F0F4F9"/>
+<text x="1102" y="378" text-anchor="middle" font-size="20" fill="#50647B" font-weight="400" letter-spacing="0">3.10×</text>
+</g>
+<g id="solospec-16384">
+<rect x="335" y="410" width="487.198" height="26" rx="4" fill="#009882"/>
+<text x="165" y="430" text-anchor="start" font-size="21" fill="#112844" font-weight="700" letter-spacing="0">SoloSpec</text>
+<text x="1022" y="431" text-anchor="end" font-size="23" fill="#112844" font-weight="700" letter-spacing="0">60.90</text>
+<rect x="1044" y="405" width="116" height="36" rx="9" fill="#D3F5ED"/>
+<text x="1102" y="430" text-anchor="middle" font-size="20" fill="#006857" font-weight="700" letter-spacing="0">5.86×</text>
+</g>
+<path d="M40 469L1160 469" stroke="#CBD9E7"/>
+<text x="40" y="527" text-anchor="start" font-size="31" fill="#112844" font-weight="700" letter-spacing="0">32K</text>
+<text x="40" y="555" text-anchor="start" font-size="16" fill="#50647B" font-weight="400" letter-spacing="0">32,768</text>
+<text x="40" y="577" text-anchor="start" font-size="16" fill="#50647B" font-weight="400" letter-spacing="0">tokens</text>
+<path d="M335.0 488L335.0 692" stroke="#A9BBCE"/>
+<path d="M415.0 488L415.0 692" stroke="#E1E9F1"/>
+<path d="M495.0 488L495.0 692" stroke="#E1E9F1"/>
+<path d="M575.0 488L575.0 692" stroke="#E1E9F1"/>
+<path d="M655.0 488L655.0 692" stroke="#E1E9F1"/>
+<path d="M735.0 488L735.0 692" stroke="#E1E9F1"/>
+<path d="M815.0 488L815.0 692" stroke="#E1E9F1"/>
+<path d="M895.0 488L895.0 692" stroke="#E1E9F1"/>
+<g id="target-32768">
+<rect x="335" y="499" width="79.669" height="26" rx="4" fill="#8798AE"/>
+<text x="165" y="519" text-anchor="start" font-size="21" fill="#112844" font-weight="400" letter-spacing="0">Target only</text>
+<text x="1022" y="520" text-anchor="end" font-size="23" fill="#112844" font-weight="700" letter-spacing="0">9.96</text>
+<rect x="1044" y="494" width="116" height="36" rx="9" fill="#F0F4F9"/>
+<text x="1102" y="519" text-anchor="middle" font-size="20" fill="#50647B" font-weight="400" letter-spacing="0">1.00×</text>
+</g>
+<g id="mtp1-32768">
+<rect x="335" y="551" width="127.928" height="26" rx="4" fill="#8A63D7"/>
+<text x="165" y="571" text-anchor="start" font-size="21" fill="#112844" font-weight="400" letter-spacing="0">MTP-1</text>
+<text x="1022" y="572" text-anchor="end" font-size="23" fill="#112844" font-weight="700" letter-spacing="0">15.99</text>
+<rect x="1044" y="546" width="116" height="36" rx="9" fill="#F0F4F9"/>
+<text x="1102" y="571" text-anchor="middle" font-size="20" fill="#50647B" font-weight="400" letter-spacing="0">1.61×</text>
+</g>
+<g id="dflash2-32768">
+<rect x="335" y="603" width="224.768" height="26" rx="4" fill="#3474DC"/>
+<text x="165" y="623" text-anchor="start" font-size="21" fill="#112844" font-weight="400" letter-spacing="0">DFlash2</text>
+<text x="1022" y="624" text-anchor="end" font-size="23" fill="#112844" font-weight="700" letter-spacing="0">28.10</text>
+<rect x="1044" y="598" width="116" height="36" rx="9" fill="#F0F4F9"/>
+<text x="1102" y="623" text-anchor="middle" font-size="20" fill="#50647B" font-weight="400" letter-spacing="0">2.82×</text>
+</g>
+<g id="solospec-32768">
+<rect x="335" y="655" width="412.193" height="26" rx="4" fill="#009882"/>
+<text x="165" y="675" text-anchor="start" font-size="21" fill="#112844" font-weight="700" letter-spacing="0">SoloSpec</text>
+<text x="1022" y="676" text-anchor="end" font-size="23" fill="#112844" font-weight="700" letter-spacing="0">51.52</text>
+<rect x="1044" y="650" width="116" height="36" rx="9" fill="#D3F5ED"/>
+<text x="1102" y="675" text-anchor="middle" font-size="20" fill="#006857" font-weight="700" letter-spacing="0">5.17×</text>
+</g>
+<rect x="0" y="714" width="1200" height="106" rx="0" fill="#F0F5FA"/>
+<text x="40" y="753" text-anchor="start" font-size="18" fill="#112844" font-weight="700" letter-spacing="0">Each run pools decoded tokens and time across all four tasks. Every output matched target-only decoding.</text>
+<text x="40" y="788" text-anchor="start" font-size="17" fill="#50647B" font-weight="400" letter-spacing="0">Median of 3 warmed runs  ·  Greedy, batch 1  ·  Up to 256 tokens  ·  Prefill excluded  ·  Speedup vs. target only</text>
+</svg>
