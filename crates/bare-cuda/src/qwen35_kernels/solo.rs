@@ -128,7 +128,8 @@ impl Qwen35Kernels {
     }
 
     /// # Safety
-    /// As `full_attention` for 32 rows. `paths` is null (draft) or
+    /// As `full_attention` for 32 rows, with 16-byte aligned KV planes.
+    /// `paths` is null (draft) or
     /// [32,33] i32 rows of depth followed by valid root-to-node indices.
     pub unsafe fn solo_attention(
         &self,
@@ -156,7 +157,8 @@ impl Qwen35Kernels {
             v_scale: vs,
             capacity,
         } = cache;
-        assert!(capacity - pos >= 32);
+        assert!(capacity.saturating_sub(pos) >= 32);
+        assert_eq!((kc | vc) % 16, 0);
         launch(
             self.prepare_qkv,
             (32, 28),
@@ -513,7 +515,10 @@ mod tests {
                 }
                 tree.as_device_ptr()
             };
-            for pos in [1249u32, 65503, 65504, 65505, 65533, 65535, 65536, 261856] {
+            for pos in [
+                1024u32, 1249, 16353, 16384, 16415, 65503, 65504, 65505, 65533, 65535, 65536,
+                261856,
+            ] {
                 let reference = attention_bytes(&kernels, &stream, q, 0xbb, |scratch| {
                     launch(
                         kernels.solo.long,

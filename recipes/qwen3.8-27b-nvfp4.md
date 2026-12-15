@@ -147,7 +147,11 @@ checks SHA-256 for all four files and the target embedding. The Unsloth
 compressed-tensors target shares that embedding with NVIDIA's ModelOpt base;
 the greedy reference here is **BARE running Unsloth**.
 
-Normally the adapter drafts 31 masked positions alongside the last emitted token.
+The adapter drafts 31 positions alongside the last emitted token. The first
+draft uses all masks. After a completed adapter tree, up to 16 overlapping
+positions start with the previous draft's top prediction for that position.
+These hints affect only the next draft. A history lookup, an interrupted
+path or a forced token resets them.
 LiteTree scores the top 20 candidates per position and selects 31 nodes.
 If the last 16 token IDs occur earlier in the sequence, SoloSpec skips
 the adapter and proposes a single chain from the most recent match.
@@ -160,7 +164,9 @@ boundaries. When a tree crosses a multiple of 256, each node uses the
 boundaries for its own depth, even when siblings and deeper descendants
 are interleaved. The verifier still reads the complete prefix and only
 the node's ancestors and itself in the tree. This saves repeated prefix
-scans without changing the order of the reductions.
+scans without changing the order of the reductions. Both passes fetch the
+next complete 32-token prefix stripe into shared memory while computing
+attention on the current stripe. Partial stripes stay on the per-node path.
 
 Only the adapter skips middle KV rows. After position 32,768 it reads
 the first 1,024 keys and the most recent 16,384 keys in complete stripes,
@@ -188,6 +194,48 @@ flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-model --lib \
 flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-cuda --test kbench \
     qwen35_delta_tail_matches_decode -- --ignored --exact
 ```
+
+### 16K coding turns on GB10
+
+Greedy SoloSpec decode improved from **61.02 to 68.43 tokens/s** across
+the four coding turns. The three paired runs ranged from 61.00–61.03
+before and 68.40–68.48 after. Every warmup and replay matched the
+target-only prompt hashes, output IDs and stop reasons.
+
+| Turn | `3fd342e` | Staged KV + draft hints | Change | Trees per run | Adapter calls per run |
+|---|---:|---:|---:|---:|---:|
+| New implementation | 38.98 | 46.12 | +18.3% | 30 → 27 | 30 → 27 |
+| Function edit | 232.78 | 248.07 | +6.6% | 9 → 9 | 1 → 1 |
+| Compiler diagnosis and tool call | 39.28 | 41.77 | +6.3% | 18 → 18 | 18 → 18 |
+| Held-out documentation edit | 72.85 | 80.08 | +9.9% | 16 → 16 | 16 → 15 |
+| **Pooled** | **61.02** | **68.43** | **+12.2%** | **73 → 70** | **65 → 61** |
+
+Rates are medians in tokens/s; changes compare unrounded medians.
+The function edit copies enough text to skip eight adapter calls. Without
+that turn, pooled throughput rose from 47.55 to 53.53 tokens/s (+12.6%).
+The new implementation and compiler turns alone went from 39.09 to 44.36
+tokens/s (+13.5%). These are decode timings for these prompts, excluding
+prefill, cache restore and tool execution.
+
+For the 16,384-token comparison, use the [alternating-pair commands below](#long-coding-turns-on-gb10)
+with `BASE` built at `3fd342e`, `n=16384` and the current release example
+as `TRIAL`. Run on an idle GB10: CPU jobs share memory bandwidth with the
+GPU. Each process warms up on each prompt, then decodes once from its
+checkpoint. The tool turn ends at EOS after 155 IDs; the other three hit
+the 256-ID limit. Excluding the first prediction leaves 919 timed tokens
+per four-turn run.
+
+On the baseline, Nsight Systems with CUDA graph node tracing showed about
+109 ms for a draft and 106 ms for verification. FP8 and NVFP4 projections
+accounted for about 84 ms **per pass**. Staging KV reduced an isolated
+`solo_prefix` launch at 16K from 761 to 340 µs. The other gain comes from
+reusing draft predictions to reduce the number of passes. Skipping draft
+layers and shortening the draft window did not give consistent wins.
+
+In the separate `controls` run (one warmup and three replays per build),
+short Rust went from 44.88 to 52.40 tokens/s with seven trees reduced to
+six. The 32K repeated prompt went from 266.03 to 297.24 tokens/s with
+eight lookup trees in both builds. That case bypasses the adapter entirely.
 
 ### Long coding turns on GB10
 
@@ -558,9 +606,10 @@ reports coding speedups of 4.83× for DFlash2, 4.49× for two-pass SoloSpec
 and 5.51× for an earlier one-pass checkpoint on GB10. Those results cover
 71 prompts at temperature 1. This sweep uses greedy decoding and the released
 two-pass adapter, so the single Rust result cannot reproduce that average.
-BARE starts each adapter draft with fresh masks. The paper describes carrying
-forward a weighted mix of the previous verifier's top predictions, which
-increased accepted length by 2–4% in their experiments.
+This earlier sweep started each adapter draft with fresh masks. The paper
+describes carrying forward a weighted mix of the previous verifier's top
+predictions, which increased accepted length by 2–4% in their experiments.
+The current implementation uses single-token predictions from the draft.
 
 To run the [sweep](../crates/bare-model/examples/qwen35_drafter_sweep.rs),
 set the target and SoloSpec variables above, then run the commands below.

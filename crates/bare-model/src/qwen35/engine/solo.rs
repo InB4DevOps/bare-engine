@@ -228,6 +228,9 @@ pub(super) enum Pass {
 
 struct Tree {
     tokens: Vec<u32>,
+    // Adapter top-1 IDs in position order, independent of LiteTree node order.
+    // Lookup trees never inherit a previous adapter's predictions.
+    predictions: [u32; BLOCK - 1],
     // Depth, followed by the indices from root through this node, inclusive.
     paths: [[u32; BLOCK + 1]; BLOCK],
 }
@@ -236,6 +239,7 @@ impl Tree {
     fn new(root: u32) -> Self {
         Self {
             tokens: vec![root],
+            predictions: [MASK; BLOCK - 1],
             paths: [[0; BLOCK + 1]; BLOCK],
         }
     }
@@ -293,6 +297,7 @@ impl Tree {
             return Err("non-finite LiteTree scores".into());
         }
         let mut tree = Self::new(root);
+        tree.predictions = std::array::from_fn(|row| ids[row * K]);
         let mut cumulative = [0f64; BLOCK];
         let mut slots = [K; BLOCK];
         let mut used = [0u32; BLOCK];
@@ -326,6 +331,24 @@ struct Verified {
     tree: Tree,
     winners: [u32; BLOCK],
     path: Vec<usize>,
+}
+
+impl Verified {
+    // Seed up to half of the new draft with overlapping predictions. The
+    // root replaces the prediction at its position; later rows are hints
+    // only and must still go through both the adapter and the verifier.
+    fn draft_ids(&self, position: usize, root: u32) -> [u32; BLOCK] {
+        let mut ids = [MASK; BLOCK];
+        ids[0] = root;
+        let consumed = self.path.len();
+        if position == self.start + consumed && root == self.winners[self.path[consumed - 1]] {
+            let count = (BLOCK - 1).saturating_sub(consumed).min(BLOCK / 2);
+            if count > 0 {
+                ids[1..=count].copy_from_slice(&self.tree.predictions[consumed..consumed + count]);
+            }
+        }
+        ids
+    }
 }
 
 pub(super) struct Solo {
@@ -478,10 +501,8 @@ impl Qwen35Engine {
         self.stream.synchronize().map_err(cuda)
     }
 
-    fn draft_solo(&self, root: u32) -> Result<Tree, String> {
-        let mut ids = [MASK; BLOCK];
-        ids[0] = root;
-        self.solo_forward(&ids, Pass::Draft)?;
+    fn draft_solo(&self, ids: &[u32; BLOCK]) -> Result<Tree, String> {
+        self.solo_forward(ids, Pass::Draft)?;
         let s = self.solo.as_ref().unwrap();
         // Managed results are ready after solo_forward's synchronization.
         let top = unsafe { s.top.as_host_slice::<u32>() };
@@ -495,7 +516,7 @@ impl Qwen35Engine {
         if tokens.iter().any(|&id| id == MASK || id as usize >= VOCAB) {
             return Err("invalid SoloSpec candidate".into());
         }
-        Tree::build(root, &tokens, scores)
+        Tree::build(ids[0], &tokens, scores)
     }
 
     fn verify_solo(&mut self, tree: Tree, remaining: usize) -> Result<(), String> {
@@ -586,6 +607,14 @@ impl Qwen35Engine {
         if remaining < 2 || self.kv_capacity - self.position < BLOCK {
             return self.decode_step(token);
         }
+        let ids = match &s.block {
+            Some(b) => b.draft_ids(self.position, token),
+            None => {
+                let mut ids = [MASK; BLOCK];
+                ids[0] = token;
+                ids
+            }
+        };
         self.ctx.set_current().map_err(cuda)?;
         self.valid = false;
         self.finish_solo_block()?;
@@ -597,7 +626,7 @@ impl Qwen35Engine {
             self.stream.synchronize().map_err(cuda)?;
             tree
         } else {
-            self.draft_solo(token)?
+            self.draft_solo(&ids)?
         };
         self.verify_solo(tree, remaining)?;
         self.position += 1;
@@ -680,6 +709,34 @@ mod tests {
             }
             assert!(visited.into_iter().all(|v| v));
         }
+    }
+
+    #[test]
+    fn solo_draft_hints_align_to_unconsumed_positions() {
+        let tokens: Vec<_> = (10..630).collect();
+        let mut block = Verified {
+            start: 16384,
+            tree: Tree::build(9, &tokens, &vec![-1.; 31 * 21 * 20]).unwrap(),
+            winners: std::array::from_fn(|i| 20 + i as u32),
+            path: vec![0, 2],
+        };
+        // The new root replaces the second prediction. Start with the
+        // third draft row's top candidate, regardless of tree branching.
+        let ids = block.draft_ids(16386, 22);
+        assert_eq!(&ids[..3], &[22, 50, 70]);
+        assert_eq!(ids[16], 350);
+        assert_eq!(ids[17..], [MASK; BLOCK - 17]);
+        // A forced token or interrupted path starts with fresh masks.
+        assert_eq!(block.draft_ids(16386, 99)[1..], [MASK; BLOCK - 1]);
+        assert_eq!(block.draft_ids(16385, 20)[1..], [MASK; BLOCK - 1]);
+        block.path = (0..30).collect();
+        assert_eq!(&block.draft_ids(16414, 49)[..3], &[49, 610, MASK]);
+        block.path.extend([30, 31]);
+        assert_eq!(block.draft_ids(16416, 51)[1..], [MASK; BLOCK - 1]);
+        // A lookup-only tree has no adapter predictions to reuse.
+        block.tree = Tree::lookup(&[42; 33]).unwrap();
+        block.path = vec![0];
+        assert_eq!(block.draft_ids(16385, 20)[1..], [MASK; BLOCK - 1]);
     }
 
     #[test]
@@ -768,6 +825,44 @@ mod tests {
         copy_from_device_sync(&mut expected, dst).unwrap();
         copy_from_device_sync(&mut got, temp).unwrap();
         assert_eq!(got.iter().zip(&expected).position(|(a, b)| a != b), None);
+    }
+
+    fn check_consecutive_drafts(e: &mut Qwen35Engine) {
+        // Compare the second adapter call with an explicit draft at the
+        // same prefix. Greedy output alone cannot detect missing hints.
+        let prompt = [
+            8556, 2542, 625, 39507, 51532, 25, 43112, 72, 18, 17, 2387, 1411, 585, 18, 17, 313,
+            198, 262, 11604, 18879, 363,
+        ];
+        for interrupt in [false, true] {
+            e.reset_caches().unwrap();
+            let root = e.prefill(&prompt).unwrap();
+            let mut next = e.greedy_step(root, 64).unwrap();
+            let first = e.solo.as_ref().unwrap().block.as_ref().unwrap();
+            let n = first.path.len();
+            assert!((2..BLOCK - 1).contains(&n));
+            let mut ids = [MASK; BLOCK];
+            if interrupt {
+                next = (next + 1) % 10000;
+            } else {
+                let hints = &first.tree.predictions[n..];
+                let count = hints.len().min(16);
+                ids[1..=count].copy_from_slice(&hints[..count]);
+                for i in 1..n {
+                    next = e.greedy_step(next, 64 - i).unwrap();
+                }
+            }
+            ids[0] = next;
+            let history = e.solo.as_ref().unwrap().history.clone();
+            e.greedy_step(next, BLOCK).unwrap();
+            assert_eq!(e.solospec_trees(), Some(2));
+            assert_eq!(e.solospec_lookup_hits(), 0);
+            let second = e.solo.as_ref().unwrap().block.as_ref().unwrap();
+            let actual = second.tree.predictions;
+            e.reset_caches().unwrap();
+            e.prefill(&history).unwrap();
+            assert_eq!(actual, e.draft_solo(&ids).unwrap().predictions);
+        }
     }
 
     fn check_consecutive_lookups(e: &mut Qwen35Engine) {
@@ -1009,6 +1104,7 @@ mod tests {
             assert_eq!(e.pos(), prompt.len() + expected.len() - 1);
             assert_eq!(e.solospec_counts().0 == 0, limit == 1);
         }
+        check_consecutive_drafts(&mut e);
         check_consecutive_lookups(&mut e);
         check_lookup_commit_and_reuse(&mut e);
     }

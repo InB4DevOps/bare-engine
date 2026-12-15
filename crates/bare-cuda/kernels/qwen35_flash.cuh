@@ -59,6 +59,24 @@ __device__ __forceinline__ uint2 flash_load(const uint4* p) {
     return b;
 }
 
+// The grouped SoloSpec prefix only visits complete, contiguous 32-row
+// stripes. Stage their two 8 KiB FP8 planes while MMA uses the expanded
+// previous stripe. Each of 128 threads copies 16 bytes from four rows.
+__device__ __forceinline__ void flash_prefix_stage(uint2 (&stage)[2][1024],
+    const uint2* keys, const uint2* values, size_t start, unsigned kv, uint32_t skip) {
+    // Sparse drafts omit whole stripes after the first 1024 keys.
+    const size_t source = start + (start >= 1024 ? skip : 0);
+#pragma unroll
+    for (int i = threadIdx.x * 2; i < 1024; i += 256) {
+        size_t offset = ((source + i / 32) * 4 + kv) * 32 + i % 32;
+        uint32_t k = __cvta_generic_to_shared(&stage[0][i]);
+        uint32_t v = __cvta_generic_to_shared(&stage[1][i]);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(k), "l"(keys + offset) : "memory");
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(v), "l"(values + offset) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
 // The packer puts a full 32-token stripe in contiguous MMA lane order.
 // Alternate K (even phase) and V (odd phase) on one transaction barrier.
 __device__ __forceinline__ void flash_stage(uint4 (&tile)[32][32], const uint2* packed,
@@ -163,6 +181,7 @@ __device__ __forceinline__ void flash_body(
     const float scale_log2 = scale * 1.4426950408889634f;
     float maxima[2] = {-INFINITY, -INFINITY}, denom[2] = {}, output[channels][4] = {};
     __shared__ uint4 sk[32][32], sv[32][32];
+    __shared__ __align__(16) uint2 stage[2][1024];
     __shared__ float4 score_tile[SharedScores ? 4 : 1][32];
     if constexpr (tail) {
         // One node, six real heads. The prefix left the unscaled running
@@ -186,27 +205,41 @@ __device__ __forceinline__ void flash_body(
                          :: "r"(bar) : "memory");
         __syncthreads();
         if (split * span < end) flash_stage(sk, keys, split * span, bar);
+    } else if constexpr (grouped) {
+        static_assert(block_threads == 128);
+        if (split * span < end) flash_prefix_stage(stage, keys, values, split * span, kv, skip);
     }
     for (size_t start = tail ? whole : split * span; start < end; start += 32) {
         // Overlap this stripe's V copy with the score MMAs and softmax.
         if constexpr (Packed) {
             flash_wait_stage(bar, 0);
             flash_stage(sv, values, start, bar);
+        } else if constexpr (grouped) {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
         }
 #pragma unroll
         for (int i = t; !Packed && i < 32 * 32; i += block_threads) {
             int row = i / 32, chunk = i % 32;
-            size_t pos = start + row;
-            size_t source = node && pos < size_t(position) + rows ? solo_row(pos, prefix, path) : pos;
-            // Sparse drafts keep the first 1024 keys (see draft_ranges).
-            // Only the physical loads jump over the omitted whole stripes.
-            if constexpr (grouped) source += start >= 1024 ? skip : 0;
-            size_t offset = (source * 4 + kv) * 32 + chunk;
-            uint2 zero = make_uint2(0, 0);
-            sk[row][chunk ^ (row % 8)] = flash_unpack8(pos < size_t(position) + rows ? keys[offset] : zero);
-            sv[row][chunk ^ (row % 8)] = flash_values8(pos < size_t(position) + rows ? values[offset] : zero);
+            uint2 k, v;
+            if constexpr (grouped) {
+                k = stage[0][i];
+                v = stage[1][i];
+            } else {
+                size_t pos = start + row;
+                bool live = pos < size_t(position) + rows;
+                size_t source = node && live ? solo_row(pos, prefix, path) : pos;
+                size_t offset = (source * 4 + kv) * 32 + chunk;
+                k = live ? keys[offset] : make_uint2(0, 0);
+                v = live ? values[offset] : make_uint2(0, 0);
+            }
+            sk[row][chunk ^ (row % 8)] = flash_unpack8(k);
+            sv[row][chunk ^ (row % 8)] = flash_values8(v);
         }
         if constexpr (!Packed) __syncthreads();
+        if constexpr (grouped) {
+            if (start + 32 < end) flash_prefix_stage(stage, keys, values, start + 32, kv, skip);
+        }
         float scores[4][4] = {};
         if constexpr (SharedScores) {
             if (warp < 4) {
@@ -255,7 +288,7 @@ __device__ __forceinline__ void flash_body(
                     // masking. For those, the signed distance fits in an int
                     // and may be negative for the first half of a packed tile.
                     if (Packed ? (start + 32 > tile / 6 && col >= int(int64_t(visible[r]) - int64_t(start)))
-                               : start + col >= visible[r])
+                               : !grouped && start + col >= visible[r])
                         scores[n][r * 2 + j] = -INFINITY;
                     m = fmaxf(m, scores[n][r * 2 + j]);
                 }
