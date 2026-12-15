@@ -24,10 +24,11 @@ pub enum ExecMode {
 }
 
 /// Operations that have a FAST (reordered, same-precision) kernel in this build.
-///
-/// Empty: every operation runs its EXACT kernel in both modes, so FAST output is
-/// currently identical to EXACT output.
-pub const FAST_OPS: &[&str] = &[];
+pub const FAST_OPS: &[&str] = &[
+    "hc_down_silu_prefill",
+    "hc_up_mix_prefill",
+    "deltanet_wy_prefill",
+];
 
 impl ExecMode {
     /// Parses a `--mode` value: `exact` or `fast` (case-insensitive).
@@ -95,6 +96,7 @@ mod tests {
             "mode=exact; dense=fp8; reordered-ops=none"
         );
         let fast = ExecMode::Fast.execution_label(false);
-        assert!(fast.starts_with("mode=fast; dense=bf16; reordered-ops="), "{fast}");
+        assert_eq!(fast, "mode=fast; dense=bf16; reordered-ops=hc_down_silu_prefill,hc_up_mix_prefill,deltanet_wy_prefill");
+        assert_eq!(ExecMode::Fast.reordered_ops(), FAST_OPS);
     }
 }

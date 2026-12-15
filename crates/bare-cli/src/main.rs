@@ -328,11 +328,11 @@ fn parse_mode_flag(args: &[String], i: &mut usize) -> Result<ExecMode, String> {
 }
 
 /// `execution` object of a `BARE_BENCH_JSON` line.
-pub(crate) fn execution_json(mode: ExecMode, fp8_dense: bool) -> serde_json::Value {
+pub(crate) fn execution_json(mode: ExecMode, fp8_dense: bool, qwen4: bool) -> serde_json::Value {
     serde_json::json!({
         "mode": mode.as_str(),
         "dense": if fp8_dense { "fp8" } else { "bf16" },
-        "reordered_ops": mode.reordered_ops(),
+        "reordered_ops": if qwen4 { mode.reordered_ops() } else { &[] },
     })
 }
 
@@ -1936,7 +1936,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         "accept_rate_pct": accept_sum / n,
         "output_hash": output_hash,
         "deterministic": deterministic,
-        "execution": execution_json(exec_mode, fp8_dense),
+        "execution": execution_json(exec_mode, fp8_dense, false),
         "lora": lora_cfg.default_name(),
         "lora_merge": lora_cfg.merge,
         "lora_scale": lora_cfg.scale,
@@ -3489,6 +3489,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     }
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec)?;
     let qwen4 = is_qwen4_dir(&dir);
+    if !qwen4 {
+        let dense = if engine_options.fp8_dense { "fp8" } else { "bf16" };
+        serve_config.execution = Some(format!(
+            "mode={}; dense={dense}; reordered-ops=none", engine_options.exec_mode
+        ));
+    }
     if prefix_cache_ram_percent.is_some() && (!qwen4 || batch_lanes == 1) {
         return Err("--prefix-cache-ram-percent requires Qwen4 multi-lane serving (--batch-lanes 2..=8)".into());
     }

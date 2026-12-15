@@ -1366,7 +1366,8 @@ __device__ __forceinline__ void split_bf16(float v, bf16& hi, bf16& lo) {
 // every update as split-bf16 S^T tiles (B operand of Kr S / Qr S). The state update
 // S = S exp(cl) + Kr^T (kf U) runs on ldmatrix.trans fragments of Kr against the split
 // (kf U)^T tiles (aliasing Qr, which is dead after the Kr S / Qr S products).
-extern "C" __global__ void __launch_bounds__(256) qwen4_deltanet_prefill_chunk64(
+template<bool FAST>
+__device__ __forceinline__ void wy_chunk64(
     const bf16* __restrict__ qkv, int ld_qkv, const bf16* __restrict__ a, const bf16* __restrict__ b, int ld_ab,
     const bf16* __restrict__ A_log, const bf16* __restrict__ dt_bias, float* __restrict__ state,
     bf16* __restrict__ o, int M) {
@@ -1495,7 +1496,9 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_deltanet_prefill_chunk64
             const int ra = (rt * 16 + gid) * (DNP_KS / 2), rb = (rt * 16 + gid + 8) * (DNP_KS / 2);
 #pragma unroll
             for (int ks = 0; ks < DN_D / 16; ++ks) {
-                const int kw = ks * 8 + tq;  // 32-bit word of (k = 16 ks + 2 tq)
+                // Alternate the two halves of the K dimension in the FAST Gram MMA.
+                const int tile = FAST ? (ks / 2 + (ks % 2) * 4) : ks;
+                const int kw = tile * 8 + tq;
                 const uint32_t ak[4] = {K32[ra + kw], K32[rb + kw], K32[ra + kw + 4], K32[rb + kw + 4]};
                 const uint32_t aq[4] = {Q32[ra + kw], Q32[rb + kw], Q32[ra + kw + 4], Q32[rb + kw + 4]};
 #pragma unroll
@@ -1557,7 +1560,27 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_deltanet_prefill_chunk64
         __syncthreads();
         // --- forward substitution vn = (I + L)^-1 U: one thread per value column, the column
         // in registers, L rows read as shared-memory broadcasts (fully unrolled).
-        if (tid < DNP_SL) {
+        if (FAST) {
+            // Eight lanes per value column. Broadcast each solved element and
+            // update the independent pending rows in parallel. FP32 throughout.
+            const int c = tid >> 3, part = tid & 7;
+            float v[DNP_C / 8];
+#pragma unroll
+            for (int r = 0; r < DNP_C / 8; ++r)
+                v[r] = U[(8 * r + part) * DNP_SS + c];
+#pragma unroll
+            for (int i = 0; i < DNP_C; ++i) {
+                const float solved = __shfl_sync(0xffffffff, v[i / 8], i & 7, 8);
+#pragma unroll
+                for (int r = i / 8; r < DNP_C / 8; ++r) {
+                    const int row = 8 * r + part;
+                    if (row > i) v[r] = fmaf(-Lm[row * DNP_MS + i], solved, v[r]);
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < DNP_C / 8; ++r)
+                U[(8 * r + part) * DNP_SS + c] = v[r];
+        } else if (tid < DNP_SL) {
             const int c = tid;
             float v[DNP_C];
 #pragma unroll
@@ -1578,6 +1601,9 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_deltanet_prefill_chunk64
         // --- output o_i = exp(cum_i) qscale rq_i (Qr_i S) + sum_{j<=i} In[i][j] vn_j (MMA
         // layout of qs_), and the split (kf vn)^T tiles for the state update.
         {
+            // FAST removes the long dependency chain in the WY output dot.
+            // In and U are FP32. Never narrow them to feed a BF16 MMA.
+            float odd[2][4] = {};
             float acc2[2][4];
 #pragma unroll
             for (int t = 0; t < 2; ++t)
@@ -1586,15 +1612,16 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_deltanet_prefill_chunk64
             const int i0 = ot * 16 + gid, i1 = i0 + 8;
             const int jmax = ot * 16 + 16;  // In[i][j] = 0 for j > i
             for (int jj = 0; jj < jmax; ++jj) {
+                auto& sum = (FAST && (jj & 1)) ? odd : acc2;
                 const float w0 = In[i0 * DNP_MS + jj], w1 = In[i1 * DNP_MS + jj];
 #pragma unroll
                 for (int t = 0; t < 2; ++t) {
                     const int c = (oc0 + t) * 8 + 2 * tq;
                     const float u0 = U[jj * DNP_SS + c], u1 = U[jj * DNP_SS + c + 1];
-                    acc2[t][0] = fmaf(w0, u0, acc2[t][0]);
-                    acc2[t][1] = fmaf(w0, u1, acc2[t][1]);
-                    acc2[t][2] = fmaf(w1, u0, acc2[t][2]);
-                    acc2[t][3] = fmaf(w1, u1, acc2[t][3]);
+                    sum[t][0] = fmaf(w0, u0, sum[t][0]);
+                    sum[t][1] = fmaf(w0, u1, sum[t][1]);
+                    sum[t][2] = fmaf(w1, u0, sum[t][2]);
+                    sum[t][3] = fmaf(w1, u1, sum[t][3]);
                 }
             }
 #pragma unroll
@@ -1603,7 +1630,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_deltanet_prefill_chunk64
                 for (int q = 0; q < 4; ++q) {
                     const int i = q >> 1 ? i1 : i0, c = (oc0 + t) * 8 + 2 * tq + (q & 1), tt = base + i;
                     if (tt < M) {
-                        const float v = (expf(cm[i]) * (rq[i] * qscale)) * qs_[t][q] + acc2[t][q];
+                        const float v = (expf(cm[i]) * (rq[i] * qscale)) * qs_[t][q] + (FAST ? acc2[t][q] + odd[t][q] : acc2[t][q]);
                         o[((long long)tt * DN_HV + h) * DN_D + c0 + c] = f2bf(v);
                     }
                 }
@@ -1649,6 +1676,20 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_deltanet_prefill_chunk64
             const int d = 16 * wid + gid + 8 * (q >> 1), c = 8 * ct + 2 * tq + (q & 1);
             st[d * DN_D + c0 + c] = Sacc[ct][q];
         }
+}
+
+extern "C" __global__ void __launch_bounds__(256) qwen4_deltanet_prefill_chunk64(
+    const bf16* __restrict__ qkv, int ld_qkv, const bf16* __restrict__ a, const bf16* __restrict__ b, int ld_ab,
+    const bf16* __restrict__ A_log, const bf16* __restrict__ dt_bias, float* __restrict__ state,
+    bf16* __restrict__ o, int M) {
+    wy_chunk64<false>(qkv, ld_qkv, a, b, ld_ab, A_log, dt_bias, state, o, M);
+}
+
+extern "C" __global__ void __launch_bounds__(256) qwen4_deltanet_prefill_chunk64_fast(
+    const bf16* __restrict__ qkv, int ld_qkv, const bf16* __restrict__ a, const bf16* __restrict__ b, int ld_ab,
+    const bf16* __restrict__ A_log, const bf16* __restrict__ dt_bias, float* __restrict__ state,
+    bf16* __restrict__ o, int M) {
+    wy_chunk64<true>(qkv, ld_qkv, a, b, ld_ab, A_log, dt_bias, state, o, M);
 }
 
 // =======================================================================================
@@ -3555,6 +3596,7 @@ extern "C" __global__ void __launch_bounds__(128) qwen4_dense_gemv_grouped(
     else dense_four<false>(d, x, ldx, m, k, n, out_f32);
 }
 
+template<bool HC_PARTIAL = false>
 __device__ __forceinline__ void dense_mma_tile(
     const bf16* __restrict__ x, long long ldx, const void* __restrict__ w, const float* __restrict__ wscale,
     void* __restrict__ y, long long ldy, int M, int N, int K, int out_f32, int m_blk, int tile) {
@@ -3579,7 +3621,7 @@ __device__ __forceinline__ void dense_mma_tile(
             for (int i = 0; i < 2; ++i) {
                 const int br = a_r + 64 * i, gn = n0 + br;
                 rb[i] = gn < N ? __ldg(reinterpret_cast<const uint4*>(reinterpret_cast<const bf16*>(w) +
-                                                                    (long long)gn * K + k0 + a_c))
+                                                                    (long long)gn * (HC_PARTIAL ? 8192 : K) + k0 + a_c))
                                : make_uint4(0, 0, 0, 0);
             }
         }
@@ -3646,7 +3688,11 @@ __device__ __forceinline__ void dense_mma_tile(
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     const int r = m0 + wm + mi * 16 + gid + h * 8;
-                    if (r < M) dense_store(y, ldy, r, n, acc[mi][nj][h * 2 + c] * s, out_f32);
+                    if (r < M) {
+                        const float value = acc[mi][nj][h * 2 + c] * s;
+                        if (HC_PARTIAL) reinterpret_cast<float*>(y)[r * ldy + n] = value;
+                        else dense_store(y, ldy, r, n, value, out_f32);
+                    }
                 }
             }
         }
@@ -3816,4 +3862,35 @@ extern "C" __global__ void qwen4_commit_finalize(const float* __restrict__ src, 
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (src && n > 0 && i < V) dst[i] = src[(long long)(n - 1) * ld + i];
     if (blockIdx.x == 0 && threadIdx.x == 0 && d_pos) *d_pos += n;
+}
+
+// Eight independent FP32 partials improve occupancy at small M and limit
+// accumulation depth. Do not use dense_store here: it rounds even F32 logits.
+extern "C" __global__ void __launch_bounds__(256) qwen4_hc_down_partial(
+    const bf16* x, const bf16* w, float* partial, int m) {
+    const int k0 = blockIdx.z * 1024;
+    dense_mma_tile<true>(x + k0, 8192, w + k0, nullptr, partial + blockIdx.z * m * 256,
+                         256, m, 256, 1024, 1, blockIdx.y, blockIdx.x);
+}
+
+extern "C" __global__ void qwen4_hc_down_silu_fast(const float* partial, bf16* t, int m) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    float d = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) d += partial[k * m * 256 + i];
+    t[i] = f2bf(silu_f(rbf(rbf(d) * 0.25f)));
+}
+
+extern "C" __global__ void qwen4_hc_up_mix_fast(
+    const bf16* __restrict__ dots, const bf16* __restrict__ normed, bf16* __restrict__ mixed, int m) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    if (row >= m) return;
+    float sum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const int i = (row * 4 + s) * 2048 + col;
+        sum += rbf(rbf(sigmoid_f(bf(dots[i]))) * bf(normed[i]));
+    }
+    mixed[row * 2048 + col] = f2bf(sum * 0.25f);
 }

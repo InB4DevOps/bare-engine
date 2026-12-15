@@ -154,6 +154,13 @@ pub trait Qwen4Backend: Send {
     }
     /// Enables or disables CUDA graph replay (eager launches are bit-identical).
     fn set_cuda_graphs(&mut self, _on: bool) {}
+    fn set_exec_mode(&mut self, mode: crate::ExecMode) -> Result<(), String> {
+        if mode == crate::ExecMode::Exact {
+            Ok(())
+        } else {
+            Err("FAST prefill requires the CUDA backend".into())
+        }
+    }
     /// Enables or disables skipping the last layer's unread tail on non-final prefill
     /// chunks (on by default; output is bit-identical either way).
     fn set_skip_unused_tail(&mut self, _on: bool) {}
@@ -545,6 +552,14 @@ impl Qwen4Engine {
         self.full_prefill_logits = on;
     }
 
+    /// Select numerics before computing any prefix.
+    pub fn set_exec_mode(&mut self, mode: crate::ExecMode) -> Result<(), String> {
+        if !self.prefix.is_empty() || !self.pending.is_empty() {
+            return Err("reset Qwen4 state before switching execution mode".into());
+        }
+        self.backend.set_exec_mode(mode)
+    }
+
     /// Enables or disables CUDA graph replay of the device backend.
     pub fn set_cuda_graphs(&mut self, on: bool) {
         self.backend.set_cuda_graphs(on);
@@ -731,6 +746,27 @@ impl Qwen4Engine {
         lora_merge: bool,
         guard: &MemoryGuard,
     ) -> Result<Vec<Box<dyn crate::qwen4_batch::Qwen4ServingLane>>, String> {
+        Self::load_paged_cuda_lanes_in_mode(
+            dir, device_ordinal, lanes, max_seq_len, fp8_dense, experts, drafter_dir,
+            shortlist, lora_specs, lora_merge, guard, crate::ExecMode::Exact,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_paged_cuda_lanes_in_mode(
+        dir: &Path,
+        device_ordinal: i32,
+        lanes: usize,
+        max_seq_len: usize,
+        fp8_dense: bool,
+        experts: ExpertMode,
+        drafter_dir: Option<&Path>,
+        shortlist: Option<&crate::DraftShortlist>,
+        lora_specs: &[crate::lora::LoraAdapterSpec],
+        lora_merge: bool,
+        guard: &MemoryGuard,
+        mode: crate::ExecMode,
+    ) -> Result<Vec<Box<dyn crate::qwen4_batch::Qwen4ServingLane>>, String> {
         use crate::qwen4_batch::{
             Qwen4PagedKvPool, Qwen4PagedLane, Qwen4SpecLane, MAX_QWEN4_LANES,
         };
@@ -788,6 +824,7 @@ impl Qwen4Engine {
             } else {
                 backend.load_lora(lora_specs, lora_merge)?
             };
+            backend.set_exec_mode(mode)?;
             backend.set_cuda_graphs(true);
             let mut engine = Self::from_backend(
                 cfg.clone(),

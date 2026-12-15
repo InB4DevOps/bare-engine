@@ -4798,3 +4798,81 @@ fn qwen4_w13_token_pack_matches_pair_pack_bitexact() {
         eprintln!("rows {rows} skewed {skewed} gate==up {same_gate_up}: token pack == pair pack (0 bytes differ)");
     }
 }
+
+#[test]
+fn qwen4_fast_prefill_accuracy_and_timing() {
+    let Some((g, md)) = setup() else { return };
+    let mut report = Report::new();
+    let mut rng = Rng(0x5749_4843);
+    let down = md.w("layers.0.attn_hyper_connection.input_mix_weight_down.weight");
+    let up_weight = md.w("layers.0.attn_hyper_connection.input_mix_weight_up.weight");
+    for m in [64, 512, 2048, 4096] {
+        let x = up(&bf_bytes(&rng.bf_vec(m * RESID, 1.75)));
+        let t = zeros(m * HC_LOWRANK * 2);
+        let dots = zeros(m * RESID * 2);
+        let out = zeros(m * HIDDEN * 2);
+        let hc = |fast| {
+            if fast {
+                g.k.hc_mix_fast(&g.s, p(&x), down, up_weight, p(&t), p(&dots), p(&out), m)
+            } else {
+                g.k.hc_mix(&g.s, p(&x), down, up_weight, p(&t), p(&out), m)
+            }.unwrap();
+        };
+        hc(false);
+        let want = g.dl_bf(p(&out), m * HIDDEN);
+        let low = g.dl_bf(p(&t), m * HC_LOWRANK);
+        hc(true);
+        let got = g.dl_bf(p(&out), m * HIDDEN);
+        let mid = g.dl_bf(p(&t), m * HC_LOWRANK);
+        report.check(&format!("HC down M={m}"), compare(&mid, &low), 0.9999, None, Some(0.01));
+        let mix = compare(&got, &want);
+        eprintln!("HC M={m} uncapped reference-spacing ULP max={:e}", mix.max_ulp);
+        report.check(&format!("HC mix M={m}"), mix, 0.99999, Some(ULP_FRAC), None);
+        hc(true);
+        assert!(bits_equal(&got, &g.dl_bf(p(&out), m * HIDDEN)));
+        assert!(bits_equal(&mid, &g.dl_bf(p(&t), m * HC_LOWRANK)));
+        let a = time_us(&g, 10, || hc(false));
+        let b = time_us(&g, 10, || hc(true));
+        eprintln!("HC M={m} exact={a:.2}us fast={b:.2}us speedup={:.3}", a / b);
+
+        let pj = dn_proj(&g, &md, 0, p(&x), m);
+        let st = DnState::new();
+        dn_warm(&g, &md, 0, 13, &st, 0x123);
+        let post = zeros(m * DN_CONV_DIM * 2);
+        g.k.deltanet_conv_silu(&g.s, p(&pj.qkv_pre), p(&post), p(&st.conv),
+            md.w("layers.0.linear_attn.conv1d.weight"), m, None).unwrap();
+        let inp = dn_in(&md, 0, p(&post), &pj);
+        let state_len = DN_V_HEADS * DN_HEAD_DIM * DN_HEAD_DIM;
+        let o = zeros(m * 4096 * 2);
+        let wy = |fast, state| {
+            if fast {
+                g.k.deltanet_prefill_chunk64_fast(&g.s, &inp, state, p(&o), m)
+            } else {
+                g.k.deltanet_prefill_chunk64(&g.s, &inp, state, p(&o), m)
+            }.unwrap();
+        };
+        let run = |fast| {
+            let state = g.clone_buf(&st.ssm);
+            wy(fast, p(&state));
+            (g.dl_bf(p(&o), m * 4096), g.dl_f32(p(&state), state_len))
+        };
+        let (reference, rs) = run(false);
+        let (actual, fs) = run(true);
+        let (again, second) = run(true);
+        assert!(bits_equal(&actual, &again) && bits_equal(&fs, &second));
+        report.check(&format!("WY output M={m}"), compare(&actual, &reference), 0.9999, None, Some(0.01));
+        let state = compare(&fs, &rs);
+        eprintln!("WY FP32 state M={m} cos={} max_abs={}", state.cos, state.max_abs);
+        assert!(state.cos >= 0.9999);
+        let base = g.clone_buf(&st.ssm);
+        let fast = g.clone_buf(&st.ssm);
+        let a = time_us(&g, 10, || wy(false, p(&base)));
+        let b = time_us(&g, 10, || wy(true, p(&fast)));
+        eprintln!("WY M={m} exact={a:.2}us fast={b:.2}us speedup={:.3}", a / b);
+    }
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+}
+
+fn bits_equal(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits())
+}
