@@ -16,12 +16,72 @@ pub struct SpecOptions {
     pub draft_steps: usize,
 }
 
+/// Number of draft positions a verify step can carry (the anchor row excluded).
+pub const DRAFT_POSITIONS: usize = MAX_VERIFY_B - 1;
+
+/// Per-position speculative acceptance, accumulated on the host.
+///
+/// Position `i` is the `i`-th proposed token after the anchor. For every verify
+/// step, `proposed_by_pos[i]` counts a proposal that reached position `i` and
+/// `accepted_by_pos[i]` counts one whose first `i + 1` proposals were all
+/// accepted, so `accepted_by_pos[i] / proposed_by_pos[i]` is the probability
+/// that a chain proposed to depth `i` survives it. Positions a request stop
+/// (EOS, length, cancellation) cut off before comparison are not counted.
+///
+/// The counters are fed from the accepted-prefix length the verify path already
+/// copied to the host to commit the step: recording adds no device query.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PositionAcceptance {
+    pub accepted_by_pos: [usize; DRAFT_POSITIONS],
+    pub proposed_by_pos: [usize; DRAFT_POSITIONS],
+}
+
+impl PositionAcceptance {
+    /// Record one verify step with `proposed` draft tokens, of which `examined`
+    /// were compared against the target and the first `accepted` matched.
+    ///
+    /// A rejection (`accepted < examined`) means every proposed position was
+    /// live; otherwise the step ended at `examined` by a stop or by running out
+    /// of proposals, and later positions were never put to the test.
+    pub fn record(&mut self, proposed: usize, accepted: usize, examined: usize) {
+        let examined = examined.min(proposed);
+        let accepted = accepted.min(examined);
+        let live = if accepted < examined { proposed } else { examined };
+        for slot in &mut self.proposed_by_pos[..live.min(DRAFT_POSITIONS)] {
+            *slot += 1;
+        }
+        for slot in &mut self.accepted_by_pos[..accepted.min(DRAFT_POSITIONS)] {
+            *slot += 1;
+        }
+    }
+
+    /// Survival rate at draft position `pos`, if any proposal reached it.
+    pub fn rate(&self, pos: usize) -> Option<f64> {
+        let proposed = *self.proposed_by_pos.get(pos)?;
+        (proposed > 0).then(|| self.accepted_by_pos[pos] as f64 / proposed as f64)
+    }
+
+    /// Total accepted draft tokens (equals the step loop's `accepted` sum).
+    pub fn accepted(&self) -> usize {
+        self.accepted_by_pos.iter().sum()
+    }
+
+    /// Total draft positions put to the test.
+    pub fn proposed(&self) -> usize {
+        self.proposed_by_pos.iter().sum()
+    }
+}
+
 pub struct DflashOutput {
     pub generation: GenOutput,
     pub steps: usize,
     pub lookup_steps: usize,
     pub accepted: usize,
     pub examined: usize,
+    /// Every verified proposal row, DFlash2 and suffix lookup alike.
+    pub positions: PositionAcceptance,
+    /// Rows DFlash2 itself drafted (lookup skips and appended rows excluded).
+    pub drafter_positions: PositionAcceptance,
 }
 
 pub fn generate_dflash2_greedy(
@@ -229,6 +289,16 @@ fn draft_length(
     k
 }
 
+/// The `(accepted, examined)` share of a verify step that falls on the first
+/// `drafted` rows, the ones DFlash2 proposed before any A3 lookup append.
+///
+/// Acceptance is a prefix, so the drafter's share is a clamp: a rejection in
+/// the appended tail leaves every drafted row accepted, and a rejection inside
+/// the drafted rows is the drafter's own.
+fn drafter_share(accepted: usize, examined: usize, drafted: usize) -> (usize, usize) {
+    (accepted.min(drafted), examined.min(drafted))
+}
+
 /// Fill spare verify rows with a suffix-lookup continuation of the drafted chain.
 ///
 /// Returns `(draft, appended)`. When a high-confidence lookup already replaced
@@ -289,21 +359,51 @@ fn lookup_replaces_drafter(
 /// integer/float math, so the decode hot path gains no host-device sync: the
 /// acceptance counters are produced by the same single sync that commits the
 /// previous step.
+///
+/// Two signals feed [`draft_length`]:
+/// - the DFlash2 window ([`DraftLenController`]) learns only from rows DFlash2
+///   drafted itself. Lookup rows appended into spare verify rows (A3) are
+///   excluded: a rejection there is not a drafter miss, and a match there is
+///   not a drafter hit.
+/// - request predictability counts every verified row, lookup included. It is
+///   the request total until [`Self::HORIZON`] rows have been examined, then
+///   decays by halving, so a request that turns from code to prose can still
+///   shorten its drafts instead of being held at K = 5 by its early history.
 #[derive(Debug, Clone)]
 struct AdaptiveDraftLen {
     controller: DraftLenController,
     /// Per-step `(accepted, examined)` over the last 8 verify steps, newest last.
     recent: Vec<(usize, usize)>,
+    /// Decayed request-level `(accepted, examined)`, every verified row.
+    request: (usize, usize),
 }
 
 impl AdaptiveDraftLen {
     const WINDOW: usize = 8;
+    /// Examined rows remembered at full weight by the request signal; it halves
+    /// once it reaches twice this, so it always spans 256..512 recent rows.
+    const HORIZON: usize = 256;
 
     fn new(draft_steps: usize) -> Self {
         Self {
             controller: DraftLenController::new(draft_steps),
             recent: Vec::with_capacity(Self::WINDOW),
+            request: (0, 0),
         }
+    }
+
+    /// Account one verified step toward request predictability.
+    fn note_request(&mut self, accepted: usize, examined: usize) {
+        self.request.0 += accepted;
+        self.request.1 += examined;
+        if self.request.1 >= 2 * Self::HORIZON {
+            self.request = (self.request.0 / 2, self.request.1 / 2);
+        }
+    }
+
+    /// Decayed request-level `(accepted, examined)` for [`Self::decide`].
+    fn request(&self) -> (usize, usize) {
+        self.request
     }
 
     #[cfg(test)]
@@ -376,6 +476,8 @@ fn generate(
         lookup_steps: 0,
         accepted: 0,
         examined: 0,
+        positions: PositionAcceptance::default(),
+        drafter_positions: PositionAcceptance::default(),
     };
     if limit == 0 {
         return Ok(output);
@@ -426,11 +528,12 @@ fn generate(
         let remaining = limit - output.generation.token_ids.len();
         let max_draft = MAX_VERIFY_B.min(target.max_seq_len() - base).min(remaining) - 1;
         // A2: pick K for this step from the acceptance history seen so far.
+        let (request_accepted, request_examined) = lengths.request();
         let adapted_k = lengths.decide(
             target.model_type(),
             policy.needs_logits(),
-            output.accepted,
-            output.examined,
+            request_accepted,
+            request_examined,
         );
         let k = adapted_k
             .min(drafter.cfg.block_size - 1)
@@ -550,9 +653,18 @@ fn generate(
                 index.observe(accepted, examined);
             }
         }
+        // Rows past the drafter's own were appended from the lookup (A3).
+        let proposed = draft.len() - 1;
+        output.positions.record(proposed, accepted, examined);
+        lengths.note_request(accepted, examined);
         if !from_lookup {
-            // The DFlash2 controller only learns from steps where it drafted.
-            lengths.observe(accepted, examined);
+            // The DFlash2 controller only learns from rows DFlash2 drafted.
+            let drafted = proposed - appended;
+            let (drafter_accepted, drafter_examined) = drafter_share(accepted, examined, drafted);
+            output
+                .drafter_positions
+                .record(drafted, drafter_accepted, drafter_examined);
+            lengths.observe(drafter_accepted, drafter_examined);
         }
         output.steps += 1;
         output.lookup_steps += usize::from(from_lookup || appended > 0);
@@ -617,8 +729,144 @@ mod draft_length_tests {
 }
 
 #[cfg(test)]
+mod position_acceptance_tests {
+    use super::*;
+
+    #[test]
+    fn records_accepted_prefix_and_live_positions() {
+        let mut positions = PositionAcceptance::default();
+        // Five proposed, first two accepted, rejected at position 2.
+        positions.record(5, 2, 3);
+        assert_eq!(positions.proposed_by_pos, [1, 1, 1, 1, 1, 0, 0]);
+        assert_eq!(positions.accepted_by_pos, [1, 1, 0, 0, 0, 0, 0]);
+        // Seven proposed, all accepted: every position survives.
+        positions.record(7, 7, 7);
+        assert_eq!(positions.proposed_by_pos, [2, 2, 2, 2, 2, 1, 1]);
+        assert_eq!(positions.accepted_by_pos, [2, 2, 1, 1, 1, 1, 1]);
+        // Rejected at the first position.
+        positions.record(3, 0, 1);
+        assert_eq!(positions.proposed_by_pos, [3, 3, 3, 2, 2, 1, 1]);
+        assert_eq!(positions.accepted_by_pos, [2, 2, 1, 1, 1, 1, 1]);
+        assert_eq!(positions.rate(0), Some(2.0 / 3.0));
+        assert_eq!(positions.rate(6), Some(1.0));
+        assert_eq!(positions.rate(DRAFT_POSITIONS), None);
+        assert_eq!(positions.accepted(), 2 + 7);
+        assert_eq!(positions.proposed(), 5 + 7 + 3);
+    }
+
+    #[test]
+    fn stops_do_not_count_unexamined_positions() {
+        let mut positions = PositionAcceptance::default();
+        // EOS accepted at position 1 of a 5-token draft: positions 2..5 were
+        // never compared, so they are neither proposed nor rejected.
+        positions.record(5, 2, 2);
+        assert_eq!(positions.proposed_by_pos, [1, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(positions.accepted_by_pos, [1, 1, 0, 0, 0, 0, 0]);
+        // A step whose rows were not verified (no logits rows) records nothing.
+        positions.record(4, 0, 0);
+        assert_eq!(positions.proposed(), 2);
+        assert_eq!(positions.rate(2), None);
+        // Inconsistent inputs are clamped rather than overflowing the arrays.
+        positions.record(2, 9, 9);
+        assert_eq!(positions.proposed_by_pos, [2, 2, 0, 0, 0, 0, 0]);
+        assert_eq!(positions.accepted_by_pos, [2, 2, 0, 0, 0, 0, 0]);
+        positions.record(DRAFT_POSITIONS + 3, 0, 1);
+        assert_eq!(positions.proposed_by_pos, [3, 3, 1, 1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn totals_match_the_step_loop_counters() {
+        // (proposed, accepted, examined) as produced by the verify loops.
+        let steps = [(5, 5, 5), (5, 1, 2), (7, 6, 7), (2, 2, 2), (4, 0, 1), (6, 3, 3)];
+        let mut positions = PositionAcceptance::default();
+        let (mut accepted, mut examined) = (0, 0);
+        for (p, a, e) in steps {
+            positions.record(p, a, e);
+            accepted += a;
+            examined += e;
+        }
+        assert_eq!(positions.accepted(), accepted);
+        // Proposed counts the rows that were live, examined only those compared.
+        assert!(positions.proposed() >= examined);
+        // Survival is monotone: a chain cannot reach i + 1 without passing i.
+        for pos in 1..DRAFT_POSITIONS {
+            assert!(positions.accepted_by_pos[pos] <= positions.accepted_by_pos[pos - 1]);
+            assert!(positions.proposed_by_pos[pos] <= positions.proposed_by_pos[pos - 1]);
+        }
+    }
+
+    #[test]
+    fn drafter_share_excludes_appended_lookup_rows() {
+        // Five drafted rows, two appended: a rejection in the appended tail is
+        // not a drafter miss, and appended matches are not drafter hits.
+        assert_eq!(drafter_share(5, 6, 5), (5, 5));
+        assert_eq!(drafter_share(7, 7, 5), (5, 5));
+        // A rejection inside the drafted rows stays the drafter's.
+        assert_eq!(drafter_share(2, 3, 5), (2, 3));
+        // Nothing appended: unchanged.
+        assert_eq!(drafter_share(4, 5, 7), (4, 5));
+        assert_eq!(drafter_share(0, 0, 0), (0, 0));
+    }
+}
+
+#[cfg(test)]
 mod adaptive_draft_len_tests {
     use super::*;
+
+    #[test]
+    fn request_signal_matches_totals_until_the_horizon() {
+        let mut len = AdaptiveDraftLen::new(0);
+        let (mut accepted, mut examined) = (0, 0);
+        // Below 2 * HORIZON examined rows the request signal is the exact total,
+        // so short requests keep the policy they had before decay was added.
+        while examined + 7 < 2 * AdaptiveDraftLen::HORIZON {
+            len.note_request(6, 7);
+            accepted += 6;
+            examined += 7;
+            assert_eq!(len.request(), (accepted, examined));
+        }
+    }
+
+    #[test]
+    fn request_signal_forgets_an_early_predictable_phase() {
+        let mut len = AdaptiveDraftLen::new(0);
+        // A long, predictable code/copy phase...
+        for _ in 0..200 {
+            len.note_request(7, 7);
+            len.observe(7, 7);
+        }
+        assert_eq!(len.current(), 7);
+        assert!(len.request().1 < 2 * AdaptiveDraftLen::HORIZON);
+        let (a, e) = len.request();
+        assert_eq!(draft_length(&len.controller, "qwen4_moe", false, a, e), 7);
+        // ...then prose: the drafter accepts one of three per step.
+        let mut shortened_after = None;
+        for step in 0..400 {
+            len.note_request(1, 2);
+            len.observe(1, 2);
+            let (a, e) = len.request();
+            if len.decide("qwen4_moe", false, a, e) == 2 {
+                shortened_after = Some(step);
+                break;
+            }
+        }
+        // With undecayed totals (1400 + 400 accepted of 1400 + 800) the request
+        // would stay above 60% for all 400 steps and never shorten.
+        let step = shortened_after.expect("prose phase shortens drafts");
+        assert!(step < 300, "took {step} steps");
+        // A short dip after the predictable phase still does not cut K.
+        let mut dip = AdaptiveDraftLen::new(0);
+        for _ in 0..200 {
+            dip.note_request(7, 7);
+            dip.observe(7, 7);
+        }
+        for _ in 0..8 {
+            dip.note_request(1, 2);
+            dip.observe(1, 2);
+            let (a, e) = dip.request();
+            assert_eq!(dip.decide("qwen4_moe", false, a, e), dip.current());
+        }
+    }
 
     #[test]
     fn fixed_draft_length_never_transitions() {
