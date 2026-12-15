@@ -1326,7 +1326,7 @@ impl Selection<'_, '_> {
         &mut self,
         logits: &[f32],
         vocab: usize,
-        proposal: Option<(u32, &[f32])>,
+        proposal: Option<(u32, Option<&[f32]>)>,
     ) -> Result<u32, String> {
         if logits.len() != vocab {
             return Err("Qwen4 lane returned invalid logit width".into());
@@ -1347,7 +1347,13 @@ impl Selection<'_, '_> {
             ),
         };
         Ok(match proposal {
-            Some((candidate, q)) => {
+            Some((candidate, None)) => {
+                if candidate as usize >= p.len() {
+                    return Err("lookup token outside Qwen4 vocabulary".into());
+                }
+                crate::sampling::sample_fixed_proposal(&p, candidate, &mut self.rng)
+            }
+            Some((candidate, Some(q))) => {
                 let index = candidate as usize;
                 if q.len() != p.len() || index >= q.len() || q[index] <= 0.0 {
                     return Err("Qwen4 drafter returned an invalid proposal distribution".into());
@@ -1504,7 +1510,7 @@ fn run_active_lane(
     };
     let mut rng = Rng::from_seed(request.sampling.seed.map(|seed| seed ^ 0x9e3779b97f4a7c15));
     let mut lookup =
-        (request.suffix_lookup && request.sampling.is_greedy() && lane.supports_suffix_lookup())
+        (request.suffix_lookup && lane.supports_suffix_lookup())
             .then(|| SuffixLookup::new(prompt));
     let mut controller = crate::dspark::DraftLenController::new(request.draft_steps);
     let mut examined = 0;
@@ -1564,7 +1570,8 @@ fn run_active_lane(
                         .propose_skip_drafter(max_draft)
                         .or_else(|| index.propose(max_draft))
                 })
-                .filter(|proposal| proposal.len() > wanted)
+                .filter(|proposal| proposal.len() > wanted
+                    || (!request.sampling.is_greedy() && proposal.len() == wanted))
         };
         let from_lookup = local.is_some();
         let draft = if let Some(tokens) = local {
@@ -1591,7 +1598,7 @@ fn run_active_lane(
             continue;
         }
         if draft.tokens.len() > max_draft
-            || (!request.sampling.is_greedy() && draft.probabilities.len() != draft.tokens.len())
+            || (!from_lookup && !request.sampling.is_greedy() && draft.probabilities.len() != draft.tokens.len())
         {
             return Err(
                 "Qwen4 drafter exceeded the verify budget or omitted proposal probabilities".into(),
@@ -1612,7 +1619,11 @@ fn run_active_lane(
         let mut tested = 0;
         for (row, values) in logits.chunks_exact(vocab).enumerate() {
             let candidate = draft.tokens.get(row).copied();
-            let proposal = candidate.zip(draft.probabilities.get(row).map(Vec::as_slice));
+            let proposal = if from_lookup {
+                candidate.map(|id| (id, None))
+            } else {
+                candidate.zip(draft.probabilities.get(row).map(|v| Some(v.as_slice())))
+            };
             let id = selection.select(values, vocab, proposal)?;
             if candidate.is_some() {
                 tested += 1;

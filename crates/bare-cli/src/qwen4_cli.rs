@@ -15,7 +15,7 @@ use bare_model::qwen4_config::{drafter_dir_for, MULTIMODAL_REJECT_MESSAGE};
 use bare_model::qwen4_engine::{ExpertMode, Qwen4Engine, Qwen4Startup, Qwen4TapMode};
 use bare_model::qwen4_protocol::{ChatOptions, ChatValue, Qwen4ReasoningCounter};
 use bare_model::qwen4_spec::{
-    generate_dflash2_sampled_stream, generate_dflash2_stream,
+    generate_dflash2_sampled_with_lookup, generate_dflash2_stream,
     generate_dflash2_structured_stream, DflashOutput, SpecOptions,
 };
 use bare_model::structured::{Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
@@ -986,7 +986,7 @@ fn generate_with_text(
         let out = if sampling.is_greedy() {
             generate_dflash2_stream(engine, draft, prompt, spec_opts, Some(&mut lookup), &mut on_toks)?
         } else {
-            generate_dflash2_sampled_stream(engine, draft, prompt, spec_opts, sampling, &mut on_toks)?
+            generate_dflash2_sampled_with_lookup(engine, draft, prompt, spec_opts, sampling, &mut lookup, &mut on_toks)?
         };
         flush_hold(&mut hold, text, parser, on_event);
         let (accept, mean_k) = spec_stats(&out);
@@ -1515,8 +1515,8 @@ impl Qwen4ServeBackend {
                             engine, draft, &prompt, spec_opts, Some(&mut lookup), &mut collect,
                         )?
                     } else {
-                        generate_dflash2_sampled_stream(
-                            engine, draft, &prompt, spec_opts, &sampling, &mut collect,
+                        generate_dflash2_sampled_with_lookup(
+                            engine, draft, &prompt, spec_opts, &sampling, &mut lookup, &mut collect,
                         )?
                     };
                     if stats.finish_reason != "cancelled"

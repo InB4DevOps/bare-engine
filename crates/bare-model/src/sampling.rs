@@ -196,6 +196,30 @@ pub fn find_stop_suffix(text: &str, stops: &[String]) -> Option<usize> {
     best
 }
 
+/// A suffix copy has q = delta(candidate). Accept with probability p[candidate].
+/// On rejection the normalized positive part of p-q is p conditioned on
+/// excluding candidate. Thus each other i has mass (1-p[c]) p[i]/(1-p[c]).
+/// Normalize in f64 since the stored f32 probabilities need not sum to one.
+pub fn sample_fixed_proposal(p: &[f32], candidate: u32, rng: &mut Rng) -> u32 {
+    let c = candidate as usize;
+    let mass = f64::from(p[c]);
+    let rest: f64 = p.iter().enumerate().filter(|&(i, _)| i != c)
+        .map(|(_, &v)| f64::from(v)).sum();
+    if rest == 0.0 || f64::from(rng.next_f32()) * (mass + rest) < mass {
+        return candidate;
+    }
+    let mut u = f64::from(rng.next_f32()) * rest;
+    for (i, &prob) in p.iter().enumerate() {
+        if i != c {
+            u -= f64::from(prob);
+            if u < 0.0 {
+                return i as u32;
+            }
+        }
+    }
+    unreachable!("positive residual mass")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
