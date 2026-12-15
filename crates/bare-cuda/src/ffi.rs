@@ -40,6 +40,42 @@ pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub const CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY: c_int = 83;
 pub const CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS: c_int = 89;
 
+pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: c_uint = 6;
+
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct CUlaunchAttribute {
+    pub id: c_uint,
+    pub _pad: [u8; 4],
+    pub value: [u8; 64],
+}
+
+impl CUlaunchAttribute {
+    pub const fn programmatic_stream_serialization(enable: bool) -> Self {
+        let mut value = [0u8; 64];
+        value[0] = enable as u8;
+        Self {
+            id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+            _pad: [0; 4],
+            value,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct CUlaunchConfig {
+    pub gridDimX: c_uint,
+    pub gridDimY: c_uint,
+    pub gridDimZ: c_uint,
+    pub blockDimX: c_uint,
+    pub blockDimY: c_uint,
+    pub blockDimZ: c_uint,
+    pub sharedMemBytes: c_uint,
+    pub hStream: CUstream,
+    pub attrs: *mut CUlaunchAttribute,
+    pub numAttrs: c_uint,
+}
+
 extern "C" {
     pub fn cuInit(flags: c_uint) -> CUresult;
     pub fn cuDriverGetVersion(driverVersion: *mut c_int) -> CUresult;
@@ -140,6 +176,13 @@ extern "C" {
         blockDimZ: c_uint,
         sharedMemBytes: c_uint,
         hStream: CUstream,
+        kernelParams: *mut *mut c_void,
+        extra: *mut *mut c_void,
+    ) -> CUresult;
+
+    pub fn cuLaunchKernelEx(
+        config: *const CUlaunchConfig,
+        f: CUfunction,
         kernelParams: *mut *mut c_void,
         extra: *mut *mut c_void,
     ) -> CUresult;

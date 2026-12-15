@@ -314,6 +314,9 @@ extern "C" __global__ void qwen4_hc_down_silu_decode_bf16(
         float d = rbf(rbf(sum) * inv_hc);
         t[(long long)r * N + n] = f2bf(silu_f(d));
     }
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;");
+#endif
 }
 
 // v1 prefill path (N = 256, K = 8192, any M > 8): used for sub-slices under 320 rows, where the
@@ -625,15 +628,19 @@ extern "C" __global__ void qwen4_hc_up_mix_decode_bf16(
             wv[cc][s] = __ldcs(reinterpret_cast<const uint4*>(up + (long long)(s * H + c0 + cc) * L) + lane);
         }
     }
-    for (int idx = threadIdx.x; idx < nr * 32; idx += 32 * HC_UP_DEC_WARPS) {
-        ts[idx >> 5][idx & 31] = reinterpret_cast<const uint4*>(t)[idx];
-    }
     const int r_lane = lane >> 2;
     const int s_lane = lane & 3;
     float nv[HC_UP_DEC_COLS];
 #pragma unroll
     for (int cc = 0; cc < HC_UP_DEC_COLS; ++cc) {
         nv[cc] = r_lane < nr ? bf(normed[((long long)r_lane * HC + s_lane) * H + c0 + cc]) : 0.0f;
+    }
+#if __CUDA_ARCH__ >= 900
+    // Overlap `up` + `normed` loads with `hc_down`'s tail; wait before reading `t`.
+    asm volatile("griddepcontrol.wait;");
+#endif
+    for (int idx = threadIdx.x; idx < nr * 32; idx += 32 * HC_UP_DEC_WARPS) {
+        ts[idx >> 5][idx & 31] = reinterpret_cast<const uint4*>(t)[idx];
     }
     __syncthreads();
 
