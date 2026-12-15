@@ -24,7 +24,7 @@ pub mod scheduler;
 
 use scheduler::{ResponseEvents, ServerChunk};
 
-pub use metrics::{MetricsBackend, ServerMetrics};
+pub use metrics::{MetricsBackend, RequestTimings, ServerMetrics};
 pub use scheduler::{BatchInferenceBackend, BatchRequest};
 
 /// Default cap on an HTTP request body: large enough for base64 multimodal requests.
@@ -57,6 +57,13 @@ pub struct ServeConfig {
     pub body_min_bytes_per_sec: NonZeroUsize,
     /// Total time allowed to receive the request line and headers.
     pub header_timeout: Duration,
+    /// Reuse HTTP/1.1 connections that do not send `Connection: close`. Error and
+    /// streaming (SSE) responses still close the connection.
+    pub keep_alive: bool,
+    /// Longest a kept-alive connection waits for the next request's first byte.
+    pub keep_alive_timeout: Duration,
+    /// Hard cap on requests served over one connection, kept-alive or not.
+    pub max_requests_per_connection: usize,
     /// Requests whose `Content-Length` exceeds this are answered `413` unread.
     pub max_body_bytes: usize,
     /// `Access-Control-Allow-Origin` value; `None` sends no CORS headers and answers
@@ -79,6 +86,9 @@ impl Default for ServeConfig {
             body_grace: Duration::from_secs(10),
             body_min_bytes_per_sec: NonZeroUsize::new(256 * 1024).unwrap(),
             header_timeout: Duration::from_secs(30),
+            keep_alive: true,
+            keep_alive_timeout: Duration::from_secs(1),
+            max_requests_per_connection: 128,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             cors_origin: None,
             execution: None,
@@ -1084,8 +1094,22 @@ pub fn extract_chat_prompt(messages: &[Value]) -> Result<(Option<String>, String
 struct RequestHead {
     method: String,
     path: String,
+    version: String,
     headers: HashMap<String, String>,
     content_len: usize,
+}
+
+impl RequestHead {
+    /// HTTP/1.1 defaults to persistent connections; HTTP/1.0 needs an explicit
+    /// `Connection: keep-alive`. `Connection: close` always wins.
+    fn wants_keep_alive(&self) -> bool {
+        let connection = self.headers.get("connection").map(String::as_str).unwrap_or("");
+        let has = |token: &str| connection.split(',').any(|v| v.trim().eq_ignore_ascii_case(token));
+        if has("close") {
+            return false;
+        }
+        self.version == "HTTP/1.1" || has("keep-alive")
+    }
 }
 
 struct DeadlineReader<'a> {
@@ -1192,6 +1216,7 @@ fn read_request_head(reader: &mut impl BufRead) -> Result<RequestHead, HttpError
         .next()
         .unwrap_or("/")
         .to_string();
+    let version = parts.next().unwrap_or("HTTP/1.0").to_string();
 
     let mut headers = HashMap::new();
     let mut content_len: Option<usize> = None;
@@ -1252,6 +1277,7 @@ fn read_request_head(reader: &mut impl BufRead) -> Result<RequestHead, HttpError
     Ok(RequestHead {
         method,
         path,
+        version,
         headers,
         content_len: content_len.unwrap_or(0),
     })
@@ -1280,6 +1306,54 @@ thread_local! {
     /// handled on its own thread, which sets this from `ServeConfig::cors_origin`
     /// before writing anything; it is empty (no CORS headers) otherwise.
     static CORS_HEADERS: RefCell<String> = const { RefCell::new(String::new()) };
+    /// `Connection` header value for the response currently being written. Set
+    /// per request from the client's version/`Connection` header and the keep-alive
+    /// cap; defaults to `close` for rejection threads and streaming responses.
+    static CONNECTION_HEADER: RefCell<&'static str> = const { RefCell::new("close") };
+}
+
+fn connection_header() -> &'static str {
+    CONNECTION_HEADER.with(|value| *value.borrow())
+}
+
+fn set_keep_alive(keep_alive: bool) {
+    CONNECTION_HEADER.with(|value| *value.borrow_mut() = if keep_alive { "keep-alive" } else { "close" });
+}
+
+/// Connection-side handle for one request's stage timings. The worker stamps
+/// queue/admit/first-token/finish into the shared anchors; the connection owns
+/// the parse and end-to-end timestamps.
+#[derive(Clone)]
+struct RequestTiming {
+    started: Instant,
+    parse_done: Instant,
+    stamps: Arc<scheduler::RequestStamps>,
+}
+
+impl RequestTiming {
+    fn new(started: Instant, parse_done: Instant, stamps: Arc<scheduler::RequestStamps>) -> Self {
+        Self { started, parse_done, stamps }
+    }
+
+    fn stages(&self) -> RequestTimings {
+        let mut stages = self.stamps.stages();
+        stages.parse_ms = self.parse_done.saturating_duration_since(self.started).as_secs_f64() * 1000.0;
+        stages.total_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        stages
+    }
+
+    /// Sets the `Server-Timing` header for the response about to be written.
+    fn set_header(&self) {
+        let value = self.stages().server_timing();
+        if !value.is_empty() {
+            metrics::set_server_timing(value);
+        }
+    }
+
+    /// Aggregates the stages into Prometheus metrics (all response kinds).
+    fn record(&self, metrics: &ServerMetrics) {
+        metrics.record_stages(&self.stages());
+    }
 }
 
 fn cors_header_block(origin: Option<&str>) -> String {
@@ -1325,20 +1399,26 @@ fn write_json_response(stream: &mut TcpStream, status: &str, body: &str) {
 }
 
 fn write_json_response_with_headers(stream: &mut TcpStream, status: &str, headers: &str, body: &str) {
+    let timing = metrics::server_timing();
+    let timing = if timing.is_empty() { String::new() } else { format!("Server-Timing: {timing}\r\n") };
     let resp = format!(
-        "HTTP/1.1 {status}\r\n{}{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\n{}{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n{timing}\r\n{body}",
         cors_headers(),
-        body.len()
+        body.len(),
+        connection_header()
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
 }
 
 fn write_text_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
+    let timing = metrics::server_timing();
+    let timing = if timing.is_empty() { String::new() } else { format!("Server-Timing: {timing}\r\n") };
     let resp = format!(
-        "HTTP/1.1 {status}\r\n{}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\n{}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {}\r\n{timing}\r\n{body}",
         cors_headers(),
-        body.len()
+        body.len(),
+        connection_header()
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
@@ -1346,8 +1426,9 @@ fn write_text_response(stream: &mut TcpStream, status: &str, content_type: &str,
 
 fn write_cors_preflight(stream: &mut TcpStream) {
     let resp = format!(
-        "HTTP/1.1 204 No Content\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n",
-        cors_headers()
+        "HTTP/1.1 204 No Content\r\n{}Content-Length: 0\r\nConnection: {}\r\n\r\n",
+        cors_headers(),
+        connection_header()
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
@@ -1508,6 +1589,7 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     for (name, timeout) in [
         ("header timeout", config.header_timeout),
         ("first-byte timeout", config.first_byte_timeout),
+        ("keep-alive timeout", config.keep_alive_timeout),
         ("body timeout", config.body_timeout(config.max_body_bytes)),
     ] {
         if now.checked_add(timeout).is_none() {
@@ -1592,38 +1674,90 @@ fn handle_connection<B: BatchInferenceBackend>(
 ) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     CORS_HEADERS.with(|h| *h.borrow_mut() = response_header_block(config));
-    let started = Instant::now();
-    let deadline = started + config.header_timeout;
-    let first_byte_deadline = started + config.first_byte_timeout.min(config.header_timeout);
+    let max_requests = config.max_requests_per_connection.max(1);
+    // Read through a duplicated descriptor so the reader's borrow does not span
+    // the response writes. One `BufReader` for the whole connection: bytes
+    // pipelined behind a request body stay available for the next request.
+    let Ok(read_stream) = stream.try_clone() else {
+        write_openai_error(&mut stream, "500 Internal Server Error", "server_error", "cannot clone connection");
+        return;
+    };
     let mut reader = BufReader::new(DeadlineReader {
-        stream: &stream,
-        deadline: first_byte_deadline,
+        stream: &read_stream,
+        deadline: Instant::now(),
         idle_timeout: Duration::MAX,
     });
-    let head = match reader
-        .fill_buf()
-        .map(|_| ())
-        .map_err(|error| request_read_error(error, "first request byte"))
-        .and_then(|_| {
-            reader.get_mut().deadline = deadline;
-            read_request_head(&mut reader)
-        })
-    {
-        Ok(head) if Instant::now() < deadline => head,
-        result => {
-            let error = result.err().unwrap_or_else(|| {
-                HttpError::new(REQUEST_TIMEOUT, "request headers timed out")
-            });
-            write_openai_error(&mut stream, error.status, "invalid_request_error", &error.message);
-            linger_close(&stream);
-            return;
+
+    for served in 0..max_requests {
+        let first = served == 0;
+        metrics::set_server_timing(String::new());
+        set_keep_alive(false);
+        let started = Instant::now();
+        let header_deadline = started + config.header_timeout;
+        let first_byte_deadline = started
+            + if first {
+                config.first_byte_timeout.min(config.header_timeout)
+            } else {
+                config.keep_alive_timeout.min(config.header_timeout)
+            };
+        {
+            let socket_reader = reader.get_mut();
+            socket_reader.deadline = first_byte_deadline;
+            socket_reader.idle_timeout = if first { Duration::MAX } else { config.keep_alive_timeout };
         }
-    };
+        // A timeout while waiting between requests closes the connection cleanly;
+        // only the very first request answers 408.
+        let got_first_byte = match reader.fill_buf().map(|buf| !buf.is_empty()) {
+            Ok(true) => true,
+            Ok(false) => break, // peer half-closed between requests
+            Err(error) => {
+                if !first {
+                    break;
+                }
+                let error = request_read_error(error, "first request byte");
+                write_openai_error(&mut stream, error.status, "invalid_request_error", &error.message);
+                linger_close(&stream);
+                return;
+            }
+        };
+        debug_assert!(got_first_byte);
+        reader.get_mut().deadline = header_deadline;
+        let head = match read_request_head(&mut reader) {
+            Ok(head) if Instant::now() < header_deadline => head,
+            result => {
+                let error = result.err().unwrap_or_else(|| {
+                    HttpError::new(REQUEST_TIMEOUT, "request headers timed out")
+                });
+                write_openai_error(&mut stream, error.status, "invalid_request_error", &error.message);
+                linger_close(&stream);
+                return;
+            }
+        };
+
+        // Every response carries at least parse/total stage timing; generation
+        // paths replace it with the full breakdown before writing their body.
+        let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
+        metrics::set_server_timing(
+            RequestTimings { parse_ms, total_ms: parse_ms, ..Default::default() }.server_timing(),
+        );
+        let mut keep = config.keep_alive && head.wants_keep_alive() && served + 1 < max_requests;
+        let is_post = matches!(
+            (head.method.as_str(), head.path.as_str()),
+            (
+                "POST",
+                "/v1/completions" | "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens"
+            )
+        );
+        if !is_post && head.content_len > 0 {
+            keep = false; // never reuse with body bytes we did not read
+        }
+        set_keep_alive(keep);
 
     let needs_auth = head.method != "OPTIONS"
         && (head.path.starts_with("/v1/")
             || matches!(head.path.as_str(), "/metrics" | monitor::MONITOR_PATH));
     if needs_auth && !is_authorized(&head.headers, config.api_key.as_deref()) {
+        set_keep_alive(false); // the body was not read; discard this connection
         let message = "invalid or missing API key";
         let body = if matches!(head.path.as_str(), "/v1/messages" | "/v1/messages/count_tokens") {
             anthropic::error("authentication_error", message)
@@ -1667,6 +1801,9 @@ fn handle_connection<B: BatchInferenceBackend>(
                 ),
                 _ => write_json_response(&mut stream, "404 Not Found", r#"{"error":"not found"}"#),
             }
+            if keep {
+                continue;
+            }
             linger_close(&stream);
             return;
         }
@@ -1680,6 +1817,7 @@ fn handle_connection<B: BatchInferenceBackend>(
     let body = match read_request_body(&mut reader, head.content_len, config.max_body_bytes) {
         Ok(body) if body.is_empty() || Instant::now() < body_deadline => body,
         result => {
+            set_keep_alive(false); // unread body bytes: the socket cannot be reused
             let error = result.err().unwrap_or_else(|| {
                 HttpError::new(REQUEST_TIMEOUT, "request body timed out")
             });
@@ -1688,6 +1826,8 @@ fn handle_connection<B: BatchInferenceBackend>(
             return;
         }
     };
+    let parse_done = Instant::now();
+    let streamed: bool;
 
     match route {
         PostRoute::Completions => {
@@ -1722,6 +1862,10 @@ fn handle_connection<B: BatchInferenceBackend>(
                 choice_count: parsed.n,
                 retain_prompt: true,
             };
+            streamed = parsed.stream;
+            if streamed {
+                set_keep_alive(false); // SSE framing has no Content-Length
+            }
             let Some(model_id) = preflight_model(&mut stream, catalog, &params, Protocol::OpenAi) else { return };
             deliver(
                 &mut stream,
@@ -1732,6 +1876,8 @@ fn handle_connection<B: BatchInferenceBackend>(
                 None,
                 Protocol::OpenAi,
                 parsed.stream,
+                started,
+                parse_done,
             );
         }
         PostRoute::Chat => {
@@ -1754,6 +1900,10 @@ fn handle_connection<B: BatchInferenceBackend>(
                     return;
                 }
             };
+            streamed = streaming;
+            if streamed {
+                set_keep_alive(false);
+            }
             let Some(model_id) = preflight_model(&mut stream, catalog, &params, Protocol::OpenAi) else { return };
             deliver(
                 &mut stream,
@@ -1764,6 +1914,8 @@ fn handle_connection<B: BatchInferenceBackend>(
                 wire,
                 Protocol::OpenAi,
                 streaming,
+                started,
+                parse_done,
             );
         }
         PostRoute::Messages { count_only } => {
@@ -1791,6 +1943,10 @@ fn handle_connection<B: BatchInferenceBackend>(
             } else {
                 Protocol::Anthropic
             };
+            streamed = parsed.stream;
+            if streamed {
+                set_keep_alive(false);
+            }
             let Some(model_id) = preflight_model(&mut stream, catalog, &parsed.params, protocol) else { return };
             deliver(
                 &mut stream,
@@ -1801,7 +1957,16 @@ fn handle_connection<B: BatchInferenceBackend>(
                 wire,
                 protocol,
                 parsed.stream,
+                started,
+                parse_done,
             );
+        }
+    }
+
+        // Streaming and `Connection: close` responses end the connection; a fully
+        // read non-streaming response on a persistent socket serves the next one.
+        if streamed || !keep {
+            break;
         }
     }
 }
@@ -1858,6 +2023,8 @@ fn deliver(
     mut wire: Option<WireChat>,
     protocol: Protocol,
     streaming: bool,
+    started: Instant,
+    parse_done: Instant,
 ) {
     let count_only = protocol == Protocol::CountTokens;
     let mut guard_reply = None;
@@ -1880,6 +2047,7 @@ fn deliver(
     }
     let choices = params.choice_count;
     let (mut job, connection) = BatchRequest::channel(params, choices, count_only, metrics.clone());
+    let timing = RequestTiming::new(started, parse_done, connection.stamps());
     job.wire = wire;
     let is_chat = job.params.is_chat;
     let thinking = job.params.reasoning_effort > 0.0;
@@ -1916,12 +2084,16 @@ fn deliver(
             // Nothing is written before the reply is complete, so wait for the first chunk:
             // by then the worker has resolved this job's model.
             let first = scheduler::receive(stream, rx);
-            anthropic::generate(stream, model.get(), thinking, false, ResponseEvents::with_first(rx, first))
+            anthropic::generate(
+                stream, model.get(), thinking, false, ResponseEvents::with_first(rx, first), &timing,
+            )
         }
         // SSE headers go out immediately; `message_start` carries this request's model as
         // resolved so far (the worker's value once admitted, else the identical pre-flight).
-        Protocol::Anthropic => anthropic::generate(stream, model.get(), thinking, true, ResponseEvents::new(rx)),
-        Protocol::OpenAi => handle_generation(stream, model, is_chat, streaming, choices, rx),
+        Protocol::Anthropic => anthropic::generate(
+            stream, model.get(), thinking, true, ResponseEvents::new(rx), &timing,
+        ),
+        Protocol::OpenAi => handle_generation(stream, model, is_chat, streaming, choices, rx, &timing),
         Protocol::CountTokens => {
             let Some(ServerChunk::Count(res)) = scheduler::receive(stream, rx) else { return };
             let (status, body) = match res {
@@ -1931,9 +2103,11 @@ fn deliver(
                 }
                 Err(e) => ("400 Bad Request", anthropic::error("invalid_request_error", &e)),
             };
+            timing.set_header();
             write_json_response(stream, status, &body.to_string());
         }
     }
+    timing.record(metrics);
 }
 
 fn handle_generation(
@@ -1943,6 +2117,7 @@ fn handle_generation(
     streaming: bool,
     choices: usize,
     rx: &mpsc::Receiver<ServerChunk>,
+    timing: &RequestTiming,
 ) {
     static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let ordinal = NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2163,6 +2338,7 @@ fn handle_generation(
         }
         let body = json!({"id":id,"object":if is_chat { "chat.completion" } else { "text_completion" },
             "model":model.get(),"choices":output,"usage":usage});
+        timing.set_header();
         write_json_response(stream, "200 OK", &body.to_string());
     }
 }
@@ -2350,7 +2526,7 @@ mod tests {
             let body = body.to_string();
             write!(
                 client,
-                "POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                "POST {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             )
             .unwrap();
@@ -2383,7 +2559,7 @@ mod tests {
             .unwrap();
         let (socket, _) = listener.accept().unwrap();
         let body = body.to_string();
-        write!(client, "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        write!(client, "POST /v1/chat/completions HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         serve_connections([Ok(socket)], StructuredFixture { fail }, ServeConfig::default()).unwrap();
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
@@ -2490,7 +2666,7 @@ mod tests {
             .unwrap();
         let (socket, _) = listener.accept().unwrap();
         let body = json!({"messages":[{"role":"user","content":"hi"}],"stream":stream}).to_string();
-        write!(client, "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        write!(client, "POST /v1/chat/completions HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         serve_connections([Ok(socket)], backend, ServeConfig::default()).unwrap();
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
@@ -2657,8 +2833,8 @@ mod tests {
     }
 
     /// Echo backend whose first `panics` generations panic.
-    struct PanicFixture {
-        panics: usize,
+    pub(crate) struct PanicFixture {
+        pub(crate) panics: usize,
     }
 
     impl InferenceBackend for PanicFixture {
@@ -2680,6 +2856,12 @@ mod tests {
         }
     }
 
+    /// Adds `Connection: close` to a raw request so helpers can read the response
+    /// to EOF (the production default for HTTP/1.1 is a persistent connection).
+    fn close_request(request: &str) -> String {
+        request.replacen("\r\n\r\n", "\r\nConnection: close\r\n\r\n", 1)
+    }
+
     /// Serves `requests` sequentially on one server and returns each raw response.
     fn serve_raw(config: ServeConfig, backend: PanicFixture, requests: &[String]) -> Vec<String> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2691,6 +2873,7 @@ mod tests {
         let responses = requests
             .iter()
             .map(|request| {
+                let request = close_request(request);
                 let mut client = TcpStream::connect(addr).unwrap();
                 client.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
                 client.write_all(request.as_bytes()).unwrap();
@@ -3170,6 +3353,7 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+    use super::tests::PanicFixture;
     use std::sync::Mutex;
 
     /// `requested_model` of every request a fixture ran, in order.
@@ -3259,7 +3443,7 @@ pub(crate) mod test_support {
         });
         let mut client = TcpStream::connect(addr).unwrap();
         client.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
-        write!(client, "{method} {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        write!(client, "{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         server.join().unwrap();
@@ -3279,6 +3463,151 @@ pub(crate) mod test_support {
             .filter(|d| *d != "[DONE]")
             .map(|d| serde_json::from_str(d).unwrap())
             .collect()
+    }
+
+    /// Reads exactly one HTTP response using `Content-Length`, so it never waits
+    /// for EOF and can be called repeatedly on a persistent connection.
+    fn read_one_response(stream: &mut TcpStream) -> (String, String) {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            assert_eq!(stream.read(&mut byte).unwrap(), 1, "connection closed mid-headers");
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        let len: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .expect("response must carry Content-Length")
+            .trim()
+            .parse()
+            .unwrap();
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).unwrap();
+        (head, String::from_utf8(body).unwrap())
+    }
+
+    fn health_server(config: ServeConfig) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            serve_connections(listener.incoming().take(1), PanicFixture { panics: 0 }, config).unwrap();
+        });
+        (addr, server)
+    }
+
+    #[test]
+    fn keep_alive_reuses_one_tcp_stream_for_multiple_requests() {
+        let config = ServeConfig {
+            keep_alive_timeout: Duration::from_millis(600),
+            max_requests_per_connection: 4,
+            ..Default::default()
+        };
+        let (addr, server) = health_server(config);
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        for i in 0..3 {
+            // No `Connection` header: HTTP/1.1 defaults to a persistent connection.
+            client.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let (head, body) = read_one_response(&mut client);
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "request {i}: {head}");
+            assert!(head.contains("Connection: keep-alive"), "request {i}: {head}");
+            assert!(head.contains("Content-Length: 15"), "request {i}: {head}");
+            assert!(head.contains("Server-Timing: parse;dur="), "request {i}: {head}");
+            assert_eq!(body, r#"{"status":"ok"}"#);
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn keep_alive_idle_timeout_closes_the_connection() {
+        let config = ServeConfig { keep_alive_timeout: Duration::from_millis(150), ..Default::default() };
+        let (addr, server) = health_server(config);
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(b"GET /health HTTP/1.1\r\n\r\n").unwrap();
+        let (head, body) = read_one_response(&mut client);
+        assert!(head.contains("Connection: keep-alive"), "{head}");
+        assert_eq!(body, r#"{"status":"ok"}"#);
+        let start = Instant::now();
+        let mut byte = [0u8; 1];
+        assert_eq!(client.read(&mut byte).unwrap(), 0, "idle connection must close cleanly");
+        assert!(start.elapsed() >= Duration::from_millis(100));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn connection_close_and_http_1_0_disable_keep_alive() {
+        for request in [
+            &b"GET /health HTTP/1.1\r\nConnection: close\r\n\r\n"[..],
+            &b"GET /health HTTP/1.0\r\n\r\n"[..],
+            &b"GET /health HTTP/1.1\r\nConnection: keep-alive, close\r\n\r\n"[..],
+        ] {
+            let (addr, server) = health_server(ServeConfig::default());
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client.write_all(request).unwrap();
+            let (head, body) = read_one_response(&mut client);
+            assert!(head.contains("Connection: close"), "{head}");
+            assert_eq!(body, r#"{"status":"ok"}"#);
+            let mut byte = [0u8; 1];
+            assert_eq!(client.read(&mut byte).unwrap(), 0, "Connection: close must end the stream");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn max_requests_per_connection_caps_reuse() {
+        let config = ServeConfig {
+            keep_alive_timeout: Duration::from_secs(2),
+            max_requests_per_connection: 2,
+            ..Default::default()
+        };
+        let (addr, server) = health_server(config);
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(b"GET /health HTTP/1.1\r\n\r\n").unwrap();
+        let (head, _) = read_one_response(&mut client);
+        assert!(head.contains("Connection: keep-alive"), "{head}");
+        client.write_all(b"GET /health HTTP/1.1\r\n\r\n").unwrap();
+        let (head, _) = read_one_response(&mut client);
+        assert!(head.contains("Connection: close"), "final response must close: {head}");
+        let mut byte = [0u8; 1];
+        assert_eq!(client.read(&mut byte).unwrap(), 0);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn server_timing_header_reports_generation_stages() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            serve_connections(
+                listener.incoming().take(1),
+                PanicFixture { panics: 0 },
+                ServeConfig::default(),
+            )
+            .unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let body = json!({"messages":[{"role":"user","content":"ping"}]}).to_string();
+        let request = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(request.as_bytes()).unwrap();
+        let (head, response_body) = read_one_response(&mut client);
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        let timing = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Server-Timing: "))
+            .expect("non-streaming responses carry Server-Timing");
+        for stage in ["parse;dur=", "queue;dur=", "ttft;dur=", "decode;dur=", "total;dur="] {
+            assert!(timing.contains(stage), "missing {stage} in {timing}");
+        }
+        assert!(serde_json::from_str::<Value>(&response_body).is_ok());
+        server.join().unwrap();
     }
 }
 

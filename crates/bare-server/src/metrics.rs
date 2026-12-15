@@ -1,5 +1,6 @@
 //! Zero-dependency Prometheus metrics (`GET /metrics`, text exposition format 0.0.4).
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,6 +11,66 @@ use crate::power::{EnergyMeter, EnergySample};
 use crate::{GenerateParams, GenerateStats, InferenceBackend, StreamEvent};
 
 pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Lightweight per-request stage timings (all durations in milliseconds).
+///
+/// A zero stage means it was not measured for that request (for example a
+/// count-only request has no decode stage, or a refusal-guard reply never reached
+/// the scheduler). `server_timing()` renders the standard `Server-Timing` header
+/// used on non-streaming responses; the same values are aggregated into the
+/// Prometheus counters/gauges below.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RequestTimings {
+    /// Time spent reading the request line, headers and body.
+    pub parse_ms: f64,
+    /// Time between queueing the job and the scheduler admitting it.
+    pub queue_ms: f64,
+    /// Time from queueing to the first generated token (prefill/TTFT).
+    pub ttft_ms: f64,
+    /// Time from the first generated token to the final one (decode/stream).
+    pub decode_ms: f64,
+    /// End-to-end request time.
+    pub total_ms: f64,
+}
+
+impl RequestTimings {
+    /// Renders `Server-Timing: <value>` body (without the header name) using
+    /// fixed, machine-readable metric names and millisecond durations.
+    pub fn server_timing(&self) -> String {
+        let mut out = String::with_capacity(96);
+        let mut push = |name: &str, ms: f64| {
+            if ms > 0.0 {
+                if !out.is_empty() {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{name};dur={ms:.2}");
+            }
+        };
+        push("parse", self.parse_ms);
+        push("queue", self.queue_ms);
+        push("ttft", self.ttft_ms);
+        push("decode", self.decode_ms);
+        push("total", self.total_ms);
+        out
+    }
+}
+
+thread_local! {
+    /// `Server-Timing` header body for the response currently being written on
+    /// this connection thread. Reset at the start of every request so values
+    /// never leak across requests on a kept-alive connection.
+    static SERVER_TIMING: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Sets the `Server-Timing` header body for the response being written now.
+pub(crate) fn set_server_timing(value: String) {
+    SERVER_TIMING.with(|slot| *slot.borrow_mut() = value);
+}
+
+/// The `Server-Timing` header body for the response being written now.
+pub(crate) fn server_timing() -> String {
+    SERVER_TIMING.with(|slot| slot.borrow().clone())
+}
 
 /// A gauge holding an `f64` as its bit pattern.
 #[derive(Default)]
@@ -43,6 +104,19 @@ pub struct ServerMetrics {
     last_ttft_ms: GaugeF64,
     dspark_accept_rate_pct: GaugeF64,
     last_mean_k: GaugeF64,
+    /// Stage timings summed across completed requests, in nanoseconds as u64,
+    /// plus the number of requests that contributed a timing sample.
+    request_timings_total: AtomicU64,
+    parse_ns_total: AtomicU64,
+    queue_ns_total: AtomicU64,
+    prefill_ns_total: AtomicU64,
+    decode_ns_total: AtomicU64,
+    total_ns_total: AtomicU64,
+    last_parse_ms: GaugeF64,
+    last_queue_ms: GaugeF64,
+    last_prefill_ms: GaugeF64,
+    last_decode_ms: GaugeF64,
+    last_total_ms: GaugeF64,
     /// Jobs inside the current `run_batch`. Decode energy is reported only while this stays at 1.
     pub(crate) generations: GenerationGate,
     energy_meter: Mutex<Option<Arc<dyn EnergyMeter>>>,
@@ -188,6 +262,23 @@ impl ServerMetrics {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Aggregates one completed request's stage timings. Durations are stored as
+    /// integer nanoseconds so the Prometheus sums stay monotonic and exact.
+    pub(crate) fn record_stages(&self, t: &RequestTimings) {
+        let ns = |ms: f64| (ms.max(0.0) * 1_000_000.0) as u64;
+        self.request_timings_total.fetch_add(1, Ordering::Relaxed);
+        self.parse_ns_total.fetch_add(ns(t.parse_ms), Ordering::Relaxed);
+        self.queue_ns_total.fetch_add(ns(t.queue_ms), Ordering::Relaxed);
+        self.prefill_ns_total.fetch_add(ns(t.ttft_ms), Ordering::Relaxed);
+        self.decode_ns_total.fetch_add(ns(t.decode_ms), Ordering::Relaxed);
+        self.total_ns_total.fetch_add(ns(t.total_ms), Ordering::Relaxed);
+        self.last_parse_ms.set(t.parse_ms);
+        self.last_queue_ms.set(t.queue_ms);
+        self.last_prefill_ms.set(t.ttft_ms);
+        self.last_decode_ms.set(t.decode_ms);
+        self.last_total_ms.set(t.total_ms);
+    }
+
     /// Renders the Prometheus text exposition, reading `MemAvailable` live.
     pub fn render(&self) -> String {
         self.render_with_mem(read_mem_available_bytes())
@@ -210,6 +301,16 @@ impl ServerMetrics {
         counter("bare_prefix_cache_misses_total", "Requests that found no reusable KV prefix.", load(&self.prefix_cache_misses_total));
         counter("bare_refusal_guard_nudges_total", "Requests nudged after repeated tool refusals.", load(&self.refusal_guard_nudges_total));
         counter("bare_refusal_guard_stops_total", "Requests stopped after repeated tool refusals.", load(&self.refusal_guard_stops_total));
+        counter("bare_request_timings_total", "Completed requests with stage timing samples.", load(&self.request_timings_total));
+        let mut counter_f64 = |name: &str, help: &str, v: f64| {
+            let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}\n", fmt_f64(v));
+        };
+        let ms = |ns: &AtomicU64| load(ns) as f64 / 1_000_000.0;
+        counter_f64("bare_request_parse_ms_total", "Total request parse time in milliseconds.", ms(&self.parse_ns_total));
+        counter_f64("bare_request_queue_ms_total", "Total scheduler queue wait in milliseconds.", ms(&self.queue_ns_total));
+        counter_f64("bare_request_prefill_ms_total", "Total time to first token in milliseconds.", ms(&self.prefill_ns_total));
+        counter_f64("bare_request_decode_ms_total", "Total decode/stream time in milliseconds.", ms(&self.decode_ns_total));
+        counter_f64("bare_request_total_ms_total", "Total end-to-end request time in milliseconds.", ms(&self.total_ns_total));
         let mut gauge = |name: &str, help: &str, v: f64| {
             let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {}\n", fmt_f64(v));
         };
@@ -218,6 +319,11 @@ impl ServerMetrics {
         gauge("bare_last_ttft_ms", "Time to first token of the last request (ms).", self.last_ttft_ms.get());
         gauge("bare_dspark_accept_rate_pct", "DSpark draft acceptance of the last speculative request (%).", self.dspark_accept_rate_pct.get());
         gauge("bare_last_mean_k", "Mean speculative draft length of the last request.", self.last_mean_k.get());
+        gauge("bare_last_parse_ms", "Parse time of the last request (ms).", self.last_parse_ms.get());
+        gauge("bare_last_queue_ms", "Scheduler queue wait of the last request (ms).", self.last_queue_ms.get());
+        gauge("bare_last_prefill_ms", "Time to first token of the last request (ms).", self.last_prefill_ms.get());
+        gauge("bare_last_decode_ms", "Decode/stream time of the last request (ms).", self.last_decode_ms.get());
+        gauge("bare_last_total_ms", "End-to-end time of the last request (ms).", self.last_total_ms.get());
         if let Some(m) = mem_available {
             gauge("bare_mem_available_bytes", "Host MemAvailable from /proc/meminfo (bytes).", m as f64);
         }
@@ -384,5 +490,49 @@ mod tests {
         let sample = "MemTotal:       126877696 kB\nMemAvailable:   40894464 kB\n";
         assert_eq!(parse_mem_available(sample), Some(40_894_464 * 1024));
         assert_eq!(parse_mem_available("MemTotal: 1 kB\n"), None);
+    }
+
+    #[test]
+    fn renders_request_stage_timings() {
+        let t = RequestTimings {
+            parse_ms: 0.5,
+            queue_ms: 1.25,
+            ttft_ms: 12.75,
+            decode_ms: 30.0,
+            total_ms: 44.5,
+        };
+        assert_eq!(
+            t.server_timing(),
+            "parse;dur=0.50, queue;dur=1.25, ttft;dur=12.75, decode;dur=30.00, total;dur=44.50"
+        );
+        assert_eq!(RequestTimings::default().server_timing(), "");
+        assert_eq!(
+            RequestTimings { parse_ms: 2.0, total_ms: 3.0, ..Default::default() }.server_timing(),
+            "parse;dur=2.00, total;dur=3.00"
+        );
+
+        let m = ServerMetrics::new();
+        m.record_stages(&t);
+        m.record_stages(&RequestTimings { parse_ms: 1.0, total_ms: 2.0, ..Default::default() });
+        let samples = validate_prometheus(&m.render_with_mem(None));
+        let get = |n: &str| samples.iter().find(|(k, _)| k == n).map(|(_, v)| *v).unwrap();
+        assert_eq!(get("bare_request_timings_total"), 2.0);
+        assert_eq!(get("bare_request_parse_ms_total"), 1.5);
+        assert_eq!(get("bare_request_queue_ms_total"), 1.25);
+        assert_eq!(get("bare_request_prefill_ms_total"), 12.75);
+        assert_eq!(get("bare_request_decode_ms_total"), 30.0);
+        assert_eq!(get("bare_request_total_ms_total"), 46.5);
+        assert_eq!(get("bare_last_parse_ms"), 1.0);
+        assert_eq!(get("bare_last_total_ms"), 2.0);
+    }
+
+    /// The `Server-Timing` header is per connection thread; verify it round-trips.
+    #[test]
+    fn server_timing_header_round_trips() {
+        assert_eq!(server_timing(), "");
+        set_server_timing("parse;dur=1.00".into());
+        assert_eq!(server_timing(), "parse;dur=1.00");
+        set_server_timing(String::new());
+        assert_eq!(server_timing(), "");
     }
 }
