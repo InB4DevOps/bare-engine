@@ -2251,6 +2251,9 @@ fn qwen4_hc_decode_kernels_match_v0_bitexact() {
             "  m={m}: down v0 {d0:6.2} us {:5.0} GB/s {:3.0}% -> new {d1:6.2} us {:5.0} GB/s {:3.0}% | \
              up_mix v0 {u0:6.2} us {:5.0} GB/s {:3.0}% -> new {u1:6.2} us {:5.0} GB/s {:3.0}%",
             gbs(d0), pct(d0), gbs(d1), pct(d1), gbs(u0), pct(u0), gbs(u1), pct(u1)
+        );
+    }
+}
 
 /// The current prefill `hc_down` tiling (`qwen4_hc_down_silu_prefill_bf16`) against the
 /// previous one (`qwen4_hc_down_silu_prefill_v1_bf16`): `t` scratch and `mixed` must match byte
