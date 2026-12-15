@@ -2,23 +2,31 @@
 
 use std::collections::HashMap;
 
-#[derive(Default)]
-struct Occurrences {
-    recent: Option<usize>,
-    previous: Option<usize>,
+/// Sentinel stored in the reverse chain when a 3-gram has no earlier occurrence.
+const NO_PREV: usize = usize::MAX;
+
+#[derive(Clone, Copy, Debug)]
+struct Match {
+    /// Position of the last token of the matched suffix.
+    end: usize,
+    /// Backward match length, including the 3-token seed.
+    len: usize,
+    /// Continuation tokens available between `end` and the live suffix.
+    avail: usize,
 }
 
-impl Occurrences {
-    fn record(&mut self, following: usize) {
-        self.previous = self.recent.replace(following);
-    }
-}
-
-/// Incremental 3-, 4-, 5-, and 10-token suffix index. Positions identify the first
-/// continuation token in already verified request history.
+/// Incremental suffix index with SAM-style longest-match selection.
+///
+/// A reverse chain links every 3-token suffix to its previous occurrence:
+/// `head` holds the newest `endpos` per 3-gram and `prev[p]` the next older one.
+/// Both are updated in O(1) per pushed token, so long contexts keep one hash
+/// map and a single link per token rather than a growing list per n-gram.
+/// Queries scan newest-first and select the longest backward match, breaking
+/// ties toward the newest endpos that still has a usable continuation.
 pub struct SuffixLookup {
     tokens: Vec<u32>,
-    occurrences: [HashMap<[u32; 10], Occurrences>; 4],
+    head: HashMap<[u32; 3], usize>,
+    prev: Vec<usize>,
     retry_at: usize,
     misses: u32,
     verify_width: usize,
@@ -28,11 +36,18 @@ pub struct SuffixLookup {
 impl SuffixLookup {
     const MIN_VERIFY_WIDTH: usize = 8;
     const BACKOFF_BELOW: usize = 4;
+    /// Seed length of every reverse-chain entry.
+    const GRAM: usize = 3;
+    /// Longest backward extension considered (SAM match cap).
+    const MAX_MATCH: usize = 64;
+    /// Newest occurrences examined per query (SAM scan cap).
+    const SCAN_CAP: usize = 512;
 
     pub fn new(prompt: &[u32]) -> Self {
         let mut lookup = Self {
             tokens: Vec::with_capacity(prompt.len()),
-            occurrences: std::array::from_fn(|_| HashMap::new()),
+            head: HashMap::new(),
+            prev: Vec::with_capacity(prompt.len()),
             retry_at: 0,
             misses: 0,
             verify_width: Self::MIN_VERIFY_WIDTH,
@@ -60,73 +75,126 @@ impl SuffixLookup {
         self.verify_width.saturating_sub(1).min(cap)
     }
 
-    fn key(tokens: &[u32], length: usize) -> [u32; 10] {
-        let mut key = [0; 10];
-        key[..length].copy_from_slice(&tokens[tokens.len() - length..]);
-        key
-    }
-
-    fn slot_lens() -> [usize; 4] {
-        [3, 4, 5, 10]
-    }
-
-    /// Append only target-verified tokens. Each new token makes the preceding
-    /// suffix eligible as a source, so the current suffix never matches itself.
+    /// Append only target-verified tokens. The suffix ending at the newly
+    /// appended token becomes the next query, so a match never aliases itself.
     pub fn push_tokens(&mut self, tokens: &[u32]) {
         for &token in tokens {
             let index = self.tokens.len();
-            for (slot, len) in Self::slot_lens().into_iter().enumerate() {
-                if len <= index {
-                    self.occurrences[slot]
-                        .entry(Self::key(&self.tokens, len))
-                        .or_default()
-                        .record(index);
-                }
+            if index >= Self::GRAM - 1 {
+                let key = [self.tokens[index - 2], self.tokens[index - 1], token];
+                let previous = self.head.insert(key, index).unwrap_or(NO_PREV);
+                self.prev.push(previous);
+            } else {
+                self.prev.push(NO_PREV);
             }
             self.tokens.push(token);
         }
     }
 
-    /// Returns a borrowed continuation without an allocation or a history scan.
+    /// Backward extension of the match ending at `pos` against the live suffix
+    /// ending at `end`, bounded by both histories and the SAM match cap.
+    fn match_len(&self, pos: usize, end: usize) -> usize {
+        let mut len = Self::GRAM;
+        while len < Self::MAX_MATCH
+            && pos >= len
+            && end >= len
+            && self.tokens[pos - len] == self.tokens[end - len]
+        {
+            len += 1;
+        }
+        len
+    }
+
+    /// Newest-first candidate matches with a usable continuation. A live
+    /// suffix made only of the anchor token has no usable match at all.
+    fn candidates(&self, limit: usize) -> Vec<Match> {
+        let end = self.tokens.len().saturating_sub(1);
+        if self.tokens.len() < Self::GRAM + 1 || limit == 0 {
+            return Vec::new();
+        }
+        let anchor = self.tokens[end];
+        if self.tokens[end - (Self::GRAM - 1)..=end]
+            .iter()
+            .all(|&t| t == anchor)
+        {
+            return Vec::new();
+        }
+        let key = [self.tokens[end - 2], self.tokens[end - 1], self.tokens[end]];
+        let Some(mut pos) = self.head.get(&key).copied() else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        let mut scanned = 0;
+        while pos != NO_PREV && pos >= Self::GRAM - 1 && scanned < Self::SCAN_CAP {
+            if pos >= end {
+                // The live suffix's own endpos is never a source match.
+                pos = self.prev[pos];
+                continue;
+            }
+            scanned += 1;
+            let avail = end - pos - 1;
+            if avail >= 1 {
+                found.push(Match {
+                    end: pos,
+                    len: self.match_len(pos, end),
+                    avail,
+                });
+            }
+            pos = self.prev[pos];
+        }
+        found
+    }
+
+    /// Longer matches win. Equal lengths prefer a full `limit` continuation
+    /// and then the newest endpos (candidates arrive newest-first).
+    fn better(candidate: Match, best: Match, limit: usize) -> bool {
+        candidate.len > best.len
+            || (candidate.len == best.len
+                && candidate.avail >= limit
+                && (best.avail < limit || candidate.end > best.end))
+    }
+
+    fn longest(found: &[Match], limit: usize) -> Option<Match> {
+        let mut best = *found.first()?;
+        for &candidate in &found[1..] {
+            if Self::better(candidate, best, limit) {
+                best = candidate;
+            }
+        }
+        Some(best)
+    }
+
+    /// Returns a borrowed continuation from verified history. The reverse-chain
+    /// scan is capped, and the returned slice never copies any tokens.
     pub fn propose(&self, limit: usize) -> Option<&[u32]> {
-        let end = self.tokens.len();
-        if end < self.retry_at || limit == 0 {
+        if self.tokens.len() < self.retry_at || limit == 0 {
             return None;
         }
-        let &anchor = self.tokens.last()?;
-        for len in (3..=5.min(end)).rev() {
-            let suffix = &self.tokens[end - len..];
-            if suffix.iter().all(|&t| t == anchor) {
-                continue;
+        let found = self.candidates(limit);
+        let best = Self::longest(&found, limit)?;
+        let start = best.end + 1;
+        let anchor = self.tokens[self.tokens.len() - 1];
+        if best.len <= Self::GRAM {
+            // A bare 3-token match needs corroboration: the two newest matches
+            // must agree for at least two continuation tokens, one of which is
+            // different from the anchor.
+            let recent = found.first()?;
+            let previous = found.get(1)?;
+            let agreement = self.tokens[recent.end + 1..]
+                .iter()
+                .zip(&self.tokens[previous.end + 1..])
+                .take(limit)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let corroborated = &self.tokens[start..start + agreement];
+            if agreement >= 2 && corroborated.iter().any(|&t| t != anchor) {
+                return Some(corroborated);
             }
-            let Some(entry) = self.occurrences[len - 3].get(&Self::key(&self.tokens, len)) else {
-                continue;
-            };
-            if len == 3 {
-                // Three tokens need corroboration. Draft only the agreeing
-                // portion of the two most recent occurrences.
-                if let (Some(recent), Some(previous)) = (entry.recent, entry.previous) {
-                    let tail = &self.tokens[recent..];
-                    let agreement = tail
-                        .iter()
-                        .zip(&self.tokens[previous..])
-                        .take(limit)
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    if agreement >= 2 && tail[..agreement].iter().any(|&t| t != anchor) {
-                        return Some(&tail[..agreement]);
-                    }
-                }
-            } else {
-                for start in [entry.recent, entry.previous].into_iter().flatten() {
-                    let continuation = &self.tokens[start..end.min(start.saturating_add(limit))];
-                    if !continuation.is_empty() && continuation.iter().any(|&t| t != anchor) {
-                        return Some(continuation);
-                    }
-                }
-            }
+            return None;
         }
-        None
+        let take = limit.min(best.avail);
+        let continuation = &self.tokens[start..start + take];
+        (!continuation.iter().all(|&t| t == anchor)).then_some(continuation)
     }
 
     /// High-confidence proposal worthy of skipping a fast neural GPU drafter (DFlash2):
@@ -137,20 +205,24 @@ impl SuffixLookup {
         if end < self.retry_at || limit == 0 || end < 10 {
             return None;
         }
-        let &anchor = self.tokens.last()?;
-        let min_span = limit.min(6);
-        let suffix = &self.tokens[end - 10..];
-        if suffix.iter().all(|&t| t == anchor) {
+        let anchor = self.tokens[end - 1];
+        if self.tokens[end - 10..].iter().all(|&t| t == anchor) {
             return None;
         }
-        let entry = self.occurrences[3].get(&Self::key(&self.tokens, 10))?;
-        for start in [entry.recent, entry.previous].into_iter().flatten() {
-            let continuation = &self.tokens[start..end.min(start.saturating_add(limit))];
-            if continuation.len() >= min_span && continuation.iter().any(|&t| t != anchor) {
-                return Some(continuation);
+        let found = self.candidates(limit);
+        let mut best: Option<Match> = None;
+        for candidate in found {
+            if candidate.len >= 10 && best.is_none_or(|b| Self::better(candidate, b, limit)) {
+                best = Some(candidate);
             }
         }
-        None
+        let best = best?;
+        let take = limit.min(best.avail);
+        if take < limit.min(6) {
+            return None;
+        }
+        let continuation = &self.tokens[best.end + 1..best.end + 1 + take];
+        (!continuation.iter().all(|&t| t == anchor)).then_some(continuation)
     }
 
     /// A failed proposal backs off for the next 8, 16, 32, then 64 verified
@@ -379,5 +451,70 @@ mod tests {
         assert_eq!(append_lookup_continuation(&[9], &[], 8), vec![9]);
         assert_eq!(append_lookup_continuation(&[9, 1, 2, 3], &continuation, 4), vec![9, 1, 2, 3]);
         assert_eq!(append_lookup_continuation(&[], &continuation, 8), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn longest_suffix_beats_shorter_recent_false_match() {
+        // Both 5-grams end in [1, 2, 3, 4, 5]. The recent one is preceded by 3
+        // (a 5-token match) and continues with wrong tokens; the older one is
+        // preceded by the live suffix's own [8, 9] (a 7-token match) and carries
+        // the real continuation. Longest-match selection must pick the older one.
+        let mut lookup = SuffixLookup::new(&[
+            8, 9, 1, 2, 3, 4, 5, 50, 51, 52, // older, longer match
+            3, 1, 2, 3, 4, 5, 60, 61, 62, // recent, shorter false match
+            8, 9, 1, 2, 3, 4, // live suffix without its final token
+        ]);
+        lookup.push_tokens(&[5]);
+        assert_eq!(lookup.propose(3), Some(&[50, 51, 52][..]));
+    }
+
+    #[test]
+    fn longest_match_in_repeated_run_is_not_an_all_anchor_loop() {
+        // The longest backward match reaches into a long run of 42s, but its
+        // continuation is only more 42s. Even the strongest match must decline.
+        let mut lookup = SuffixLookup::new(&[
+            42, 42, 42, // run behind the older [1, 2, 42] match
+            1, 2, 42,
+            42, 42, 42, 42, 42, 42, 42, 42, // all-anchor continuation
+            42, 42, // run in front of the live [1, 2, 42]
+            1, 2,
+        ]);
+        lookup.push_tokens(&[42]);
+        assert_eq!(lookup.propose(7), None);
+        assert_eq!(lookup.propose_skip_drafter(7), None);
+    }
+
+    #[test]
+    fn skip_drafter_requires_ten_token_match_and_respects_backoff() {
+        let block = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let mut history = block.to_vec();
+        history.extend_from_slice(&[21, 22, 23, 24, 25, 26]);
+        history.extend_from_slice(&block[..9]);
+        let mut lookup = SuffixLookup::new(&history);
+        lookup.push_tokens(&[10]);
+        assert_eq!(
+            lookup.propose_skip_drafter(6),
+            Some(&[21, 22, 23, 24, 25, 26][..])
+        );
+        let at = lookup.tokens.len();
+        lookup.observe(0, 6);
+        assert_eq!(lookup.retry_at, at + 8);
+        assert_eq!(lookup.propose_skip_drafter(6), None);
+        assert_eq!(lookup.propose(6), None);
+    }
+
+    #[test]
+    fn width_ramp_and_backoff_survive_longest_match_selection() {
+        let mut ramped = SuffixLookup::new(&[]).with_max_verify_width(32);
+        assert_eq!(ramped.verify_width(), 8);
+        assert_eq!(ramped.proposal_limit(31), 7);
+        ramped.observe(7, 7);
+        assert_eq!(ramped.verify_width(), 16);
+        ramped.observe(15, 15);
+        assert_eq!(ramped.verify_width(), 32);
+        ramped.observe(2, 31);
+        assert_eq!(ramped.verify_width(), 8);
+        assert_eq!(ramped.misses, 1);
+        assert_eq!(ramped.proposal_limit(31), 7);
     }
 }
