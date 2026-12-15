@@ -7,6 +7,7 @@
 #include <cuda_fp8.h>
 #include <math.h>
 #include <stdint.h>
+#include "nvfp4_mma.cuh"
 
 // Helpers (same definitions as inkling2.cu).
 __device__ __forceinline__ float2 e2m1x2_to_f32x2(uint8_t byte) {
@@ -300,6 +301,70 @@ __device__ __forceinline__ void p2_cp_async_wait() {
 // 64 bf16 (128 B, 8 chunks) or 32 bf16 (64 B, 4 chunks).
 __device__ __forceinline__ int p2_off64(int r, int c) { return r * 64 + ((c ^ (r & 7)) << 3); }
 __device__ __forceinline__ int p2_off32(int r, int c) { return r * 32 + ((c ^ ((r >> 1) & 3)) << 3); }
+
+// Eight token rows, 16 output channels per CTA. Split K across the eight
+// warps so even a narrow projection has many weight loads in flight. Each
+// warp streams 128 contiguous bytes per weight row, double buffered.
+extern "C" __global__ void linear_bf16_mma_eight(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
+    int k, int n, uint16_t* __restrict__ out
+) {
+    constexpr int warps = 8, tile_k = 64;
+    __shared__ union {
+        __align__(16) uint16_t tiles[warps][2][24 * tile_k];
+        float4 partial[warps][32];
+    } scratch;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int channel = blockIdx.x * 16;
+    const int row = lane >> 3, chunk = lane & 7;
+    auto issue = [&](int stage, int kk) {
+        uint16_t* tile = scratch.tiles[warp][stage];
+        #pragma unroll
+        for (int r = 0; r < 24; r += 4) {
+            int i = r + row;
+            const uint16_t* src = i < 16 ? w + (size_t)(channel + i) * k : x + (size_t)(i - 16) * k;
+            pm_cp_async16(tile + p2_off64(i, chunk), src + kk + chunk * 8, 16);
+        }
+    };
+    float acc[4] = {};
+    int stage = 0;
+    issue(stage, warp * tile_k);
+    pm_cp_async_commit();
+    for (int kk = warp * tile_k; kk < k; kk += warps * tile_k) {
+        if (kk + warps * tile_k < k) issue(stage ^ 1, kk + warps * tile_k);
+        pm_cp_async_commit();
+        pm_cp_async_wait<1>();
+        __syncwarp();
+        uint16_t* tile = scratch.tiles[warp][stage];
+        #pragma unroll
+        for (int j = 0; j < tile_k / 16; ++j) {
+            uint32_t a[4], b[2];
+            p2_ldsm_x4(a, p2_smem_addr(tile + p2_off64(lane & 15, 2 * j + (lane >> 4))));
+            uint32_t addr = p2_smem_addr(tile + p2_off64(16 + (lane & 7), 2 * j + ((lane >> 3) & 1)));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+                         : "=r"(b[0]), "=r"(b[1]) : "r"(addr));
+            pm_mma_16816(acc, a, b);
+        }
+        __syncwarp();
+        stage ^= 1;
+    }
+    __syncthreads();
+    scratch.partial[warp][lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    __syncthreads();
+    if (warp == 0) {
+        float4 sum = scratch.partial[0][lane];
+        #pragma unroll
+        for (int widx = 1; widx < warps; ++widx) {
+            float4 v = scratch.partial[widx][lane];
+            sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
+        }
+        int token = 2 * (lane & 3), col = channel + (lane >> 2);
+        out[token * n + col] = f32_to_bf16(sum.x);
+        out[(token + 1) * n + col] = f32_to_bf16(sum.y);
+        out[token * n + col + 8] = f32_to_bf16(sum.z);
+        out[(token + 1) * n + col + 8] = f32_to_bf16(sum.w);
+    }
+}
 
 // e4m3 block scale -> f32, identical to fp8_e4m3_to_f32 (NaN encodings decode to 0).
 __device__ __forceinline__ float p2_e4m3_scale(uint32_t b) {
@@ -2073,19 +2138,6 @@ __device__ __forceinline__ void nq_cp_async8(void* smem, const void* gmem) {
 // Byte offset of 16-byte chunk c (0..3) of row r in a [rows][64 B] tile, XOR-swizzled so
 // the 8 row addresses of every ldmatrix phase hit distinct bank groups.
 __device__ __forceinline__ int nq_off(int r, int c) { return r * NQ_ROWB + ((c ^ ((r >> 1) & 3)) << 4); }
-
-__device__ __forceinline__ void nq_mma_nvfp4(float* c, const uint32_t (&a)[4], uint32_t b0, uint32_t b1,
-                                             uint32_t sa, uint32_t sb) {
-#if defined(__CUDA_ARCH_FEAT_SM121_ALL) || defined(__CUDA_ARCH_FEAT_SM120_ALL)
-    asm volatile(
-        "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};\n"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
-#else
-    __trap();
-#endif
-}
 
 __device__ __forceinline__ void nq_mma_mxfp8(float* c, const uint32_t (&a)[4], uint32_t b0, uint32_t b1,
                                              uint32_t sa, uint32_t sb) {

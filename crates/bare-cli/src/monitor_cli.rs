@@ -23,7 +23,8 @@ USAGE
 Attach to a running bare server. Defaults to http://127.0.0.1:8080
 and uses --api-key, else BARE_API_KEY when set. --no-color or NO_COLOR
 draws without colour. Use ↑/↓ to browse recent requests and
-Tab for extra columns in narrow terminals. Press t to switch between the
+Tab for extra columns in narrow terminals. SoloSpec counts refer to the
+first visible request. Press t to switch between the
 dark and light theme (saved for next time). Press q, Esc, or Ctrl+C to detach.";
 const INTERVAL: Duration = Duration::from_secs(1);
 const STALE_AFTER: Duration = Duration::from_secs(3);
@@ -486,6 +487,14 @@ pub(super) fn screen(dashboard: &Dashboard, url: &str, width: usize, height: usi
         .as_ref()
         .map_or(&[][..], |s| s.recent_requests.as_slice());
     let table = columns(width, dashboard.more_columns);
+    if let Some(s) = snapshot.filter(|s| s.solospec_loaded) {
+        let label = s.recent_requests.get(dashboard.recent_offset)
+            .and_then(|r| r.solospec)
+            .map_or_else(|| "SoloSpec loaded".into(), |counts| {
+                format!("{} · top row", crate::qwen35_cli::solospec_label(counts))
+            });
+        rows.push(Row::new().gap(MARGIN).text(theme::clip(&label, end - MARGIN), ACCENT));
+    }
     let spaced = layout == Layout::Wide && height >= 26;
     let fixed = rows.len() + 2 + usize::from(spaced) + usize::from(layout != Layout::Compact) + 1;
     let capacity = height.saturating_sub(fixed).max(1);
@@ -883,6 +892,8 @@ mod tests {
             instance_id: instance.into(),
             sample_ms,
             model: "fixture-model".into(),
+            solospec_loaded: false,
+            max_seq_len: None,
             output_tokens_total: output,
             prefill_tokens_total: None,
             active_requests: 1,
@@ -893,6 +904,7 @@ mod tests {
             }),
             gpu_power_mw: None,
             recent_requests: vec![RecentRequest {
+                solospec: None,
                 finished_at_ms: 52_328_000,
                 status: RequestStatus::Done,
                 prompt_tokens: Some(4218),
@@ -949,6 +961,26 @@ mod tests {
         dashboard.update(Ok(snapshot("B", 3000, 1020)));
         assert_eq!(dashboard.history.len(), 1);
         assert_eq!(dashboard.history.back().unwrap().output, None);
+    }
+
+    #[test]
+    fn solospec_monitor_distinguishes_loaded_and_recent_drafting() {
+        let mut data = serde_json::to_value(snapshot("A", 1000, 300)).unwrap();
+        data["solospec_loaded"] = true.into();
+        for counts in [serde_json::Value::Null, serde_json::json!({
+            "proposed":217,"accepted":55,"trees":7,"sampled":false
+        })] {
+            data["recent_requests"][0]["solospec"] = counts.clone();
+            let mut dashboard = Dashboard::default();
+            dashboard.update(Ok(serde_json::from_value(data.clone()).unwrap()));
+            for (width, height) in [(58,18), (80,24), (110,28)] {
+                let rows = screen(&dashboard, DEFAULT_URL, width, height);
+                let text = rows.iter().map(Row::plain).collect::<Vec<_>>().join("\n");
+                let expected = if counts.is_null() { "SoloSpec loaded" } else { "55/217 nodes · 7 trees" };
+                assert!(text.contains("SoloSpec") && text.contains(expected), "{text}");
+                assert!(rows.len() <= height && rows.iter().all(|row| row.width() <= width));
+            }
+        }
     }
 
     #[test]

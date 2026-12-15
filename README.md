@@ -99,7 +99,7 @@ claude --model RadixArk/Qwen4-35B-A3B-NVFP4
 
 ## Supported Models & Weight Formats
 
-- **Checkpoint format** — Standard Hugging Face `.safetensors` repositories or local directories with `config.json`, `hf_quant_config.json`, and `tokenizer.json` / `tiktoken.model`. BARE streams or memory-maps weights directly from disk and can download them from Hugging Face. Compatible vLLM and SGLang setups can use the same checkpoints with zero weight conversion.
+- **Checkpoint format** — Standard Hugging Face `.safetensors` repositories or local directories with `config.json`, `hf_quant_config.json`, and `tokenizer.json` / `tiktoken.model`. Qwen3.5 text uses the quantization config in `config.json` and requires `chat_template.jinja`. BARE streams or memory-maps weights directly from disk and can download them from Hugging Face. Compatible vLLM and SGLang setups can use the same checkpoints with zero weight conversion.
 - **Supported precisions** — Blackwell `NVFP4` (`e2m1` with `ue4m3` block scales), `MXFP8` (`e4m3` with `ue8m0` block scales), `FP8` (`e4m3`), and `BF16`. The available paths depend on the architecture and checkpoint layout.
 
 | Architecture (`model_type`) | Reference Checkpoint & Fine-Tunes | Weights & Quantization | Speculative Decoding | Recipe Guide |
@@ -107,6 +107,7 @@ claude --model RadixArk/Qwen4-35B-A3B-NVFP4
 | **`qwen4_moe`** | `RadixArk/Qwen4-35B-A3B-NVFP4` *(+ `piconv/Qwen4-35B-A3B-NVFP4-DGX-Spark`, 30 Gated DeltaNet + 10 QSA Top-512 + PLE)* | NVFP4 group-16 experts (W4A4), FP8 PLE shards, BF16 or `--fp8-dense` trunk | Bundled `Dflash2/` (`--spec`), 64K FP8 shortlist, Suffix Lookup, fused `Seq::Accept` | [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.md) |
 | **`inkling2_loop`** | `thinkingmachines/Inkling-2-Mini` *(+ compatible fine-tunes, text + ViT vision)* | NVFP4 (L0–19) + MXFP8 (L20–23) MoE, BF16 or `--fp8-dense` trunk | `DFlash2` (`--drafter dflash2`, 128K NVFP4 shortlist), `DSpark` (`--drafter dspark`), Tree + Suffix Lookup | [recipes/inkling-2-mini.md](recipes/inkling-2-mini.md) |
 | **`qwen3_moe`** | `nvidia/Qwen3-30B-A3B-NVFP4` *(+ compatible ModelOpt NVFP4 Qwen3-MoE checkpoints)* | ModelOpt NVFP4 linears & MoE, BF16 or `--fp8-dense` LM head | Plain greedy / sampled (no drafter required) | [recipes/qwen3-30b-a3b.md](recipes/qwen3-30b-a3b.md) |
+| **`qwen3_5`** | `unsloth/Qwen3.8-27B-NVFP4` (dense hybrid text decoder) | Compressed-tensors NVFP4 + FP8, FP8 KV, FP32 recurrent state | Target-only greedy / sampled; single sequence | [recipes/qwen3.8-27b-nvfp4.md](recipes/qwen3.8-27b-nvfp4.md) |
 
 > GGUF (`llama.cpp`) and MLX (Apple Silicon) weight files are unsupported. BARE rejects unregistered Hugging Face `model_type` families such as `llama`, `gemma3`, `mistral`, and `deepseek` at startup. See [CONTRIBUTING.md](CONTRIBUTING.md) for wiring an architecture into `BareModelEngine`.
 
@@ -288,7 +289,7 @@ client-side wall-clock time:
 | `--fp8-dense` | off | All | Quantize dense trunk projections & LM head to E4M3 FP8 at load |
 | `--batch-lanes <N>` | `1` | `serve` | Qwen4 supports 1–16 lanes, Inkling 1–8. Qwen4 shares immutable DFlash2 weights and reserves the full BF16 KV capacity for each lane. |
 | `--max-seq-len <N>` | `auto` | Both | Qwen4 defaults to 262,144 tokens. Request 524,288 or 1,048,576 with `--max-seq-len 512K` or `--max-seq-len 1M`. Model and memory limits apply. |
-| `--prefix-slots <auto\|0..N>` | `auto` (`2` on 128G, `1` on 64G) | `serve` | Retained L1 GPU prefix-cache conversations (`0` disables prefix reuse) |
+| `--prefix-slots <auto\|0..N>` | `auto` (`2` on 128G, `1` on 64G for cache-capable backends) | `serve` | Retained conversations, including the live one (`0` disables reuse). Qwen3.5 accepts only `auto` or `0`; both disable reuse. |
 | `--ssd-cache-dir <path>` | `BARE_SSD_CACHE_DIR` | `serve` | Directory for zero-copy `O_DIRECT` NVMe SSD prefix cache tier |
 | `--ssd-cache-gb <float>` | `32.0` | `serve` | Disk cap in GiB for LRU eviction in `--ssd-cache-dir` |
 | `--prefill-chunk <1..=4096>` | `4096` (128G) / `2048` (64G) | `run`, `bench` | Max tokens per batched prefill chunk (`1024` when `--exact-prefill` is set) |
@@ -320,20 +321,20 @@ client-side wall-clock time:
 
 ### Per-Request HTTP API Parameters
 
-Supported dynamically per request without restarting `bare serve`:
+Parameters vary by backend. **Qwen3.5 is text-only**: it supports neither tool calling nor structured output. It runs multiple sampled choices (`n > 1`, positive temperature, non-streaming) serially and resets the sequence before each choice; cached input tokens are always zero. Its chat template accepts `none`, `low`, `medium`, `high`, and `xhigh` effort levels (or their numeric equivalents), rather than arbitrary numeric efforts.
 
 | Parameter | Endpoints | Description |
 | :--- | :--- | :--- |
 | `model` | All generation routes | Base model ID, `<adapter>`, `<base_id>:<adapter>`, or `"base"` / `<base_id>:base` (switches LoRA per request in `< 3 µs` with HTTP `404` on unknown adapters) |
 | `messages`, `system` | `/v1/chat/completions`, `/v1/messages` | Conversation turns (text, base64 images, tool calls, tool results, prior reasoning) |
 | `stream` | All generation routes | `true` for Server-Sent Events (OpenAI chunks or Anthropic `message_start`..`message_stop`) |
-| `max_tokens` | All generation routes | Maximum generated tokens. On OpenAI routes, omitting this field or passing `null` defaults to 512 unless chat supplies `max_completion_tokens`. |
-| `max_completion_tokens` | `/v1/chat/completions` | Positive integer limit on generated tokens, including reasoning. Takes precedence over `max_tokens`. `null` is treated as absent. If both fields are absent or `null`, the limit is 512. |
+| `max_tokens` | All generation routes | Maximum generated tokens. On OpenAI routes, omitting this field or passing `null` defaults to 512 for completions and 32,768 for chat unless chat supplies `max_completion_tokens`. Qwen3.5 defaults to 512, requires positive integers and accepts `max_completion_tokens` on both routes; if both names are present their values must agree. |
+| `max_completion_tokens` | `/v1/chat/completions` | Positive integer limit on generated tokens, including reasoning. Takes precedence over `max_tokens`. `null` is treated as absent. These precedence and null rules exclude Qwen3.5. |
 | `temperature`, `top_p`, `seed` | All generation routes | Greedy (`temperature: 0`) or exact sampled decoding |
-| `n` (`1..=8`) | `/v1/chat/completions`, `/v1/completions` | Parallel non-streaming completions reusing the prefilled prompt |
+| `n` (`1..=8`) | `/v1/chat/completions`, `/v1/completions` | Multiple non-streaming sampled completions; parallelism and prompt reuse depend on the backend |
 | `stop` / `stop_sequences` | All generation routes | Custom string stop sequences |
 | `reasoning_effort` | `/v1/chat/completions` | Default `0.9`. `"none"` (`0.0`, skips thinking completely), `"minimal"` (`0.1`), `"low"` (`0.2`), `"medium"` (`0.7`), `"high"` (`0.9`), `"xhigh"`/`"max"` (`0.99`), or a number `0.0..=0.99` |
-| `thinking` | `/v1/messages` | `{"type": "disabled"}` or `{"type": "enabled", "budget_tokens": N}` |
+| `thinking` | `/v1/messages`, `/v1/messages/count_tokens` | `disabled`, `adaptive`, or `enabled` with a positive `budget_tokens`. On Qwen3.5, enabled budgets select a template effort: low through 2,048, medium through 8,192, then high. Adaptive selects medium. These tiers do not impose a separate reasoning-token limit. |
 | `response_format` | `/v1/chat/completions` | `{"type": "text"}`, `{"type": "json_object"}`, or strict `{"type": "json_schema", ...}` |
 | `tools`, `tool_choice` | `/v1/chat/completions`, `/v1/messages` | Function/tool definitions (`auto`, `none`, `any`, or specific tool) |
 | `refusal_guard` | `/v1/chat/completions`, `/v1/messages` | Default `true` (3× nudge / 8× stop on repeated identical tool-permission denials); `false` disables |

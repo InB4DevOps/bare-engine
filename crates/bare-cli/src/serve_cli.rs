@@ -33,6 +33,8 @@ fn name(step: Step) -> &'static str {
         Step::Adapters => "LoRA adapters",
         Step::Dflash => "DFlash2 drafter",
         Step::Dspark => "DSpark drafter",
+        Step::SoloSpec => "SoloSpec drafter",
+        Step::Mtp(_) => "MTP drafter",
         Step::Graphs => "CUDA graphs",
         Step::Cache => "Prefix cache",
     }
@@ -182,16 +184,19 @@ impl Screen {
     }
 
     fn drafter(&self) -> Option<&'static str> {
-        if self.steps.contains(&Step::Dflash) {
-            Some("DFlash2")
-        } else if self.steps.contains(&Step::Dspark) {
-            Some("DSpark")
-        } else {
-            None
-        }
+        self.steps.iter().find_map(|step| match step {
+            Step::Dflash => Some("DFlash2"),
+            Step::Dspark => Some("DSpark"),
+            Step::SoloSpec => Some("SoloSpec"),
+            Step::Mtp(_) => Some("MTP"),
+            _ => None,
+        })
     }
 
     fn spec(&self) -> String {
+        if let Some(Step::Mtp(depth)) = self.steps.iter().find(|s| matches!(s, Step::Mtp(_))) {
+            return format!("MTP depth {depth} · spec on");
+        }
         match self.drafter() {
             Some(name) => format!("{name} spec on"),
             None => "spec off".into(),
@@ -358,6 +363,8 @@ impl Screen {
                 .collect::<Vec<_>>()
                 .join(", "),
             Step::Dflash | Step::Dspark => format!("K {}", self.draft_steps),
+            Step::SoloSpec => "LiteTree · 31 draft nodes".into(),
+            Step::Mtp(depth) => format!("depth {depth}"),
             Step::Graphs => {
                 if self.drafter().is_some() {
                     "verify + draft".into()
@@ -437,6 +444,8 @@ impl Screen {
         left.push(kv(
             "drafter",
             match self.drafter() {
+                Some("SoloSpec") => "SoloSpec · greedy · LiteTree".into(),
+                Some("MTP") => self.spec(),
                 Some(name) => format!("{name} · spec on · K {}", self.draft_steps),
                 None => "none · spec off".into(),
             },
@@ -747,6 +756,18 @@ impl Display {
         self.plan(vec![Step::Plan, Step::Weights, Step::Cache], 1);
     }
 
+    pub(super) fn qwen35(&self, accelerator: &crate::qwen35_cli::Accelerator) {
+        use crate::qwen35_cli::Accelerator;
+        let mut steps = vec![Step::Plan, Step::Weights];
+        match accelerator {
+            Accelerator::SoloSpec(_) => steps.push(Step::SoloSpec),
+            Accelerator::Dflash2(_) => steps.push(Step::Dflash),
+            Accelerator::Mtp(depth) => steps.push(Step::Mtp(*depth)),
+            Accelerator::Target => {}
+        }
+        self.plan(steps, 1);
+    }
+
     pub(super) fn inkling(&self, opts: &EngineOptions, lanes: usize) {
         let mut steps = vec![Step::Plan, Step::Weights];
         if !opts.lora_flags.specs.is_empty() {
@@ -754,8 +775,9 @@ impl Display {
         }
         if opts.use_spec {
             match opts.drafter_choice {
-                DrafterChoice::Dspark => steps.push(Step::Dspark),
+                DrafterChoice::Auto | DrafterChoice::Dspark => steps.push(Step::Dspark),
                 DrafterChoice::Dflash2(_) => steps.push(Step::Dflash),
+                DrafterChoice::SoloSpec(_) => steps.push(Step::SoloSpec),
             }
             steps.push(Step::Graphs);
         }
@@ -953,6 +975,8 @@ impl Drop for Terminal {
 fn preview_sample(model: &str, seconds: u64) -> (MonitorSnapshot, u64) {
     let snapshot = MonitorSnapshot {
         instance_id: "preview".into(),
+        solospec_loaded: false,
+        max_seq_len: None,
         sample_ms: seconds * 1000,
         model: model.into(),
         output_tokens_total: 0,
@@ -1289,6 +1313,25 @@ mod tests {
         );
         screen.steps = vec![Step::Plan, Step::Weights, Step::Graphs, Step::Cache];
         screen
+    }
+
+    #[test]
+    fn mtp_startup_identifies_depth() {
+        let mut screen = fixture();
+        screen.update(Event::Step(Step::Mtp(2)), Duration::from_secs(2));
+        assert!(screen.spec().contains("MTP depth 2"));
+        assert!(plain_step(&screen, Step::Mtp(2)).contains("depth 2"));
+        assert!(screen.details(108, "", true).iter().any(|r| r.plain().contains("MTP depth 2")));
+    }
+
+    #[test]
+    fn solospec_startup_identifies_litetree_without_linear_depth() {
+        let mut screen = fixture();
+        screen.update(Event::Step(Step::SoloSpec), Duration::from_secs(2));
+        assert_eq!(screen.spec(), "SoloSpec spec on");
+        assert!(plain_step(&screen, Step::SoloSpec).contains("LiteTree"));
+        let details = screen.details(108, "", true);
+        assert!(details.iter().any(|r| r.plain().contains("SoloSpec · greedy")));
     }
 
     #[test]

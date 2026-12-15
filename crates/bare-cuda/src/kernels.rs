@@ -341,6 +341,7 @@ pub struct InklingKernels {
     sconv_static_prefill: *mut c_void,
     sconv_dynamic_prefill: *mut c_void,
     linear_bf16_mma_prefill: *mut c_void,
+    linear_bf16_mma_eight: *mut c_void,
     linear_f32_mma_prefill: *mut c_void,
     moe_group_experts_mma: *mut c_void,
     moe_nvfp4_w13_mma: *mut c_void,
@@ -457,7 +458,7 @@ fn current_sm_count() -> Result<u32, CudaError> {
 }
 
 /// Opts `func` in to `bytes` of dynamic shared memory (needed above 48 KiB).
-fn set_max_dyn_smem(func: *mut c_void, bytes: usize, op: &'static str) -> Result<(), CudaError> {
+pub(crate) fn set_max_dyn_smem(func: *mut c_void, bytes: usize, op: &'static str) -> Result<(), CudaError> {
     let code = unsafe { cuFuncSetAttribute(func, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as std::ffi::c_int) };
     if code == crate::ffi::CUDA_SUCCESS {
         Ok(())
@@ -677,6 +678,7 @@ impl InklingKernels {
             sconv_static_prefill: get("sconv_static_prefill_bf16")?,
             sconv_dynamic_prefill: get("sconv_dynamic_prefill_bf16")?,
             linear_bf16_mma_prefill: get_mma("linear_bf16_mma_prefill_bf16")?,
+            linear_bf16_mma_eight: get_mma("linear_bf16_mma_eight")?,
             linear_f32_mma_prefill: get_mma("linear_bf16_mma_prefill_f32")?,
             moe_group_experts_mma: get_mma("moe_group_experts_mma")?,
             moe_nvfp4_w13_mma: get_mma("moe_nvfp4_w13_mma")?,
@@ -1850,6 +1852,27 @@ impl InklingKernels {
         }
     }
 
+    /// Full eight-token DFlash2 block, with complete 16-channel and 512-K tiles.
+    pub fn linear_bf16_mma_eight(
+        &self,
+        stream: &CudaStream,
+        mut x: u64,
+        mut w: u64,
+        mut k: i32,
+        mut n: i32,
+        mut out: u64,
+    ) -> Result<(), CudaError> {
+        debug_assert!(k > 0 && k % 512 == 0 && n > 0 && n % 16 == 0);
+        let mut p = [
+            &mut x as *mut _ as *mut c_void,
+            &mut w as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut n as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.linear_bf16_mma_eight, (n as u32 / 16, 1, 1), (256, 1, 1), stream, &mut p)
+    }
+
     pub fn linear_f32_batched(
         &self,
         stream: &CudaStream,
@@ -2932,11 +2955,19 @@ impl InklingKernels {
     }
 
     pub fn argmax_rows_f32(
+        &self, stream: &CudaStream, m_tokens: u32, logits: u64, vocab_size: i32, out_ids: u64,
+    ) -> Result<(), CudaError> {
+        self.argmax_rows_strided(stream, m_tokens, logits, vocab_size, vocab_size, out_ids)
+    }
+
+    /// Reduce only the sampleable prefix of each padded vocabulary row.
+    pub fn argmax_rows_strided(
         &self,
         stream: &CudaStream,
         m_tokens: u32,
         mut logits: u64,
         mut vocab_size: i32,
+        mut row_stride: i32,
         mut out_ids: u64,
     ) -> Result<(), CudaError> {
         if m_tokens <= 8 && vocab_size >= 16384 {
@@ -2946,6 +2977,7 @@ impl InklingKernels {
             let mut p1 = [
                 &mut logits as *mut _ as *mut c_void,
                 &mut vocab_size as *mut _ as *mut c_void,
+                &mut row_stride as *mut _ as *mut c_void,
                 &mut pvals as *mut _ as *mut c_void,
                 &mut pidxs as *mut _ as *mut c_void,
                 &mut num_parts as *mut _ as *mut c_void,
@@ -2974,6 +3006,7 @@ impl InklingKernels {
         let mut p = [
             &mut logits as *mut _ as *mut c_void,
             &mut vocab_size as *mut _ as *mut c_void,
+            &mut row_stride as *mut _ as *mut c_void,
             &mut out_ids as *mut _ as *mut c_void,
         ];
         launch_raw(self.argmax_rows_f32, (m_tokens, 1, 1), (256, 1, 1), stream, &mut p)
@@ -4215,6 +4248,25 @@ mod tests {
             let ids = out_ids.as_host_slice::<i32>();
             assert_eq!(ids[0], 317);
             assert_eq!(ids[1], 499);
+        }
+        // The small and two-stage reductions must both honor row padding
+        // and choose the first sampleable ID at a tie.
+        for width in [511i32, 16401] {
+            let stride = width + 1;
+            let mut padded = DeviceBuffer::alloc_managed(2 * stride as usize * 4).unwrap();
+            unsafe {
+                let values = padded.as_host_slice_mut::<f32>();
+                values.fill(-1.);
+                values[18] = 2.;
+                values[19] = 2.;
+                values[width as usize] = 20.;
+                values[(2 * stride - 2) as usize] = 3.;
+                values[(2 * stride - 1) as usize] = 30.;
+            }
+            kernels.argmax_rows_strided(&stream, 2, padded.as_device_ptr(), width, stride,
+                                        out_ids.as_device_ptr()).unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(unsafe { out_ids.as_host_slice::<i32>() }, &[18, width - 1]);
         }
     }
 

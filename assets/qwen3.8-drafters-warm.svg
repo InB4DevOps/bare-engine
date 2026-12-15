@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="950" viewBox="0 0 1120 950"
+     role="img" aria-labelledby="title description" font-family="DejaVu Sans, sans-serif" fill="#16293e">
+  <title id="title">Warmed greedy decode on Qwen3.8-27B NVFP4 — DGX Spark GB10</title>
+  <desc id="description">One run per mode. Decode tokens per second in order: target, DFlash2, SoloSpec before and after tuning.
+    Rust: 11.61, 49.58, 38.28, 40.20. Prose: 11.61, 12.26, 18.36, 19.19. 16K: 10.31, 65.62, 79.05, 113.77. 32K: 9.83, 63.41, 57.35, 102.09. 128K: 7.31, 38.78, 16.37, 47.88.</desc>
+  <rect width="1120" height="950" rx="16" fill="#f8fafc"/>
+  <text x="36" y="52" font-size="32" font-weight="bold">Warmed greedy decode</text>
+  <text x="1084" y="49" font-size="19" text-anchor="end">Qwen3.8-27B NVFP4 · DGX Spark GB10</text>
+  <text x="36" y="87" font-size="19" fill="#485d74">One run per mode and prompt · All output IDs matched target-only · Higher is faster</text>
+  <path d="M36 110H1084" stroke="#cbd5e1"/>
+  <g font-size="17" fill="#495e76">
+    <text x="36" y="141">Prompt</text>
+    <text x="168" y="141">Mode</text>
+    <text x="1084" y="141" text-anchor="end">tok/s</text>
+  </g>
+  <g text-anchor="middle" font-size="16" fill="#495e76">
+    <text x="349" y="141">0</text>
+    <text x="453" y="141">20</text>
+    <text x="557" y="141">40</text>
+    <text x="661" y="141">60</text>
+    <text x="765" y="141">80</text>
+    <text x="869" y="141">100</text>
+    <text x="973" y="141">120</text>
+  </g>
+  <g transform="translate(0 153)" font-size="18">
+    <path d="M36 0H1084 M349 6V138 M453 6V138 M557 6V138 M661 6V138 M765 6V138 M869 6V138 M973 6V138" stroke="#d7e0e9"/>
+    <text x="36" y="64" font-size="22" font-weight="bold">Rust</text>
+    <text x="36" y="89" font-size="16" fill="#495e76">Raw</text>
+    <text x="168" y="30">Target</text>
+    <rect x="349" y="14" width="60.364" height="20" rx="3" fill="#8496ac"/>
+    <text x="1084" y="30" text-anchor="end">11.61</text>
+    <text x="168" y="62">DFlash2</text>
+    <rect x="349" y="46" width="257.812" height="20" rx="3" fill="#365bd7"/>
+    <text x="1084" y="62" text-anchor="end" font-weight="bold">49.58</text>
+    <text x="168" y="94">SoloSpec before</text>
+    <rect x="349" y="78" width="199.070" height="20" rx="3" fill="#79bdb1"/>
+    <text x="1084" y="94" text-anchor="end">38.28</text>
+    <text x="168" y="126">SoloSpec after</text>
+    <rect x="349" y="110" width="209.022" height="20" rx="3" fill="#007466"/>
+    <text x="1084" y="126" text-anchor="end">40.20</text>
+  </g>
+  <g transform="translate(0 297)" font-size="18">
+    <path d="M36 0H1084 M349 6V138 M453 6V138 M557 6V138 M661 6V138 M765 6V138 M869 6V138 M973 6V138" stroke="#d7e0e9"/>
+    <text x="36" y="64" font-size="22" font-weight="bold">Prose</text>
+    <text x="36" y="89" font-size="16" fill="#495e76">Raw</text>
+    <text x="168" y="30">Target</text>
+    <rect x="349" y="14" width="60.349" height="20" rx="3" fill="#8496ac"/>
+    <text x="1084" y="30" text-anchor="end">11.61</text>
+    <text x="168" y="62">DFlash2</text>
+    <rect x="349" y="46" width="63.731" height="20" rx="3" fill="#365bd7"/>
+    <text x="1084" y="62" text-anchor="end">12.26</text>
+    <text x="168" y="94">SoloSpec before</text>
+    <rect x="349" y="78" width="95.454" height="20" rx="3" fill="#79bdb1"/>
+    <text x="1084" y="94" text-anchor="end">18.36</text>
+    <text x="168" y="126">SoloSpec after</text>
+    <rect x="349" y="110" width="99.806" height="20" rx="3" fill="#007466"/>
+    <text x="1084" y="126" text-anchor="end" font-weight="bold">19.19</text>
+  </g>
+  <g transform="translate(0 441)" font-size="18">
+    <path d="M36 0H1084 M349 6V138 M453 6V138 M557 6V138 M661 6V138 M765 6V138 M869 6V138 M973 6V138" stroke="#d7e0e9"/>
+    <text x="36" y="64" font-size="22" font-weight="bold">16K</text>
+    <text x="36" y="89" font-size="16" fill="#495e76">Repeated</text>
+    <text x="168" y="30">Target</text>
+    <rect x="349" y="14" width="53.587" height="20" rx="3" fill="#8496ac"/>
+    <text x="1084" y="30" text-anchor="end">10.31</text>
+    <text x="168" y="62">DFlash2</text>
+    <rect x="349" y="46" width="341.249" height="20" rx="3" fill="#365bd7"/>
+    <text x="1084" y="62" text-anchor="end">65.62</text>
+    <text x="168" y="94">SoloSpec before</text>
+    <rect x="349" y="78" width="411.053" height="20" rx="3" fill="#79bdb1"/>
+    <text x="1084" y="94" text-anchor="end">79.05</text>
+    <text x="168" y="126">SoloSpec after</text>
+    <rect x="349" y="110" width="591.618" height="20" rx="3" fill="#007466"/>
+    <text x="1084" y="126" text-anchor="end" font-weight="bold">113.77</text>
+  </g>
+  <g transform="translate(0 585)" font-size="18">
+    <path d="M36 0H1084 M349 6V138 M453 6V138 M557 6V138 M661 6V138 M765 6V138 M869 6V138 M973 6V138" stroke="#d7e0e9"/>
+    <text x="36" y="64" font-size="22" font-weight="bold">32K</text>
+    <text x="36" y="89" font-size="16" fill="#495e76">Repeated</text>
+    <text x="168" y="30">Target</text>
+    <rect x="349" y="14" width="51.122" height="20" rx="3" fill="#8496ac"/>
+    <text x="1084" y="30" text-anchor="end">9.83</text>
+    <text x="168" y="62">DFlash2</text>
+    <rect x="349" y="46" width="329.715" height="20" rx="3" fill="#365bd7"/>
+    <text x="1084" y="62" text-anchor="end">63.41</text>
+    <text x="168" y="94">SoloSpec before</text>
+    <rect x="349" y="78" width="298.200" height="20" rx="3" fill="#79bdb1"/>
+    <text x="1084" y="94" text-anchor="end">57.35</text>
+    <text x="168" y="126">SoloSpec after</text>
+    <rect x="349" y="110" width="530.880" height="20" rx="3" fill="#007466"/>
+    <text x="1084" y="126" text-anchor="end" font-weight="bold">102.09</text>
+  </g>
+  <g transform="translate(0 729)" font-size="18">
+    <path d="M36 0H1084 M349 6V138 M453 6V138 M557 6V138 M661 6V138 M765 6V138 M869 6V138 M973 6V138" stroke="#d7e0e9"/>
+    <text x="36" y="64" font-size="22" font-weight="bold">128K</text>
+    <text x="36" y="89" font-size="16" fill="#495e76">Repeated</text>
+    <text x="168" y="30">Target</text>
+    <rect x="349" y="14" width="38.032" height="20" rx="3" fill="#8496ac"/>
+    <text x="1084" y="30" text-anchor="end">7.31</text>
+    <text x="168" y="62">DFlash2</text>
+    <rect x="349" y="46" width="201.650" height="20" rx="3" fill="#365bd7"/>
+    <text x="1084" y="62" text-anchor="end">38.78</text>
+    <text x="168" y="94">SoloSpec before</text>
+    <rect x="349" y="78" width="85.137" height="20" rx="3" fill="#79bdb1"/>
+    <text x="1084" y="94" text-anchor="end">16.37</text>
+    <text x="168" y="126">SoloSpec after</text>
+    <rect x="349" y="110" width="248.958" height="20" rx="3" fill="#007466"/>
+    <text x="1084" y="126" text-anchor="end" font-weight="bold">47.88</text>
+  </g>
+  <path d="M36 873H1084" stroke="#cbd5e1"/>
+  <g font-size="17" fill="#485d74">
+    <text x="36" y="901">Rust and prose: up to 64 tokens. Repeated inputs: 256 tokens, high acceptance on predictable continuations.</text>
+    <text x="36" y="928">Decode excludes prefill and the first prediction. SoloSpec uses the released two-pass checkpoint.</text>
+  </g>
+</svg>

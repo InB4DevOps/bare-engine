@@ -875,19 +875,16 @@ fn tool_markup(call: &str) -> Option<(&str, &str)> {
     split_header(body)
 }
 
-fn parameters(body: &str, mut decode: impl FnMut(&str, &str) -> Value) -> Map<String, Value> {
-    PARAMETER_RE
-        .find_iter(body)
-        .filter_map(|(start, end)| {
-            let parameter = &body[start..end];
-            let parameter = strip_line_start(parameter)
-                .unwrap_or(parameter)
-                .strip_prefix("<parameter=")?;
-            let (key, value) = split_header(parameter)?;
-            let value = strip_line_end(value.strip_suffix("</parameter>")?)?;
-            Some((key.to_owned(), decode(key, value)))
-        })
-        .collect()
+fn parameters(body: &str) -> impl Iterator<Item = (usize, usize, &str, &str)> {
+    PARAMETER_RE.find_iter(body).filter_map(|(start, end)| {
+        let parameter = &body[start..end];
+        let parameter = strip_line_start(parameter)
+            .unwrap_or(parameter)
+            .strip_prefix("<parameter=")?;
+        let (key, value) = split_header(parameter)?;
+        let value = strip_line_end(value.strip_suffix("</parameter>")?)?;
+        Some((start, end, key, value))
+    })
 }
 
 fn id_after(ids: &[u32], start: usize, id: u32) -> Option<usize> {
@@ -932,7 +929,9 @@ pub fn parse_assistant_response_ids(
         );
         let (name, body) =
             tool_markup(&xml).ok_or("invalid tool-call function/parameter markup")?;
-        let arguments = parameters(body, |_, raw| decode_value(raw, &Value::Null));
+        let arguments = parameters(body)
+            .map(|(_, _, key, raw)| (key.to_owned(), decode_value(raw, &Value::Null)))
+            .collect();
         response.tool_calls.push(ParsedToolCall {
             name: name.into(),
             arguments,
@@ -1027,13 +1026,6 @@ fn decode_value(raw: &str, schema: &Value) -> Value {
     }
 }
 
-fn properties<'a>(tools: &'a [Value], name: &str) -> Option<&'a Map<String, Value>> {
-    let tool = tools
-        .iter()
-        .find(|tool| tool["type"] == "function" && tool["function"]["name"] == name)?;
-    tool["function"]["parameters"]["properties"].as_object()
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Qwen4StreamEvent {
     Reasoning(String),
@@ -1108,6 +1100,7 @@ enum StreamState {
 /// before passing decoded deltas. Set in_think when the prompt prefills <think>.
 pub struct Qwen4StreamParser<'a> {
     tools: &'a [Value],
+    declared_only: bool,
     id_prefix: String,
     state: StreamState,
     buffer: String,
@@ -1125,6 +1118,7 @@ impl<'a> Qwen4StreamParser<'a> {
     pub fn new(tools: &'a [Value], id_prefix: impl Into<String>, in_think: bool) -> Self {
         Self {
             tools,
+            declared_only: false,
             id_prefix: id_prefix.into(),
             state: if in_think {
                 StreamState::Reasoning
@@ -1133,6 +1127,16 @@ impl<'a> Qwen4StreamParser<'a> {
             },
             buffer: String::new(),
             next_index: 0,
+        }
+    }
+
+    /// Qwen3.8 handles thinking at token boundaries. Parse only the answer,
+    /// and never turn incomplete arguments or undeclared functions into calls.
+    pub fn for_tool_content(tools: &'a [Value], id_prefix: impl Into<String>) -> Self {
+        Self {
+            state: StreamState::Content,
+            declared_only: true,
+            ..Self::new(tools, id_prefix, false)
         }
     }
 
@@ -1185,34 +1189,86 @@ impl<'a> Qwen4StreamParser<'a> {
         events
     }
 
-    fn emit_tools(&mut self, events: &mut Vec<Qwen4StreamEvent>) {
+    fn arguments(&self, name: &str, body: &str) -> Option<Map<String, Value>> {
+        let tool = self
+            .tools
+            .iter()
+            .find(|tool| tool["type"] == "function" && tool["function"]["name"] == name);
+        if self.declared_only && tool.is_none() {
+            return None;
+        }
+        let schema = &tool.unwrap_or(&Value::Null)["function"]["parameters"];
+        let mut args = Map::new();
         let mut consumed = 0;
-        for (start, end) in CALL_RE.find_iter(&self.buffer) {
+        for (start, end, key, raw) in parameters(body) {
+            if self.declared_only
+                && (!body[consumed..start].trim().is_empty()
+                    || key.is_empty()
+                    || key.contains(['<', '>', '\n', '\r'])
+                    || args.contains_key(key)
+                    || raw.lines().any(|line| line.starts_with("<parameter=")))
+            {
+                return None;
+            }
             consumed = end;
-            let Some((name, body)) = tool_markup(&self.buffer[start..end]) else {
-                continue;
+            args.insert(
+                key.to_owned(),
+                decode_value(raw, &schema["properties"][key]),
+            );
+        }
+        if self.declared_only
+            && (!body[consumed..].trim().is_empty()
+                || schema["required"].as_array().is_some_and(|required| {
+                    required
+                        .iter()
+                        .any(|key| !key.as_str().is_some_and(|k| args.contains_key(k)))
+                }))
+        {
+            return None;
+        }
+        Some(args)
+    }
+
+    fn emit_tools(&mut self, events: &mut Vec<Qwen4StreamEvent>) {
+        let mut index = self.next_index;
+        let mut emit = |call: &str| {
+            let Some((name, body)) = tool_markup(call) else {
+                return;
             };
             let name = name.trim_matches(python_space);
             if name.is_empty() {
-                continue;
+                return;
             }
             let body = body.replace("\r\n", "\n");
-            let schema = properties(self.tools, name);
-            let arguments = parameters(&body, |key, raw| {
-                decode_value(
-                    raw,
-                    schema.and_then(|map| map.get(key)).unwrap_or(&Value::Null),
-                )
-            });
-            let index = self.next_index;
-            self.next_index += 1;
+            let Some(arguments) = self.arguments(name, &body) else {
+                return;
+            };
             events.push(Qwen4StreamEvent::ToolCall {
                 index,
                 id: format!("{}-{index}", self.id_prefix),
                 name: name.into(),
                 arguments: Value::Object(arguments).to_string(),
             });
+            index += 1;
+        };
+        let mut consumed = 0;
+        if self.declared_only {
+            // Bound even malformed functions by their own closing envelope.
+            for (pos, _) in self.buffer.match_indices(TOOL_CLOSE) {
+                let end = pos + TOOL_CLOSE.len();
+                let block = &self.buffer[consumed..end];
+                if let Some(start) = block.find(TOOL_OPEN) {
+                    emit(&block[start..]);
+                }
+                consumed = end;
+            }
+        } else {
+            for (start, end) in CALL_RE.find_iter(&self.buffer) {
+                emit(&self.buffer[start..end]);
+                consumed = end;
+            }
         }
+        self.next_index = index;
         self.buffer.drain(..consumed);
     }
 
@@ -1228,12 +1284,19 @@ impl<'a> Qwen4StreamParser<'a> {
     }
 
     pub fn finish(&mut self) -> Vec<Qwen4StreamEvent> {
-        let state = std::mem::replace(&mut self.state, StreamState::Finished);
+        let events = self.end_content_span();
+        self.state = StreamState::Finished;
+        events
+    }
+
+    /// Flush ordinary text before a reasoning marker without joining an
+    /// unfinished call across spans or resetting the response's call indices.
+    pub fn end_content_span(&mut self) -> Vec<Qwen4StreamEvent> {
         let text = std::mem::take(&mut self.buffer);
         if text.is_empty() {
             return Vec::new();
         }
-        match state {
+        match self.state {
             StreamState::Reasoning => vec![Qwen4StreamEvent::Reasoning(text)],
             StreamState::Start | StreamState::Content => vec![Qwen4StreamEvent::Content(text)],
             StreamState::Tools | StreamState::Finished => Vec::new(),
@@ -1658,6 +1721,59 @@ print(json.dumps(oracle, ensure_ascii=False))
         println!(
             "Python parity: {} segments, {} chats, {} assistant responses, {} streams",
             counts.0, counts.1, counts.2, counts.3
+        );
+    }
+
+    #[test]
+    fn qwen35_content_parser_recovers_after_bad_envelope() {
+        let tools = [json!({"type":"function","function":{"name":"read"}})];
+        let mut parser = Qwen4StreamParser::for_tool_content(&tools, "test");
+        let bad = "<tool_call>\n<function=read>\n</tool_call>\n";
+        let good = "<tool_call>\n<function=read>\n</function>\n</tool_call>";
+        assert!(parser.push(bad).is_empty());
+        let events = parser.push(good);
+        assert!(matches!(
+            events.as_slice(),
+            [Qwen4StreamEvent::ToolCall { index: 0, .. }]
+        ));
+    }
+
+    #[test]
+    fn qwen35_content_parser_rejects_nested_parameter_at_value_start() {
+        let tools = [json!({"type":"function","function":{"name":"read"}})];
+        let mut parser = Qwen4StreamParser::for_tool_content(&tools, "test");
+        assert!(parser
+            .push(concat!(
+                "<tool_call>\n<function=read>\n<parameter=path>\n<parameter=other>\n",
+                "x\n</parameter>\n</function>\n</tool_call>"
+            ))
+            .is_empty());
+    }
+
+    #[test]
+    fn qwen35_content_parser_requires_complete_declared_calls() {
+        let tools = [
+            json!({"type":"function","function":{"name":"read","parameters":{
+            "required":["path"],"properties":{"path":{"type":"string"}}}}}),
+        ];
+        let mut parser = Qwen4StreamParser::for_tool_content(&tools, "test");
+        let mut events = Vec::new();
+        for c in concat!(
+            "<tool_call>\n<function=read>\n</function>\n</tool_call>\n",
+            "<tool_call>\n<function=read>\n<parameter=path>\nx\n</parameter>\njunk\n</function>\n</tool_call>\n",
+            "<tool_call>\n<function=read>\n<parameter=path>\nx\n</parameter>\n</function>\n</tool_call>"
+        ).chars() {
+            events.extend(parser.push(&c.to_string()));
+        }
+        events.extend(parser.finish());
+        assert_eq!(
+            events,
+            vec![Qwen4StreamEvent::ToolCall {
+                index: 0,
+                id: "test-0".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"x"}"#.into()
+            }]
         );
     }
 

@@ -1,7 +1,6 @@
 //! Model-agnostic engine interface and generation loop.
 //!
-//! `InklingEngine` (with or without DSpark speculation, which stays model-specific) and
-//! `Qwen3MoeEngine` both implement `BareModelEngine`; the CLI picks one from `config.json`.
+//! Inkling, Qwen3 MoE, Qwen3.5 text and Qwen4 implement `BareModelEngine`.
 //! `SpecTargetEngine` is the narrower surface a neural drafter (DFlash2) needs from the
 //! target it speculates for; `InklingEngine` implements it today and the Qwen4 engine
 //! implements the same trait.
@@ -21,11 +20,18 @@ pub trait BareModelEngine {
     /// `model_type` from config.json.
     fn model_type(&self) -> &'static str;
     fn eos_token_id(&self) -> u32;
+    fn is_stop_token(&self, token: u32) -> bool {
+        token == self.eos_token_id()
+    }
     /// Vocabulary entries that may be sampled (excludes padding rows).
     fn vocab_size(&self) -> usize;
     fn max_seq_len(&self) -> usize;
-    /// Tokens currently in the KV cache.
+    /// Number of successfully committed input tokens.
     fn pos(&self) -> usize;
+    /// With a consumed-input KV limit, the last resident row still predicts one token.
+    fn remaining_output_tokens(&self) -> usize {
+        self.max_seq_len().saturating_sub(self.pos()).saturating_add(1)
+    }
     fn reset_caches(&mut self) -> Result<(), String>;
     /// Prompt tokens already resident that a request may skip (0 = reset required).
     fn prefix_reuse_len(&self, prompt: &[u32]) -> usize;
@@ -34,6 +40,12 @@ pub trait BareModelEngine {
     fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String>;
     /// Feeds one token; returns the greedy next token and updates `logits()`.
     fn decode_step(&mut self, token: u32) -> Result<u32, String>;
+    /// Configure an optional greedy accelerator before the first prompt chunk.
+    fn prepare_generation(&mut self, _greedy: bool) {}
+    /// Return one verified prediction, leaving the cursor at the consumed input.
+    fn greedy_step(&mut self, token: u32, _remaining: usize) -> Result<u32, String> {
+        self.decode_step(token)
+    }
     /// Logits of the most recent `prefill` / `decode_step`.
     fn logits(&self) -> &[f32];
 }
@@ -107,6 +119,7 @@ pub trait SpecTargetEngine: BareModelEngine {
 pub enum ModelKind {
     Inkling,
     Qwen3Moe,
+    Qwen35,
     Qwen4Moe,
 }
 
@@ -115,9 +128,10 @@ impl ModelKind {
         match model_type {
             "inkling2_loop" => Ok(Self::Inkling),
             "qwen3_moe" => Ok(Self::Qwen3Moe),
+            "qwen3_5" => Ok(Self::Qwen35),
             "qwen4_moe" | "qwen4_moe_text" => Ok(Self::Qwen4Moe),
             other => Err(format!(
-                "unsupported model_type {other:?} (supported: inkling2_loop, qwen3_moe, qwen4_moe, qwen4_moe_text)"
+                "unsupported model_type {other:?} (supported: inkling2_loop, qwen3_moe, qwen3_5, qwen4_moe, qwen4_moe_text)"
             )),
         }
     }
@@ -153,6 +167,22 @@ pub fn generate_stream(
     if prompt.is_empty() {
         return Err(String::from("prompt cannot be empty"));
     }
+    let started = Instant::now();
+    engine.prepare_generation(sampling.is_greedy());
+    let first = engine.prefill(prompt)?;
+    generate_prefilled_stream(engine, first, max_new_tokens, sampling, on_tokens, started)
+}
+
+/// Decode after a caller-managed prefill or a restore of the prompt's logits.
+/// `first` is the greedy prediction at that boundary, ignored when sampling.
+pub fn generate_prefilled_stream(
+    engine: &mut dyn BareModelEngine,
+    first: u32,
+    max_new_tokens: usize,
+    sampling: &SamplingParams,
+    on_tokens: &mut dyn FnMut(&[u32]) -> bool,
+    started: Instant,
+) -> Result<GenOutput, String> {
     let mut rng = Rng::from_seed(sampling.seed);
     let vocab = engine.vocab_size();
     let pick = |engine: &dyn BareModelEngine, greedy_tok: u32, rng: &mut Rng| -> u32 {
@@ -163,23 +193,25 @@ pub fn generate_stream(
             sample_from_probs(&probs, rng)
         }
     };
-    let eos = engine.eos_token_id();
-    let t_pre = Instant::now();
-    let g = engine.prefill(prompt)?;
-    let mut next = pick(engine, g, &mut rng);
-    let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+    let max_new_tokens = max_new_tokens.min(engine.remaining_output_tokens());
+    let mut next = pick(engine, first, &mut rng);
+    let prefill_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-    let mut generated = Vec::with_capacity(max_new_tokens);
+    let mut generated = Vec::with_capacity(max_new_tokens.min(engine.max_seq_len()));
     let t_dec = Instant::now();
     while generated.len() < max_new_tokens {
         generated.push(next);
-        if !on_tokens(&[next]) || next == eos || generated.len() == max_new_tokens {
+        if !on_tokens(&[next]) || engine.is_stop_token(next) || generated.len() == max_new_tokens {
             break;
         }
         if engine.pos() + 1 > engine.max_seq_len() {
             break;
         }
-        let g = engine.decode_step(next)?;
+        let g = if sampling.is_greedy() {
+            engine.greedy_step(next, max_new_tokens - generated.len())?
+        } else {
+            engine.decode_step(next)?
+        };
         next = pick(engine, g, &mut rng);
     }
     let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;

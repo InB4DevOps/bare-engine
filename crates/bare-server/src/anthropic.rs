@@ -14,6 +14,8 @@ use crate::{
 
 #[derive(Deserialize)]
 struct Request {
+    #[serde(flatten)]
+    extra: crate::ExtraOptions,
     model: String,
     max_tokens: Option<usize>,
     system: Option<Value>,
@@ -113,7 +115,7 @@ fn system_content(system: &Value) -> Result<Value, String> {
     ))
 }
 
-fn translate_message(msg: &Value, messages: &mut Vec<Value>) -> Result<(), String> {
+fn translate_message(msg: &Value, messages: &mut Vec<Value>, strict_text: bool) -> Result<(), String> {
     let role = field(msg, "role")?;
     if role == "system" {
         // Claude Code sends mid-conversation reminders as `system` turns.
@@ -135,7 +137,11 @@ fn translate_message(msg: &Value, messages: &mut Vec<Value>) -> Result<(), Strin
     for block in array(&msg["content"])? {
         match field(block, "type")? {
             "thinking" if role == "assistant" => thinking.push_str(&text(block, "thinking")?),
-            "redacted_thinking" if role == "assistant" => {}
+            "redacted_thinking" if role == "assistant" => {
+                if strict_text {
+                    return Err("redacted_thinking cannot be rendered as text on this backend".into());
+                }
+            }
             "tool_use" if role == "assistant" => {
                 let input = block["input"]
                     .as_object()
@@ -183,7 +189,7 @@ fn translate_message(msg: &Value, messages: &mut Vec<Value>) -> Result<(), Strin
     Ok(())
 }
 
-pub(crate) fn parse(body: &[u8], count_only: bool) -> Result<Parsed, String> {
+pub(crate) fn parse(body: &[u8], count_only: bool, strict_text: bool) -> Result<Parsed, String> {
     let req: Request = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     if req.model.trim().is_empty() || req.messages.is_empty() {
         return Err("model and a nonempty messages array are required".into());
@@ -206,11 +212,12 @@ pub(crate) fn parse(body: &[u8], count_only: bool) -> Result<Parsed, String> {
     {
         return Err("metadata.user_id must be a string".into());
     }
+    let (medium, high) = if strict_text { (0.7, 0.9) } else { (0.5, 0.8) };
     let native_thinking = match req.thinking.as_ref() {
         None => None,
         Some(thinking) => Some(match field(thinking, "type")? {
             "disabled" => (false, 0.0),
-            "adaptive" => (true, 0.5),
+            "adaptive" => (true, medium),
             "enabled" => {
                 let budget = thinking["budget_tokens"]
                     .as_u64()
@@ -218,8 +225,8 @@ pub(crate) fn parse(body: &[u8], count_only: bool) -> Result<Parsed, String> {
                     .ok_or("thinking.budget_tokens must be positive")?;
                 (true, match budget {
                     1..=2048 => 0.2,
-                    2049..=8192 => 0.5,
-                    _ => 0.8,
+                    2049..=8192 => medium,
+                    _ => high,
                 })
             }
             _ => return Err("unsupported thinking type".into()),
@@ -295,7 +302,10 @@ pub(crate) fn parse(body: &[u8], count_only: bool) -> Result<Parsed, String> {
         messages.push(json!({"role":"system","content":system_content(&system)?}));
     }
     for msg in &req.messages {
-        translate_message(msg, &mut messages)?;
+        translate_message(msg, &mut messages, strict_text)?;
+    }
+    if strict_text && messages.last().is_some_and(|m| m["role"] == "assistant") {
+        return Err("assistant prefill is unsupported on this backend; end with a user turn".into());
     }
     if !messages
         .iter()
@@ -318,6 +328,8 @@ pub(crate) fn parse(body: &[u8], count_only: bool) -> Result<Parsed, String> {
         params: GenerateParams {
             requested_model: Some(req.model),
             prompt,
+            prompt_ids: None,
+            unsupported_options: req.extra.into_keys().collect(),
             messages,
             tools,
             tool_choice,
@@ -411,6 +423,7 @@ fn stop_reason(stats: &GenerateStats, tools: bool) -> &'static str {
         return "tool_use";
     }
     match stats.finish_reason.as_str() {
+        "stop" if stats.stop_sequence.is_some() => "stop_sequence",
         "tool_calls" => "tool_use",
         "length" => "max_tokens",
         _ => "end_turn",
@@ -427,10 +440,11 @@ fn message(
     model: &str,
     content: Vec<Value>,
     reason: Option<&str>,
+    stop_sequence: Option<&str>,
     usage: Value,
 ) -> Value {
     json!({"id":id,"type":"message","role":"assistant","model":model,
-        "content":content,"stop_reason":reason,"stop_sequence":null,"usage":usage})
+        "content":content,"stop_reason":reason,"stop_sequence":stop_sequence,"usage":usage})
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -549,16 +563,21 @@ pub(crate) fn generate(
         }) {
             Ok((stats, _energy)) => {
                 timing.set_header();
+                let mut final_usage = usage(
+                    stats.prompt_tokens,
+                    stats.completion_tokens,
+                    stats.cached_tokens,
+                );
+                if let Some(counts) = stats.solospec {
+                    final_usage["solospec"] = json!(counts);
+                }
                 let body = message(
                     &id,
                     model,
                     blocks.iter().map(|b| b.content(true)).collect(),
                     Some(stop_reason(&stats, tools)),
-                    usage(
-                        stats.prompt_tokens,
-                        stats.completion_tokens,
-                        stats.cached_tokens,
-                    ),
+                    stats.stop_sequence.as_deref(),
+                    final_usage,
                 );
                 crate::write_json_response(stream, "200 OK", &body.to_string());
             }
@@ -589,7 +608,7 @@ pub(crate) fn generate(
         send_event(
             s,
             "message_start",
-            json!({"type":"message_start","message":message(&id,model,vec![],None,usage(input,0,cached))}),
+            json!({"type":"message_start","message":message(&id,model,vec![],None,None,usage(input,0,cached))}),
         )
     };
     let mut started = false;
@@ -651,7 +670,7 @@ pub(crate) fn generate(
         stream,
         "message_delta",
         json!({"type":"message_delta","delta":{
-            "stop_reason":stop_reason(&stats,tools),"stop_sequence":null},"usage":final_usage
+            "stop_reason":stop_reason(&stats,tools),"stop_sequence":stats.stop_sequence},"usage":final_usage
         }),
     ) {
         send_event(stream, "message_stop", json!({"type":"message_stop"}));
@@ -666,6 +685,43 @@ mod tests {
     use std::net::TcpListener;
 
     struct Fixture;
+
+    #[test]
+    fn strict_messages_reject_an_assistant_prefill_on_both_routes() {
+        let body = json!({"model":"fixture","max_tokens":1,"messages":[
+            {"role":"user","content":"Name a planet."},
+            {"role":"assistant","content":"The planet is"}
+        ]}).to_string();
+        for count_only in [false, true] {
+            let err = parse(body.as_bytes(), count_only, true).err().expect("unsupported continuation accepted");
+            assert!(err.contains("assistant prefill"), "{err}");
+            assert!(parse(body.as_bytes(), count_only, false).is_ok());
+        }
+    }
+
+    #[test]
+    fn thinking_budgets_select_backend_efforts_on_both_routes() {
+        for (thinking, legacy, strict) in [
+            (json!({"type":"disabled"}), 0.0, 0.0),
+            (json!({"type":"enabled","budget_tokens":2048}), 0.2, 0.2),
+            (json!({"type":"enabled","budget_tokens":2049}), 0.5, 0.7),
+            (json!({"type":"enabled","budget_tokens":8192}), 0.5, 0.7),
+            (json!({"type":"enabled","budget_tokens":8193}), 0.8, 0.9),
+            (json!({"type":"adaptive"}), 0.5, 0.7),
+        ] {
+            for count_only in [false, true] {
+                let mut body = json!({"model":"fixture","thinking":thinking,
+                    "messages":[{"role":"user","content":"hello"}]});
+                if !count_only {
+                    body["max_tokens"] = json!(1);
+                }
+                for (strict_text, expected) in [(false, legacy), (true, strict)] {
+                    let parsed = parse(body.to_string().as_bytes(), count_only, strict_text).unwrap();
+                    assert_eq!(parsed.params.reasoning_effort, expected, "{body}");
+                }
+            }
+        }
+    }
 
     impl InferenceBackend for Fixture {
         fn model_id(&self) -> &str {
@@ -717,6 +773,9 @@ mod tests {
                 prompt_tokens: 17,
                 cached_tokens: 11,
                 completion_tokens: 6,
+                solospec: Some(crate::SoloSpecStats {
+                    proposed: 31, accepted: 4, trees: 1, sampled: false,
+                }),
                 finish_reason: "tool_calls".into(),
                 ..Default::default()
             })
@@ -765,7 +824,7 @@ mod tests {
             "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
             "tool_choice":{"type":"tool","name":"lookup"}
         });
-        let parsed = parse(body.to_string().as_bytes(), false).unwrap().params;
+        let parsed = parse(body.to_string().as_bytes(), false, false).unwrap().params;
         assert_eq!(parsed.reasoning_effort, 0.2);
         assert_eq!(parsed.tools.unwrap()[0]["function"]["name"], "lookup");
         assert_eq!(parsed.tool_choice.unwrap()["function"]["name"], "lookup");
@@ -777,6 +836,7 @@ mod tests {
         assert_eq!(full["stop_reason"], "tool_use");
         assert_eq!(full["usage"]["cache_read_input_tokens"], 11);
         assert_eq!(full["usage"]["input_tokens"], 6);
+        assert_eq!(full["usage"]["solospec"]["accepted"], 4);
         assert_eq!(full["content"][0]["thinking"], "checking");
         assert_eq!(full["content"][1]["text"], "Weather?");
         assert_eq!(full["content"][2]["input"], json!({"city":"Oslo"}));
@@ -819,6 +879,7 @@ mod tests {
         assert_eq!(events[5].1["delta"]["type"], "text_delta");
         assert_eq!(events[8].1["delta"]["partial_json"], r#"{"city":"Oslo"}"#);
         assert_eq!(events[10].1["usage"]["output_tokens"], 6);
+        assert_eq!(events[10].1["usage"]["solospec"], full["usage"]["solospec"]);
 
         body.as_object_mut().unwrap().remove("max_tokens");
         let (_, count) = request("/v1/messages/count_tokens", key, &body);
@@ -862,7 +923,7 @@ mod tests {
             "thinking":{"type":"disabled"},
             "stop_sequences":["finished"]
         });
-        let params = parse(body.to_string().as_bytes(), false).unwrap().params;
+        let params = parse(body.to_string().as_bytes(), false, false).unwrap().params;
         assert_eq!(params.messages[1]["reasoning_content"], "I need the tool.");
         assert_eq!(params.messages[2]["role"], "tool");
         assert_eq!(params.messages[2]["tool_call_id"], "example");
@@ -894,7 +955,7 @@ mod tests {
             "output_config":{"effort":"high"},
             "metadata":{"user_id":"fixture"}
         });
-        let parsed = parse(body.to_string().as_bytes(), false).unwrap();
+        let parsed = parse(body.to_string().as_bytes(), false, false).unwrap();
         let messages = &parsed.params.messages;
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[0]["role"], "system");
@@ -909,7 +970,7 @@ mod tests {
 
         let plain = json!({"model":"fixture","max_tokens":8,
             "messages":[{"role":"user","content":"hi"},{"role":"system","content":"Be brief."}]});
-        let messages = parse(plain.to_string().as_bytes(), false).unwrap().params.messages;
+        let messages = parse(plain.to_string().as_bytes(), false, false).unwrap().params.messages;
         assert_eq!(messages[1], json!({"role":"system","content":"Be brief."}));
 
         for bad in [
@@ -917,12 +978,12 @@ mod tests {
                 {"role":"system","content":[{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]}]}),
             json!({"model":"fixture","max_tokens":8,"messages":[{"role":"user","content":"hi"},{"role":"tool","content":"x"}]}),
         ] {
-            assert!(parse(bad.to_string().as_bytes(), false).is_err());
+            assert!(parse(bad.to_string().as_bytes(), false, false).is_err());
         }
         let only_system = json!({"model":"fixture","max_tokens":8,
             "messages":[{"role":"system","content":"Be brief."}]});
         assert_eq!(
-            parse(only_system.to_string().as_bytes(), false).err().as_deref(),
+            parse(only_system.to_string().as_bytes(), false, false).err().as_deref(),
             Some("messages must include a user turn")
         );
     }

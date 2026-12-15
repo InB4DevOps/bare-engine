@@ -1,0 +1,1436 @@
+//! Qwen3.5 compressed-tensors projections, full attention and gated delta rule on GB10.
+use crate::ffi::{cuLaunchKernel, CUfunction};
+use crate::{check, CudaError, CudaModule, CudaStream};
+use std::ffi::c_void;
+
+const CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen35.cubin"));
+
+/// Device addresses for a projection. `project` expects row-major weights;
+/// `project_interleaved` expects the same matrix reordered in eight-row tiles.
+#[derive(Clone, Copy)]
+pub enum ProjectionWeights {
+    Fp8 {
+        weight: u64,
+        /// BF16 `[out]`.
+        channel_scale: u64,
+    },
+    Nvfp4 {
+        /// U8 `[out, in/2]`; low nibble comes first.
+        packed: u64,
+        /// E4M3 `[out, in/16]`.
+        block_scale: u64,
+        /// Each points directly to its serialized positive FP32 divisor.
+        input_global_scale: u64,
+        weight_global_scale: u64,
+    },
+}
+
+/// Number of matrix rows and bytes per input stripe in a native Qwen weight tile.
+/// The same shape rule is used for upload and kernel dispatch.
+pub fn target_weight_tile(fp8: bool, rows: usize, row_bytes: usize) -> (usize, usize) {
+    if fp8 && rows.is_multiple_of(512) && row_bytes.is_multiple_of(64) {
+        (512, 64)
+    } else if !fp8 && matches!((rows, row_bytes), (17408, 2560) | (5120, 8704)) {
+        (512, 128)
+    } else {
+        (128, 32)
+    }
+}
+
+impl ProjectionWeights {
+    /// Contiguous quantized rows followed by the activation scales. For every
+    /// supported model width this fits inside one chunk-sized FP32 input slab.
+    pub fn scratch_bytes(self, rows: u32, input_width: u32) -> usize {
+        let k = input_width as usize;
+        rows as usize
+            * match self {
+                Self::Fp8 { .. } => k + 4,
+                Self::Nvfp4 { .. } => k / 2 + k / 16,
+            }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ProjectionOutput {
+    Bf16(u64),
+    /// The reference head emits BF16, then widens to the sampler's FP32 logits.
+    LogitsF32(u64),
+}
+
+#[derive(Clone, Copy)]
+pub struct AttentionNorm {
+    /// Serialized BF16 `[256]` offsets (the kernel adds one).
+    pub q_weight: u64,
+    pub k_weight: u64,
+    pub eps: f32,
+    pub rope_theta: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct AttentionCache {
+    /// Two E4M3 `[capacity,4,256]` planes for one full-attention layer.
+    pub key: u64,
+    pub value: u64,
+    /// Device addresses of the separate serialized BF16 dequantization scales.
+    pub k_scale: u64,
+    pub v_scale: u64,
+    pub capacity: u32,
+}
+
+/// Contiguous BF16 projections for a single sequence, in token order.
+#[derive(Clone, Copy)]
+pub struct DeltaInputs {
+    /// `[rows,10240]`, concatenated Q, K, V (2048 + 2048 + 6144).
+    pub qkv: u64,
+    /// `[rows,6144]`, output gate.
+    pub z: u64,
+    /// `[rows,48]`, from BF16 `in_proj_a` (decay).
+    pub a: u64,
+    /// `[rows,48]`, from BF16 `in_proj_b` (update).
+    pub b: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct DeltaWeights {
+    /// Serialized BF16 `[10240,1,4]`, oldest tap first.
+    pub conv: u64,
+    /// Serialized BF16 `[48]` (widen before exponentiating).
+    pub a_log: u64,
+    /// Serialized BF16 `[48]`.
+    pub dt_bias: u64,
+    /// Serialized BF16 `[128]`, direct multiplier, shared by all heads.
+    pub norm: u64,
+    pub eps: f32,
+}
+
+/// One linear layer of one sequence. Zero both regions for a fresh sequence.
+#[derive(Clone, Copy)]
+pub struct DeltaState {
+    /// FP32 `[48,128,128]`, value head, value coordinate, contiguous key coordinate.
+    pub matrix: u64,
+    /// BF16 `[3,10240]`, raw pre-convolution QKV, oldest row first.
+    pub history: u64,
+}
+
+/// Either an already normalized MLP input, or the inputs to its residual add/RMS norm.
+pub enum GateUpInput {
+    Normalized(u64),
+    PostAttention { residual: u64, branch: u64, weight: u64, eps: f32 },
+}
+
+pub enum GateUpOutput {
+    Bf16(u64),
+    /// Packed E2M1 data followed by one E4M3 scale per 16 elements.
+    Nvfp4 { scratch: u64, input_global: u64 },
+}
+
+impl From<u64> for GateUpOutput {
+    fn from(out: u64) -> Self {
+        Self::Bf16(out)
+    }
+}
+
+/// Store normalized BF16 output in the supplied slab, or use it for the
+/// recurrent output and place normalized FP8 data and scales in delta scratch.
+pub enum DeltaOutput {
+    Bf16(u64),
+    Fp8InScratch { recurrent: u64 },
+}
+
+impl From<u64> for DeltaOutput {
+    fn from(out: u64) -> Self {
+        Self::Bf16(out)
+    }
+}
+
+pub struct Qwen35Kernels {
+    solo: solo::Kernels,
+    capture_feature: CUfunction,
+    _module: CudaModule,
+    quant_fp8: CUfunction,
+    row_major: ProjectionFunctions,
+    interleaved: ProjectionFunctions,
+    paired: ProjectionFunctions,
+    wide: ProjectionFunctions,
+    wide_tiled_scales: ProjectionFunctions,
+    fp8_prefill: CUfunction,
+    fp8_decode: CUfunction,
+    fp8_block: CUfunction,
+    nvfp4_mlp: CUfunction,
+    nvfp4_gate_up: CUfunction,
+    nvfp4_gate_up_prefill: CUfunction,
+    nvfp4_gate_up_quantized: CUfunction,
+    nvfp4_down_prefill: CUfunction,
+    quant_fp8_vector: CUfunction,
+    quant_nvfp4: CUfunction,
+    prepare_qkv: CUfunction,
+    attend: CUfunction,
+    flash: CUfunction,
+    flash_verify: CUfunction,
+    flash_verify_long: CUfunction,
+    flash_verify_64k: CUfunction,
+    flash_pack: CUfunction,
+    flash_packed: CUfunction,
+    flash_packed_merge: CUfunction,
+    merge_gate: CUfunction,
+    delta_conv: CUfunction,
+    delta_conv_prefill: CUfunction,
+    delta_prepare: CUfunction,
+    delta_recur: CUfunction,
+    delta_recur_prefill: CUfunction,
+    delta_norm: CUfunction,
+    delta_norm_quant: CUfunction,
+    hidden_norm: CUfunction,
+    hidden_norm_vector: CUfunction,
+    embed_prompt: CUfunction,
+    hidden_norm_nvfp4: CUfunction,
+    delta_ab: CUfunction,
+    delta_ab_block: CUfunction,
+    delta_ab_prefill: CUfunction,
+    swiglu: CUfunction,
+}
+
+struct ProjectionFunctions {
+    fp8: CUfunction,
+    nvfp4: CUfunction,
+}
+
+// SAFETY: handles are immutable, owned by the retained module, and the driver
+// accepts concurrent launches with separate argument lists and streams.
+unsafe impl Send for Qwen35Kernels {}
+unsafe impl Sync for Qwen35Kernels {}
+
+fn launch(
+    func: CUfunction,
+    grid: (u32, u32),
+    threads: u32,
+    stream: &CudaStream,
+    args: &mut [*mut c_void],
+) -> Result<(), CudaError> {
+    launch_shared(func, grid, threads, stream, args, 0)
+}
+
+fn launch_shared(
+    func: CUfunction,
+    grid: (u32, u32),
+    threads: u32,
+    stream: &CudaStream,
+    args: &mut [*mut c_void],
+    shared_bytes: u32,
+) -> Result<(), CudaError> {
+    check(
+        unsafe {
+            cuLaunchKernel(
+                func,
+                grid.0,
+                grid.1,
+                1,
+                threads,
+                1,
+                1,
+                shared_bytes,
+                stream.raw(),
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        },
+        "qwen35: cuLaunchKernel",
+    )
+}
+
+// Three one-producer transaction barriers sit just beyond the 48 KiB operand tile.
+const FP8_BARRIER_BYTES: u32 = 3 * size_of::<u64>() as u32;
+
+fn fp8_prefill_eligible(rows: u32, k: u32, scratch: u64) -> bool {
+    // fp8_stage indexes 512 channels with signed int offsets in uint4s.
+    // Keep larger matrices on the general kernel's size_t indexing.
+    const MAX_K: u32 = (i32::MAX as u32 + 1) / (512 / 16);
+    k <= MAX_K && TMA_PREFILL_ROWS.contains(&rows) && scratch.is_multiple_of(16)
+}
+
+#[test]
+fn fp8_prefill_requires_representable_weight_offsets() {
+    // At 64 MiB per row the last stripe still starts below 2^31 uint4s.
+    let width = 64 * 1024 * 1024;
+    assert!(fp8_prefill_eligible(65, width, 16));
+    assert!(!fp8_prefill_eligible(65, width + 64, 16));
+    assert!(!fp8_prefill_eligible(2048, 2 * width + 64, 16));
+}
+
+fn fp8_activation_map(
+    scratch: u64,
+    rows: u32,
+    k: u32,
+) -> Result<crate::ffi::CUtensorMap, CudaError> {
+    tensor_map(scratch, u64::from(k), u64::from(rows), [64, 128], crate::ffi::CU_TENSOR_MAP_SWIZZLE_64B)
+}
+
+fn tensor_map(
+    base: u64,
+    width: u64,
+    height: u64,
+    tile: [u32; 2],
+    swizzle: i32,
+) -> Result<crate::ffi::CUtensorMap, CudaError> {
+    use crate::ffi;
+    let mut map = ffi::CUtensorMap([0; 16]);
+    check(
+        unsafe {
+            ffi::cuTensorMapEncodeTiled(
+                &mut map,
+                ffi::CU_TENSOR_MAP_DATA_TYPE_UINT8,
+                2,
+                base as *mut c_void,
+                [width, height].as_ptr(),
+                [width].as_ptr(),
+                tile.as_ptr(),
+                [1, 1].as_ptr(),
+                ffi::CU_TENSOR_MAP_INTERLEAVE_NONE,
+                swizzle,
+                ffi::CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                ffi::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+            )
+        },
+        "encode Qwen prefill tensor map",
+    )?;
+    Ok(map)
+}
+
+// Driver copies scalar/pointer arguments during cuLaunchKernel.
+macro_rules! args {
+    ($($arg:ident),*) => { &mut [$(std::ptr::from_ref(&$arg).cast_mut().cast::<c_void>()),*] };
+}
+
+#[test]
+#[ignore = "needs a GB10 GPU"]
+fn packed_attention_preserves_underflow_across_stripe_boundary() {
+    use crate::{CudaContext, CudaDevice, DeviceBuffer};
+
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    // One 128-query tile crosses key 352. In split 2, constant packed
+    // stripes give logits 0, 64, 128, 128 and values -1, 0, 0, 1.
+    let (position, rows, kv) = (342u32, 20u32, 0u32);
+    let mut query = DeviceBuffer::alloc_managed(rows as usize * 24 * 256 * 2).unwrap();
+    let mut keys = DeviceBuffer::alloc_managed(384 * 256 * 2).unwrap();
+    let mut values = DeviceBuffer::alloc_managed(384 * 256 * 2).unwrap();
+    let partials = DeviceBuffer::alloc_managed(rows as usize * 6 * 4 * 258 * 4).unwrap();
+    unsafe {
+        query.as_host_slice_mut::<u16>().fill(0x3f80); // BF16 1, also the key scale
+        let k = keys.as_host_slice_mut::<u16>();
+        k[..288 * 256].fill(0);
+        k[288 * 256..320 * 256].fill(0x4080); // BF16 4
+        k[320 * 256..].fill(0x4100); // BF16 8
+        let v = values.as_host_slice_mut::<u16>();
+        v.fill(0);
+        v[256 * 256..288 * 256].fill(0xbc00); // FP16 -1
+        v[352 * 256..].fill(0x3c00); // FP16 1
+    }
+    let q = query.as_device_ptr();
+    let k = keys.as_device_ptr();
+    let v = values.as_device_ptr();
+    let out = partials.as_device_ptr();
+    launch(
+        kernels.flash_packed,
+        (1, 4),
+        256,
+        &stream,
+        args![q, k, v, q, position, rows, out, kv],
+    )
+    .unwrap();
+    stream.synchronize().unwrap();
+    let p = unsafe { partials.as_host_slice::<f32>() };
+    // Two rescalings by exp(-64) underflow to -0. A fully masked fourth
+    // accumulation would turn it into +0, which the merge would hide.
+    assert_eq!(p[2 * 258].to_bits(), (-0.0f32).to_bits());
+    assert_eq!(p[(10 * 6 * 4 + 2) * 258], 1.0);
+}
+
+const NVFP4_STAGE_BYTES: u32 = 128 * (128 + 16 + 128 + 16);
+/// Prefill chunks above the small-batch kernels' range on GB10. Keep
+/// packed gate/up output and downstream projection dispatch in sync.
+pub const TMA_PREFILL_ROWS: std::ops::RangeInclusive<u32> = 65..=2048;
+pub mod solo;
+
+struct TmaMatrix {
+    weights: u64,
+    scales: u64,
+    divisor: u64,
+}
+
+fn launch_nvfp4_tma(
+    func: CUfunction, stream: &CudaStream, rows: u32, base: u64, input_divisor: u64,
+    matrix: TmaMatrix, up: Option<TmaMatrix>, out: u64, down_global: Option<u64>,
+) -> Result<(), CudaError> {
+    use crate::ffi::{CUtensorMap, CU_TENSOR_MAP_SWIZZLE_128B as SWIZZLED, CU_TENSOR_MAP_SWIZZLE_NONE as LINEAR};
+    let (k, n, channels): (u32, u32, u32) = if up.is_some() {
+        (5120, 17408, 64)
+    } else {
+        (17408, 5120, 128)
+    };
+    let ascale = base + u64::from(rows) * u64::from(k / 2);
+    let stripes = u64::from(n) * u64::from(k / 256);
+    let weight_map = |p| tensor_map(p, 128, stripes, [128, channels], SWIZZLED);
+    let scale_map = |p| tensor_map(p, 16, stripes, [16, channels], LINEAR);
+    let (up_w, up_s, ug) = match up {
+        Some(m) => (weight_map(m.weights)?, scale_map(m.scales)?, m.divisor),
+        None => (CUtensorMap([0; 16]), CUtensorMap([0; 16]), 0),
+    };
+    let maps = [
+        tensor_map(base, u64::from(k / 2), u64::from(rows), [128, 128], SWIZZLED)?,
+        tensor_map(ascale, u64::from(k / 16), u64::from(rows), [16, 128], LINEAR)?,
+        weight_map(matrix.weights)?, scale_map(matrix.scales)?, up_w, up_s,
+    ];
+    let wg = matrix.divisor;
+    let dg = down_global.unwrap_or_default();
+    let args = args![maps, input_divisor, wg, ug, out, rows, dg];
+    let argc = if down_global.is_some() { 7 } else { 6 };
+    launch_shared(
+        func,
+        (rows.div_ceil(128), n / channels),
+        288,
+        stream,
+        &mut args[..argc],
+        2 * NVFP4_STAGE_BYTES,
+    )
+}
+
+impl Qwen35Kernels {
+    pub fn load() -> Result<Self, CudaError> {
+        let module = CudaModule::from_cubin(CUBIN)?;
+        let get = |name| module.function(name).map(|f| f.raw());
+        let fp8_prefill = get("qwen35_project_fp8_prefill")?;
+        let nvfp4_gate_up_prefill = get("qwen35_nvfp4_gate_up_tma")?;
+        let nvfp4_gate_up_quantized = get("qwen35_nvfp4_gate_up_quantized_tma")?;
+        let nvfp4_down_prefill = get("qwen35_nvfp4_down_tma")?;
+        for func in [nvfp4_gate_up_prefill, nvfp4_gate_up_quantized, nvfp4_down_prefill] {
+            crate::kernels::set_max_dyn_smem(func, 2 * NVFP4_STAGE_BYTES as usize, "NVFP4 prefill TMA stages")?;
+        }
+        crate::kernels::set_max_dyn_smem(
+            fp8_prefill,
+            FP8_BARRIER_BYTES as usize,
+            "fp8 prefill TMA barriers",
+        )?;
+        Ok(Self {
+            solo: solo::Kernels::load(&module)?,
+            capture_feature: get("qwen35_capture_feature")?,
+            quant_fp8: get("qwen35_quant_fp8")?,
+            row_major: ProjectionFunctions {
+                fp8: get("qwen35_project_fp8")?,
+                nvfp4: get("qwen35_project_nvfp4")?,
+            },
+            interleaved: ProjectionFunctions {
+                fp8: get("qwen35_project_fp8_interleaved")?,
+                nvfp4: get("qwen35_project_nvfp4_interleaved")?,
+            },
+            quant_fp8_vector: get("qwen35_quant_fp8_vector")?,
+            wide: ProjectionFunctions {
+                fp8: get("qwen35_project_fp8_wide")?,
+                nvfp4: get("qwen35_project_nvfp4_wide")?,
+            },
+            wide_tiled_scales: ProjectionFunctions {
+                fp8: get("qwen35_project_fp8_wide")?,
+                nvfp4: get("qwen35_project_nvfp4_tiled_scales")?,
+            },
+            nvfp4_mlp: get("qwen35_project_nvfp4_mlp")?,
+            fp8_prefill,
+            fp8_decode: get("qwen35_project_fp8_decode")?,
+            fp8_block: get("qwen35_project_fp8_block")?,
+            nvfp4_gate_up: get("qwen35_nvfp4_gate_up")?,
+            nvfp4_gate_up_prefill,
+            nvfp4_gate_up_quantized,
+            nvfp4_down_prefill,
+            paired: ProjectionFunctions {
+                fp8: get("qwen35_project_fp8_paired")?,
+                nvfp4: get("qwen35_project_nvfp4_paired")?,
+            },
+            quant_nvfp4: get("qwen35_quant_nvfp4")?,
+            prepare_qkv: get("qwen35_prepare_qkv")?,
+            attend: get("qwen35_attend")?,
+            flash: get("qwen35_flash")?,
+            flash_verify: get("qwen35_flash_verify")?,
+            flash_verify_long: get("qwen35_flash_verify_long")?,
+            flash_verify_64k: get("qwen35_flash_verify_64k")?,
+            flash_pack: get("qwen35_flash_pack")?,
+            flash_packed: get("qwen35_flash_packed")?,
+            flash_packed_merge: get("qwen35_flash_packed_merge")?,
+            merge_gate: get("qwen35_merge_gate")?,
+            delta_conv: get("qwen35_delta_conv")?,
+            delta_conv_prefill: get("qwen35_delta_conv_prefill")?,
+            delta_prepare: get("qwen35_delta_prepare")?,
+            delta_recur: get("qwen35_delta_recur")?,
+            delta_recur_prefill: get("qwen35_delta_recur_prefill")?,
+            delta_norm: get("qwen35_delta_norm")?,
+            delta_norm_quant: get("qwen35_delta_norm_quant")?,
+            delta_ab: get("qwen35_delta_ab")?,
+            delta_ab_block: get("qwen35_delta_ab_block")?,
+            delta_ab_prefill: get("qwen35_delta_ab_prefill")?,
+            hidden_norm: get("qwen35_hidden_norm")?,
+            hidden_norm_vector: get("qwen35_hidden_norm_vector")?,
+            embed_prompt: get("qwen35_embed_prompt")?,
+            hidden_norm_nvfp4: get("qwen35_hidden_norm_nvfp4")?,
+            swiglu: get("qwen35_swiglu")?,
+            _module: module,
+        })
+    }
+
+    /// Capture one layer in a row-major `[rows,taps,5120]` feature buffer.
+    /// # Safety
+    /// Inputs must each hold `rows*5120` BF16 values. `feature` must point at
+    /// the first output fragment with BF16 row stride `row_stride >= 5120`.
+    pub unsafe fn capture_feature(
+        &self,
+        stream: &CudaStream,
+        rows: u32,
+        residual: u64,
+        branch: u64,
+        feature: u64,
+        row_stride: u32,
+    ) -> Result<(), CudaError> {
+        launch(
+            self.capture_feature,
+            (20, rows),
+            256,
+            stream,
+            args![residual, branch, feature, row_stride],
+        )
+    }
+
+    /// Gather a batch of BF16 embedding rows. cuLaunchKernel copies the IDs
+    /// into its parameter block before returning.
+    /// # Safety
+    /// All ids index valid 5120-wide rows of `table`. `out` has room for
+    /// `ids.len()` rows. Both addresses are 16-byte aligned, disjoint, and live
+    /// until the stream completes.
+    pub unsafe fn embed_prompt(
+        &self, stream: &CudaStream, table: u64, out: u64, ids: &[u32],
+    ) -> Result<(), CudaError> {
+        let mut batch = [0u32; 512];
+        let mut dest = out;
+        for chunk in ids.chunks(batch.len()) {
+            batch[..chunk.len()].copy_from_slice(chunk);
+            launch(self.embed_prompt, (chunk.len() as u32, 1), 256, stream, args![table, dest, batch])?;
+            dest += chunk.len() as u64 * 5120 * 2;
+        }
+        Ok(())
+    }
+
+    /// Normalize `[rows,5120]` and optionally add a branch to the residual.
+    /// # Safety
+    /// All pointers name distinct BF16 regions live until stream completion;
+    /// weight has 5120 entries. Order all prior uses on the supplied stream.
+    pub unsafe fn hidden_norm(
+        &self,
+        stream: &CudaStream,
+        rows: u32,
+        residual: u64,
+        branch: Option<u64>,
+        weight: u64,
+        eps: f32,
+        out: u64,
+    ) -> Result<(), CudaError> {
+        let branch = branch.unwrap_or(0);
+        launch(
+            if ((residual | branch | weight | out) & 7) == 0 {
+                self.hidden_norm_vector
+            } else {
+                self.hidden_norm
+            },
+            (rows, 1),
+            512,
+            stream,
+            args![residual, branch, weight, eps, out],
+        )
+    }
+
+    /// Compute the two BF16 recurrent gates with identical reduction order at every batch size.
+    /// # Safety
+    /// x is BF16 `[rows,5120]`, wa and wb are BF16 `[48,5120]`, a and b are
+    /// BF16 `[rows,48]`. All regions must be disjoint, live and stream-ordered.
+    pub unsafe fn delta_ab(
+        &self,
+        stream: &CudaStream,
+        rows: u32,
+        x: u64,
+        wa: u64,
+        wb: u64,
+        a: u64,
+        b: u64,
+    ) -> Result<(), CudaError> {
+        if rows == 32 {
+            return launch(
+                self.delta_ab_block,
+                (16, 48),
+                32,
+                stream,
+                args![x, wa, wb, a, b],
+            );
+        }
+        // Keep complete 16-token tiles on the prefill kernel. Only the
+        // remaining rows need the single-token dot products.
+        let tiled = if rows >= 64 { rows / 16 * 16 } else { 0 };
+        if tiled != 0 {
+            launch(
+                self.delta_ab_prefill,
+                (tiled / 16, 12),
+                64,
+                stream,
+                args![x, wa, wb, a, b],
+            )?;
+            if tiled == rows {
+                return Ok(());
+            }
+        }
+        let offset = u64::from(tiled) * 2;
+        let x = x + offset * 5120;
+        let a = a + offset * 48;
+        let b = b + offset * 48;
+        launch(
+            self.delta_ab,
+            (rows - tiled, 12),
+            256,
+            stream,
+            args![x, wa, wb, a, b],
+        )
+    }
+
+    /// Multiply in place by the up branch after applying SiLU to the gate.
+    /// # Safety
+    /// Both addresses name disjoint BF16 arrays of n elements, live and
+    /// ordered on the supplied stream until completion.
+    pub unsafe fn swiglu(
+        &self,
+        stream: &CudaStream,
+        gate: u64,
+        up: u64,
+        n: u32,
+    ) -> Result<(), CudaError> {
+        launch(
+            self.swiglu,
+            (n.div_ceil(256), 1),
+            256,
+            stream,
+            args![gate, up, n],
+        )
+    }
+
+    /// Try the shared-input NVFP4 MLP. Returns false without launching if ineligible.
+    /// # Safety
+    /// Input is BF16 `[rows,5120]`. Output is either BF16 `[rows,17408]` or
+    /// `rows * 17408 * 9 / 16` bytes of NVFP4 scratch with a live positive
+    /// F32 input divisor for the downstream projection. Post-attention
+    /// input requires separate residual and branch arrays of that shape and 5120
+    /// BF16 norm weights. A successful launch also updates residual in place.
+    /// For eligible calls both matrices and scales must use the target gate/up tile layout.
+    /// `reuse_input` requires equal positive input divisors, even if stored at
+    /// different addresses. Scratch must hold `gate.scratch_bytes(rows,5120)`.
+    /// Writable regions must be disjoint from all others; order and retain all
+    /// regions on `stream` until completion.
+    pub unsafe fn try_nvfp4_gate_up(
+        &self,
+        stream: &CudaStream,
+        input: GateUpInput,
+        gate: ProjectionWeights,
+        up: ProjectionWeights,
+        reuse_input: bool,
+        rows: u32,
+        scratch: u64,
+        out: impl Into<GateUpOutput>,
+    ) -> Result<bool, CudaError> {
+        let prefill = TMA_PREFILL_ROWS.contains(&rows);
+        if !prefill && !matches!(rows, 8 | 32 | 64) {
+            return Ok(false);
+        }
+        let (
+            ProjectionWeights::Nvfp4 {
+                packed: g,
+                block_scale: gs,
+                input_global_scale: ig,
+                weight_global_scale: gg,
+            },
+            ProjectionWeights::Nvfp4 {
+                packed: u,
+                block_scale: us,
+                weight_global_scale: ug,
+                ..
+            },
+        ) = (gate, up)
+        else {
+            return Ok(false);
+        };
+        if !reuse_input || !(scratch | g | gs | u | us).is_multiple_of(16) {
+            return Ok(false);
+        }
+        if rows == 8 && !(g | u).is_multiple_of(32) {
+            return Ok(false);
+        }
+        let out = out.into();
+        if matches!(out, GateUpOutput::Nvfp4 { .. }) && !prefill {
+            return Ok(false);
+        }
+        let k = 5120u32;
+        let scales = scratch + u64::from(rows * (k / 2));
+        match input {
+            GateUpInput::Normalized(x) => launch(
+                self.quant_nvfp4, (rows, (k / 16).div_ceil(128)), 128,
+                stream, args![x, scratch, scales, k, ig],
+            )?,
+            GateUpInput::PostAttention { residual, branch, weight, eps } => {
+                if !(residual | branch | weight).is_multiple_of(8) {
+                    return Ok(false);
+                }
+                launch(self.hidden_norm_nvfp4, (rows, 1), 512, stream,
+                       args![residual, branch, weight, eps, scratch, scales, ig])?;
+            }
+        }
+        if prefill {
+            let (func, dst, down_global) = match out {
+                GateUpOutput::Bf16(ptr) => (self.nvfp4_gate_up_prefill, ptr, None),
+                GateUpOutput::Nvfp4 { scratch, input_global } => (self.nvfp4_gate_up_quantized, scratch, Some(input_global)),
+            };
+            launch_nvfp4_tma(func, stream, rows, scratch, ig,
+                TmaMatrix { weights: g, scales: gs, divisor: gg },
+                Some(TmaMatrix { weights: u, scales: us, divisor: ug }), dst, down_global)?;
+            return Ok(true);
+        }
+        let GateUpOutput::Bf16(out) = out else { unreachable!() };
+        let warps = if rows == 8 { 1 } else { 4 };
+        launch(
+            self.nvfp4_gate_up,
+            (rows.div_ceil(16), 17408 / (8 * warps)),
+            32 * warps,
+            stream,
+            args![scratch, scales, g, u, gs, us, ig, gg, ug, rows, out],
+        )?;
+        Ok(true)
+    }
+
+    /// Quantize BF16 `[rows,k]` then project to `[rows,n]`. Asynchronous,
+    /// allocation-free, and identical entry point for prefill and decode.
+    ///
+    /// # Safety
+    /// All addresses must name disjoint, aligned, live device regions in the
+    /// current context of the documented shapes; `scratch` must have at least
+    /// `weights.scratch_bytes(rows,k)` bytes. Keep them live and order writes
+    /// until both launches complete. All arena offsets from Qwen35Binding are
+    /// suitably aligned (4-byte alignment suffices for scratch).
+    pub unsafe fn project(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        weights: ProjectionWeights,
+        rows: u32,
+        k: u32,
+        n: u32,
+        scratch: u64,
+        output: ProjectionOutput,
+    ) -> Result<(), CudaError> {
+        unsafe {
+            self.project_layout(
+                stream,
+                Some(x),
+                weights,
+                rows,
+                k,
+                n,
+                scratch,
+                output,
+                &self.row_major,
+            )
+        }
+    }
+
+    /// Like `project`, with the weight matrix reordered in groups of eight
+    /// output rows, then by 16-byte stripe, then row within the group.
+    /// # Safety
+    /// As for `project`, but only `weight`/`packed` uses this layout. All
+    /// scale buffers retain their original layout.
+    pub unsafe fn project_interleaved(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        weights: ProjectionWeights,
+        rows: u32,
+        k: u32,
+        n: u32,
+        scratch: u64,
+        output: ProjectionOutput,
+    ) -> Result<(), CudaError> {
+        if !n.is_multiple_of(8) {
+            return Err(CudaError { code:1, name:"INVALID_SHAPE".into(),
+                message:format!("interleaved projection requires complete eight-row tiles, got {n} output channels"),
+                op:"qwen35 projection" });
+        }
+        unsafe {
+            self.project_layout(
+                stream,
+                Some(x),
+                weights,
+                rows,
+                k,
+                n,
+                scratch,
+                output,
+                &self.interleaved,
+            )
+        }
+    }
+
+    /// Project using 128-output-row tiles. Within each 32-byte input stripe,
+    /// each row holds four pairs of words from its first and second 16-byte halves.
+    /// # Safety
+    /// As for `project`, with an 8-byte aligned weight matrix in this paired layout.
+    /// All scales retain their original layout.
+    pub unsafe fn project_paired(
+        &self,
+        stream: &CudaStream,
+        x: u64,
+        weights: ProjectionWeights,
+        rows: u32,
+        k: u32,
+        n: u32,
+        scratch: u64,
+        output: ProjectionOutput,
+    ) -> Result<(), CudaError> {
+        if !n.is_multiple_of(128) {
+            return Err(CudaError {
+                code: 1,
+                name: "INVALID_SHAPE".into(),
+                message: format!(
+                    "paired projection requires complete 128-row tiles, got {n} output channels"
+                ),
+                op: "qwen35 projection",
+            });
+        }
+        unsafe {
+            self.project_layout(
+                stream,
+                Some(x),
+                weights,
+                rows,
+                k,
+                n,
+                scratch,
+                output,
+                &self.paired,
+            )
+        }
+    }
+
+    /// Project using the loader's shape-selected `target_weight_tile` layout.
+    /// # Safety
+    /// As for `project_paired`, with 16-byte aligned model weights. If `x` is
+    /// None, scratch must still contain the quantized input of the same shape,
+    /// format and (for NVFP4) input global scale from the preceding projection.
+    pub unsafe fn project_target(
+        &self,
+        stream: &CudaStream,
+        x: Option<u64>,
+        weights: ProjectionWeights,
+        rows: u32,
+        k: u32,
+        n: u32,
+        scratch: u64,
+        output: ProjectionOutput,
+    ) -> Result<(), CudaError> {
+        unsafe {
+            self.project_target_layout(stream, x, weights, rows, k, n, scratch, output, &self.wide)
+        }
+    }
+
+    /// Project using the engine's tiled weights and NVFP4 MLP scale layout.
+    /// # Safety
+    /// As for `project_target`, except that for a `(512,128)` NVFP4 weight tile
+    /// the associated block scales must be 16-byte aligned, in `(512,16)` tiles
+    /// ordered by output tile, input stripe, then row within the tile.
+    pub unsafe fn project_target_tiled_scales(
+        &self,
+        stream: &CudaStream,
+        x: Option<u64>,
+        weights: ProjectionWeights,
+        rows: u32,
+        k: u32,
+        n: u32,
+        scratch: u64,
+        output: ProjectionOutput,
+    ) -> Result<(), CudaError> {
+        unsafe {
+            self.project_target_layout(
+                stream,
+                x,
+                weights,
+                rows,
+                k,
+                n,
+                scratch,
+                output,
+                &self.wide_tiled_scales,
+            )
+        }
+    }
+
+    unsafe fn project_target_layout(
+        &self,
+        stream: &CudaStream,
+        x: Option<u64>,
+        weights: ProjectionWeights,
+        rows: u32,
+        k: u32,
+        n: u32,
+        scratch: u64,
+        output: ProjectionOutput,
+        wide: &ProjectionFunctions,
+    ) -> Result<(), CudaError> {
+        let fp8 = matches!(weights, ProjectionWeights::Fp8 { .. });
+        let (_, stripe) = target_weight_tile(fp8, n as usize, if fp8 { k } else { k / 2 } as usize);
+        if !n.is_multiple_of(128) {
+            return Err(CudaError {
+                code: 1,
+                name: "INVALID_SHAPE".into(),
+                message: "target projection requires complete 128-row tiles".into(),
+                op: "qwen35 projection",
+            });
+        }
+        let funcs = if stripe == 32 { &self.paired } else { wide };
+        unsafe { self.project_layout(stream, x, weights, rows, k, n, scratch, output, funcs) }
+    }
+
+    unsafe fn project_layout(
+        &self,
+        stream: &CudaStream,
+        x: Option<u64>,
+        weights: ProjectionWeights,
+        rows: u32,
+        k: u32,
+        n: u32,
+        scratch: u64,
+        output: ProjectionOutput,
+        functions: &ProjectionFunctions,
+    ) -> Result<(), CudaError> {
+        let (out, wide) = match output {
+            ProjectionOutput::Bf16(p) => (p, 0i32),
+            ProjectionOutput::LogitsF32(p) => (p, 1i32),
+        };
+        let tile_k = match weights {
+            ProjectionWeights::Fp8 { .. } => 32,
+            ProjectionWeights::Nvfp4 { .. } => 64,
+        };
+        if rows == 0 || n == 0 || k == 0 || !k.is_multiple_of(tile_k) {
+            return Err(CudaError {
+                code: 1,
+                name: "INVALID_SHAPE".into(),
+                message: format!(
+                    "expected positive dimensions and k divisible by {tile_k}; got {rows}x{k} -> {n}"
+                ),
+                op: "qwen35 projection",
+            });
+        }
+        // Put tokens on grid.x: grid.y is limited to 65535 blocks, well
+        // above the largest channel tile count but below supported contexts.
+        let grid = (rows.div_ceil(16), n.div_ceil(32));
+        match weights {
+            ProjectionWeights::Fp8 {
+                weight,
+                channel_scale,
+            } => {
+                let scales = scratch + u64::from(rows) * u64::from(k);
+                if let Some(x) = x {
+                    let (kernel, threads) = if x.is_multiple_of(4) {
+                        (self.quant_fp8_vector, 256)
+                    } else {
+                        (self.quant_fp8, 128)
+                    };
+                    launch(
+                        kernel,
+                        (rows, 1),
+                        threads,
+                        stream,
+                        args![x, scratch, scales, k],
+                    )?;
+                }
+                if functions.fp8 == self.wide.fp8 && fp8_prefill_eligible(rows, k, scratch) {
+                    let map = fp8_activation_map(scratch, rows, k)?;
+                    return launch_shared(
+                        self.fp8_prefill,
+                        (rows.div_ceil(128), n / 128),
+                        256,
+                        stream,
+                        args![map, weight, scales, channel_scale, rows, k, n, out, wide],
+                        FP8_BARRIER_BYTES,
+                    );
+                }
+                let (kernel, grid, threads) = if functions.fp8 == self.wide.fp8
+                    && matches!(rows, 7 | 8)
+                    && k.is_multiple_of(512)
+                {
+                    let warps = if n <= 6144 { 1 } else { 4 };
+                    (self.fp8_decode, (n / (warps * 8), 1), 32 * warps)
+                } else if functions.fp8 == self.wide.fp8
+                    && matches!(rows, 31 | 32)
+                    && k.is_multiple_of(256)
+                    && n >= 5120
+                {
+                    // Narrow K/V projections need the parallelism of two row tiles.
+                    (self.fp8_block, (n / 32, 1), 128)
+                } else {
+                    (functions.fp8, grid, 128)
+                };
+                launch(
+                    kernel,
+                    grid,
+                    threads,
+                    stream,
+                    args![
+                        scratch,
+                        weight,
+                        scales,
+                        channel_scale,
+                        rows,
+                        k,
+                        n,
+                        out,
+                        wide
+                    ],
+                )
+            }
+            ProjectionWeights::Nvfp4 {
+                packed,
+                block_scale,
+                input_global_scale,
+                weight_global_scale,
+            } => {
+                let scales = scratch + u64::from(rows) * u64::from(k / 2);
+                if let Some(x) = x {
+                    launch(
+                        self.quant_nvfp4,
+                        (rows, (k / 16).div_ceil(128)),
+                        128,
+                        stream,
+                        args![x, scratch, scales, k, input_global_scale],
+                    )?;
+                }
+                // Only the tiled-scale layout can use the full-stripe MLP kernel.
+                // Wider outputs and 4-byte-only scratch retain the general path.
+                let general = (functions.nvfp4, grid, 128);
+                let (kernel, grid, threads) = if std::ptr::eq(functions, &self.wide_tiled_scales)
+                    && wide == 0
+                    && scales.is_multiple_of(16)
+                {
+                    match (rows, k, n) {
+                        (32, 5120, 17408) => (self.nvfp4_mlp, (1, n / 32), 128),
+                        (32, 17408, 5120) => (self.nvfp4_mlp, (1, n / 32), 128),
+                        (64, 5120, 17408) => (self.nvfp4_mlp, (2, n / 32), 128),
+                        (64, 17408, 5120) => (self.nvfp4_mlp, (4, n / 64), 256),
+                        (_, 17408, 5120)
+                            if TMA_PREFILL_ROWS.contains(&rows)
+                                && (packed | block_scale).is_multiple_of(16) =>
+                        {
+                            return launch_nvfp4_tma(
+                                self.nvfp4_down_prefill,
+                                stream,
+                                rows,
+                                scratch,
+                                input_global_scale,
+                                TmaMatrix {
+                                    weights: packed,
+                                    scales: block_scale,
+                                    divisor: weight_global_scale,
+                                },
+                                None,
+                                out,
+                                None,
+                            )
+                        }
+                        (8, 17408, 5120) => (self.nvfp4_mlp, (1, n / 32), 128),
+                        _ => general,
+                    }
+                } else {
+                    general
+                };
+                launch(
+                    kernel,
+                    grid,
+                    threads,
+                    stream,
+                    args![
+                        scratch,
+                        packed,
+                        scales,
+                        block_scale,
+                        rows,
+                        k,
+                        n,
+                        out,
+                        wide,
+                        input_global_scale,
+                        weight_global_scale
+                    ],
+                )
+            }
+        }
+    }
+
+    /// At most four online-softmax partials (256 numerators, max, sum) per head.
+    pub fn attention_scratch_bytes(rows: u32) -> usize {
+        rows as usize * 24 * 4 * 258 * size_of::<f32>()
+    }
+
+    /// BF16 convolved QKV, FP32 normalized Q/K, then FP32 decay/beta pairs.
+    pub fn delta_scratch_bytes(rows: u32) -> usize {
+        rows as usize * (10240 * 2 + (4096 + 2 * 48) * 4)
+    }
+
+    /// Advance both state planes by `rows`; emit BF16 `[rows,6144]` for the
+    /// FP8 `out_proj`. The same transition handles prefill and decode.
+    ///
+    /// # Safety
+    /// Device addresses must name disjoint, live regions of the documented
+    /// extents in the current CUDA context. `matrix` and `scratch` need
+    /// 16-byte alignment; BF16 buffers need 2. Supply `delta_scratch_bytes(rows)`
+    /// bytes of guarded scratch. Enforce all state, input and buffer dependencies
+    /// in stream order; keep the allocations live until the last use completes.
+    /// If a launch fails partway, invalidate the sequence until reset.
+    pub unsafe fn delta(
+        &self,
+        stream: &CudaStream,
+        inputs: DeltaInputs,
+        weights: DeltaWeights,
+        state: DeltaState,
+        rows: u32,
+        scratch: u64,
+        out: u64,
+    ) -> Result<(), CudaError> {
+        unsafe {
+            self.delta_checkpoint(
+                stream, inputs, weights, state, rows, scratch, out, [None; 3],
+            )
+        }
+    }
+
+    /// Like `delta`, optionally saving the state after each of the first three rows.
+    /// # Safety
+    /// Same requirements as `delta`. Every populated snapshot must provide
+    /// disjoint matrix and convolution history buffers of the same sizes.
+    pub unsafe fn delta_checkpoint(
+        &self,
+        stream: &CudaStream,
+        inputs: DeltaInputs,
+        weights: DeltaWeights,
+        state: DeltaState,
+        rows: u32,
+        scratch: u64,
+        output: impl Into<DeltaOutput>,
+        snapshots: [Option<DeltaState>; 3],
+    ) -> Result<(), CudaError> {
+        if rows == 0 || rows > i32::MAX as u32 {
+            return Err(CudaError {
+                code: 1,
+                name: "INVALID_SHAPE".into(),
+                message: format!("expected 1..=i32::MAX rows, got {rows}"),
+                op: "qwen35 delta",
+            });
+        }
+        let DeltaInputs { qkv, z, a, b } = inputs;
+        let output = output.into();
+        let out = match output {
+            DeltaOutput::Bf16(ptr) | DeltaOutput::Fp8InScratch { recurrent: ptr } => ptr,
+        };
+        let DeltaWeights {
+            conv,
+            a_log,
+            dt_bias,
+            norm,
+            eps,
+        } = weights;
+        let DeltaState { matrix, history } = state;
+        let [first, second, third] = snapshots.map(|s| {
+            s.unwrap_or(DeltaState {
+                matrix: 0,
+                history: 0,
+            })
+        });
+        let first_history = first.history;
+        let first_matrix = first.matrix;
+        let (second_history, third_history) = (second.history, third.history);
+        let (second_matrix, third_matrix) = (second.matrix, third.matrix);
+        let qk = scratch + u64::from(rows) * 10240 * 2;
+        let gates = qk + u64::from(rows) * 4096 * 4;
+        if (64..=65535 * 8).contains(&rows) && first_history == 0 && second_history == 0 && third_history == 0 {
+            launch(self.delta_conv_prefill, (10240 / 128, rows.div_ceil(8)), 128,
+                   stream, args![qkv, conv, history, rows, scratch])?;
+            crate::copy_device_async(history, qkv + u64::from(rows - 3) * 10240 * 2,
+                                     3 * 10240 * 2, stream)?;
+        } else {
+            launch(
+            self.delta_conv,
+            (10240 / 128, 1),
+            128,
+            stream,
+            args![
+                qkv,
+                conv,
+                history,
+                rows,
+                scratch,
+                first_history,
+                second_history,
+                third_history
+            ],
+            )?;
+        }
+        launch(
+            self.delta_prepare,
+            (rows, 16),
+            32,
+            stream,
+            args![scratch, a, b, a_log, dt_bias, qk, gates],
+        )?;
+        // Checkpoints refer to the first three rows of the whole call.
+        // Without them, the tail can resume from the matrix written by
+        // the complete eight-token stripes on this same stream.
+        let tiled = if rows >= 64 && first_matrix == 0 && second_matrix == 0 && third_matrix == 0 {
+            rows / 8 * 8
+        } else {
+            0
+        };
+        if tiled != 0 {
+            launch(
+                self.delta_recur_prefill,
+                (2, 48),
+                128,
+                stream,
+                args![scratch, qk, gates, matrix, tiled, out],
+            )?;
+        }
+        if tiled < rows {
+            let offset = u64::from(tiled);
+            let filtered = scratch + offset * 10240 * 2;
+            let qk = qk + offset * 4096 * 4;
+            let gates = gates + offset * 48 * 8;
+            let out = out + offset * 6144 * 2;
+            let remaining = rows - tiled;
+            launch(
+                self.delta_recur,
+                (if remaining >= 64 { 8 } else { 32 }, 48),
+                128,
+                stream,
+                args![
+                    filtered,
+                    qk,
+                    gates,
+                    matrix,
+                    remaining,
+                    out,
+                    first_matrix,
+                    second_matrix,
+                    third_matrix
+                ],
+            )?;
+        }
+        if matches!(output, DeltaOutput::Fp8InScratch { .. }) {
+            let scales = scratch + u64::from(rows) * 6144;
+            return launch(self.delta_norm_quant, (rows, 1), 512, stream,
+                          args![z, norm, eps, out, scratch, scales]);
+        }
+        launch(
+            self.delta_norm,
+            (rows, 48),
+            32,
+            stream,
+            args![z, norm, eps, out],
+        )
+    }
+
+    /// Cache rotary-normalized K and V without computing attention or querying the LM head.
+    /// # Safety
+    /// Same cache, norm, stream and KV buffer requirements as `full_attention`.
+    pub unsafe fn append_kv(
+        &self,
+        stream: &CudaStream,
+        key: u64,
+        value: u64,
+        norm: AttentionNorm,
+        cache: AttentionCache,
+        position: u32,
+        rows: u32,
+    ) -> Result<(), CudaError> {
+        if rows == 0 || position > cache.capacity || rows > cache.capacity - position {
+            return Err(CudaError {
+                code: 1,
+                name: "INVALID_SHAPE".into(),
+                message: "MTP cache range".into(),
+                op: "append_kv",
+            });
+        }
+        let AttentionNorm {
+            q_weight,
+            k_weight,
+            eps,
+            rope_theta,
+        } = norm;
+        let AttentionCache {
+            key: kc,
+            value: vc,
+            k_scale,
+            v_scale,
+            ..
+        } = cache;
+        let null = 0u64;
+        launch(
+            self.prepare_qkv,
+            (rows, 4),
+            128,
+            stream,
+            args![
+                null, key, value, q_weight, k_weight, k_scale, v_scale, position, eps, rope_theta,
+                kc, vc, null, null
+            ],
+        )
+    }
+
+    /// Append projected BF16 rows and emit gated BF16 `[rows,24,256]` for o_proj.
+    /// `q_gate` is contiguous `[rows,24,2,256]`; `key,value` are `[rows,4,256]`.
+    /// `position` is the number of committed cache rows. No position is advanced.
+    ///
+    /// # Safety
+    /// Device addresses must denote aligned, disjoint, live regions of these
+    /// shapes in the current context. Use 16-byte aligned allocations for row
+    /// data, 4-byte alignment for `scratch` (at least `attention_scratch_bytes(rows)`
+    /// bytes), and BF16-aligned norm weights/scales. Scales and normalization
+    /// parameters must be validated by the binding. Order all prior cache writes
+    /// on the stream; order cross-stream reuse with events and keep every region
+    /// live until completion. If a launch fails after the append, invalidate the sequence.
+    pub unsafe fn full_attention(
+        &self,
+        stream: &CudaStream,
+        q_gate: u64,
+        key: u64,
+        value: u64,
+        norm: AttentionNorm,
+        cache: AttentionCache,
+        position: u32,
+        rows: u32,
+        scratch: u64,
+        out: u64,
+    ) -> Result<(), CudaError> {
+        if rows == 0 || position > cache.capacity || rows > cache.capacity - position {
+            return Err(CudaError {
+                code: 1,
+                name: "INVALID_SHAPE".into(),
+                message: format!(
+                    "{rows} rows at {position}, cache capacity {}",
+                    cache.capacity
+                ),
+                op: "qwen35 full attention",
+            });
+        }
+        let AttentionNorm {
+            q_weight,
+            k_weight,
+            eps,
+            rope_theta,
+        } = norm;
+        let AttentionCache {
+            key: kc,
+            value: vc,
+            k_scale,
+            v_scale,
+            ..
+        } = cache;
+        let splits = if position + rows <= 256 { 1 } else { 4 };
+        let null = 0u64;
+        launch(
+            self.prepare_qkv,
+            (rows, 28),
+            128,
+            stream,
+            args![
+                q_gate, key, value, q_weight, k_weight, k_scale, v_scale, position, eps,
+                rope_theta, kc, vc, out, null
+            ],
+        )?;
+        let short = 256u32.saturating_sub(position).min(rows);
+        if short != 0 {
+            launch(
+                self.attend,
+                (short, 24 * splits),
+                256,
+                stream,
+                args![out, kc, vc, k_scale, v_scale, position, splits, scratch],
+            )?;
+            launch(
+                self.merge_gate,
+                (short, 24),
+                256,
+                stream,
+                args![scratch, splits, v_scale, q_gate, out],
+            )?;
+        }
+        let rows = rows - short;
+        if rows != 0 {
+            let position = position + short;
+            let out = out + u64::from(short) * 24 * 256 * 2;
+            let q_gate = q_gate + u64::from(short) * 24 * 512 * 2;
+            let visible = position + rows;
+            // Packed blocks stop at the stripe containing the last live key.
+            // Reuse the other three KV heads' partials for the padded planes.
+            let padded = u64::from(visible).next_multiple_of(32);
+            let plane = padded * 256 * 2;
+            let available = Self::attention_scratch_bytes(rows) as u64;
+            if rows >= 64 && 16 + 2 * plane <= 3 * (available / 4) {
+                let tiles =
+                    (u64::from(position) * 6 % 128 + u64::from(rows) * 6).div_ceil(128) as u32;
+                let pk = (scratch + available / 4).next_multiple_of(16);
+                let pv = pk + plane;
+                for kv in 0..4u32 {
+                    launch(
+                        self.flash_pack,
+                        ((padded / 16) as u32, 1),
+                        128,
+                        stream,
+                        args![kc, vc, visible, kv, pk, pv],
+                    )?;
+                    launch(
+                        self.flash_packed,
+                        (tiles, 4),
+                        256,
+                        stream,
+                        args![out, pk, pv, k_scale, position, rows, scratch, kv],
+                    )?;
+                    launch(
+                        self.flash_packed_merge,
+                        (rows, 6),
+                        256,
+                        stream,
+                        args![scratch, splits, v_scale, q_gate, out, kv],
+                    )?;
+                }
+                return Ok(());
+            }
+            let (kernel, tiles, threads) = if rows <= 8 {
+                let tiles = ((u64::from(position) * 6 % 16 + u64::from(rows) * 6).div_ceil(16)) as u32;
+                if position >= 64 * 1024 {
+                    (self.flash_verify_64k, tiles, 256)
+                } else if position >= 32 * 1024 {
+                    (self.flash_verify_long, tiles, 256)
+                } else {
+                    (self.flash_verify, tiles, 128)
+                }
+            } else {
+                let tiles =
+                    (u64::from(position) * 6 % 64 + u64::from(rows) * 6).div_ceil(64) as u32;
+                (self.flash, tiles, 128)
+            };
+            launch(
+                kernel, (tiles, 16), threads, stream,
+                args![out, kc, vc, k_scale, position, rows, scratch],
+            )?;
+            launch(
+                self.merge_gate, (rows, 24), 256, stream,
+                args![scratch, splits, v_scale, q_gate, out],
+            )?;
+        }
+        Ok(())
+    }
+}

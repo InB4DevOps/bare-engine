@@ -1120,6 +1120,7 @@ pub fn bench_qwen4(
         mean_k += mean_k_i;
         tokens += output_tokens;
         samples.push(crate::bench_cli::IterStat {
+            solospec: None,
             prompt_tokens: prompt.len(),
             cached_tokens: 0,
             output_tokens,
@@ -1820,12 +1821,14 @@ fn qwen4_stats(stats: Qwen4ServingStats) -> GenerateStats {
         ssd_restored: stats.ssd_restored,
         completion_tokens: stats.completion_tokens,
         finish_reason: stats.finish_reason.to_owned(),
+        stop_sequence: None,
         ttft_ms: stats.ttft_ms,
         decode_tok_s: stats.decode_tok_s,
         accept_rate_pct: stats.accept_rate_pct,
         mean_k: stats.mean_k,
         prefix_cache_hit: Some(stats.cached_tokens > 0),
         reasoning_tokens: stats.reasoning_tokens,
+        solospec: None,
     }
 }
 

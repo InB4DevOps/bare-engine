@@ -25,7 +25,8 @@ use crate::theme::{
     self, Ink, Role, Row, ThemeName, Tone, ACCENT, ACCENT_BOLD, ERROR, FG, MUTED, RULE, STRONG,
 };
 use crate::{
-    load_inkling_backend, parse_str_flag, qwen_cli, resolve_model_dir, warn_no_spec, EngineOptions,
+    load_inkling_backend, parse_str_flag, qwen35_cli, qwen_cli, resolve_decode_model, warn_no_spec,
+    EngineOptions,
 };
 
 pub(crate) const DEFAULT_URL: &str = "http://127.0.0.1:8080";
@@ -49,7 +50,9 @@ Chat options
     --theme <dark|light>  (this run only; /theme or `bare theme` saves it)
 
 Standalone engine options
-    --spec  --drafter <dflash2|dspark|path>  --draft-steps <auto|1..=7>
+    --spec  --drafter <dflash2|dspark|solospec[:dir]|path>  --draft-steps <auto|1..=7>
+    Qwen3.8: --drafter solospec uses greedy decoding; sampling uses the target.
+    --mtp <1..=3> (qwen3_5, mutually exclusive with --drafter)
     --fp8-dense  --shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling)  --no-shortlist
     --max-seq-len <N>  --exact-prefill  --max-mem-gb <N>
     --ssd-cache-dir <path>  --ssd-cache-gb <float>
@@ -59,6 +62,7 @@ Enter /help in chat for interactive commands. End a line with \\ to continue it.
 
 struct Settings {
     system: Option<String>,
+    qwen35: bool,
     effort: f32,
     temperature: f32,
     top_p: f32,
@@ -73,6 +77,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             system: None,
+            qwen35: false,
             effort: 0.0,
             temperature: 0.0,
             top_p: 1.0,
@@ -88,6 +93,8 @@ impl Default for Settings {
 struct Options {
     settings: Settings,
     engine: EngineOptions,
+    qwen35_flags: qwen35_cli::TargetOnlyFlags,
+    mtp: usize,
     model_path: Option<String>,
     url: Option<String>,
     api_key: Option<String>,
@@ -127,7 +134,14 @@ impl Options {
                     options.help = true;
                     return Ok(options);
                 }
-                _ if options.engine.parse_flag(args, &mut i)? => options.engine_flag = true,
+                "--mtp" | "-mtp" => {
+                    options.mtp = crate::parse_mtp_flag(args, &mut i)?;
+                    options.engine_flag = true;
+                }
+                _ if options.engine.parse_flag(args, &mut i)? => {
+                    options.qwen35_flags.observe(flag);
+                    options.engine_flag = true;
+                }
                 arg if !arg.starts_with('-') && options.model_path.is_none() => {
                     options.model_path = Some(arg.into())
                 }
@@ -173,7 +187,7 @@ fn max_tokens(text: &str) -> Result<usize, String> {
 }
 
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
-    let options = Options::parse(args)?;
+    let mut options = Options::parse(args)?;
     if options.help {
         println!("{HELP}");
         return Ok(());
@@ -199,10 +213,22 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             .as_deref()
             .expect("standalone has a model path");
         let engine = &options.engine;
+        let (dir, kind) = resolve_decode_model(
+            Path::new(model), &engine.drafter_choice, engine.use_spec, options.mtp,
+        )?;
         let ssd = engine.ssd_config()?;
-        let dir = resolve_model_dir(model, engine.use_spec)?;
-        let (backend, max_seq_len): (Box<dyn InferenceBackend>, _) = match ModelKind::detect(&dir)?
-        {
+        let (backend, max_seq_len): (Box<dyn InferenceBackend>, _) = match kind {
+            ModelKind::Qwen35 => {
+                options.qwen35_flags.check()?;
+                bare_model::tokenizer::Qwen35ChatTemplate::validate_effort(options.settings.effort)?;
+                options.settings.qwen35 = true;
+                let accelerator = crate::qwen_accelerator(
+                    &engine.drafter_choice, engine.use_spec, options.mtp,
+                )?;
+                qwen35_cli::load_chat(
+                    &dir, model.to_owned(), engine.max_seq_len, engine.mem_cfg.clone(), &accelerator,
+                )?
+            }
             ModelKind::Inkling => {
                 let (backend, _) = load_inkling_backend(dir, engine, Some(1), 1, ssd)?;
                 let max_seq_len = backend.engine.max_seq_len;
@@ -391,6 +417,8 @@ impl Transport {
             } => backend.generate_stream(
                 &GenerateParams {
                     requested_model: settings.model.clone(),
+                    prompt_ids: None,
+                    unsupported_options: Vec::new(),
                     prompt: history
                         .last()
                         .and_then(|m| m["content"].as_str())
@@ -918,7 +946,12 @@ fn command(
         "/effort" => match if arg.is_empty() {
             Ok(settings.effort)
         } else {
-            parse_reasoning_effort_str(arg)
+            parse_reasoning_effort_str(arg).and_then(|effort| {
+                if settings.qwen35 {
+                    bare_model::tokenizer::Qwen35ChatTemplate::validate_effort(effort)?;
+                }
+                Ok(effort)
+            })
         } {
             Ok(effort) => {
                 settings.effort = effort;
@@ -2076,7 +2109,11 @@ fn render_turn_stats(
                 },
                 MUTED,
             ),
-    )
+    )?;
+    if let Some(counts) = stats.solospec {
+        display.put(out, Row::new().gap(GUTTER).text(qwen35_cli::solospec_label(counts), MUTED))?;
+    }
+    Ok(())
 }
 
 struct TurnOutput {
@@ -2549,11 +2586,21 @@ impl HttpClient {
         settings: &Settings,
         event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
+        // Avoid widening 0.99f32 past the server's 0.99 upper bound.
+        let effort = match settings.effort {
+            0.0 => json!("none"),
+            0.1 => json!("minimal"),
+            0.2 => json!("low"),
+            0.7 => json!("medium"),
+            0.9 => json!("high"),
+            0.99 => json!("xhigh"),
+            other => json!(other),
+        };
         let request = json!({
             "model":self.model, "messages":history, "stream":true,
             "stream_options":{"include_usage":true},
             "temperature":settings.temperature, "top_p":settings.top_p,
-            "reasoning_effort":settings.effort, "max_tokens":settings.max_tokens,
+            "reasoning_effort":effort, "max_tokens":settings.max_tokens,
         });
         let body = self
             .connection
@@ -2752,6 +2799,9 @@ fn apply_sse_payload(
         stats.finish_reason = reason.to_owned();
     }
     let usage = &payload["usage"];
+    if let Some(counts) = usage.get("solospec") {
+        stats.solospec = serde_json::from_value(counts.clone()).ok();
+    }
     if let Some(count) = usage["prompt_tokens"].as_u64() {
         stats.prompt_tokens = count as usize;
     }
@@ -3015,7 +3065,7 @@ mod tests {
         let client =
             HttpClient::connect(&format!("{url}/v1/"), Some("fixture-secret".into()), None)
                 .unwrap();
-        let mut input = &b"/effort high\n/temp 0.5\n/temp NaN\n/max-tokens 23\nfirst line \\\n  second line\n/think\nfollow up\nfail this turn\nrecover\n/clear\n/stats\nfresh\n/system clear\nsystem gone\n/exit\nignored\n"[..];
+        let mut input = &b"/effort xhigh\n/temp 0.5\n/temp NaN\n/max-tokens 23\nfirst line \\\n  second line\n/think\nfollow up\nfail this turn\nrecover\n/clear\n/stats\nfresh\n/system clear\nsystem gone\n/exit\nignored\n"[..];
         let mut output = Vec::new();
         repl(
             Transport::Http(client),
@@ -3032,7 +3082,7 @@ mod tests {
         let turns: Vec<_> = requests.into_iter().collect();
         assert_eq!(turns.len(), 6);
         assert_eq!(turns[0].prompt, "first line \n  second line");
-        assert_eq!(turns[0].reasoning_effort, 0.9);
+        assert_eq!(turns[0].reasoning_effort, 0.99);
         assert_eq!(turns[0].max_tokens, 23);
         assert_eq!(turns[0].temperature, 0.5);
         assert_eq!(
@@ -3263,7 +3313,14 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
                     )
                     .unwrap();
-                    let body = b": comment\r\ndata: {\"choices\":\r\ndata: [{\"delta\":{\"content\":\"text\"}}]}\r\n\r\ndata: {\"usage\":{\"completion_tokens\":3,\"prompt_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":8},\"accept_rate_pct\":91.2}}\n\ndata: [DONE]\n\n";
+                    let body = concat!(
+                        ": comment\r\ndata: {\"choices\":\r\n",
+                        "data: [{\"delta\":{\"content\":\"text\"}}]}\r\n\r\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+                        "data: {\"choices\":[],\"usage\":{\"completion_tokens\":3,\"prompt_tokens\":9,",
+                        "\"prompt_tokens_details\":{\"cached_tokens\":8},\"accept_rate_pct\":91.2}}\n\n",
+                        "data: [DONE]\n\n",
+                    ).as_bytes();
                     for chunk in body.chunks(11) {
                         write!(stream, "{:x};ext=yes\r\n", chunk.len()).unwrap();
                         stream.write_all(chunk).unwrap();
@@ -3287,6 +3344,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(&events[..], [StreamEvent::Content(text)] if text == "text"));
+        assert_eq!(stats.finish_reason, "length");
         assert_eq!(
             (
                 stats.prompt_tokens,
@@ -3427,6 +3485,23 @@ mod tests {
         }
         turn.finish(&mut out, start).unwrap();
         (String::from_utf8(out).unwrap(), turn, stats)
+    }
+
+    #[test]
+    fn solospec_sse_distinguishes_sampling_from_short_greedy_turns() {
+        for (sampled, proposed, label) in [
+            (false, 217, "55/217 nodes · 7 trees"),
+            (false, 0, "no proposals"),
+            (true, 0, "target only"),
+        ] {
+            let (_, turn, stats) = render_sse_turn(&[json!({"choices":[],"usage":{
+                "completion_tokens":64, "solospec":{"sampled":sampled, "proposed":proposed,
+                "accepted":if proposed == 0 {0} else {55}, "trees":proposed / 31}
+            }})]);
+            let line = stats_line(&turn, &stats);
+            assert!(line.contains("SoloSpec") && line.contains(label), "{line}");
+            assert!(!line.contains("% accept"));
+        }
     }
 
     #[test]

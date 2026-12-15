@@ -83,6 +83,7 @@ impl DraftShortlist {
             ModelKind::Qwen4Moe => Self::for_qwen4(dir, cap),
             ModelKind::Inkling => Self::for_inkling(dir, cap),
             ModelKind::Qwen3Moe => Err("Qwen3-MoE draft shortlists are unsupported".into()),
+            ModelKind::Qwen35 => Err("Qwen3.5 draft shortlists are unsupported".into()),
         }
     }
 

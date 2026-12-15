@@ -9,6 +9,7 @@ pub mod lora;
 pub mod model_engine;
 pub mod prefix_cache;
 pub mod qwen3_moe;
+pub mod qwen35;
 pub mod qwen4_batch;
 pub mod qwen4_cache;
 pub mod qwen4_config;
