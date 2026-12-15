@@ -336,6 +336,48 @@ impl Qwen35Kernels {
         )
     }
 
+    fn solo_top_rows(
+        &self,
+        stream: &CudaStream,
+        rows: u32,
+        logits: u64,
+        work: u64,
+        top: u64,
+    ) -> Result<(), CudaError> {
+        // LiteTree uses the full LM head, including padded vocabulary rows.
+        // Only verification restricts argmax to decodable IDs.
+        let vocab = 248320u32;
+        let partial = work + u64::from(rows) * (TOP_WORDS * 4 * 1024) as u64;
+        const _: () = assert!(WORK_BYTES >= 32 * TOP_WORDS * 4 * (1024 + 32));
+        for (runs, input, output) in [(1024, 0u64, work), (32, work, partial), (1, partial, top)] {
+            launch(
+                self.solo.top,
+                (runs, rows),
+                32,
+                stream,
+                args![logits, vocab, input, output],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Collect proposal hints before argmax reuses `work`. The draft lattice
+    /// has already been consumed and is large enough for all verifier rows.
+    ///
+    /// # Safety
+    /// Stream-ordered, disjoint FP32 logits [32,248320], WORK_BYTES scratch
+    /// and LATTICE_BYTES output. Writes 32 rows of TOP_WORDS words.
+    pub unsafe fn solo_verify_top(
+        &self,
+        stream: &CudaStream,
+        logits: u64,
+        work: u64,
+        lattice: u64,
+    ) -> Result<(), CudaError> {
+        const _: () = assert!(LATTICE_BYTES >= 32 * TOP_WORDS * 4);
+        self.solo_top_rows(stream, 32, logits, work, lattice)
+    }
+
     /// # Safety
     /// All pointers are stream-ordered. `projections` are Wu, Wv, w and Wh
     /// (BF16); `head` is the SoloHead FP32 pointer array. Input rows are
@@ -355,21 +397,7 @@ impl Qwen35Kernels {
         top: u64,
         scores: u64,
     ) -> Result<(), CudaError> {
-        // LiteTree uses the full LM head, including padded vocabulary rows.
-        // Only verification restricts argmax to decodable IDs.
-        let vocab = 248320u32;
-        let null = 0u64;
-        let partial = work + (TOP_BYTES * 1024) as u64;
-        const _: () = assert!(WORK_BYTES >= TOP_BYTES * (1024 + 32));
-        for (runs, input, output) in [(1024, null, work), (32, work, partial), (1, partial, top)] {
-            launch(
-                self.solo.top,
-                (runs, 31),
-                32,
-                stream,
-                args![logits, vocab, input, output],
-            )?;
-        }
+        self.solo_top_rows(stream, 31, logits, work, top)?;
         let [wu, wv, w, wh] = projections;
         let raw = work + 652 * 5120 * 2;
         let norm = raw + 652 * 512 * 2;
