@@ -316,13 +316,15 @@ extern "C" __global__ void qwen4_hc_down_silu_decode_bf16(
     }
 }
 
-// Prefill register-blocked fast path (N = 256, K = 8192, any M > 8):
+// v1 prefill path (N = 256, K = 8192, any M > 8): used for sub-slices under 320 rows, where the
+// chain-tiled `qwen4_hc_down_silu_prefill_bf16` underfills the GPU, and as its byte-equality
+// oracle and timing baseline.
 // Barrier-free warp-dot tiling: each warp in a 4-warp CTA (block 128) computes
 // 4 output columns x 8 rows (`acc[4][8]` = 32 accumulators, zero shared memory,
 // zero `__syncthreads()` stalls, zero spills), raising FMA-to-load density 3x and
 // cutting per-warp activation loads 4x while keeping exact per-lane k0 FMA order.
 // grid (256 / 16, ceil(M / 8)), block 128.
-extern "C" __global__ void qwen4_hc_down_silu_prefill_bf16(
+extern "C" __global__ void qwen4_hc_down_silu_prefill_v1_bf16(
     const bf16* __restrict__ normed, const bf16* __restrict__ down,
     bf16* __restrict__ t, int M, float inv_hc) {
     constexpr int N = 256, K = 8192;
@@ -392,6 +394,153 @@ extern "C" __global__ void qwen4_hc_down_silu_prefill_bf16(
         if (lane < nr) {
             float d = rbf(rbf(my_acc) * inv_hc);
             t[(long long)(r0 + lane) * N + n0 + c] = f2bf(silu_f(d));
+        }
+    }
+}
+
+// Prefill path (N = 256, K = 8192, any M >= 1), bit-identical to the warp-dot kernels above.
+// Those give output (r, n) as warp_sum over 32 lane partials, where partial l is the fmaf chain
+// over k = l * 8 + 256 j + i (j = 0..31, i = 0..7, ascending) from 0.0f. warp_sum's xor
+// butterfly (16, 8, 4, 2, 1) is a fixed balanced tree whose leaves, read in bit-reversed lane
+// order, are adjacent pairs; float addition is commutative, so the same tree evaluated in any
+// thread gives the same bits. This kernel therefore computes each lane partial ("chain") in
+// its own thread and register-blocks over outputs instead of over lanes:
+//   * warp b of a 4-warp CTA owns chains l = b + 4 m (m = 0..7), the subtree warp_sum forms
+//     with its xor 16, 8, 4 steps; it walks m in bit-reversed order 0, 4, 2, 6, 1, 5, 3, 7
+//     and folds the chain results as ((L0 + L1) + (L2 + L3)) + ((L4 + L5) + (L6 + L7));
+//   * the xor 2, 1 steps are ((S0 + S2) + (S1 + S3)) across the four warps, through smem;
+//   * each lane holds 8 rows x 4 columns of one chain and reads fp32 operands broadcast from
+//     shared memory (one 16-byte k segment per row and chain per stage, converted once per
+//     CTA, XOR-swizzled so the transposing stores are bank-conflict free).
+// CTA tile 32 rows x 32 columns; stages of 8 k for 4 chains, register prefetch 2 stages ahead.
+// grid (256 / 32, ceil(M / 32)), block 128.
+__device__ __forceinline__ int hc_bitrev3(int p) { return ((p & 1) << 2) | (p & 2) | ((p >> 2) & 1); }
+
+extern "C" __global__ void __launch_bounds__(128, 3) qwen4_hc_down_silu_prefill_bf16(
+    const bf16* __restrict__ normed, const bf16* __restrict__ down,
+    bf16* __restrict__ t, int M, float inv_hc) {
+    constexpr int N = 256, K = 8192, BM = 32, BN = 32, TS = 8;
+    constexpr int SPC = 32, STAGES = 8 * SPC;  // stages per chain, total stages
+    __shared__ __align__(16) float xs[2][4][TS * 32];  // [buf][chain b][t][row ^ 8b]
+    __shared__ __align__(16) float ws[2][4][TS * 32];  // [buf][chain b][t][col ^ 8b]
+    __shared__ __align__(16) float hold[4][BM * BN];   // per-warp left subtree, then S_b
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int rg = lane >> 3, cg = lane & 7;
+    const int n0 = blockIdx.x * BN, r0 = blockIdx.y * BM;
+    if (r0 >= M) return;
+
+    // Loader role: thread -> (chain b, row / column) of every stage.
+    const int lb = tid & 3, lr = tid >> 2;
+    const bool row_ok = r0 + lr < M;
+    const bf16* xsrc = normed + (long long)(row_ok ? r0 + lr : r0) * K + 8 * lb;
+    const bf16* wsrc = down + (long long)(n0 + lr) * K + 8 * lb;
+    const int sw = lr ^ (8 * lb);
+    auto gload = [&](int g, uint4& px, uint4& pw) {
+        const int k = 256 * (g % SPC) + 32 * hc_bitrev3(g / SPC);
+        px = row_ok ? *reinterpret_cast<const uint4*>(xsrc + k) : make_uint4(0, 0, 0, 0);
+        pw = *reinterpret_cast<const uint4*>(wsrc + k);
+    };
+    auto sstore = [&](int buf, const uint4& px, const uint4& pw) {
+        const uint32_t wx[4] = {px.x, px.y, px.z, px.w};
+        const uint32_t ww[4] = {pw.x, pw.y, pw.z, pw.w};
+        float* xd = &xs[buf][lb][sw];
+        float* wd = &ws[buf][lb][sw];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            xd[(2 * i) * 32] = __uint_as_float(wx[i] << 16);
+            xd[(2 * i + 1) * 32] = __uint_as_float(wx[i] & 0xFFFF0000u);
+            wd[(2 * i) * 32] = __uint_as_float(ww[i] << 16);
+            wd[(2 * i + 1) * 32] = __uint_as_float(ww[i] & 0xFFFF0000u);
+        }
+    };
+
+    float acc[8][4];
+    const int xo = (rg ^ warp) * 8, wo = (cg * 4) ^ (8 * warp);
+    auto compute = [&](int buf) {
+        const float* xb = &xs[buf][warp][xo];
+        const float* wb = &ws[buf][warp][wo];
+#pragma unroll
+        for (int tt = 0; tt < TS; ++tt) {
+            const float4 x0 = *reinterpret_cast<const float4*>(xb + tt * 32);
+            const float4 x1 = *reinterpret_cast<const float4*>(xb + tt * 32 + 4);
+            const float4 w4 = *reinterpret_cast<const float4*>(wb + tt * 32);
+            const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+            const float wv[4] = {w4.x, w4.y, w4.z, w4.w};
+#pragma unroll
+            for (int r = 0; r < 8; ++r)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[r][c] = fmaf(wv[c], xv[r], acc[r][c]);
+        }
+    };
+
+    uint4 qx[2], qw[2];
+    gload(0, qx[0], qw[0]);
+    gload(1, qx[1], qw[1]);
+    sstore(0, qx[0], qw[0]);
+    __syncthreads();
+
+    float B[8][4];
+    // Leaf pairs q = 0..3: (L0, L1), (L2, L3), (L4, L5), (L6, L7).
+#pragma unroll 1
+    for (int q = 0; q < 4; ++q) {
+        float P[8][4];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int p = 2 * q + h;
+#pragma unroll
+            for (int r = 0; r < 8; ++r)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[r][c] = 0.0f;
+#pragma unroll 1
+            for (int js = 0; js < SPC; js += 2) {
+#pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    // Stage g sits in smem buffer u; register set u is free, set u ^ 1 holds g + 1.
+                    const int g = p * SPC + js + u;
+                    gload(min(g + 2, STAGES - 1), qx[u], qw[u]);
+                    compute(u);
+                    sstore(u ^ 1, qx[u ^ 1], qw[u ^ 1]);
+                    __syncthreads();
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 8; ++r)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) P[r][c] = h == 0 ? acc[r][c] : P[r][c] + acc[r][c];
+        }
+        if (q == 1) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) hold[warp][(rg * 8 + r) * BN + cg * 4 + c] = B[r][c] + P[r][c];
+        } else if (q == 3) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) B[r][c] = B[r][c] + P[r][c];
+        } else {
+#pragma unroll
+            for (int r = 0; r < 8; ++r)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) B[r][c] = P[r][c];
+        }
+    }
+    // S_b = left + right subtree of warp b's eight chains.
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            float* hp = &hold[warp][(rg * 8 + r) * BN + cg * 4 + c];
+            *hp = *hp + B[r][c];
+        }
+    __syncthreads();
+    for (int o = tid; o < BM * BN; o += 128) {
+        const int r = o / BN, c = o % BN;
+        if (r0 + r < M) {
+            const float v = (hold[0][o] + hold[2][o]) + (hold[1][o] + hold[3][o]);
+            const float d = rbf(rbf(v) * inv_hc);
+            t[(long long)(r0 + r) * N + n0 + c] = f2bf(silu_f(d));
         }
     }
 }

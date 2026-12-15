@@ -306,6 +306,17 @@ const HC_DOWN_DEC_WARPS: usize = 2;
 const HC_UP_DEC_COLS: usize = 2;
 const HC_UP_DEC_WARPS: usize = 8;
 
+/// Which `M > 8` prefill `hc_down` kernel [`Qwen4Kernels::hc_mix`] launches per sub-slice.
+#[derive(Clone, Copy)]
+enum HcDown {
+    /// Chain-tiled kernel from 320 rows, v1 below.
+    Auto,
+    /// `qwen4_hc_down_silu_prefill_v1_bf16` (previous tiling).
+    V1,
+    /// `qwen4_hc_down_silu_prefill_bf16` (chain-tiled) at every row count.
+    Tiled,
+}
+
 fn cdiv(a: usize, b: usize) -> u32 {
     a.div_ceil(b) as u32
 }
@@ -321,6 +332,7 @@ pub struct Qwen4Kernels {
     hc_down: *mut c_void,
     hc_down_decode: *mut c_void,
     hc_down_prefill: *mut c_void,
+    hc_down_prefill_v1: *mut c_void,
     hc_up_mix: *mut c_void,
     hc_up_mix_decode: *mut c_void,
     hc_down_decode_v0: *mut c_void,
@@ -391,6 +403,7 @@ impl Qwen4Kernels {
             hc_down: get("qwen4_hc_down_silu_bf16")?,
             hc_down_decode: get("qwen4_hc_down_silu_decode_bf16")?,
             hc_down_prefill: get("qwen4_hc_down_silu_prefill_bf16")?,
+            hc_down_prefill_v1: get("qwen4_hc_down_silu_prefill_v1_bf16")?,
             hc_up_mix: get("qwen4_hc_up_mix_bf16")?,
             hc_up_mix_decode: get("qwen4_hc_up_mix_decode_bf16")?,
             hc_down_decode_v0: get("qwen4_hc_down_silu_decode_v0_bf16")?,
@@ -661,6 +674,54 @@ impl Qwen4Kernels {
         mixed: u64,
         m: usize,
     ) -> Result<(), CudaError> {
+        self.hc_mix_impl(stream, normed, down, up, scratch, mixed, m, HcDown::Auto)
+    }
+
+    /// [`Self::hc_mix`] with the v1 `M > 8` `hc_down` tiling (`qwen4_hc_down_silu_prefill_v1_bf16`)
+    /// at every row count (the dispatcher uses it below 320 rows), kept as the byte-equality
+    /// oracle and timing baseline for the chain-tiled kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_prefill_v1(
+        &self,
+        stream: &CudaStream,
+        normed: u64,
+        down: u64,
+        up: u64,
+        scratch: u64,
+        mixed: u64,
+        m: usize,
+    ) -> Result<(), CudaError> {
+        self.hc_mix_impl(stream, normed, down, up, scratch, mixed, m, HcDown::V1)
+    }
+
+    /// [`Self::hc_mix`] with the chain-tiled `M > 8` `hc_down` kernel forced at every row
+    /// count (the dispatcher uses it from 320 rows), for byte-equality tests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_prefill_tiled(
+        &self,
+        stream: &CudaStream,
+        normed: u64,
+        down: u64,
+        up: u64,
+        scratch: u64,
+        mixed: u64,
+        m: usize,
+    ) -> Result<(), CudaError> {
+        self.hc_mix_impl(stream, normed, down, up, scratch, mixed, m, HcDown::Tiled)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix_impl(
+        &self,
+        stream: &CudaStream,
+        normed: u64,
+        down: u64,
+        up: u64,
+        scratch: u64,
+        mixed: u64,
+        m: usize,
+        down_path: HcDown,
+    ) -> Result<(), CudaError> {
         if m == 0 {
             return Ok(());
         }
@@ -681,9 +742,28 @@ impl Qwen4Kernels {
                 self.hc_down_decode(stream, normed_sub, down, scratch_sub, sub_m)?;
                 self.hc_up_mix_decode(stream, scratch_sub, up, normed_sub, mixed_sub, sub_m)?;
             } else {
+                // The 32 x 32 chain-tiled kernel launches only 8 CTAs per 32 rows, so below
+                // ~320 rows it underfills GB10's 48 SMs; the v1 tiling is faster there.
+                const HC_DOWN_TILED_MIN_ROWS: usize = 320;
+                let v1 = match down_path {
+                    HcDown::Auto => sub_m < HC_DOWN_TILED_MIN_ROWS,
+                    HcDown::V1 => true,
+                    HcDown::Tiled => false,
+                };
+                let (down_fn, grid) = if v1 {
+                    (
+                        self.hc_down_prefill_v1,
+                        (cdiv(HC_LOWRANK, 16), cdiv(sub_m, 8), 1),
+                    )
+                } else {
+                    (
+                        self.hc_down_prefill,
+                        (cdiv(HC_LOWRANK, 32), cdiv(sub_m, 32), 1),
+                    )
+                };
                 self.launch(
-                    self.hc_down_prefill,
-                    (cdiv(HC_LOWRANK, 16), cdiv(sub_m, 8), 1),
+                    down_fn,
+                    grid,
                     128,
                     0,
                     stream,
