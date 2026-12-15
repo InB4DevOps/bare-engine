@@ -1881,6 +1881,7 @@ fn qwen4_8192_chunk_prefill_is_bitexact() {
         }
         eprintln!("{mode:?} fp8={fp8}: 8192-row chunk == 2x4096-row chunks (0 ULP)");
     }
+}
 
 #[test]
 fn qwen4_fast_prefill_is_opt_in_and_repeatable() {
@@ -1913,6 +1914,7 @@ fn qwen4_fast_prefill_is_opt_in_and_repeatable() {
     model.reset_caches().unwrap();
     model.set_exec_mode(ExecMode::Exact).unwrap();
     assert!(default == run(&mut model));
+}
 
 #[test]
 fn qwen4_fixed_suffix_chi_square() {
@@ -2132,7 +2134,9 @@ fn qwen4_sampled_lookup_accepts_and_rejects() {
         assert_eq!(out.steps == 1, !reject);
         assert_eq!(out.generation.token_ids, plain);
     }
+}
 
+#[test]
 #[ignore = "extended synthetic GB10 test through the final 1M position"]
 fn qwen4_full_long_context_boundaries() {
     let _serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
