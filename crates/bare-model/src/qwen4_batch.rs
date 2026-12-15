@@ -32,6 +32,7 @@ pub const DEFAULT_QWEN4_CONTEXT: usize = 262_144;
 pub const MAX_QWEN4_CONTEXT: usize = 1_048_576;
 const KV_ROW_BYTES: usize = 2 * 256 * 2;
 const VERIFY_ROWS: usize = 8;
+const _: () = assert!(VERIFY_ROWS - 1 <= crate::qwen4_spec::DRAFT_POSITIONS);
 
 fn cuda_error(error: bare_cuda::CudaError) -> String {
     error.to_string()
@@ -846,6 +847,10 @@ pub struct Qwen4ServingStats {
     pub decode_tok_s: Option<f64>,
     pub accept_rate_pct: Option<f64>,
     pub mean_k: Option<f64>,
+    /// Per-position acceptance over every verified proposal, lookup included.
+    pub positions: crate::qwen4_spec::PositionAcceptance,
+    /// Per-position acceptance over the rows the neural drafter proposed.
+    pub drafter_positions: crate::qwen4_spec::PositionAcceptance,
     /// Exact generated tokens inside the `<think>` block (control tags included).
     pub reasoning_tokens: Option<usize>,
 }
@@ -1635,6 +1640,7 @@ fn run_active_lane(
         }
         lane.commit(produced.len())?;
         drop(permit);
+        stats.positions.record(draft.tokens.len(), matched, tested);
         if let Some(lookup) = &mut lookup {
             lookup.push_tokens(&produced);
             if from_lookup {
@@ -1642,6 +1648,9 @@ fn run_active_lane(
             }
         }
         if !from_lookup {
+            stats
+                .drafter_positions
+                .record(draft.tokens.len(), matched, tested);
             proposed += draft.tokens.len();
             spec_steps += 1;
             examined += tested;
@@ -2234,6 +2243,139 @@ mod tests {
             *self.previous.lock().unwrap() = prompt.to_vec();
             Ok(false)
         }
+    }
+
+    /// Greedy target whose argmax after consuming `p` tokens is `1000 + p`,
+    /// with a drafter that is right on its first two positions and wrong after.
+    struct SpecScriptLane {
+        pos: usize,
+        rows: usize,
+        logits: Vec<f32>,
+    }
+
+    impl SpecScriptLane {
+        const VOCAB: usize = 4096;
+        fn next(pos: usize) -> u32 {
+            1000 + pos as u32
+        }
+        fn fill(&mut self, rows: usize) {
+            self.rows = rows;
+            self.logits.clear();
+            self.logits.resize(rows * Self::VOCAB, f32::NEG_INFINITY);
+            for row in 0..rows {
+                self.logits[row * Self::VOCAB + Self::next(self.pos + row + 1) as usize] = 1.;
+            }
+        }
+    }
+
+    impl BareModelEngine for SpecScriptLane {
+        fn model_type(&self) -> &'static str {
+            "qwen4_moe"
+        }
+        fn eos_token_id(&self) -> u32 {
+            EOS_TOKEN_IDS[0]
+        }
+        fn vocab_size(&self) -> usize {
+            Self::VOCAB
+        }
+        fn max_seq_len(&self) -> usize {
+            8192
+        }
+        fn pos(&self) -> usize {
+            self.pos
+        }
+        fn reset_caches(&mut self) -> Result<(), String> {
+            self.pos = 0;
+            Ok(())
+        }
+        fn prefix_reuse_len(&self, _: &[u32]) -> usize {
+            0
+        }
+        fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
+            self.pos += tokens.len() - 1;
+            self.fill(1);
+            self.pos += 1;
+            Ok(Self::next(self.pos))
+        }
+        fn decode_step(&mut self, token: u32) -> Result<u32, String> {
+            self.prefill(&[token])
+        }
+        fn logits(&self) -> &[f32] {
+            &self.logits[..self.rows * Self::VOCAB]
+        }
+    }
+
+    impl Qwen4ServingLane for SpecScriptLane {
+        fn eos_ids(&self) -> &[u32] {
+            &EOS_TOKEN_IDS
+        }
+        fn draft_limit(&self) -> usize {
+            VERIFY_ROWS - 1
+        }
+        fn draft(
+            &mut self,
+            _anchor: u32,
+            count: usize,
+            _sampling: &SamplingParams,
+            _rng: &mut Rng,
+        ) -> Result<ServingDraft, String> {
+            let tokens = (0..count)
+                .map(|i| if i < 2 { Self::next(self.pos + 1 + i) } else { 7 })
+                .collect();
+            Ok(ServingDraft { tokens, probabilities: Vec::new() })
+        }
+        fn verify(&mut self, tokens: &[u32]) -> Result<(), String> {
+            self.fill(tokens.len());
+            Ok(())
+        }
+        fn commit(&mut self, count: usize) -> Result<(), String> {
+            self.pos += count;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn qwen4_batch_records_per_position_acceptance() {
+        let dir = Scratch::new();
+        tokenizer_fixture(&dir.0);
+        let mut backend = Qwen4ServingBackend::from_factory(&dir.0, 1, None, |_| {
+            Ok(Box::new(SpecScriptLane { pos: 0, rows: 0, logits: Vec::new() }))
+        })
+        .unwrap();
+        let mut results = backend
+            .serve_batch(vec![Qwen4ServeJob {
+                request: Qwen4ServeRequest {
+                    id: "positions",
+                    messages_json: r#"[{"role":"user","content":"Count."}]"#,
+                    tools_json: None,
+                    tool_choice: None,
+                    effort: "off",
+                    schema: None,
+                    max_new_tokens: 10,
+                    sampling: SamplingParams::default(),
+                    draft_steps: 4,
+                    suffix_lookup: false,
+                    requested_adapter: None,
+                },
+                on_event: &mut |_| true,
+            }])
+            .unwrap();
+        let stats = results.pop().unwrap().unwrap();
+        // 1 prefill token, then 4-token drafts accepted to depth 2 (3 tokens a
+        // step) twice, then a 2-token draft capped by the remaining budget.
+        assert_eq!(stats.completion_tokens, 10);
+        assert_eq!(stats.finish_reason, "length");
+        let first = stats.token_ids[0];
+        let expected: Vec<u32> = (0..10).map(|i| first + i).collect();
+        assert_eq!(stats.token_ids, expected);
+        assert_eq!(stats.positions.proposed_by_pos, [3, 3, 2, 2, 0, 0, 0]);
+        assert_eq!(stats.positions.accepted_by_pos, [3, 3, 0, 0, 0, 0, 0]);
+        assert_eq!(stats.drafter_positions, stats.positions);
+        // 6 accepted of 8 examined, the existing aggregate.
+        assert_eq!(stats.positions.accepted(), 6);
+        assert_eq!(stats.accept_rate_pct, Some(75.0));
+        assert_eq!(stats.positions.rate(1), Some(1.0));
+        assert_eq!(stats.positions.rate(2), Some(0.0));
     }
 
     #[test]
