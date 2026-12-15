@@ -155,6 +155,21 @@ The unadapted target verifies either proposal in one batch, following matching
 greedy predictions and committing only the consumed path. `bench` counts
 all 31 non-root nodes per tree as proposals, including sibling alternatives.
 
+On long prompts the verifier groups queries by their attention split
+boundaries. When a tree crosses a multiple of 256, each node uses the
+boundaries for its own depth, even when siblings and deeper descendants
+are interleaved. The verifier still reads the complete prefix and only
+the node's ancestors and itself in the tree. This saves repeated prefix
+scans without changing the order of the reductions.
+
+Only the adapter skips middle KV rows. After position 32,768 it reads
+the first 1,024 keys and the most recent 16,384 keys in complete stripes,
+plus the partial stripe and all current draft rows. At position 196,608
+the recent window grows to 32,768. RoPE uses the original positions. Both
+paths use the same full KV allocation (8 GiB at 262,144 tokens) without
+copying a second cache. The automatic policy changes proposals, so speed
+depends on how often the adapter needs distant context.
+
 Set `--max-seq-len` to the prompt length plus the generation budget.
 SoloSpec budgets four bytes per token for lookup history and up to 31
 extra temporary KV rows (992 KiB) so verification can run near that limit.
@@ -172,6 +187,227 @@ flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-model --lib \
     fp8_prefill_partial_tiles_match_row_major
 flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-cuda --test kbench \
     qwen35_delta_tail_matches_decode -- --ignored --exact
+```
+
+### Long coding turns on GB10
+
+The `qwen35_agentic` example generates fixed tool conversations from Rust
+sources at `d02e2d3` (the Git object must be available locally). Each ends
+with a new implementation, a function edit, a compiler diagnosis and shell
+call, or a held-out documentation edit in a different file. The shell
+calls are text only. The benchmark measures generation, not whether the
+generated code compiles. In particular, a 256-token reply can stop partway
+through copying the function, before reaching the requested change.
+
+Use the checkpoint exports above. Save the example binary from `064cd9d`
+(the `d02e2d3` engine with the benchmark and counters) as `$BASE` and
+build the candidate in the current checkout. For a quick comparison use
+three checkpoint replays per build:
+
+```bash
+set -eo pipefail
+cargo build --locked --release -p bare-model --example qwen35_agentic
+TRIAL="${CARGO_TARGET_DIR:-target}/release/examples/qwen35_agentic"
+for n in controls 32768 65536 131072 196608 261856; do
+    flock /tmp/bare-gpu.lock "$BASE" target "$n" 0 > "target-$n.jsonl"
+    flock /tmp/bare-gpu.lock "$BASE" solospec "$n" 3 > "base-$n.jsonl"
+    flock /tmp/bare-gpu.lock "$TRIAL" solospec "$n" 3 > "trial-$n.jsonl"
+    python3 scripts/compare_qwen35_agentic.py \
+        "target-$n.jsonl" "base-$n.jsonl" "trial-$n.jsonl"
+done
+```
+
+For alternating pairs with separate binaries, replace the two `solospec`
+commands inside the loop with the following. This repeats the long prefill
+for each process. Keep the first warmup and number the measured rows by pair.
+
+```bash
+pair_member() {
+    flock /tmp/bare-gpu.lock "$1" solospec "$n" 1 |
+        python3 -c '
+import json, sys
+pair = int(sys.argv[1])
+for row in map(json.loads, sys.stdin):
+    if not row["warmup"]:
+        row["run"] = pair
+    elif pair != 1:
+        continue
+    print(json.dumps(row))' "$3" >> "$2-$n.jsonl"
+}
+: > "base-$n.jsonl"
+: > "trial-$n.jsonl"
+pair_member "$BASE" base 1
+pair_member "$TRIAL" trial 1
+pair_member "$TRIAL" trial 2
+pair_member "$BASE" base 2
+pair_member "$BASE" base 3
+pair_member "$TRIAL" trial 3
+```
+
+Each row contains SHA-256 of little-endian prompt IDs, output IDs, stop
+reason, timings and proposal counts. The comparator requires all four turns
+at each coding length and both controls when comparing controls. It checks
+every output against the target, excludes run zero, and pools timed tokens (all but the
+first of each turn) over summed decode seconds before taking the median.
+Controls are the short Rust prompt (64-token budget) and the old synthetic
+32K repeat. All other budgets are 256, including EOS. At 261,856 prompt
+tokens this leaves 32 spare rows within 262,144. The example uses a 64 GiB
+guard and two checkpoints: one for a shared 2,048-aligned history and one
+for the exact prompt. Loading, prefill and checkpoint restore are untimed.
+
+The fixture test pins the full prompt manifest. SHA-256 of the concatenated
+lowercase hashes in table order, without separators, is
+`2b7d56ef9c0e5ef9d194f3e06f328b7dea38488da6f17e2125624aec6a3f0fc8`.
+Prompt SHA-256 prefixes:
+
+| Input IDs | New | Edit | Tool | Held-out |
+|---:|---|---|---|---|
+| 32,768 | `b3b6e2f0257e` | `a34881b1483a` | `14437309f9c2` | `fb5f293bb1e9` |
+| 65,536 | `a88c25fd3806` | `01f8a51a8819` | `defa239a5af5` | `4c55b54576a2` |
+| 131,072 | `a07794dbdb49` | `a091ebd768f5` | `7f8130ac5671` | `2ce8f8e1e3e9` |
+| 196,608 | `71885f6dff0e` | `4bec37aae1d1` | `abadabc33a14` | `dd4dd19dfa16` |
+| 261,856 | `379f7c22b105` | `31a293835fd7` | `6af41e17d892` | `94262e9be5ee` |
+
+The Rust and repeat controls start with `2b4899915851` and `f9b4add45b4a`.
+
+#### Measurement protocol
+
+GB10, driver 580.178.04, CUDA 13.0.88, Rust 1.100.1, release builds.
+To amortize prefill, the measurements used a single experimental executable
+with selectable variants. For each prompt it ran greedy target decoding
+with speculation disabled, warmed each variant, then alternated forward,
+reverse and forward order over the same prompt checkpoint. Each restore
+checked prefix length, logits and cleared counters. The kernel machine code
+(`.text` sections in `qwen35.cubin`) matched the separate baseline build
+for all 67 kernels and the optimized build for all 68. The variant switches
+were only used for measurement. The separate-binary commands above let you
+compare the same paths without the experimental harness.
+
+Across the 22 prompts, target-only greedy decoding emitted 4,746 IDs.
+Every measured variant matched the target IDs and stop reasons on every
+replay, including warmups. The 32K coding turns cross the sparse threshold
+during generation. The repeat control uses only lookup trees and the Rust
+control stays below the threshold, so both reuse the grouped measurements.
+The tool replies stopped on EOS after 62, 159, 202, 62 and 102 tokens in
+order of increasing context. The short Rust control stopped on EOS at 63.
+All other replies reached 256 tokens. The prompts are length-matched, but
+the replies differ across lengths: for example, the longest two tool
+replies by context size went straight to the shell call. Compare builds
+at the same length rather than interpreting the table as a scaling law.
+
+#### Paired results
+
+Above 32K, pooling all 16 coding turns (3,581 timed tokens per run)
+gave **25.07 → 34.01 tokens/s (+35.7%)**. Grouping alone reached 28.37
+(+13.2%); limiting the adapter's reads added 19.9% relative to grouping.
+The three runs ranged from 25.067–25.088, 28.362–28.387 and 34.009–34.018
+tokens/s respectively. These are decode rates, excluding prefill.
+
+Each row pools the four coding turns at one length. Values are median
+tokens/s (min–max), and the change compares the optimized and baseline
+medians. The grouped column retains full-history drafting.
+
+| Input IDs | Baseline | Grouped | Grouped + sparse draft | Change |
+|---:|---:|---:|---:|---:|
+| 32,768 | 47.29 (47.19–47.48) | 48.69 (48.68–48.75) | 51.48 (51.39–51.51) | +8.8% |
+| 65,536 | 40.59 (40.57–40.68) | 42.81 (42.74–42.85) | 48.65 (48.62–48.68) | +19.9% |
+| 131,072 | 29.25 (29.24–29.26) | 31.01 (31.01–31.08) | 36.29 (36.28–36.33) | +24.1% |
+| 196,608 | 23.04 (23.03–23.04) | 25.38 (25.38–25.39) | 31.94 (31.92–31.95) | +38.7% |
+| 261,856 | 16.91 (16.91–16.92) | 21.13 (21.12–21.15) | 25.59 (25.59–25.60) | +51.3% |
+
+The 16K window beat the 32K window on the full four-turn mix at 65,536
+(48.65 vs 46.18 tokens/s) and 131,072 (36.29 vs 35.09). Shortening the
+window can still cost more in missed proposals than it saves in attention.
+On the 131,072-token held-out edit, grouping alone gave 31.50 tokens/s.
+With a 16K window, accepted nodes/tree fell from 11.14 to 8.11 and
+throughput to 29.72 tokens/s, still above the original 28.72. Even the
+32K window reached only 29.77. On the compiler turn at the same length,
+the 16K window saved two adapter passes and reached 31.79 tokens/s.
+
+At 196,608 and 261,856 the **development** turns favored the 32K window
+(37.30 vs 36.80 and 32.54 vs 31.34 tokens/s). At 196,608 the compiler
+turn took four adapter calls instead of six. At 261,856 the held-out edit
+favored 16K, making the four-turn totals close (25.59 with 32K vs 25.66
+with 16K). The cutoff follows the development turns. These are measurements
+of one set of repository histories, not a universal optimum.
+
+<details>
+<summary>Per-turn medians and ranges, acceptance and lookup counts</summary>
+
+Rates are tokens/s over three warmed runs, with min–max in parentheses.
+Counts are per run, baseline → optimized. Hits bypass the adapter; hits
+plus adapter calls give the number of verified trees.
+
+| Input IDs | Turn | Baseline | Optimized | Change in median | Accepted/tree | Hits/calls |
+|---:|---|---:|---:|---:|---:|---:|
+| 21 | rust | 44.94 (44.92–44.96) | 44.94 (44.94–44.95) | 0.0% | 7.86 → 7.86 | 0/7 → 0/7 |
+| 32768 | repeat | 266.36 (265.94–266.46) | 266.12 (265.99–266.21) | −0.1% | 30.88 → 30.88 | 8/0 → 8/0 |
+| 32768 | edit | 194.54 (194.08–194.80) | 208.54 (208.49–208.80) | +7.2% | 27.33 → 27.33 | 8/1 → 8/1 |
+| 32768 | heldout | 39.44 (39.39–39.46) | 42.40 (42.34–42.47) | +7.5% | 8.81 → 8.81 | 0/26 → 0/26 |
+| 32768 | new | 29.21 (29.13–29.45) | 32.33 (32.30–32.41) | +10.7% | 6.29 → 6.50 | 0/35 → 0/34 |
+| 32768 | tool | 63.27 (63.27–63.41) | 65.50 (65.33–65.63) | +3.5% | 14.25 → 14.25 | 0/4 → 0/4 |
+| 65536 | edit | 154.39 (154.35–154.48) | 175.49 (175.30–175.60) | +13.7% | 27.33 → 27.33 | 8/1 → 8/1 |
+| 65536 | heldout | 38.58 (38.45–38.65) | 48.34 (48.28–48.39) | +25.3% | 10.59 → 11.14 | 1/21 → 1/20 |
+| 65536 | new | 27.49 (27.49–27.54) | 34.44 (34.34–34.46) | +25.3% | 7.50 → 7.79 | 0/30 → 0/29 |
+| 65536 | tool | 30.42 (30.37–30.49) | 32.68 (32.62–32.78) | +7.4% | 7.78 → 7.32 | 0/18 → 0/19 |
+| 131072 | edit | 109.13 (109.04–109.36) | 133.97 (133.57–134.31) | +22.8% | 27.33 → 27.33 | 8/1 → 8/1 |
+| 131072 | heldout | 28.72 (28.71–28.74) | 29.72 (29.71–29.72) | +3.5% | 11.14 → 8.11 | 0/21 → 1/27 |
+| 131072 | new | 19.52 (19.51–19.52) | 26.00 (25.99–26.04) | +33.2% | 6.97 → 6.97 | 0/32 → 0/32 |
+| 131072 | tool | 22.97 (22.95–23.00) | 31.79 (31.76–31.83) | +38.4% | 7.74 → 8.57 | 0/23 → 0/21 |
+| 196608 | edit | 120.32 (119.30–120.44) | 126.60 (126.59–126.72) | +5.2% | 30.88 → 30.88 | 7/1 → 7/1 |
+| 196608 | heldout | 17.51 (17.50–17.51) | 24.17 (24.16–24.18) | +38.1% | 8.11 → 7.79 | 0/28 → 0/29 |
+| 196608 | new | 15.18 (15.18–15.19) | 21.93 (21.90–21.96) | +44.5% | 7.23 → 6.97 | 2/29 → 2/30 |
+| 196608 | tool | 25.75 (25.68–25.75) | 36.48 (36.46–36.59) | +41.6% | 11.20 → 11.20 | 0/5 → 1/4 |
+| 261856 | edit | 75.57 (75.29–75.66) | 100.39 (100.06–100.52) | +32.8% | 30.88 → 30.88 | 7/1 → 7/1 |
+| 261856 | heldout | 11.19 (11.19–11.20) | 16.92 (16.92–16.93) | +51.2% | 6.73 → 5.89 | 0/33 → 0/37 |
+| 261856 | new | 15.93 (15.91–15.93) | 23.09 (23.06–23.09) | +45.0% | 9.62 → 8.44 | 0/24 → 0/27 |
+| 261856 | tool | 11.18 (11.18–11.20) | 19.49 (19.48–19.50) | +74.4% | 9.10 → 7.42 | 0/10 → 0/12 |
+
+</details>
+
+#### Profiling and rejected variants
+
+Separate profiling on an early 65,536-token fixture (before putting the
+source directly in the edit requests) showed **16.05 ms** per `solo_long`
+attention launch at split crossings, versus **2.88 ms** for `solo_prefix`
+and **0.021 ms** for `solo_tail` (Nsight Systems, CUDA graph node tracing).
+Host probes on 51 adapter trees averaged 0.085 ms for history lookup,
+148.7 ms for drafting and 155.1 ms for verification including synchronization.
+
+The 64-query tile trial used 255 registers and 24 stack bytes per thread
+versus 255 and zero for the original 32-query kernel. Compared with grouping
+only the split crossings, wider tiles cut pooled throughput from 42.79 to
+41.94 tokens/s at 65,536 and from 31.08 to 30.34 at 131,072. The same
+trees were accepted in all three dense variants.
+
+Ranking up to 16 suffix matches by up to 64 IDs
+of preceding context gave the same proposals as the most recent 16-ID
+match at every output position at 64K and 128K. Allowing 12-ID matches
+with two independent eight-ID continuations in agreement changed no
+development turn's tree or adapter counts. It saved one adapter call on
+the 64K held-out turn only. Neither policy demonstrated a consistent win.
+
+For the adapter, the three development tasks gave these **single screening
+runs** in pooled tokens/s. The window counts recent keys in addition to
+the initial 1,024 and a partial stripe. At 65,536 tokens the 65,536-key
+window just uses dense attention. The 16,384-key window was fastest on both
+development sets and went forward for paired and held-out comparisons.
+
+| Prompt | Dense grouped | 65,536 recent | 32,768 recent | 16,384 recent |
+|---:|---:|---:|---:|---:|
+| 65,536 | 43.60 | 43.52 | 46.14 | 48.77 |
+| 131,072 | 30.90 | 33.13 | 37.52 | 39.49 |
+
+For kernel and consumed-path parity tests, including the last 31 available
+KV rows, run:
+
+```bash
+flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-cuda --lib \
+    qwen35_kernels::solo:: -- --include-ignored --test-threads=1
+flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-model --lib \
+    qwen35::engine::solo:: -- --include-ignored --test-threads=1
+flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-model \
+    --example qwen35_agentic -- --include-ignored --test-threads=1
 ```
 
 ### SoloSpec kernel tuning on GB10
