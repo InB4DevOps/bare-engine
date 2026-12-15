@@ -526,6 +526,7 @@ pub(crate) fn generate(
     thinking: bool,
     streaming: bool,
     events: crate::scheduler::ResponseEvents<'_>,
+    timing: &crate::RequestTiming,
 ) {
     static NEXT_MESSAGE: AtomicU64 = AtomicU64::new(1);
     let id = format!("msg_{:016x}", NEXT_MESSAGE.fetch_add(1, Ordering::Relaxed));
@@ -547,6 +548,7 @@ pub(crate) fn generate(
             true
         }) {
             Ok((stats, _energy)) => {
+                timing.set_header();
                 let body = message(
                     &id,
                     model,
@@ -731,7 +733,7 @@ mod tests {
         let body = body.to_string();
         write!(
             client,
-            "POST {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Length: {}\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
         .unwrap();

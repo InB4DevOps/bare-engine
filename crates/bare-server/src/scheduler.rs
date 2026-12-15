@@ -11,8 +11,8 @@ use crate::metrics::OverlapStamp;
 use crate::monitor::MonitoredRequest;
 use crate::power::{NVML_INTEGRATED, NVML_TRAPEZOIDAL};
 use crate::{
-    GenerateParams, GenerateStats, InferenceBackend, ResponseFormat, ServerMetrics, StreamEvent,
-    WireChat,
+    GenerateParams, GenerateStats, InferenceBackend, RequestTimings, ResponseFormat, ServerMetrics,
+    StreamEvent, WireChat,
 };
 
 /// Decode-interval GPU energy for one exclusive single-stream generation.
@@ -41,6 +41,45 @@ struct EnergyStart {
     stamp: OverlapStamp,
 }
 
+/// Shared per-request timing anchors. The worker writes each anchor at most once
+/// (`queued` is set when the job is created); the connection thread reads them
+/// once the response completes to build structured stage telemetry.
+#[derive(Default)]
+pub(crate) struct RequestStamps {
+    pub(crate) queued: OnceLock<Instant>,
+    admitted: OnceLock<Instant>,
+    first_output: OnceLock<Instant>,
+    finished: OnceLock<Instant>,
+}
+
+impl RequestStamps {
+    /// Creates the anchors with `queued` stamped at job creation.
+    fn queued_now() -> Arc<Self> {
+        let stamps = Arc::new(Self::default());
+        let _ = stamps.queued.set(Instant::now());
+        stamps
+    }
+
+    fn span(&self, a: &OnceLock<Instant>, b: &OnceLock<Instant>) -> f64 {
+        match (a.get(), b.get()) {
+            (Some(a), Some(b)) => b.saturating_duration_since(*a).as_secs_f64() * 1000.0,
+            _ => 0.0,
+        }
+    }
+
+    /// Stage breakdown known to the worker. `parse_ms` and a final `total_ms`
+    /// are filled in by the connection thread, which owns those timestamps.
+    pub(crate) fn stages(&self) -> RequestTimings {
+        RequestTimings {
+            parse_ms: 0.0,
+            queue_ms: self.span(&self.queued, &self.admitted),
+            ttft_ms: self.span(&self.queued, &self.first_output),
+            decode_ms: self.span(&self.first_output, &self.finished),
+            total_ms: self.span(&self.queued, &self.finished),
+        }
+    }
+}
+
 /// One HTTP request. A batch backend can interleave events from several requests
 /// and from the choices within each request.
 pub struct BatchRequest {
@@ -60,6 +99,8 @@ pub struct BatchRequest {
     cancelled: Arc<AtomicBool>,
     /// Shared with the connection so its response echoes this job's resolved model.
     echo: Arc<OnceLock<String>>,
+    /// Shared stage-timing anchors, written by the worker and read by the connection.
+    stamps: Arc<RequestStamps>,
 }
 
 impl BatchRequest {
@@ -72,6 +113,7 @@ impl BatchRequest {
         let (sender, receiver) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let echo = Arc::new(OnceLock::new());
+        let stamps = RequestStamps::queued_now();
         let monitor = (!count_only)
             .then(|| Arc::new(metrics.monitor.request(choices, cancelled.clone())));
         let response = ConnectionEvents {
@@ -79,6 +121,7 @@ impl BatchRequest {
             monitor: monitor.as_ref().map(Arc::downgrade).unwrap_or_default(),
             cancelled: cancelled.clone(),
             echo: echo.clone(),
+            stamps: stamps.clone(),
         };
         (
             Self {
@@ -93,9 +136,15 @@ impl BatchRequest {
                 energy_starts: (0..choices).map(|_| OnceLock::new()).collect(),
                 cancelled,
                 echo,
+                stamps,
             },
             response,
         )
+    }
+
+    /// Stamps scheduler admission (queue wait ends here).
+    pub(crate) fn mark_admitted(&self) {
+        let _ = self.stamps.admitted.set(Instant::now());
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -171,6 +220,7 @@ impl BatchRequest {
 
     /// Opens `[t_first_output, t_finish]` on the first generated token of a solo choice.
     fn note_first_output(&self, index: usize) {
+        let _ = self.stamps.first_output.set(Instant::now());
         if self.choices != 1 || self.count_only {
             return;
         }
@@ -248,6 +298,7 @@ impl BatchRequest {
     }
 
     pub fn finish(&self, index: usize, result: Result<GenerateStats, String>) -> bool {
+        let _ = self.stamps.finished.set(Instant::now());
         self.metrics.record(&result);
         self.finish_telemetry(index, &result);
         let energy = self.decode_energy(index, &result);
@@ -301,6 +352,7 @@ pub(crate) struct ConnectionEvents {
     monitor: Weak<MonitoredRequest>,
     cancelled: Arc<AtomicBool>,
     echo: Arc<OnceLock<String>>,
+    stamps: Arc<RequestStamps>,
 }
 
 impl ConnectionEvents {
@@ -309,6 +361,11 @@ impl ConnectionEvents {
     /// resolution, e.g. for refusal-guard replies that never reach the worker).
     pub(crate) fn echo<'a>(&'a self, fallback: &'a str) -> ModelEcho<'a> {
         ModelEcho { resolved: &self.echo, fallback }
+    }
+
+    /// Shared timing anchors for this job's stage telemetry.
+    pub(crate) fn stamps(&self) -> Arc<RequestStamps> {
+        Arc::clone(&self.stamps)
     }
 }
 
@@ -445,6 +502,7 @@ fn admit(backend: &impl BatchInferenceBackend, mut job: BatchRequest) -> Option<
     if job.is_cancelled() {
         return None;
     }
+    job.mark_admitted();
     match backend.resolve_requested_model(job.params.requested_model.as_deref()) {
         Ok(model) => {
             job.set_resolved_model(model.clone());
@@ -714,7 +772,7 @@ mod tests {
         };
         write!(
             stream,
-            "{method} {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
@@ -1204,7 +1262,7 @@ mod tests {
             .unwrap();
         write!(
             stream,
-            "POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
