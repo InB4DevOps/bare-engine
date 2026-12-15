@@ -436,7 +436,7 @@ pub fn plan_max_seq_len(
     };
     let budget = guard.compute_budget(weights).map_err(|e| e.to_string())?;
     plan_max_seq_len_from_budget(
-        budget.effective_total_bytes,
+        budget.hard_ceiling_bytes + budget.os_reserve_bytes,
         budget.os_reserve_bytes,
         weights,
         drafter,
@@ -459,6 +459,9 @@ pub fn plan_max_seq_len_from_budget(
 ) -> Result<usize, String> {
     if requested == 0 {
         return Err(String::from("--max-seq-len must be > 0"));
+    }
+    if requested > DEFAULT_QWEN4_CONTEXT && requested > MAX_QWEN4_CONTEXT.min(architecturally_supported) {
+        return Err(format!("--max-seq-len {requested} exceeds the Qwen4 model context limit"));
     }
     let cap = requested.min(MAX_QWEN4_CONTEXT).min(architecturally_supported.max(1));
     let budget = MemoryGuard::qwen4_budget(
@@ -2178,6 +2181,25 @@ mod tests {
     }
 
     #[test]
+    fn long_context_requires_explicit_capacity_and_headroom() {
+        let weights = MemoryGuard::qwen4_active_text_weights_bytes(true);
+        let draft = MemoryGuard::qwen4_drafter_bytes(true);
+        assert_eq!(Qwen4CliOptions::new().max_seq_len.unwrap_or(DEFAULT_QWEN4_CONTEXT), 262_144);
+        for (gb, reserve) in [(64, 8), (128, 12)] {
+            for n in [262_144, 524_288, 1_048_576] {
+                let plan = plan_max_seq_len_from_budget(gb*GIB, reserve*GIB, weights, draft, 1, n, 1_048_576);
+                if gb == 64 && n == 1_048_576 {
+                    assert!(plan.is_err());
+                } else {
+                    assert_eq!(plan.unwrap(), n);
+                }
+            }
+        }
+        assert!(plan_max_seq_len_from_budget(128*GIB, 12*GIB, weights, draft, 1, 524_288, 262_144).is_err());
+        assert!(plan_max_seq_len_from_budget(128*GIB, 12*GIB, weights, draft, 1, 1_048_577, 1_048_576).is_err());
+    }
+
+    #[test]
     fn dynamic_context_matches_memory_budget() {
         let weights = MemoryGuard::qwen4_active_text_weights_bytes(false);
         assert_eq!(
@@ -2247,7 +2269,7 @@ mod tests {
         std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
         std::fs::write(dir.join("tokenizer.json"), "{}").unwrap();
         let opts = Qwen4CliOptions {
-            lanes: 9,
+            lanes: bare_model::qwen4_batch::MAX_QWEN4_LANES + 1,
             max_seq_len: Some(512),
             no_shortlist: true,
             use_spec: false,

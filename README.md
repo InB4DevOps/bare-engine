@@ -148,7 +148,7 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 - **Native Blackwell `sm_121a` Kernels:** Block-scaled `mma.sync.aligned.block_scale` (`m16n8k64` NVFP4 with `fouroversix_mae` activation quantization & `m16n8k32` MXFP8), double-buffered `cp.async` Split-K FlashDecoding v2, streaming `__ldcs` grouped MoE, and GB10 L1-preserving shared-memory carveouts.
 - **Native Multi-LoRA on Frozen 4-Bit Checkpoints:** Direct Hugging Face PEFT, Unsloth `rsLoRA`, and Tinker `.safetensors` loading (`--lora [name=]path_or_hf_repo`, dense trunk + full 128/256-expert routed MoE LoRAs), `< 3 µs` per-request `"model"` hot-swapping with **zero CUDA-graph recaptures**, optional `--lora-merge` zero-overhead folding, per-adapter L1 + `.bssd` NVMe cache isolation, and heterogeneous multi-lane Multi-LoRA batching (`0 ULP`).
 - **Lossless Speculative Decoding:** Position-pointer CUDA-graphed `DFlash2` and `DSpark` drafters, depth-1 runner-up token-tree verification, zero-VRAM 10-gram verbatim suffix lookup, fused on-device `verify_accept_commit` graphs, and exact speculative rejection sampling (`temperature > 0`) — 100% lossless (`0` token drift) across both base models and active LoRA adapters.
-- **Tiered Memory & 262K Paged KV Pool:** Anti-Zombie `MemoryGuard` (auto-sizing for 64 GB and 128 GB systems), shared 64-token paged global KV pool (`--batch-lanes 1..=8` up to `262,144` tokens), multi-slot L1 GPU LRU prefix cache, message-boundary & disconnect checkpoints, and zero-copy `O_DIRECT` NVMe SSD spill/restore (`DEVICEMAP` unified memory, 0 differing bytes).
+- **Tiered Memory & 262K Paged KV Pool:** Anti-Zombie `MemoryGuard` (auto-sizing for 64 GB and 128 GB systems), paged KV storage (up to 16 Qwen4 lanes or 8 Inkling lanes, subject to memory), multi-slot L1 GPU LRU prefix cache, message-boundary & disconnect checkpoints, and zero-copy `O_DIRECT` NVMe SSD spill/restore (`DEVICEMAP` unified memory, 0 differing bytes).
 - **Agentic HTTP/SSE Server:** OpenAI (`/v1/chat/completions`, `/v1/completions`, `n = 1..=8`, `response_format` JSON Schema with GPU `argmax` fast-path, `tool_calls`, vision) + native Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), stateless tool-refusal loop guard, HTTP `429` queue backpressure, and Prometheus `/metrics`.
 
 ---
@@ -286,8 +286,8 @@ client-side wall-clock time:
 | `--draft-steps <auto\|1..=7>` | `auto` | Qwen4, Inkling | Adaptive draft length controller (`auto`) or fixed draft length `K` |
 | `--shortlist-len <N>` / `--no-shortlist` | `65536` (Qwen4) / `131072` (Inkling) | Qwen4, Inkling | Lossless `DFlash2` draft-head vocabulary shortlist cap (or disable shortlist) |
 | `--fp8-dense` | off | All | Quantize dense trunk projections & LM head to E4M3 FP8 at load |
-| `--batch-lanes <1..=8>` | `1` | `serve` | Enable multi-lane continuous batching / heterogeneous Multi-LoRA serving (`262K`+ paged KV pool) |
-| `--max-seq-len <N>` | `auto` | Both | Max sequence context length (auto-sized by `MemoryGuard` when omitted) |
+| `--batch-lanes <N>` | `1` | `serve` | Qwen4 supports 1–16 lanes, Inkling 1–8. Qwen4 shares immutable DFlash2 weights and reserves the full BF16 KV capacity for each lane. |
+| `--max-seq-len <N>` | `auto` | Both | Qwen4 defaults to 262,144 tokens. Request 524,288 or 1,048,576 with `--max-seq-len 512K` or `--max-seq-len 1M`. Model and memory limits apply. |
 | `--prefix-slots <auto\|0..N>` | `auto` (`2` on 128G, `1` on 64G) | `serve` | Retained L1 GPU prefix-cache conversations (`0` disables prefix reuse) |
 | `--ssd-cache-dir <path>` | `BARE_SSD_CACHE_DIR` | `serve` | Directory for zero-copy `O_DIRECT` NVMe SSD prefix cache tier |
 | `--ssd-cache-gb <float>` | `32.0` | `serve` | Disk cap in GiB for LRU eviction in `--ssd-cache-dir` |

@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
 
 use bare_cuda::dflash2_kernels::Dflash2Kernels;
 use bare_cuda::dspark_kernels::DsparkKernels;
@@ -113,6 +114,21 @@ impl DFlash2Config {
             product(&[sum(&[2, product(&[layers, 14])?])?, DEFAULT_ARENA_ALIGN])?,
         ])?;
         Ok((base, fp8, ring))
+    }
+
+    // Tensor data and its alignment allowance are read-only after upload.
+    // Everything else in the base arena remains private to a single lane.
+    fn weight_bytes(archive: &SafetensorsArchive) -> Result<usize, String> {
+        archive.len().checked_mul(DEFAULT_ARENA_ALIGN)
+            .and_then(|pad| archive.file_size_bytes().checked_add(pad))
+            .ok_or_else(|| "DFlash2 weight size overflow".into())
+    }
+
+    pub(crate) fn qwen4_shared_bytes(&self, dir: &Path, fp8: bool) -> Result<usize, String> {
+        let archive = SafetensorsArchive::open(dir.join("model.safetensors"))?;
+        let (_, extra, _) = self.arena_sizes(&archive, 1, 1)?;
+        Self::weight_bytes(&archive)?.checked_add(if fp8 { extra } else { 0 })
+            .ok_or_else(|| "DFlash2 shared size overflow".into())
     }
 
     pub(crate) fn qwen4_device_bytes(
@@ -299,6 +315,20 @@ struct GpuDraftShortlist {
     source: (u64, Option<u64>),
 }
 
+/// Shared only by lanes built together on the same primary CUDA context.
+/// No writes after the loading stream finishes quantization.
+pub(crate) struct DraftWeights {
+    _base: UnifiedArena,
+    _fp8: Option<UnifiedArena>,
+    fc: DenseMat,
+    hidden_norm: u64,
+    final_norm: u64,
+    layers: Vec<GpuDflash2Layer>,
+    selector_hidden_proj: u64,
+    pred_codebook: u64,
+    succ_codebook: u64,
+}
+
 pub struct DFlash2Engine {
     // Destroy executable graphs before releasing their modules and buffers.
     draft_graphs: [Option<CudaGraphExec>; 9],
@@ -308,19 +338,12 @@ pub struct DFlash2Engine {
     d2k: Dflash2Kernels,
     dk: DsparkKernels,
     _arena: UnifiedArena,
-    _fp8_arena: Option<UnifiedArena>,
+    weights: Arc<DraftWeights>,
     nvfp4_head: Option<Nvfp4Head>,
     shortlist: Option<GpuDraftShortlist>,
     valid_vocab_size: usize,
     /// Context KV rows per layer (ring slots; see `DFlash2Config::ctx_ring_len`).
     ctx_ring_len: usize,
-    fc: DenseMat,
-    hidden_norm: u64,
-    final_norm: u64,
-    layers: Vec<GpuDflash2Layer>,
-    selector_hidden_proj: u64,
-    pred_codebook: u64,
-    succ_codebook: u64,
     mask_embed: u64,
     k_ctx_caches: Vec<u64>,
     v_ctx_caches: Vec<u64>,
@@ -415,10 +438,16 @@ fn linear_ctx(
 
 impl DFlash2Engine {
     #[cfg(test)]
+    pub(crate) fn shared_weight_bytes(&self) -> usize {
+        self.weights._base.capacity_bytes()
+            + self.weights._fp8.as_ref().map_or(0, UnifiedArena::capacity_bytes)
+    }
+
+    #[cfg(test)]
     pub(crate) fn resident_bytes_without_head(&self) -> usize {
         assert!(self.shortlist.is_none() && self.nvfp4_head.is_none());
         self._arena.capacity_bytes()
-            + self._fp8_arena.as_ref().map_or(0, UnifiedArena::capacity_bytes)
+            + self.shared_weight_bytes()
             + self.pos_buf.len_bytes()
             + self.tree_out_buf.len_bytes()
             + self.draft_toks_buf.len_bytes()
@@ -429,6 +458,16 @@ impl DFlash2Engine {
         engine: &dyn SpecTargetEngine,
         guard: &MemoryGuard,
         max_seq_len: usize,
+    ) -> Result<Self, String> {
+        Self::load_for_lane(dir, engine, guard, max_seq_len, &mut None)
+    }
+
+    pub(crate) fn load_for_lane(
+        dir: &Path,
+        engine: &dyn SpecTargetEngine,
+        guard: &MemoryGuard,
+        max_seq_len: usize,
+        shared: &mut Option<Arc<DraftWeights>>,
     ) -> Result<Self, String> {
         engine.ctx().set_current().map_err(|e| e.to_string())?;
         let cfg = DFlash2Config::from_dir(dir)?;
@@ -483,118 +522,133 @@ impl DFlash2Engine {
         let (arena_bytes, total_fp8_bytes, kv_bytes) =
             cfg.arena_sizes(&archive, max_seq_len, valid_vocab_size)?;
 
-        let mut arena =
-            UnifiedArena::allocate_device(arena_bytes, guard).map_err(|e| e.to_string())?;
-        let file = File::open(&model_path)
-            .map_err(|e| format!("failed to open {}: {e}", model_path.display()))?;
-        let mut stage: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024);
-
-        let mut load_tensor = |name: &str| -> Result<u64, String> {
-            let view: TensorView<'_> = archive.get(name)?;
-            let s = arena
-                .alloc_aligned(view.data.len(), DEFAULT_ARENA_ALIGN)
-                .map_err(|e| e.to_string())?;
-            let off = archive.tensor_file_offset(&view);
-            stage.resize(view.data.len(), 0);
-            read_exact_at(&file, &mut stage, off)?;
-            bare_cuda::copy_to_device_sync(s.device_ptr, &stage).map_err(|e| e.to_string())?;
-            Ok(s.device_ptr)
-        };
-
-        let fc_bf16 = load_tensor("fc.weight")?;
-        let hidden_norm = load_tensor("hidden_norm.weight")?;
-        let final_norm = load_tensor("norm.weight")?;
-        let selector_hidden_proj = load_tensor("candidate_selector.hidden_projection.weight")?;
-        let pred_codebook = load_tensor("candidate_selector.predecessor_codebook")?;
-        let succ_codebook = load_tensor("candidate_selector.successor_codebook")?;
-
-        let mut raw_layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            let p = format!("layers.{i}");
-            raw_layers.push(GpuDflash2Layer {
-                input_layernorm: load_tensor(&format!("{p}.input_layernorm.weight"))?,
-                post_attention_layernorm: load_tensor(&format!(
-                    "{p}.post_attention_layernorm.weight"
-                ))?,
-                attn_base_kernel: load_tensor(&format!("{p}.attention_conv.base_kernel"))?,
-                attn_kernel_proj: load_tensor(&format!(
-                    "{p}.attention_conv.kernel_projection.weight"
-                ))?,
-                mlp_base_kernel: load_tensor(&format!("{p}.mlp_conv.base_kernel"))?,
-                mlp_kernel_proj: load_tensor(&format!("{p}.mlp_conv.kernel_projection.weight"))?,
-                q_proj: DenseMat {
-                    bf16: load_tensor(&format!("{p}.self_attn.q_proj.weight"))?,
-                    fp8: None,
-                },
-                k_proj: DenseMat {
-                    bf16: load_tensor(&format!("{p}.self_attn.k_proj.weight"))?,
-                    fp8: None,
-                },
-                v_proj: DenseMat {
-                    bf16: load_tensor(&format!("{p}.self_attn.v_proj.weight"))?,
-                    fp8: None,
-                },
-                o_proj: DenseMat {
-                    bf16: load_tensor(&format!("{p}.self_attn.o_proj.weight"))?,
-                    fp8: None,
-                },
-                q_norm: load_tensor(&format!("{p}.self_attn.q_norm.weight"))?,
-                k_norm: load_tensor(&format!("{p}.self_attn.k_norm.weight"))?,
-                gate_proj: DenseMat {
-                    bf16: load_tensor(&format!("{p}.mlp.gate_proj.weight"))?,
-                    fp8: None,
-                },
-                up_proj: DenseMat {
-                    bf16: load_tensor(&format!("{p}.mlp.up_proj.weight"))?,
-                    fp8: None,
-                },
-                down_proj: DenseMat {
-                    bf16: load_tensor(&format!("{p}.mlp.down_proj.weight"))?,
-                    fp8: None,
-                },
-            });
-        }
-
-        let mut fc = DenseMat {
-            bf16: fc_bf16,
-            fp8: None,
-        };
-
-        // Optional FP8 quantization of fc + 5-layer dense weights when --fp8-dense is active.
-        let fp8_arena = if let Some(fk) = engine.fp8_kernels() {
-            let fc_n = h;
-            let fc_k = num_taps * h;
-            let mut fa =
-                UnifiedArena::allocate_device(total_fp8_bytes, guard).map_err(|e| e.to_string())?;
-            let stream = engine.stream();
-            let mut quant = |w_bf16: u64, n: usize, k: usize| -> Result<(u64, u64), String> {
-                let w_fp8 = fa
-                    .alloc_aligned(n * k, DEFAULT_ARENA_ALIGN)
-                    .map_err(|e| e.to_string())?
-                    .device_ptr;
-                let scales = fa
-                    .alloc_aligned(n * 4, DEFAULT_ARENA_ALIGN)
-                    .map_err(|e| e.to_string())?
-                    .device_ptr;
-                fk.quantize_bf16_to_fp8_rowwise(stream, w_bf16, n as i32, k as i32, w_fp8, scales)
-                    .map_err(|e| e.to_string())?;
-                Ok((w_fp8, scales))
-            };
-            fc.fp8 = Some(quant(fc.bf16, fc_n, fc_k)?);
-            for l in &mut raw_layers {
-                l.q_proj.fp8 = Some(quant(l.q_proj.bf16, q_dim, h)?);
-                l.k_proj.fp8 = Some(quant(l.k_proj.bf16, kv_dim, h)?);
-                l.v_proj.fp8 = Some(quant(l.v_proj.bf16, kv_dim, h)?);
-                l.o_proj.fp8 = Some(quant(l.o_proj.bf16, h, q_dim)?);
-                l.gate_proj.fp8 = Some(quant(l.gate_proj.bf16, inter, h)?);
-                l.up_proj.fp8 = Some(quant(l.up_proj.bf16, inter, h)?);
-                l.down_proj.fp8 = Some(quant(l.down_proj.bf16, h, inter)?);
-            }
-            stream.synchronize().map_err(|e| e.to_string())?;
-            Some(fa)
+        let weight_bytes = DFlash2Config::weight_bytes(&archive)?;
+        let weights = if let Some(weights) = shared.as_ref() {
+            Arc::clone(weights)
         } else {
-            None
+            let mut arena =
+                UnifiedArena::allocate_device(weight_bytes, guard).map_err(|e| e.to_string())?;
+            let file = File::open(&model_path)
+                .map_err(|e| format!("failed to open {}: {e}", model_path.display()))?;
+            let mut stage: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024);
+
+            let mut load_tensor = |name: &str| -> Result<u64, String> {
+                let view: TensorView<'_> = archive.get(name)?;
+                let s = arena
+                    .alloc_aligned(view.data.len(), DEFAULT_ARENA_ALIGN)
+                    .map_err(|e| e.to_string())?;
+                let off = archive.tensor_file_offset(&view);
+                stage.resize(view.data.len(), 0);
+                read_exact_at(&file, &mut stage, off)?;
+                bare_cuda::copy_to_device_sync(s.device_ptr, &stage).map_err(|e| e.to_string())?;
+                Ok(s.device_ptr)
+            };
+
+            let fc_bf16 = load_tensor("fc.weight")?;
+            let hidden_norm = load_tensor("hidden_norm.weight")?;
+            let final_norm = load_tensor("norm.weight")?;
+            let selector_hidden_proj = load_tensor("candidate_selector.hidden_projection.weight")?;
+            let pred_codebook = load_tensor("candidate_selector.predecessor_codebook")?;
+            let succ_codebook = load_tensor("candidate_selector.successor_codebook")?;
+
+            let mut raw_layers = Vec::with_capacity(cfg.num_hidden_layers);
+            for i in 0..cfg.num_hidden_layers {
+                let p = format!("layers.{i}");
+                raw_layers.push(GpuDflash2Layer {
+                    input_layernorm: load_tensor(&format!("{p}.input_layernorm.weight"))?,
+                    post_attention_layernorm: load_tensor(&format!(
+                        "{p}.post_attention_layernorm.weight"
+                    ))?,
+                    attn_base_kernel: load_tensor(&format!("{p}.attention_conv.base_kernel"))?,
+                    attn_kernel_proj: load_tensor(&format!(
+                        "{p}.attention_conv.kernel_projection.weight"
+                    ))?,
+                    mlp_base_kernel: load_tensor(&format!("{p}.mlp_conv.base_kernel"))?,
+                    mlp_kernel_proj: load_tensor(&format!("{p}.mlp_conv.kernel_projection.weight"))?,
+                    q_proj: DenseMat {
+                        bf16: load_tensor(&format!("{p}.self_attn.q_proj.weight"))?,
+                        fp8: None,
+                    },
+                    k_proj: DenseMat {
+                        bf16: load_tensor(&format!("{p}.self_attn.k_proj.weight"))?,
+                        fp8: None,
+                    },
+                    v_proj: DenseMat {
+                        bf16: load_tensor(&format!("{p}.self_attn.v_proj.weight"))?,
+                        fp8: None,
+                    },
+                    o_proj: DenseMat {
+                        bf16: load_tensor(&format!("{p}.self_attn.o_proj.weight"))?,
+                        fp8: None,
+                    },
+                    q_norm: load_tensor(&format!("{p}.self_attn.q_norm.weight"))?,
+                    k_norm: load_tensor(&format!("{p}.self_attn.k_norm.weight"))?,
+                    gate_proj: DenseMat {
+                        bf16: load_tensor(&format!("{p}.mlp.gate_proj.weight"))?,
+                        fp8: None,
+                    },
+                    up_proj: DenseMat {
+                        bf16: load_tensor(&format!("{p}.mlp.up_proj.weight"))?,
+                        fp8: None,
+                    },
+                    down_proj: DenseMat {
+                        bf16: load_tensor(&format!("{p}.mlp.down_proj.weight"))?,
+                        fp8: None,
+                    },
+                });
+            }
+
+            let mut fc = DenseMat {
+                bf16: fc_bf16,
+                fp8: None,
+            };
+
+            // Optional FP8 quantization of fc + 5-layer dense weights when --fp8-dense is active.
+            let fp8_arena = if let Some(fk) = engine.fp8_kernels() {
+                let fc_n = h;
+                let fc_k = num_taps * h;
+                let mut fa =
+                    UnifiedArena::allocate_device(total_fp8_bytes, guard).map_err(|e| e.to_string())?;
+                let stream = engine.stream();
+                let mut quant = |w_bf16: u64, n: usize, k: usize| -> Result<(u64, u64), String> {
+                    let w_fp8 = fa
+                        .alloc_aligned(n * k, DEFAULT_ARENA_ALIGN)
+                        .map_err(|e| e.to_string())?
+                        .device_ptr;
+                    let scales = fa
+                        .alloc_aligned(n * 4, DEFAULT_ARENA_ALIGN)
+                        .map_err(|e| e.to_string())?
+                        .device_ptr;
+                    fk.quantize_bf16_to_fp8_rowwise(stream, w_bf16, n as i32, k as i32, w_fp8, scales)
+                        .map_err(|e| e.to_string())?;
+                    Ok((w_fp8, scales))
+                };
+                fc.fp8 = Some(quant(fc.bf16, fc_n, fc_k)?);
+                for l in &mut raw_layers {
+                    l.q_proj.fp8 = Some(quant(l.q_proj.bf16, q_dim, h)?);
+                    l.k_proj.fp8 = Some(quant(l.k_proj.bf16, kv_dim, h)?);
+                    l.v_proj.fp8 = Some(quant(l.v_proj.bf16, kv_dim, h)?);
+                    l.o_proj.fp8 = Some(quant(l.o_proj.bf16, h, q_dim)?);
+                    l.gate_proj.fp8 = Some(quant(l.gate_proj.bf16, inter, h)?);
+                    l.up_proj.fp8 = Some(quant(l.up_proj.bf16, inter, h)?);
+                    l.down_proj.fp8 = Some(quant(l.down_proj.bf16, h, inter)?);
+                }
+                stream.synchronize().map_err(|e| e.to_string())?;
+                Some(fa)
+            } else {
+                None
+            };
+
+            let weights = Arc::new(DraftWeights {
+                _base: arena, _fp8: fp8_arena, fc, hidden_norm, final_norm,
+                layers: raw_layers, selector_hidden_proj, pred_codebook, succ_codebook,
+            });
+            *shared = Some(Arc::clone(&weights));
+            weights
         };
+        let arena_bytes = arena_bytes - weight_bytes;
+        let mut arena = UnifiedArena::allocate_device(arena_bytes, guard)
+            .map_err(|e| e.to_string())?;
 
         let has_distinct_bf16_unembed = engine.unembed_ptr() != 0
             && engine
@@ -703,18 +757,11 @@ impl DFlash2Engine {
             d2k,
             dk,
             _arena: arena,
-            _fp8_arena: fp8_arena,
+            weights,
             nvfp4_head,
             shortlist: None,
             valid_vocab_size,
             ctx_ring_len,
-            fc,
-            hidden_norm,
-            final_norm,
-            layers: raw_layers,
-            selector_hidden_proj,
-            pred_codebook,
-            succ_codebook,
             mask_embed,
             k_ctx_caches,
             v_ctx_caches,
@@ -1050,18 +1097,18 @@ impl DFlash2Engine {
             let pos = start_pos + done;
             let taps_chunk = taps_bf16 + (done * num_taps * self.cfg.hidden_size * 2) as u64;
 
-            linear_ctx(engine, self.fc, taps_chunk, m, num_taps as i32 * h, h, self.ctx_fc_out)?;
+            linear_ctx(engine, self.weights.fc, taps_chunk, m, num_taps as i32 * h, h, self.ctx_fc_out)?;
             rms(
                 m_u32,
                 self.ctx_fc_out,
-                self.hidden_norm,
+                self.weights.hidden_norm,
                 h,
                 eps,
                 self.ctx_fc_out,
             )
             .map_err(|e| e.to_string())?;
 
-            for (i, l) in self.layers.iter().enumerate() {
+            for (i, l) in self.weights.layers.iter().enumerate() {
                 linear_ctx(engine, l.k_proj, self.ctx_fc_out, m, h, kv_dim, self.ctx_k)?;
                 linear_ctx(engine, l.v_proj, self.ctx_fc_out, m, h, kv_dim, self.ctx_v)?;
                 rms(
@@ -1168,7 +1215,7 @@ impl DFlash2Engine {
         ik.copy_bf16(stream, self.blk_hidden, self.blk_residual, m * h)
             .map_err(|e| e.to_string())?;
 
-        for (i, l) in self.layers.iter().enumerate() {
+        for (i, l) in self.weights.layers.iter().enumerate() {
             rms(
                 m_u32,
                 self.blk_residual,
@@ -1367,7 +1414,7 @@ impl DFlash2Engine {
         rms(
             m_u32,
             self.blk_residual,
-            self.final_norm,
+            self.weights.final_norm,
             h,
             eps,
             self.blk_normed,
@@ -1447,7 +1494,7 @@ impl DFlash2Engine {
         ik.linear_bf16_batched(
             stream,
             h_draft,
-            self.selector_hidden_proj,
+            self.weights.selector_hidden_proj,
             m_draft,
             h,
             self.cfg.selector_rank as i32,
@@ -1523,8 +1570,8 @@ impl DFlash2Engine {
                 self.topk_ids,
                 self.topk_vals,
                 self.h_proj_bf16,
-                self.pred_codebook,
-                self.succ_codebook,
+                self.weights.pred_codebook,
+                self.weights.succ_codebook,
                 self.cfg.final_logit_softcapping.unwrap_or(0.0),
                 (blk - 1) as i32,
             )
@@ -1599,8 +1646,8 @@ impl DFlash2Engine {
                 self.topk_ids,
                 self.topk_vals,
                 self.h_proj_bf16,
-                self.pred_codebook,
-                self.succ_codebook,
+                self.weights.pred_codebook,
+                self.weights.succ_codebook,
                 self.cfg.final_logit_softcapping.unwrap_or(0.0),
                 (blk - 1) as i32,
             )

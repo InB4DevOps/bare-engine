@@ -50,7 +50,7 @@ fn top_level_help() -> String {
     format!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=8>             Multi-lane continuous batching (262K paged KV pool)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=16>             Qwen4 paged lanes (Inkling maximum 8)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version\n\n\
 THEME:\n    --theme <dark|light>  Theme for chat, monitor, bench and serve (this run only)\n    BARE_THEME            Same, from the environment\n    bare theme <name>     Save a theme for future runs (default: dark)"
     )
@@ -63,7 +63,7 @@ USAGE
 Model and speed
     --spec  --drafter <dflash2|dspark|path>  --draft-steps <auto|1..=7>
     --fp8-dense  --shortlist-len <N>  --no-shortlist  --exact-prefill
-    --max-seq-len <auto|N>  --batch-lanes <1..=8>  --prefix-slots <auto|N>
+    --max-seq-len <N|512K|1M>  --batch-lanes <1..=16>  --prefix-slots <auto|N>
 
 Execution
     --mode <exact|fast> (default: exact). EXACT output is bit-identical to the
@@ -116,6 +116,27 @@ USAGE
 
 fn print_help() {
     println!("{}", top_level_help());
+}
+
+#[cfg(test)]
+mod context_flags {
+    #[test]
+    fn qwen4_long_context_opt_in() {
+        for (value, expected) in [("262144", 262_144), ("512K", 524_288), ("1M", 1_048_576)] {
+            let mut i = 0;
+            let args = ["--max-seq-len".to_owned(), value.to_owned()];
+            assert_eq!(super::parse_context_tokens(&args, &mut i).unwrap(), expected);
+            assert_eq!(i, 1);
+        }
+    }
+}
+
+fn parse_context_tokens(args: &[String], idx: &mut usize) -> Result<usize, String> {
+    match args.get(*idx + 1).map(String::as_str) {
+        Some("512K" | "512k") => { *idx += 1; Ok(524_288) }
+        Some("1M" | "1m") => { *idx += 1; Ok(1_048_576) }
+        _ => Ok(parse_u64_flag(args, idx, "--max-seq-len")? as usize),
+    }
 }
 
 fn parse_u64_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<u64, String> {
@@ -1070,7 +1091,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
                 max_tokens = parse_u64_flag(args, &mut i, "--max-tokens")? as usize;
             }
             "--max-seq-len" => {
-                max_seq_len = Some(parse_u64_flag(args, &mut i, "--max-seq-len")? as usize);
+                max_seq_len = Some(parse_context_tokens(args, &mut i)?);
             }
             "--draft-steps" => {
                 draft_steps = parse_draft_steps_flag(args, &mut i)?;
@@ -1552,7 +1573,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
                 )?))
             }
             "--max-seq-len" => {
-                max_seq_len = Some(parse_u64_flag(args, &mut i, "--max-seq-len")? as usize);
+                max_seq_len = Some(parse_context_tokens(args, &mut i)?);
             }
             "--draft-steps" => {
                 draft_steps = parse_draft_steps_flag(args, &mut i)?;
@@ -3194,7 +3215,7 @@ impl EngineOptions {
         }
         match args[*i].as_str() {
             "--max-seq-len" => {
-                self.max_seq_len = Some(parse_u64_flag(args, i, "--max-seq-len")? as usize)
+                self.max_seq_len = Some(parse_context_tokens(args, i)?)
             }
             "--draft-steps" => self.draft_steps = parse_draft_steps_flag(args, i)?,
             "--exact-prefill" => self.exact_prefill = true,
@@ -3448,9 +3469,10 @@ fn run_serve(args: &[String]) -> Result<(), String> {
             }
             "--batch-lanes" => {
                 batch_lanes = parse_u64_flag(args, &mut i, "--batch-lanes")? as usize;
-                if !(1..=MAX_LANES).contains(&batch_lanes) {
+                let max = bare_model::qwen4_batch::MAX_QWEN4_LANES;
+                if !(1..=max).contains(&batch_lanes) {
                     return Err(format!(
-                        "--batch-lanes must be 1..={MAX_LANES}, got {batch_lanes}"
+                        "--batch-lanes must be 1..={max}, got {batch_lanes}"
                     ));
                 }
             }
@@ -3489,8 +3511,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     }
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), engine_options.use_spec)?;
     let qwen4 = is_qwen4_dir(&dir);
+    if !qwen4 && batch_lanes > MAX_LANES {
+        return Err(format!("--batch-lanes above {MAX_LANES} requires Qwen4"));
+    }
     if prefix_cache_ram_percent.is_some() && (!qwen4 || batch_lanes == 1) {
-        return Err("--prefix-cache-ram-percent requires Qwen4 multi-lane serving (--batch-lanes 2..=8)".into());
+        return Err("--prefix-cache-ram-percent requires Qwen4 multi-lane serving (--batch-lanes 2..=16)".into());
     }
     if qwen4 {
         let mut opts = qwen4_cli_opts(

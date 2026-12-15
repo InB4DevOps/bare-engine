@@ -76,6 +76,10 @@ impl<'a> Qwen4Startup<'a> {
             page_size,
             tap_bytes: tap_bytes(config, context, taps)?,
             draft_bytes,
+            shared_draft_bytes: match self.drafter {
+                Some((dir, cfg)) if page_size.is_some() => cfg.qwen4_shared_bytes(dir, fp8)?,
+                _ => 0,
+            },
             lora: self.lora,
             merge: self.merge,
         })
@@ -773,6 +777,7 @@ impl Qwen4Engine {
             max_seq_len,
         )?));
         let mut out: Vec<Box<dyn crate::qwen4_batch::Qwen4ServingLane>> = Vec::with_capacity(lanes);
+        let mut shared_draft = None;
         for slot in 0..lanes {
             let lane_ctx = CudaContext::primary(&device).map_err(cuda_err)?;
             let mut backend =
@@ -808,7 +813,7 @@ impl Qwen4Engine {
                 crate::startup::step(crate::startup::Step::Dflash);
             }
             let drafter = match drafter_dir {
-                Some(d) => Some(DFlash2Engine::load(d, &engine, guard, max_seq_len)?),
+                Some(d) => Some(DFlash2Engine::load_for_lane(d, &engine, guard, max_seq_len, &mut shared_draft)?),
                 None => None,
             };
             let mut spec = Qwen4SpecLane::new(engine, drafter, shortlist)?;

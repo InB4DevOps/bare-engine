@@ -353,6 +353,8 @@ pub mod qwen4 {
     /// Growing state per generated token (20.63 KiB).
     pub const STATE_BYTES_PER_TOKEN: u64 = ATTN_KV_BYTES_PER_TOKEN + QSA_INDEXER_BYTES_PER_TOKEN;
 
+    pub const SAFETY_BYTES: u64 = 2 * GIB + 512 * MIB;
+
     /// Hard cap on the advertised context length.
     pub const MAX_CONTEXT_TOKENS: usize = 1_048_576;
 
@@ -441,7 +443,7 @@ impl MemoryGuard {
         lanes: usize,
     ) -> Qwen4MemoryBudget {
         let lanes = lanes.max(1);
-        let safety_bytes = 2 * GIB + 512 * MIB;
+        let safety_bytes = qwen4::SAFETY_BYTES;
         let fixed_state_bytes = qwen4::fixed_state_bytes(lanes);
         let available_state_bytes = total_bytes
             .saturating_sub(os_reserve_bytes)
