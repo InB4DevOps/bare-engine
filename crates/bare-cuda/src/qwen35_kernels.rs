@@ -169,6 +169,8 @@ pub struct Qwen35Kernels {
     flash_verify: CUfunction,
     flash_verify_long: CUfunction,
     flash_verify_64k: CUfunction,
+    flash_prefix_one: CUfunction,
+    flash_tail_one: CUfunction,
     flash_pack: CUfunction,
     flash_packed: CUfunction,
     flash_packed_merge: CUfunction,
@@ -348,6 +350,55 @@ fn packed_attention_preserves_underflow_across_stripe_boundary() {
     assert_eq!(p[(10 * 6 * 4 + 2) * 258], 1.0);
 }
 
+#[test]
+#[ignore = "GB10"]
+fn one_row_prefix_matches_causal() {
+    use crate::{CudaContext, CudaDevice, DeviceBuffer};
+
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    let mut query = DeviceBuffer::alloc_managed(24 * 256 * 2).unwrap();
+    let mut cache = DeviceBuffer::alloc_managed(32769 * 1024 * 2).unwrap();
+    let bytes = Qwen35Kernels::attention_scratch_bytes(1);
+    let reference = DeviceBuffer::alloc_managed(bytes).unwrap();
+    let mut result = DeviceBuffer::alloc_managed(bytes + 64).unwrap();
+    unsafe {
+        for (i, x) in query.as_host_slice_mut::<u16>().iter_mut().enumerate() {
+            *x = 0x3d60 + (i % 512) as u16;
+        }
+        let mut rng = 19u32;
+        for x in cache.as_host_slice_mut::<u8>() {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            *x = (rng >> 24) as u8 & 0xdf;
+        }
+    }
+    let q = query.as_device_ptr(); // Also a non-unit BF16 scale.
+    let k = cache.as_device_ptr();
+    let v = k + 32769 * 1024;
+    let expected = reference.as_device_ptr();
+    let out = result.as_device_ptr() + 32;
+    let rows = 1u32;
+    for pos in [1023u32, 1024, 1055, 1056, 1279, 1280, 16383, 16384, 16385, 32768] {
+        unsafe { result.as_host_slice_mut::<u8>() }.fill(0xa5);
+        let used = kernels.try_one_row_prefix(&stream, q, k, v, q, pos, rows, out).unwrap();
+        assert_eq!(used, pos >= 1024);
+        if !used {
+            continue;
+        }
+        let tiles = (pos * 6 % 16 + 6).div_ceil(16);
+        launch(kernels.flash_verify_64k, (tiles, 16), 256, &stream,
+               args![q, k, v, q, pos, rows, expected]).unwrap();
+        stream.synchronize().unwrap();
+        let data = unsafe { result.as_host_slice::<u8>() };
+        assert_eq!(&data[..32], &[0xa5; 32]);
+        assert_eq!(&data[32 + bytes..], &[0xa5; 32]);
+        let reference = unsafe { reference.as_host_slice::<u8>() };
+        let mismatch = data[32..32 + bytes].iter().zip(reference).position(|(a, b)| a != b);
+        assert_eq!(mismatch, None, "partial byte at position {pos}");
+    }
+}
+
 const NVFP4_STAGE_BYTES: u32 = 128 * (128 + 16 + 128 + 16);
 /// Prefill chunks above the small-batch kernels' range on GB10. Keep
 /// packed gate/up output and downstream projection dispatch in sync.
@@ -453,6 +504,8 @@ impl Qwen35Kernels {
             flash_verify: get("qwen35_flash_verify")?,
             flash_verify_long: get("qwen35_flash_verify_long")?,
             flash_verify_64k: get("qwen35_flash_verify_64k")?,
+            flash_prefix_one: get("qwen35_flash_prefix_one")?,
+            flash_tail_one: get("qwen35_flash_tail_one")?,
             flash_pack: get("qwen35_flash_pack")?,
             flash_packed: get("qwen35_flash_packed")?,
             flash_packed_merge: get("qwen35_flash_packed_merge")?,
@@ -1300,6 +1353,21 @@ impl Qwen35Kernels {
         )
     }
 
+    fn try_one_row_prefix(
+        &self, stream: &CudaStream, query: u64, kc: u64, vc: u64, k_scale: u64,
+        position: u32, rows: u32, scratch: u64,
+    ) -> Result<bool, CudaError> {
+        // As in SoloSpec, the final stripe must lie entirely in split 3.
+        if rows != 1 || position < 1024 || !(kc | vc).is_multiple_of(16) {
+            return Ok(false);
+        }
+        for (kernel, blocks) in [(self.flash_prefix_one, 16), (self.flash_tail_one, 4)] {
+            launch(kernel, (1, blocks), 128, stream,
+                   args![query, kc, vc, k_scale, position, scratch])?;
+        }
+        Ok(true)
+    }
+
     /// Append projected BF16 rows and emit gated BF16 `[rows,24,256]` for o_proj.
     /// `q_gate` is contiguous `[rows,24,2,256]`; `key,value` are `[rows,4,256]`.
     /// `position` is the number of committed cache rows. No position is advanced.
@@ -1418,6 +1486,12 @@ impl Qwen35Kernels {
                     )?;
                 }
                 return Ok(());
+            }
+            if self.try_one_row_prefix(stream, out, kc, vc, k_scale, position, rows, scratch)? {
+                return launch(
+                    self.merge_gate, (rows, 24), 256, stream,
+                    args![scratch, splits, v_scale, q_gate, out],
+                );
             }
             let (kernel, tiles, threads) = if rows <= 8 {
                 let tiles = ((u64::from(position) * 6 % 16 + u64::from(rows) * 6).div_ceil(16)) as u32;

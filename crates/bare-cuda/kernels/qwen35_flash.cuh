@@ -347,9 +347,9 @@ __device__ __forceinline__ void flash_body(
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const size_t head = index + r * 8;
-        if constexpr (!grouped) {
-            if (head < first || head >= first + size_t(rows) * 6) continue;
-        } else {
+        // Prefix tiles can also be partial when decoding a single row.
+        if (head < first || head >= first + size_t(rows) * 6) continue;
+        if constexpr (grouped) {
             // At a split crossing each width computes the entire query tile,
             // but only the width matching this node may publish its partials.
             if (path && (prefix + path[head / 6 * 33]) / 256 != position / 256) continue;
@@ -399,4 +399,20 @@ extern "C" __global__ void qwen35_flash_verify_64k(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
     uint32_t position, uint32_t rows, float* partials) {
     flash_body<false, 8, true>(query, keys, values, k_scale, position, rows, partials, blockIdx.y / 4);
+}
+
+// Only six queries per KV head. Stage whole prefix stripes asynchronously,
+// then continue split 3 through the residual stripe including the current key.
+extern "C" __global__ void qwen35_flash_prefix_one(
+    const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
+    uint32_t position, float* partials) {
+    flash_body<false, 2, false, FlashMode::Prefix>(query, keys, values, k_scale,
+        position, 1, partials, blockIdx.y / 4, position);
+}
+
+extern "C" __global__ void qwen35_flash_tail_one(
+    const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
+    uint32_t position, float* partials) {
+    flash_body<false, 4, false, FlashMode::Tail>(query, keys, values, k_scale,
+        position, 1, partials, blockIdx.y, position);
 }
