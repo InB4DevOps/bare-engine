@@ -879,7 +879,7 @@ fn command(
         "/help" => {
             let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
             let commands = [
-                pair("/model [id]", "switch model or LoRA"),
+                pair("/model [id|url]", "list or switch served model"),
                 pair("/think [mode]", "expand or toggle"),
                 pair("/effort [lvl]", "off, low, med, high"),
                 pair("/temp <n>", "sampling temperature"),
@@ -1939,6 +1939,31 @@ fn repl(
             if display.rich() {
                 display.put(out, Row::new().gap(MARGIN).text(prompt.trim(), MUTED))?;
             }
+            let (cmd_name, cmd_arg) = prompt
+                .trim()
+                .split_once(char::is_whitespace)
+                .unwrap_or((prompt.trim(), ""));
+            if cmd_name == "/model" {
+                if let Transport::Http(ref mut http) = transport {
+                    if let Some(notice) = handle_http_model_command(
+                        cmd_arg.trim(),
+                        http,
+                        &mut settings,
+                        &display,
+                        out,
+                    )? {
+                        if display.rich() && !start_shown {
+                            clear_screen(out, &display)?;
+                            for row in header_rows(&transport, &settings, &display) {
+                                display.put(out, row)?;
+                            }
+                        }
+                        status_notice(out, &display, &notice)?;
+                    }
+                    out.flush()?;
+                    continue;
+                }
+            }
             let base = transport.base_model_id().to_owned();
             let models = transport.available_models().to_vec();
             let next = command(
@@ -2534,11 +2559,306 @@ impl HttpConnection {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServedModel {
+    url: String,
+    authority: String,
+    id: String,
+    is_base: bool,
+}
+
+enum ModelTarget<'a> {
+    Switch(&'a ServedModel),
+    ConnectUrl(String),
+    SameServer(String),
+    Ambiguous(Vec<&'a ServedModel>),
+    OutOfRange(usize),
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+fn probe_models_at(
+    url: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<ServedModel>, String> {
+    let conn = HttpConnection::new(url, api_key.map(str::to_owned), timeout, timeout)?;
+    let response = conn.get_json("/v1/models")?;
+    let endpoint_url = conn.endpoint.url();
+    let authority = conn.endpoint.authority;
+    let models = response["data"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .filter_map(|(i, item)| {
+                    item["id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(|id| ServedModel {
+                            url: endpoint_url.clone(),
+                            authority: authority.clone(),
+                            id: id.to_owned(),
+                            is_base: i == 0,
+                        })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(models)
+}
+
+fn discover_served_models(http: &HttpClient) -> Vec<ServedModel> {
+    let probe_timeout = Duration::from_millis(200);
+    let api_key = http.connection.api_key.as_deref();
+    let current_url = http.connection.endpoint.url();
+    let mut out = match probe_models_at(&current_url, api_key, probe_timeout) {
+        Ok(models) if !models.is_empty() => models,
+        _ => http
+            .available_models
+            .iter()
+            .enumerate()
+            .map(|(i, id)| ServedModel {
+                url: current_url.clone(),
+                authority: http.connection.endpoint.authority.clone(),
+                id: id.clone(),
+                is_base: i == 0,
+            })
+            .collect(),
+    };
+    if is_loopback_host(&http.connection.endpoint.host) {
+        let current_port = http.connection.endpoint.port;
+        for port in 8080..=8089 {
+            if port == current_port {
+                continue;
+            }
+            let url = format!("http://127.0.0.1:{port}");
+            if let Ok(models) = probe_models_at(&url, api_key, probe_timeout) {
+                out.extend(models);
+            }
+        }
+    }
+    out
+}
+
+fn resolve_served_model<'a>(
+    arg: &str,
+    current_url: &str,
+    current_base: &str,
+    served: &'a [ServedModel],
+) -> ModelTarget<'a> {
+    if arg.starts_with("http://") || arg.starts_with("https://") {
+        return ModelTarget::ConnectUrl(arg.to_owned());
+    }
+    if let Some(port_str) = arg.strip_prefix(':') {
+        if port_str.parse::<u16>().is_ok_and(|p| p > 0) {
+            return ModelTarget::ConnectUrl(format!("http://127.0.0.1{arg}"));
+        }
+    }
+    if arg == "base" {
+        return ModelTarget::SameServer(current_base.to_owned());
+    }
+    if !arg.is_empty() && arg.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(idx) = arg.parse::<usize>() {
+            if idx >= 1 && idx <= served.len() {
+                return ModelTarget::Switch(&served[idx - 1]);
+            }
+            if !served.is_empty() {
+                return ModelTarget::OutOfRange(served.len());
+            }
+        }
+    }
+    let exact: Vec<&ServedModel> = served.iter().filter(|m| m.id == arg).collect();
+    if let Some(m) = exact.iter().find(|m| m.url == current_url) {
+        return ModelTarget::Switch(m);
+    }
+    if exact.len() == 1 {
+        return ModelTarget::Switch(exact[0]);
+    }
+    if exact.len() > 1 {
+        return ModelTarget::Ambiguous(exact);
+    }
+    let arg_lower = arg.to_ascii_lowercase();
+    let short_matches: Vec<&ServedModel> = served
+        .iter()
+        .filter(|m| short_model_name(&m.id).eq_ignore_ascii_case(arg))
+        .collect();
+    if let Some(m) = short_matches.iter().find(|m| m.url == current_url) {
+        return ModelTarget::Switch(m);
+    }
+    if short_matches.len() == 1 {
+        return ModelTarget::Switch(short_matches[0]);
+    }
+    if short_matches.len() > 1 {
+        return ModelTarget::Ambiguous(short_matches);
+    }
+    let sub_matches: Vec<&ServedModel> = served
+        .iter()
+        .filter(|m| m.id.to_ascii_lowercase().contains(&arg_lower))
+        .collect();
+    if sub_matches.len() == 1 {
+        return ModelTarget::Switch(sub_matches[0]);
+    }
+    if sub_matches.len() > 1 {
+        return ModelTarget::Ambiguous(sub_matches);
+    }
+    ModelTarget::SameServer(arg.to_owned())
+}
+
+fn handle_http_model_command(
+    arg: &str,
+    http: &mut HttpClient,
+    settings: &mut Settings,
+    display: &Display,
+    out: &mut impl Write,
+) -> io::Result<Option<String>> {
+    if arg.is_empty() {
+        http.discovered_models = discover_served_models(http);
+        let current_url = http.connection.endpoint.url();
+        let active_effective = match settings.model.as_deref() {
+            Some(m) if !m.is_empty() && m != "base" => m,
+            _ => http.model.as_str(),
+        };
+        if http.discovered_models.is_empty() {
+            status_notice(
+                out,
+                display,
+                &format!(
+                    "Active model {} ({})",
+                    short_model_name(active_effective),
+                    display_text(&http.connection.endpoint.authority)
+                ),
+            )?;
+            return Ok(None);
+        }
+        let rows: Vec<(String, String)> = http
+            .discovered_models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let mark = if m.url == current_url && m.id == active_effective {
+                    "●"
+                } else {
+                    "○"
+                };
+                let role = if m.is_base { "base" } else { "LoRA" };
+                (
+                    format!("{}. {mark} {}", i + 1, short_model_name(&m.id)),
+                    format!("{role} · {}", display_text(&m.authority)),
+                )
+            })
+            .collect();
+        let title = format!(
+            "MODELS AND SERVERS · Active {} ({})",
+            short_model_name(active_effective),
+            display_text(&http.connection.endpoint.authority)
+        );
+        render_columns(out, display, (title.as_str(), &rows[..]), None)?;
+        status_notice(out, display, "Use /model <number|name|url> to switch.")?;
+        return Ok(None);
+    }
+
+    if http.discovered_models.is_empty() || !arg.chars().all(|c| c.is_ascii_digit()) {
+        http.discovered_models = discover_served_models(http);
+    }
+    let current_url = http.connection.endpoint.url();
+    let current_base = http.base_model.clone();
+    let served = http.discovered_models.clone();
+    match resolve_served_model(arg, &current_url, &current_base, &served) {
+        ModelTarget::Switch(target) => {
+            if target.url != current_url {
+                match HttpClient::connect(
+                    &target.url,
+                    http.connection.api_key.clone(),
+                    Some(target.id.clone()),
+                ) {
+                    Ok(mut next_http) => {
+                        next_http.discovered_models = served.clone();
+                        *http = next_http;
+                        settings.model = Some(target.id.clone());
+                        Ok(Some(format!(
+                            "Switched to {} ({})",
+                            short_model_name(&target.id),
+                            display_text(&target.authority)
+                        )))
+                    }
+                    Err(e) => {
+                        error_notice(out, display, &format!("Could not switch to {}: {e}", target.url))?;
+                        Ok(None)
+                    }
+                }
+            } else {
+                http.model = target.id.clone();
+                settings.model = Some(target.id.clone());
+                Ok(Some(format!(
+                    "Switched to {} ({})",
+                    short_model_name(&target.id),
+                    display_text(&target.authority)
+                )))
+            }
+        }
+        ModelTarget::ConnectUrl(url) => {
+            match HttpClient::connect(&url, http.connection.api_key.clone(), None) {
+                Ok(mut next_http) => {
+                    next_http.discovered_models = discover_served_models(&next_http);
+                    let notice = format!(
+                        "Switched to {} ({})",
+                        short_model_name(&next_http.model),
+                        display_text(&next_http.connection.endpoint.authority)
+                    );
+                    settings.model = Some(next_http.model.clone());
+                    *http = next_http;
+                    Ok(Some(notice))
+                }
+                Err(e) => {
+                    error_notice(out, display, &format!("Could not connect to {url}: {e}"))?;
+                    Ok(None)
+                }
+            }
+        }
+        ModelTarget::SameServer(id) => {
+            settings.model = Some(id.clone());
+            http.model = id.clone();
+            Ok(Some(format!(
+                "Switched to {} ({})",
+                short_model_name(&id),
+                display_text(&http.connection.endpoint.authority)
+            )))
+        }
+        ModelTarget::Ambiguous(matches) => {
+            let options: Vec<String> = matches
+                .iter()
+                .map(|m| format!("{} ({})", short_model_name(&m.id), m.authority))
+                .collect();
+            error_notice(
+                out,
+                display,
+                &format!(
+                    "Ambiguous model '{arg}': matches {}. Use number or full URL.",
+                    options.join(", ")
+                ),
+            )?;
+            Ok(None)
+        }
+        ModelTarget::OutOfRange(max) => {
+            error_notice(
+                out,
+                display,
+                &format!("Model index {arg} out of range (1..={max})."),
+            )?;
+            Ok(None)
+        }
+    }
+}
+
 struct HttpClient {
     connection: HttpConnection,
     base_model: String,
     model: String,
     available_models: Vec<String>,
+    discovered_models: Vec<ServedModel>,
 }
 
 impl HttpClient {
@@ -2577,6 +2897,7 @@ impl HttpClient {
             base_model,
             model: active,
             available_models,
+            discovered_models: Vec::new(),
         })
     }
 
@@ -2861,6 +3182,7 @@ mod tests {
             base_model: base.into(),
             model: base.into(),
             available_models: Vec::new(),
+            discovered_models: Vec::new(),
         })
     }
 
@@ -3625,5 +3947,153 @@ mod tests {
         )
         .unwrap();
         assert_exact_thinker_output(&String::from_utf8(output).unwrap());
+    }
+
+    #[test]
+    fn resolve_served_model_handles_indices_names_and_urls() {
+        let served = vec![
+            ServedModel {
+                url: "http://127.0.0.1:8080".into(),
+                authority: "127.0.0.1:8080".into(),
+                id: "/home/u/Qwen4-35B-A3B".into(),
+                is_base: true,
+            },
+            ServedModel {
+                url: "http://127.0.0.1:8080".into(),
+                authority: "127.0.0.1:8080".into(),
+                id: "hermes".into(),
+                is_base: false,
+            },
+            ServedModel {
+                url: "http://127.0.0.1:8081".into(),
+                authority: "127.0.0.1:8081".into(),
+                id: "thinkingmachines/Inkling-2-Mini".into(),
+                is_base: true,
+            },
+        ];
+        let cur_url = "http://127.0.0.1:8080";
+        let cur_base = "/home/u/Qwen4-35B-A3B";
+
+        assert!(matches!(
+            resolve_served_model("3", cur_url, cur_base, &served),
+            ModelTarget::Switch(m) if m.id == "thinkingmachines/Inkling-2-Mini" && m.url == "http://127.0.0.1:8081"
+        ));
+        assert!(matches!(
+            resolve_served_model("9", cur_url, cur_base, &served),
+            ModelTarget::OutOfRange(3)
+        ));
+        assert!(matches!(
+            resolve_served_model("inkling-2-mini", cur_url, cur_base, &served),
+            ModelTarget::Switch(m) if m.url == "http://127.0.0.1:8081"
+        ));
+        assert!(matches!(
+            resolve_served_model("inkling", cur_url, cur_base, &served),
+            ModelTarget::Switch(m) if m.url == "http://127.0.0.1:8081"
+        ));
+        assert!(matches!(
+            resolve_served_model("base", cur_url, cur_base, &served),
+            ModelTarget::SameServer(s) if s == cur_base
+        ));
+        assert!(matches!(
+            resolve_served_model(":8081", cur_url, cur_base, &served),
+            ModelTarget::ConnectUrl(u) if u == "http://127.0.0.1:8081"
+        ));
+        assert!(matches!(
+            resolve_served_model("http://10.0.0.2:9000", cur_url, cur_base, &served),
+            ModelTarget::ConnectUrl(u) if u == "http://10.0.0.2:9000"
+        ));
+        assert!(matches!(
+            resolve_served_model("custom-lora", cur_url, cur_base, &served),
+            ModelTarget::SameServer(s) if s == "custom-lora"
+        ));
+    }
+
+    #[test]
+    fn handle_http_model_command_switches_between_served_models() {
+        struct ModelServer(&'static str);
+        impl InferenceBackend for ModelServer {
+            fn model_id(&self) -> &str {
+                self.0
+            }
+            fn generate_stream(
+                &mut self,
+                _: &GenerateParams,
+                _: &mut dyn FnMut(StreamEvent) -> bool,
+            ) -> Result<GenerateStats, String> {
+                Ok(GenerateStats::default())
+            }
+        }
+
+        let l1 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let u1 = format!("http://{}", l1.local_addr().unwrap());
+        let l2 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let u2 = format!("http://{}", l2.local_addr().unwrap());
+
+        let s1 = thread::spawn(move || {
+            bare_server::serve_connections(
+                l1.incoming().take(1),
+                ModelServer("qwen4-base"),
+                bare_server::ServeConfig::default(),
+            )
+            .unwrap();
+        });
+        let s2 = thread::spawn(move || {
+            bare_server::serve_connections(
+                l2.incoming().take(3),
+                ModelServer("thinkingmachines/Inkling-2-Mini"),
+                bare_server::ServeConfig::default(),
+            )
+            .unwrap();
+        });
+
+        let mut http = HttpClient::connect(&u1, None, None).unwrap();
+        assert_eq!(http.model, "qwen4-base");
+        http.discovered_models = vec![
+            ServedModel {
+                url: u1.clone(),
+                authority: http.connection.endpoint.authority.clone(),
+                id: "qwen4-base".into(),
+                is_base: true,
+            },
+            ServedModel {
+                url: u2.clone(),
+                authority: u2.strip_prefix("http://").unwrap().to_owned(),
+                id: "thinkingmachines/Inkling-2-Mini".into(),
+                is_base: true,
+            },
+        ];
+
+        let mut settings = Settings::default();
+        let mut out = Vec::new();
+        let notice = handle_http_model_command(
+            "2",
+            &mut http,
+            &mut settings,
+            &Display::default(),
+            &mut out,
+        )
+        .unwrap();
+        assert!(notice.is_some());
+        assert_eq!(http.connection.endpoint.url(), u2);
+        assert_eq!(http.model, "thinkingmachines/Inkling-2-Mini");
+        assert_eq!(
+            settings.model.as_deref(),
+            Some("thinkingmachines/Inkling-2-Mini")
+        );
+
+        let mut out2 = Vec::new();
+        let notice2 = handle_http_model_command(
+            &u2,
+            &mut http,
+            &mut settings,
+            &Display::default(),
+            &mut out2,
+        )
+        .unwrap();
+        assert!(notice2.is_some());
+        assert_eq!(http.connection.endpoint.url(), u2);
+
+        s1.join().unwrap();
+        s2.join().unwrap();
     }
 }
