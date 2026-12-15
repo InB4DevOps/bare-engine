@@ -76,6 +76,33 @@ fn draft_ranges(pos: u32, draft: bool, recent: u32) -> Option<(u32, u32)> {
     (draft && pos > 32768 && start > SINK).then_some((SINK, start))
 }
 
+/// Greedy verifier IDs are independent of proposal hints, which mask a token
+/// and rank ties differently. Reuse the eight-row reduction scratch in order.
+///
+/// # Safety
+/// Provide 32 live FP32 rows with `stride >= vocab > 0` and a disjoint
+/// output of 32 u32 IDs. Order all uses of `dense` scratch on this stream.
+pub unsafe fn solo_argmax(
+    dense: &InklingKernels,
+    stream: &CudaStream,
+    logits: u64,
+    vocab: i32,
+    stride: i32,
+    out: u64,
+) -> Result<(), CudaError> {
+    for row in [0u64, 8, 16, 24] {
+        dense.argmax_rows_strided(
+            stream,
+            8,
+            logits + row * stride as u64 * 4,
+            vocab,
+            stride,
+            out + row * 4,
+        )?;
+    }
+    Ok(())
+}
+
 impl Qwen35Kernels {
     fn solo_grouped(
         &self,
@@ -440,6 +467,43 @@ impl Qwen35Kernels {
 mod tests {
     use super::*;
     use crate::{CudaContext, CudaDevice, DeviceBuffer};
+
+    #[test]
+    #[ignore = "GB10"]
+    fn solo_argmax_respects_padding_ties_and_batch_boundaries() {
+        const VOCAB: usize = 248077;
+        const STRIDE: usize = 248320;
+        let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+        let stream = CudaStream::new().unwrap();
+        let dense = InklingKernels::load().unwrap();
+        let mut logits = DeviceBuffer::alloc_managed(32 * STRIDE * 4).unwrap();
+        let mut out = DeviceBuffer::alloc_managed(34 * 4).unwrap();
+        let mut expected = [u32::MAX; 34];
+        unsafe {
+            out.as_host_slice_mut::<u32>().fill(u32::MAX);
+            let data = logits.as_host_slice_mut::<f32>();
+            for (i, row) in data.as_chunks_mut::<STRIDE>().0.iter_mut().enumerate() {
+                row[..VOCAB].fill(-10.0);
+                row[VOCAB..].fill(100.0);
+                let winner = match i {
+                    7 => 248063, // The proposal mask is a valid verifier ID.
+                    31 => VOCAB - 1,
+                    _ => i * 6337 + 255,
+                };
+                row[winner] = 4.0;
+                if winner + 257 < VOCAB {
+                    row[winner + 257] = 4.0;
+                }
+                expected[i + 1] = winner as u32;
+            }
+            solo_argmax(
+                &dense, &stream, logits.as_device_ptr(), VOCAB as i32, STRIDE as i32,
+                out.as_device_ptr() + 4,
+            ).unwrap();
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(unsafe { out.as_host_slice::<u32>() }, expected);
+    }
 
     #[test]
     fn solo_split_groups() {

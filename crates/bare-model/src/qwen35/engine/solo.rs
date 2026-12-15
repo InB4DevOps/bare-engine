@@ -513,16 +513,15 @@ impl Qwen35Engine {
                         s.lattice.as_device_ptr(),
                     )
                     .map_err(cuda)?;
-                s.dense
-                    .argmax_rows_strided(
-                        &self.stream,
-                        BLOCK as u32,
-                        s.scores.as_device_ptr(),
-                        self.sampleable_vocab as i32,
-                        VOCAB as i32,
-                        s.work.as_device_ptr(),
-                    )
-                    .map_err(cuda)?;
+                solo_argmax(
+                    &s.dense,
+                    &self.stream,
+                    s.scores.as_device_ptr(),
+                    self.sampleable_vocab as i32,
+                    VOCAB as i32,
+                    s.work.as_device_ptr(),
+                )
+                .map_err(cuda)?;
             }
         }
         self.stream.synchronize().map_err(cuda)
