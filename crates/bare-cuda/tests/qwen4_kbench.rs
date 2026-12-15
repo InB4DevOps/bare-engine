@@ -2128,6 +2128,133 @@ fn qwen4_hc_stage3_all_paths_match_reference_bitexact() {
     }
 }
 
+/// Phase 4 A1: the decode HC kernels (`m` = 1..=8) must stay byte-identical to the frozen
+/// pre-Phase-4 kernels (`*_v0`). Also prints per-kernel DRAM bandwidth: the timed loop cycles
+/// through `HC_DEC_COPIES` distinct weight sets (64 MiB total, > GB10's 24 MiB L2), like the 80
+/// distinct HC weight pairs a real decode step streams.
+const HC_DEC_COPIES: usize = 8;
+const GB10_PEAK_GBS: f64 = 273.0;
+
+#[test]
+fn qwen4_hc_decode_kernels_match_v0_bitexact() {
+    let Some(g) = gpu() else { return };
+    const B: usize = std::mem::size_of::<u16>();
+    let mut rng = Rng(0x4843_4445_4344);
+    let mut normed_f = rng.bf_vec(8 * RESID, 2.0);
+    for i in (0..8 * RESID).step_by(41) {
+        normed_f[i] = -0.0f32;
+    }
+    for i in (5..8 * RESID).step_by(997) {
+        normed_f[i] = 0.0f32;
+    }
+    let normed = up(&bf_bytes(&normed_f));
+    // Weight scales span tiny/large dots so silu/sigmoid saturate on some outputs.
+    let scales = [(0.02f32, 0.15f32), (0.002, 0.02), (0.2, 1.5), (0.05, 0.5)];
+    let downs: Vec<DeviceBuffer> = (0..HC_DEC_COPIES)
+        .map(|i| up(&bf_bytes(&rng.bf_vec(HC_LOWRANK * RESID, scales[i % 4].0))))
+        .collect();
+    let ups: Vec<DeviceBuffer> = (0..HC_DEC_COPIES)
+        .map(|i| up(&bf_bytes(&rng.bf_vec(RESID * HC_LOWRANK, scales[i % 4].1))))
+        .collect();
+    let s_bytes = 8 * HC_LOWRANK * B;
+    let x_bytes = 8 * HIDDEN * B;
+    let guard = 4096;
+
+    for m in 1..=8usize {
+        for w in 0..HC_DEC_COPIES {
+            let s_old = up(&vec![0x5a; s_bytes + guard]);
+            let s_new = up(&vec![0x5a; s_bytes + guard]);
+            g.k.hc_down_decode_v0(&g.s, p(&normed), p(&downs[w]), p(&s_old), m)
+                .unwrap();
+            g.k.hc_down_decode(&g.s, p(&normed), p(&downs[w]), p(&s_new), m)
+                .unwrap();
+            let (a, b) = (
+                g.dl(p(&s_old), s_bytes + guard),
+                g.dl(p(&s_new), s_bytes + guard),
+            );
+            if let Some(i) = (0..a.len()).find(|&i| a[i] != b[i]) {
+                panic!(
+                    "hc_down_decode m={m} w={w}: byte {i} differs ({:#04x} vs {:#04x})",
+                    a[i], b[i]
+                );
+            }
+            let x_old = up(&vec![0xa5; x_bytes + guard]);
+            let x_new = up(&vec![0xa5; x_bytes + guard]);
+            g.k.hc_up_mix_decode_v0(&g.s, p(&s_old), p(&ups[w]), p(&normed), p(&x_old), m)
+                .unwrap();
+            g.k.hc_up_mix_decode(&g.s, p(&s_old), p(&ups[w]), p(&normed), p(&x_new), m)
+                .unwrap();
+            let (a, b) = (
+                g.dl(p(&x_old), x_bytes + guard),
+                g.dl(p(&x_new), x_bytes + guard),
+            );
+            if let Some(i) = (0..a.len()).find(|&i| a[i] != b[i]) {
+                panic!(
+                    "hc_up_mix_decode m={m} w={w}: byte {i} differs ({:#04x} vs {:#04x})",
+                    a[i], b[i]
+                );
+            }
+        }
+    }
+
+    let scratch = zeros(s_bytes);
+    let mixed = zeros(x_bytes);
+    let w_bytes = (HC_LOWRANK * RESID * B) as f64;
+    let gbs = |us: f64| w_bytes / (us * 1e3);
+    let pct = |us: f64| 100.0 * gbs(us) / GB10_PEAK_GBS;
+    // Median of 7 trials of 200 launches; old and new trials are interleaved.
+    println!("hc decode (cold weights, {HC_DEC_COPIES} rotating 4 MiB sets, median of 7): us | GB/s | % of {GB10_PEAK_GBS} GB/s");
+    for m in 1..=8usize {
+        let mut it = 0usize;
+        let mut t = [[0.0f64; 7]; 4];
+        for trial in 0..7 {
+            t[0][trial] = time_us(&g, 200, || {
+                it += 1;
+                g.k.hc_down_decode_v0(
+                    &g.s,
+                    p(&normed),
+                    p(&downs[it % HC_DEC_COPIES]),
+                    p(&scratch),
+                    m,
+                )
+                .unwrap()
+            });
+            t[1][trial] = time_us(&g, 200, || {
+                it += 1;
+                g.k.hc_down_decode(
+                    &g.s,
+                    p(&normed),
+                    p(&downs[it % HC_DEC_COPIES]),
+                    p(&scratch),
+                    m,
+                )
+                .unwrap()
+            });
+            t[2][trial] = time_us(&g, 200, || {
+                it += 1;
+                let w = &ups[it % HC_DEC_COPIES];
+                g.k.hc_up_mix_decode_v0(&g.s, p(&scratch), p(w), p(&normed), p(&mixed), m)
+                    .unwrap()
+            });
+            t[3][trial] = time_us(&g, 200, || {
+                it += 1;
+                let w = &ups[it % HC_DEC_COPIES];
+                g.k.hc_up_mix_decode(&g.s, p(&scratch), p(w), p(&normed), p(&mixed), m)
+                    .unwrap()
+            });
+        }
+        let [d0, d1, u0, u1] = t.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            v[3]
+        });
+        println!(
+            "  m={m}: down v0 {d0:6.2} us {:5.0} GB/s {:3.0}% -> new {d1:6.2} us {:5.0} GB/s {:3.0}% | \
+             up_mix v0 {u0:6.2} us {:5.0} GB/s {:3.0}% -> new {u1:6.2} us {:5.0} GB/s {:3.0}%",
+            gbs(d0), pct(d0), gbs(d1), pct(d1), gbs(u0), pct(u0), gbs(u1), pct(u1)
+        );
+    }
+}
+
 #[test]
 fn qwen4_hc_combine_rmsnorm_matches_sequential_inplace_and_outofplace_bitexact() {
     let Some(g) = gpu() else { return };
