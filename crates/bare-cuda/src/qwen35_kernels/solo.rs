@@ -13,6 +13,7 @@ pub(super) struct Kernels {
     short: CUfunction,
     long: CUfunction,
     prefix: CUfunction,
+    prefix_mixed: CUfunction,
     tail: CUfunction,
     lora_down: CUfunction,
     add: CUfunction,
@@ -35,6 +36,7 @@ impl Kernels {
             short: get("solo_short")?,
             long: get("solo_long")?,
             prefix: get("solo_prefix")?,
+            prefix_mixed: get("solo_prefix_mixed")?,
             tail: get("solo_tail")?,
             lora_down: get("solo_lora_down")?,
             add: get("solo_add")?,
@@ -52,7 +54,79 @@ impl Kernels {
     }
 }
 
+fn split_groups(pos: u32, draft: bool) -> u32 {
+    1 + u32::from(!draft && pos % 256 > 224)
+}
+
+// At 192K and above the longer window paid for itself in fewer adapter
+// calls on the coding turns (see the Qwen3.8 recipe).
+fn draft_recent(pos: u32) -> u32 {
+    if pos >= 196608 {
+        32768
+    } else {
+        16384
+    }
+}
+
+// Keep [0, sink) and [start, pos) in original positions. Only complete
+// stripes can be omitted; the tail includes the ragged suffix and all masks.
+fn draft_ranges(pos: u32, draft: bool, recent: u32) -> Option<(u32, u32)> {
+    const SINK: u32 = 1024;
+    let start = (pos / 32 * 32).checked_sub(recent)?;
+    (draft && pos > 32768 && start > SINK).then_some((SINK, start))
+}
+
 impl Qwen35Kernels {
+    fn solo_grouped(
+        &self,
+        stream: &CudaStream,
+        out: u64,
+        kc: u64,
+        vc: u64,
+        ks: u64,
+        pos: u32,
+        paths: u64,
+        scratch: u64,
+        recent: u32,
+    ) -> Result<(), CudaError> {
+        // Null paths are exclusive to the adapter. Prepare QKV and RoPE at
+        // the real position, but partition the selected stripes contiguously.
+        let skip = draft_ranges(pos, paths == 0, recent).map_or(0, |(sink, start)| start - sink);
+        let pos = pos - skip;
+        // Six tiles of 32 queries cover 32 nodes x six heads per KV head.
+        // A width group contains four KV heads x four splits.
+        let groups = split_groups(pos, paths == 0);
+        if groups == 1 && skip == 0 {
+            launch(
+                self.solo.prefix,
+                (6, 16),
+                128,
+                stream,
+                args![out, kc, vc, ks, pos, paths, scratch],
+            )?;
+        } else {
+            launch(
+                self.solo.prefix_mixed,
+                (6, 16 * groups),
+                128,
+                stream,
+                args![out, kc, vc, ks, pos, paths, scratch, skip],
+            )?;
+        }
+        // All tail rows lie after the gap. Each plane has 4 x 256 FP8
+        // values per row. For verification skip is always zero.
+        let offset = u64::from(skip) * 4 * 256;
+        let kc = kc + offset;
+        let vc = vc + offset;
+        launch(
+            self.solo.tail,
+            (32, 4),
+            128,
+            stream,
+            args![out, kc, vc, ks, pos, paths, scratch],
+        )
+    }
+
     /// # Safety
     /// As `full_attention` for 32 rows. `paths` is null (draft) or
     /// [32,33] i32 rows of depth followed by valid root-to-node indices.
@@ -102,21 +176,17 @@ impl Qwen35Kernels {
         // Split widths increase every 256 positions. A draft has one
         // visibility limit, but a tree straddling a boundary may have two.
         // At >=1024 all tree keys are guaranteed to fall in the fourth split.
-        if pos >= 1024 && (paths == 0 || pos % 256 <= 224) {
-            // Six tiles of 32 queries cover 32 nodes x six heads per KV head.
-            launch(
-                self.solo.prefix,
-                (6, 16),
-                128,
+        if pos >= 1024 {
+            self.solo_grouped(
                 stream,
-                args![out, kc, vc, ks, pos, paths, scratch],
-            )?;
-            launch(
-                self.solo.tail,
-                (32, 4),
-                128,
-                stream,
-                args![out, kc, vc, ks, pos, paths, scratch],
+                out,
+                kc,
+                vc,
+                ks,
+                pos,
+                paths,
+                scratch,
+                draft_recent(pos),
             )?;
         } else if pos + 32 > 256 {
             launch(
@@ -330,5 +400,185 @@ impl Qwen35Kernels {
             stream,
             args![head, top, root, norm, child, unary, mixed, scores],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CudaContext, CudaDevice, DeviceBuffer};
+
+    #[test]
+    fn solo_split_groups() {
+        assert_eq!(split_groups(65536 - 31, false), 2);
+        assert_eq!(split_groups(65536 - 32, false), 1);
+        assert_eq!(split_groups(65536 - 1, true), 1);
+    }
+
+    #[test]
+    fn draft_ranges_are_disjoint() {
+        assert_eq!(draft_recent(196607), 16384);
+        assert_eq!(draft_recent(196608), 32768);
+        assert_eq!(draft_recent(261856), 32768);
+        assert_eq!(draft_ranges(65537, true, 32768), Some((1024, 32768)));
+        assert_eq!(draft_ranges(65537, false, 32768), None);
+        assert_eq!(draft_ranges(32768, true, 16384), None);
+        assert_eq!(draft_ranges(32769, true, 16384), Some((1024, 16384)));
+        assert_eq!(draft_ranges(33793, true, 32768), None);
+        assert_eq!(draft_ranges(65537, true, 65536), None);
+    }
+
+    fn inputs(capacity: usize) -> (DeviceBuffer, DeviceBuffer) {
+        let mut query = DeviceBuffer::alloc_managed(32 * 24 * 512 * 2).unwrap();
+        let mut cache = DeviceBuffer::alloc_managed(capacity * 1024 * 2).unwrap();
+        // Deterministic finite BF16 queries and FP8 keys/values. The query
+        // buffer also supplies nonzero scales and gate inputs to the merge.
+        unsafe {
+            for (i, x) in query.as_host_slice_mut::<u16>().iter_mut().enumerate() {
+                *x = 0x3e00 + (i % 311) as u16;
+            }
+            let mut rng = 7u32;
+            for x in cache.as_host_slice_mut::<u8>() {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                *x = (rng >> 24) as u8 & 0xbf;
+            }
+        }
+        (query, cache)
+    }
+
+    fn attention_bytes(
+        kernels: &Qwen35Kernels,
+        stream: &CudaStream,
+        q: u64,
+        guard: u8,
+        attention: impl FnOnce(u64) -> Result<(), CudaError>,
+    ) -> Vec<u8> {
+        const PARTS: usize = 32 * 24 * 4 * 258 * 4;
+        const OUT: usize = 32 * 24 * 256 * 2;
+        let mut buffer = DeviceBuffer::alloc_managed(PARTS + OUT + 64).unwrap();
+        let scratch = buffer.as_device_ptr() + 32;
+        let out = scratch + PARTS as u64;
+        unsafe { buffer.as_host_slice_mut::<u8>() }.fill(guard);
+        attention(scratch).unwrap();
+        let splits = 4u32;
+        launch(
+            kernels.merge_gate,
+            (32, 24),
+            256,
+            stream,
+            args![scratch, splits, q, q, out],
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let bytes = unsafe { buffer.as_host_slice::<u8>() };
+        assert_eq!(&bytes[..32], &[guard; 32]);
+        assert_eq!(&bytes[32 + PARTS + OUT..], &[guard; 32]);
+        let data = &bytes[32..32 + PARTS + OUT];
+        assert!(data[PARTS..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|&p| u16::from_ne_bytes(p) & 0x7f80 != 0x7f80));
+        data.to_vec()
+    }
+
+    #[test]
+    #[ignore = "GB10"]
+    fn solo_grouped_matches_nodes() {
+        let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+        let stream = CudaStream::new().unwrap();
+        let kernels = Qwen35Kernels::load().unwrap();
+        let (query, cache) = inputs(262144);
+        let q = query.as_device_ptr();
+        let k = cache.as_device_ptr();
+        let v = k + 262144 * 1024;
+        let mut tree = DeviceBuffer::alloc_managed(32 * 33 * 4).unwrap();
+        // Draft, depth-31 chain, and a tree with nonmonotone depths.
+        for kind in 0..3 {
+            let paths = if kind == 0 {
+                0
+            } else {
+                let rows = unsafe { tree.as_host_slice_mut::<u32>() };
+                rows.fill(0);
+                for node in 1..32 {
+                    let parent = if kind == 2 && node % 5 == 4 {
+                        0
+                    } else {
+                        node - 1
+                    };
+                    rows.copy_within(parent * 33..parent * 33 + 33, node * 33);
+                    let depth = rows[node * 33] + 1;
+                    rows[node * 33] = depth;
+                    rows[node * 33 + depth as usize + 1] = node as u32;
+                }
+                tree.as_device_ptr()
+            };
+            for pos in [1249u32, 65503, 65504, 65505, 65533, 65535, 65536, 261856] {
+                let reference = attention_bytes(&kernels, &stream, q, 0xbb, |scratch| {
+                    launch(
+                        kernels.solo.long,
+                        (32, 16),
+                        128,
+                        &stream,
+                        args![q, k, v, q, pos, paths, scratch],
+                    )
+                });
+                let actual = attention_bytes(&kernels, &stream, q, 0xaa, |scratch| {
+                    kernels.solo_grouped(&stream, q, k, v, q, pos, paths, scratch, 262144)
+                });
+                assert_eq!(
+                    actual.iter().zip(&reference).position(|(a, b)| a != b),
+                    None,
+                    "kind {kind} position {pos}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "GB10"]
+    fn solo_sparse_matches_selected() {
+        let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+        let stream = CudaStream::new().unwrap();
+        let kernels = Qwen35Kernels::load().unwrap();
+        for recent in [16384, 32768] {
+            check_selected(&kernels, &stream, recent);
+        }
+    }
+
+    fn check_selected(kernels: &Qwen35Kernels, stream: &CudaStream, recent: usize) {
+        // Gather both planes independently. Reserve one ragged stripe and
+        // all 32 draft positions beyond the last complete stripe.
+        const ROW: usize = 4 * 256;
+        const FULL: usize = 65536 + 64;
+        let dense = 1024 + recent + 64;
+        let (query, cache) = inputs(FULL);
+        let mut gathered = DeviceBuffer::alloc_managed(2 * dense * ROW).unwrap();
+        unsafe {
+            let src = cache.as_host_slice::<u8>();
+            let dst = gathered.as_host_slice_mut::<u8>();
+            for (to, from) in dst.chunks_mut(dense * ROW).zip(src.chunks(FULL * ROW)) {
+                to[..1024 * ROW].copy_from_slice(&from[..1024 * ROW]);
+                to[1024 * ROW..].copy_from_slice(&from[(65536 - recent) * ROW..]);
+            }
+        }
+        let q = query.as_device_ptr();
+        for ragged in [0, 1, 31] {
+            let run = |buffer: &DeviceBuffer, capacity: usize, window, guard| {
+                let k = buffer.as_device_ptr();
+                let v = k + (capacity * ROW) as u64;
+                let pos = (capacity - 64) as u32 + ragged;
+                attention_bytes(kernels, stream, q, guard, |scratch| {
+                    kernels.solo_grouped(stream, q, k, v, q, pos, 0, scratch, window)
+                })
+            };
+            let reference = run(&gathered, dense, 262144, 0xaa);
+            let actual = run(&cache, FULL, recent as u32, 0xbb);
+            assert_eq!(
+                actual.iter().zip(reference).position(|(a, b)| *a != b),
+                None,
+                "recent {recent} ragged {ragged}"
+            );
+        }
     }
 }

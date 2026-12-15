@@ -121,7 +121,7 @@ template <bool Packed, int ValueWarps = 1, bool SharedScores = false, FlashMode 
 __device__ __forceinline__ void flash_body(
     const uint32_t* query, const uint2* keys, const uint2* values, const __nv_bfloat16* k_scale,
     uint32_t position, uint32_t rows, float* partials, unsigned kv,
-    uint32_t prefix = 0, const int* path = nullptr
+    uint32_t prefix = 0, const int* path = nullptr, uint32_t skip = 0
 ) {
     const int t = threadIdx.x, warp = t / 32, lane = t % 32, group = lane / 4, sub = lane % 4;
     constexpr bool grouped = Mode == FlashMode::Prefix;
@@ -198,6 +198,9 @@ __device__ __forceinline__ void flash_body(
             int row = i / 32, chunk = i % 32;
             size_t pos = start + row;
             size_t source = node && pos < size_t(position) + rows ? solo_row(pos, prefix, path) : pos;
+            // Sparse drafts keep the first 1024 keys (see draft_ranges).
+            // Only the physical loads jump over the omitted whole stripes.
+            if constexpr (grouped) source += start >= 1024 ? skip : 0;
             size_t offset = (source * 4 + kv) * 32 + chunk;
             uint2 zero = make_uint2(0, 0);
             sk[row][chunk ^ (row % 8)] = flash_unpack8(pos < size_t(position) + rows ? keys[offset] : zero);
@@ -313,6 +316,10 @@ __device__ __forceinline__ void flash_body(
         const size_t head = index + r * 8;
         if constexpr (!grouped) {
             if (head < first || head >= first + size_t(rows) * 6) continue;
+        } else {
+            // At a split crossing each width computes the entire query tile,
+            // but only the width matching this node may publish its partials.
+            if (path && (prefix + path[head / 6 * 33]) / 256 != position / 256) continue;
         }
         size_t slot = (head / 6 - query_pos) * (Packed ? 6 : 24) + (Packed ? 0 : kv * 6) + head % 6;
         float* out = partials + (slot * 4 + split) * 258;

@@ -38,6 +38,23 @@ extern "C" __global__ void solo_prefix(const uint32_t* query, const uint2* keys,
         paths ? prefix : prefix + 31, 32, partials, blockIdx.y / 4, prefix);
 }
 
+// Specialize the common dense kernel above without path checks or address
+// remapping. Here either paths is non-null (crossing) or skip > 0 (draft).
+extern "C" __global__ void solo_prefix_mixed(const uint32_t* query, const uint2* keys,
+    const uint2* values, const SoloBF* ks, unsigned prefix, const int* paths, float* partials,
+    unsigned skip) {
+    // At crossings, each half-grid owns only nodes at its split width.
+    // Depth is not monotone in proposal order. Skip empty tiles collectively.
+    unsigned position = prefix + (paths && blockIdx.y < 16 ? 0 : 31);
+    const int* owners = gridDim.y == 32 ? paths : nullptr;
+    if (owners) {
+        unsigned row = (blockIdx.x * 32 + threadIdx.x % 32) / 6;
+        if (!__syncthreads_or((prefix + owners[row * 33]) / 256 == position / 256)) return;
+    }
+    flash_body<false, 2, false, FlashMode::Prefix>(query, keys, values, ks,
+        position, 32, partials, blockIdx.y / 4 % 4, prefix, owners, skip);
+}
+
 extern "C" __global__ void solo_tail(const uint32_t* query, const uint2* keys,
     const uint2* values, const SoloBF* ks, unsigned prefix, const int* paths, float* partials) {
     const int* path = paths ? paths + blockIdx.x * 33 : nullptr;

@@ -847,6 +847,71 @@ mod tests {
 
     #[test]
     #[ignore = "requires GB10 and pinned Qwen and SoloSpec checkpoints"]
+    fn solo_long_interrupted_reuse() {
+        let dir = std::env::var("BARE_QWEN35_MODEL").unwrap();
+        let pair = std::env::var("BARE_QWEN35_SOLOSPEC").unwrap();
+        let ctx = CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
+        let mut e = Qwen35Engine::load_with_solospec(
+            Path::new(&dir),
+            ctx,
+            &MemoryGuard::new(Default::default()),
+            65600,
+            Path::new(&pair),
+        )
+        .unwrap();
+        e.configure_prefix_cache(Some(1)).unwrap();
+        let short = e.prefill(&[42]).unwrap();
+        let expected = e.greedy_step(short, 4).unwrap();
+        let prompt: Vec<u32> = (0..65535).collect();
+        assert_eq!(e.begin_request(&prompt, false).unwrap(), 0);
+        let root = e.prefill(&prompt).unwrap();
+        e.checkpoint().unwrap();
+        let first = e.decode_step(root).unwrap();
+        let logits = e.logits().to_vec();
+        let forced = (first + 1) % 10000;
+        let second = e.decode_step(forced).unwrap();
+        let second_logits = e.logits().to_vec();
+        let next = e.decode_step(77).unwrap();
+        let next_logits = e.logits().to_vec();
+        e.finish_request(&prompt, &[root, forced, 77, next])
+            .unwrap();
+
+        // Force a disagreement at the crossing, then cancel the second
+        // tree after its root. Only those two inputs may become live.
+        assert_eq!(e.begin_request(&prompt, true).unwrap(), prompt.len());
+        assert_eq!(e.greedy_step(root, 8).unwrap(), first);
+        assert_eq!(e.logits(), logits);
+        assert_eq!(e.solospec_trees(), Some(1));
+        assert_eq!(e.solospec_lookup_hits(), 0);
+        assert_eq!(e.greedy_step(forced, 7).unwrap(), second);
+        assert_eq!(e.logits(), second_logits);
+        e.finish_request(&prompt, &[root, forced, second]).unwrap();
+        let mut tool = prompt.clone();
+        tool.extend([root, forced, 77]);
+        let reuse = e.begin_request(&tool, false).unwrap();
+        assert_eq!(reuse, prompt.len() + 2);
+        assert_eq!(e.solo.as_ref().unwrap().history, tool[..reuse]);
+        assert!(!e.solo_active);
+        assert_eq!(e.prefill(&tool[reuse..]).unwrap(), next);
+        assert_eq!(e.logits(), next_logits);
+        e.finish_request(&tool, &[]).unwrap();
+
+        assert_eq!(e.begin_request(&prompt, true).unwrap(), prompt.len());
+        assert!(e.solo_active);
+        assert_eq!(e.solo.as_ref().unwrap().history, prompt);
+        // Simulate the model limit by making the allocated padding usable.
+        e.capacity = e.kv_capacity;
+        e.prefill(&[42; 65]).unwrap();
+        assert_eq!(e.remaining_output_tokens(), 31);
+        e.greedy_step(91, 31).unwrap();
+        assert_eq!(e.solospec_counts(), (0, 0));
+        e.reset_caches().unwrap();
+        assert_eq!(e.prefill(&[42]).unwrap(), short);
+        assert_eq!(e.greedy_step(short, 4).unwrap(), expected);
+    }
+
+    #[test]
+    #[ignore = "requires GB10 and pinned Qwen and SoloSpec checkpoints"]
     fn solo_tree_logits_commit_reset_and_budget() {
         let dir = std::env::var("BARE_QWEN35_MODEL").unwrap();
         let pair = std::env::var("BARE_QWEN35_SOLOSPEC").unwrap();
