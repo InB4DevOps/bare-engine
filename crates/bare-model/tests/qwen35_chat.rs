@@ -60,7 +60,7 @@ fn tool_prompt_pairs_parallel_results_and_preserves_reasoning() {
     let text = template.render(&messages, 0.).unwrap();
     let read = json!({"type":"function","function":{"name":"read","parameters":{"type":"object"}}});
     let enabled = template
-        .render_with_tools(&messages, 0., &[read.clone()])
+        .render_with_tools(&messages, 0., std::slice::from_ref(&read))
         .unwrap();
     assert!(enabled.contains("<tools>\n") && enabled.contains("\"name\":\"read\""));
     assert!(!text.contains("<tools>"));

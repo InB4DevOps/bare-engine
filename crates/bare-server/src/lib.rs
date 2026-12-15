@@ -1747,17 +1747,13 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
             return Err(format!("{name} is too large"));
         }
     }
-    let validate = backend.request_validator();
-    let validate_count = backend.count_tokens_validator().unwrap_or_else(|| validate.clone());
+    let policy = Arc::new(RequestPolicy::from_backend(&backend));
     let (queue, rx) = RequestQueue::new(config.max_queue.max(1));
     let metrics = Arc::new(ServerMetrics::new());
     metrics.monitor.set_engine(backend.solospec_loaded(), backend.max_seq_len());
     if let Some(meter) = power::take_energy_meter_override() {
         metrics.set_energy_meter(meter);
     }
-    let catalog = ModelCatalog::new(backend.model_id(), backend.listed_models());
-    let multimodal_rejection = backend.multimodal_rejection();
-    let ordered_chat = backend.uses_ordered_chat();
     backend.set_prefill_counter(metrics.monitor.prefill_counter());
     let worker_metrics = metrics.clone();
     std::thread::spawn(move || scheduler::run(backend, rx, &worker_metrics));
@@ -1788,31 +1784,39 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
             };
             Some(peer_slot)
         };
-        let validate = validate.clone();
-        let validate_count = validate_count.clone();
-        let (catalog, config, queue, metrics) = (
-            catalog.clone(),
-            config.clone(),
-            queue.clone(),
-            metrics.clone(),
-        );
+        let policy = policy.clone();
+        let config = config.clone();
+        let queue = queue.clone();
+        let metrics = metrics.clone();
         let _ = std::thread::Builder::new().spawn(move || {
             let _slot = slot;
             let _peer_slot = peer_slot;
-            handle_connection::<B>(
-                stream,
-                &queue,
-                &metrics,
-                &config,
-                &catalog,
-                multimodal_rejection,
-                ordered_chat,
-                &validate,
-                &validate_count,
-            )
+            handle_connection::<B>(stream, &queue, &metrics, &config, &policy)
         });
     }
     Ok(())
+}
+
+/// Backend settings shared by connection threads after the scheduler takes ownership.
+struct RequestPolicy {
+    catalog: ModelCatalog,
+    multimodal_rejection: Option<&'static str>,
+    ordered_chat: bool,
+    validate: RequestValidator,
+    validate_count: RequestValidator,
+}
+
+impl RequestPolicy {
+    fn from_backend(backend: &impl BatchInferenceBackend) -> Self {
+        let validate = backend.request_validator();
+        Self {
+            catalog: ModelCatalog::new(backend.model_id(), backend.listed_models()),
+            multimodal_rejection: backend.multimodal_rejection(),
+            ordered_chat: backend.uses_ordered_chat(),
+            validate_count: backend.count_tokens_validator().unwrap_or_else(|| validate.clone()),
+            validate,
+        }
+    }
 }
 
 enum PostRoute {
@@ -1826,12 +1830,9 @@ fn handle_connection<B: BatchInferenceBackend>(
     queue: &Arc<RequestQueue>,
     metrics: &Arc<ServerMetrics>,
     config: &ServeConfig,
-    catalog: &ModelCatalog,
-    multimodal_rejection: Option<&str>,
-    ordered_chat: bool,
-    validate: &RequestValidator,
-    validate_count: &RequestValidator,
+    policy: &RequestPolicy,
 ) {
+    let catalog = &policy.catalog;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     CORS_HEADERS.with(|h| *h.borrow_mut() = response_header_block(config));
     let max_requests = config.max_requests_per_connection.max(1);
@@ -2067,7 +2068,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 slot,
                 metrics,
                 &model_id,
-                validate,
+                &policy.validate,
                 params,
                 None,
                 Protocol::OpenAi,
@@ -2077,10 +2078,10 @@ fn handle_connection<B: BatchInferenceBackend>(
             );
         }
         PostRoute::Chat => {
-            let parsed = reject_visual_request(&body, multimodal_rejection)
+            let parsed = reject_visual_request(&body, policy.multimodal_rejection)
                 .and_then(|()| parse_chat_request::<B>(&body))
                 .and_then(|(params, streaming)| {
-                    let wire = ordered_chat
+                    let wire = policy.ordered_chat
                         .then(|| WireChat::openai(&body, &params))
                         .transpose()?;
                     Ok((params, streaming, wire))
@@ -2106,7 +2107,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 slot,
                 metrics,
                 &model_id,
-                validate,
+                &policy.validate,
                 params,
                 wire,
                 Protocol::OpenAi,
@@ -2116,11 +2117,11 @@ fn handle_connection<B: BatchInferenceBackend>(
             );
         }
         PostRoute::Messages { count_only } => {
-            let parsed = match reject_visual_request(&body, multimodal_rejection)
+            let parsed = match reject_visual_request(&body, policy.multimodal_rejection)
                 .and_then(|()| anthropic::parse(&body, count_only, B::strict_text_api()))
                 .and_then(|parsed| {
                     B::validate_response_format(&parsed.params.response_format)?;
-                    let wire = ordered_chat
+                    let wire = policy.ordered_chat
                         .then(|| anthropic::wire_chat(&body, &parsed.params))
                         .transpose()?;
                     Ok((parsed, wire))
@@ -2150,7 +2151,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 slot,
                 metrics,
                 &model_id,
-                if count_only { validate_count } else { validate },
+                if count_only { &policy.validate_count } else { &policy.validate },
                 parsed.params,
                 wire,
                 protocol,
@@ -2767,11 +2768,7 @@ mod tests {
                     &queue,
                     &Arc::new(ServerMetrics::new()),
                     &ServeConfig::default(),
-                    &ModelCatalog::new("fixture", Vec::new()),
-                    None,
-                    false,
-                    &text_prompt_validator(),
-                    &text_prompt_validator(),
+                    &RequestPolicy::from_backend(&StructuredFixture { fail: false }),
                 );
             });
             let (_, job) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
