@@ -432,7 +432,9 @@ impl MemoryGuard {
     /// Sizes a Qwen4 run for a total unified-memory ceiling.
     ///
     /// `os_reserve_bytes` mirrors the Anti-Zombie reserve (8 GiB at 64 GB, 12 GiB at
-    /// 128 GB) and `safety_bytes` keeps 2.5 GiB of slab/scratch headroom free.
+    /// 128 GB) and `safety_bytes` keeps 2.5 GiB of slab/scratch headroom free. That also
+    /// covers the Qwen4 8,192-row prefill scratch (about 2.31 GiB), so widening the Qwen4
+    /// outer chunk from 4,096 to 8,192 tokens needs no change to either memory profile.
     pub fn qwen4_budget(
         total_bytes: u64,
         os_reserve_bytes: u64,

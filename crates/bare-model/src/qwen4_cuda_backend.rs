@@ -27,10 +27,10 @@ use bare_cuda::qwen4_kernels::{
     DN_QK_HEADS, DN_V_HEADS, HC, HC_LOWRANK, HIDDEN, IDX_HEADS, IDX_HEAD_DIM, IDX_RATIO,
     PLE_CONV_STATE, QSA_ATTN_SUBROWS, QSA_HEADS, QSA_HEAD_DIM, QSA_KV_HEADS, QSA_ROT_DIM, RESID,
 };
-use bare_cuda::{CudaContext, CudaError, CudaGraphExec, CudaStream, DeviceBuffer};
+use bare_cuda::{CudaContext, CudaError, CudaEvent, CudaGraphExec, CudaStream, DeviceBuffer};
 use bare_runtime::mem_guard::MemoryGuard;
 
-use crate::engine::{MAX_PREFILL_B, MAX_VERIFY_B};
+use crate::engine::{QWEN4_MAX_PREFILL_B, MAX_VERIFY_B};
 use crate::lora::{
     AdapterFingerprint, LoraAdapterInfo, LoraAdapterSpec, LoraBank, LoraBankBytes, LoraHookDesc, LoraHookRegistry,
     LoraMergeTarget, LoraMoeHookDesc,
@@ -46,22 +46,22 @@ use crate::qwen4_weights::{
 };
 
 /// Upper bound before applying the context and startup memory limits.
-pub const PREFILL_ROWS: usize = MAX_PREFILL_B;
+pub const PREFILL_ROWS: usize = QWEN4_MAX_PREFILL_B;
 /// Minimum full prefill tile width used for tight-memory fallback and `< 512` tail preservation.
 pub const MIN_PREFILL_ROWS: usize = 512;
 /// QSA rows per sub-launch inside a prefill (bounds the score / split-K scratch).
 pub const QSA_ROWS: usize = 64;
 
-/// Validates an outer prefill chunk capacity (`512`, `1024`, `2048`, `4096`).
+/// Validates an outer prefill chunk capacity (`512`, `1024`, `2048`, `4096`, `8192`).
 pub fn validate_prefill_rows(rows: usize) -> Result<usize, String> {
-    if (MIN_PREFILL_ROWS..=MAX_PREFILL_B).contains(&rows)
+    if (MIN_PREFILL_ROWS..=QWEN4_MAX_PREFILL_B).contains(&rows)
         && rows.is_power_of_two()
         && rows.is_multiple_of(MIN_PREFILL_ROWS)
     {
         Ok(rows)
     } else {
         Err(format!(
-            "invalid Qwen4 prefill capacity {rows}: expected 512, 1024, 2048, or 4096"
+            "invalid Qwen4 prefill capacity {rows}: expected 512, 1024, 2048, 4096, or 8192"
         ))
     }
 }
@@ -72,7 +72,7 @@ pub fn configured_prefill_rows_from_env() -> Result<usize, String> {
         Ok(raw) if !raw.trim().is_empty() => {
             let parsed = raw.trim().parse::<usize>().map_err(|_| {
                 format!(
-                    "invalid BARE_QWEN4_EXP_PREFILL_ROWS={raw:?}: expected 512, 1024, 2048, or 4096"
+                    "invalid BARE_QWEN4_EXP_PREFILL_ROWS={raw:?}: expected 512, 1024, 2048, 4096, or 8192"
                 )
             })?;
             validate_prefill_rows(parsed)
@@ -109,6 +109,9 @@ fn prefill_row_scratch_bytes(d: &Dims, ple_embed_dim: usize) -> Result<usize, St
         // MoeScratch row-proportional buffers
         cmul(cmul(d.topk.max(2), d.inter.max(d.sh_inter))?, 2)?,
         cmul(cmul(d.topk, HIDDEN)?, 2)?,
+        // Dedicated shared-expert gate/up scratch: prefill runs the shared expert on a
+        // second stream, so it cannot borrow the routed experts' `h` buffer.
+        cmul(d.sh_inter, 4)?,
         cmul(d.sh_inter, 2)?,
         cmul(HIDDEN, 2)?,
         2,
@@ -233,7 +236,7 @@ fn fixed_state_and_scratch_bytes(
             )?,
         )?,
         cmul(ple_layers, alloc_pad(cmul(MAX_VERIFY_B, cmul(RESID, 2)?)?))?,
-        alloc_pad(cmul(MAX_PREFILL_B, 4)?),
+        alloc_pad(cmul(QWEN4_MAX_PREFILL_B, 4)?),
         alloc_pad(4),
         alloc_pad(4),
         alloc_pad(4),
@@ -438,6 +441,9 @@ struct Scratch {
     ple_gate: u64,
     routing: MoeRouting,
     moe: MoeScratch,
+    /// Gate/up scratch owned solely by the shared expert on its second stream (`m > 8`).
+    /// `MoeScratch.h` is borrowed by the routed experts, so it cannot be shared here.
+    moe_shared_h: u64,
     moe_out: u64,
 }
 
@@ -509,7 +515,7 @@ pub(crate) struct LaneReservations<'a> {
 
 /// Device scalars and logits shared by every sequence.
 struct Io {
-    /// `[MAX_PREFILL_B]` i32 token ids.
+    /// `[QWEN4_MAX_PREFILL_B]` i32 token ids.
     tokens: DeviceBuffer,
     /// `[1]` i32 position of the first uncommitted token.
     pos: DeviceBuffer,
@@ -535,6 +541,13 @@ struct TapCfg {
 struct Net {
     k: Qwen4Kernels,
     stream: CudaStream,
+    /// Dedicated stream for the prefill shared expert. Prefill is eager, so no CUDA graph
+    /// captures this stream; decode / verify keep using the fused single-stream path.
+    shared_stream: CudaStream,
+    /// Recorded on `stream` once the shared-expert input is ready; `shared_stream` waits.
+    shared_input_ready: CudaEvent,
+    /// Recorded on `shared_stream` after the shared expert; `stream` waits before combine.
+    shared_done: CudaEvent,
     w: Arc<Qwen4Weights>,
     d: Dims,
     layers: Vec<LayerRt>,
@@ -584,6 +597,7 @@ impl Drop for CudaQwen4Backend {
     fn drop(&mut self) {
         let _ = self.ctx.set_current();
         let _ = self.net.stream.synchronize();
+        let _ = self.net.shared_stream.synchronize();
         self.graphs.clear();
     }
 }
@@ -603,7 +617,7 @@ impl CudaQwen4Backend {
         Self::load_with_prefill_rows(dir, ctx, max_seq_len, fp8_dense, experts, guard, rows)
     }
 
-    /// Internal test-only loader with an explicit outer prefill capacity (`512..=4096`).
+    /// Internal test-only loader with an explicit outer prefill capacity (`512..=8192`).
     pub fn load_with_prefill_rows(
         dir: &Path,
         ctx: CudaContext,
@@ -796,6 +810,10 @@ impl CudaQwen4Backend {
             CudaStream::new()
         }
         .map_err(e)?;
+        // The prefill shared expert runs here, forked/joined with `stream` by events.
+        let shared_stream = CudaStream::new_non_blocking().map_err(e)?;
+        let shared_input_ready = CudaEvent::new().map_err(e)?;
+        let shared_done = CudaEvent::new().map_err(e)?;
         let ik = InklingKernels::load().map_err(e)?;
         let fk = if w.fp8_dense {
             Some(Fp8DenseKernels::load().map_err(e)?)
@@ -878,6 +896,7 @@ impl CudaQwen4Backend {
             ple_gate: sbuf(&mut a, r * HC * 4)?,
             routing,
             moe,
+            moe_shared_h: sbuf(&mut a, r * d.sh_inter * 4)?,
             moe_out: sbuf(&mut a, r * HIDDEN * 2)?,
         };
         // sequence state: owned, or left unbound for an external serving lane
@@ -928,7 +947,7 @@ impl CudaQwen4Backend {
         }
         let eos: Vec<i32> = c.eos_token_ids.iter().map(|&t| t as i32).collect();
         let mut io = Io {
-            tokens: a.buf(MAX_PREFILL_B * 4)?,
+            tokens: a.buf(QWEN4_MAX_PREFILL_B * 4)?,
             pos: a.buf(4)?,
             acc: a.buf(4)?,
             budget: a.buf(4)?,
@@ -956,6 +975,9 @@ impl CudaQwen4Backend {
                 moe_shared_input_scale,
                 k,
                 stream,
+                shared_stream,
+                shared_input_ready,
+                shared_done,
                 w,
                 d,
                 layers,
@@ -2332,19 +2354,57 @@ impl Net {
             .as_ref()
             .is_some_and(|b| b.any_hooked() || b.any_moe_hooked())
         {
-            return self.k.moe_forward(
-                &self.stream,
-                d.mode,
+            if m <= MAX_VERIFY_B {
+                // Decode / verify are captured into CUDA graphs: keep the fused single-stream
+                // path so no cross-stream event node enters the graph.
+                return self.k.moe_forward(
+                    &self.stream,
+                    d.mode,
+                    sc.mixed,
+                    p(&mw.router_gate_bf16),
+                    &experts,
+                    &shared,
+                    &sc.routing,
+                    &sc.moe,
+                    sc.moe_out,
+                    m,
+                    d.topk,
+                );
+            }
+            // Prefill: routed experts stay on the main stream while the shared expert runs on
+            // a dedicated stream. Fork / join with device-side events (no host sync), so the
+            // arithmetic and every buffer's value are unchanged. `sc.moe.h` belongs to the
+            // routed experts, so the shared gate / up projection uses its own scratch.
+            let (k, s, s2) = (&self.k, &self.stream, &self.shared_stream);
+            let (fork, join) = (&self.shared_input_ready, &self.shared_done);
+            k.moe_router(
+                s,
                 sc.mixed,
                 p(&mw.router_gate_bf16),
-                &experts,
-                &shared,
-                &sc.routing,
-                &sc.moe,
-                sc.moe_out,
                 m,
+                d.experts,
                 d.topk,
-            );
+                &sc.routing,
+                0,
+            )?;
+            // Fork: the second stream may start once the shared-expert input is ready.
+            fork.record(s)?;
+            fork.wait_on_stream(s2)?;
+            // Main-stream routed experts overlap with the shared expert on `s2`.
+            k.moe_align(s, &sc.routing, m, d.topk, d.experts)?;
+            k.moe_experts(s, d.mode, sc.mixed, &experts, &sc.routing, &sc.moe, m, d.topk)?;
+            let shared_scratch = MoeScratch {
+                h: sc.moe_shared_h,
+                y: sc.moe.y,
+                sh_h: sc.moe.sh_h,
+                sh_y: sc.moe.sh_y,
+                sh_gate: sc.moe.sh_gate,
+            };
+            k.shared_expert(s2, sc.mixed, &shared, &shared_scratch, m)?;
+            // Join: the combine must see the finished shared-expert output.
+            join.record(s2)?;
+            join.wait_on_stream(s)?;
+            return k.moe_combine(s, &sc.routing, &sc.moe, true, sc.moe_out, m, d.topk);
         }
         // moe_forward with the LoRA router / shared-expert side branches
         let (k, s) = (&self.k, &self.stream);
@@ -2743,7 +2803,7 @@ impl Qwen4Backend for CudaQwen4Backend {
         taps: u64,
     ) -> Result<Qwen4DeviceStep, String> {
         let m = tokens.len();
-        if m == 0 || m > MAX_PREFILL_B || self.pos + m > self.max_seq_len {
+        if m == 0 || m > QWEN4_MAX_PREFILL_B || self.pos + m > self.max_seq_len {
             return Err("empty or over-capacity Qwen4 CUDA forward".into());
         }
         self.ctx.set_current().map_err(e)?;
@@ -2985,31 +3045,34 @@ mod prefill_budget_tests {
             merge_peak: Allocation::default(),
         };
         for (limit, width, lower) in [
+            (65936, 8192, 4096),
             (33168, 4096, 2048),
             (16784, 2048, 1024),
             (8592, 1024, 512),
             (4496, 512, 0),
         ] {
             budget.available = limit;
-            assert_eq!(budget.select(4096, 8192).unwrap(), width);
+            assert_eq!(budget.select(8192, 8192).unwrap(), width);
             budget.available -= 1;
             if lower == 0 {
-                assert!(budget.select(4096, 8192).unwrap_err().contains("512"));
+                assert!(budget.select(8192, 8192).unwrap_err().contains("512"));
             } else {
-                assert_eq!(budget.select(4096, 8192).unwrap(), lower);
+                assert_eq!(budget.select(8192, 8192).unwrap(), lower);
             }
         }
         budget.available = u64::MAX;
         assert_eq!(budget.select(1024, 8192).unwrap(), 1024);
         assert_eq!(budget.select(4096, 4095).unwrap(), 2048);
         assert_eq!(budget.select(4096, 511).unwrap(), 512);
+        assert_eq!(budget.select(8192, 9000).unwrap(), 8192);
         budget.resident_per_lane.per_row = usize::MAX;
-        assert!(budget.select(4096, 8192).is_err());
+        assert!(budget.select(8192, 8192).is_err());
     }
 
     #[test]
     fn dispatch_uses_intermediate_widths_and_preserves_partial_tiles() {
         for (remaining, capacity, expected) in [
+            (9000, 8192, 8192), (8192, 8192, 8192), (8191, 8192, 4096),
             (4096, 4096, 4096), (4091, 4096, 2048), (4091, 1024, 1024),
             (1557, 4096, 1024), (1019, 2048, 512), (512, 512, 512),
             (507, 4096, 507), (9, 4096, 9), (8, 4096, 8),
@@ -3918,7 +3981,7 @@ mod lora_tests {
         let pool = 17 * 256 * 2 * 2048 + 17 * 4;
         let state = 2 * (1025 + 16) * 256 + 4 * (3 * 8192 * 2 + 32 * 128 * 128 * 4)
             + 8 + 9 * 8192 * 2 + 8192 * 4;
-        let taps = if paged { 4096 * 5 * 2048 * 2 } else { 16 };
+        let taps = if paged { 4097 * 5 * 2048 * 2 } else { 16 };
         // Adapter "a": the rank-16 lm_head has the largest BF16 A/B pair.
         let stage = (2048 + 8192) * 16 * 2;
         for merge in [false, true] {

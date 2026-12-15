@@ -1252,7 +1252,7 @@ fn qwen4_stage1a_prefill_1024_matches_512_all_states_taps_logits_and_fallbacks()
     let taps_cfg = tap_layers(&dir);
 
     // 1. Invalid capacity values must fail cleanly.
-    for bad in [0usize, 1, 256, 511, 513, 768, 1536, 8192] {
+    for bad in [0usize, 1, 256, 511, 513, 768, 1536, 16384] {
         assert!(
             validate_prefill_rows(bad).is_err(),
             "expected validate_prefill_rows({bad}) to fail"
@@ -1785,5 +1785,100 @@ fn qwen4_tail_skip_is_bitexact() {
         assert!(on.1 == off.1, "{mode:?} fp8={fp8}: drafter taps differ with the tail skip");
         engine.set_skip_unused_tail(true);
         eprintln!("{mode:?} fp8={fp8}: tail skip == full tail over 3 prefill passes (0 ULP)");
+    }
+}
+
+/// B3 proof: an 8,192-token outer prefill chunk must be byte-identical to two 4,096-token
+/// chunks. Both widths run B2's two-stream shared expert, so any scheduling-induced bit
+/// drift shows up here as well. A partial tail plus EOS ids exercise PLE history resets at
+/// the chunk boundary, the exact place a wider pass could change the arithmetic.
+#[test]
+fn qwen4_8192_chunk_prefill_is_bitexact() {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if bare_cuda::CudaDevice::count().unwrap_or(0) == 0 {
+        return;
+    }
+    let dir = synthetic();
+    // Exactly 8192 tokens: two 4096-row engine chunks vs one 8192-row chunk. EOS at the
+    // boundary exercises PLE history resets at the exact place a wider pass could drift.
+    let n = 8192usize;
+    let prompt: Vec<u32> = (0..n)
+        .map(|i| {
+            if i == 4095 {
+                8188
+            } else {
+                ((i * 131 + 7) % 8180 + 1) as u32
+            }
+        })
+        .collect();
+    let vocab = 8192usize;
+    for (mode, fp8) in [(ExpertMode::W4A4, true), (ExpertMode::W4A16, false)] {
+        let mk = |rows: usize| {
+            let mut e = Qwen4Engine::load_cuda_on_device_with_prefill_rows(
+                &dir,
+                0,
+                12288,
+                fp8,
+                mode,
+                tap_layers(&dir),
+                Qwen4TapMode::AttnHcMixInput,
+                &MemoryGuard::new(Default::default()),
+                rows,
+            )
+            .unwrap();
+            e.set_full_prefill_logits(true);
+            e
+        };
+        let mut a = mk(4096);
+        let mut b = mk(8192);
+        assert_eq!(a.prefill_pass_stats().unwrap().active_prefill_rows, 4096);
+        assert_eq!(b.prefill_pass_stats().unwrap().active_prefill_rows, 8192);
+
+        a.reset_caches().unwrap();
+        b.reset_caches().unwrap();
+        let ta = a
+            .prefill_with_taps(&prompt, &mut |_, _, _, _| Ok(()))
+            .unwrap();
+        let tb = b
+            .prefill_with_taps(&prompt, &mut |_, _, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(ta, tb, "{mode:?} fp8={fp8}: prefill argmax differs");
+        assert_eq!(a.prefill_pass_stats().unwrap().last_passes, vec![4096, 4096]);
+        assert_eq!(b.prefill_pass_stats().unwrap().last_passes, vec![8192]);
+        // One 8192-token engine chunk: the 4096-row backend does two passes, the
+        // 8192-row backend one. Compare every full-logit row bit for bit.
+        let la = a.logits_rows();
+        let lb = b.logits_rows();
+        assert_eq!(la.len(), n * vocab);
+        assert_eq!(lb.len(), n * vocab);
+        assert_eq!(
+            bits(la),
+            bits(lb),
+            "{mode:?} fp8={fp8}: full prefill logits differ between 4096- and 8192-row chunks"
+        );
+        assert_eq!(
+            taps_bytes(&a, n),
+            taps_bytes(&b, n),
+            "{mode:?} fp8={fp8}: drafter taps differ"
+        );
+        assert_eq!(
+            bits(a.logits()),
+            bits(b.logits()),
+            "{mode:?} fp8={fp8}: committed logits differ"
+        );
+
+        // The persistent state after both chunkings must be identical: continue greedily.
+        let (mut xa, mut xb) = (ta, tb);
+        for step in 0..8 {
+            xa = a.decode_step(xa).unwrap();
+            xb = b.decode_step(xb).unwrap();
+            assert_eq!(xa, xb, "{mode:?} fp8={fp8}: decode step {step} token differs");
+            assert_eq!(
+                bits(a.logits()),
+                bits(b.logits()),
+                "{mode:?} fp8={fp8}: decode step {step} logits differ"
+            );
+        }
+        eprintln!("{mode:?} fp8={fp8}: 8192-row chunk == 2x4096-row chunks (0 ULP)");
     }
 }
