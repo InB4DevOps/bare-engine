@@ -512,38 +512,6 @@ impl<'m> CudaFunction<'m> {
             "cuLaunchKernel",
         )
     }
-
-    /// Launches the kernel with Programmatic Dependent Launch (PDL) enabled via
-    /// `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` (Hopper/Blackwell).
-    ///
-    /// # Safety
-    /// Same requirements as [`Self::launch`].
-    pub unsafe fn launch_pdl(
-        &self,
-        grid: (u32, u32, u32),
-        block: (u32, u32, u32),
-        shared_mem_bytes: u32,
-        stream: &CudaStream,
-        params: &mut [*mut c_void],
-    ) -> Result<(), CudaError> {
-        let mut attr = CUlaunchAttribute::programmatic_stream_serialization(true);
-        let cfg = CUlaunchConfig {
-            gridDimX: grid.0 as c_uint,
-            gridDimY: grid.1 as c_uint,
-            gridDimZ: grid.2 as c_uint,
-            blockDimX: block.0 as c_uint,
-            blockDimY: block.1 as c_uint,
-            blockDimZ: block.2 as c_uint,
-            sharedMemBytes: shared_mem_bytes as c_uint,
-            hStream: stream.raw(),
-            attrs: &mut attr,
-            numAttrs: 1,
-        };
-        check(
-            cuLaunchKernelEx(&cfg, self.func, params.as_mut_ptr(), ptr::null_mut()),
-            "cuLaunchKernelEx",
-        )
-    }
 }
 
 /// Raw handle of the CUDA context currently bound to this thread.

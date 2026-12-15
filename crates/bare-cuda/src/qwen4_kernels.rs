@@ -529,57 +529,6 @@ impl Qwen4Kernels {
         }
     }
 
-    fn launch_pdl<const N: usize>(
-        &self,
-        func: *mut c_void,
-        grid: (u32, u32, u32),
-        block: u32,
-        smem: u32,
-        stream: &CudaStream,
-        mut args: [Arg; N],
-    ) -> Result<(), CudaError> {
-        if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 {
-            return Ok(());
-        }
-        let mut ptrs = [std::ptr::null_mut::<c_void>(); N];
-        for (p, a) in ptrs.iter_mut().zip(args.iter_mut()) {
-            *p = a.ptr();
-        }
-        let mut attr = crate::ffi::CUlaunchAttribute::programmatic_stream_serialization(true);
-        let cfg = crate::ffi::CUlaunchConfig {
-            gridDimX: grid.0,
-            gridDimY: grid.1,
-            gridDimZ: grid.2,
-            blockDimX: block,
-            blockDimY: 1,
-            blockDimZ: 1,
-            sharedMemBytes: smem,
-            hStream: stream.raw(),
-            attrs: &mut attr,
-            numAttrs: 1,
-        };
-        // SAFETY: `func` is a live handle of the owned module; `ptrs` points at `args`
-        // and `cfg.attrs` points at `attr`, both of which outlive the call.
-        let code = unsafe {
-            crate::ffi::cuLaunchKernelEx(
-                &cfg,
-                func,
-                ptrs.as_mut_ptr(),
-                std::ptr::null_mut(),
-            )
-        };
-        if code == crate::ffi::CUDA_SUCCESS {
-            Ok(())
-        } else {
-            Err(CudaError {
-                code,
-                name: format!("CUresult({code})"),
-                message: String::from("qwen4 PDL kernel launch failed"),
-                op: "cuLaunchKernelEx",
-            })
-        }
-    }
-
     // ------------------------------------------------------------------ embedding / norms
 
     /// `x [M, 4 * hidden] = repeat(embed[ids], 4)`; `ids [M]` i32.
@@ -906,36 +855,6 @@ impl Qwen4Kernels {
             normed,
             mixed,
             m,
-            true,
-        )
-    }
-
-    /// Standard-launch (non-PDL) variant of [`Self::hc_up_mix_decode`] for `qwen4_kbench` A/B.
-    #[allow(clippy::too_many_arguments)]
-    pub fn hc_up_mix_decode_no_pdl(
-        &self,
-        stream: &CudaStream,
-        scratch: u64,
-        up: u64,
-        normed: u64,
-        mixed: u64,
-        m: usize,
-    ) -> Result<(), CudaError> {
-        if m == 1 {
-            return self.hc_up_mix_decode_v0(stream, scratch, up, normed, mixed, m);
-        }
-        let grid = cdiv(HIDDEN, HC_UP_DEC_COLS * HC_UP_DEC_WARPS);
-        self.hc_up_mix_decode_with(
-            self.hc_up_mix_decode,
-            grid,
-            HC_UP_DEC_WARPS,
-            stream,
-            scratch,
-            up,
-            normed,
-            mixed,
-            m,
-            false,
         )
     }
 
@@ -982,7 +901,6 @@ impl Qwen4Kernels {
             normed,
             mixed,
             m,
-            false,
         )
     }
 
@@ -1029,21 +947,22 @@ impl Qwen4Kernels {
         normed: u64,
         mixed: u64,
         m: usize,
-        pdl: bool,
     ) -> Result<(), CudaError> {
         assert!((1..=8).contains(&m), "hc_up_mix_decode: m = {m}");
-        let args = [
-            Arg::P(scratch),
-            Arg::P(up),
-            Arg::P(normed),
-            Arg::P(mixed),
-            Arg::I(m as i32),
-        ];
-        if pdl {
-            self.launch_pdl(func, (grid, 1, 1), 32 * warps_per_cta as u32, 0, stream, args)
-        } else {
-            self.launch(func, (grid, 1, 1), 32 * warps_per_cta as u32, 0, stream, args)
-        }
+        self.launch(
+            func,
+            (grid, 1, 1),
+            32 * warps_per_cta as u32,
+            0,
+            stream,
+            [
+                Arg::P(scratch),
+                Arg::P(up),
+                Arg::P(normed),
+                Arg::P(mixed),
+                Arg::I(m as i32),
+            ],
+        )
     }
 
     /// Opt-in prefill only. dots is a dead M x RESID BF16 scratch region.

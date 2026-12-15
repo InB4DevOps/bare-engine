@@ -2255,65 +2255,6 @@ fn qwen4_hc_decode_kernels_match_v0_bitexact() {
     }
 }
 
-/// Paired back-to-back `hc_down_decode -> hc_up_mix_decode` PDL check:
-/// verifies CUDA graph capture + replay bit-exactness against eager non-PDL,
-/// and measures paired cold-weight latency (standard vs PDL) at m = 2..=8.
-#[test]
-fn qwen4_hc_decode_pdl_graph_and_timing() {
-    let Some(g) = gpu() else { return };
-    const B: usize = std::mem::size_of::<u16>();
-    let mut rng = Rng(0x5044_4c5f_4843);
-    let normed = up(&bf_bytes(&rng.bf_vec(8 * RESID, 2.0)));
-    let downs: Vec<_> = (0..HC_DEC_COPIES).map(|_| up(&bf_bytes(&rng.bf_vec(HC_LOWRANK * RESID, 0.25)))).collect();
-    let ups: Vec<_> = (0..HC_DEC_COPIES).map(|_| up(&bf_bytes(&rng.bf_vec(HC * HIDDEN * HC_LOWRANK, 0.25)))).collect();
-    let scratch = zeros(8 * HC_LOWRANK * B);
-    let ref_mixed = zeros(8 * HIDDEN * B);
-    let pdl_mixed = zeros(8 * HIDDEN * B);
-
-    println!("hc decode pair (down -> up_mix, cold weights, median of 7):");
-    for m in 1..=8usize {
-        // Eager non-PDL reference vs CUDA-graph-captured PDL.
-        g.k.hc_down_decode(&g.s, p(&normed), p(&downs[0]), p(&scratch), m).unwrap();
-        g.k.hc_up_mix_decode_no_pdl(&g.s, p(&scratch), p(&ups[0]), p(&normed), p(&ref_mixed), m).unwrap();
-        let expected = g.dl(p(&ref_mixed), m * HIDDEN * B);
-
-        let graph = bare_cuda::CudaGraphExec::capture(&g.s, || {
-            g.k.hc_down_decode(&g.s, p(&normed), p(&downs[0]), p(&scratch), m)?;
-            g.k.hc_up_mix_decode(&g.s, p(&scratch), p(&ups[0]), p(&normed), p(&pdl_mixed), m)
-        })
-        .unwrap();
-        graph.launch(&g.s).unwrap();
-        let actual = g.dl(p(&pdl_mixed), m * HIDDEN * B);
-        assert!(expected == actual, "PDL graph mixed differs from non-PDL at m={m}");
-
-        let mut t = [[0.0f64; 7]; 2];
-        let mut it = 0usize;
-        for trial in 0..7 {
-            t[0][trial] = time_us(&g, 200, || {
-                it += 1;
-                let idx = it % HC_DEC_COPIES;
-                g.k.hc_down_decode(&g.s, p(&normed), p(&downs[idx]), p(&scratch), m).unwrap();
-                g.k.hc_up_mix_decode_no_pdl(&g.s, p(&scratch), p(&ups[idx]), p(&normed), p(&ref_mixed), m).unwrap();
-            });
-            t[1][trial] = time_us(&g, 200, || {
-                it += 1;
-                let idx = it % HC_DEC_COPIES;
-                g.k.hc_down_decode(&g.s, p(&normed), p(&downs[idx]), p(&scratch), m).unwrap();
-                g.k.hc_up_mix_decode(&g.s, p(&scratch), p(&ups[idx]), p(&normed), p(&pdl_mixed), m).unwrap();
-            });
-        }
-        let [no_pdl, pdl] = t.map(|mut v| {
-            v.sort_by(f64::total_cmp);
-            v[3]
-        });
-        println!(
-            "  m={m}: std {no_pdl:6.2} us -> pdl {pdl:6.2} us (delta {:+.2} us, {:.2}x)",
-            pdl - no_pdl,
-            no_pdl / pdl
-        );
-    }
-}
-
 /// The current prefill `hc_down` tiling (`qwen4_hc_down_silu_prefill_bf16`) against the
 /// previous one (`qwen4_hc_down_silu_prefill_v1_bf16`): `t` scratch and `mixed` must match byte
 /// for byte at every row count, including the 8 / 9 decode-prefill switch, the 319 / 320
