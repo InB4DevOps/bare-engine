@@ -72,8 +72,19 @@ extern "C" __global__ void solo_lora_down(const uint32_t* x, const uint32_t* w, 
     x += row * stride + sub;
     w += (channel + group) * stride + sub;
     float c[4] = {};
+    // Only 32 warps stream this projection. Fetch two 16-MMA
+    // stripes ahead to overlap memory latency with the serial K reduction.
 #pragma unroll 16
     for (int i = 0; i < stride; i += 8) {
+        if (i % 128 == 0 && i + 256 < stride) {
+#pragma unroll
+            for (int j = 0; j < 128; j += 64) {
+                int p = i + 256 + j + sub * 16;
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(x + p));
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(x + p + 8 * stride));
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(w + p));
+            }
+        }
         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -130,38 +141,74 @@ __device__ float4 solo_update(const SoloDelta* d, float4 s, int t, int v, int la
 }
 }
 
-// The draft is a single chain. Keep its state in registers.
-extern "C" __global__ void solo_draft_recur(const SoloDelta* d, const float4* matrix,
-    SoloBF* out) {
-    int lane = threadIdx.x % 32, v = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    float4 s = matrix[v * 32 + lane];
+namespace {
+// Eight lanes share a row. Combine the old warp's XOR-16 and XOR-8
+// partners locally, then finish the same reduction with three shuffles.
+struct SoloRow {
+    float4 part[4];
+
+    __device__ float dot(const float4* vec) const {
+        float x[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[i] = delta_dot_fragment(part[i], vec[i * 8]);
+        float sum = (x[0] + x[2]) + (x[1] + x[3]);
+#pragma unroll
+        for (int d = 4; d; d >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, d, 8);
+        return sum;
+    }
+};
+
+template<bool Tree>
+__device__ void solo_rows(const SoloDelta* __restrict__ d, const float4* __restrict__ matrix,
+    const uchar4* __restrict__ order, SoloBF* __restrict__ out) {
+    int lane = threadIdx.x % 8, v = (blockIdx.x * blockDim.x + threadIdx.x) / 8;
+    int vh = v / head_width, col = vh / 3 * 32 + lane;
+    // Keep the first two live slots in registers. Deeper branches use
+    // per-thread scratch; Tree::recurrence_order bounds the slot at four.
+    SoloRow first, second = {};
+    __shared__ float4 deep[3][4][64];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) first.part[j] = matrix[v * 32 + lane + j * 8];
 #pragma unroll 4
-    for (int t = 0; t < 32; ++t) {
-        s = solo_update(d, s, t, v, lane);
-        float y = delta_dot(s, d->qk[t][v / head_width / 3 * 32 + lane]);
+    for (int i = 0; i < 32; ++i) {
+        uchar4 step = Tree ? order[i] : make_uchar4(i, 0, 0, 0);
+        int t = step.x;
+        auto gate = d->gates[t][vh];
+        auto q = d->qk[t] + col;
+        auto k = q + key_width / 4;
+        float value = float(d->filtered[t][2 * key_width + v]);
+        SoloRow row;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float4 s = step.y == 1 ? second.part[j] : first.part[j];
+            if (step.y >= 2) s = deep[step.y - 2][j][threadIdx.x];
+            row.part[j] = make_float4(s.x * gate.x, s.y * gate.x, s.z * gate.x, s.w * gate.x);
+        }
+        float r = (value - row.dot(k)) * gate.y;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            auto a = k[j * 8];
+            auto& s = row.part[j];
+            s = make_float4(fmaf(a.x, r, s.x), fmaf(a.y, r, s.y),
+                            fmaf(a.z, r, s.z), fmaf(a.w, r, s.w));
+            if (step.z == 0) first.part[j] = s;
+            if (step.z == 1) second.part[j] = s;
+            if (step.z >= 2) deep[step.z - 2][j][threadIdx.x] = s;
+        }
+        float y = row.dot(q);
         if (!lane) out[t * value_width + v] = __float2bfloat16_rn(y);
     }
+}
+}
+
+extern "C" __global__ void solo_draft_recur(const SoloDelta* d, const float4* matrix,
+    SoloBF* out) {
+    solo_rows<false>(d, matrix, nullptr, out);
 }
 
 extern "C" __global__ void solo_recur(const SoloDelta* d, const float4* matrix,
     const uchar4* order, SoloBF* out) {
-    // Tree::recurrence_order needs at most five live states per value row.
-    // Unroll slot selection so the compiler keeps them in registers.
-    int lane = threadIdx.x % 32, v = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    float4 states[5] = {matrix[v * 32 + lane]};
-#pragma unroll 4
-    for (int i = 0; i < 32; ++i) {
-        uchar4 step = order[i];
-        int t = step.x;
-        float4 s = states[0];
-#pragma unroll
-        for (int j = 1; j < 5; ++j) if (step.y == j) s = states[j];
-        s = solo_update(d, s, t, v, lane);
-#pragma unroll
-        for (int j = 0; j < 5; ++j) if (step.z == j) states[j] = s;
-        float y = delta_dot(s, d->qk[t][v / head_width / 3 * 32 + lane]);
-        if (!lane) out[t * value_width + v] = __float2bfloat16_rn(y);
-    }
+    solo_rows<true>(d, matrix, order, out);
 }
 
 extern "C" __global__ void solo_commit(const SoloDelta* deltas, float4* matrices,

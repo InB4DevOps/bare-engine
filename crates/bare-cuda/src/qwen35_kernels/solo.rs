@@ -252,19 +252,22 @@ impl Qwen35Kernels {
             stream,
             args![filtered, a, b, a_log, dt_bias, qk, gates],
         )?;
+        // Eight lanes per value row. The tree kernel reserves spill slots
+        // for exactly 64 threads per block.
+        let grid = (6144 / 8, 1);
         if paths == 0 {
             launch(
                 self.solo.draft_recur,
-                (6144 / 4, 1),
-                128,
+                grid,
+                64,
                 stream,
                 args![d, matrix, out],
             )?;
         } else {
             launch(
                 self.solo.recur,
-                (6144 / 4, 1),
-                128,
+                grid,
+                64,
                 stream,
                 args![d, matrix, order, out],
             )?;
