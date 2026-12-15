@@ -829,6 +829,10 @@ impl Qwen4Kernels {
 
     /// Decode HC part 2 (`m` in 1..=8):
     /// `mixed [m, 2048] = mean_s(bf16(sigmoid(scratch . up^T)) * normed)`.
+    ///
+    /// `m == 1` launches the frozen 128-thread kernel ([`Self::hc_up_mix_decode_v0`]),
+    /// which is already near peak bandwidth. The 256-thread CTA adds launch overhead
+    /// at one row, so the wider kernel is only used for `m` in 2..=8.
     #[allow(clippy::too_many_arguments)]
     pub fn hc_up_mix_decode(
         &self,
@@ -839,6 +843,9 @@ impl Qwen4Kernels {
         mixed: u64,
         m: usize,
     ) -> Result<(), CudaError> {
+        if m == 1 {
+            return self.hc_up_mix_decode_v0(stream, scratch, up, normed, mixed, m);
+        }
         let grid = cdiv(HIDDEN, HC_UP_DEC_COLS * HC_UP_DEC_WARPS);
         self.hc_up_mix_decode_with(
             self.hc_up_mix_decode,
@@ -874,7 +881,8 @@ impl Qwen4Kernels {
         )
     }
 
-    /// Frozen pre-Phase-4 [`Self::hc_up_mix_decode`]; byte-equality oracle for tests only.
+    /// Frozen pre-Phase-4 up-mix kernel. [`Self::hc_up_mix_decode`] launches it at
+    /// `m == 1`; for `m` in 2..=8 it is the byte-equality oracle only.
     #[allow(clippy::too_many_arguments)]
     pub fn hc_up_mix_decode_v0(
         &self,
