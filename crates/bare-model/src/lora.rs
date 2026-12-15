@@ -190,8 +190,6 @@ pub struct PeftConfig {
     pub fan_in_fan_out: bool,
     #[serde(default)]
     pub bias: Option<String>,
-    #[serde(default)]
-    pub lora_bias: bool,
     /// Column order of packed expert `lora_B` (`rank_major` default, `expert_major` /
     /// `grouped_by_expert`).
     #[serde(default, rename = "lora_B_layout")]
@@ -509,15 +507,6 @@ impl LoraHookRegistry {
         self.moe_by_key.insert(desc.key.clone(), id);
         self.moe_hooks.push(desc);
         id
-    }
-
-    /// Makes the expert group `alias` (`layers.L.<module>`) resolve to `group`'s expert hooks.
-    pub fn moe_alias(&mut self, alias: &str, group: &str) {
-        for p in ["gate_proj", "up_proj", "down_proj"] {
-            if let Some(&id) = self.moe_by_key.get(&format!("{group}.experts.{p}")) {
-                self.moe_by_key.insert(format!("{alias}.experts.{p}"), id);
-            }
-        }
     }
 
     pub fn find_moe(&self, key: &str) -> Option<usize> {
@@ -1499,18 +1488,8 @@ impl LoraBank {
         })
     }
 
-    /// `[adapters + 1, num_linear_hooks]` slot table (row 0 = base, row `i + 1` = adapter `i`).
-    pub fn all_linear_slots_ptr(&self) -> u64 {
-        self.all_linear.as_device_ptr()
-    }
-
     pub fn num_linear_hooks(&self) -> usize {
         self.hooks.len()
-    }
-
-    /// `[adapters + 1, num_moe_hooks]` routed-expert slot table (row 0 = base).
-    pub fn all_moe_slots_ptr(&self) -> u64 {
-        self.all_moe.as_device_ptr()
     }
 
     pub fn num_moe_hooks(&self) -> usize {

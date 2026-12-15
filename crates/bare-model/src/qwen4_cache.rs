@@ -296,12 +296,6 @@ pub struct Qwen4Snapshot {
 }
 
 impl Qwen4Snapshot {
-    /// Tags the snapshot with the LoRA adapter its state was computed under.
-    pub fn with_adapter(mut self, fp: AdapterFingerprint) -> Self {
-        self.adapter_fp = fp;
-        self
-    }
-
     pub fn adapter_fingerprint(&self) -> AdapterFingerprint {
         self.adapter_fp
     }
@@ -500,11 +494,6 @@ impl Qwen4Snapshot {
             tap_layer_ids: self.tap_layer_ids.clone(),
             tap_mode: self.tap_mode,
         }
-    }
-
-    /// Takes the opaque drafter snapshot out (Wave 3 engine swaps it back into DFlash2).
-    pub fn take_drafter(&mut self) -> Option<SpecSnapshot> {
-        self.drafter.take()
     }
 
     /// Restores every captured byte to the device and updates `view.pos`.

@@ -30,8 +30,6 @@ struct RawRopeParams {
 struct RawDflashSubConfig {
     block_size: usize,
     conv_group_size: usize,
-    #[allow(dead_code)]
-    conv_kernel_size: usize,
     /// `null` (Qwen4) disables the selector's tanh softcap.
     #[serde(default)]
     final_logit_softcapping: Option<f32>,

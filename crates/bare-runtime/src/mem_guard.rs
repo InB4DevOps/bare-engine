@@ -426,11 +426,6 @@ impl MemoryGuard {
         qwen4::STATE_BYTES_PER_TOKEN
     }
 
-    /// Total state bytes (fixed + growing) for `tokens` across `lanes`.
-    pub fn qwen4_context_state_bytes(tokens: usize, lanes: usize) -> u64 {
-        qwen4::fixed_state_bytes(lanes) + qwen4::context_state_bytes(tokens)
-    }
-
     /// Sizes a Qwen4 run for a total unified-memory ceiling.
     ///
     /// `os_reserve_bytes` mirrors the Anti-Zombie reserve (8 GiB at 64 GB, 12 GiB at

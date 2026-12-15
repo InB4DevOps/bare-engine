@@ -45,8 +45,6 @@ pub const QSA_SPLIT: usize = 64;
 /// L2-resident row sub-slice for sparse attention (`o_part` working set <= 8.25 MiB << 24 MiB L2).
 pub const QSA_ATTN_SUBROWS: usize = 16;
 /// PLE.
-pub const PLE_HEADS: usize = 16;
-pub const PLE_HEAD_DIM: usize = 128;
 pub const PLE_CONV_STATE: usize = 9;
 /// Max rows of the register-resident recurrent DeltaNet step.
 pub const DN_MAX_VERIFY_ROWS: usize = 8;

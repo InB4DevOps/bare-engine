@@ -107,12 +107,6 @@ impl EngineSnapshot {
         self.pos
     }
 
-    /// Fingerprint of the LoRA adapter this stored conversation was computed under: reuse
-    /// its prefix only while the same adapter is active.
-    pub fn lora_fingerprint(&self) -> AdapterFingerprint {
-        self.lora_fp
-    }
-
     /// Prompt tokens this stored conversation could skip (same rule as the live engine).
     pub fn prefix_reuse_len(&self, prompt_ids: &[u32], has_visual: bool) -> usize {
         compute_prefix_reuse_len(&self.resident_tokens, self.resident_multimodal, self.pos, prompt_ids, has_visual)

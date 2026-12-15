@@ -881,10 +881,6 @@ impl Qwen4ServingBackend {
         })
     }
 
-    pub fn lane_count(&self) -> usize {
-        self.lanes.len()
-    }
-
     /// Called from a dependency-free server worker's startup hook.
     pub fn pin_worker_to_performance_cores() {
         let _ = bare_runtime::affinity::pin_current_thread_to_p_cores();

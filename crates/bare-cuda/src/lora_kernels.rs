@@ -59,10 +59,6 @@ impl GpuLoraLinearSlot {
             ..Self::default()
         }
     }
-
-    pub fn r_pad(&self) -> usize {
-        pad_rank(self.rank.max(0) as usize)
-    }
 }
 
 /// Rank padded to the 16-wide MMA K step.

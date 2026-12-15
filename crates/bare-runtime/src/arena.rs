@@ -78,10 +78,6 @@ impl UnifiedArena {
         Ok(Self { buffer, offset: 0 })
     }
 
-    pub fn is_device_resident(&self) -> bool {
-        !self.buffer.is_managed()
-    }
-
     pub fn capacity_bytes(&self) -> usize {
         self.buffer.len_bytes()
     }

@@ -15,9 +15,7 @@ pub struct DsparkKernels {
     rnn_concat: *mut c_void,
     rnn_gates: *mut c_void,
     fold_precompute: *mut c_void,
-    quantize_fold_i8: *mut c_void,
     step_logits: *mut c_void,
-    step_logits_i8: *mut c_void,
 }
 
 // SAFETY: `DsparkKernels` holds its `CudaModule`(s) (`Send + Sync`) plus `CUfunction`
@@ -76,9 +74,7 @@ impl DsparkKernels {
             rnn_concat: get("dspark_rnn_concat_bf16")?,
             rnn_gates: get("dspark_rnn_gates_bf16")?,
             fold_precompute: get("dspark_fold_precompute_bf16")?,
-            quantize_fold_i8: get("dspark_quantize_fold_i8")?,
             step_logits: get("dspark_step_logits_f32")?,
-            step_logits_i8: get("dspark_step_logits_i8_f32")?,
             _module: module,
         })
     }
@@ -343,68 +339,6 @@ impl DsparkKernels {
             &mut fold_w as *mut _ as *mut c_void,
         ];
         launch_raw(self.fold_precompute, (gx, gy, 1), (16, 16, 1), stream, &mut p)
-    }
-
-    #[allow(dead_code)]
-    pub fn quantize_fold_i8(
-        &self,
-        stream: &CudaStream,
-        mut fold_w_bf16: u64,
-        mut vocab_size: i32,
-        mut rank: i32,
-        mut fold_w_i8: u64,
-        mut fold_w_scale: u64,
-    ) -> Result<(), CudaError> {
-        let grid = (vocab_size as u32).div_ceil(8);
-        let mut p = [
-            &mut fold_w_bf16 as *mut _ as *mut c_void,
-            &mut vocab_size as *mut _ as *mut c_void,
-            &mut rank as *mut _ as *mut c_void,
-            &mut fold_w_i8 as *mut _ as *mut c_void,
-            &mut fold_w_scale as *mut _ as *mut c_void,
-        ];
-        launch_raw(
-            self.quantize_fold_i8,
-            (grid, 1, 1),
-            (256, 1, 1),
-            stream,
-            &mut p,
-        )
-    }
-
-    #[allow(dead_code)]
-    pub fn step_logits_i8(
-        &self,
-        stream: &CudaStream,
-        mut base_logits: u64,
-        mut latent: u64,
-        mut fold_w_i8: u64,
-        mut fold_w_scale: u64,
-        mut fold_b: u64,
-        mut vocab_size: i32,
-        mut unpadded_vocab_size: i32,
-        mut rank: i32,
-        mut out_logits: u64,
-    ) -> Result<(), CudaError> {
-        let grid = (vocab_size as u32).div_ceil(16);
-        let mut p = [
-            &mut base_logits as *mut _ as *mut c_void,
-            &mut latent as *mut _ as *mut c_void,
-            &mut fold_w_i8 as *mut _ as *mut c_void,
-            &mut fold_w_scale as *mut _ as *mut c_void,
-            &mut fold_b as *mut _ as *mut c_void,
-            &mut vocab_size as *mut _ as *mut c_void,
-            &mut unpadded_vocab_size as *mut _ as *mut c_void,
-            &mut rank as *mut _ as *mut c_void,
-            &mut out_logits as *mut _ as *mut c_void,
-        ];
-        launch_raw(
-            self.step_logits_i8,
-            (grid, 1, 1),
-            (256, 1, 1),
-            stream,
-            &mut p,
-        )
     }
 
     pub fn step_logits(

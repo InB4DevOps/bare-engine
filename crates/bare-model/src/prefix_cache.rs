@@ -637,11 +637,6 @@ impl PrefixCache {
         self.active_adapter_fp
     }
 
-    /// Adapter the live engine state was computed under.
-    pub fn live_adapter(&self) -> AdapterFingerprint {
-        self.live_adapter_fp.get()
-    }
-
     pub fn needs_checkpoint(&self, tokens: &[u32]) -> bool {
         self.ssd.as_ref().is_some_and(|tier| !on_disk(tier, self.live_adapter_fp.get(), tokens))
     }
@@ -905,11 +900,6 @@ impl QwenPrefixCache {
 
     pub fn active_adapter(&self) -> AdapterFingerprint {
         self.active_adapter_fp
-    }
-
-    /// Adapter the live engine state was computed under.
-    pub fn live_adapter(&self) -> AdapterFingerprint {
-        self.live_adapter_fp.get()
     }
 
     pub fn needs_checkpoint(&self, tokens: &[u32]) -> bool {

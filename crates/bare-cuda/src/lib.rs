@@ -637,18 +637,6 @@ impl DeviceBuffer {
         )
     }
 
-    /// Marks a managed range as read-mostly on the GPU (helps the driver keep
-    /// weight pages resident).
-    pub fn set_read_mostly(&self) -> Result<(), CudaError> {
-        if !self.managed || self.bytes == 0 {
-            return Ok(());
-        }
-        check(
-            unsafe { cuMemAdvise(self.ptr, self.bytes, CU_MEM_ADVISE_SET_READ_MOSTLY, 0) },
-            "cuMemAdvise",
-        )
-    }
-
     pub fn len_bytes(&self) -> usize {
         self.bytes
     }
@@ -726,77 +714,6 @@ impl Drop for DeviceBuffer {
         if self.ptr != 0 {
             unsafe {
                 let _ = cuMemFree_v2(self.ptr);
-            }
-        }
-    }
-}
-
-/// Registers an existing host memory region (e.g. mmap'd safetensors) for
-/// zero-copy GPU access.
-pub struct HostRegisteredBuffer<'a> {
-    host_ptr: *mut c_void,
-    device_ptr: CUdeviceptr,
-    bytes: usize,
-    _lifetime: PhantomData<&'a [u8]>,
-}
-
-// SAFETY: `HostRegisteredBuffer<'a>` is a registration over a `&'a [u8]` the caller
-// keeps alive (enforced by the `PhantomData<&'a [u8]>` lifetime); it never writes
-// through `host_ptr` and only exposes the immutable device alias and length. `&[u8]`
-// is itself `Send + Sync`, `cuMemHostRegister` / `cuMemHostUnregister` are thread-safe,
-// and unregistering happens once, in `Drop`.
-unsafe impl<'a> Send for HostRegisteredBuffer<'a> {}
-unsafe impl<'a> Sync for HostRegisteredBuffer<'a> {}
-
-impl<'a> HostRegisteredBuffer<'a> {
-    pub fn register(slice: &'a [u8]) -> Result<Self, CudaError> {
-        Self::register_with_flags(slice, CU_MEMHOSTREGISTER_DEVICEMAP)
-    }
-
-    pub fn register_readonly(slice: &'a [u8]) -> Result<Self, CudaError> {
-        Self::register_with_flags(
-            slice,
-            CU_MEMHOSTREGISTER_DEVICEMAP | CU_MEMHOSTREGISTER_READ_ONLY,
-        )
-    }
-
-    fn register_with_flags(slice: &'a [u8], flags: c_uint) -> Result<Self, CudaError> {
-        let host_ptr = slice.as_ptr() as *mut c_void;
-        let bytes = slice.len();
-        check(
-            unsafe { cuMemHostRegister_v2(host_ptr, bytes, flags) },
-            "cuMemHostRegister_v2",
-        )?;
-        let mut device_ptr: CUdeviceptr = 0;
-        let res = unsafe { cuMemHostGetDevicePointer_v2(&mut device_ptr, host_ptr, 0) };
-        if let Err(e) = check(res, "cuMemHostGetDevicePointer_v2") {
-            unsafe {
-                let _ = cuMemHostUnregister(host_ptr);
-            }
-            return Err(e);
-        }
-        Ok(Self {
-            host_ptr,
-            device_ptr,
-            bytes,
-            _lifetime: PhantomData,
-        })
-    }
-
-    pub fn as_device_ptr(&self) -> CUdeviceptr {
-        self.device_ptr
-    }
-
-    pub fn len_bytes(&self) -> usize {
-        self.bytes
-    }
-}
-
-impl<'a> Drop for HostRegisteredBuffer<'a> {
-    fn drop(&mut self) {
-        if !self.host_ptr.is_null() {
-            unsafe {
-                let _ = cuMemHostUnregister(self.host_ptr);
             }
         }
     }

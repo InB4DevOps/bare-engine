@@ -649,16 +649,6 @@ impl CudaQwen4Backend {
         )?))
     }
 
-    pub fn from_weights(
-        w: Qwen4Weights,
-        ctx: CudaContext,
-        max_seq_len: usize,
-        experts: ExpertMode,
-        guard: &MemoryGuard,
-    ) -> Result<Self, String> {
-        Self::from_shared_weights(Arc::new(w), ctx, max_seq_len, experts, guard, false)
-    }
-
     /// A backend over resident weights shared with other backends (multi-lane serving).
     /// `external_state`: allocate no sequence state (DeltaNet / QSA / PLE / committed
     /// logits); [`Self::bind_serving_state`] must bind a serving lane's state before use.
@@ -1050,11 +1040,6 @@ impl CudaQwen4Backend {
         Ok(infos)
     }
 
-    /// The resident weights, shareable with further lanes ([`Self::from_shared_weights`]).
-    pub fn shared_weights(&self) -> Arc<Qwen4Weights> {
-        Arc::clone(&self.net.w)
-    }
-
     /// Rebinds the sequence state to a serving lane's allocations: DeltaNet conv / SSM, QSA
     /// indexer keys / tail, PLE history, committed logits (`state`) and paged QSA K/V (`qsa`,
     /// one per QSA layer, with block tables). Drops owned copies and every captured graph;
@@ -1134,10 +1119,6 @@ impl CudaQwen4Backend {
         self.last_verify = 0;
         self.upload_i32(|io| &mut io.pos, v.pos as i32)?;
         self.net.stream.synchronize().map_err(e)
-    }
-
-    pub fn moe_mode(&self) -> MoeMode {
-        self.net.d.mode
     }
 
     fn set_taps(&mut self, ptr: u64, layers: &[usize], mode: Qwen4TapMode) {

@@ -27,10 +27,6 @@ use scheduler::{ResponseEvents, ServerChunk};
 pub use metrics::{MetricsBackend, ServerMetrics};
 pub use scheduler::{BatchInferenceBackend, BatchRequest};
 
-pub fn server_banner() -> &'static str {
-    "bare-server v0.4 (OpenAI + Anthropic HTTP/SSE)"
-}
-
 /// Default cap on an HTTP request body: large enough for base64 multimodal requests.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;

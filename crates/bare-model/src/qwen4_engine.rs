@@ -574,10 +574,6 @@ impl Qwen4Engine {
         self.backend.set_skip_unused_tail(on);
     }
 
-    pub fn is_device_resident(&self) -> bool {
-        self.device
-    }
-
     /// Committed token history.
     pub fn tokens(&self) -> &[u32] {
         &self.prefix
@@ -876,11 +872,6 @@ impl Qwen4Engine {
             }));
         }
         Ok(out)
-    }
-
-    /// Adapter the committed prefix was computed with.
-    pub fn resident_lora_fingerprint(&self) -> crate::lora::AdapterFingerprint {
-        self.resident_lora_fp
     }
 
     /// Records that tokens are about to be committed under the active adapter.

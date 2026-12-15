@@ -90,7 +90,6 @@ pub const KV_PAGE_TOKENS: usize = 64;
 pub const ACC_N_COMMIT: usize = 0;
 pub const ACC_N_EMIT: usize = 1;
 pub const ACC_HIT_STOP: usize = 2;
-pub const ACC_ANCHOR: usize = 3;
 pub const ACC_PATH: usize = 4;
 pub const ACC_EMITTED: usize = 12;
 
@@ -332,7 +331,6 @@ pub struct InklingKernels {
     argmax_rows_stage2_f32: *mut c_void,
     argmax_part_vals: crate::DeviceBuffer,
     argmax_part_idxs: crate::DeviceBuffer,
-    zero_f32_vec: *mut c_void,
     f32_to_bf16_vec: *mut c_void,
     moe_group_experts_batch: *mut c_void,
     moe_group_experts_prefill: *mut c_void,
@@ -669,7 +667,6 @@ impl InklingKernels {
             argmax_rows_stage2_f32: get("argmax_rows_stage2_f32")?,
             argmax_part_vals: crate::DeviceBuffer::alloc_managed(8 * 64 * 4)?,
             argmax_part_idxs: crate::DeviceBuffer::alloc_managed(8 * 64 * 4)?,
-            zero_f32_vec: get("zero_f32_vec")?,
             f32_to_bf16_vec: get("f32_to_bf16_vec")?,
             moe_group_experts_batch: get("moe_group_experts_batch")?,
             moe_group_experts_prefill: get("moe_group_experts_prefill")?,
@@ -1175,42 +1172,7 @@ impl InklingKernels {
         launch_raw(self.moe_route_topk8_f32, (1, 1, 1), (1, 1, 1), stream, &mut p)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn moe_nvfp4_w13_swiglu(
-        &self,
-        stream: &CudaStream,
-        x: u64,
-        w13_weight: u64,
-        w13_scale: u64,
-        w13_amax: u64,
-        w13_outer_denom: u64,
-        topk_ids: u64,
-        topk_weights: u64,
-        hidden: i32,
-        inter: i32,
-        gate_cap: f32,
-        up_cap: f32,
-        act_out: u64,
-    ) -> Result<(), CudaError> {
-        self.moe_nvfp4_w13_swiglu_lora(
-            stream,
-            x,
-            w13_weight,
-            w13_scale,
-            w13_amax,
-            w13_outer_denom,
-            topk_ids,
-            topk_weights,
-            hidden,
-            inter,
-            gate_cap,
-            up_cap,
-            act_out,
-            0,
-        )
-    }
-
-    /// [`Self::moe_nvfp4_w13_swiglu`] with optional routed-expert LoRA pre-activation deltas
+    /// NVFP4 MoE w13 SwiGLU with optional routed-expert LoRA pre-activation deltas
     /// `delta_gu [slots, 2 inter]` BF16 (gate | up; `0` = none), added before the softcap / sigmoid.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_nvfp4_w13_swiglu_lora(
@@ -1289,38 +1251,7 @@ impl InklingKernels {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn moe_mxfp8_w13_swiglu(
-        &self,
-        stream: &CudaStream,
-        x: u64,
-        w13_weight: u64,
-        w13_scale: u64,
-        topk_ids: u64,
-        topk_weights: u64,
-        hidden: i32,
-        inter: i32,
-        gate_cap: f32,
-        up_cap: f32,
-        act_out: u64,
-    ) -> Result<(), CudaError> {
-        self.moe_mxfp8_w13_swiglu_lora(
-            stream,
-            x,
-            w13_weight,
-            w13_scale,
-            topk_ids,
-            topk_weights,
-            hidden,
-            inter,
-            gate_cap,
-            up_cap,
-            act_out,
-            0,
-        )
-    }
-
-    /// [`Self::moe_mxfp8_w13_swiglu`] with optional routed-expert LoRA pre-activation deltas
+    /// MXFP8 MoE w13 SwiGLU with optional routed-expert LoRA pre-activation deltas
     /// `delta_gu [slots, 2 inter]` BF16 (gate | up; `0` = none), added before the softcap / sigmoid.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_mxfp8_w13_swiglu_lora(
@@ -3046,20 +2977,6 @@ impl InklingKernels {
             &mut out_ids as *mut _ as *mut c_void,
         ];
         launch_raw(self.argmax_rows_f32, (m_tokens, 1, 1), (256, 1, 1), stream, &mut p)
-    }
-
-    pub fn zero_f32(
-        &self,
-        stream: &CudaStream,
-        mut dst: u64,
-        mut n: i32,
-    ) -> Result<(), CudaError> {
-        let grid = (n as u32).div_ceil(256);
-        let mut p = [
-            &mut dst as *mut _ as *mut c_void,
-            &mut n as *mut _ as *mut c_void,
-        ];
-        launch_raw(self.zero_f32_vec, (grid, 1, 1), (256, 1, 1), stream, &mut p)
     }
 
     pub fn f32_to_bf16(
