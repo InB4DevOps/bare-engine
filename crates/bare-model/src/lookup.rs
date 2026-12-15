@@ -180,6 +180,44 @@ impl SuffixLookup {
     }
 }
 
+/// Extend a speculative chain with a suffix-lookup continuation.
+///
+/// `chain` starts with the anchor token followed by the tokens already drafted
+/// (by DFlash2). `continuation` predicts the tokens immediately after the
+/// anchor. The two are *aligned*: only the tail of the continuation beyond the
+/// drafted prefix is appended, and only when the drafted prefix agrees with
+/// the continuation. The result never exceeds `max_rows` tokens (anchor
+/// included), i.e. the target's verify width.
+///
+/// This is pure host-side slicing. Every appended token is verified by the
+/// target exactly like a drafted token, so greedy output is unchanged by
+/// construction: acceptance decides which tokens are emitted.
+pub fn append_lookup_continuation(
+    chain: &[u32],
+    continuation: &[u32],
+    max_rows: usize,
+) -> Vec<u32> {
+    let mut out = chain.to_vec();
+    if chain.is_empty() || max_rows <= chain.len() {
+        return out;
+    }
+    let drafted = &chain[1..];
+    let agree = drafted
+        .iter()
+        .zip(continuation.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if agree != drafted.len() {
+        // The draft and the lookup are two different guesses for the same
+        // positions; concatenating them would misalign every appended token.
+        return out;
+    }
+    let room = max_rows - chain.len();
+    let take = continuation.len().saturating_sub(agree).min(room);
+    out.extend_from_slice(&continuation[agree..agree + take]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +344,40 @@ mod tests {
         ramped.observe(1, 15);
         assert_eq!(ramped.verify_width(), 8);
         assert_eq!(ramped.misses, 1);
+    }
+
+    #[test]
+    fn continuation_appends_only_the_aligned_tail_within_verify_width() {
+        let chain = [9, 1, 2, 3];
+        let continuation = [1, 2, 3, 4, 5, 6];
+        // The drafted prefix agrees, so the tail (4, 5, 6) is appended.
+        assert_eq!(
+            append_lookup_continuation(&chain, &continuation, 8),
+            vec![9, 1, 2, 3, 4, 5, 6]
+        );
+        // Cap keeps anchor + 7 proposals = the full width of 8 rows.
+        assert_eq!(
+            append_lookup_continuation(&chain, &continuation, 5),
+            vec![9, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            append_lookup_continuation(&chain, &continuation, 4),
+            vec![9, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn continuation_skips_disagreement_and_exhausted_or_empty_tails() {
+        let continuation = [1, 2, 3, 4];
+        // A differing drafted token makes the two guesses incompatible.
+        assert_eq!(append_lookup_continuation(&[9, 1, 7], &continuation, 8), vec![9, 1, 7]);
+        // Continuation no longer than the drafted prefix: nothing to append.
+        assert_eq!(append_lookup_continuation(&[9, 1, 2, 3], &[1, 2, 3], 8), vec![9, 1, 2, 3]);
+        // Anchor-only chain starts from the first continuation token.
+        assert_eq!(append_lookup_continuation(&[9], &continuation, 4), vec![9, 1, 2, 3]);
+        // Empty continuation or no spare row is a no-op.
+        assert_eq!(append_lookup_continuation(&[9], &[], 8), vec![9]);
+        assert_eq!(append_lookup_continuation(&[9, 1, 2, 3], &continuation, 4), vec![9, 1, 2, 3]);
+        assert_eq!(append_lookup_continuation(&[], &continuation, 8), Vec::<u32>::new());
     }
 }

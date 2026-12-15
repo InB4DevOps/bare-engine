@@ -697,6 +697,43 @@ fn qwen4_verify_and_draft_are_lossless() {
     assert_eq!(with_lookup.generation.token_ids, plain);
 }
 
+#[test]
+fn qwen4_appended_lookup_continuations_are_lossless() {
+    let _serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if bare_cuda::CudaDevice::count().unwrap_or(0) == 0 {
+        return;
+    }
+    let dir = synthetic();
+    let mut target = engine(&dir, ExpertMode::W4A16);
+    let fixture = fixture("t67");
+    let mut inputs = fixture.prompt_ids.clone();
+    inputs[0] = 8188;
+
+    // Plain greedy continuation is the reference for every appended verify row.
+    let next = target.prefill(&inputs).unwrap();
+    let mut plain = vec![next];
+    while plain.len() < 8 && !target.eos_token_ids().contains(&next) {
+        plain.push(target.decode_step(*plain.last().unwrap()).unwrap());
+    }
+    assert_eq!(plain.len(), 8);
+
+    // Both the drafted prefix and the appended lookup tail are correct: the
+    // target accepts every row, so the emitted tokens equal plain greedy.
+    target.reset_caches().unwrap();
+    target.prefill(&inputs).unwrap();
+    let out = target.verify_accept_commit(&plain, None, 7).unwrap();
+    assert_eq!(out.emitted, &plain[1..]);
+
+    // A wrong appended tail is rejected at its first row. The token emitted
+    // there is still the target's argmax, so the greedy stream is unchanged.
+    let mut chain = plain[..5].to_vec();
+    chain.extend_from_slice(&[1234, 1234, 1234]);
+    target.reset_caches().unwrap();
+    target.prefill(&inputs).unwrap();
+    let out = target.verify_accept_commit(&chain, None, 7).unwrap();
+    assert_eq!(out.emitted, &plain[1..6]);
+}
+
 struct ScriptedHead {
     head: DeviceBuffer,
     fp8: Option<(

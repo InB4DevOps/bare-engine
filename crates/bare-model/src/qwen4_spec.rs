@@ -5,7 +5,7 @@ use std::time::Instant;
 use crate::dflash2::DFlash2Engine;
 use crate::dspark::DraftLenController;
 use crate::engine::{GenOutput, MAX_VERIFY_B};
-use crate::lookup::SuffixLookup;
+use crate::lookup::{append_lookup_continuation, SuffixLookup};
 use crate::model_engine::SpecTargetEngine;
 use crate::sampling::{logits_to_probs, sample_from_probs, sample_residual, Rng, SamplingParams};
 use crate::structured::{StructuredEvent, StructuredSampler};
@@ -208,6 +208,103 @@ fn draft_length(
     k
 }
 
+/// Fill spare verify rows with a suffix-lookup continuation of the drafted chain.
+///
+/// Returns `(draft, appended)`. When a high-confidence lookup already replaced
+/// the drafter, or the draft already fills the verify width, this is a no-op.
+/// Otherwise the continuation is aligned to the drafted prefix by
+/// [`append_lookup_continuation`] and capped at the target's verify width.
+/// Pure host logic: every appended token is later verified by the target.
+fn lookup_extend_draft(
+    draft: Vec<u32>,
+    lookup: Option<&SuffixLookup>,
+    max_draft: usize,
+    from_lookup: bool,
+) -> (Vec<u32>, usize) {
+    if from_lookup || draft.len() > max_draft {
+        return (draft, 0);
+    }
+    let Some(index) = lookup else {
+        return (draft, 0);
+    };
+    let Some(continuation) = index.propose(index.proposal_limit(max_draft)) else {
+        return (draft, 0);
+    };
+    let before = draft.len();
+    let extended = append_lookup_continuation(&draft, continuation, max_draft + 1);
+    let appended = extended.len() - before;
+    (extended, appended)
+}
+
+/// Host-side, one-step-ahead draft-length selector for ordinary Qwen4 decode.
+///
+/// The K for the upcoming verify step is chosen from the acceptance history
+/// already reported by the fused verify/accept graph. All state is host-side
+/// integer/float math, so the decode hot path gains no host-device sync: the
+/// acceptance counters are produced by the same single sync that commits the
+/// previous step.
+#[derive(Debug, Clone)]
+struct AdaptiveDraftLen {
+    controller: DraftLenController,
+    /// Per-step `(accepted, examined)` over the last 8 verify steps, newest last.
+    recent: Vec<(usize, usize)>,
+}
+
+impl AdaptiveDraftLen {
+    const WINDOW: usize = 8;
+
+    fn new(draft_steps: usize) -> Self {
+        Self {
+            controller: DraftLenController::new(draft_steps),
+            recent: Vec::with_capacity(Self::WINDOW),
+        }
+    }
+
+    #[cfg(test)]
+    fn current(&self) -> usize {
+        self.controller.current()
+    }
+
+    fn possible_ks(&self) -> Vec<usize> {
+        self.controller.possible_ks()
+    }
+
+    #[cfg(test)]
+    fn switches(&self) -> usize {
+        self.controller.switches()
+    }
+
+    /// Choose the next step's K from the acceptance accumulated so far. This is
+    /// a pure host decision; no device query is involved.
+    fn decide(&self, model: &str, needs_logits: bool, accepted: usize, examined: usize) -> usize {
+        draft_length(&self.controller, model, needs_logits, accepted, examined)
+    }
+
+    /// Record the just-completed step, advancing the one-step-ahead history.
+    fn observe(&mut self, accepted: usize, examined: usize) {
+        if self.controller.is_adaptive() {
+            if self.recent.len() == Self::WINDOW {
+                self.recent.remove(0);
+            }
+            self.recent.push((accepted, examined));
+        }
+        self.controller.observe(accepted, examined);
+    }
+
+    /// Mean acceptance over the recent per-step window (host-only telemetry).
+    #[cfg(test)]
+    fn recent_accept(&self) -> Option<f64> {
+        if self.recent.is_empty() {
+            return None;
+        }
+        let (accepted, examined) = self
+            .recent
+            .iter()
+            .fold((0usize, 0usize), |(a, e), &(x, y)| (a + x, e + y));
+        (examined > 0).then_some(accepted as f64 / examined as f64)
+    }
+}
+
 fn generate(
     target: &mut dyn SpecTargetEngine,
     drafter: &mut DFlash2Engine,
@@ -239,7 +336,7 @@ fn generate(
     }
     let eos = target.eos_token_ids().to_vec();
     let vocab = target.vocab_size();
-    let mut lengths = DraftLenController::new(options.draft_steps);
+    let mut lengths = AdaptiveDraftLen::new(options.draft_steps);
     let prefill_start = Instant::now();
     let reuse = target.prefix_reuse_len(prompt);
     if reuse == 0 {
@@ -282,8 +379,8 @@ fn generate(
         let base = target.pos();
         let remaining = limit - output.generation.token_ids.len();
         let max_draft = MAX_VERIFY_B.min(target.max_seq_len() - base).min(remaining) - 1;
-        let adapted_k = draft_length(
-            &lengths,
+        // A2: pick K for this step from the acceptance history seen so far.
+        let adapted_k = lengths.decide(
             target.model_type(),
             policy.needs_logits(),
             output.accepted,
@@ -292,17 +389,15 @@ fn generate(
         let k = adapted_k
             .min(drafter.cfg.block_size - 1)
             .min(max_draft);
-        let lookup_proposal = lookup
-            .as_deref()
-            .and_then(|index| {
-                let lookup_limit = index.proposal_limit(max_draft);
-                index
-                    .propose_skip_drafter(lookup_limit)
-                    .or_else(|| index.propose(lookup_limit))
-            })
-            .filter(|ids| ids.len() > k);
-        let from_lookup = lookup_proposal.is_some();
-        let (draft, q) = if let Some(ids) = lookup_proposal {
+        // A high-confidence verbatim match skips the neural drafter entirely.
+        // Shorter lookup continuations are appended to the DFlash2 draft below
+        // instead of replacing it (A3).
+        let skip_proposal = lookup.as_deref().and_then(|index| {
+            let lookup_limit = index.proposal_limit(max_draft);
+            index.propose_skip_drafter(lookup_limit)
+        });
+        let from_lookup = skip_proposal.is_some();
+        let (draft, q) = if let Some(ids) = skip_proposal {
             (
                 std::iter::once(anchor).chain(ids.iter().copied()).collect(),
                 Vec::new(),
@@ -321,6 +416,14 @@ fn generate(
                 &mut policy.rng,
             )?
         };
+
+        // A3: fill spare verify rows with a lookup continuation aligned to the
+        // drafted prefix. The target verifies every appended row identically,
+        // so greedy output is unchanged by construction. Sampled rows without
+        // a proposal q fall back to the target's own distribution.
+        let (draft, appended) =
+            lookup_extend_draft(draft, lookup.as_deref(), max_draft, from_lookup);
+
         let mut accepted = 0;
         let mut examined = 0;
         let mut emitted = Vec::new();
@@ -388,15 +491,16 @@ fn generate(
         }
         if let Some(index) = lookup.as_deref_mut() {
             index.push_tokens(&emitted);
-            if from_lookup {
+            if from_lookup || appended > 0 {
                 index.observe(accepted, examined);
             }
         }
         if !from_lookup {
+            // The DFlash2 controller only learns from steps where it drafted.
             lengths.observe(accepted, examined);
         }
         output.steps += 1;
-        output.lookup_steps += usize::from(from_lookup);
+        output.lookup_steps += usize::from(from_lookup || appended > 0);
         output.accepted += accepted;
         output.examined += examined;
         anchor = *emitted.last().ok_or("verified step emitted no tokens")?;
@@ -454,5 +558,137 @@ mod draft_length_tests {
             lengths.observe(7, 7);
         }
         assert_eq!(draft_length(&lengths, "qwen4_moe", false, 40, 60), 7);
+    }
+}
+
+#[cfg(test)]
+mod adaptive_draft_len_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_draft_length_never_transitions() {
+        let mut len = AdaptiveDraftLen::new(3);
+        assert_eq!(len.current(), 3);
+        assert_eq!(len.possible_ks(), vec![3]);
+        for _ in 0..8 {
+            len.observe(0, 1);
+        }
+        assert_eq!(len.current(), 3);
+        assert_eq!(len.decide("qwen4_moe", false, 0, 8), 3);
+        assert_eq!(len.switches(), 0);
+        // Fixed mode has no adaptive acceptance window to read.
+        assert_eq!(len.recent_accept(), None);
+    }
+
+    #[test]
+    fn adaptive_draft_length_transitions_one_step_ahead() {
+        let mut len = AdaptiveDraftLen::new(0);
+        assert_eq!(len.current(), 5);
+        assert_eq!(len.possible_ks(), vec![4, 5, 7]);
+        assert_eq!(len.recent_accept(), None);
+
+        // Four all-miss steps drop the rolling acceptance below 50%; the K used
+        // by the *next* step shortens to 4, and the Qwen4 policy drafts 2.
+        for _ in 0..4 {
+            len.observe(0, 1);
+        }
+        assert_eq!(len.current(), 4);
+        assert_eq!(len.decide("qwen4_moe", false, 0, 4), 2);
+        assert!(len.recent_accept().is_some_and(|p| p < 0.50));
+
+        // Sustained partial acceptance restores K to 5 for the next step.
+        for _ in 0..8 {
+            len.observe(3, 4);
+        }
+        assert_eq!(len.current(), 5);
+        assert_eq!(len.decide("qwen4_moe", false, 12, 20), 5);
+
+        // Sustained full acceptance grows K to 7 for the next step.
+        for _ in 0..8 {
+            len.observe(7, 7);
+        }
+        assert_eq!(len.current(), 7);
+        assert_eq!(len.decide("qwen4_moe", false, 40, 60), 7);
+        assert!(len.switches() >= 3);
+    }
+
+    #[test]
+    fn adaptive_window_is_bounded_and_host_only() {
+        let mut len = AdaptiveDraftLen::new(0);
+        for _ in 0..(AdaptiveDraftLen::WINDOW + 1) {
+            len.observe(1, 2);
+        }
+        assert_eq!(len.recent.len(), AdaptiveDraftLen::WINDOW);
+        assert_eq!(len.recent_accept(), Some(0.5));
+        // Only greedy, unconstrained Qwen4 steps use the shortened K.
+        for _ in 0..4 {
+            len.observe(3, 5);
+        }
+        assert_eq!(len.decide("qwen4_moe", true, 12, 20), 5);
+        assert_eq!(len.decide("other", false, 12, 20), 5);
+        assert_eq!(len.decide("qwen4_moe", false, 12, 20), 2);
+    }
+}
+
+#[cfg(test)]
+mod lookup_extension_tests {
+    use super::*;
+
+    /// History: an anchored 4-token suffix `[10, 11, 12, 50]` whose continuation
+    /// is `[1, 2, 3, 4, 20, 21, 22]`, then the suffix again so the live lookup
+    /// (after the generated token is pushed) proposes that continuation.
+    fn lookup() -> SuffixLookup {
+        let history = [10, 11, 12, 50, 1, 2, 3, 4, 20, 21, 22, 10, 11, 12];
+        let mut index = SuffixLookup::new(&history);
+        index.push_tokens(&[50]);
+        assert_eq!(index.propose(7), Some(&[1, 2, 3, 4, 20, 21, 22][..]));
+        assert_eq!(index.propose_skip_drafter(7), None);
+        index
+    }
+
+    #[test]
+    fn appends_aligned_continuation_into_spare_verify_rows() {
+        let draft = vec![50, 1, 2, 3, 4];
+        let (extended, appended) = lookup_extend_draft(draft, Some(&lookup()), 7, false);
+        assert_eq!(extended, vec![50, 1, 2, 3, 4, 20, 21, 22]);
+        assert_eq!(appended, 3);
+        assert!(extended.len() <= MAX_VERIFY_B);
+    }
+
+    #[test]
+    fn no_append_when_lookup_skips_drafter_or_width_is_full() {
+        let full = vec![50, 1, 2, 3, 4, 20, 21, 22];
+        // High-confidence skip already replaced the drafter.
+        assert_eq!(
+            lookup_extend_draft(vec![50, 1], Some(&lookup()), 7, true),
+            (vec![50, 1], 0)
+        );
+        // Draft already fills the verify width, and no lookup at all.
+        assert_eq!(
+            lookup_extend_draft(full.clone(), Some(&lookup()), 7, false),
+            (full.clone(), 0)
+        );
+        assert_eq!(lookup_extend_draft(full.clone(), None, 7, false), (full, 0));
+    }
+
+    #[test]
+    fn no_append_when_draft_and_continuation_disagree() {
+        // The draft's third token (9) disagrees with the continuation's (3).
+        let mismatched = vec![50, 1, 2, 9, 4];
+        assert_eq!(
+            lookup_extend_draft(mismatched.clone(), Some(&lookup()), 7, false),
+            (mismatched, 0)
+        );
+    }
+
+    #[test]
+    fn append_is_capped_by_the_remaining_verify_rows() {
+        // max_draft = 5 leaves a single spare row (6 rows including anchor), so
+        // only the first aligned tail token is appended, never the whole tail.
+        let draft = vec![50, 1, 2, 3, 4];
+        assert_eq!(
+            lookup_extend_draft(draft, Some(&lookup()), 5, false),
+            (vec![50, 1, 2, 3, 4, 20], 1)
+        );
     }
 }
