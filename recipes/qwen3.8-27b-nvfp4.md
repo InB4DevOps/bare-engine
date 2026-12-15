@@ -752,8 +752,6 @@ done
 The final change uses tensor-map loads in the native NVFP4 gate/up and
 down projections. It reduced median prefill from 3.229 to 2.864 s at 8k
 and from 6.914 to 6.168 s at 16k relative to the sliding-window baseline.
-The [experiment ledger](../docs/superpowers/plans/2026-12-05-qwen35-vllm-throughput.md)
-records individual A/B trials and raw result locations.
 
 ### Fully warmed 32k comparison
 
@@ -778,8 +776,7 @@ At 16k, Bare-before → Bare-after medians were 6.201 → 6.278 s TTFT and
 
 To reproduce the Bare run, use the command above with `n=32768` and add
 `--full-warmup`. Use the same full-length warmup and three timed requests
-on the vLLM side. [Trial results](../docs/superpowers/plans/2026-12-05-qwen35-32k-attention.md)
-record the measured binaries and raw result locations.
+on the vLLM side.
 
 ## Uncached prefill vs SGLang on GB10
 
