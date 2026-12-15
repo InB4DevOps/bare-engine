@@ -185,6 +185,7 @@ pub struct Qwen35Kernels {
     embed_prompt: CUfunction,
     hidden_norm_nvfp4: CUfunction,
     delta_ab: CUfunction,
+    delta_ab_decode: CUfunction,
     delta_ab_block: CUfunction,
     delta_ab_prefill: CUfunction,
     swiglu: CUfunction,
@@ -464,6 +465,7 @@ impl Qwen35Kernels {
             delta_norm: get("qwen35_delta_norm")?,
             delta_norm_quant: get("qwen35_delta_norm_quant")?,
             delta_ab: get("qwen35_delta_ab")?,
+            delta_ab_decode: get("qwen35_delta_ab_decode")?,
             delta_ab_block: get("qwen35_delta_ab_block")?,
             delta_ab_prefill: get("qwen35_delta_ab_prefill")?,
             hidden_norm: get("qwen35_hidden_norm")?,
@@ -558,6 +560,15 @@ impl Qwen35Kernels {
         a: u64,
         b: u64,
     ) -> Result<(), CudaError> {
+        if rows == 1 && (x | wa | wb).is_multiple_of(16) {
+            return launch(
+                self.delta_ab_decode,
+                (96, 1),
+                256,
+                stream,
+                args![x, wa, wb, a, b],
+            );
+        }
         if rows == 32 {
             return launch(
                 self.delta_ab_block,
@@ -639,7 +650,7 @@ impl Qwen35Kernels {
         out: impl Into<GateUpOutput>,
     ) -> Result<bool, CudaError> {
         let prefill = TMA_PREFILL_ROWS.contains(&rows);
-        if !prefill && !matches!(rows, 8 | 32 | 64) {
+        if !prefill && !matches!(rows, 1 | 8 | 32 | 64) {
             return Ok(false);
         }
         let (
@@ -662,7 +673,7 @@ impl Qwen35Kernels {
         if !reuse_input || !(scratch | g | gs | u | us).is_multiple_of(16) {
             return Ok(false);
         }
-        if rows == 8 && !(g | u).is_multiple_of(32) {
+        if rows <= 8 && !(g | u).is_multiple_of(32) {
             return Ok(false);
         }
         let out = out.into();
@@ -695,7 +706,7 @@ impl Qwen35Kernels {
             return Ok(true);
         }
         let GateUpOutput::Bf16(out) = out else { unreachable!() };
-        let warps = if rows == 8 { 1 } else { 4 };
+        let warps = if rows <= 8 { 1 } else { 4 };
         launch(
             self.nvfp4_gate_up,
             (rows.div_ceil(16), 17408 / (8 * warps)),
@@ -1410,7 +1421,9 @@ impl Qwen35Kernels {
             }
             let (kernel, tiles, threads) = if rows <= 8 {
                 let tiles = ((u64::from(position) * 6 % 16 + u64::from(rows) * 6).div_ceil(16)) as u32;
-                if position >= 64 * 1024 {
+                // A single row has just one or two query tiles. Share scores
+                // across eight value warps even with a short KV history.
+                if rows == 1 || position >= 64 * 1024 {
                     (self.flash_verify_64k, tiles, 256)
                 } else if position >= 32 * 1024 {
                     (self.flash_verify_long, tiles, 256)

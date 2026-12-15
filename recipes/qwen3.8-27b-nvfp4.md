@@ -1288,6 +1288,37 @@ for shape in ("rust", "prose", "32768", "65536", "131072"):
         print(metric, statistics.median(values), (min(values), max(values)))
 ```
 
+### GB10 single-token greedy decode
+
+With speculation disabled, a one-row step can fuse the NVFP4 gate and up
+projections with SwiGLU when the matrices share an input divisor and meet
+the alignment requirements. It rounds both projections to BF16 before
+SwiGLU. The recurrent gates stage aligned BF16 inputs and weights in shared
+memory before the ordered dot product. Full attention shares scores across
+eight warps for a single row, including at short contexts.
+
+On GB10, these changes saved **1.21 ms/token at 2K** and **4.61 ms/token
+at 16K** on the same prose continuation. The table compares release builds
+of `0b0b714` and `48bf599` with the pinned checkpoint above, MTP depth zero,
+no drafter and a 64 GiB memory guard. Values are median tokens/s (min–max)
+over three alternating pairs (AB/BA/AB) with exclusive GPU access.
+
+| Prompt | Baseline tok/s | Optimized tok/s | Median ms/token | Gain | Wins |
+|---|---:|---:|---:|---:|---:|
+| 2K prose | 11.398 (11.384–11.451) | 11.558 (11.548–11.565) | 87.733 → 86.520 | +1.40% | 3/3 |
+| 2K prose, two held-out passages pooled | 11.400 (11.385–11.427) | 11.553 (11.544–11.559) | 87.721 → 86.561 | +1.34% | 3/3 |
+| 16K prose | 10.345 (10.126–10.353) | 10.864 (10.857–10.867) | 96.661 → 92.047 | +5.01% | 3/3 |
+| 16K coding | 10.342 (10.337–10.348) | 10.863 (10.854–10.867) | 96.689 → 92.053 | +5.04% | 3/3 |
+
+The prose prompts are 2,048 or 16,384 tokens of *Pride and Prejudice*
+ending at offset 32,773, with held-out 2,048-token windows ending at
+65,536 and 98,304 (exclusive). Coding uses the `qwen35_agentic` `new`
+fixture. Each build warmed up on each prompt, restored its checkpoint and
+checked the logits, then generated 256 tokens. Timing covers the 255 tokens
+after the prefill prediction. Each pooled rate is 510 divided by the two
+held-out decode times summed in seconds. All 30 timed generations and 30
+warmups matched the frozen target-only token IDs and stop reasons exactly.
+
 ### GB10 target-only weight layout
 
 The Qwen loader repacks FP8 and NVFP4 matrix bytes once at load time.
