@@ -1944,6 +1944,8 @@ fn qwen4_fixed_suffix_chi_square() {
         let prob = (-chi / 2.0).exp() * (1.0 + chi / 2.0);
         eprintln!("pos={pos} N={N} chi2={chi:.6} p={prob:.8} counts={counts:?}");
         assert!(prob >= 0.01, "position {pos} p={prob}");
+    }
+}
 
 #[test]
 fn qwen4_nine_paged_lanes_share_only_read_only_weights() {
