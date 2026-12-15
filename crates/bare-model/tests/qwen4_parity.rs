@@ -1942,6 +1942,107 @@ fn qwen4_fixed_suffix_chi_square() {
         let prob = (-chi / 2.0).exp() * (1.0 + chi / 2.0);
         eprintln!("pos={pos} N={N} chi2={chi:.6} p={prob:.8} counts={counts:?}");
         assert!(prob >= 0.01, "position {pos} p={prob}");
+
+#[test]
+fn qwen4_nine_paged_lanes_share_only_read_only_weights() {
+    let _serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = synthetic();
+    let guard = MemoryGuard::new(Default::default());
+    let load = |lanes| Qwen4Engine::load_paged_cuda_lanes(
+        &dir, 0, lanes, 512, true, ExpertMode::W4A4, Some(&dir.join("Dflash2")),
+        None, &[], false, &guard,
+    ).unwrap();
+    let mut solo = load(1);
+    let mut lanes = load(9);
+    assert_eq!(lanes.len(), 9);
+    let prompt = fixture("t67").prompt_ids;
+    let mut expected = Vec::new();
+    for (i, lane) in lanes.iter_mut().enumerate() {
+        let input = &prompt[i..];
+        solo[0].start().unwrap();
+        lane.start().unwrap();
+        let t = solo[0].prefill(input).unwrap();
+        assert_eq!(lane.prefill(input).unwrap(), t);
+        let draft = solo[0].draft(t, 4, &Default::default(), &mut bare_model::Rng::from_seed(Some(1))).unwrap();
+        solo[0].decode_step(t).unwrap();
+        expected.push((t, draft.tokens, bits(solo[0].logits())));
+    }
+    // Drop the original loader before any sibling replays its captured graph.
+    drop(lanes.remove(0));
+    for (lane, (t, draft, logits)) in lanes.iter_mut().zip(expected.into_iter().skip(1)) {
+        let got = lane.draft(t, 4, &Default::default(), &mut bare_model::Rng::from_seed(Some(1))).unwrap();
+        assert_eq!(got.tokens, draft);
+        lane.decode_step(t).unwrap();
+        assert!(bits(lane.logits()) == logits);
+    }
+}
+
+#[test]
+fn qwen4_262k_capacity_preserves_logits_and_restore() {
+    let _serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = synthetic();
+    let prompt = fixture("t150").prompt_ids;
+    let (prefix, tail) = prompt.split_at(43);
+    let mut small = engine(&dir, ExpertMode::W4A4);
+    small.prefill(prefix).unwrap();
+    small.prefill(tail).unwrap();
+    let reference = bits(small.logits());
+    for capacity in [262_144, 524_288, 1_048_576] {
+        let mut e = Qwen4Engine::load_cuda_on_device(
+            &dir, 0, capacity, false, ExpertMode::W4A4, tap_layers(&dir),
+            Qwen4TapMode::AttnHcMixInput, &MemoryGuard::new(Default::default()),
+        ).unwrap();
+        e.set_full_prefill_logits(true);
+        e.prefill(prefix).unwrap();
+        let meta = Qwen4CacheMetadata {
+            checkpoint_fingerprint: checkpoint_fingerprint(&dir).unwrap(),
+            fp8_dense: false, w4a4_experts: true, tap_layer_ids: e.tap_layer_ids().to_vec(), tap_mode: 0,
+        };
+        let snap = e.capture_snapshot(None, meta).unwrap();
+        e.prefill(tail).unwrap();
+        assert!(bits(e.logits()) == reference, "cold {capacity}");
+        e.reset_caches().unwrap();
+        e.restore_snapshot(&snap, None).unwrap();
+        e.prefill(tail).unwrap();
+        assert!(bits(e.logits()) == reference, "restore {capacity}");
+    }
+}
+
+/// Explicit extended GB10 check. Run under the GPU lock with --ignored.
+#[test]
+#[ignore = "prefills an entire synthetic 262144-token context"]
+fn qwen4_full_262k_prefix_restore() {
+    let _serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = synthetic();
+    let load = |capacity| Qwen4Engine::load_cuda_on_device(
+        &dir, 0, capacity, true, ExpertMode::W4A4, tap_layers(&dir),
+        Qwen4TapMode::AttnHcMixInput, &MemoryGuard::new(Default::default()),
+    ).unwrap();
+    let mut e = load(262_144);
+    let prefix: Vec<u32> = (0..262_136).map(|i| (i * 131 + 7) % 8180 + 1).collect();
+    e.prefill(&prefix).unwrap();
+    let meta = Qwen4CacheMetadata {
+        checkpoint_fingerprint: checkpoint_fingerprint(&dir).unwrap(),
+        fp8_dense: true, w4a4_experts: true, tap_layer_ids: e.tap_layer_ids().to_vec(), tap_mode: 0,
+    };
+    let snap = e.capture_snapshot(None, meta).unwrap();
+    let finish = |engine: &mut Qwen4Engine| {
+        let mut trace = Vec::new();
+        for token in 111..119 {
+            let next = engine.decode_step(token).unwrap();
+            trace.push((next, bits(engine.logits()), taps_bytes(engine, 1)));
+        }
+        assert_eq!(engine.pos(), 262_144);
+        trace
+    };
+    let want = finish(&mut e);
+    assert!(e.decode_step(2).is_err());
+    drop(e);
+    for capacity in [262_144, 524_288, 1_048_576] {
+        let mut restored = load(capacity);
+        restored.restore_snapshot(&snap, None).unwrap();
+        assert!(finish(&mut restored) == want, "capacity {capacity}");
+        eprintln!("capacity={capacity} 262136 restored + 8 sequential steps identical");
     }
 }
 
@@ -2031,4 +2132,38 @@ fn qwen4_sampled_lookup_accepts_and_rejects() {
         assert_eq!(out.steps == 1, !reject);
         assert_eq!(out.generation.token_ids, plain);
     }
+
+#[ignore = "extended synthetic GB10 test through the final 1M position"]
+fn qwen4_full_long_context_boundaries() {
+    let _serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = synthetic();
+    let mut e = Qwen4Engine::load_cuda_on_device(
+        &dir, 0, 1_048_576, true, ExpertMode::W4A4, tap_layers(&dir),
+        Qwen4TapMode::AttnHcMixInput, &MemoryGuard::new(Default::default()),
+    ).unwrap();
+    let meta = Qwen4CacheMetadata {
+        checkpoint_fingerprint: checkpoint_fingerprint(&dir).unwrap(),
+        fp8_dense: true, w4a4_experts: true, tap_layer_ids: e.tap_layer_ids().to_vec(), tap_mode: 0,
+    };
+    for end in [524_288, 1_048_576] {
+        let input: Vec<_> = (e.pos()..end - 8).map(|i| ((i * 131 + 7) % 8180 + 1) as u32).collect();
+        e.prefill(&input).unwrap();
+        let snap = e.capture_snapshot(None, meta.clone()).unwrap();
+        let finish = |engine: &mut Qwen4Engine| {
+            let mut trace = Vec::new();
+            for id in 301..309 {
+                let next = engine.decode_step(id).unwrap();
+                assert!(engine.logits().iter().all(|x| x.is_finite()));
+                trace.push((next, bits(engine.logits()), taps_bytes(engine, 1)));
+            }
+            assert_eq!(engine.pos(), end);
+            trace
+        };
+        let plain = finish(&mut e);
+        e.reset_caches().unwrap();
+        e.restore_snapshot(&snap, None).unwrap();
+        assert!(finish(&mut e) == plain, "boundary {end}");
+        eprintln!("position {end}: all 8 restored rows equal uninterrupted decode");
+    }
+    assert!(e.decode_step(1).is_err());
 }

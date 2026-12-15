@@ -509,6 +509,7 @@ pub(crate) struct LaneReservations<'a> {
     pub page_size: Option<usize>,
     pub tap_bytes: usize,
     pub draft_bytes: usize,
+    pub shared_draft_bytes: usize,
     pub lora: &'a [LoraAdapterSpec],
     pub merge: bool,
 }
@@ -752,7 +753,9 @@ impl CudaQwen4Backend {
         if reserve.page_size.is_some() {
             fixed_per_lane = cadd(fixed_per_lane, state)?;
         }
-        for bytes in [reserve.tap_bytes, reserve.draft_bytes, lora.fixed] {
+        let private_draft = reserve.draft_bytes.checked_sub(reserve.shared_draft_bytes)
+            .ok_or("invalid shared Qwen4 draft reservation")?;
+        for bytes in [reserve.tap_bytes, private_draft, lora.fixed] {
             fixed_per_lane = cadd(fixed_per_lane, bytes)?;
         }
         // Only lane zero merges, before the bank and drafter are allocated.
@@ -777,7 +780,8 @@ impl CudaQwen4Backend {
                 mem.effective_total_bytes
                     .saturating_sub(mem.os_reserve_bytes)
                     .saturating_sub(w.total_gpu_bytes()),
-            ),
+            ).saturating_sub(reserve.shared_draft_bytes as u64)
+                .saturating_sub(if lanes >= 8 { bare_runtime::mem_guard::qwen4::SAFETY_BYTES } else { 0 }),
             lanes,
             resident_per_lane: Allocation {
                 fixed: fixed_per_lane,
@@ -3057,6 +3061,48 @@ mod prefill_budget_tests {
     use super::*;
 
     #[test]
+    fn qwen4_profile_35b_budget() {
+        use bare_runtime::mem_guard::{qwen4, GIB, MIB};
+        // Qwen4-35B-A3B, W4A4, FP8 dense, BF16 KV, DFlash2 and 65,536 shortlist.
+        // Account for both original and quantized DFlash2 projections.
+        let weights = qwen4::ACTIVE_TEXT_WEIGHTS_FP8_DENSE_BYTES;
+        let shared = 790_326_352 + 81 * 256 + 2048 * 5 * 2048 + 2048 * 4
+            + 5 * (2048 * (2*2048 + 2*256 + 3*6144) + 4 * (4*2048 + 2*256 + 2*6144))
+            + 72 * 256;
+        let draft = 10 * MIB + 8 * 248320 * 4 + 48 * MIB + 48 * 256 + 33 * 4 + 65536 * (2048 + 8);
+        let taps = 4096 * 5 * 2048 * 2;
+        for (gb, reserve) in [(128, 12), (64, 8)] {
+            for (lanes, n) in [(1, 262_144usize), (1, 524_288), (1, 1_048_576), (8, 262_144), (9, 262_144), (10, 262_144)] {
+                let d = Dims {
+                    vocab: 248320, topk: 8, experts: 256, inter: 512, sh_inter: 512,
+                    eps: 1e-6, theta: 1e7, budget_blocks: 512, max_blocks: n / IDX_RATIO + 4,
+                    max_sel: 2051, ple_eos: 0, n_eos: 2, mode: MoeMode::W4A4,
+                };
+                let page = (lanes > 1).then_some(256);
+                let (fixed, state, _) = fixed_state_and_scratch_bytes(
+                    &d, 40, 10, 1, n, Qwen4Kernels::qsa_splits(d.max_sel), page,
+                ).unwrap();
+                let row = prefill_row_scratch_bytes(&d, 2048).unwrap();
+                let per_lane = Allocation { fixed: fixed + state + taps + draft as usize, per_row: row };
+                let cap = (gb - reserve) * GIB;
+                let base = weights + shared + qwen4::SAFETY_BYTES;
+                let old = base + (lanes - 1) as u64 * shared + lanes as u64 * per_lane.bytes(4096).unwrap() as u64;
+                let budget = PrefillBudget {
+                    lanes, resident_per_lane: per_lane, merge_peak: Allocation::default(),
+                    available: cap.saturating_sub(base),
+                };
+                let result = budget.select(4096, n);
+                let rows = result.as_ref().copied().unwrap_or(512);
+                let new = base + lanes as u64 * budget.resident_per_lane.bytes(rows).unwrap() as u64;
+                eprintln!("profile={gb} lanes={lanes} tokens={n} state={} before={old} after={new} rows={rows} fits={}", state*lanes, result.is_ok());
+                let fits = gb == 128 || (lanes == 1 && n <= 524_288);
+                assert_eq!(result.is_ok(), fits);
+                assert_eq!(new <= cap, fits);
+            }
+        }
+    }
+
+    #[test]
     fn four_lanes_fit_exactly_or_step_down() {
         let mut budget = PrefillBudget {
             available: 0,
@@ -4027,6 +4073,7 @@ mod lora_tests {
                     let draft = DFlash2Engine::load(&draft_dir, &engine, &open, context).unwrap();
                     lanes * (pool + state + plan.backend_bytes + bank + taps
                         + draft.resident_bytes_without_head())
+                        - (lanes - 1) * draft.shared_weight_bytes()
                 } else {
                     plan.backend_bytes + taps + if merge { stage.max(bank) } else { bank }
                 };
