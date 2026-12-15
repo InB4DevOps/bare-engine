@@ -343,8 +343,16 @@ impl Verified {
         let consumed = self.path.len();
         if position == self.start + consumed && root == self.winners[self.path[consumed - 1]] {
             let count = (BLOCK - 1).saturating_sub(consumed).min(BLOCK / 2);
-            if count > 0 {
+            if count > 0 && self.tree.predictions[0] != MASK {
                 ids[1..=count].copy_from_slice(&self.tree.predictions[consumed..consumed + count]);
+                // Prefer the first (best-ranked) node's next-token prediction
+                // at each covered depth. Even off-path winners are only hints.
+                for (path, &winner) in self.tree.paths.iter().zip(&self.winners).rev() {
+                    let depth = path[0] as usize;
+                    if (consumed..consumed + count).contains(&depth) {
+                        ids[1 + depth - consumed] = winner;
+                    }
+                }
             }
         }
         ids
@@ -720,10 +728,10 @@ mod tests {
             winners: std::array::from_fn(|i| 20 + i as u32),
             path: vec![0, 2],
         };
-        // The new root replaces the second prediction. Start with the
-        // third draft row's top candidate, regardless of tree branching.
+        // Nodes 1..=20 are siblings. Node 21 is the first at depth two;
+        // its winner predicts the third token. No node reached depth three.
         let ids = block.draft_ids(16386, 22);
-        assert_eq!(&ids[..3], &[22, 50, 70]);
+        assert_eq!(&ids[..3], &[22, 41, 70]);
         assert_eq!(ids[16], 350);
         assert_eq!(ids[17..], [MASK; BLOCK - 17]);
         // A forced token or interrupted path starts with fresh masks.
@@ -848,6 +856,16 @@ mod tests {
                 let hints = &first.tree.predictions[n..];
                 let count = hints.len().min(16);
                 ids[1..=count].copy_from_slice(&hints[..count]);
+                for (offset, id) in ids[1..=count].iter_mut().enumerate() {
+                    if let Some(node) = first
+                        .tree
+                        .paths
+                        .iter()
+                        .position(|p| p[0] as usize == n + offset)
+                    {
+                        *id = first.winners[node];
+                    }
+                }
                 for i in 1..n {
                     next = e.greedy_step(next, 64 - i).unwrap();
                 }
