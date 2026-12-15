@@ -2640,7 +2640,7 @@ fn qwen35_packed_attention_matches_unpacked_appends() {
     let qg = upload(4 * 4 * Q, ROWS / 4);
     let k = upload(4 * 2 * KV, ROWS / 4);
     let v = upload(4 * 2 * KV, ROWS / 4);
-    for (base, rows) in [(257, ROWS), (4576, 64), (16_387, ROWS)] {
+    for (base, rows) in [(257, ROWS), (2048, 64), (4576, 64), (16_387, ROWS)] {
         let scratch =
             DeviceBuffer::alloc(Qwen35Kernels::attention_scratch_bytes(rows as u32)).unwrap();
         let capacity = base + rows;
@@ -2684,6 +2684,7 @@ fn qwen35_packed_attention_matches_unpacked_appends() {
         };
         // 52-row appends use the unpacked kernel with the same absolute positions.
         let reference = append(52);
+        assert!(append(1) == reference, "decode attention differs at base {base}");
         let packed = append(rows);
         if let Some(i) = packed.iter().zip(reference).position(|(a, b)| *a != b) {
             panic!(

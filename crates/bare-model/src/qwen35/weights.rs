@@ -184,6 +184,9 @@ fn fp8_prefill_partial_tiles_match_row_major() {
     // stores, and batches above the chunk limit. The first 1024 channels
     // are a whole number of tiles in either weight layout.
     for (rows, n, wide, offset, scratch_offset) in [
+        (1, N, false, 0, 0),
+        (1, N, true, 0, 0),
+        (1, 1024, false, 2, 4),
         (7, N, false, 0, 0),
         (8, N, true, 0, 0),
         (31, N, true, 0, 0),
@@ -280,7 +283,7 @@ fn nvfp4_mlp_tiles_match_row_major() {
             })
             .collect();
         let x = upload(&input);
-        for rows in [7, 8, 32, 63, 64, 65, 128, 257, 512, 2047, 2048] {
+        for rows in [1, 7, 8, 32, 63, 64, 65, 128, 257, 512, 2047, 2048] {
             let run = |matrix: &DeviceBuffer, block_scale: &DeviceBuffer, target: bool| {
                 let weights = ProjectionWeights::Nvfp4 {
                     packed: matrix.as_device_ptr(),
@@ -368,7 +371,8 @@ fn fused_gate_up_matches_separate_projections() {
         let data = |i: u32| ((i ^ seed).wrapping_mul(0x7feb352d) >> 21) as u8;
         // Generate directly in the engine's packed layout, with different gate/up tiles.
         (
-            upload(&(0..K * N / 2).map(data).collect::<Vec<_>>()),
+            // Room for the 16-byte-offset fallback check below.
+            upload(&(0..K * N / 2 + 16).map(data).collect::<Vec<_>>()),
             upload(
                 &(0..K * N / 16)
                     .map(|i| 0x20 + (data(i) & 15))
@@ -390,7 +394,8 @@ fn fused_gate_up_matches_separate_projections() {
     let down = descriptor(&gate, &down_input);
     let gate = descriptor(&gate, &input_global);
     let up = descriptor(&up, &input_global);
-    let scratch = DeviceBuffer::alloc(gate.scratch_bytes(2048, K)).unwrap();
+    let prefill_scratch = DeviceBuffer::alloc(gate.scratch_bytes(2048, K)).unwrap();
+    let decode_scratch = DeviceBuffer::alloc(gate.scratch_bytes(1, K)).unwrap();
     // Normalize separately for the reference projections. The packed path
     // below fuses the residual update, normalization and input quantization.
     let initial = 0x3e40u16.to_le_bytes().repeat(2048 * K as usize);
@@ -413,7 +418,8 @@ fn fused_gate_up_matches_separate_projections() {
     stream.synchronize().unwrap();
     let mut updated = vec![0; initial.len()];
     copy_from_device_sync(&mut updated, residual.as_device_ptr()).unwrap();
-    for rows in [7, 8, 32, 63, 64, 65, 128, 257, 512, 2047, 2048] {
+    for rows in [1, 7, 8, 32, 63, 64, 65, 128, 257, 512, 2047, 2048] {
+        let scratch = if rows == 1 { &decode_scratch } else { &prefill_scratch };
         let len = (rows * N * 2) as usize;
         let reference = DeviceBuffer::alloc(len).unwrap();
         let product = DeviceBuffer::alloc(len).unwrap();
@@ -433,6 +439,13 @@ fn fused_gate_up_matches_separate_projections() {
                 .unwrap()
         };
         assert!(!run(gate, up, false));
+        if rows == 1 {
+            let mut unaligned = gate;
+            if let ProjectionWeights::Nvfp4 { ref mut packed, .. } = unaligned {
+                *packed += 16;
+            }
+            assert!(!run(unaligned, up, true));
+        }
         assert!(!run(
             ProjectionWeights::Fp8 {
                 weight: 0,
@@ -481,7 +494,7 @@ fn fused_gate_up_matches_separate_projections() {
             None,
             "{rows} rows"
         );
-        if rows > 64 {
+        if rows == 1 || rows > 64 {
             use bare_cuda::qwen35_kernels::{GateUpInput, GateUpOutput};
             let live = (rows * K * 2) as usize;
             let residual = upload(&initial[..live]);
@@ -491,13 +504,23 @@ fn fused_gate_up_matches_separate_projections() {
                 weight: weight.as_device_ptr(),
                 eps: 1e-6,
             };
-            // Separate down_proj writes its quantized BF16 input and group scales
-            // to product. Compare those bytes directly with the fused epilogue.
+            let dst = if rows == 1 {
+                copy_to_device_sync(result.as_device_ptr(), &vec![0xff; len + 256]).unwrap();
+                GateUpOutput::Bf16(result.as_device_ptr())
+            } else {
+                // Separate down_proj writes its quantized input and scales to product.
+                unsafe {
+                    kernels.project_target_tiled_scales(
+                        &stream, Some(reference.as_device_ptr()), down, rows, N, K,
+                        product.as_device_ptr(), ProjectionOutput::Bf16(result.as_device_ptr()),
+                    ).unwrap();
+                }
+                GateUpOutput::Nvfp4 {
+                    scratch: reference.as_device_ptr(),
+                    input_global: down_input.as_device_ptr(),
+                }
+            };
             unsafe {
-                kernels.project_target_tiled_scales(
-                    &stream, Some(reference.as_device_ptr()), down, rows, N, K,
-                    product.as_device_ptr(), ProjectionOutput::Bf16(result.as_device_ptr()),
-                ).unwrap();
                 assert!(kernels
                     .try_nvfp4_gate_up(
                         &stream,
@@ -507,10 +530,7 @@ fn fused_gate_up_matches_separate_projections() {
                         true,
                         rows,
                         scratch.as_device_ptr(),
-                        GateUpOutput::Nvfp4 {
-                            scratch: reference.as_device_ptr(),
-                            input_global: down_input.as_device_ptr(),
-                        },
+                        dst,
                     )
                     .unwrap());
             }
@@ -518,6 +538,12 @@ fn fused_gate_up_matches_separate_projections() {
             let mut actual_residual = vec![0; live];
             copy_from_device_sync(&mut actual_residual, residual.as_device_ptr()).unwrap();
             assert!(actual_residual == updated[..live], "residual: {rows} rows");
+            if rows == 1 {
+                let mut actual = vec![0; len + 256];
+                copy_from_device_sync(&mut actual, result.as_device_ptr()).unwrap();
+                assert!(actual[..len] == a && actual[len..].iter().all(|&b| b == 0xff));
+                continue;
+            }
             let packed_bytes = (rows * N / 16 * 9) as usize;
             let mut expected = vec![0; packed_bytes];
             let mut actual = vec![0; packed_bytes + 256];

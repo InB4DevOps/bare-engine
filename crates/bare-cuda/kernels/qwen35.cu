@@ -564,7 +564,7 @@ __device__ __forceinline__ uint32_t stripe_word(uint4 v, int j) {
 template<bool Streaming>
 __device__ __forceinline__ void load_gate_up_stripe(const uint4 *p, uint4 (&v)[2]) {
     if constexpr (Streaming) {
-        // Verifier weights are consumed once; use a single aligned 32-byte load per lane.
+        // Decode and verifier weights are consumed once; load 32 aligned bytes per lane.
         asm("ld.global.L1::evict_first.L2::256B.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
             : "=r"(v[0].x), "=r"(v[0].y), "=r"(v[0].z), "=r"(v[0].w),
               "=r"(v[1].x), "=r"(v[1].y), "=r"(v[1].z), "=r"(v[1].w) : "l"(p));
@@ -574,15 +574,16 @@ __device__ __forceinline__ void load_gate_up_stripe(const uint4 *p, uint4 (&v)[2
     }
 }
 
-template<bool Verify, int Unroll>
+template<int Rows, int Unroll>
 __device__ void gate_up_tile(
     const uint32_t *aq, const uint4 *activation_scales,
     const uint4 *gate, const uint4 *up, const uint4 *gate_scales, const uint4 *up_scales,
     const float *input_global, const float *gate_global, const float *up_global,
     __nv_bfloat16 *out) {
     constexpr int k = 5120, n = 17408;
+    constexpr bool Verify = Rows <= 8;
     const int lane = threadIdx.x % 32, group = lane / 4, sub = lane % 4;
-    const int row = blockIdx.x * 16 + group, row1 = row + 8;
+    const int row = Rows == 1 ? 0 : blockIdx.x * 16 + group, row1 = row + 8;
     const int channel = (blockIdx.y * blockDim.x / 32 + threadIdx.x / 32) * 8;
     const int tile = channel / 512 * 512, within = channel % 512;
     const int weight_base = tile * (k / 32) + (within * 4 + lane) * 2;
@@ -619,8 +620,10 @@ __device__ void gate_up_tile(
     }
     const float gate_alpha = (1.f / *input_global) * (1.f / *gate_global);
     const float up_alpha = (1.f / *input_global) * (1.f / *up_global);
+    // Decode broadcasts row zero to every MMA column. Store only column zero.
+    if (Rows == 1 && sub != 0) return;
 #pragma unroll
-    for (int j = 0; j < (Verify ? 2 : 4); ++j) {
+    for (int j = 0; j < (Rows == 1 ? 1 : Verify ? 2 : 4); ++j) {
         const int token = Verify ? sub * 2 + j : row + (j / 2) * 8;
         const int col = channel + (Verify ? group : sub * 2 + j % 2);
         const float u = Verify ? gate_acc[j + 2] : up_acc[j];
@@ -633,8 +636,9 @@ extern "C" __global__ void qwen35_nvfp4_gate_up(
     const uint32_t *aq, const uint4 *as, const uint4 *g, const uint4 *u,
     const uint4 *gs, const uint4 *us, const float *ig, const float *gg, const float *ug,
     uint32_t rows, __nv_bfloat16 *out) {
-    if (rows == 8) gate_up_tile<true, 4>(aq, as, g, u, gs, us, ig, gg, ug, out);
-    else gate_up_tile<false, 2>(aq, as, g, u, gs, us, ig, gg, ug, out);
+    if (rows == 1) gate_up_tile<1, 4>(aq, as, g, u, gs, us, ig, gg, ug, out);
+    else if (rows == 8) gate_up_tile<8, 4>(aq, as, g, u, gs, us, ig, gg, ug, out);
+    else gate_up_tile<16, 2>(aq, as, g, u, gs, us, ig, gg, ug, out);
 }
 
 template<int Fragments>
@@ -1655,6 +1659,30 @@ extern "C" __global__ void qwen35_delta_ab(const __nv_bfloat16 *x, const __nv_bf
     for (int d = 16; d; d >>= 1)
         acc += __shfl_down_sync(0xffffffff, acc, d);
     if (!lane) (channel < 48 ? a : b)[row_offset(blockIdx.x, 48) + channel % 48] = __float2bfloat16_rn(acc);
+}
+
+// One CTA per output channel for decode. All eight warps fetch the two
+// vectors, then one warp performs the same ordered dot as qwen35_delta_ab.
+extern "C" __global__ void qwen35_delta_ab_decode(const uint4 *x, const uint4 *wa,
+                                                  const uint4 *wb, __nv_bfloat16 *a,
+                                                  __nv_bfloat16 *b) {
+    constexpr int chunks = 5120 / 8;
+    const int channel = blockIdx.x, lane = threadIdx.x;
+    const auto *w = (channel < 48 ? wa : wb) + (channel % 48) * chunks;
+    __shared__ uint4 staged[2 * chunks];
+#pragma unroll
+    for (int j = lane; j < 2 * chunks; j += 256)
+        staged[j] = j < chunks ? x[j] : w[j - chunks];
+    __syncthreads();
+    if (lane >= 32) return;
+    const auto *v = reinterpret_cast<const __nv_bfloat16 *>(staged);
+    float acc = 0.f;
+#pragma unroll
+    for (int j = 0; j < 5120; j += 32)
+        acc = fmaf(float(v[j + lane]), float(v[5120 + j + lane]), acc);
+    for (int d = 16; d; d >>= 1)
+        acc += __shfl_down_sync(0xffffffff, acc, d);
+    if (!lane) (channel < 48 ? a : b)[channel % 48] = __float2bfloat16_rn(acc);
 }
 
 // Each lane still accumulates keys lane, lane+32, ... in sequence. Reuse
