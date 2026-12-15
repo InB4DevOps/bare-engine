@@ -2128,6 +2128,179 @@ fn qwen4_hc_stage3_all_paths_match_reference_bitexact() {
     }
 }
 
+/// The current prefill `hc_down` tiling (`qwen4_hc_down_silu_prefill_bf16`) against the
+/// previous one (`qwen4_hc_down_silu_prefill_v1_bf16`): `t` scratch and `mixed` must match byte
+/// for byte at every row count, including the 8 / 9 decode-prefill switch, the 319 / 320
+/// v1-to-tiled switch and the 511 / 512 / 513 sub-slice boundary, for plain and
+/// wide-dynamic-range inputs (with -0.0 entries).
+#[test]
+fn qwen4_hc_down_prefill_matches_v1_bitexact() {
+    let Some(g) = gpu() else { return };
+    const BF16_BYTES: usize = std::mem::size_of::<u16>();
+    const MAX_M: usize = 1025;
+    let rows: &[usize] = &[
+        1, 7, 8, 9, 10, 15, 16, 17, 31, 32, 33, 40, 63, 64, 65, 77, 255, 256, 257, 319, 320, 321,
+        480, 500, 511, 512, 513, 535, 543, 544, 831, 832, 833, 1023, 1024, 1025,
+    ];
+    for wide in [false, true] {
+        let mut rng = Rng(0x4844_0b17 ^ wide as u64);
+        // Wide inputs scale each element by 2^e, e in [-12, 12], so partial sums of very
+        // different magnitudes meet in the reduction tree and any reordering shows up.
+        let mut spread = |n: usize, scale: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    let v = rng.f() * scale;
+                    let e = if wide {
+                        (rng.next() % 25) as i32 - 12
+                    } else {
+                        0
+                    };
+                    rbf(v * 2f32.powi(e))
+                })
+                .collect()
+        };
+        let mut normed_f = spread(MAX_M * RESID, 2.0);
+        for c in (0..RESID).step_by(29) {
+            normed_f[c] = -0.0;
+            normed_f[RESID * 9 + c] = -0.0;
+        }
+        let mut down_f = spread(HC_LOWRANK * RESID, 0.02);
+        for c in (0..RESID).step_by(31) {
+            down_f[c] = -0.0;
+        }
+        let normed = up(&bf_bytes(&normed_f));
+        let down = up(&bf_bytes(&down_f));
+        let up_weights = up(&bf_bytes(&spread(RESID * HC_LOWRANK, 0.15)));
+        for &m in rows {
+            let scratch_new = zeros(m * HC_LOWRANK * BF16_BYTES);
+            let scratch_old = zeros(m * HC_LOWRANK * BF16_BYTES);
+            let out_bytes = m * HIDDEN * BF16_BYTES;
+            let guard = 8 * HIDDEN * BF16_BYTES;
+            let mixed_new = up(&vec![0xa5; out_bytes + guard]);
+            let mixed_old = zeros(out_bytes);
+            g.k.hc_mix(
+                &g.s,
+                p(&normed),
+                p(&down),
+                p(&up_weights),
+                p(&scratch_new),
+                p(&mixed_new),
+                m,
+            )
+            .unwrap();
+            g.k.hc_mix_prefill_v1(
+                &g.s,
+                p(&normed),
+                p(&down),
+                p(&up_weights),
+                p(&scratch_old),
+                p(&mixed_old),
+                m,
+            )
+            .unwrap();
+            // Also force the chain-tiled kernel below its 320-row dispatch threshold.
+            let scratch_tiled = zeros(m * HC_LOWRANK * BF16_BYTES);
+            let mixed_tiled = up(&vec![0xa5; out_bytes + guard]);
+            g.k.hc_mix_prefill_tiled(
+                &g.s,
+                p(&normed),
+                p(&down),
+                p(&up_weights),
+                p(&scratch_tiled),
+                p(&mixed_tiled),
+                m,
+            )
+            .unwrap();
+            let t_old = g.dl_u16(p(&scratch_old), m * HC_LOWRANK);
+            let x_old = g.dl_u16(p(&mixed_old), m * HIDDEN);
+            for (label, scratch, mixed) in [
+                ("auto", &scratch_new, &mixed_new),
+                ("tiled", &scratch_tiled, &mixed_tiled),
+            ] {
+                let tail = g.dl(p(mixed) + out_bytes as u64, guard);
+                assert!(
+                    tail.iter().all(|&b| b == 0xa5),
+                    "hc_mix {label} overran M={m}"
+                );
+                let t_new = g.dl_u16(p(scratch), m * HC_LOWRANK);
+                if let Some((i, (a, b))) = t_new
+                    .iter()
+                    .zip(&t_old)
+                    .enumerate()
+                    .find(|(_, (a, b))| a != b)
+                {
+                    panic!(
+                        "hc_down {label} wide={wide} M={m} differs at row {}, col {}: {a:#06x} != {b:#06x}",
+                        i / HC_LOWRANK,
+                        i % HC_LOWRANK
+                    );
+                }
+                let x_new = g.dl_u16(p(mixed), m * HIDDEN);
+                if let Some((i, (a, b))) = x_new
+                    .iter()
+                    .zip(&x_old)
+                    .enumerate()
+                    .find(|(_, (a, b))| a != b)
+                {
+                    panic!(
+                        "hc_mix {label} wide={wide} M={m} differs at row {}, col {}: {a:#06x} != {b:#06x}",
+                        i / HIDDEN,
+                        i % HIDDEN
+                    );
+                }
+            }
+        }
+        println!(
+            "hc_down prefill v1 == auto == tiled, wide={wide}: {} row counts byte-identical",
+            rows.len()
+        );
+    }
+
+    // Timings: whole hc_mix (v1 vs current `hc_down`) up to a full 4096-row prefill pass.
+    const T_M: usize = 4096;
+    let mut rng = Rng(0x4844_7133);
+    let normed = up(&bf_bytes(&rng.bf_vec(T_M * RESID, 2.0)));
+    let down = up(&bf_bytes(&rng.bf_vec(HC_LOWRANK * RESID, 0.02)));
+    let up_weights = up(&bf_bytes(&rng.bf_vec(RESID * HC_LOWRANK, 0.15)));
+    let scratch = zeros(T_M * HC_LOWRANK * BF16_BYTES);
+    let mixed = zeros(T_M * HIDDEN * BF16_BYTES);
+    for &(m, iters) in &[
+        (9usize, 60usize),
+        (64, 60),
+        (320, 40),
+        (512, 30),
+        (1024, 20),
+        (4096, 8),
+    ] {
+        let run = |v1: bool| {
+            time_us(&g, iters, || {
+                let f = if v1 {
+                    Qwen4Kernels::hc_mix_prefill_v1
+                } else {
+                    Qwen4Kernels::hc_mix
+                };
+                f(
+                    &g.k,
+                    &g.s,
+                    p(&normed),
+                    p(&down),
+                    p(&up_weights),
+                    p(&scratch),
+                    p(&mixed),
+                    m,
+                )
+                .unwrap()
+            })
+        };
+        let (v1_a, new_a, new_b, v1_b) = (run(true), run(false), run(false), run(true));
+        let (v1_us, new_us) = ((v1_a + v1_b) / 2.0, (new_a + new_b) / 2.0);
+        println!(
+            "hc_mix (v1 -> current hc_down) M={m:4}: {v1_us:8.1} us -> {new_us:8.1} us ({:.2}x)",
+            v1_us / new_us
+        );
+    }
+}
+
 #[test]
 fn qwen4_hc_combine_rmsnorm_matches_sequential_inplace_and_outofplace_bitexact() {
     let Some(g) = gpu() else { return };
