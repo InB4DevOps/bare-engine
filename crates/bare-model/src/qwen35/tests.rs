@@ -712,6 +712,12 @@ fn context_budget_and_guard_boundary() {
     budget.hard_ceiling_bytes -= 1;
     assert_eq!(b.decode_cache_bytes(&m, &budget), 0);
     m.check_budget(&budget).unwrap();
+    budget.hard_ceiling_bytes = m.total_bytes + 526_417_920;
+    assert_eq!(b.decode_cache_bytes(&m, &budget), 0);
+    assert_eq!(m.decode_scale_bytes(&budget), Some(526_417_920));
+    budget.hard_ceiling_bytes -= 1;
+    assert_eq!(m.decode_scale_bytes(&budget), None);
+    m.check_budget(&budget).unwrap();
     budget.hard_ceiling_bytes = m.total_bytes + 31 * 32768 + 131072 * 4;
     solo.check_budget(&budget).unwrap();
     budget.hard_ceiling_bytes -= 1;

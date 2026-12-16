@@ -210,6 +210,9 @@ pub struct Qwen35Kernels {
     fp8_qkv: CUfunction,
     linear_inputs: CUfunction,
     nvfp4_mlp: CUfunction,
+    pack_mlp_scales: CUfunction,
+    decode_gate_up: CUfunction,
+    decode_down: CUfunction,
     nvfp4_gate_up: CUfunction,
     cache_scales: CUfunction,
     cached_gate_up: CUfunction,
@@ -218,6 +221,7 @@ pub struct Qwen35Kernels {
     nvfp4_gate_up_quantized: CUfunction,
     nvfp4_down_prefill: CUfunction,
     quant_fp8_vector: CUfunction,
+    quant_fp8_one: CUfunction,
     quant_nvfp4: CUfunction,
     prepare_qkv: CUfunction,
     attend: CUfunction,
@@ -316,6 +320,57 @@ fn fp8_prefill_requires_representable_weight_offsets() {
     assert!(!fp8_prefill_eligible(2048, 2 * width + 64, 16));
 }
 
+// Driver copies scalar/pointer arguments during cuLaunchKernel.
+macro_rules! args {
+    ($($arg:ident),*) => { &mut [$(std::ptr::from_ref(&$arg).cast_mut().cast::<c_void>()),*] };
+}
+
+#[test]
+#[ignore = "requires GB10 for exact FP8 activation comparison"]
+fn fp8_decode_matches_vector_bytes_and_scale() {
+    use crate::{copy_from_device_sync, copy_to_device_sync, CudaContext, CudaDevice, DeviceBuffer};
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    assert_eq!(kernels.fp8_quantizer(4, 1, 17408), (kernels.quant_fp8_vector, 256));
+    for k in [5120u32, 6144] {
+        let input = DeviceBuffer::alloc(2 * k as usize).unwrap();
+        let output = DeviceBuffer::alloc(k as usize + 4).unwrap();
+        let x = input.as_device_ptr();
+        let decode = kernels.fp8_quantizer(x, 1, k);
+        assert_eq!(decode, (kernels.quant_fp8_one, k / 8));
+        assert_eq!(kernels.fp8_quantizer(x + 2, 1, k), (kernels.quant_fp8, 128));
+        assert_eq!(kernels.fp8_quantizer(x, 2, k), (kernels.quant_fp8_vector, 256));
+        let q = output.as_device_ptr();
+        let scales = q + u64::from(k);
+        let run = |(kernel, threads), guard| {
+            let mut bytes = vec![guard; k as usize + 4];
+            copy_to_device_sync(q, &bytes).unwrap();
+            launch(kernel, (1, 1), threads, &stream, args![x, q, scales, k]).unwrap();
+            stream.synchronize().unwrap();
+            copy_from_device_sync(&mut bytes, q).unwrap();
+            bytes
+        };
+        for peak in [0u16, 0x3800, 0xc300, 0x7fc0, 0x7f80] {
+            // Exercise the scale floor, the last warp's contribution and nonfinite inputs.
+            let data: Vec<_> = (0..k)
+                .flat_map(|i| {
+                    let bits = if i == k - 1 {
+                        peak
+                    } else {
+                        peak.min(0x4100).saturating_sub(1 + (i * 13 % 1024) as u16)
+                    };
+                    bits.to_le_bytes()
+                })
+                .collect();
+            copy_to_device_sync(x, &data).unwrap();
+            let expected = run((kernels.quant_fp8_vector, 256), 0);
+            let actual = run(decode, 0xff);
+            assert_eq!(actual, expected, "width={k}, last BF16={peak:#x}");
+        }
+    }
+}
+
 fn fp8_activation_map(
     scratch: u64,
     rows: u32,
@@ -353,11 +408,6 @@ fn tensor_map(
         "encode Qwen prefill tensor map",
     )?;
     Ok(map)
-}
-
-// Driver copies scalar/pointer arguments during cuLaunchKernel.
-macro_rules! args {
-    ($($arg:ident),*) => { &mut [$(std::ptr::from_ref(&$arg).cast_mut().cast::<c_void>()),*] };
 }
 
 #[test]
@@ -687,6 +737,32 @@ fn fp8_qkv_matches_separate() {
 }
 
 const NVFP4_STAGE_BYTES: u32 = 128 * (128 + 16 + 128 + 16);
+
+/// One layer's compact gate, up and down scales in a device allocation.
+#[derive(Clone, Copy)]
+pub struct MlpScales<'a> {
+    buffer: &'a crate::DeviceBuffer,
+    offset: usize,
+}
+
+impl<'a> MlpScales<'a> {
+    // Each group of 256 weights has eight offset bytes and one base.
+    const FRAGMENTS: usize = 5120 * 17408 / 256;
+    const MATRIX_BYTES: usize = Self::FRAGMENTS * 9;
+    pub const BYTES: usize = 3 * Self::MATRIX_BYTES;
+
+    pub fn for_layer(buffer: &'a crate::DeviceBuffer, layer: usize) -> Option<Self> {
+        if layer >= buffer.len_bytes() / Self::BYTES {
+            return None;
+        }
+        Some(Self { buffer, offset: layer * Self::BYTES })
+    }
+
+    fn ptr(self, matrix: usize) -> u64 {
+        self.buffer.as_device_ptr() + (self.offset + matrix * Self::MATRIX_BYTES) as u64
+    }
+}
+
 /// Prefill chunks above the small-batch kernels' range on GB10. Keep
 /// packed gate/up output and downstream projection dispatch in sync.
 pub const TMA_PREFILL_ROWS: std::ops::RangeInclusive<u32> = 65..=2048;
@@ -764,6 +840,7 @@ impl Qwen35Kernels {
                 nvfp4: get("qwen35_project_nvfp4_interleaved")?,
             },
             quant_fp8_vector: get("qwen35_quant_fp8_vector")?,
+            quant_fp8_one: get("qwen35_quant_fp8_one")?,
             wide: ProjectionFunctions {
                 fp8: get("qwen35_project_fp8_wide")?,
                 nvfp4: get("qwen35_project_nvfp4_wide")?,
@@ -773,6 +850,9 @@ impl Qwen35Kernels {
                 nvfp4: get("qwen35_project_nvfp4_tiled_scales")?,
             },
             nvfp4_mlp: get("qwen35_project_nvfp4_mlp")?,
+            pack_mlp_scales: get("qwen35_pack_mlp_scales")?,
+            decode_gate_up: get("qwen35_decode_gate_up")?,
+            decode_down: get("qwen35_decode_down")?,
             fp8_prefill,
             fp8_decode: get("qwen35_project_fp8_decode")?,
             cache_fp8: get("qwen35_cache_fp8")?,
@@ -824,6 +904,64 @@ impl Qwen35Kernels {
             swiglu: get("qwen35_swiglu")?,
             _module: module,
         })
+    }
+
+    /// Pack tiled gate/up/down scales for one layer.
+    /// # Safety
+    /// Supply native tiled NVFP4 matrices with 16-byte aligned block scales
+    /// (5120 * 17408 / 16 bytes each). `dest` must be disjoint from all
+    /// inputs. Keep buffers live and ordered until stream completion.
+    pub unsafe fn pack_mlp_scales(
+        &self, stream: &CudaStream, matrices: [ProjectionWeights; 3], dest: MlpScales<'_>,
+    ) -> Result<(), CudaError> {
+        let sources = matrices.map(|w| {
+            let ProjectionWeights::Nvfp4 { block_scale, .. } = w else { unreachable!() };
+            assert!(block_scale.is_multiple_of(16));
+            block_scale
+        });
+        for (i, block_scale) in sources.into_iter().enumerate() {
+            let dst = dest.ptr(i);
+            launch(self.pack_mlp_scales, (MlpScales::FRAGMENTS as u32 / 256, 1), 256, stream,
+                   args![block_scale, dst])?;
+        }
+        Ok(())
+    }
+
+    /// Add and normalize one residual row; replace the branch with down_proj.
+    /// # Safety
+    /// Supply the scales prepared by `pack_mlp_scales` and the same three
+    /// matrices. Gate/up `[17408,5120]` and down `[5120,17408]` all require
+    /// 32-byte aligned packed weights, 16-byte aligned native block scales
+    /// and positive FP32 divisors, with equal gate/up input divisors.
+    /// `input` must be PostAttention. Supply disjoint 32-byte aligned device
+    /// buffers: three BF16 hidden rows, a BF16 intermediate row and 9792 bytes
+    /// of quantization scratch. Keep buffers live and ordered until completion,
+    /// including any graph replays.
+    pub unsafe fn decode_mlp(
+        &self, stream: &CudaStream, input: GateUpInput, matrices: [ProjectionWeights; 3],
+        scales: MlpScales<'_>, gate: u64, scratch: u64,
+    ) -> Result<(), CudaError> {
+        let GateUpInput::PostAttention { residual, branch, weight, eps } = input else { unreachable!() };
+        let [(g, gs, ig, gg), (u, us, _, ug), (d, ds, id, dg)] = matrices.map(|w| {
+            let ProjectionWeights::Nvfp4 {
+                packed, block_scale, input_global_scale, weight_global_scale,
+            } = w else { unreachable!() };
+            assert!(packed.is_multiple_of(32) && block_scale.is_multiple_of(16));
+            (packed, block_scale, input_global_scale, weight_global_scale)
+        });
+        let compact = scales.ptr(0);
+        let down = scales.ptr(2);
+        let scales = scratch + 5120 / 2;
+        launch(self.hidden_norm_nvfp4, (1, 1), 512, stream,
+               args![residual, branch, weight, eps, scratch, scales, ig])?;
+        launch(self.decode_gate_up, (1, 17408 / 8), 32, stream,
+               args![scratch, scales, g, u, gs, us, ig, gg, ug, gate, compact])?;
+        let k = 17408u32;
+        let scales = scratch + u64::from(k / 2);
+        launch(self.quant_nvfp4, (1, (k / 16).div_ceil(128)), 128, stream,
+               args![gate, scratch, scales, k, id])?;
+        launch(self.decode_down, (1, 5120 / 32), 128, stream,
+               args![scratch, d, scales, ds, branch, id, dg, down])
     }
 
     /// Capture one layer in a row-major `[rows,taps,5120]` feature buffer.
@@ -1218,7 +1356,8 @@ impl Qwen35Kernels {
         }
         let width = 5120u32;
         let scales = scratch + u64::from(rows * width);
-        launch(self.quant_fp8_vector, (rows, 1), 256, stream, args![x, scratch, scales, width])?;
+        let (quant, threads) = self.fp8_quantizer(x, rows, width);
+        launch(quant, (rows, 1), threads, stream, args![x, scratch, scales, width])?;
         // Two BF16 channels over one or two rows, or eight FP8 channels over all rows.
         let gates = 48 * rows.div_ceil(2);
         if cached {
@@ -1229,6 +1368,16 @@ impl Qwen35Kernels {
         launch(self.linear_inputs, (gates + 16384 / 8, 1), 32, stream,
                args![x, scratch, scales, qkv, qs, z, zs, wa, wb, rows, out])?;
         Ok(true)
+    }
+
+    fn fp8_quantizer(&self, x: u64, rows: u32, k: u32) -> (CUfunction, u32) {
+        if !x.is_multiple_of(4) {
+            (self.quant_fp8, 128)
+        } else if rows == 1 && matches!(k, 5120 | 6144) {
+            (self.quant_fp8_one, k / 8)
+        } else {
+            (self.quant_fp8_vector, 256)
+        }
     }
 
     /// Full-attention Q/gate, K and V from one quantized hidden state.
@@ -1252,7 +1401,8 @@ impl Qwen35Kernels {
         }
         let width = 5120u32;
         let scales = scratch + u64::from(rows * width);
-        launch(self.quant_fp8_vector, (rows, 1), 256, stream, args![x, scratch, scales, width])?;
+        let (quant, threads) = self.fp8_quantizer(x, rows, width);
+        launch(quant, (rows, 1), threads, stream, args![x, scratch, scales, width])?;
         let blocks = (12288 + 2 * 1024) / 32;
         if cached {
             launch(self.cached_qkv, (blocks * 4, 1), 32, stream,
@@ -1394,11 +1544,7 @@ impl Qwen35Kernels {
             } => {
                 let scales = scratch + u64::from(rows) * u64::from(k);
                 if let Some(x) = x {
-                    let (kernel, threads) = if x.is_multiple_of(4) {
-                        (self.quant_fp8_vector, 256)
-                    } else {
-                        (self.quant_fp8, 128)
-                    };
+                    let (kernel, threads) = self.fp8_quantizer(x, rows, k);
                     launch(
                         kernel,
                         (rows, 1),

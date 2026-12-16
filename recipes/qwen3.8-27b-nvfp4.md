@@ -1414,11 +1414,12 @@ With MTP off and no drafter, the loader can build a second layout for
 single-token projections. It trades **7.91 GiB** of spare memory for fewer
 bytes read per token. `bare inspect` reports this as `Decode weight cache`.
 At a context of 262,144, a 64 GiB cap allows the cache (39,396,363,776 total
-planned bytes); a 40 GiB cap selects the original layout (30,904,159,232
-bytes). The original weights remain available for multi-row projections.
-If the extra allocation fails or prefix checkpoints need the space, the
-engine uses the original layout for decode too. Both automatic and explicit
-prefix slot counts take priority over the weight cache.
+planned bytes); a 40 GiB cap selects the compact scale fallback below
+(30,904,159,232 required bytes plus 526,417,920 optional bytes). The
+original weights remain available for multi-row projections. If the full
+cache allocation fails, the loader also tries compact scales. The engine
+selects a layout only at load time. If automatic or explicit prefix slots
+later displace either cache, decode reverts to the original layout.
 
 - For 5,120-wide FP8 matrices, each lane stores seven bits per weight and
   encodes the positions where bit 6 is clear. If any lane has more than
@@ -1454,12 +1455,57 @@ To compare cached projections with their original layouts on GB10, set
 
 ```bash
 flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-cuda --lib -- \
-    fp8_decode_cache_matches_original fp8_qkv_matches_separate linear_inputs_match_separate \
+    fp8_decode_cache_matches_original fp8_decode_matches_vector_bytes_and_scale \
+    fp8_qkv_matches_separate linear_inputs_match_separate \
     --ignored --test-threads=1
 flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-model --lib -- \
-    qwen35::weights:: prefix_slots_take_priority_over_decode_cache context_budget_and_guard_boundary \
+    qwen35::weights:: qwen35::engine::prefix:: context_budget_and_guard_boundary logit_blocks \
     --include-ignored --test-threads=1
 ```
+
+### GB10 target-only decode: compact NVFP4 scales and grouped replay
+
+On `8097d78`, the NVFP4 gate/up and down projections took 35.8 ms per
+decode token on 2K prose. When the full cache is unavailable, the target-only loader
+packs each group of 16 scale bytes into a minimum and 16 four-bit offsets.
+If the range exceeds 15, decode reads the original bytes instead. The
+kernels reconstruct the exact scale codes before the same ordered MMA
+operations.
+
+The extra scale buffer uses **526,417,920 bytes (502 MiB)** across 56
+layers. `bare inspect` lists it separately from the required total. If
+the memory guard or allocation cannot accommodate it, or prefix slots need
+the space, decode uses the native scales. Multi-row prefill uses the
+original layout. A single-row prompt tail takes the same path as decode.
+Engines with a drafter skip this allocation.
+
+Target-only decode replays 17 CUDA graphs instead of 64. Each graph stops
+before the next full-attention layer, which needs the current position.
+Single-row FP8 quantization at widths 5,120 and 6,144 keeps the inputs in
+registers while computing the row scale. Greedy selection screens 16 logits
+at a time, scanning possible winners in order so the first maximum still wins.
+
+These historical measurements compare the standalone compact-scale build
+`ccb91b7` against `8097d78` before the full decode cache landed. They do
+not measure an additional speedup over that cache. Rates are median tokens/s
+from two alternating pairs (AB/BA) on an exclusive GB10, with gains
+calculated before rounding.
+
+| Prompt | `8097d78` | Optimized | Gain | Saved ms/token |
+|---|---:|---:|---:|---:|
+| 2K prose, 32,773 | 11.5619 | 11.8291 | +2.312% | 1.954 |
+| 2K held out, 65,536 | 11.5642 | 11.8293 | +2.292% | 1.938 |
+| 2K held out, 98,304 | 11.5643 | 11.8263 | +2.266% | 1.916 |
+| 16K prose, 32,773 | 11.2063 | 11.4520 | +2.192% | 1.914 |
+| 16K coding | 11.2054 | 11.4517 | +2.198% | 1.919 |
+
+Both builds used the pinned checkpoint, a 262,144-token context, a 64 GiB
+guard, two prefix slots and MTP depth zero. For each prose window and the
+`qwen35_agentic` `new` fixture above, each build warmed up, restored the
+prompt checkpoint and checked its logits. Timing covers the 255 decode
+steps after the first prediction. All 20 warmups and 20 timed generations
+matched the frozen target's 256 token IDs and stop reason. All drafter
+counters were zero.
 
 ### GB10 target-only weight layout
 

@@ -430,7 +430,18 @@ fn fused_gate_up_matches_separate_projections() {
             upload(&(0..K * N / 2 + 16).map(data).collect::<Vec<_>>()),
             upload(
                 &(0..K * N / 16)
-                    .map(|i| if i % 1523 == 0 { 0x15 } else { 0x30 + (data(i) & 31) })
+                    .map(|i| {
+                        // Mixed local bases, exact nibble boundaries and escapes.
+                        // Also exercise the full cache's five-bit escape.
+                        if i % 1523 == 0 { return 0x10; }
+                        let base = 0x20 + (data(i / 16) & 7);
+                        base + match ((i / 16 + seed) % 19, i % 16) {
+                            (_, 0) => 0,
+                            (0, 15) => 16,
+                            (_, 15) => 15,
+                            _ => data(i) & 15,
+                        }
+                    })
                     .collect::<Vec<_>>(),
             ),
             upload(&divisor.to_le_bytes()),
@@ -444,9 +455,10 @@ fn fused_gate_up_matches_separate_projections() {
         input_global_scale: input.as_device_ptr(),
         weight_global_scale: w.2.as_device_ptr(),
     };
-    // Transposing the dimensions for down_proj keeps the same packed byte length.
+    // Keep down's escape positions distinct from gate and up.
     let down_input = upload(&3.25f32.to_le_bytes());
-    let down = descriptor(&gate, &down_input);
+    let down = matrix(47, 2.25);
+    let down = descriptor(&down, &down_input);
     let gate = descriptor(&gate, &input_global);
     let up = descriptor(&up, &input_global);
     let prefill_scratch = DeviceBuffer::alloc(gate.scratch_bytes(2048, K)).unwrap();
@@ -609,6 +621,40 @@ fn fused_gate_up_matches_separate_projections() {
                 let mut actual = vec![0; len + 256];
                 copy_from_device_sync(&mut actual, result.as_device_ptr()).unwrap();
                 assert!(actual[..len] == a && actual[len..].iter().all(|&b| b == 0xff));
+                use bare_cuda::qwen35_kernels::MlpScales;
+                let scales = DeviceBuffer::alloc(MlpScales::BYTES).unwrap();
+                let base = MlpScales::for_layer(&scales, 0).unwrap();
+                assert!(MlpScales::for_layer(&scales, 1).is_none());
+                let residual = upload(&initial[..live]);
+                let branch_copy = upload(&vec![0xff; live + 256]);
+                let activation = upload(&vec![0xff; len + 256]);
+                let mut src = vec![0; live];
+                copy_from_device_sync(&mut src, branch.as_device_ptr()).unwrap();
+                copy_to_device_sync(branch_copy.as_device_ptr(), &src).unwrap();
+                let input = GateUpInput::PostAttention {
+                    residual: residual.as_device_ptr(), branch: branch_copy.as_device_ptr(),
+                    weight: weight.as_device_ptr(), eps: 1e-6,
+                };
+                let matrices = [gate, up, down];
+                unsafe {
+                    kernels.pack_mlp_scales(&stream, matrices, base).unwrap();
+                    kernels.project_target_tiled_scales(
+                        &stream, Some(reference.as_device_ptr()), down, 1, N, K,
+                        product.as_device_ptr(), ProjectionOutput::Bf16(result.as_device_ptr()),
+                    ).unwrap();
+                    kernels.decode_mlp(&stream, input, matrices, base,
+                        activation.as_device_ptr(), product.as_device_ptr()).unwrap();
+                }
+                stream.synchronize().unwrap();
+                copy_from_device_sync(&mut actual_residual, residual.as_device_ptr()).unwrap();
+                assert_eq!(actual_residual, updated[..live]);
+                copy_from_device_sync(&mut actual, activation.as_device_ptr()).unwrap();
+                assert_eq!(actual[..len], a);
+                assert!(actual[len..].iter().all(|&b| b == 0xff));
+                let mut expected = vec![0xff; live + 256];
+                copy_from_device_sync(&mut expected[..live], result.as_device_ptr()).unwrap();
+                copy_from_device_sync(&mut actual[..live + 256], branch_copy.as_device_ptr()).unwrap();
+                assert_eq!(actual[..live + 256], expected);
                 continue;
             }
             let packed_bytes = (rows * N / 16 * 9) as usize;
