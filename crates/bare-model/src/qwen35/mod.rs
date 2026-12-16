@@ -44,6 +44,18 @@ pub struct MemoryEstimate {
 pub const SCRATCH_BYTES_PER_ROW: u64 = ((2 * HIDDEN + 3 * INTERMEDIATE) * 4) as u64;
 
 impl Qwen35Binding<'_> {
+    /// An optional second layout for one-token target projections. Reserve
+    /// it only from spare capacity after the required allocations fit.
+    pub fn decode_cache_bytes(&self, estimate: &MemoryEstimate, budget: &MemoryBudget) -> u64 {
+        let bytes: u64 = self.tensors().iter().filter_map(BoundTensor::decode_layout)
+            .map(|layout| layout.bytes()).sum();
+        if bytes <= budget.hard_ceiling_bytes.saturating_sub(estimate.total_bytes.max(estimate.upload_peak_bytes)) {
+            bytes
+        } else {
+            0
+        }
+    }
+
     /// Plan one live sequence, one BF16 three-sample history per convolution,
     /// FP32 recurrent matrices and calibrated E4M3 KV. Category arenas start
     /// at 256-byte boundaries; streaming attention has no context-sized scratch.

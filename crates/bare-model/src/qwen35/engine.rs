@@ -43,6 +43,51 @@ fn high_padding_scores_are_excluded_from_generation() {
     assert_eq!(argmax_f32(&probs), 248_076);
 }
 
+/// Optional one-row layouts, indexed by the same tensor IDs as the original weights.
+struct DecodeCache {
+    arena: DeviceBuffer,
+    pointers: Vec<Option<u64>>,
+}
+
+impl DecodeCache {
+    fn build(
+        bytes: u64,
+        binding: &Qwen35Binding<'_>,
+        weights: &DeviceBuffer,
+        kernels: &Qwen35Kernels,
+        stream: &CudaStream,
+    ) -> Result<Option<Self>, CudaError> {
+        if bytes == 0 {
+            return Ok(None);
+        }
+        // The live memory ceiling can change during upload. Only the extra
+        // layout is optional; propagate any other CUDA error.
+        const CUDA_ERROR_OUT_OF_MEMORY: i32 = 2;
+        let arena = match DeviceBuffer::alloc(bytes as usize) {
+            Err(e) if e.code == CUDA_ERROR_OUT_OF_MEMORY => return Ok(None),
+            result => result?,
+        };
+        let mut pointers = vec![None; binding.tensors().len()];
+        let mut offset = 0;
+        for (slot, entry) in pointers.iter_mut().zip(binding.tensors()) {
+            let Some(layout) = entry.decode_layout() else { continue };
+            let dst = arena.as_device_ptr() + offset;
+            let src = weights.as_device_ptr() + entry.offset;
+            offset += layout.bytes();
+            assert!(offset <= bytes);
+            unsafe {
+                match layout {
+                    DecodeLayout::Fp8(n) => kernels.cache_fp8_decode(stream, src, n as u32, dst)?,
+                    DecodeLayout::Scales => kernels.cache_nvfp4_scales(stream, src, dst)?,
+                }
+            }
+            *slot = Some(dst);
+        }
+        stream.synchronize()?;
+        Ok(Some(Self { arena, pointers }))
+    }
+}
+
 /// One sequence, one ordered CUDA stream. The context outlives every allocation.
 pub struct Qwen35Engine {
     // Graphs retain device addresses. Drop them before the stream and arenas.
@@ -53,6 +98,7 @@ pub struct Qwen35Engine {
     decode_graphs: Vec<std::sync::OnceLock<bare_cuda::CudaGraphExec>>,
     kernels: Qwen35Kernels,
     stream: CudaStream,
+    decode_cache: Option<DecodeCache>,
     arena: DeviceBuffer,
     weights: Qwen35Weights,
     config: Qwen35Config,
@@ -173,6 +219,11 @@ impl Qwen35Engine {
         crate::startup::step(crate::startup::Step::Weights);
         ctx.set_current().map_err(cuda)?;
         let alloc = |n: u64| DeviceBuffer::alloc(n as usize).map_err(cuda);
+        let cache_bytes = if depth == 0 && drafter.is_none() {
+            binding.decode_cache_bytes(&plan, &budget)
+        } else {
+            0
+        };
         let arena = alloc(plan.weight_arena_bytes)?;
         {
             let mut staging = vec![0; binding.staging_bytes()];
@@ -180,18 +231,14 @@ impl Qwen35Engine {
                 entry.upload(arena.as_device_ptr(), &mut staging)?;
             }
         }
-        let weights = binding.into_weights();
-        drop(archive);
+        let kernels = Qwen35Kernels::load().map_err(cuda)?;
+        let stream = CudaStream::new().map_err(cuda)?;
         let mut engine = Self {
             flash: None,
             flash_active: false,
             solo: None,
             solo_active: false,
             decode_graphs: (0..LAYERS).map(|_| Default::default()).collect(),
-            kernels: Qwen35Kernels::load().map_err(cuda)?,
-            stream: CudaStream::new().map_err(cuda)?,
-            arena,
-            weights,
             config,
             kv: alloc(plan.kv_bytes)?,
             matrices: alloc(plan.recurrent_bytes)?,
@@ -199,6 +246,12 @@ impl Qwen35Engine {
             workspace: alloc(plan.scratch_bytes)?,
             scores: alloc(plan.logits_bytes)?,
             logits: vec![0.; plan.host_logits_bytes as usize / size_of::<f32>()],
+            decode_cache: DecodeCache::build(cache_bytes, &binding, &arena, &kernels, &stream)
+                .map_err(cuda)?,
+            weights: binding.into_weights(),
+            kernels,
+            stream,
+            arena,
             sampleable_vocab,
             position: 0,
             capacity: max_seq_len,
@@ -214,6 +267,7 @@ impl Qwen35Engine {
             prefix: prefix::PrefixCache::new(budget.hard_ceiling_bytes - plan.total_bytes),
             ctx,
         };
+        drop(archive);
         if let Some(Drafter::Flash(dir)) = drafter {
             crate::startup::step(crate::startup::Step::Dflash);
             engine.flash = Some(Flash::load(&engine, dir, guard, chunk)?);
@@ -288,6 +342,10 @@ impl Qwen35Engine {
     }
     fn ptr(&self, id: TensorId) -> u64 {
         self.arena.as_device_ptr() + id.offset()
+    }
+
+    fn decode_ptr(&self, id: TensorId) -> Option<u64> {
+        self.decode_cache.as_ref()?.pointers[id.index]
     }
 
     /// Diagnostic entry point. Observe the last appended token's BF16 residual
@@ -502,8 +560,19 @@ impl BareModelEngine for Qwen35Engine {
 
 trait DeviceWeights {
     fn device(&self, engine: &Qwen35Engine) -> ProjectionWeights;
+    fn for_rows(&self, engine: &Qwen35Engine, _rows: u32) -> ProjectionWeights {
+        self.device(engine)
+    }
 }
 impl DeviceWeights for Fp8 {
+    fn for_rows(&self, e: &Qwen35Engine, rows: u32) -> ProjectionWeights {
+        if rows == 1 {
+            if let Some(weight) = e.decode_ptr(self.weight) {
+                return ProjectionWeights::Fp8Decode { weight, channel_scale: e.ptr(self.channel_scale) };
+            }
+        }
+        self.device(e)
+    }
     fn device(&self, e: &Qwen35Engine) -> ProjectionWeights {
         ProjectionWeights::Fp8 {
             weight: e.ptr(self.weight),
@@ -512,6 +581,18 @@ impl DeviceWeights for Fp8 {
     }
 }
 impl DeviceWeights for Nvfp4 {
+    fn for_rows(&self, e: &Qwen35Engine, rows: u32) -> ProjectionWeights {
+        if rows == 1 {
+            if let Some(block_scale) = e.decode_ptr(self.block_scale) {
+                return ProjectionWeights::Nvfp4Decode {
+                    packed: e.ptr(self.packed), block_scale,
+                    input_global_scale: e.ptr(self.input_global_scale),
+                    weight_global_scale: e.ptr(self.weight_global_scale),
+                };
+            }
+        }
+        self.device(e)
+    }
     fn device(&self, e: &Qwen35Engine) -> ProjectionWeights {
         ProjectionWeights::Nvfp4 {
             packed: e.ptr(self.packed),
@@ -702,7 +783,7 @@ impl<'a> Chunk<'a> {
             self.e.kernels.project_target_tiled_scales(
                 &self.e.stream,
                 x,
-                w.device(self.e),
+                w.for_rows(self.e, self.rows),
                 self.rows,
                 k as u32,
                 n as u32,
@@ -727,7 +808,7 @@ impl<'a> Chunk<'a> {
         let gates = [e.ptr(w.a), e.ptr(w.b)];
         let joined = unsafe {
             e.kernels.try_linear_inputs(
-                &e.stream, self.normed, [w.qkv.device(e), w.z.device(e)], gates,
+                &e.stream, self.normed, [w.qkv.for_rows(e, self.rows), w.z.for_rows(e, self.rows)], gates,
                 self.rows, self.scratch, qkv,
             )?
         };
@@ -803,7 +884,7 @@ impl<'a> Chunk<'a> {
         let gated = value + self.bf16_bytes(KV);
         let joined = !cache_only && unsafe {
             e.kernels.try_fp8_qkv(
-                &e.stream, self.normed, [w.q.device(e), w.k.device(e), w.v.device(e)],
+                &e.stream, self.normed, [&w.q, &w.k, &w.v].map(|p| p.for_rows(e, self.rows)),
                 self.rows, self.scratch, q,
             )?
         };
@@ -879,8 +960,8 @@ impl<'a> Chunk<'a> {
                 &self.e.stream,
                 GateUpInput::PostAttention { residual: self.residual, branch: self.branch,
                     weight: self.e.ptr(norm), eps: self.e.config.rms_norm_eps },
-                w.gate.device(self.e),
-                w.up.device(self.e),
+                w.gate.for_rows(self.e, self.rows),
+                w.up.for_rows(self.e, self.rows),
                 w.reuse_gate_input,
                 self.rows,
                 self.scratch,
@@ -938,7 +1019,7 @@ impl<'a> Chunk<'a> {
             e.kernels.project_target(
                 &e.stream,
                 Some(hidden),
-                e.weights.lm_head.device(e),
+                e.weights.lm_head.for_rows(e, 1),
                 1,
                 HIDDEN as u32,
                 VOCAB as u32,

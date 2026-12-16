@@ -104,6 +104,7 @@ pub(super) fn inspect(
         );
     }
     let budget = estimate.guarded_budget(&MemoryGuard::new(mem))?;
+    let decode_cache = if mtp == 0 { binding.decode_cache_bytes(&estimate, &budget) } else { 0 };
     let tokenizer = BareTokenizer::from_dir(dir)?;
     Qwen35ChatTemplate::load(dir)?;
     println!("Architecture: qwen3_5 (text)\nModel dir: {}", dir.display());
@@ -124,7 +125,8 @@ pub(super) fn inspect(
         ("Device logits", estimate.logits_bytes),
         ("Host logits", estimate.host_logits_bytes),
         ("Alignment", estimate.alignment_bytes),
-        ("Total", estimate.total_bytes),
+        ("Decode weight cache", decode_cache),
+        ("Total", estimate.total_bytes + decode_cache),
     ] {
         println!("  {label}: {bytes}");
     }
