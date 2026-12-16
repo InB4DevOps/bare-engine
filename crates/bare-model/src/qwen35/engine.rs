@@ -800,11 +800,19 @@ impl<'a> Chunk<'a> {
         let key = q + self.bf16_bytes(2 * Q);
         let value = key + self.bf16_bytes(KV);
         let gated = value + self.bf16_bytes(KV);
-        if !cache_only {
-            self.project(Some(self.normed), &w.q, HIDDEN, 2 * Q, q)?;
+        let joined = !cache_only && unsafe {
+            e.kernels.try_fp8_qkv(
+                &e.stream, self.normed, [w.q.device(e), w.k.device(e), w.v.device(e)],
+                self.rows, self.scratch, q,
+            )?
+        };
+        if !joined {
+            if !cache_only {
+                self.project(Some(self.normed), &w.q, HIDDEN, 2 * Q, q)?;
+            }
+            self.project(cache_only.then_some(self.normed), &w.k, HIDDEN, KV, key)?;
+            self.project(None, &w.v, HIDDEN, KV, value)?;
         }
-        self.project(cache_only.then_some(self.normed), &w.k, HIDDEN, KV, key)?;
-        self.project(None, &w.v, HIDDEN, KV, value)?;
         let plane = (e.kv_capacity * KV) as u64;
         let kc = e.kv.as_device_ptr() + 2 * ordinal as u64 * plane;
         let cache = AttentionCache {

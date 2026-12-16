@@ -104,10 +104,10 @@ extern "C" __global__ void qwen35_quant_nvfp4(
 template <bool NVFP4, bool Interleaved = false, bool Paired = false, int Groups = 1, bool TiledScales = false>
 __device__ void projection(const uint32_t *aq, const uint32_t *w, const void *as, const void *ws,
                            const float *input_global, const float *weight_global, uint32_t m, uint32_t k,
-                           uint32_t n, void *out, int wide) {
+                           uint32_t n, void *out, int wide, uint32_t first_block = 0) {
     uint32_t lane = threadIdx.x % 32, group = lane / 4, sub = lane % 4;
     uint32_t m0 = blockIdx.x * 16;
-    uint32_t n0 = (blockIdx.y * 4 + threadIdx.x / 32) * 8;
+    uint32_t n0 = ((blockIdx.y - first_block) * 4 + threadIdx.x / 32) * 8;
     if (n0 >= n) return;  // entire warp
     uint32_t row0 = min(m0 + group, m - 1);
     uint32_t row1 = min(m0 + group + 8, m - 1);
@@ -270,9 +270,10 @@ extern "C" __global__ void qwen35_project_fp8_wide(const uint32_t *aq, const uin
 template<int Tiles, int Unroll>
 __device__ void fp8_decode(
     const uint32_t *__restrict__ aq, const uint4 *__restrict__ w, const float *__restrict__ as,
-    const __nv_bfloat16 *__restrict__ ws, uint32_t m, uint32_t k, uint32_t n, void *out, int wide) {
+    const __nv_bfloat16 *__restrict__ ws, uint32_t m, uint32_t k, uint32_t n, void *out, int wide,
+    uint32_t first_block = 0) {
     const int lane = threadIdx.x % 32, group = lane / 4, sub = lane % 4;
-    const uint32_t channel = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 8;
+    const uint32_t channel = ((blockIdx.x - first_block) * (blockDim.x / 32) + threadIdx.x / 32) * 8;
     w += size_t(channel / 512 * 512) * (k / 16) + channel % 512 * 4 + lane;
     float c[Tiles][4] = {};
     for (uint32_t first = 0; first < k / 64; first += Unroll) {
@@ -329,6 +330,28 @@ extern "C" __global__ void qwen35_project_fp8_block(
     const uint32_t *aq, const uint4 *w, const float *as, const __nv_bfloat16 *ws,
     uint32_t m, uint32_t k, uint32_t n, void *out, int wide) {
     fp8_decode<2, 4>(aq, w, as, ws, m, k, n, out, wide);
+}
+
+// Each block owns 32 channels of one matrix. Keep the three original
+// [tokens, channels] outputs, including their separate row strides.
+extern "C" __global__ void qwen35_project_fp8_qkv(
+    const uint32_t *aq, const float *as,
+    const uint32_t *q, const __nv_bfloat16 *qs, const uint32_t *k, const __nv_bfloat16 *ks,
+    const uint32_t *v, const __nv_bfloat16 *vs, uint32_t rows, __nv_bfloat16 *out) {
+    const uint32_t block = rows == 1 ? blockIdx.y : blockIdx.x;
+    const bool query = block < 12288 / 32;
+    const bool key = block < (12288 + 1024) / 32;
+    const uint32_t start = query ? 0 : key ? 12288 : 13312;
+    const uint32_t width = query ? 12288 : 1024;
+    const auto *weight = query ? q : key ? k : v;
+    const auto *scale = query ? qs : key ? ks : vs;
+    out += rows * start;
+    if (rows == 1)
+        projection<false, true, true, 2>(aq, weight, as, scale, nullptr, nullptr,
+                                         1, 5120, width, out, 0, start / 32);
+    else
+        fp8_decode<2, 4>(aq, reinterpret_cast<const uint4 *>(weight), as, scale,
+                         32, 5120, width, out, 0, start / 32);
 }
 
 // Two K=32 MMAs per 64-byte stripe. The B tile keeps the on-device

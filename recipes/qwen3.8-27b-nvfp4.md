@@ -1319,6 +1319,58 @@ after the prefill prediction. Each pooled rate is 510 divided by the two
 held-out decode times summed in seconds. All 30 timed generations and 30
 warmups matched the frozen target-only token IDs and stop reasons exactly.
 
+### GB10 decode: staged attention, joined Q/K/V and verifier argmax
+
+The baseline here is `8c5fc68`, which already includes the target-only
+changes above and SoloSpec branching lookup. Three changes reduce the work
+per step:
+
+- Starting at zero-based position 1,024, aligned single-row attention
+  loads complete 32-token KV stripes asynchronously. The fourth split
+  finishes the remaining prefix and the current token before the usual merge.
+- For eligible one- and 32-row full-attention layers, one grid projects
+  Q, K and V from a single quantized input. Each projection keeps its own
+  weight scales and output stride. Cache-only chunks still skip Q.
+- SoloSpec reduces 32 verifier rows in four groups of eight, reusing the
+  existing two-stage argmax scratch. The verifier still searches the
+  sampleable vocabulary independently of the draft top-k.
+
+Each change was first built **alone** against the same baseline. Cells show
+the change in median tokens/s and paired wins out of six. Both three-pair
+runs had positive median gains in every cell.
+
+| Prompt | Attention, plain | Q/K/V, plain | Q/K/V, SoloSpec | Argmax, SoloSpec |
+|---|---:|---:|---:|---:|
+| 2K prose | +0.37% (6) | +0.34% (6) | +0.58% (6) | +0.17% (6) |
+| 2K held out, 65,536 | +0.38% (6) | +0.32% (5) | +0.59% (6) | +0.13% (5) |
+| 2K held out, 98,304 | +0.37% (6) | +0.32% (5) | +0.59% (6) | +0.13% (5) |
+| 16K prose | +3.43% (6) | +0.35% (6) | +0.59% (6) | +0.33% (4) |
+| 16K coding | +3.44% (6) | +0.34% (6) | +0.52% (6) | +0.20% (4) |
+
+**Together**, the changes (`1a26182`) saved 3.38–3.39 ms per plain
+decode token at 16K. The combined build won all six pairs on each prompt
+in both modes (60/60). Rates below are median tokens/s from fresh paired
+runs against `8c5fc68`.
+
+| Prompt | Plain, before → after | Gain | SoloSpec, before → after | Gain |
+|---|---:|---:|---:|---:|
+| 2K prose | 11.5299 → 11.6194 | +0.78% | 20.6687 → 20.8308 | +0.78% |
+| 2K held out, 65,536 | 11.5313 → 11.6195 | +0.76% | 18.7635 → 18.9064 | +0.76% |
+| 2K held out, 98,304 | 11.5281 → 11.6193 | +0.79% | 19.8974 → 20.0513 | +0.77% |
+| 2K held out, pooled | 11.5292 → 11.6194 | +0.78% | 19.3134 → 19.4625 | +0.77% |
+| 16K prose | 10.8388 → 11.2514 | +3.81% | 18.0071 → 18.1371 | +0.72% |
+| 16K coding | 10.8401 → 11.2539 | +3.82% | 46.6501 → 46.9873 | +0.72% |
+
+Both tables use release builds, the pinned target (plus the pinned adapter
+for SoloSpec), a 64 GiB guard and the prompt and checkpoint protocol above.
+Each comparison
+ran on an exclusive GB10 in AB/BA/AB then BA/AB/BA order, timing 255
+tokens per restored generation. Gains compare unrounded medians. Across
+the individual and combined comparisons, all 360 timed generations and
+360 warmups matched the frozen target's 256 token IDs and stop reason.
+SoloSpec tree counts, proposals, acceptances, lookup hits and adapter calls
+also matched the baseline on every run.
+
 ### GB10 target-only weight layout
 
 The Qwen loader repacks FP8 and NVFP4 matrix bytes once at load time.
