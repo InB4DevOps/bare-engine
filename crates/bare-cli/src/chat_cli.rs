@@ -8,9 +8,10 @@
 
 use std::borrow::Cow;
 use std::env;
-use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
-use std::net::{Ipv6Addr, TcpStream, ToSocketAddrs};
+use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
+use std::net::{Ipv6Addr, Shutdown, TcpStream, ToSocketAddrs};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -270,10 +271,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         }
     };
     let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    let interactive = stdin.is_terminal() && stdout.is_terminal();
-    let color = stdout.is_terminal() && !options.no_color && env::var_os("NO_COLOR").is_none();
-    let (cols, rows) = terminal_size(stdout.is_terminal());
+    let stdout = io::stdout();
+    let stdout_tty = stdout.is_terminal();
+    let interactive = stdin.is_terminal() && stdout_tty;
+    let color = stdout_tty && !options.no_color && env::var_os("NO_COLOR").is_none();
+    let (cols, rows) = terminal_size(stdout_tty);
     let display = Display {
         prompt: interactive,
         color,
@@ -286,17 +288,17 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             Ink::plain()
         },
     };
-    let _screen = ScreenGuard {
+    let screen = ScreenGuard {
         active: display.rich(),
     };
-    repl(
-        mode,
-        options.settings,
-        &mut stdin.lock(),
-        &mut stdout,
-        display,
-    )
-    .map_err(|e| e.to_string())
+    // One `write()` per flush (prompt, chunk and turn boundaries), not per
+    // character streamed through `Flow`.
+    let mut out = BufWriter::new(stdout);
+    let result = repl(mode, options.settings, &mut stdin.lock(), &mut out, display);
+    let flushed = out.flush();
+    // Restore the terminal only after everything buffered has been written.
+    drop(screen);
+    result.and(flushed).map_err(|e| e.to_string())
 }
 
 fn terminal_size(is_tty: bool) -> (Option<usize>, Option<usize>) {
@@ -407,10 +409,11 @@ impl Transport {
         &mut self,
         history: &[Value],
         settings: &Settings,
+        cancel: &CancelToken,
         event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
         match self {
-            Self::Http(http) => http.turn(history, settings, event),
+            Self::Http(http) => http.turn(history, settings, cancel, event),
             Self::Direct {
                 backend,
                 max_seq_len,
@@ -1143,7 +1146,7 @@ struct LineEditor {
 }
 
 /// The editable text: lines of characters and a cursor.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Buffer {
     lines: Vec<Vec<char>>,
     row: usize,
@@ -1325,12 +1328,27 @@ impl LineEditor {
         let mut history_at = self.history.len();
         let mut draft = String::new();
         let mut above = 0;
+        let mut display = Display {
+            width: chat_width(terminal_size(true).0),
+            ..*display
+        };
+        // What is on screen: redraw only when the buffer, cursor or width
+        // changed, so key releases, focus and mouse events cost nothing.
+        let mut drawn: Option<(Buffer, usize)> = None;
         loop {
-            let width = chat_width(terminal_size(true).0);
-            let display = Display { width, ..*display };
-            above = draw_input(out, &display, &buffer, above)?;
-            let event = term_event::read()?;
-            match event {
+            if drawn
+                .as_ref()
+                .is_none_or(|(shown, width)| *shown != buffer || *width != display.width)
+            {
+                above = draw_input(out, &display, &buffer, above)?;
+                drawn = Some((buffer.clone(), display.width));
+            }
+            match term_event::read()? {
+                Event::Resize(cols, _) => {
+                    display.width = chat_width(Some(usize::from(cols)));
+                    // The terminal may have reflowed the old block: repaint.
+                    drawn = None;
+                }
                 Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                     KeyCode::Up if buffer.row == 0 && history_at > 0 => {
                         if history_at == self.history.len() {
@@ -1407,11 +1425,7 @@ fn draw_input(
             .text(glyph.0, glyph.1)
             .fill(1, Role::Panel);
         let cursor = if i == buffer.row { buffer.col } else { line.len() };
-        // Scroll horizontally so the cursor stays in view.
-        let mut start = 0;
-        while line[start..cursor].iter().map(|&c| char_width(c)).sum::<usize>() >= room {
-            start += 1;
-        }
+        let start = scroll_start(line, cursor, room);
         let mut used = 0;
         let mut before = String::new();
         let mut after = String::new();
@@ -1448,6 +1462,23 @@ fn draw_input(
     write!(out, "\x1b[{up}A\r")?;
     out.flush()?;
     Ok(buffer.row)
+}
+
+/// First visible column of an input line, scrolled horizontally so the text
+/// left of `cursor` (plus the cursor block) fits in `room`. One backwards
+/// pass from the cursor: the earliest start whose width stays under `room`.
+fn scroll_start(line: &[char], cursor: usize, room: usize) -> usize {
+    let mut start = cursor;
+    let mut used = 0;
+    while start > 0 {
+        let w = char_width(line[start - 1]);
+        if used + w >= room {
+            break;
+        }
+        used += w;
+        start -= 1;
+    }
+    start
 }
 
 /// Clears the input block and the blank spacer above it.
@@ -2007,24 +2038,90 @@ fn repl(
         } else if display.prompt {
             writeln!(out)?;
         }
-        history.push(json!({"role":"user","content":prompt}));
-        let start_at = Instant::now();
-        let model_badge = transport.active_model_label(settings.model.as_deref());
-        let mut spinner = TurnSpinner::start_with(display.animate, start_at, display.ink);
-        let mut turn = TurnOutput::new(&model_badge, settings.show_thinking, display);
-        let result = transport.turn(&history, &settings, &mut |event| {
-            match turn.event(event, &mut spinner, out, start_at) {
-                Ok(()) => true,
-                Err(e) => {
-                    turn.error = Some(e);
-                    false
-                }
-            }
-        });
-        spinner.stop_and_clear(out)?;
-        if let Some(error) = turn.error.take() {
-            return Err(error);
+        let cancel = CancelToken::default();
+        // Esc / Ctrl+C cancel the turn; only a painted terminal is watched,
+        // so pipes and tests never touch the TTY.
+        let keys = display.rich().then(|| CancelKeys::watch(cancel.clone()));
+        let outcome = chat_turn(
+            &mut transport,
+            &settings,
+            &mut history,
+            prompt,
+            out,
+            &display,
+            &cancel,
+            &mut last_thought,
+        );
+        drop(keys);
+        outcome?;
+        if display.rich() {
+            display.blank(out)?;
         }
+        out.flush()?;
+    }
+    transport.finish_turn();
+    if display.rich() {
+        write!(out, "{}", display.ink.reset())?;
+    }
+    out.flush()
+}
+
+/// Sends one user message and streams the reply. On success the exchange is
+/// kept in `history`; on failure the user message is popped; on cancel the
+/// partial answer is kept, or the unanswered message popped. A completed
+/// turn replaces `last_thought` (for `/think`).
+#[allow(clippy::too_many_arguments)]
+fn chat_turn(
+    transport: &mut Transport,
+    settings: &Settings,
+    history: &mut Vec<Value>,
+    prompt: String,
+    out: &mut impl Write,
+    display: &Display,
+    cancel: &CancelToken,
+    last_thought: &mut Option<LastThought>,
+) -> io::Result<()> {
+    history.push(json!({"role":"user","content":prompt}));
+    // The spinner writes straight to the terminal: put what is buffered first.
+    out.flush()?;
+    let start_at = Instant::now();
+    let model_badge = transport.active_model_label(settings.model.as_deref());
+    let mut spinner = TurnSpinner::start_with(display.animate, start_at, display.ink);
+    let mut turn = TurnOutput::new(&model_badge, settings.show_thinking, *display);
+    let result = transport.turn(history, settings, cancel, &mut |event| {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        match turn.event(event, &mut spinner, out, start_at) {
+            Ok(()) => true,
+            Err(e) => {
+                turn.error = Some(e);
+                false
+            }
+        }
+    });
+    spinner.stop_and_clear(out)?;
+    if let Some(error) = turn.error.take() {
+        return Err(error);
+    }
+    if cancel.is_cancelled() {
+        // Collapse (or close) any thinking instead of dumping it in full.
+        turn.close_reasoning(&mut spinner, out, start_at)?;
+        turn.finish(out, start_at)?;
+        if !turn.reasoning.is_empty() {
+            *last_thought = Some(LastThought {
+                text: turn.reasoning.clone(),
+                secs: turn.reasoning_secs(start_at),
+                tokens: turn.reasoning_tokens(),
+            });
+        }
+        if turn.content.is_empty() {
+            history.pop();
+        } else {
+            history.push(json!({"role":"assistant","content":turn.content}));
+        }
+        status_notice(out, display, "Cancelled.")?;
+    } else {
         // The final usage count is authoritative over any live count.
         if let Some(exact) = result.as_ref().ok().and_then(|stats| stats.reasoning_tokens) {
             turn.exact_reasoning_tokens = Some(exact);
@@ -2032,7 +2129,7 @@ fn repl(
         turn.finish(out, start_at)?;
         match result {
             Ok(stats) => {
-                last_thought = (!turn.reasoning.is_empty()).then(|| LastThought {
+                *last_thought = (!turn.reasoning.is_empty()).then(|| LastThought {
                     text: turn.reasoning.clone(),
                     secs: turn.reasoning_secs(start_at),
                     tokens: turn.reasoning_tokens(),
@@ -2043,25 +2140,136 @@ fn repl(
                 }
                 history.push(assistant);
                 if settings.stats {
-                    render_turn_stats(out, &turn, &stats, start_at.elapsed(), &display)?;
+                    render_turn_stats(out, &turn, &stats, start_at.elapsed(), display)?;
                 }
             }
             Err(e) => {
                 history.pop();
-                error_notice(out, &display, &format!("Turn failed: {}", display_text(&e)))?;
+                error_notice(out, display, &format!("Turn failed: {}", display_text(&e)))?;
             }
         }
-        if display.rich() {
-            display.blank(out)?;
-        }
-        out.flush()?;
     }
-    transport.finish_turn();
     if display.rich() {
-        write!(out, "{}", display.ink.reset())?;
-        out.flush()?;
+        display.blank(out)?;
     }
-    Ok(())
+    out.flush()
+}
+
+/// Cancels one in-flight turn: stops the stream at its next event and, over
+/// HTTP, shuts the socket so a read blocked on prefill returns at once.
+#[derive(Clone, Default)]
+struct CancelToken(Arc<CancelState>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    socket: Mutex<Option<TcpStream>>,
+}
+
+impl CancelToken {
+    fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::SeqCst);
+        if let Some(socket) = self.0.socket.lock().unwrap().take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Ties the turn's HTTP socket to this token.
+    fn attach(&self, socket: &TcpStream) {
+        let Ok(handle) = socket.try_clone() else { return };
+        *self.0.socket.lock().unwrap() = Some(handle);
+        // A cancel that raced the connect still drops the stream.
+        if self.is_cancelled() {
+            self.cancel();
+        }
+    }
+}
+
+/// Watches the keyboard during a turn and cancels it on Esc or Ctrl+C. The
+/// terminal is put in non-canonical, no-echo, no-signal input mode (output
+/// processing stays on, so streamed `\n` still returns the carriage) and
+/// restored when this is dropped.
+struct CancelKeys {
+    done: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    #[cfg(unix)]
+    saved: Option<rustix::termios::Termios>,
+}
+
+impl CancelKeys {
+    fn watch(cancel: CancelToken) -> Self {
+        #[cfg(unix)]
+        let saved = Self::keys_mode().ok();
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::clone(&done);
+        let worker = thread::Builder::new()
+            .name("bare-chat-keys".into())
+            .spawn(move || {
+                while !worker_done.load(Ordering::SeqCst) {
+                    // Crossterm's tty reader skips buffered events at a zero timeout.
+                    match term_event::poll(Duration::from_millis(30)) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(_) => return,
+                    }
+                    let Ok(event) = term_event::read() else { return };
+                    if is_cancel_key(&event) {
+                        cancel.cancel();
+                        return;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            done,
+            worker,
+            #[cfg(unix)]
+            saved,
+        }
+    }
+
+    #[cfg(unix)]
+    fn keys_mode() -> io::Result<rustix::termios::Termios> {
+        use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions, SpecialCodeIndex};
+        let saved = tcgetattr(io::stdin())?;
+        let mut mode = saved.clone();
+        mode.local_modes
+            .remove(LocalModes::ICANON | LocalModes::ECHO | LocalModes::ISIG | LocalModes::IEXTEN);
+        // Return to the poll loop after a partial escape sequence.
+        mode.special_codes[SpecialCodeIndex::VMIN] = 0;
+        mode.special_codes[SpecialCodeIndex::VTIME] = 0;
+        tcsetattr(io::stdin(), OptionalActions::Now, &mode)?;
+        Ok(saved)
+    }
+}
+
+impl Drop for CancelKeys {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        #[cfg(unix)]
+        if let Some(saved) = self.saved.take() {
+            use rustix::termios::{tcsetattr, OptionalActions};
+            let _ = tcsetattr(io::stdin(), OptionalActions::Now, &saved);
+        }
+    }
+}
+
+fn is_cancel_key(event: &Event) -> bool {
+    match event {
+        Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+            KeyCode::Esc => true,
+            KeyCode::Char('c') => key.modifiers.contains(KeyModifiers::CONTROL),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn render_turn_stats(
@@ -2147,6 +2355,8 @@ struct TurnOutput {
     display: Display,
     content: String,
     reasoning: String,
+    /// `reasoning.chars().count()`, kept as chunks arrive.
+    reasoning_chars: usize,
     reasoning_chunks: usize,
     /// Exact thinking-block tokens from the backend (live or final usage).
     exact_reasoning_tokens: Option<usize>,
@@ -2174,6 +2384,7 @@ impl TurnOutput {
             display,
             content: String::new(),
             reasoning: String::new(),
+            reasoning_chars: 0,
             reasoning_chunks: 0,
             exact_reasoning_tokens: None,
             reasoning_started: None,
@@ -2207,7 +2418,7 @@ impl TurnOutput {
     }
 
     fn approx_reasoning_tokens(&self) -> usize {
-        let by_chars = self.reasoning.chars().count().div_ceil(4);
+        let by_chars = self.reasoning_chars.div_ceil(4);
         self.reasoning_chunks.max(by_chars)
     }
 
@@ -2277,6 +2488,7 @@ impl TurnOutput {
                 self.reasoning_ended_ms = Some(now_ms);
                 let started = *self.reasoning_started.get_or_insert_with(Instant::now);
                 self.reasoning_chunks += 1;
+                self.reasoning_chars += chunk.chars().count();
                 self.reasoning.push_str(&chunk);
                 if self.show_thinking {
                     spinner.stop_and_clear(out)?;
@@ -2419,6 +2631,8 @@ impl Endpoint {
         for addr in addresses {
             match TcpStream::connect_timeout(&addr, read_timeout.min(Duration::from_secs(3))) {
                 Ok(socket) => {
+                    // Small request and SSE writes: no Nagle delay.
+                    let _ = socket.set_nodelay(true);
                     socket.set_read_timeout(Some(read_timeout))?;
                     socket.set_write_timeout(Some(write_timeout))?;
                     return Ok(socket);
@@ -2463,10 +2677,25 @@ impl HttpConnection {
     }
 
     fn request(&self, method: &str, path: &str, json: Option<&Value>) -> Result<Body, String> {
+        self.request_with(method, path, json, None)
+    }
+
+    /// `request`, with the socket tied to `cancel` from the moment it
+    /// connects, so a cancel also unblocks the wait for response headers.
+    fn request_with(
+        &self,
+        method: &str,
+        path: &str,
+        json: Option<&Value>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Body, String> {
         let mut socket = self
             .endpoint
             .socket(self.read_timeout, self.write_timeout)
             .map_err(|e| e.to_string())?;
+        if let Some(cancel) = cancel {
+            cancel.attach(&socket);
+        }
         let body = json.map(Value::to_string);
         let write = (|| -> io::Result<()> {
             write!(
@@ -2610,12 +2839,41 @@ fn probe_models_at(
     Ok(models)
 }
 
+/// Probes every URL at once, so the slowest probe bounds the wait instead
+/// of their sum. Results keep the order of `urls`; failures are `None`.
+fn probe_models_parallel(
+    urls: &[String],
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Vec<Option<Vec<ServedModel>>> {
+    thread::scope(|scope| {
+        let probes: Vec<_> = urls
+            .iter()
+            .map(|url| scope.spawn(move || probe_models_at(url, api_key, timeout).ok()))
+            .collect();
+        probes
+            .into_iter()
+            .map(|probe| probe.join().ok().flatten())
+            .collect()
+    })
+}
+
 fn discover_served_models(http: &HttpClient) -> Vec<ServedModel> {
-    let probe_timeout = Duration::from_millis(200);
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(100);
     let api_key = http.connection.api_key.as_deref();
     let current_url = http.connection.endpoint.url();
-    let mut out = match probe_models_at(&current_url, api_key, probe_timeout) {
-        Ok(models) if !models.is_empty() => models,
+    let mut urls = vec![current_url.clone()];
+    if is_loopback_host(&http.connection.endpoint.host) {
+        let current_port = http.connection.endpoint.port;
+        urls.extend(
+            (8080..=8089)
+                .filter(|&port| port != current_port)
+                .map(|port| format!("http://127.0.0.1:{port}")),
+        );
+    }
+    let mut probes = probe_models_parallel(&urls, api_key, PROBE_TIMEOUT).into_iter();
+    let mut out = match probes.next().flatten() {
+        Some(models) if !models.is_empty() => models,
         _ => http
             .available_models
             .iter()
@@ -2628,18 +2886,7 @@ fn discover_served_models(http: &HttpClient) -> Vec<ServedModel> {
             })
             .collect(),
     };
-    if is_loopback_host(&http.connection.endpoint.host) {
-        let current_port = http.connection.endpoint.port;
-        for port in 8080..=8089 {
-            if port == current_port {
-                continue;
-            }
-            let url = format!("http://127.0.0.1:{port}");
-            if let Ok(models) = probe_models_at(&url, api_key, probe_timeout) {
-                out.extend(models);
-            }
-        }
-    }
+    out.extend(probes.flatten().flatten());
     out
 }
 
@@ -2905,6 +3152,7 @@ impl HttpClient {
         &self,
         history: &[Value],
         settings: &Settings,
+        cancel: &CancelToken,
         event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
         // Avoid widening 0.99f32 past the server's 0.99 upper bound.
@@ -2923,10 +3171,14 @@ impl HttpClient {
             "temperature":settings.temperature, "top_p":settings.top_p,
             "reasoning_effort":effort, "max_tokens":settings.max_tokens,
         });
-        let body = self
-            .connection
-            .request("POST", "/v1/chat/completions", Some(&request))?;
-        parse_sse(&mut BufReader::new(body), event)
+        let mut body = self.connection.request_with(
+            "POST",
+            "/v1/chat/completions",
+            Some(&request),
+            Some(cancel),
+        )?;
+        // `Body` buffers its socket itself: no second `BufReader` on top.
+        parse_sse(&mut body, event)
     }
 }
 
@@ -2976,21 +3228,20 @@ impl Body {
     }
 }
 
-impl Read for Body {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        if bytes.is_empty() {
-            return Ok(0);
-        }
-        let remaining = match &mut self.framing {
-            Framing::Close => return self.reader.read(bytes),
-            Framing::Length(remaining) => remaining,
+impl Body {
+    /// Bytes left in the current frame (reading the next chunk header when
+    /// one is due); `None` when the body runs until the server closes.
+    fn frame_left(&mut self) -> io::Result<Option<u64>> {
+        match &mut self.framing {
+            Framing::Close => Ok(None),
+            Framing::Length(remaining) => Ok(Some(*remaining)),
             Framing::Chunked {
                 remaining,
                 need_crlf,
                 done,
             } => {
                 if *done {
-                    return Ok(0);
+                    return Ok(Some(0));
                 }
                 if *remaining == 0 {
                     if *need_crlf {
@@ -3011,27 +3262,56 @@ impl Read for Body {
                     })?;
                     if *remaining == 0 {
                         *done = true;
-                        return Ok(0);
+                        return Ok(Some(0));
                     }
                     *need_crlf = true;
                 }
-                remaining
+                Ok(Some(*remaining))
             }
-        };
-        if *remaining == 0 {
-            return Ok(0);
         }
-        let limit = bytes
-            .len()
-            .min(usize::try_from(*remaining).unwrap_or(usize::MAX));
-        let n = self.reader.read(&mut bytes[..limit])?;
-        if n == 0 {
+    }
+}
+
+/// The body is read through the socket's own buffer, framed: `fill_buf`
+/// never hands out bytes past the current chunk or `Content-Length`.
+impl BufRead for Body {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        let left = self.frame_left()?;
+        if left == Some(0) {
+            return Ok(&[]);
+        }
+        let bytes = self.reader.fill_buf()?;
+        let Some(left) = left else { return Ok(bytes) };
+        if bytes.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "truncated HTTP response body",
             ));
         }
-        *remaining -= n as u64;
+        let n = bytes.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        Ok(&bytes[..n])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        match &mut self.framing {
+            Framing::Close => {}
+            Framing::Length(remaining) | Framing::Chunked { remaining, .. } => {
+                *remaining -= amount as u64;
+            }
+        }
+        self.reader.consume(amount);
+    }
+}
+
+impl Read for Body {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let available = self.fill_buf()?;
+        let n = available.len().min(bytes.len());
+        bytes[..n].copy_from_slice(&available[..n]);
+        self.consume(n);
         Ok(n)
     }
 }
@@ -3659,6 +3939,7 @@ mod tests {
             .turn(
                 &[json!({"role":"user","content":"hi"})],
                 &Settings::default(),
+                &CancelToken::default(),
                 &mut |e| {
                     events.push(e);
                     true
@@ -4096,4 +4377,269 @@ mod tests {
         s1.join().unwrap();
         s2.join().unwrap();
     }
+
+    #[test]
+    fn scroll_start_matches_the_naive_scan_in_one_pass() {
+        fn naive(line: &[char], cursor: usize, room: usize) -> usize {
+            let mut start = 0;
+            while line[start..cursor].iter().map(|&c| char_width(c)).sum::<usize>() >= room {
+                start += 1;
+            }
+            start
+        }
+        let lines: Vec<Vec<char>> = ["", "hello world", "日本語のテキストとascii混在", "a\u{301}b\u{301}c", "x".repeat(300).as_str()]
+            .iter()
+            .map(|l| l.chars().collect())
+            .collect();
+        for line in &lines {
+            for room in [4, 5, 7, 16, 80] {
+                for cursor in 0..=line.len() {
+                    assert_eq!(scroll_start(line, cursor, room), naive(line, cursor, room));
+                }
+            }
+        }
+        // A long pasted line stays a single linear pass per draw.
+        let long = vec!['y'; 200_000];
+        let started = Instant::now();
+        assert_eq!(scroll_start(&long, long.len(), 70), long.len() - 69);
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn reasoning_char_count_is_kept_incrementally() {
+        let mut out = Vec::new();
+        let start = Instant::now();
+        let mut spinner = TurnSpinner::start(false, start);
+        let mut turn = TurnOutput::new("m", false, Display::default());
+        for chunk in ["Thïnk", "", " 日本", "ing…"] {
+            turn.event(StreamEvent::Reasoning(chunk.into()), &mut spinner, &mut out, start).unwrap();
+        }
+        assert_eq!(turn.reasoning_chars, turn.reasoning.chars().count());
+        assert_eq!(turn.reasoning_chars, 12);
+        // max(3 chunks, ceil(12 / 4))
+        assert_eq!(turn.approx_reasoning_tokens(), 3);
+        turn.event(StreamEvent::Reasoning("x".into()), &mut spinner, &mut out, start).unwrap();
+        assert_eq!(turn.approx_reasoning_tokens(), 4);
+    }
+
+    /// Serves one `/v1/models` reply after `delay`; returns its URL.
+    fn slow_models_server(id: &'static str, delay: Duration) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                line.clear();
+            }
+            thread::sleep(delay);
+            let body = json!({"data":[{"id":id},{"id":format!("{id}-lora")}]}).to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        url
+    }
+
+    #[test]
+    fn parallel_model_discovery_keeps_port_order_within_one_timeout() {
+        let delay = Duration::from_millis(70);
+        let closed = {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let urls = vec![
+            slow_models_server("a", delay),
+            closed,
+            slow_models_server("b", Duration::ZERO),
+            slow_models_server("c", delay),
+            slow_models_server("d", delay),
+        ];
+        let started = Instant::now();
+        let probes = probe_models_parallel(&urls, None, Duration::from_millis(500));
+        let elapsed = started.elapsed();
+        let ids: Vec<Option<Vec<String>>> = probes
+            .iter()
+            .map(|p| p.as_ref().map(|m| m.iter().map(|m| m.id.clone()).collect()))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                Some(vec!["a".into(), "a-lora".into()]),
+                None,
+                Some(vec!["b".into(), "b-lora".into()]),
+                Some(vec!["c".into(), "c-lora".into()]),
+                Some(vec!["d".into(), "d-lora".into()]),
+            ]
+        );
+        assert!(probes[0].as_ref().unwrap()[0].is_base && !probes[0].as_ref().unwrap()[1].is_base);
+        assert_eq!(probes[2].as_ref().unwrap()[0].url, urls[2]);
+        // Sequential probing would take at least 3 × 70ms.
+        assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
+    }
+
+    #[test]
+    fn cancel_unblocks_an_http_turn_waiting_on_prefill() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (accepted_tx, accepted) = mpsc::channel();
+        // Detached: it only has to outlive the cancel.
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            accepted_tx.send(()).unwrap();
+            // Never answer: the client sits in "prefill" until cancelled.
+            thread::sleep(Duration::from_secs(3));
+            drop(stream);
+        });
+        let client = HttpClient {
+            connection: HttpConnection::new(&url, None, Duration::from_secs(30), Duration::from_secs(30))
+                .unwrap(),
+            base_model: "m".into(),
+            model: "m".into(),
+            available_models: Vec::new(),
+            discovered_models: Vec::new(),
+        };
+        let cancel = CancelToken::default();
+        let canceller = {
+            let cancel = cancel.clone();
+            thread::spawn(move || {
+                accepted.recv().unwrap();
+                thread::sleep(Duration::from_millis(50));
+                cancel.cancel();
+            })
+        };
+        let started = Instant::now();
+        let result = client.turn(
+            &[json!({"role":"user","content":"hi"})],
+            &Settings::default(),
+            &cancel,
+            &mut |_| true,
+        );
+        assert!(result.is_err());
+        assert!(cancel.is_cancelled());
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        canceller.join().unwrap();
+    }
+
+    /// Streams `partial`, then cancels (when `cancel_after_content`, else
+    /// before any content), then tries to stream more.
+    struct Cancelling {
+        cancel: CancelToken,
+        cancel_after_content: bool,
+        refused: Arc<AtomicBool>,
+    }
+
+    impl InferenceBackend for Cancelling {
+        fn model_id(&self) -> &str {
+            "fixture-model"
+        }
+
+        fn generate_stream(
+            &mut self,
+            _params: &GenerateParams,
+            event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            event(StreamEvent::Reasoning("hmm".into()));
+            if self.cancel_after_content {
+                event(StreamEvent::Content("partial".into()));
+            }
+            self.cancel.cancel();
+            if !event(StreamEvent::Content(" more".into())) {
+                self.refused.store(true, Ordering::SeqCst);
+                return Ok(GenerateStats::default());
+            }
+            event(StreamEvent::Content(" never".into()));
+            Ok(GenerateStats::default())
+        }
+    }
+
+    #[test]
+    fn cancelled_turn_keeps_partial_content_or_pops_the_unanswered_message() {
+        for cancel_after_content in [true, false] {
+            let cancel = CancelToken::default();
+            let refused = Arc::new(AtomicBool::new(false));
+            let mut transport = Transport::Direct {
+                backend: Box::new(Cancelling {
+                    cancel: cancel.clone(),
+                    cancel_after_content,
+                    refused: Arc::clone(&refused),
+                }),
+                max_seq_len: 4096,
+            };
+            let settings = Settings::default();
+            let mut history = vec![json!({"role":"system","content":"s"})];
+            let mut last_thought = None;
+            let mut out = Vec::new();
+            chat_turn(
+                &mut transport,
+                &settings,
+                &mut history,
+                "hello".into(),
+                &mut out,
+                &Display::default(),
+                &cancel,
+                &mut last_thought,
+            )
+            .unwrap();
+            let out = String::from_utf8(out).unwrap();
+            assert!(refused.load(Ordering::SeqCst), "the stream must be told to stop");
+            assert!(out.contains("Cancelled."), "{out}");
+            assert!(!out.contains("more") && !out.contains("never"), "{out}");
+            assert!(!out.contains("Turn failed") && !out.contains("tok/s"), "{out}");
+            // The partial thought collapses and stays expandable via /think.
+            assert_eq!(out.matches("(/think to expand)").count(), 1, "{out}");
+            assert_eq!(last_thought.as_ref().map(|t| t.text.as_str()), Some("hmm"));
+            if cancel_after_content {
+                assert!(out.contains("partial"));
+                assert_eq!(
+                    history[1..],
+                    [
+                        json!({"role":"user","content":"hello"}),
+                        json!({"role":"assistant","content":"partial"}),
+                    ]
+                );
+            } else {
+                assert_eq!(history, [json!({"role":"system","content":"s"})]);
+            }
+        }
+    }
+
+    #[test]
+    fn only_esc_and_ctrl_c_cancel_a_turn() {
+        use crossterm::event::{KeyEvent, KeyEventState};
+        let key = |code, modifiers, kind| {
+            Event::Key(KeyEvent { code, modifiers, kind, state: KeyEventState::NONE })
+        };
+        assert!(is_cancel_key(&key(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Press)));
+        assert!(is_cancel_key(&key(KeyCode::Char('c'), KeyModifiers::CONTROL, KeyEventKind::Press)));
+        assert!(!is_cancel_key(&key(KeyCode::Char('c'), KeyModifiers::NONE, KeyEventKind::Press)));
+        assert!(!is_cancel_key(&key(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Release)));
+        assert!(!is_cancel_key(&Event::Resize(80, 24)));
+    }
+
+    #[test]
+    fn body_is_a_framed_bufread_over_chunked_streams() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                line.clear();
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nab\nc\r\n3\r\nd\ne\r\n0\r\n\r\ntrailing junk")
+                .unwrap();
+        });
+        let conn = HttpConnection::new(&url, None, Duration::from_secs(5), Duration::from_secs(5)).unwrap();
+        let mut body = conn.request("GET", "/", None).unwrap();
+        let lines: Vec<String> = (&mut body).lines().map(Result::unwrap).collect();
+        assert_eq!(lines, ["ab", "cd", "e"]);
+        server.join().unwrap();
+    }
 }
+
