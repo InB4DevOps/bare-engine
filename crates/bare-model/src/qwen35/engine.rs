@@ -724,18 +724,19 @@ impl<'a> Chunk<'a> {
         let a = z + self.bf16_bytes(LINEAR_VALUES);
         let b = a + self.bf16_bytes(LINEAR_VALUE_HEADS);
         let gated = b + self.bf16_bytes(LINEAR_VALUE_HEADS);
-        self.project(Some(self.normed), &w.qkv, HIDDEN, CONV_CHANNELS, qkv)?;
-        self.project(None, &w.z, HIDDEN, LINEAR_VALUES, z)?;
-        unsafe {
-            e.kernels.delta_ab(
-                &e.stream,
-                self.rows,
-                self.normed,
-                e.ptr(w.a),
-                e.ptr(w.b),
-                a,
-                b,
-            )?;
+        let gates = [e.ptr(w.a), e.ptr(w.b)];
+        let joined = unsafe {
+            e.kernels.try_linear_inputs(
+                &e.stream, self.normed, [w.qkv.device(e), w.z.device(e)], gates,
+                self.rows, self.scratch, qkv,
+            )?
+        };
+        if !joined {
+            self.project(Some(self.normed), &w.qkv, HIDDEN, CONV_CHANNELS, qkv)?;
+            self.project(None, &w.z, HIDDEN, LINEAR_VALUES, z)?;
+            unsafe {
+                e.kernels.delta_ab(&e.stream, self.rows, self.normed, gates[0], gates[1], a, b)?;
+            }
         }
         let state = DeltaState {
             matrix: e.matrices.as_device_ptr()

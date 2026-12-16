@@ -352,7 +352,7 @@ impl Qwen35Kernels {
         temp: u64,
     ) -> Result<(), CudaError> {
         let update = temp + 32 * 128 * 2;
-        launch(self.solo.lora_down, (2, 16), 32, stream, args![x, a, temp])?;
+        launch(self.solo.lora_down, (2, 16), 256, stream, args![x, a, temp])?;
         dense.linear_bf16_batched(stream, temp, b, 32, 128, 5120, update)?;
         launch(
             self.solo.add,

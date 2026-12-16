@@ -1371,6 +1371,43 @@ the individual and combined comparisons, all 360 timed generations and
 SoloSpec tree counts, proposals, acceptances, lookup hits and adapter calls
 also matched the baseline on every run.
 
+### GB10 decode: linear attention and SoloSpec adapter
+
+For one-row decode and 32-row SoloSpec passes, a single grid computes
+the four linear-attention inputs. The first blocks compute the A/B gates
+from BF16 activations in the original reduction order. Other blocks
+stream QKV and Z weights against a shared FP8 quantization. Each matrix
+keeps its own row stride. Other batch sizes use separate projections.
+
+For the 5,120 → 17,408 FP8 gate and up projections at 31 or 32 rows,
+each block now uses one warp instead of four. In a 2K prose SoloSpec
+trace, the median time per projection fell from 396 to 380 µs.
+
+The SoloSpec draft also stages the rank-128 adapter's down projection in
+shared memory. Eight warps fetch the next 512 inputs per row while one
+warp processes the current tile in order. This helps most when the draft
+adapter runs often: the 16K coding fixture uses it for all 27 trees,
+whereas the first 2K prose fixture uses it for just one of 127 trees.
+
+Median decode tokens/s against `8097d78` on an exclusive GB10, with
+three alternating release pairs (AB/BA/AB) per mode. The builds used the
+same pinned weights, 64 GiB guard, prompts and checkpoint protocol above.
+Gains compare unrounded medians.
+
+| Prompt | Plain, before → after | Gain | SoloSpec, before → after | Gain |
+|---|---:|---:|---:|---:|
+| 2K prose | 11.5956 → 11.6313 | +0.31% | 20.7845 → 21.0244 | +1.15% |
+| 2K held out, 65,536 | 11.5962 → 11.6315 | +0.30% | 18.8642 → 19.0867 | +1.18% |
+| 2K held out, 98,304 | 11.5951 → 11.6315 | +0.31% | 20.0143 → 20.2382 | +1.12% |
+| 2K held out, pooled | 11.5958 → 11.6315 | +0.31% | 19.4198 → 19.6455 | +1.16% |
+| 16K prose | 11.2332 → 11.2671 | +0.30% | 18.0938 → 18.2983 | +1.13% |
+| 16K coding | 11.2333 → 11.2662 | +0.29% | 46.9127 → 47.6381 | +1.55% |
+
+The optimized build was faster in all 30 pairs. Across 60 timed runs
+and 60 warmups, all 256 token IDs and stop reasons matched the frozen
+target. Restored logits matched the checkpoint, and SoloSpec tree counts,
+proposals, acceptances, lookup hits and adapter calls matched the baseline.
+
 ### GB10 target-only weight layout
 
 The Qwen loader repacks FP8 and NVFP4 matrix bytes once at load time.

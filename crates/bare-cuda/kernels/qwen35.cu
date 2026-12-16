@@ -1712,10 +1712,9 @@ extern "C" __global__ void qwen35_delta_ab_decode(const uint4 *x, const uint4 *w
 // the same operands for several independent row/channel pairs in registers.
 template<int Tokens, int Channels>
 __device__ void delta_ab_tile(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
-                              const __nv_bfloat16 *wb, __nv_bfloat16 *a, __nv_bfloat16 *b) {
+                              const __nv_bfloat16 *wb, __nv_bfloat16 *a, __nv_bfloat16 *b,
+                              uint32_t row, int channel) {
     const int lane = threadIdx.x % 32;
-    const uint32_t row = blockIdx.x * Tokens;
-    const int channel = (blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32) * Channels;
     x += row_offset(row, 5120);
     const auto *w = (channel < 48 ? wa : wb) + row_offset(channel % 48, 5120);
     static_assert(Channels % 2 == 0);
@@ -1749,12 +1748,44 @@ __device__ void delta_ab_tile(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
 extern "C" __global__ void qwen35_delta_ab_prefill(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
                                                    const __nv_bfloat16 *wb, __nv_bfloat16 *a,
                                                    __nv_bfloat16 *b) {
-    delta_ab_tile<16, 4>(x, wa, wb, a, b);
+    delta_ab_tile<16, 4>(x, wa, wb, a, b, blockIdx.x * 16,
+                          (blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32) * 4);
 }
 
 // Keep enough independent warps to cover the GPU for the smaller SoloSpec batch.
 extern "C" __global__ void qwen35_delta_ab_block(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
                                                  const __nv_bfloat16 *wb, __nv_bfloat16 *a,
                                                  __nv_bfloat16 *b) {
-    delta_ab_tile<2, 2>(x, wa, wb, a, b);
+    delta_ab_tile<2, 2>(x, wa, wb, a, b, blockIdx.x * 2, blockIdx.y * 2);
+}
+
+// One warp per block. Start the ordered BF16 gate dots first so that
+// their arithmetic overlaps the larger, bandwidth-bound FP8 projections.
+extern "C" __global__ void qwen35_linear_inputs(
+    const __nv_bfloat16 *x, const uint32_t *aq, const float *as,
+    const uint4 *qkv, const __nv_bfloat16 *qs, const uint4 *z, const __nv_bfloat16 *zs,
+    const __nv_bfloat16 *wa, const __nv_bfloat16 *wb, uint32_t rows, __nv_bfloat16 *out) {
+    const uint32_t block = blockIdx.x;
+    const uint32_t gate_blocks = rows == 1 ? 48 : 48 * 16;
+    if (block < gate_blocks) {
+        auto *a = out + rows * 16384;
+        auto *b = a + rows * 48;
+        if (rows == 1)
+            delta_ab_tile<1, 2>(x, wa, wb, a, b, 0, block * 2);
+        else
+            delta_ab_tile<2, 2>(x, wa, wb, a, b, block % 16 * 2, block / 16 * 2);
+        return;
+    }
+    // Keep distinct [rows, width] matrices for convolution and gating.
+    const bool first = block < gate_blocks + 10240 / 8;
+    const uint32_t start = first ? 0 : 10240;
+    const uint32_t width = first ? 10240 : 6144;
+    const auto *w = first ? qkv : z;
+    const auto *scale = first ? qs : zs;
+    const uint32_t base = gate_blocks + start / 8;
+    out += rows * start;
+    if (rows == 1)
+        fp8_decode<1, 4>(aq, w, as, scale, 1, 5120, width, out, 0, base);
+    else
+        fp8_decode<2, 4>(aq, w, as, scale, 32, 5120, width, out, 0, base);
 }

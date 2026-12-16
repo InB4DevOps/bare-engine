@@ -157,6 +157,7 @@ pub struct Qwen35Kernels {
     fp8_decode: CUfunction,
     fp8_block: CUfunction,
     fp8_qkv: CUfunction,
+    linear_inputs: CUfunction,
     nvfp4_mlp: CUfunction,
     nvfp4_gate_up: CUfunction,
     nvfp4_gate_up_prefill: CUfunction,
@@ -402,6 +403,96 @@ fn one_row_prefix_matches_causal() {
 
 #[test]
 #[ignore = "GB10"]
+fn linear_inputs_match_separate() {
+    use crate::{CudaContext, CudaDevice, DeviceBuffer};
+
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    let mut x = DeviceBuffer::alloc_managed(32 * 5120 * 2 + 2).unwrap();
+    let mut w = DeviceBuffer::alloc_managed(16384 * 5120).unwrap();
+    let mut scales = DeviceBuffer::alloc_managed(16384 * 2).unwrap();
+    let mut gates = DeviceBuffer::alloc_managed(96 * 5120 * 2).unwrap();
+    unsafe {
+        let mut rng = 3u32;
+        let mut next = || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 16) as u16
+        };
+        for buf in [&mut x, &mut gates] {
+            for a in buf.as_host_slice_mut::<u16>() {
+                *a = 0x3c00 | (next() & 0x83ff);
+            }
+        }
+        // Channel zero must cancel 1 and -1 before adding 2^-26, first
+        // within lane 0 and then across lanes 0/16 (as in kbench).
+        let bf16 = |v: f32| (v.to_bits() >> 16) as u16;
+        gates.as_host_slice_mut::<u16>()[..5120].fill(bf16(1.));
+        for (row, negative, tiny) in [(30, 32, 64), (31, 16, 1)] {
+            let values = &mut x.as_host_slice_mut::<u16>()[row * 5120..][..5120];
+            values.fill(0);
+            values[0] = bf16(1.);
+            values[negative] = bf16(-1.);
+            values[tiny] = bf16(2.0f32.powi(-26));
+        }
+        for a in w.as_host_slice_mut::<u8>() {
+            *a = next() as u8 & 0xbf;
+        }
+        for a in scales.as_host_slice_mut::<u16>() {
+            *a = 0x3b00 + next() % 317;
+        }
+    }
+    let weights = [0, 10240].map(|start| ProjectionWeights::Fp8 {
+        weight: w.as_device_ptr() + start * 5120,
+        channel_scale: scales.as_device_ptr() + start * 2,
+    });
+    let wa = gates.as_device_ptr();
+    let wb = wa + 48 * 5120 * 2;
+    let mut scratch = DeviceBuffer::alloc_managed(weights[0].scratch_bytes(32, 5120)).unwrap();
+    let tmp = scratch.as_device_ptr();
+    let input = x.as_device_ptr();
+    for rows in [1u32, 32] {
+        let bytes = rows as usize * (16384 + 96) * 2;
+        let separate = DeviceBuffer::alloc_managed(bytes).unwrap();
+        let mut joined = DeviceBuffer::alloc_managed(bytes + 32).unwrap();
+        let out = joined.as_device_ptr() + 16;
+        unsafe {
+            joined.as_host_slice_mut::<u8>().fill(0xa5);
+            let try_join = |x, m| kernels.try_linear_inputs(&stream, x, weights, [wa, wb], m, tmp, out).unwrap();
+            if rows == 32 {
+                assert!(!try_join(input, 31));
+            }
+            assert!(!try_join(input + 2, rows));
+            let mut dst = separate.as_device_ptr();
+            for (weight, n) in weights.into_iter().zip([10240, 6144]) {
+                kernels.project_target(&stream, Some(input), weight, rows, 5120, n, tmp,
+                                       ProjectionOutput::Bf16(dst)).unwrap();
+                dst += u64::from(rows * n) * 2;
+            }
+            kernels.delta_ab(&stream, rows, input, wa, wb, dst, dst + u64::from(rows) * 96).unwrap();
+            // The grouped path must produce its own quantized activations.
+            stream.synchronize().unwrap();
+            scratch.as_host_slice_mut::<u8>().fill(0xa5);
+            assert!(try_join(input, rows));
+        }
+        stream.synchronize().unwrap();
+        let result = unsafe { joined.as_host_slice::<u8>() };
+        assert_eq!(&result[..16], &[0xa5; 16]);
+        assert_eq!(&result[bytes + 16..], &[0xa5; 16]);
+        let expected = unsafe { separate.as_host_slice::<u8>() };
+        let mismatch = result[16..16 + bytes].iter().zip(expected).position(|(a, b)| a != b);
+        assert_eq!(mismatch, None, "first mismatched output byte, rows={rows}");
+        if rows == 32 {
+            for row in [30, 31] {
+                let i = 16 + (32 * 16384 + row * 48) * 2;
+                assert_eq!(&result[i..i + 2], &0x3280u16.to_ne_bytes()); // BF16 2^-26
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "GB10"]
 fn fp8_qkv_matches_separate() {
     use crate::{CudaContext, CudaDevice, DeviceBuffer};
 
@@ -549,6 +640,7 @@ impl Qwen35Kernels {
             fp8_decode: get("qwen35_project_fp8_decode")?,
             fp8_block: get("qwen35_project_fp8_block")?,
             fp8_qkv: get("qwen35_project_fp8_qkv")?,
+            linear_inputs: get("qwen35_linear_inputs")?,
             nvfp4_gate_up: get("qwen35_nvfp4_gate_up")?,
             nvfp4_gate_up_prefill,
             nvfp4_gate_up_quantized,
@@ -942,6 +1034,39 @@ impl Qwen35Kernels {
         }
     }
 
+    /// Project the four linear-attention inputs in one grid after FP8 quantization.
+    /// Returns false without launching for unsupported shapes or layouts.
+    ///
+    /// # Safety
+    /// As for `project_target` for 5120-wide inputs and `delta_ab` for the
+    /// two BF16 gate weights. `out` holds consecutive BF16 matrices of
+    /// widths 10240 (QKV), 6144 (Z), 48 (A) and 48 (B), each with `rows` rows.
+    pub unsafe fn try_linear_inputs(
+        &self, stream: &CudaStream, x: u64, weights: [ProjectionWeights; 2],
+        [wa, wb]: [u64; 2], rows: u32, scratch: u64, out: u64,
+    ) -> Result<bool, CudaError> {
+        let [
+            ProjectionWeights::Fp8 { weight: qkv, channel_scale: qs },
+            ProjectionWeights::Fp8 { weight: z, channel_scale: zs },
+        ] = weights else {
+            return Ok(false);
+        };
+        if !matches!(rows, 1 | 32) || !(x | scratch).is_multiple_of(4)
+            || !(qkv | z).is_multiple_of(16)
+            || !(out | qs | zs | wa | wb).is_multiple_of(2)
+        {
+            return Ok(false);
+        }
+        let width = 5120u32;
+        let scales = scratch + u64::from(rows * width);
+        launch(self.quant_fp8_vector, (rows, 1), 256, stream, args![x, scratch, scales, width])?;
+        // Two BF16 channels over one or two rows, or eight FP8 channels over all rows.
+        let gates = 48 * rows.div_ceil(2);
+        launch(self.linear_inputs, (gates + 16384 / 8, 1), 32, stream,
+               args![x, scratch, scales, qkv, qs, z, zs, wa, wb, rows, out])?;
+        Ok(true)
+    }
+
     /// Full-attention Q/gate, K and V from one quantized hidden state.
     /// Returns false without launching if separate projections are needed.
     ///
@@ -1128,7 +1253,8 @@ impl Qwen35Kernels {
                     && n >= 5120
                 {
                     // Narrow K/V projections need the parallelism of two row tiles.
-                    (self.fp8_block, (n / 32, 1), 128)
+                    let warps = if (k, n) == (5120, 17408) { 1 } else { 4 };
+                    (self.fp8_block, (n / (warps * 8), 1), 32 * warps)
                 } else {
                     (functions.fp8, grid, 128)
                 };

@@ -143,6 +143,13 @@ fn check_interleaved(bytes: &[u8], source: &[u8]) {
 #[test]
 #[ignore = "requires GB10 for FP8 prefill tail comparison"]
 fn fp8_prefill_partial_tiles_match_row_major() {
+    check_fp8_tiles::<5120, 5120>();
+    check_fp8_tiles::<6144, 5120>();
+    check_fp8_tiles::<5120, 17408>();
+}
+
+#[cfg(test)]
+fn check_fp8_tiles<const K: usize, const N: usize>() {
     use bare_cuda::qwen35_kernels::{ProjectionOutput, ProjectionWeights, Qwen35Kernels};
     use bare_cuda::{
         copy_from_device_sync, copy_to_device_sync, CudaContext, CudaDevice, CudaStream,
@@ -155,8 +162,6 @@ fn fp8_prefill_partial_tiles_match_row_major() {
         b
     }
 
-    const K: usize = 5120;
-    const N: usize = 5120;
     let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
     let stream = CudaStream::new().unwrap();
     let kernels = Qwen35Kernels::load().unwrap();
