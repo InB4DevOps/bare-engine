@@ -98,10 +98,61 @@ extern "C" __global__ void qwen35_quant_nvfp4(
     }
 }
 
+// Gate, up and down have the same number of 16-scale fragments. Most
+// groups of eight adjacent fragments span at most 32 E4M3 byte values.
+// Keep the low nibbles and fifth bits in separate coalesced streams.
+struct ScaleCache {
+    static constexpr int count = 5120 * 17408 / 256;
+    uint2 low[count];
+    uint16_t high[count];
+    uint8_t base[count / 8];
+    const uint4 *original;
+};
+static_assert(sizeof(ScaleCache) == ScaleCache::count * 10 + ScaleCache::count / 8 + 8);
+
+extern "C" __global__ void qwen35_cache_scales(const uint4 *src, ScaleCache *dst) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i == 0) dst->original = src;
+    uint4 v = src[i];
+    unsigned lo = 255, hi = 0;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        unsigned b = reinterpret_cast<const uint8_t *>(&v)[j];
+        lo = min(lo, b);
+        hi = max(hi, b);
+    }
+#pragma unroll
+    for (int d = 4; d; d >>= 1) {
+        lo = min(lo, __shfl_xor_sync(0xffffffff, lo, d));
+        hi = max(hi, __shfl_xor_sync(0xffffffff, hi, d));
+    }
+    if (i % 8 == 0) dst->base[i / 8] = hi - lo > 31 ? 255 : lo;
+    unsigned b = lo * 0x01010101u;
+    unsigned x = v.x - b, y = v.y - b, z = v.z - b, w = v.w - b;
+    dst->low[i] = make_uint2((x & 0x0f0f0f0f) | ((y & 0x0f0f0f0f) << 4),
+                             (z & 0x0f0f0f0f) | ((w & 0x0f0f0f0f) << 4));
+    unsigned h = ((x & 0x10101010) >> 4) | ((y & 0x10101010) >> 3)
+               | ((z & 0x10101010) >> 2) | ((w & 0x10101010) >> 1);
+    dst->high[i] = __byte_perm(h | (h >> 4), 0, 0x4420);
+}
+
+__device__ __forceinline__ uint4 decode_scales(const void *p, int i) {
+    auto cache = static_cast<const ScaleCache *>(p);
+    uint2 a = cache->low[i];
+    unsigned bits = cache->high[i], base = cache->base[i / 8];
+    if (base == 255) return cache->original[i];
+    unsigned h = __byte_perm(bits, bits >> 4, 0x5140);
+    unsigned b = base * 0x01010101u;
+    return make_uint4(b + ((a.x & 0x0f0f0f0f) | ((h << 4) & 0x10101010)),
+                      b + (((a.x >> 4) & 0x0f0f0f0f) | ((h << 3) & 0x10101010)),
+                      b + ((a.y & 0x0f0f0f0f) | ((h << 2) & 0x10101010)),
+                      b + (((a.y >> 4) & 0x0f0f0f0f) | ((h << 1) & 0x10101010)));
+}
+
 // Each lane owns four matrix elements of a 16x8 output tile. Both native
 // instructions consume 32 packed bytes of each A/B row per K step (four
 // lane groups reading four bytes at a time in each 16-byte half).
-template <bool NVFP4, bool Interleaved = false, bool Paired = false, int Groups = 1, bool TiledScales = false>
+template <bool NVFP4, bool Interleaved = false, bool Paired = false, int Groups = 1, bool TiledScales = false, bool Cached = false>
 __device__ void projection(const uint32_t *aq, const uint32_t *w, const void *as, const void *ws,
                            const float *input_global, const float *weight_global, uint32_t m, uint32_t k,
                            uint32_t n, void *out, int wide, uint32_t first_block = 0) {
@@ -160,8 +211,8 @@ __device__ void projection(const uint32_t *aq, const uint32_t *w, const void *as
                 if constexpr (TiledScales) {
                     static_assert(Groups == 4);
                     // Four consecutive MMAs share a 16-byte scale fragment.
-                    const auto *tile = static_cast<const uint32_t *>(ws) + size_t(n0 / 512 * 512) * stride;
-                    uint4 scales = reinterpret_cast<const uint4 *>(tile + size_t(chunk / 8) * 512)[col % 512];
+                    const unsigned si = n0 / 512 * 512 * (k / 256) + (chunk / 32) * 512 + col % 512;
+                    uint4 scales = Cached ? decode_scales(ws, si) : static_cast<const uint4 *>(ws)[si];
                     sb = i == 0 ? scales.x : i == 1 ? scales.y : i == 2 ? scales.z : scales.w;
                 } else {
                     sb = static_cast<const uint32_t *>(ws)[col * stride + j / 8];
@@ -330,6 +381,20 @@ extern "C" __global__ void qwen35_project_fp8_block(
     const uint32_t *aq, const uint4 *w, const float *as, const __nv_bfloat16 *ws,
     uint32_t m, uint32_t k, uint32_t n, void *out, int wide) {
     fp8_decode<2, 4>(aq, w, as, ws, m, k, n, out, wide);
+}
+
+#include "qwen35_fp8_cache.cuh"
+
+extern "C" __global__ void qwen35_cached_qkv(
+    const uint32_t *aq, const float *as,
+    const fp8_cache::Tile *q, const __nv_bfloat16 *qs,
+    const fp8_cache::Tile *k, const __nv_bfloat16 *ks,
+    const fp8_cache::Tile *v, const __nv_bfloat16 *vs, __nv_bfloat16 *out) {
+    const unsigned block = blockIdx.x;
+    const bool query = block < 12288/8, key = block < 13312/8;
+    const unsigned start = query ? 0 : key ? 12288 : 13312;
+    fp8_cache::project(aq, query ? q : key ? k : v, as, query ? qs : key ? ks : vs,
+                       block - start/8, out + start, 0);
 }
 
 // Each block owns 32 channels of one matrix. Keep the three original
@@ -502,6 +567,12 @@ extern "C" __global__ void qwen35_project_nvfp4_wide(const uint32_t *aq, const u
         projection<true, true, true, 4>(aq, w, as, ws, input_global, weight_global, m, k, n, out, wide);
 }
 
+extern "C" __global__ void qwen35_project_nvfp4_cached(
+    const uint32_t *aq, const uint32_t *w, const uint8_t *as, const uint8_t *ws, uint32_t m,
+    uint32_t k, uint32_t n, void *out, int wide, const float *input_global, const float *weight_global) {
+    projection<true, true, true, 4, true, true>(aq, w, as, ws, input_global, weight_global, 1, k, n, out, wide);
+}
+
 extern "C" __global__ void qwen35_project_nvfp4_tiled_scales(
     const uint32_t *aq, const uint32_t *w, const uint8_t *as, const uint8_t *ws, uint32_t m,
     uint32_t k, uint32_t n, void *out, int wide, const float *input_global, const float *weight_global) {
@@ -597,7 +668,7 @@ __device__ __forceinline__ void load_gate_up_stripe(const uint4 *p, uint4 (&v)[2
     }
 }
 
-template<int Rows, int Unroll>
+template<int Rows, int Unroll, bool Cached = false>
 __device__ void gate_up_tile(
     const uint32_t *aq, const uint4 *activation_scales,
     const uint4 *gate, const uint4 *up, const uint4 *gate_scales, const uint4 *up_scales,
@@ -618,7 +689,8 @@ __device__ void gate_up_tile(
         uint4 gate_words[2], up_words[2];
         load_gate_up_stripe<Verify>(gate + wi, gate_words);
         load_gate_up_stripe<Verify>(up + wi, up_words);
-        const uint4 gs = ((Verify && (sub & 1)) ? up_scales : gate_scales)[si];
+        const auto *selected = (Verify && (sub & 1)) ? up_scales : gate_scales;
+        const uint4 gs = Cached ? decode_scales(selected, si) : selected[si];
         const uint4 us = Verify ? uint4{} : up_scales[si];
         const int scale_row = (!Verify && (sub & 1)) ? row1 : row;
         const uint4 as = activation_scales[scale_row * (k / 256) + stripe];
@@ -653,6 +725,13 @@ __device__ void gate_up_tile(
         out[token * n + col] = swiglu_product(__float2bfloat16_rn(gate_acc[j] * gate_alpha),
                                                __float2bfloat16_rn(u * up_alpha));
     }
+}
+
+extern "C" __global__ void qwen35_nvfp4_cached_gate_up(
+    const uint32_t *aq, const uint4 *as, const uint4 *g, const uint4 *u,
+    const uint4 *gs, const uint4 *us, const float *ig, const float *gg, const float *ug,
+    uint32_t rows, __nv_bfloat16 *out) {
+    gate_up_tile<1, 2, true>(aq, as, g, u, gs, us, ig, gg, ug, out);
 }
 
 extern "C" __global__ void qwen35_nvfp4_gate_up(
@@ -1712,10 +1791,9 @@ extern "C" __global__ void qwen35_delta_ab_decode(const uint4 *x, const uint4 *w
 // the same operands for several independent row/channel pairs in registers.
 template<int Tokens, int Channels>
 __device__ void delta_ab_tile(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
-                              const __nv_bfloat16 *wb, __nv_bfloat16 *a, __nv_bfloat16 *b) {
+                              const __nv_bfloat16 *wb, __nv_bfloat16 *a, __nv_bfloat16 *b,
+                              uint32_t row, int channel) {
     const int lane = threadIdx.x % 32;
-    const uint32_t row = blockIdx.x * Tokens;
-    const int channel = (blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32) * Channels;
     x += row_offset(row, 5120);
     const auto *w = (channel < 48 ? wa : wb) + row_offset(channel % 48, 5120);
     static_assert(Channels % 2 == 0);
@@ -1749,12 +1827,58 @@ __device__ void delta_ab_tile(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
 extern "C" __global__ void qwen35_delta_ab_prefill(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
                                                    const __nv_bfloat16 *wb, __nv_bfloat16 *a,
                                                    __nv_bfloat16 *b) {
-    delta_ab_tile<16, 4>(x, wa, wb, a, b);
+    delta_ab_tile<16, 4>(x, wa, wb, a, b, blockIdx.x * 16,
+                          (blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32) * 4);
 }
 
 // Keep enough independent warps to cover the GPU for the smaller SoloSpec batch.
 extern "C" __global__ void qwen35_delta_ab_block(const __nv_bfloat16 *x, const __nv_bfloat16 *wa,
                                                  const __nv_bfloat16 *wb, __nv_bfloat16 *a,
                                                  __nv_bfloat16 *b) {
-    delta_ab_tile<2, 2>(x, wa, wb, a, b);
+    delta_ab_tile<2, 2>(x, wa, wb, a, b, blockIdx.x * 2, blockIdx.y * 2);
+}
+
+// One warp per block. Start the ordered BF16 gate dots first so that
+// their arithmetic overlaps the larger, bandwidth-bound FP8 projections.
+extern "C" __global__ void qwen35_cached_linear_inputs(
+    const __nv_bfloat16 *x, const uint32_t *aq, const float *as,
+    const fp8_cache::Tile *qkv, const __nv_bfloat16 *qs, const fp8_cache::Tile *z, const __nv_bfloat16 *zs,
+    const __nv_bfloat16 *wa, const __nv_bfloat16 *wb, __nv_bfloat16 *out) {
+    const unsigned block = blockIdx.x;
+    if (block < 48) {
+        delta_ab_tile<1, 2>(x, wa, wb, out + 16384, out + 16384 + 48, 0, block * 2);
+        return;
+    }
+    const bool first = block < 48 + 10240 / 8;
+    const unsigned start = first ? 0 : 10240;
+    fp8_cache::project(aq, first ? qkv : z, as, first ? qs : zs, block - 48 - start/8, out + start, 0);
+}
+
+extern "C" __global__ void qwen35_linear_inputs(
+    const __nv_bfloat16 *x, const uint32_t *aq, const float *as,
+    const uint4 *qkv, const __nv_bfloat16 *qs, const uint4 *z, const __nv_bfloat16 *zs,
+    const __nv_bfloat16 *wa, const __nv_bfloat16 *wb, uint32_t rows, __nv_bfloat16 *out) {
+    const uint32_t block = blockIdx.x;
+    const uint32_t gate_blocks = rows == 1 ? 48 : 48 * 16;
+    if (block < gate_blocks) {
+        auto *a = out + rows * 16384;
+        auto *b = a + rows * 48;
+        if (rows == 1)
+            delta_ab_tile<1, 2>(x, wa, wb, a, b, 0, block * 2);
+        else
+            delta_ab_tile<2, 2>(x, wa, wb, a, b, block % 16 * 2, block / 16 * 2);
+        return;
+    }
+    // Keep distinct [rows, width] matrices for convolution and gating.
+    const bool first = block < gate_blocks + 10240 / 8;
+    const uint32_t start = first ? 0 : 10240;
+    const uint32_t width = first ? 10240 : 6144;
+    const auto *w = first ? qkv : z;
+    const auto *scale = first ? qs : zs;
+    const uint32_t base = gate_blocks + start / 8;
+    out += rows * start;
+    if (rows == 1)
+        fp8_decode<1, 4>(aq, w, as, scale, 1, 5120, width, out, 0, base);
+    else
+        fp8_decode<2, 4>(aq, w, as, scale, 32, 5120, width, out, 0, base);
 }

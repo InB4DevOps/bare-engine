@@ -14,6 +14,19 @@ pub enum ProjectionWeights {
         /// BF16 `[out]`.
         channel_scale: u64,
     },
+    /// One-row 5120-wide projection; `weight` was produced by `cache_fp8_decode`.
+    Fp8Decode {
+        weight: u64,
+        channel_scale: u64,
+    },
+    /// One-row MLP with (512,128) packed weight tiles and a `cache_nvfp4_scales`
+    /// block-scale cache. Use `project_target_tiled_scales` or `try_nvfp4_gate_up`.
+    Nvfp4Decode {
+        packed: u64,
+        block_scale: u64,
+        input_global_scale: u64,
+        weight_global_scale: u64,
+    },
     Nvfp4 {
         /// U8 `[out, in/2]`; low nibble comes first.
         packed: u64,
@@ -37,15 +50,49 @@ pub fn target_weight_tile(fp8: bool, rows: usize, row_bytes: usize) -> (usize, u
     }
 }
 
+/// Full fallback masks and one 64-bit stripe bitmap per eight outputs.
+pub fn fp8_decode_cache_bytes(n: usize) -> usize {
+    n * (5120 + 1)
+}
+
+fn fp8_group<const N: usize>(
+    weights: [ProjectionWeights; N], rows: u32,
+) -> Option<(bool, [(u64, u64); N])> {
+    let cached = matches!(weights[0], ProjectionWeights::Fp8Decode { .. });
+    let mut group = [(0, 0); N];
+    for (dst, w) in group.iter_mut().zip(weights) {
+        *dst = match w {
+            ProjectionWeights::Fp8 { weight, channel_scale } if !cached => (weight, channel_scale),
+            ProjectionWeights::Fp8Decode { weight, channel_scale } if cached && rows == 1 => (weight, channel_scale),
+            _ => return None,
+        };
+    }
+    Some((cached, group))
+}
+
+const SCALE_FRAGMENTS: usize = 5120 * 17408 / 256;
+/// Ten bytes per 16 scales, one base byte per eight fragments, a fallback
+/// device pointer, and padding for the next arena allocation.
+pub const DECODE_SCALE_BYTES: usize = (SCALE_FRAGMENTS * 10 + SCALE_FRAGMENTS / 8 + 8).next_multiple_of(256);
+
 impl ProjectionWeights {
+    fn nvfp4_args(self) -> Option<(u64, u64, u64, u64)> {
+        match self {
+            Self::Nvfp4 { packed, block_scale, input_global_scale, weight_global_scale }
+            | Self::Nvfp4Decode { packed, block_scale, input_global_scale, weight_global_scale } =>
+                Some((packed, block_scale, input_global_scale, weight_global_scale)),
+            _ => None,
+        }
+    }
+
     /// Contiguous quantized rows followed by the activation scales. For every
     /// supported model width this fits inside one chunk-sized FP32 input slab.
     pub fn scratch_bytes(self, rows: u32, input_width: u32) -> usize {
         let k = input_width as usize;
         rows as usize
             * match self {
-                Self::Fp8 { .. } => k + 4,
-                Self::Nvfp4 { .. } => k / 2 + k / 16,
+                Self::Fp8 { .. } | Self::Fp8Decode { .. } => k + 4,
+                Self::Nvfp4 { .. } | Self::Nvfp4Decode { .. } => k / 2 + k / 16,
             }
     }
 }
@@ -155,10 +202,18 @@ pub struct Qwen35Kernels {
     wide_tiled_scales: ProjectionFunctions,
     fp8_prefill: CUfunction,
     fp8_decode: CUfunction,
+    cache_fp8: CUfunction,
+    fp8_cached: CUfunction,
+    cached_linear: CUfunction,
+    cached_qkv: CUfunction,
     fp8_block: CUfunction,
     fp8_qkv: CUfunction,
+    linear_inputs: CUfunction,
     nvfp4_mlp: CUfunction,
     nvfp4_gate_up: CUfunction,
+    cache_scales: CUfunction,
+    cached_gate_up: CUfunction,
+    cached_nvfp4: CUfunction,
     nvfp4_gate_up_prefill: CUfunction,
     nvfp4_gate_up_quantized: CUfunction,
     nvfp4_down_prefill: CUfunction,
@@ -402,6 +457,170 @@ fn one_row_prefix_matches_causal() {
 
 #[test]
 #[ignore = "GB10"]
+fn fp8_decode_cache_matches_original() {
+    use crate::{CudaContext, CudaDevice, DeviceBuffer};
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    const N: usize = 1024;
+    let mut x = DeviceBuffer::alloc_managed(5120 * 2).unwrap();
+    let mut w = DeviceBuffer::alloc_managed(N * 5120).unwrap();
+    let mut scales = DeviceBuffer::alloc_managed(N * 2).unwrap();
+    let size = fp8_decode_cache_bytes(N);
+    let mut packed = DeviceBuffer::alloc_managed(size + 256).unwrap();
+    let tmp = DeviceBuffer::alloc(5120 + 4).unwrap();
+    let expected = DeviceBuffer::alloc_managed(N * 4).unwrap();
+    let mut actual = DeviceBuffer::alloc_managed(N * 4 + 32).unwrap();
+    unsafe {
+        let mut rng = 43u32;
+        let mut next = || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 16) as u16
+        };
+        for a in x.as_host_slice_mut::<u16>() {
+            *a = 0x3c00 | (next() & 0x83ff);
+        }
+        for a in scales.as_host_slice_mut::<u16>() {
+            *a = 0x3b00 + next() % 317;
+        }
+        // Two adjacent stripes supply each lane's 32 bytes. Mix all
+        // compact mask counts with dense masks, including the final stripe.
+        for (i, a) in w.as_host_slice_mut::<u8>().iter_mut().enumerate() {
+            let stripe = i / (512 * 128);
+            let pos = i % 16 + (i / (512 * 64) % 2) * 16;
+            let exceptions = [0, 1, 2, 3, 4, 32][stripe % 6];
+            let low = (pos + i / 16 % 32 + stripe) % 32 < exceptions;
+            *a = (next() as u8 & 0xbe) | if low { 0 } else { 0x40 };
+        }
+        packed.as_host_slice_mut::<u8>().fill(0xa5);
+        let p = packed.as_device_ptr() + 128;
+        kernels.cache_fp8_decode(&stream, w.as_device_ptr(), N as u32, p).unwrap();
+        stream.synchronize().unwrap();
+        let bytes = packed.as_host_slice::<u8>();
+        assert_eq!(&bytes[..128], &[0xa5; 128]);
+        assert_eq!(&bytes[size + 128..], &[0xa5; 128]);
+        for wide in [false, true] {
+            let output = |ptr| if wide { ProjectionOutput::LogitsF32(ptr) } else { ProjectionOutput::Bf16(ptr) };
+            let input = Some(x.as_device_ptr());
+            let channel_scale = scales.as_device_ptr();
+            actual.as_host_slice_mut::<u8>().fill(0xa5);
+            kernels.project_target(&stream, input, ProjectionWeights::Fp8 {
+                weight: w.as_device_ptr(), channel_scale
+            }, 1, 5120, N as u32, tmp.as_device_ptr(), output(expected.as_device_ptr())).unwrap();
+            kernels.project_target(&stream, input, ProjectionWeights::Fp8Decode {
+                weight: p, channel_scale
+            }, 1, 5120, N as u32, tmp.as_device_ptr(), output(actual.as_device_ptr()+16)).unwrap();
+            stream.synchronize().unwrap();
+            let len = N * if wide { 4 } else { 2 };
+            let bytes = actual.as_host_slice::<u8>();
+            assert_eq!(&bytes[..16], &[0xa5; 16]);
+            assert!(bytes[16+len..].iter().all(|&b| b == 0xa5));
+            assert_eq!(&bytes[16..16+len], &expected.as_host_slice::<u8>()[..len]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "GB10"]
+fn linear_inputs_match_separate() {
+    use crate::{CudaContext, CudaDevice, DeviceBuffer};
+
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = Qwen35Kernels::load().unwrap();
+    let mut x = DeviceBuffer::alloc_managed(32 * 5120 * 2 + 2).unwrap();
+    let mut w = DeviceBuffer::alloc_managed(16384 * 5120).unwrap();
+    let mut scales = DeviceBuffer::alloc_managed(16384 * 2).unwrap();
+    let mut gates = DeviceBuffer::alloc_managed(96 * 5120 * 2).unwrap();
+    unsafe {
+        let mut rng = 3u32;
+        let mut next = || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 16) as u16
+        };
+        for buf in [&mut x, &mut gates] {
+            for a in buf.as_host_slice_mut::<u16>() {
+                *a = 0x3c00 | (next() & 0x83ff);
+            }
+        }
+        // Channel zero must cancel 1 and -1 before adding 2^-26, first
+        // within lane 0 and then across lanes 0/16 (as in kbench).
+        let bf16 = |v: f32| (v.to_bits() >> 16) as u16;
+        gates.as_host_slice_mut::<u16>()[..5120].fill(bf16(1.));
+        for (row, negative, tiny) in [(30, 32, 64), (31, 16, 1)] {
+            let values = &mut x.as_host_slice_mut::<u16>()[row * 5120..][..5120];
+            values.fill(0);
+            values[0] = bf16(1.);
+            values[negative] = bf16(-1.);
+            values[tiny] = bf16(2.0f32.powi(-26));
+        }
+        for a in w.as_host_slice_mut::<u8>() {
+            *a = next() as u8 & 0xbf;
+        }
+        for a in scales.as_host_slice_mut::<u16>() {
+            *a = 0x3b00 + next() % 317;
+        }
+    }
+    let weights = [0, 10240].map(|start| ProjectionWeights::Fp8 {
+        weight: w.as_device_ptr() + start * 5120,
+        channel_scale: scales.as_device_ptr() + start * 2,
+    });
+    let wa = gates.as_device_ptr();
+    let wb = wa + 48 * 5120 * 2;
+    let mut scratch = DeviceBuffer::alloc_managed(weights[0].scratch_bytes(32, 5120)).unwrap();
+    let tmp = scratch.as_device_ptr();
+    let input = x.as_device_ptr();
+    let cache = DeviceBuffer::alloc(fp8_decode_cache_bytes(16384)).unwrap();
+    unsafe {
+        kernels.cache_fp8_decode(&stream, w.as_device_ptr(), 16384, cache.as_device_ptr()).unwrap();
+    }
+    let packed = [0, 10240].map(|start| ProjectionWeights::Fp8Decode {
+        weight: cache.as_device_ptr() + fp8_decode_cache_bytes(start) as u64,
+        channel_scale: scales.as_device_ptr() + start as u64 * 2,
+    });
+    for (rows, group) in [(1u32, weights), (1, packed), (32, weights)] {
+        let bytes = rows as usize * (16384 + 96) * 2;
+        let separate = DeviceBuffer::alloc_managed(bytes).unwrap();
+        let mut joined = DeviceBuffer::alloc_managed(bytes + 32).unwrap();
+        let out = joined.as_device_ptr() + 16;
+        unsafe {
+            joined.as_host_slice_mut::<u8>().fill(0xa5);
+            let try_join = |x, m| kernels.try_linear_inputs(&stream, x, group, [wa, wb], m, tmp, out).unwrap();
+            if rows == 32 {
+                assert!(!try_join(input, 31));
+                assert!(!kernels.try_linear_inputs(&stream, input, packed, [wa, wb], rows, tmp, out).unwrap());
+            }
+            assert!(!try_join(input + 2, rows));
+            let mut dst = separate.as_device_ptr();
+            for (weight, n) in weights.into_iter().zip([10240, 6144]) {
+                kernels.project_target(&stream, Some(input), weight, rows, 5120, n, tmp,
+                                       ProjectionOutput::Bf16(dst)).unwrap();
+                dst += u64::from(rows * n) * 2;
+            }
+            kernels.delta_ab(&stream, rows, input, wa, wb, dst, dst + u64::from(rows) * 96).unwrap();
+            // The grouped path must produce its own quantized activations.
+            stream.synchronize().unwrap();
+            scratch.as_host_slice_mut::<u8>().fill(0xa5);
+            assert!(try_join(input, rows));
+        }
+        stream.synchronize().unwrap();
+        let result = unsafe { joined.as_host_slice::<u8>() };
+        assert_eq!(&result[..16], &[0xa5; 16]);
+        assert_eq!(&result[bytes + 16..], &[0xa5; 16]);
+        let expected = unsafe { separate.as_host_slice::<u8>() };
+        let mismatch = result[16..16 + bytes].iter().zip(expected).position(|(a, b)| a != b);
+        assert_eq!(mismatch, None, "first mismatched output byte, rows={rows}");
+        if rows == 32 {
+            for row in [30, 31] {
+                let i = 16 + (32 * 16384 + row * 48) * 2;
+                assert_eq!(&result[i..i + 2], &0x3280u16.to_ne_bytes()); // BF16 2^-26
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "GB10"]
 fn fp8_qkv_matches_separate() {
     use crate::{CudaContext, CudaDevice, DeviceBuffer};
 
@@ -431,7 +650,15 @@ fn fp8_qkv_matches_separate() {
     let scratch = DeviceBuffer::alloc_managed(weights[0].scratch_bytes(32, 5120)).unwrap();
     let input = x.as_device_ptr();
     let tmp = scratch.as_device_ptr();
-    for rows in [1u32, 32] {
+    let cache = DeviceBuffer::alloc(fp8_decode_cache_bytes(14336)).unwrap();
+    unsafe {
+        kernels.cache_fp8_decode(&stream, w.as_device_ptr(), 14336, cache.as_device_ptr()).unwrap();
+    }
+    let packed = [0, 12288, 13312].map(|start| ProjectionWeights::Fp8Decode {
+        weight: cache.as_device_ptr() + fp8_decode_cache_bytes(start) as u64,
+        channel_scale: scales.as_device_ptr() + start as u64 * 2,
+    });
+    for (rows, group) in [(1u32, weights), (1, packed), (32, weights)] {
         let bytes = rows as usize * 14336 * 2;
         let separate = DeviceBuffer::alloc_managed(bytes).unwrap();
         let mut joined = DeviceBuffer::alloc_managed(bytes + 32).unwrap();
@@ -446,7 +673,8 @@ fn fp8_qkv_matches_separate() {
                                        ProjectionOutput::Bf16(dst)).unwrap();
                 dst += u64::from(rows * n) * 2;
             }
-            assert!(kernels.try_fp8_qkv(&stream, input, weights, rows, tmp, out).unwrap());
+            assert!(!kernels.try_fp8_qkv(&stream, input, [packed[0], weights[1], weights[2]], rows, tmp, out).unwrap());
+            assert!(kernels.try_fp8_qkv(&stream, input, group, rows, tmp, out).unwrap());
         }
         stream.synchronize().unwrap();
         let result = unsafe { joined.as_host_slice::<u8>() };
@@ -547,9 +775,17 @@ impl Qwen35Kernels {
             nvfp4_mlp: get("qwen35_project_nvfp4_mlp")?,
             fp8_prefill,
             fp8_decode: get("qwen35_project_fp8_decode")?,
+            cache_fp8: get("qwen35_cache_fp8")?,
+            fp8_cached: get("qwen35_project_fp8_cached")?,
+            cached_linear: get("qwen35_cached_linear_inputs")?,
+            cached_qkv: get("qwen35_cached_qkv")?,
             fp8_block: get("qwen35_project_fp8_block")?,
             fp8_qkv: get("qwen35_project_fp8_qkv")?,
+            linear_inputs: get("qwen35_linear_inputs")?,
             nvfp4_gate_up: get("qwen35_nvfp4_gate_up")?,
+            cache_scales: get("qwen35_cache_scales")?,
+            cached_gate_up: get("qwen35_nvfp4_cached_gate_up")?,
+            cached_nvfp4: get("qwen35_project_nvfp4_cached")?,
             nvfp4_gate_up_prefill,
             nvfp4_gate_up_quantized,
             nvfp4_down_prefill,
@@ -766,20 +1002,11 @@ impl Qwen35Kernels {
         if !prefill && !matches!(rows, 1 | 8 | 32 | 64) {
             return Ok(false);
         }
-        let (
-            ProjectionWeights::Nvfp4 {
-                packed: g,
-                block_scale: gs,
-                input_global_scale: ig,
-                weight_global_scale: gg,
-            },
-            ProjectionWeights::Nvfp4 {
-                packed: u,
-                block_scale: us,
-                weight_global_scale: ug,
-                ..
-            },
-        ) = (gate, up)
+        let cached = matches!(gate, ProjectionWeights::Nvfp4Decode { .. });
+        if cached != matches!(up, ProjectionWeights::Nvfp4Decode { .. }) || (cached && rows != 1) {
+            return Ok(false);
+        }
+        let (Some((g, gs, ig, gg)), Some((u, us, _, ug))) = (gate.nvfp4_args(), up.nvfp4_args())
         else {
             return Ok(false);
         };
@@ -821,7 +1048,7 @@ impl Qwen35Kernels {
         let GateUpOutput::Bf16(out) = out else { unreachable!() };
         let warps = if rows <= 8 { 1 } else { 4 };
         launch(
-            self.nvfp4_gate_up,
+            if cached { self.cached_gate_up } else { self.nvfp4_gate_up },
             (rows.div_ceil(16), 17408 / (8 * warps)),
             32 * warps,
             stream,
@@ -942,6 +1169,68 @@ impl Qwen35Kernels {
         }
     }
 
+    /// Cache tiled MLP scales for one-row projections.
+    /// # Safety
+    /// The original 5120*17408/16 tiled scale bytes must remain live and
+    /// immutable for the cache lifetime. `cache` points at DECODE_SCALE_BYTES
+    /// disjoint bytes. Both buffers are 16-byte aligned and stream-ordered.
+    pub unsafe fn cache_nvfp4_scales(
+        &self, stream: &CudaStream, scales: u64, cache: u64,
+    ) -> Result<(), CudaError> {
+        launch(self.cache_scales, (SCALE_FRAGMENTS as u32 / 256, 1), 256, stream, args![scales, cache])
+    }
+
+    /// Build a lossless FP8 decode copy of a 5120-wide matrix.
+    /// # Safety
+    /// `weight` is a 16-byte aligned target-layout matrix of `n` rows.
+    /// `cache` is a distinct 16-byte aligned allocation of `fp8_decode_cache_bytes(n)` bytes.
+    /// Both allocations must live until the stream completes.
+    pub unsafe fn cache_fp8_decode(
+        &self, stream: &CudaStream, weight: u64, n: u32, cache: u64,
+    ) -> Result<(), CudaError> {
+        if n == 0 || !n.is_multiple_of(512) {
+            return Err(CudaError { code: 1, name: "INVALID_SHAPE".into(),
+                message: "FP8 cache requires complete 512-channel tiles".into(),
+                op: "qwen35 cache" });
+        }
+        launch(self.cache_fp8, (n / 8, 1), 32, stream, args![weight, cache])
+    }
+
+    /// Project the four linear-attention inputs in one grid after FP8 quantization.
+    /// Returns false without launching for unsupported shapes or layouts.
+    ///
+    /// # Safety
+    /// As for `project_target` for 5120-wide inputs and `delta_ab` for the
+    /// two BF16 gate weights. `out` holds consecutive BF16 matrices of
+    /// widths 10240 (QKV), 6144 (Z), 48 (A) and 48 (B), each with `rows` rows.
+    pub unsafe fn try_linear_inputs(
+        &self, stream: &CudaStream, x: u64, weights: [ProjectionWeights; 2],
+        [wa, wb]: [u64; 2], rows: u32, scratch: u64, out: u64,
+    ) -> Result<bool, CudaError> {
+        let Some((cached, [(qkv, qs), (z, zs)])) = fp8_group(weights, rows) else {
+            return Ok(false);
+        };
+        if !matches!(rows, 1 | 32) || !(x | scratch).is_multiple_of(4)
+            || !(qkv | z).is_multiple_of(16)
+            || !(out | qs | zs | wa | wb).is_multiple_of(2)
+        {
+            return Ok(false);
+        }
+        let width = 5120u32;
+        let scales = scratch + u64::from(rows * width);
+        launch(self.quant_fp8_vector, (rows, 1), 256, stream, args![x, scratch, scales, width])?;
+        // Two BF16 channels over one or two rows, or eight FP8 channels over all rows.
+        let gates = 48 * rows.div_ceil(2);
+        if cached {
+            launch(self.cached_linear, (gates + 16384 / 8, 1), 32, stream,
+                   args![x, scratch, scales, qkv, qs, z, zs, wa, wb, out])?;
+            return Ok(true);
+        }
+        launch(self.linear_inputs, (gates + 16384 / 8, 1), 32, stream,
+               args![x, scratch, scales, qkv, qs, z, zs, wa, wb, rows, out])?;
+        Ok(true)
+    }
+
     /// Full-attention Q/gate, K and V from one quantized hidden state.
     /// Returns false without launching if separate projections are needed.
     ///
@@ -952,11 +1241,7 @@ impl Qwen35Kernels {
         &self, stream: &CudaStream, x: u64, weights: [ProjectionWeights; 3],
         rows: u32, scratch: u64, out: u64,
     ) -> Result<bool, CudaError> {
-        let [
-            ProjectionWeights::Fp8 { weight: q, channel_scale: qs },
-            ProjectionWeights::Fp8 { weight: k, channel_scale: ks },
-            ProjectionWeights::Fp8 { weight: v, channel_scale: vs },
-        ] = weights else {
+        let Some((cached, [(q, qs), (k, ks), (v, vs)])) = fp8_group(weights, rows) else {
             return Ok(false);
         };
         if !matches!(rows, 1 | 32) || !(x | scratch).is_multiple_of(4)
@@ -969,6 +1254,11 @@ impl Qwen35Kernels {
         let scales = scratch + u64::from(rows * width);
         launch(self.quant_fp8_vector, (rows, 1), 256, stream, args![x, scratch, scales, width])?;
         let blocks = (12288 + 2 * 1024) / 32;
+        if cached {
+            launch(self.cached_qkv, (blocks * 4, 1), 32, stream,
+                   args![scratch, scales, q, qs, k, ks, v, vs, out])?;
+            return Ok(true);
+        }
         let grid = if rows == 1 { (1, blocks) } else { (blocks, 1) };
         launch(self.fp8_qkv, grid, 128, stream, args![scratch, scales, q, qs, k, ks, v, vs, rows, out])?;
         Ok(true)
@@ -1038,7 +1328,7 @@ impl Qwen35Kernels {
         output: ProjectionOutput,
         wide: &ProjectionFunctions,
     ) -> Result<(), CudaError> {
-        let fp8 = matches!(weights, ProjectionWeights::Fp8 { .. });
+        let fp8 = weights.nvfp4_args().is_none();
         let (_, stripe) = target_weight_tile(fp8, n as usize, if fp8 { k } else { k / 2 } as usize);
         if !n.is_multiple_of(128) {
             return Err(CudaError {
@@ -1069,10 +1359,22 @@ impl Qwen35Kernels {
             ProjectionOutput::LogitsF32(p) => (p, 1i32),
         };
         let tile_k = match weights {
-            ProjectionWeights::Fp8 { .. } => 32,
-            ProjectionWeights::Nvfp4 { .. } => 64,
+            ProjectionWeights::Fp8 { .. } | ProjectionWeights::Fp8Decode { .. } => 32,
+            ProjectionWeights::Nvfp4 { .. } | ProjectionWeights::Nvfp4Decode { .. } => 64,
         };
-        if rows == 0 || n == 0 || k == 0 || !k.is_multiple_of(tile_k) {
+        let cached = matches!(weights, ProjectionWeights::Fp8Decode { .. });
+        let cached_scales = matches!(weights, ProjectionWeights::Nvfp4Decode { .. });
+        if cached_scales && !std::ptr::eq(functions, &self.wide_tiled_scales) {
+            return Err(CudaError {
+                code: 1,
+                name: "INVALID_LAYOUT".into(),
+                message: "cached NVFP4 scales require target (512,128) weight tiles".into(),
+                op: "qwen35 projection",
+            });
+        }
+        if rows == 0 || n == 0 || k == 0 || !k.is_multiple_of(tile_k)
+            || (cached_scales && (rows != 1 || !matches!((k,n), (5120,17408) | (17408,5120))))
+            || (cached && (rows != 1 || k != 5120 || !n.is_multiple_of(512))) {
             return Err(CudaError {
                 code: 1,
                 name: "INVALID_SHAPE".into(),
@@ -1086,7 +1388,7 @@ impl Qwen35Kernels {
         // above the largest channel tile count but below supported contexts.
         let grid = (rows.div_ceil(16), n.div_ceil(32));
         match weights {
-            ProjectionWeights::Fp8 {
+            ProjectionWeights::Fp8Decode { weight, channel_scale } | ProjectionWeights::Fp8 {
                 weight,
                 channel_scale,
             } => {
@@ -1104,6 +1406,10 @@ impl Qwen35Kernels {
                         stream,
                         args![x, scratch, scales, k],
                     )?;
+                }
+                if cached {
+                    return launch(self.fp8_cached, (n / 8, 1), 32, stream,
+                        args![scratch, weight, scales, channel_scale, out, wide]);
                 }
                 if functions.fp8 == self.wide.fp8 && fp8_prefill_eligible(rows, k, scratch) {
                     let map = fp8_activation_map(scratch, rows, k)?;
@@ -1128,7 +1434,8 @@ impl Qwen35Kernels {
                     && n >= 5120
                 {
                     // Narrow K/V projections need the parallelism of two row tiles.
-                    (self.fp8_block, (n / 32, 1), 128)
+                    let warps = if (k, n) == (5120, 17408) { 1 } else { 4 };
+                    (self.fp8_block, (n / (warps * 8), 1), 32 * warps)
                 } else {
                     (functions.fp8, grid, 128)
                 };
@@ -1150,7 +1457,8 @@ impl Qwen35Kernels {
                     ],
                 )
             }
-            ProjectionWeights::Nvfp4 {
+            ProjectionWeights::Nvfp4Decode { packed, block_scale, input_global_scale, weight_global_scale }
+            | ProjectionWeights::Nvfp4 {
                 packed,
                 block_scale,
                 input_global_scale,
@@ -1168,7 +1476,7 @@ impl Qwen35Kernels {
                 }
                 // Only the tiled-scale layout can use the full-stripe MLP kernel.
                 // Wider outputs and 4-byte-only scratch retain the general path.
-                let general = (functions.nvfp4, grid, 128);
+                let general = (if cached_scales { self.cached_nvfp4 } else { functions.nvfp4 }, grid, 128);
                 let (kernel, grid, threads) = if std::ptr::eq(functions, &self.wide_tiled_scales)
                     && wide == 0
                     && scales.is_multiple_of(16)

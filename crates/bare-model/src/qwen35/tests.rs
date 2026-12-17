@@ -703,6 +703,15 @@ fn context_budget_and_guard_boundary() {
     let (stride, solo) = b.estimate_solo(131072, 64).unwrap();
     assert_eq!(stride, 131072 + 31);
     let mut budget = budget;
+    // The optional target layout must fit at both upload and steady state.
+    let cache_bytes = 7_899_941_376 + 592_263_168;
+    budget.hard_ceiling_bytes = m.total_bytes + cache_bytes;
+    assert_eq!(b.decode_cache_bytes(&m, &budget), cache_bytes);
+    upload_limited.upload_peak_bytes += 1;
+    assert_eq!(b.decode_cache_bytes(&upload_limited, &budget), 0);
+    budget.hard_ceiling_bytes -= 1;
+    assert_eq!(b.decode_cache_bytes(&m, &budget), 0);
+    m.check_budget(&budget).unwrap();
     budget.hard_ceiling_bytes = m.total_bytes + 31 * 32768 + 131072 * 4;
     solo.check_budget(&budget).unwrap();
     budget.hard_ceiling_bytes -= 1;

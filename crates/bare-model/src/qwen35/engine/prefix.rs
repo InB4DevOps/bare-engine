@@ -69,6 +69,17 @@ impl Qwen35Engine {
         let per_slot = bytes + size_of_val(self.logits.as_slice());
         let count = slot_count(requested, self.prefix.headroom, per_slot as u64)?;
         self.ctx.set_current().map_err(cuda)?;
+        // Slot counts use the full headroom after required allocations. If
+        // both cannot fit, release the optional layout and any captured
+        // launches that reference it before allocating checkpoint buffers.
+        let remaining = self.prefix.headroom - (count * per_slot) as u64;
+        if self.decode_cache.as_ref().is_some_and(|c| c.arena.len_bytes() as u64 > remaining) {
+            self.stream.synchronize().map_err(cuda)?;
+            for graph in &mut self.decode_graphs {
+                graph.take();
+            }
+            self.decode_cache = None;
+        }
         self.prefix.clear();
         self.prefix.slots.clear();
         self.prefix.slots = (0..count)
@@ -244,6 +255,36 @@ mod tests {
         assert_eq!(best(&[1, 2, 3, 9], true), 2);
         assert_eq!(best(&[1], true), 0);
         assert_eq!(best(&[9, 2, 3, 4, 5, 6, 7], true), 0);
+    }
+
+    #[test]
+    #[ignore = "requires GB10 and pinned Qwen target"]
+    fn prefix_slots_take_priority_over_decode_cache() {
+        use bare_cuda::CudaDevice;
+        use bare_runtime::mem_guard::MemoryGuardConfig;
+
+        // Only 61 MiB would remain with the optional layout, less than one slot.
+        let guard = MemoryGuard::new(MemoryGuardConfig {
+            max_mem_bytes: Some(38 << 30),
+            ..Default::default()
+        });
+        let model = std::env::var("BARE_QWEN35_MODEL").unwrap();
+        let ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+        let mut engine = Qwen35Engine::load(Path::new(&model), ctx, &guard, 40960).unwrap();
+        let run = |engine: &mut Qwen35Engine| {
+            engine.reset_caches().unwrap();
+            engine.prefill(&[17, 42]).unwrap();
+            engine.decode_step(19).unwrap();
+            engine.logits().to_vec()
+        };
+        let cached = run(&mut engine);
+        assert!(engine.decode_cache.is_some());
+        engine.configure_prefix_cache(None).unwrap();
+        assert!(engine.decode_cache.is_none());
+        assert_eq!(engine.prefix_slots(), 4);
+        engine.configure_prefix_cache(Some(5)).unwrap();
+        assert_eq!(engine.prefix_slots(), 5);
+        assert!(run(&mut engine) == cached);
     }
 
     #[test]

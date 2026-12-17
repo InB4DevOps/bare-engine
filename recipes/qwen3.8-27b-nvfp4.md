@@ -1371,6 +1371,96 @@ the individual and combined comparisons, all 360 timed generations and
 SoloSpec tree counts, proposals, acceptances, lookup hits and adapter calls
 also matched the baseline on every run.
 
+### GB10 decode: linear attention and SoloSpec adapter
+
+For one-row decode and 32-row SoloSpec passes, a single grid computes
+the four linear-attention inputs. The first blocks compute the A/B gates
+from BF16 activations in the original reduction order. Other blocks
+stream QKV and Z weights against a shared FP8 quantization. Each matrix
+keeps its own row stride. Other batch sizes use separate projections.
+
+For the 5,120 → 17,408 FP8 gate and up projections at 31 or 32 rows,
+each block now uses one warp instead of four. In a 2K prose SoloSpec
+trace, the median time per projection fell from 396 to 380 µs.
+
+The SoloSpec draft also stages the rank-128 adapter's down projection in
+shared memory. Eight warps fetch the next 512 inputs per row while one
+warp processes the current tile in order. This helps most when the draft
+adapter runs often: the 16K coding fixture uses it for all 27 trees,
+whereas the first 2K prose fixture uses it for just one of 127 trees.
+
+Median decode tokens/s against `8097d78` on an exclusive GB10, with
+three alternating release pairs (AB/BA/AB) per mode. The builds used the
+same pinned weights, 64 GiB guard, prompts and checkpoint protocol above.
+Gains compare unrounded medians.
+
+| Prompt | Plain, before → after | Gain | SoloSpec, before → after | Gain |
+|---|---:|---:|---:|---:|
+| 2K prose | 11.5956 → 11.6313 | +0.31% | 20.7845 → 21.0244 | +1.15% |
+| 2K held out, 65,536 | 11.5962 → 11.6315 | +0.30% | 18.8642 → 19.0867 | +1.18% |
+| 2K held out, 98,304 | 11.5951 → 11.6315 | +0.31% | 20.0143 → 20.2382 | +1.12% |
+| 2K held out, pooled | 11.5958 → 11.6315 | +0.31% | 19.4198 → 19.6455 | +1.16% |
+| 16K prose | 11.2332 → 11.2671 | +0.30% | 18.0938 → 18.2983 | +1.13% |
+| 16K coding | 11.2333 → 11.2662 | +0.29% | 46.9127 → 47.6381 | +1.55% |
+
+The optimized build was faster in all 30 pairs. Across 60 timed runs
+and 60 warmups, all 256 token IDs and stop reasons matched the frozen
+target. Restored logits matched the checkpoint, and SoloSpec tree counts,
+proposals, acceptances, lookup hits and adapter calls matched the baseline.
+
+### GB10 target-only decode cache
+
+With MTP off and no drafter, the loader can build a second layout for
+single-token projections. It trades **7.91 GiB** of spare memory for fewer
+bytes read per token. `bare inspect` reports this as `Decode weight cache`.
+At a context of 262,144, a 64 GiB cap allows the cache (39,396,363,776 total
+planned bytes); a 40 GiB cap selects the original layout (30,904,159,232
+bytes). The original weights remain available for multi-row projections.
+If the extra allocation fails or prefix checkpoints need the space, the
+engine uses the original layout for decode too. Both automatic and explicit
+prefix slot counts take priority over the weight cache.
+
+- For 5,120-wide FP8 matrices, each lane stores seven bits per weight and
+  encodes the positions where bit 6 is clear. If any lane has more than
+  three exceptions in 32 weights, the warp reads full masks for that stripe.
+- For NVFP4 MLP block scales, groups of 128 bytes use five-bit differences
+  from the group minimum. Groups spanning more than 31 use the original
+  scales. Both kernels reconstruct the original bytes before the matrix
+  multiply and preserve the reduction order and BF16 rounding.
+
+On an exclusive GB10 the cache saved **2.64–2.75 ms per decode token**.
+These are median tokens/s against `420fd1c` from two alternating release
+pairs (AB/BA), using the pinned target, a 262,144-token capacity, a 64 GiB
+guard and two prefix slots. The prompts and checkpoint protocol are the
+same as above. Gains use unrounded rates.
+
+| Prompt | Baseline tok/s | Cached tok/s | Gain |
+|---|---:|---:|---:|
+| 2K prose | 11.6542 | 12.0237 | +3.17% |
+| 2K held out, 65,536 | 11.6489 | 12.0222 | +3.20% |
+| 2K held out, 98,304 | 11.6411 | 12.0210 | +3.26% |
+| 16K prose | 11.2711 | 11.6254 | +3.14% |
+| 16K coding | 11.2700 | 11.6306 | +3.20% |
+
+The cached build won all ten pairs. All 20 warmups and 20 timed generations
+matched the frozen target's 256 token IDs and stop reason. Restored logits
+matched each checkpoint and all speculation counters were zero. Timing
+covered the 255 tokens after the first prediction. In a separate AB/BA
+run, median wall time to start a fresh process, load the model and two
+slots, and exit without generating rose from 16.24 to 16.63 seconds.
+
+To compare cached projections with their original layouts on GB10, set
+`BARE_QWEN35_MODEL` to the pinned snapshot and run:
+
+```bash
+flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-cuda --lib -- \
+    fp8_decode_cache_matches_original fp8_qkv_matches_separate linear_inputs_match_separate \
+    --ignored --test-threads=1
+flock /tmp/bare-gpu.lock cargo test --locked --release -p bare-model --lib -- \
+    qwen35::weights:: prefix_slots_take_priority_over_decode_cache context_budget_and_guard_boundary \
+    --include-ignored --test-threads=1
+```
+
 ### GB10 target-only weight layout
 
 The Qwen loader repacks FP8 and NVFP4 matrix bytes once at load time.
@@ -1379,8 +1469,9 @@ Eligible FP8 matrices use 512-row tiles with 64-byte stripes; the NVFP4
 gate, up and down matrices use 512-row tiles with 128-byte stripes. At upload,
 their block scales are grouped into matching 16-byte stripes, so each
 projection can read four consecutive MMA scale words at once. All other
-scale tensors remain in checkpoint order. This changes neither the checkpoint nor
-the number of device bytes used for weights. `qwen35_bench_ids` reports
+scale tensors remain in checkpoint order. This base layout uses the same
+number of weight bytes as the checkpoint, before the optional decode cache.
+`qwen35_bench_ids` reports
 `load_ms` for engine construction separately from prefill and decode; it
 excludes device/context creation.
 

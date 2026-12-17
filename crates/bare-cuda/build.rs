@@ -62,6 +62,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=BARE_CUDA_STUBS");
     println!("cargo:rerun-if-changed=kernels/nvfp4_mma.cuh");
     println!("cargo:rerun-if-changed=kernels/qwen35_nvfp4_tma.cuh");
+    println!("cargo:rerun-if-changed=kernels/qwen35_fp8_cache.cuh");
     println!("cargo:rerun-if-changed=kernels/qwen35_flash.cuh");
     println!("cargo:rerun-if-changed=kernels/qwen35_solo.cuh");
 

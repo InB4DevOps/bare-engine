@@ -989,21 +989,30 @@ mod tests {
         let branch = DeviceBuffer::alloc(BLOCK * HIDDEN * 2).unwrap();
         let (dst, branch_ptr) = (reference.as_device_ptr(), branch.as_device_ptr());
         let temp = s.work.as_device_ptr();
-        copy_to_device_sync(branch_ptr, &vec![0; BLOCK * HIDDEN * 2]).unwrap();
         s.dense
             .linear_bf16_batched(&e.stream, x, s.lora[0][0], 32, 6144, 128, dst)
             .unwrap();
-        unsafe {
-            e.kernels
-                .solo_lora(&e.stream, &s.dense, x, s.lora[0], branch_ptr, temp)
-                .unwrap();
-        }
         e.stream.synchronize().unwrap();
         let mut expected = vec![0; bytes];
         let mut got = vec![0; bytes];
         copy_from_device_sync(&mut expected, dst).unwrap();
-        copy_from_device_sync(&mut got, temp).unwrap();
-        assert_eq!(got.iter().zip(&expected).position(|(a, b)| a != b), None);
+        // The API also accepts 4-byte alignment. Exercise mixed async
+        // and scalar copies within each tile using the same input bytes.
+        let shifted = DeviceBuffer::alloc(BLOCK * 6144 * 2 + 4).unwrap();
+        let offset = shifted.as_device_ptr() + 4;
+        copy_device_async(offset, x, BLOCK * 6144 * 2, &e.stream).unwrap();
+        for input in [x, offset] {
+            copy_to_device_sync(branch_ptr, &vec![0; BLOCK * HIDDEN * 2]).unwrap();
+            copy_to_device_sync(temp, &vec![0xff; bytes]).unwrap();
+            unsafe {
+                e.kernels
+                    .solo_lora(&e.stream, &s.dense, input, s.lora[0], branch_ptr, temp)
+                    .unwrap();
+            }
+            e.stream.synchronize().unwrap();
+            copy_from_device_sync(&mut got, temp).unwrap();
+            assert_eq!(got.iter().zip(&expected).position(|(a, b)| a != b), None);
+        }
     }
 
     fn check_consecutive_drafts(e: &mut Qwen35Engine) {

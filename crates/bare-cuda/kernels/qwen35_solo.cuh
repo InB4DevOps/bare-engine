@@ -63,37 +63,54 @@ extern "C" __global__ void solo_tail(const uint32_t* query, const uint2* keys,
         ks, position, 1, partials + blockIdx.x * 24 * 4 * 258, blockIdx.y, prefix, path);
 }
 
-// The 32x128 LoRA down projection fits in just one generic prefill CTA.
-// Spread its 16x8 tiles across SMs without splitting the K reduction.
+// One CTA per 16x8 tile. All eight warps stage the next 512 BF16s of
+// each input row while one warp consumes the current tile in K order.
 extern "C" __global__ void solo_lora_down(const uint32_t* x, const uint32_t* w, SoloBF* out) {
     constexpr int stride = 6144 / 2;
-    int group = threadIdx.x / 4, sub = threadIdx.x % 4;
-    int row = blockIdx.x * 16 + group, channel = blockIdx.y * 8;
-    x += row * stride + sub;
-    w += (channel + group) * stride + sub;
-    float c[4] = {};
-    // Only 32 warps stream this projection. Fetch two 16-MMA
-    // stripes ahead to overlap memory latency with the serial K reduction.
-#pragma unroll 16
-    for (int i = 0; i < stride; i += 8) {
-        if (i % 128 == 0 && i + 256 < stride) {
-#pragma unroll
-            for (int j = 0; j < 128; j += 64) {
-                int p = i + 256 + j + sub * 16;
-                asm volatile("prefetch.global.L2 [%0];" :: "l"(x + p));
-                asm volatile("prefetch.global.L2 [%0];" :: "l"(x + p + 8 * stride));
-                asm volatile("prefetch.global.L2 [%0];" :: "l"(w + p));
+    constexpr int words = 256;
+    // Pad by four words so lane groups read different shared banks.
+    alignas(16) __shared__ uint32_t tile[2][24][words + 4];
+    const int row = blockIdx.x * 16, channel = blockIdx.y * 8;
+    auto fetch = [&](int i) {
+        for (int j = threadIdx.x; j < 24 * (words / 4); j += blockDim.x) {
+            int r = j / (words / 4), col = j % (words / 4) * 4;
+            auto src = (r < 16 ? x + (row + r) * stride : w + (channel + r - 16) * stride) + i + col;
+            auto dst = &tile[(i / words) % 2][r][col];
+            if (reinterpret_cast<uintptr_t>(src) % 16 == 0) {
+                uint32_t addr = __cvta_generic_to_shared(dst);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src) : "memory");
+            } else {
+                for (int k = 0; k < 4; ++k) dst[k] = src[k];
             }
         }
-        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                     "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                     : "r"(x[i]), "r"(x[i + 8 * stride]), "r"(x[i + 4]),
-                       "r"(x[i + 8 * stride + 4]), "r"(w[i]), "r"(w[i + 4]));
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    fetch(0);
+    int group = threadIdx.x / 4, sub = threadIdx.x % 4;
+    float c[4] = {};
+    for (int i = 0; i < stride; i += words) {
+        if (i + words < stride) fetch(i + words);
+        else asm volatile("cp.async.commit_group;" ::: "memory"); // empty final group
+        asm volatile("cp.async.wait_group 1;" ::: "memory");
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            auto& current = tile[(i / words) % 2];
+#pragma unroll
+            for (int k = 0; k < words; k += 8) {
+                int j = k + sub;
+                auto a = current[group] + j, b = current[group + 8] + j, v = current[group + 16] + j;
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                             "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                             : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                             : "r"(a[0]), "r"(b[0]), "r"(a[4]), "r"(b[4]), "r"(v[0]), "r"(v[4]));
+            }
+        }
+        __syncthreads();
     }
+    if (threadIdx.x >= 32) return;
 #pragma unroll
     for (int i = 0; i < 4; ++i)
-        out[(row + i / 2 * 8) * 128 + channel + sub * 2 + i % 2] = __float2bfloat16_rn(c[i]);
+        out[(row + group + i / 2 * 8) * 128 + channel + sub * 2 + i % 2] = __float2bfloat16_rn(c[i]);
 }
 
 extern "C" __global__ void solo_add(SoloBF* branch, const SoloBF* update) {

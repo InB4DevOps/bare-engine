@@ -6,7 +6,7 @@ use std::collections::HashSet;
 /// A slot in the binding's upload list and its address relative to the device arena.
 #[derive(Debug, Copy, Clone)]
 pub struct TensorId {
-    index: usize,
+    pub(super) index: usize,
     offset: u64,
 }
 
@@ -52,7 +52,30 @@ fn interleave_tiles(
     }
 }
 
+pub(super) enum DecodeLayout {
+    Fp8(usize),
+    Scales,
+}
+
+impl DecodeLayout {
+    pub(super) fn bytes(&self) -> u64 {
+        use bare_cuda::qwen35_kernels::{fp8_decode_cache_bytes, DECODE_SCALE_BYTES};
+        match *self {
+            Self::Fp8(n) => fp8_decode_cache_bytes(n) as u64,
+            Self::Scales => DECODE_SCALE_BYTES as u64,
+        }
+    }
+}
+
 impl BoundTensor<'_> {
+    pub(super) fn decode_layout(&self) -> Option<DecodeLayout> {
+        match (self.upload_tile, self.view.meta.shape.as_slice()) {
+            (Some((512, 64)), &[n, HIDDEN]) => Some(DecodeLayout::Fp8(n)),
+            (Some((512, 16)), &[n, k]) if n * k == HIDDEN * INTERMEDIATE / 16 => Some(DecodeLayout::Scales),
+            _ => None,
+        }
+    }
+
     fn staging_bytes(&self) -> usize {
         self.upload_tile.map_or(0, |(tile_rows, _)| {
             (tile_rows.max(256) * self.view.meta.shape[1]).min(self.view.data.len())
@@ -143,6 +166,13 @@ fn check_interleaved(bytes: &[u8], source: &[u8]) {
 #[test]
 #[ignore = "requires GB10 for FP8 prefill tail comparison"]
 fn fp8_prefill_partial_tiles_match_row_major() {
+    check_fp8_tiles::<5120, 5120>();
+    check_fp8_tiles::<6144, 5120>();
+    check_fp8_tiles::<5120, 17408>();
+}
+
+#[cfg(test)]
+fn check_fp8_tiles<const K: usize, const N: usize>() {
     use bare_cuda::qwen35_kernels::{ProjectionOutput, ProjectionWeights, Qwen35Kernels};
     use bare_cuda::{
         copy_from_device_sync, copy_to_device_sync, CudaContext, CudaDevice, CudaStream,
@@ -155,8 +185,6 @@ fn fp8_prefill_partial_tiles_match_row_major() {
         b
     }
 
-    const K: usize = 5120;
-    const N: usize = 5120;
     let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
     let stream = CudaStream::new().unwrap();
     let kernels = Qwen35Kernels::load().unwrap();
@@ -267,7 +295,7 @@ fn nvfp4_mlp_tiles_match_row_major() {
             .map(|i| (i.wrapping_mul(131) ^ (i >> 9) ^ (i / (512 * k / 2))) as u8)
             .collect();
         let scales: Vec<u8> = (0..n * k / 16)
-            .map(|i| 0x30 + ((i ^ (i >> 7) ^ (i / (512 * k / 16))) % 16) as u8)
+            .map(|i| if i % 1027 == 0 { 0x18 } else { 0x30 + ((i ^ (i >> 7) ^ (i / (512 * k / 16))) % 32) as u8 })
             .collect();
         let packed = upload(&logical);
         let scale = upload(&scales);
@@ -284,13 +312,16 @@ fn nvfp4_mlp_tiles_match_row_major() {
             .collect();
         let x = upload(&input);
         for rows in [1, 7, 8, 32, 63, 64, 65, 128, 257, 512, 2047, 2048] {
-            let run = |matrix: &DeviceBuffer, block_scale: &DeviceBuffer, target: bool| {
-                let weights = ProjectionWeights::Nvfp4 {
+            let run = |matrix: &DeviceBuffer, block_scale: &DeviceBuffer, target: bool, cache: Option<&DeviceBuffer>| {
+                let mut weights = ProjectionWeights::Nvfp4 {
                     packed: matrix.as_device_ptr(),
                     block_scale: block_scale.as_device_ptr(),
                     input_global_scale: input_global.as_device_ptr(),
                     weight_global_scale: weight_global.as_device_ptr(),
                 };
+                if let Some(cache) = cache {
+                    weights = cache_scales(&kernels, &stream, weights, cache);
+                }
                 let scratch = DeviceBuffer::alloc(weights.scratch_bytes(rows, k as u32)).unwrap();
                 // Distinct initial contents make a missed output store observable.
                 let guard = if target { 0xff } else { 0 };
@@ -299,6 +330,12 @@ fn nvfp4_mlp_tiles_match_row_major() {
                 let dst = upload(&bytes);
                 let out = ProjectionOutput::Bf16(dst.as_device_ptr());
                 unsafe {
+                    if cache.is_some() {
+                        assert!(kernels.project(
+                            &stream, x.as_device_ptr(), weights, rows, k as u32, n as u32,
+                            scratch.as_device_ptr(), out,
+                        ).is_err(), "cached scales require tiled weights");
+                    }
                     if target {
                         kernels.project_target_tiled_scales(
                             &stream,
@@ -330,12 +367,30 @@ fn nvfp4_mlp_tiles_match_row_major() {
                 bytes.truncate(len);
                 bytes
             };
-            let expected = run(&packed, &scale, false);
-            let actual = run(&tiled_weight, &tiled_scale, true);
+            let expected = run(&packed, &scale, false, None);
+            let actual = run(&tiled_weight, &tiled_scale, true, None);
+            if rows == 1 {
+                let cache = DeviceBuffer::alloc(bare_cuda::qwen35_kernels::DECODE_SCALE_BYTES).unwrap();
+                let cached = run(&tiled_weight, &tiled_scale, true, Some(&cache));
+                assert_eq!(cached.iter().zip(&expected).position(|(a, b)| a != b), None);
+            }
             let mismatch = actual.iter().zip(&expected).position(|(a, b)| a != b);
             assert_eq!(mismatch, None, "{rows}x{k} -> {n}: first mismatched byte");
         }
     }
+}
+
+#[cfg(test)]
+fn cache_scales(
+    kernels: &bare_cuda::qwen35_kernels::Qwen35Kernels,
+    stream: &bare_cuda::CudaStream,
+    weights: bare_cuda::qwen35_kernels::ProjectionWeights,
+    dst: &bare_cuda::DeviceBuffer,
+) -> bare_cuda::qwen35_kernels::ProjectionWeights {
+    use bare_cuda::qwen35_kernels::ProjectionWeights;
+    let ProjectionWeights::Nvfp4 { packed, block_scale, input_global_scale, weight_global_scale } = weights else { unreachable!() };
+    unsafe { kernels.cache_nvfp4_scales(stream, block_scale, dst.as_device_ptr()).unwrap() };
+    ProjectionWeights::Nvfp4Decode { packed, block_scale: dst.as_device_ptr(), input_global_scale, weight_global_scale }
 }
 
 #[test]
@@ -375,7 +430,7 @@ fn fused_gate_up_matches_separate_projections() {
             upload(&(0..K * N / 2 + 16).map(data).collect::<Vec<_>>()),
             upload(
                 &(0..K * N / 16)
-                    .map(|i| 0x20 + (data(i) & 15))
+                    .map(|i| if i % 1523 == 0 { 0x15 } else { 0x30 + (data(i) & 31) })
                     .collect::<Vec<_>>(),
             ),
             upload(&divisor.to_le_bytes()),
@@ -488,6 +543,18 @@ fn fused_gate_up_matches_separate_projections() {
         let mut b = vec![0; len + 256];
         copy_from_device_sync(&mut a, reference.as_device_ptr()).unwrap();
         copy_from_device_sync(&mut b, result.as_device_ptr()).unwrap();
+        if rows == 1 {
+            let [g, u] = [(); 2].map(|_| DeviceBuffer::alloc(bare_cuda::qwen35_kernels::DECODE_SCALE_BYTES).unwrap());
+            let gc = cache_scales(&kernels, &stream, gate, &g);
+            let uc = cache_scales(&kernels, &stream, up, &u);
+            assert!(!run(gc, up, true));
+            let mut cached = vec![0xff; len + 256];
+            copy_to_device_sync(result.as_device_ptr(), &cached).unwrap();
+            assert!(run(gc, uc, true));
+            stream.synchronize().unwrap();
+            copy_from_device_sync(&mut cached, result.as_device_ptr()).unwrap();
+            assert_eq!(cached.iter().zip(&b).position(|(a, b)| a != b), None);
+        }
         assert!(b[len..].iter().all(|&byte| byte == 0xff));
         assert_eq!(
             a.iter().zip(b).position(|(a, b)| *a != b),
