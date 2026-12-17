@@ -341,7 +341,11 @@ fn extend_draft_tree(
     margin_cap: f32,
 ) -> (Vec<u32>, Option<Vec<i32>>) {
     let max_nodes = max_nodes.min(MAX_VERIFY_B);
-    if margin_cap <= 0.0 || draft.len() >= max_nodes || remaining <= draft.len() || drafted == 0 {
+    if margin_cap <= 0.0
+        || drafted < 5
+        || draft.len() >= max_nodes
+        || remaining <= draft.len()
+    {
         return (draft, None);
     }
     let horizon = drafted.min(3).min(tree.alt.len()).min(tree.margin.len());
@@ -1231,5 +1235,16 @@ mod lookup_extension_tests {
             extend_draft_tree(two_forks.chain.clone(), 5, &two_forks, 8, 32, 2.2);
         assert_eq!(toks, vec![10, 11, 12, 13, 14, 15, 21, 22]);
         assert_eq!(parents, Some(vec![-1, 0, 1, 2, 3, 4, 0, 1]));
+
+        // Low-acceptance adaptive fallback (K = 2 < 5) stays linear to avoid extra MoE rows.
+        let short = DraftTree {
+            chain: vec![10, 11, 12],
+            alt: vec![21, 22],
+            alt_next: vec![Some(31), None],
+            margin: vec![0.3, 0.4],
+        };
+        let (toks, parents) = extend_draft_tree(short.chain.clone(), 2, &short, 8, 32, 2.2);
+        assert_eq!(toks, vec![10, 11, 12]);
+        assert!(parents.is_none());
     }
 }
