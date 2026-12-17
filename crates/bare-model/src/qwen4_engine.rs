@@ -64,7 +64,7 @@ fn tap_bytes(config: &Qwen4Config, context: usize, layers: usize) -> Result<usiz
 /// never need a `commit_context` call at all; the final `ctx_ring_len` rows reproduce
 /// the exact ring contents the unwindowed prefill would have left behind.
 pub fn dflash2_live_window_start(len: usize, ctx_ring_len: usize) -> usize {
-    len.saturating_sub(ctx_ring_len.max(1))
+    len.saturating_sub(ctx_ring_len)
 }
 
 impl<'a> Qwen4Startup<'a> {
