@@ -1,4 +1,4 @@
-# Recipe: `RadixArk/Qwen4-35B-A3B-NVFP4` on NVIDIA DGX Spark (BARE v0.8)
+# Recipe: `RadixArk/Qwen4-35B-A3B-NVFP4` on NVIDIA DGX Spark (BARE v0.9.1)
 
 Qwen4-35B-A3B is a 35 B-parameter text MoE with ~3 B active parameters per token:
 40 layers (30 Gated DeltaNet `linear_attention` + 10 QSA `full_attention` at layers
@@ -15,7 +15,7 @@ but are **not loaded**: BARE runs text-only and rejects `--image` requests.
 | Quantization | NVFP4 group-16 experts + FP8 PLE n-gram shards + BF16 dense (optional rowwise FP8 dense) |
 | Drafter | bundled `Dflash2/` (DFlash2, 5 taps) |
 | Verified on | BARE `sm_121a` CUDA backend (`--fp8-dense --spec`), CUDA 13.0, 1× NVIDIA DGX Spark (128 GB GB10) |
-| Context | default 262,144 tokens; hard cap 1,048,576 |
+| Context | default 262,144 tokens; opt-in 524,288 / 1,048,576 (`--max-seq-len`) |
 
 ## Measured DGX Spark (1× GB10) performance
 
@@ -23,20 +23,20 @@ Measured end-to-end on the real 35B `RadixArk/Qwen4-35B-A3B-NVFP4` checkpoint (s
 
 | Decode workload | Throughput | `mean_k` | Acceptance | Speedup vs plain |
 | :--- | ---: | ---: | ---: | ---: |
-| Copy / Edit (`SuffixLookup` + `DFlash2`, 384 tok HTTP) | **211.8 – 213.2 tok/s** | 7.68 | 99.4% | 4.14× |
-| Multi-turn `.bssd` warm prefix restore (128 tok HTTP) | **147.4 tok/s** | — | — | 2.88× |
-| Rust code generation (`effort=off`, 256 tok CLI / HTTP) | **140.9 / 135.3 tok/s** | 4.57 / 4.41 | 84.7% / 83.1% | 2.75× / 2.64× |
-| Strict JSON Schema (`DFA` + `DFlash2`, 220 tok HTTP) | **137.5 tok/s** | 4.68 | 86.4% | 2.69× |
-| Math & proof reasoning (`effort=high`, 384 tok HTTP) | **131.7 tok/s** | 4.36 | 83.1% | 2.57× |
-| Technical prose (`effort=off`, 256 tok HTTP) | **61.7 – 66.3 tok/s** | 1.72 – 1.91 | 44.7% – 46.2% | 1.21× – 1.29× |
+| Copy / Edit (`SuffixLookup` + `DFlash2`, 384 tok HTTP, v0.8) | **211.8 – 213.2 tok/s** | 7.68 | 99.4% | 4.14× |
+| Math & proof reasoning (`effort=high`, 384 tok HTTP, v0.9.1) | **163.8 tok/s** | 4.99 | 86.2% | 3.20× |
+| Multi-turn `.bssd` warm prefix restore (128 tok HTTP, v0.8) | **147.4 tok/s** | — | — | 2.88× |
+| Strict JSON Schema (`DFA` + `DFlash2`, 220 tok HTTP, v0.8) | **137.5 tok/s** | 4.68 | 86.4% | 2.69× |
+| Rust code generation (`effort=off`, 256 tok HTTP, v0.9.1) | **136.2 tok/s** | 4.06 | 81.7% | 2.66× |
+| Technical prose (`effort=off`, 256 tok HTTP, v0.9.1) | **82.4 tok/s** | 2.19 | 61.1% | 1.61× |
 | Plain target baseline (`top-8` W4A4 + FP8 dense, no drafter) | **51.2 tok/s** | 1.00 | — | 1.00× |
 
 | Cold HTTP prefill (`0%` prefix reuse) | Prompt tokens | Prefill throughput | Cold TTFT |
 | :--- | ---: | ---: | ---: |
-| `2k` | 2,209 | **1,445.2 tok/s** | **1.53 s** |
-| `8k` | 8,673 | **1,416.6 tok/s** | **6.12 s** |
-| `32k` | 34,990 | **1,349.6 tok/s** | **25.93 s** |
-| `128k` | 140,224 | **1,206.1 tok/s** | **116.26 s** |
+| `2k` (v0.9.1) | 2,068 | **3,176.4 tok/s** | **0.65 s** |
+| `8k` (v0.9.1) | 7,829 | **3,105.5 tok/s** | **2.52 s** |
+| `32k` (v0.9.1) | 31,511 | **3,026.6 tok/s** | **10.41 s** |
+| `128k` (v0.8) | 140,224 | **1,206.1 tok/s** | **116.26 s** |
 
 High-DPI benchmark cards: `../benchmarks/bare-qwen4-decode-benchmark.png` and `../benchmarks/bare-qwen4-prefill-benchmark.png`.
 
@@ -140,9 +140,11 @@ target/release/bare bench ~/Qwen4-35B-A3B --tokens 256 --max-seq-len 262144 \
 target/release/bare bench ~/Qwen4-35B-A3B --tokens 256 --max-seq-len 262144 \
   --fp8-dense --spec --warmup 1 --iters 3
 
-# Local direct chat (no HTTP server)
+# Local direct chat (no HTTP server), or connect to running servers
 target/release/bare chat ~/Qwen4-35B-A3B --max-tokens 256 --reasoning-effort low
 ```
+
+`bare run` also supports `--mode <exact|fast>` (`exact` is the bit-identical default; `fast` opts into tensor-core prefill) and sampling flags (`--temperature`, `--top-p`, `--top-k`, `--presence-penalty`, `--repetition-penalty`). In `bare chat`, `/model [id|url]` discovers local `bare serve` instances (`127.0.0.1:8080..=8089`) and switches models or adapters mid-session, and `Esc` / `Ctrl+C` cleanly cancels an in-flight turn (including stalled prefill) back to the prompt.
 
 `--spec` resolves `<model_dir>/Dflash2` automatically; `--drafter <path>` overrides
 it. When tokenizer files are present the 64K draft shortlist is attached
@@ -180,8 +182,17 @@ curl http://127.0.0.1:8080/v1/messages -H 'Content-Type: application/json' \
 Supported `reasoning_effort`: `off`, `low`, `high`, `xhigh` (also accepted by the
 Qwen4 chat encoder as `enable_thinking`/`reasoning_effort`). Tool calls use the
 Qwen4 XML protocol (`<|tool_call>` / `<|tool_call_end|>`) and are streamed as
-incremental tool-call deltas. Structured output accepts `response_format` with
-`json_schema`.
+incremental tool-call deltas with unique per-request IDs (`qwen4-serve-r{n}-{i}`
+in single-lane mode, `call_qwen4-r{n}-{choice}-{i}` in multi-lane batch mode).
+Structured output accepts `response_format` with `json_schema`.
+
+**Sampling & Agent Settings:** `bare serve` supports `temperature` (default `0.0`),
+`top_p` (default `1.0`), `top_k` (`0`/`-1` = disabled), `presence_penalty` (`-2.0..=2.0`,
+default `0.0`), and `repetition_penalty` (`(0.0..=4.0]`, default `1.0`). Defaults
+(`temperature=0, top_k=0, presence_penalty=0, repetition_penalty=1`) preserve the
+bit-exact `EXACT` greedy path; for interactive/agent harnesses (such as Hermes),
+`temperature=0.7, top_p=0.95, top_k=20, presence_penalty=0.5` is recommended to
+prevent greedy reasoning and tool-calling loops.
 
 Claude Code:
 
@@ -285,7 +296,7 @@ target/release/bare serve RadixArk/Qwen4-35B-A3B-NVFP4 --port 8080 \
   --lora hermes=dymoo/Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA --lora-merge \
   --ssd-cache-dir ~/.cache/bare/qwen4-ssd
 
-# Multi-LoRA hot-swapping + shared-weight multi-lane concurrent serving (--batch-lanes 2..=8)
+# Multi-LoRA hot-swapping + shared-weight multi-lane concurrent serving (--batch-lanes 2..=16)
 target/release/bare serve RadixArk/Qwen4-35B-A3B-NVFP4 --port 8080 \
   --fp8-dense --spec --batch-lanes 2 \
   --lora hermes=dymoo/Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA \
@@ -298,7 +309,7 @@ target/release/bare serve RadixArk/Qwen4-35B-A3B-NVFP4 --port 8080 \
 Per-request routing uses the OpenAI or Anthropic `"model"` field (`GET /v1/models`
 lists the base ID plus every loaded adapter): `<name>`, `<base_id>:<name>`, and
 `"base"` / `<base_id>:base` (unadapted) are accepted; unknown names return HTTP
-`404` (`model_not_found`). Interactively, `bare chat` supports `/model [id]` to
+`404` (`model_not_found`). Interactively, `bare chat` supports `/model [id|url]` to
 switch adapters mid-session. Every L1 GPU slot and `.bssd` NVMe prefix-cache entry
 mixes the active 128-bit `LoraFingerprint` into its header so distinct adapters
 never cross-contaminate DeltaNet/QSA states while v0.5 base `.bssd` files stay
