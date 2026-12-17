@@ -2095,6 +2095,15 @@ fn qwen4_tree_every_node_equals_plain_path() {
     let out = e.verify_accept_commit(&tokens, Some(&parents), 5).unwrap();
     assert_eq!(out.path, [0, 2, 4, 6, 7]);
     assert_eq!(out.emitted, [greedy[1], greedy[2], greedy[3], greedy[4], expected[7].0]);
+    let compacted_taps = taps_bytes(&e, 5);
+    let tap_row_len = expected[0].2.len();
+    for (slot, &node) in out.path.iter().enumerate() {
+        assert_eq!(
+            &compacted_taps[slot * tap_row_len..(slot + 1) * tap_row_len],
+            expected[node].2.as_slice(),
+            "compacted tap slot {slot} (tree node {node})"
+        );
+    }
     assert!(bits(e.logits()) == expected[7].1);
     let token = expected[7].0;
     e.decode_step(token).unwrap();
@@ -2105,7 +2114,39 @@ fn qwen4_tree_every_node_equals_plain_path() {
         e.decode_step(t).unwrap();
     }
     assert!(bits(e.logits()) == actual);
-    eprintln!("8/8 tree nodes identical, committed path and continuation identical");
+
+    // End-to-end multi-step DFlash2 greedy generation with single-pass tree verification enabled.
+    let mut target = engine_with(&dir, ExpertMode::W4A4, true);
+    target.set_cuda_graphs(true);
+    let mut plain_ids = vec![target.prefill(&prompt).unwrap()];
+    while plain_ids.len() < 24 {
+        let next_tok = target.decode_step(*plain_ids.last().unwrap()).unwrap();
+        plain_ids.push(next_tok);
+    }
+    let plain_final_logits = bits(target.logits());
+    target.reset_caches().unwrap();
+    let mut drafter = DFlash2Engine::load(
+        &dir.join("Dflash2"),
+        &target,
+        &MemoryGuard::new(Default::default()),
+        512,
+    )
+    .unwrap();
+    let mut lookup = SuffixLookup::new(&prompt);
+    let spec_out = bare_model::qwen4_spec::generate_dflash2_greedy(
+        &mut target,
+        &mut drafter,
+        &prompt,
+        SpecOptions {
+            max_new_tokens: 24,
+            draft_steps: 5,
+        },
+        Some(&mut lookup),
+    )
+    .unwrap();
+    assert_eq!(spec_out.generation.token_ids, plain_ids);
+    assert!(bits(target.logits()) == plain_final_logits);
+    eprintln!("8/8 tree nodes identical, compacted taps, committed path, and 24-token DFlash2 tree generation identical");
 }
 
 #[test]

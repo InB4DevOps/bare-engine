@@ -235,15 +235,24 @@ pub enum Qwen4StepKind {
     Decode,
     /// Tentative block (M <= 8); state is untouched until `commit`.
     Verify,
+    /// Tentative parent-before-child tree block (M <= 8); state is untouched.
+    VerifyTree { parents: [i32; MAX_VERIFY_B] },
     /// Verify + device-side greedy acceptance + commit (single CUDA graph).
     VerifyAccept { budget: usize },
+    /// Single-pass tree verify + device-side greedy tree acceptance + path-compacting commit.
+    VerifyAcceptTree {
+        parents: [i32; MAX_VERIFY_B],
+        budget: usize,
+    },
 }
 
 /// Result of a device-resident forward.
 pub struct Qwen4DeviceStep {
     /// Greedy argmax of each verified row, of the committed row otherwise (accepted rows only
-    /// for `VerifyAccept`).
+    /// for `VerifyAccept` / `VerifyAcceptTree`).
     pub argmax: Vec<u32>,
+    /// Accepted tree node indices `0..accepted` for `VerifyAcceptTree` (empty otherwise).
+    pub path: Vec<usize>,
     /// Device f32 logits `[logit_rows, vocab]`, valid until the next forward.
     pub logits: u64,
     pub logit_rows: usize,
@@ -1255,10 +1264,11 @@ impl Qwen4Engine {
         Ok(next)
     }
 
-    /// Evaluate a parent-before-child tree without committing any node. Each
-    /// leaf uses one causal verify block. Siblings never share tentative state.
-    /// The visitor sees each node once, in path order within each leaf, and
-    /// can inspect logits and taps at the supplied row before scratch is reused.
+    /// Evaluate a parent-before-child tree without committing any node. On CUDA
+    /// (when `pos + n <= max_seq_len`), evaluates the entire tree in one single
+    /// forward pass; otherwise falls back to one causal verify block per leaf.
+    /// The visitor sees each node once and can inspect logits and taps at the
+    /// supplied row before scratch is reused.
     pub fn verify_tree_nodes(
         &mut self,
         tokens: &[u32],
@@ -1272,6 +1282,19 @@ impl Qwen4Engine {
             || !self.pending.is_empty()
         {
             return Err("invalid Qwen4 verification tree or pending block".into());
+        }
+        if self.device && n <= self.max_seq_len - self.pos() {
+            let mut par = [-1i32; MAX_VERIFY_B];
+            par[..n].copy_from_slice(parents);
+            let step = self.run_device(tokens, Qwen4StepKind::VerifyTree { parents: par })?;
+            self.rows = Logits::device(step.logits, step.logit_rows);
+            self.rows_committed = false;
+            self.pending.extend_from_slice(tokens);
+            for i in 0..n {
+                visit(self, i, i);
+            }
+            self.commit_verified(0)?;
+            return Ok(step.argmax);
         }
         let mut tops = vec![0; n];
         let mut seen = [false; MAX_VERIFY_B];
@@ -1312,6 +1335,45 @@ impl Qwen4Engine {
         parents: &[i32],
         budget: usize,
     ) -> Result<AcceptOutcome, String> {
+        let n = tokens.len();
+        if !(1..=MAX_VERIFY_B).contains(&n)
+            || parents.len() != n
+            || parents[0] != -1
+            || parents
+                .iter()
+                .enumerate()
+                .skip(1)
+                .any(|(i, &p)| p < 0 || p as usize >= i)
+            || tokens.iter().any(|&t| t as usize >= self.vocab_size())
+            || !self.pending.is_empty()
+        {
+            return Err("invalid Qwen4 verification tree or pending block".into());
+        }
+        if self.device && n <= self.max_seq_len - self.pos() {
+            let mut par = [-1i32; MAX_VERIFY_B];
+            par[..n].copy_from_slice(parents);
+            let step =
+                self.run_device(tokens, Qwen4StepKind::VerifyAcceptTree { parents: par, budget })?;
+            let emitted = step.argmax;
+            let path = step.path;
+            let last = *emitted
+                .last()
+                .ok_or("Qwen4 device tree acceptance emitted nothing")?;
+            let hit_stop = self.eos_token_ids().contains(&last) || emitted.len() == budget;
+            self.track_lora_commit();
+            for &idx in &path {
+                self.prefix.push(tokens[idx]);
+            }
+            self.committed_from_device();
+            self.rows = Logits::default();
+            self.rows_committed = false;
+            return Ok(AcceptOutcome {
+                path,
+                emitted,
+                hit_stop,
+                taps: self.taps_ptr(),
+            });
+        }
         let tops = self.verify_tree_nodes(tokens, parents, |_, _, _| {})?;
         let mut path = vec![0];
         let mut emitted = Vec::new();

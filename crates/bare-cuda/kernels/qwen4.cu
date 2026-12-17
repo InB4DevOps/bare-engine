@@ -3516,63 +3516,131 @@ __device__ __forceinline__ int dense_slice(const DenseGroup& group, int& tile) {
     return p;
 }
 
+__device__ __forceinline__ void fp8x8_to_f32(uint32_t w0, uint32_t w1, float (&f)[8]) {
+    const uint32_t w[2] = {w0, w1};
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(w[i] >> (16 * j)), __NV_E4M3);
+            __half2 h;
+            memcpy(&h, &hr, sizeof(h));
+            const float2 v = __half22float2(h);
+            f[4 * i + 2 * j] = v.x;
+            f[4 * i + 2 * j + 1] = v.y;
+        }
+    }
+}
+
 // Preserve the reference lane assignment: FP8 uses 16-wide chunks, BF16 uses 8.
-// Process each FP8 chunk in two halves to bound the live weight registers.
+// Process each FP8 chunk in two halves to bound the live weight registers while
+// issuing a single 128-bit weight load per 16-byte chunk and unpacking only 8 E4M3 values per half.
 template<bool FP8>
 __device__ __forceinline__ void dense_four(const DenseSlice& d, const bf16* x, long long ldx,
                                           int m, int k, int n, int out_f32) {
     const int lane = threadIdx.x & 31;
     const int r0 = blockIdx.y * 8;
+    const int nr = min(8, m - r0);
+    if (nr <= 0) return;
     float acc[4][8] = {};
     constexpr int width = FP8 ? 16 : 8;
-    const bool aligned = !(k & 7) && !(ldx & 7);
-    for (int base = lane * width; base < k; base += 32 * width) {
-#pragma unroll 1
-        for (int off = 0; off < width && base + off < k; off += 8) {
-            const int k0 = base + off;
-            float w[4][8] = {};
+    const bool aligned = !(k & (width - 1)) && !(ldx & 7);
+    if (FP8 && aligned && nr == 1) {
+        for (int base = lane * 16; base < k; base += 512) {
+            uint4 w16[4];
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
-                if (n + c >= d.n) continue;
-                const long long idx = (long long)(n + c) * k + k0;
-                if (FP8) {
-                    const auto* a = static_cast<const uint8_t*>(d.w) + idx;
-                    if (aligned) {
-                        uint2 bits = __ldg(reinterpret_cast<const uint2*>(a));
-                        float f[16];
-                        fp8x16_to_f32(make_uint4(bits.x, bits.y, 0, 0), f);
+                w16[c] = (n + c < d.n)
+                    ? __ldg(reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(d.w) + (long long)(n + c) * k + base))
+                    : make_uint4(0, 0, 0, 0);
+            }
+            float xv0[8], xv1[8];
+            load8(x + (long long)r0 * ldx + base, xv0);
+            load8(x + (long long)r0 * ldx + base + 8, xv1);
 #pragma unroll
-                        for (int i = 0; i < 8; ++i) w[c][i] = f[i];
+            for (int c = 0; c < 4; ++c) {
+                float wf[8];
+                fp8x8_to_f32(w16[c].x, w16[c].y, wf);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[c][0] = fmaf(wf[i], xv0[i], acc[c][0]);
+                fp8x8_to_f32(w16[c].z, w16[c].w, wf);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[c][0] = fmaf(wf[i], xv1[i], acc[c][0]);
+            }
+        }
+    } else if (FP8 && aligned) {
+        for (int base = lane * 16; base < k; base += 512) {
+            uint4 w16[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                w16[c] = (n + c < d.n)
+                    ? __ldg(reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(d.w) + (long long)(n + c) * k + base))
+                    : make_uint4(0, 0, 0, 0);
+            }
+#pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+                const int k0 = base + half * 8;
+                float w[4][8];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    if (half == 0) fp8x8_to_f32(w16[c].x, w16[c].y, w[c]);
+                    else fp8x8_to_f32(w16[c].z, w16[c].w, w[c]);
+                }
+                for (int r = 0; r < nr; ++r) {
+                    float xv[8];
+                    load8(x + (long long)(r0 + r) * ldx + k0, xv);
+#pragma unroll
+                    for (int c = 0; c < 4; ++c)
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) acc[c][r] = fmaf(w[c][i], xv[i], acc[c][r]);
+                }
+            }
+        }
+    } else {
+        const bool align8 = !(k & 7) && !(ldx & 7);
+        for (int base = lane * width; base < k; base += 32 * width) {
+#pragma unroll 1
+            for (int off = 0; off < width && base + off < k; off += 8) {
+                const int k0 = base + off;
+                float w[4][8] = {};
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    if (n + c >= d.n) continue;
+                    const long long idx = (long long)(n + c) * k + k0;
+                    if (FP8) {
+                        const auto* a = static_cast<const uint8_t*>(d.w) + idx;
+                        if (align8) {
+                            uint2 bits = __ldg(reinterpret_cast<const uint2*>(a));
+                            fp8x8_to_f32(bits.x, bits.y, w[c]);
+                        } else {
+#pragma unroll
+                            for (int i = 0; i < 8; ++i)
+                                if (k0 + i < k) w[c][i] = fp8_e4m3_to_f32(a[i]);
+                        }
                     } else {
+                        const auto* a = static_cast<const bf16*>(d.w) + idx;
+                        if (align8) load8(a, w[c]);
+                        else {
 #pragma unroll
-                        for (int i = 0; i < 8; ++i)
-                            if (k0 + i < k) w[c][i] = fp8_e4m3_to_f32(a[i]);
+                            for (int i = 0; i < 8; ++i)
+                                if (k0 + i < k) w[c][i] = bf(a[i]);
+                        }
                     }
-                } else {
-                    const auto* a = static_cast<const bf16*>(d.w) + idx;
-                    if (aligned) load8(a, w[c]);
+                }
+                for (int r = 0; r < nr; ++r) {
+                    const bf16* a = x + (long long)(r0 + r) * ldx + k0;
+                    float xv[8] = {};
+                    if (align8) load8(a, xv);
                     else {
 #pragma unroll
                         for (int i = 0; i < 8; ++i)
-                            if (k0 + i < k) w[c][i] = bf(a[i]);
+                            if (k0 + i < k) xv[i] = bf(a[i]);
                     }
+#pragma unroll
+                    for (int c = 0; c < 4; ++c)
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) acc[c][r] = fmaf(w[c][i], xv[i], acc[c][r]);
                 }
-            }
-#pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                if (r0 + r >= m) continue;
-                const bf16* a = x + (r0 + r) * ldx + k0;
-                float xv[8] = {};
-                if (aligned) load8(a, xv);
-                else {
-#pragma unroll
-                    for (int i = 0; i < 8; ++i)
-                        if (k0 + i < k) xv[i] = bf(a[i]);
-                }
-#pragma unroll
-                for (int c = 0; c < 4; ++c)
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) acc[c][r] = fmaf(w[c][i], xv[i], acc[c][r]);
             }
         }
     }
@@ -3580,14 +3648,12 @@ __device__ __forceinline__ void dense_four(const DenseSlice& d, const bf16* x, l
     for (int c = 0; c < 4; ++c) {
         if (n + c >= d.n) continue;
         const float scale = FP8 ? __ldg(d.scale + n + c) : 1.f;
-#pragma unroll
-        for (int r = 0; r < 8; ++r) {
+        for (int r = 0; r < nr; ++r) {
             float v = warp_sum(acc[c][r]) * scale;
-            if (!lane && r0 + r < m) dense_store(d.y, d.ldy, r0 + r, n + c, v, out_f32);
+            if (!lane) dense_store(d.y, d.ldy, r0 + r, n + c, v, out_f32);
         }
     }
 }
-
 extern "C" __global__ void __launch_bounds__(128) qwen4_dense_gemv_grouped(
     const __grid_constant__ DenseGroup group, const bf16* x, long long ldx, int m, int k, int out_f32) {
     int tile = blockIdx.x;
@@ -3895,4 +3961,711 @@ extern "C" __global__ void qwen4_hc_up_mix_fast(
         sum += rbf(rbf(sigmoid_f(bf(dots[i]))) * bf(normed[i]));
     }
     mixed[row * 2048 + col] = f2bf(sum * 0.25f);
+}
+
+// =======================================================================================
+// 4.9 Single-pass speculative tree verification & path-compacting commit (M <= 8).
+// `parents[0..M]` is a parent-before-child tree (`parents[0] == -1`, `0 <= parents[r] < r`
+// for `r >= 1`). Every row `r` is evaluated at sequence position `base + depth[r]` along
+// its exact root-to-node ancestor path `anc[0..=depth[r]]`, producing bit-identical values
+// to running that chain standalone. On acceptance, `d_path[0..*acc]` (`0 = d_path[0] <
+// d_path[1] < ...`) records the accepted node indices and commits only that path in place.
+// =======================================================================================
+__device__ __forceinline__ int tree_ancestors(const int* __restrict__ parents, int r, int (&anc)[8]) {
+    int rev[8];
+    int len = 0;
+    int cur = r;
+#pragma unroll
+    for (int step = 0; step < 8; ++step) {
+        if (cur >= 0) {
+            rev[len++] = cur;
+            cur = __ldg(parents + cur);
+        }
+    }
+    const int d = len - 1;
+    for (int i = 0; i < len; ++i) anc[i] = rev[d - i];
+    return d;
+}
+
+// PLE n-gram hash + FP8 gather over a parent-before-child tree (non-committing verify).
+// grid M, block 256 (16 heads x 16 threads x 8 bytes).
+extern "C" __global__ void qwen4_ple_hash_gather_tree_fp8_to_bf16(
+    const uint32_t* __restrict__ hist, const int* __restrict__ ids, const int* __restrict__ parents,
+    int M, int eos, const long long* __restrict__ mult, const long long* __restrict__ vocab,
+    const long long* __restrict__ offs, const unsigned long long* __restrict__ shard_ptrs,
+    long long shard_rows, float scale, bf16* __restrict__ emb) {
+    const int t = blockIdx.x;
+    if (t >= M) return;
+    const int heads = 16, head_dim = 128, ngram_heads = 8;
+    const int h = threadIdx.x / 16, sub = threadIdx.x % 16;
+    if (h >= heads) return;
+    const uint32_t h0 = hist[0], h1 = hist[1];
+    const int p1 = __ldg(parents + t);
+    const int p2 = p1 >= 0 ? __ldg(parents + p1) : -1;
+    const long long t0 = ids[t];
+    const long long t1 = p1 < 0 ? (long long)h1 : (long long)ids[p1];
+    const long long prev2 = p1 < 0 ? (long long)h0 : (p2 < 0 ? (long long)h1 : (long long)ids[p2]);
+    const long long t2 = (t1 == (long long)eos) ? (long long)eos : prev2;
+    unsigned long long key = (unsigned long long)t0 * (unsigned long long)mult[0];
+    key ^= (unsigned long long)t1 * (unsigned long long)mult[1];
+    if (h >= ngram_heads) key ^= (unsigned long long)t2 * (unsigned long long)mult[2];
+    const long long vs = vocab[h];
+    long long rem = ((long long)key) % vs;
+    if (rem < 0) rem += vs;
+    const long long row = rem + offs[h];
+    const long long shard = row / shard_rows;
+    const long long local = row - shard * shard_rows;
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(shard_ptrs[shard]) + local * head_dim;
+    bf16* dst = emb + (long long)t * heads * head_dim + h * head_dim;
+    for (int j = sub * 8; j < head_dim; j += 128) {
+        uint2 u = *reinterpret_cast<const uint2*>(src + j);
+        uint8_t b[8];
+        *reinterpret_cast<uint2*>(b) = u;
+        uint32_t o[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            uint32_t lo = f2bf(fp8_e4m3_to_f32(b[2 * i]) * scale);
+            uint32_t hi = f2bf(fp8_e4m3_to_f32(b[2 * i + 1]) * scale);
+            o[i] = lo | (hi << 16);
+        }
+        *reinterpret_cast<uint4*>(dst + j) = make_uint4(o[0], o[1], o[2], o[3]);
+    }
+}
+
+// PLE conv + residual add over a verify tree (M <= 8, non-committing). grid 4H / 256, block 256.
+extern "C" __global__ void qwen4_ple_conv_add_tree_bf16(
+    bf16* __restrict__ x, const bf16* __restrict__ v, const float* __restrict__ gate,
+    const bf16* __restrict__ n_rows, const bf16* __restrict__ conv_state,
+    const bf16* __restrict__ conv_w, const int* __restrict__ parents, int M) {
+    const int C = 4 * PLE_H;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int s = c / PLE_H, cc = c % PLE_H;
+    ConvCtx<3> cx = {};
+    conv_load_state<3>(cx, conv_state, C, c);
+    float wf[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) wf[j] = bf(conv_w[(long long)c * 4 + j]);
+    for (int r = 0; r < M; ++r) {
+        int anc[8];
+        const int d = tree_ancestors(parents, r, anc);
+        float acc = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int vi = d + 3 * j;
+            float val = 0.0f;
+            if (vi < 9) {
+#pragma unroll
+                for (int k = 0; k < 9; ++k)
+                    if (k == vi) val = cx.st[k];
+            } else {
+                val = bf(n_rows[(long long)anc[vi - 9] * C + c]);
+            }
+            acc = fmaf(wf[j], val, acc);
+        }
+        const float cv = rbf(silu_f(rbf(acc)));
+        const float gd = ple_gated(gate[r * 4 + s], bf(v[(long long)r * PLE_H + cc]));
+        const float o = rbf(gd + cv);
+        x[(long long)r * C + c] = f2bf(bf(x[(long long)r * C + c]) + o);
+    }
+}
+
+// PLE commit along accepted tree path `d_path[0..n)`. grid 4H / 256, block 256.
+extern "C" __global__ void qwen4_ple_commit_tree_state(
+    uint32_t* __restrict__ hist, bf16* __restrict__ conv_state, const int* __restrict__ ids,
+    const bf16* __restrict__ n_rows, const int* __restrict__ d_path, int n_host,
+    const int* __restrict__ d_n) {
+    const int C = 4 * PLE_H;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = resolve_n(n_host, d_n);
+    if (n <= 0 || c >= C) return;
+    if (c == 0) {
+        const uint32_t h1 = hist[1];
+        hist[0] = n >= 2 ? (uint32_t)ids[d_path[n - 2]] : h1;
+        hist[1] = (uint32_t)ids[d_path[n - 1]];
+    }
+    ConvCtx<3> cx;
+    conv_load_state<3>(cx, conv_state, C, c);
+    float nv[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        const int vi = n + i;
+        if (vi < 9) {
+            float v = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 9; ++k)
+                if (k == vi) v = cx.st[k];
+            nv[i] = v;
+        } else {
+            nv[i] = bf(n_rows[(long long)d_path[vi - 9] * C + c]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 9; ++i) conv_state[(long long)i * C + c] = f2bf(nv[i]);
+}
+
+// DeltaNet depthwise conv + SiLU over a verify tree (M <= 8, non-committing). grid C / 256, block 256.
+extern "C" __global__ void qwen4_deltanet_conv_silu_tree_bf16(
+    const bf16* __restrict__ in, bf16* __restrict__ out, const bf16* __restrict__ state,
+    const bf16* __restrict__ w, const int* __restrict__ parents, int M, int C) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    ConvCtx<1> cx = {};
+    conv_load_state<1>(cx, state, C, c);
+    float wf[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) wf[j] = bf(w[(long long)c * 4 + j]);
+    for (int r = 0; r < M; ++r) {
+        int anc[8];
+        const int d = tree_ancestors(parents, r, anc);
+        float acc = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int vi = d + j;
+            float val = 0.0f;
+            if (vi < 3) {
+#pragma unroll
+                for (int k = 0; k < 3; ++k)
+                    if (k == vi) val = cx.st[k];
+            } else {
+                val = bf(in[(long long)anc[vi - 3] * C + c]);
+            }
+            acc = fmaf(wf[j], val, acc);
+        }
+        out[(long long)r * C + c] = f2bf(silu_f(rbf(acc)));
+    }
+}
+
+// DeltaNet conv commit along accepted tree path `d_path[0..n)`. grid C / 256, block 256.
+extern "C" __global__ void qwen4_deltanet_conv_commit_tree_bf16(
+    bf16* __restrict__ state, const bf16* __restrict__ in, int C,
+    const int* __restrict__ d_path, int n_host, const int* __restrict__ d_n) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int n = resolve_n(n_host, d_n);
+    if (n <= 0) return;
+    ConvCtx<1> cx;
+    conv_load_state<1>(cx, state, C, c);
+    float nv[3];
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int vi = n + i;
+        if (vi < 3) {
+            float v = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 3; ++k)
+                if (k == vi) v = cx.st[k];
+            nv[i] = v;
+        } else {
+            nv[i] = bf(in[(long long)d_path[vi - 3] * C + c]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 3; ++i) state[(long long)i * C + c] = f2bf(nv[i]);
+}
+
+// Recurrent Gated DeltaNet tree verify (`write_state == 0`, using `fork_lo` for slots 0..3 and
+// `fork_hi` for slots 4..7 only at nodes referenced out-of-line) and path commit (`write_state == 1`,
+// replaying `d_path[0..n)` in registers). grid 32, block 256.
+extern "C" __global__ void __launch_bounds__(256) qwen4_deltanet_recurrent_tree_m8(
+    const bf16* __restrict__ qkv, int ld_qkv, const bf16* __restrict__ a, const bf16* __restrict__ b, int ld_ab,
+    const bf16* __restrict__ A_log, const bf16* __restrict__ dt_bias, float* __restrict__ state,
+    float* __restrict__ fork_lo, float* __restrict__ fork_hi, bf16* __restrict__ o,
+    const int* __restrict__ parents, const int* __restrict__ d_path, int M, int write_state,
+    int n_host, const int* __restrict__ d_n) {
+    __shared__ float sq[DN_D], sk[DN_D], sv[DN_D];
+    __shared__ float sgb[2];
+    const int h = blockIdx.x, hk = h / 2;
+    const int tid = threadIdx.x, j = tid >> 1, half = tid & 1, lane = tid & 31, wid = tid >> 5;
+    const int n_steps = write_state ? min(resolve_n(n_host, d_n), M) : M;
+    if (n_steps <= 0) return;
+
+    int par[8];
+    bool need_save[8] = {};
+    if (!write_state) {
+        for (int u = 0; u < M; ++u) par[u] = __ldg(parents + u);
+        for (int u = 1; u < M; ++u) {
+            const int p = par[u];
+            if (p >= 0 && p != u - 1) need_save[p] = true;
+        }
+    }
+
+    const long long head_elems = (long long)DN_D * DN_D;
+    const long long state_elems = (long long)DN_HV * head_elems;
+    auto fork_slot = [&](int slot) -> float* {
+        float* base = (slot < 4) ? fork_lo : fork_hi;
+        const int idx = (slot < 4) ? slot : (slot - 4);
+        return base + (long long)idx * state_elems + (long long)h * head_elems;
+    };
+
+    float* st = state + (long long)h * head_elems;
+    float S[64];
+#pragma unroll
+    for (int i = 0; i < 64; ++i) S[i] = st[(half * 64 + i) * DN_D + j];
+    const float inv_sqrt_d = 11.313708498984761f;
+
+    for (int step = 0; step < n_steps; ++step) {
+        const int t = write_state ? __ldg(d_path + step) : step;
+        if (!write_state && step > 0 && par[step] != step - 1) {
+            const float* fsrc = fork_slot(par[step]);
+#pragma unroll
+            for (int i = 0; i < 64; ++i) S[i] = fsrc[(half * 64 + i) * DN_D + j];
+        }
+        const bf16* row = qkv + (long long)t * ld_qkv;
+        if (wid < 2) {
+            const bf16* src = row + (wid == 0 ? 0 : DN_HK * DN_D) + hk * DN_D;
+            float f[4];
+            float ss = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                f[i] = bf(src[lane * 4 + i]);
+                ss = fmaf(f[i], f[i], ss);
+            }
+            ss = warp_sum(ss);
+            const float r = rsqrtf(ss + 1e-6f);
+            float* dst = wid == 0 ? sq : sk;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = wid == 0 ? (f[i] * r) / inv_sqrt_d : f[i] * r;
+        } else if (wid < 6) {
+            const int c = (wid - 2) * 32 + lane;
+            sv[c] = bf(row[2 * DN_HK * DN_D + h * DN_D + c]);
+        } else if (tid == 192) {
+            float g, beta;
+            dn_gate_beta(a + (long long)t * ld_ab, b + (long long)t * ld_ab, A_log, dt_bias, h, g, beta);
+            sgb[0] = expf(g);
+            sgb[1] = beta;
+        }
+        __syncthreads();
+        const float eg = sgb[0], beta = sgb[1];
+        float kv = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 64; ++i) {
+            S[i] *= eg;
+            kv = fmaf(S[i], sk[half * 64 + i], kv);
+        }
+        kv += __shfl_xor_sync(0xFFFFFFFFu, kv, 1);
+        const float delta = (sv[j] - kv) * beta;
+        float out = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 64; ++i) {
+            S[i] = fmaf(sk[half * 64 + i], delta, S[i]);
+            out = fmaf(S[i], sq[half * 64 + i], out);
+        }
+        out += __shfl_xor_sync(0xFFFFFFFFu, out, 1);
+        if (o && half == 0) o[((long long)t * DN_HV + h) * DN_D + j] = f2bf(out);
+        if (!write_state && need_save[step]) {
+            float* fdst = fork_slot(step);
+#pragma unroll
+            for (int i = 0; i < 64; ++i) fdst[(half * 64 + i) * DN_D + j] = S[i];
+        }
+        __syncthreads();
+    }
+    if (write_state) {
+#pragma unroll
+        for (int i = 0; i < 64; ++i) st[(half * 64 + i) * DN_D + j] = S[i];
+    }
+}
+
+// QSA q/k/v prep for a verify tree: RoPE at `base + depth[r]`, KV stored in collision-free
+// slot `base + r`. grid (18, M), block 256.
+extern "C" __global__ void qwen4_qsa_qkv_prep_tree_bf16(
+    const bf16* __restrict__ qg, const bf16* __restrict__ kp, const bf16* __restrict__ vp,
+    const bf16* __restrict__ q_norm_w, const bf16* __restrict__ k_norm_w, bf16* __restrict__ q_out,
+    bf16* __restrict__ k_cache, bf16* __restrict__ v_cache, const int* __restrict__ block_table,
+    int page_size, const int* __restrict__ parents, int M, int base_pos,
+    const int* __restrict__ d_pos, float theta, float eps) {
+    __shared__ float xs[QSA_HD];
+    __shared__ float red[32];
+    const int hx = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
+    if (r >= M) return;
+    int anc[8];
+    const int depth = tree_ancestors(parents, r, anc);
+    const int base = d_pos ? __ldg(d_pos) : base_pos;
+    const int rope_pos = base + depth;
+    const int slot_pos = base + r;
+    if (hx < QSA_NH) {
+        const float v = bf(qg[(long long)r * QSA_NH * 2 * QSA_HD + hx * 2 * QSA_HD + d]);
+        const float o = head_norm_rope(v, q_norm_w, eps, QSA_HD, rope_pos, theta, xs, red);
+        q_out[((long long)r * QSA_NH + hx) * QSA_HD + d] = f2bf(o);
+    } else {
+        const int j = hx - QSA_NH;
+        const float v = bf(kp[(long long)r * QSA_NKV * QSA_HD + j * QSA_HD + d]);
+        const float o = head_norm_rope(v, k_norm_w, eps, QSA_HD, rope_pos, theta, xs, red);
+        const long long row = qsa_cache_row(slot_pos, block_table, page_size);
+        k_cache[(row * QSA_NKV + j) * QSA_HD + d] = f2bf(o);
+        v_cache[(row * QSA_NKV + j) * QSA_HD + d] = vp[(long long)r * QSA_NKV * QSA_HD + j * QSA_HD + d];
+    }
+}
+
+// QSA tree indexer prep: RoPE `iq` at `base + depth[r]`; store raw `ik` at `raw_tail[base % 4 + r]`.
+// grid (5, M), block 128.
+extern "C" __global__ void qwen4_qsa_indexer_prep_tree_bf16(
+    const bf16* __restrict__ iqk, const bf16* __restrict__ q_ln_w, bf16* __restrict__ iq_out,
+    bf16* __restrict__ raw_tail, const int* __restrict__ parents, int M, int base_pos,
+    const int* __restrict__ d_pos, float theta, float eps) {
+    __shared__ float xs[IDX_HD];
+    __shared__ float red[32];
+    const int hx = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
+    if (r >= M) return;
+    int anc[8];
+    const int depth = tree_ancestors(parents, r, anc);
+    const int base = d_pos ? __ldg(d_pos) : base_pos;
+    const bf16* row = iqk + (long long)r * (IDX_NH + 1) * IDX_HD;
+    if (hx < IDX_NH) {
+        const float v = bf(row[hx * IDX_HD + d]);
+        const float o = head_norm_rope(v, q_ln_w, eps, IDX_HD, base + depth, theta, xs, red);
+        iq_out[((long long)r * IDX_NH + hx) * IDX_HD + d] = f2bf(o);
+    } else {
+        raw_tail[(long long)(base % IDX_R + r) * IDX_HD + d] = row[IDX_NH * IDX_HD + d];
+    }
+}
+
+// Coalesced 8-row block scorer for all committed blocks `b < base / 4` (shared across every
+// node of the verify tree without mutating `block_keys`). grid (ceil(max_blocks / 32), 1), block 128.
+extern "C" __global__ void __launch_bounds__(128, 6) qwen4_qsa_block_scores_committed_r8(
+    const bf16* __restrict__ iq, const bf16* __restrict__ block_keys, int M, int base_pos,
+    const int* __restrict__ d_pos, float* __restrict__ scores, int max_blocks) {
+    __shared__ __align__(16) bf16 sq[QSA_BS_RTILE][IDX_NH * IDX_HD];
+    __shared__ __align__(16) bf16 sk[QSA_BS_BTILE][QSA_BS_KS];
+    const int r0 = blockIdx.y * QSA_BS_RTILE;
+    if (r0 >= M) return;
+    const int nr = min(QSA_BS_RTILE, M - r0);
+    const int base = d_pos ? __ldg(d_pos) : base_pos;
+    const int c_base = base / IDX_R;
+    const int b0 = blockIdx.x * QSA_BS_BTILE;
+    if (b0 >= c_base) return;
+
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    const int nb = min(QSA_BS_BTILE, c_base - b0);
+
+    const int total_q16 = nr * (IDX_NH * IDX_HD / 8);
+    const uint4* iq_src = reinterpret_cast<const uint4*>(iq + (long long)r0 * IDX_NH * IDX_HD);
+    uint4* sq_dst = reinterpret_cast<uint4*>(&sq[0][0]);
+    for (int i = tid; i < total_q16; i += 128) sq_dst[i] = __ldg(iq_src + i);
+
+    for (int i = tid; i < (nb << 4); i += 128) {
+        const int bk = i >> 4, seg = i & 15;
+        *reinterpret_cast<uint4*>(&sk[bk][seg * 8]) =
+            __ldg(reinterpret_cast<const uint4*>(block_keys + (long long)(b0 + bk) * IDX_HD + seg * 8));
+    }
+    __syncthreads();
+
+    if (lane >= nb) return;
+    const int rr0 = 2 * w;
+    if (rr0 >= nr) return;
+    const bool has_r1 = (rr0 + 1) < nr;
+
+    float d0[IDX_NH] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float d1[IDX_NH] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int e0 = 0; e0 < IDX_HD; e0 += 8) {
+        float kf[8];
+        load8(&sk[lane][e0], kf);
+#pragma unroll
+        for (int hh = 0; hh < IDX_NH; ++hh) {
+            float qf0[8];
+            load8(&sq[rr0][hh * IDX_HD + e0], qf0);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) d0[hh] = fmaf(qf0[e], kf[e], d0[hh]);
+            if (has_r1) {
+                float qf1[8];
+                load8(&sq[rr0 + 1][hh * IDX_HD + e0], qf1);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) d1[hh] = fmaf(qf1[e], kf[e], d1[hh]);
+            }
+        }
+    }
+
+    const int b = b0 + lane;
+    float tot0 = 0.0f;
+#pragma unroll
+    for (int hh = 0; hh < IDX_NH; ++hh) tot0 += fmaxf(d0[hh], 0.0f);
+    scores[(long long)(r0 + rr0) * max_blocks + b] = tot0 / 11.313708498984761f;
+    if (has_r1) {
+        float tot1 = 0.0f;
+#pragma unroll
+        for (int hh = 0; hh < IDX_NH; ++hh) tot1 += fmaxf(d1[hh], 0.0f);
+        scores[(long long)(r0 + rr0 + 1) * max_blocks + b] = tot1 / 11.313708498984761f;
+    }
+}
+
+// Per-node local block-key synthesis & scoring for the <= 2 blocks in `[base / 4, (base + depth + 1) / 4)`
+// completed along node `r`'s ancestor path, without writing `block_keys`. grid M, block 128.
+extern "C" __global__ void qwen4_qsa_tree_local_scores_bf16(
+    const bf16* __restrict__ iq, const bf16* __restrict__ raw_tail, const bf16* __restrict__ k_ln_w,
+    const int* __restrict__ parents, int M, int base_pos, const int* __restrict__ d_pos,
+    float theta, float eps, float* __restrict__ scores, int max_blocks) {
+    __shared__ float xs[IDX_HD];
+    __shared__ float red[32];
+    __shared__ bf16 kb[IDX_HD];
+    const int r = blockIdx.x, d = threadIdx.x;
+    if (r >= M) return;
+    int anc[8];
+    const int depth = tree_ancestors(parents, r, anc);
+    const int base = d_pos ? __ldg(d_pos) : base_pos;
+    const int c_base = base / IDX_R;
+    const int c_end = (base + depth + 1) / IDX_R;
+    const int rem = base % IDX_R;
+    for (int b = c_base; b < c_end; ++b) {
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < IDX_R; ++j) {
+            const int tp = IDX_R * b + j;
+            const int slot = (tp < base) ? (tp - IDX_R * c_base) : (rem + anc[tp - base]);
+            s += bf(raw_tail[(long long)slot * IDX_HD + d]);
+        }
+        const float mean = rbf(s / (float)IDX_R);
+        const float o = head_norm_rope(mean, k_ln_w, eps, IDX_HD, IDX_R * b, theta, xs, red);
+        kb[d] = f2bf(o);
+        __syncthreads();
+        if (d == 0) {
+            const bf16* qr = iq + (long long)r * IDX_NH * IDX_HD;
+            float hd[IDX_NH] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int e0 = 0; e0 < IDX_HD; e0 += 8) {
+                float kf[8];
+                load8(kb + e0, kf);
+#pragma unroll
+                for (int hh = 0; hh < IDX_NH; ++hh) {
+                    float qf[8];
+                    load8(qr + hh * IDX_HD + e0, qf);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) hd[hh] = fmaf(qf[e], kf[e], hd[hh]);
+                }
+            }
+            float tot = 0.0f;
+#pragma unroll
+            for (int hh = 0; hh < IDX_NH; ++hh) tot += fmaxf(hd[hh], 0.0f);
+            scores[(long long)r * max_blocks + b] = tot / 11.313708498984761f;
+        }
+        __syncthreads();
+    }
+}
+
+// Top-k block selection for a verify tree: identical selection order to `qwen4_qsa_select`
+// at `p = base + depth[r]`, remapping any selected token position `tp >= base` to its physical
+// cache slot `base + anc[tp - base]`. grid M, block 256.
+extern "C" __global__ void __launch_bounds__(256, 4) qwen4_qsa_select_tree(
+    const int* __restrict__ parents, int M, int base_pos, const int* __restrict__ d_pos,
+    int budget_blocks, const float* __restrict__ scores, int max_blocks,
+    int* __restrict__ sel_idx, int* __restrict__ sel_count, int max_sel) {
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_prefix, s_mask, s_need;
+    __shared__ int wsum[8];
+    const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    if (r >= M) return;
+    int anc[8];
+    const int depth = tree_ancestors(parents, r, anc);
+    const int base = d_pos ? __ldg(d_pos) : base_pos;
+    const int p = base + depth;
+    const int C = (p + 1) / IDX_R;
+    const int K = min(budget_blocks, C);
+    int* out = sel_idx + (long long)r * max_sel;
+    auto map_pos = [&](int tp) -> int { return tp < base ? tp : (base + anc[tp - base]); };
+    if (K >= C) {
+        const int total = p + 1;
+        for (int t = tid; t < total; t += 256) out[t] = map_pos(t);
+        if (tid == 0) sel_count[r] = total;
+        return;
+    }
+    const float* sc = scores + (long long)r * max_blocks;
+    if (tid == 0) {
+        s_prefix = 0;
+        s_mask = 0;
+        s_need = (uint32_t)K;
+    }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0;
+        __syncthreads();
+        const uint32_t prefix = s_prefix, mask = s_mask;
+        if (shift >= 16) {
+            for (int b0 = 0; b0 < C; b0 += 256) {
+                const int bb = b0 + tid;
+                uint32_t dgt = 0;
+                bool hit = false;
+                if (bb < C) {
+                    const uint32_t k = score_key(__ldg(sc + bb));
+                    if ((k & mask) == prefix) {
+                        hit = true;
+                        dgt = (k >> shift) & 255u;
+                    }
+                }
+                const unsigned active = __ballot_sync(0xFFFFFFFFu, hit);
+                if (hit) {
+                    const unsigned peers = __match_any_sync(active, dgt);
+                    const int leader = __ffs(peers) - 1;
+                    if (lane == leader) atomicAdd(&hist[dgt], (uint32_t)__popc(peers));
+                }
+            }
+        } else {
+            for (int bb = tid; bb < C; bb += 256) {
+                const uint32_t k = score_key(__ldg(sc + bb));
+                if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t need = s_need;
+            int dgt = 255;
+            for (; dgt > 0; --dgt) {
+                if (hist[dgt] >= need) break;
+                need -= hist[dgt];
+            }
+            s_need = need;
+            s_prefix = prefix | ((uint32_t)dgt << shift);
+            s_mask = mask | (255u << shift);
+        }
+        __syncthreads();
+    }
+    const uint32_t kth = s_prefix;
+    const int need_eq = (int)s_need;
+    int written = 0, eq_seen = 0;
+    for (int b0 = 0; b0 < C; b0 += 256) {
+        const int bb = b0 + tid;
+        int sel = 0, eq = 0;
+        if (bb < C) {
+            const uint32_t k = score_key(__ldg(sc + bb));
+            sel = k > kth;
+            eq = k == kth;
+        }
+        unsigned bal = __ballot_sync(0xFFFFFFFFu, eq);
+        int eq_rank = __popc(bal & ((1u << lane) - 1u));
+        if (lane == 0) wsum[wid] = __popc(bal);
+        __syncthreads();
+        int eq_before = eq_seen;
+        for (int w = 0; w < wid; ++w) eq_before += wsum[w];
+        int eq_tot = 0;
+        for (int w = 0; w < 8; ++w) eq_tot += wsum[w];
+        __syncthreads();
+        if (eq && eq_before + eq_rank < need_eq) sel = 1;
+        eq_seen += eq_tot;
+        bal = __ballot_sync(0xFFFFFFFFu, sel);
+        const int rank = __popc(bal & ((1u << lane) - 1u));
+        if (lane == 0) wsum[wid] = __popc(bal);
+        __syncthreads();
+        int before = written;
+        for (int w = 0; w < wid; ++w) before += wsum[w];
+        int tot = 0;
+        for (int w = 0; w < 8; ++w) tot += wsum[w];
+        __syncthreads();
+        if (sel) {
+            const int o0 = (before + rank) * IDX_R;
+#pragma unroll
+            for (int j = 0; j < IDX_R; ++j) out[o0 + j] = map_pos(IDX_R * bb + j);
+        }
+        written += tot;
+    }
+    const int n_tail = p - IDX_R * C + 1;
+    if (tid < n_tail) out[written * IDX_R + tid] = map_pos(IDX_R * C + tid);
+    if (tid == 0) sel_count[r] = written * IDX_R + n_tail;
+}
+
+// QSA commit along accepted tree path `d_path[0..n)`: compacts KV cache rows `base + d_path[d] ->
+// base + d`, materializes any newly completed `block_keys`, and shifts `raw_tail`.
+// grid 1, block 128 (`blockDim.x == IDX_HD`).
+extern "C" __global__ void qwen4_qsa_commit_tree_bf16(
+    bf16* __restrict__ k_cache, bf16* __restrict__ v_cache, const int* __restrict__ block_table,
+    int page_size, bf16* __restrict__ raw_tail, const bf16* __restrict__ k_ln_w,
+    bf16* __restrict__ block_keys, const int* __restrict__ d_path, int base_pos,
+    const int* __restrict__ d_pos, int n_host, const int* __restrict__ d_n,
+    float theta, float eps) {
+    __shared__ float xs[IDX_HD];
+    __shared__ float red[32];
+    __shared__ bf16 stail[12][IDX_HD];
+    const int base = d_pos ? __ldg(d_pos) : base_pos;
+    const int n = resolve_n(n_host, d_n);
+    if (n <= 0) return;
+    const int tid = threadIdx.x;
+    const int kv_u4 = (QSA_NKV * QSA_HD) / 8;  // 64 uint4s per KV row
+    for (int d = 1; d < n; ++d) {
+        const int src_node = __ldg(d_path + d);
+        if (src_node != d && tid < kv_u4) {
+            const long long dst_row = qsa_cache_row(base + d, block_table, page_size);
+            const long long src_row = qsa_cache_row(base + src_node, block_table, page_size);
+            reinterpret_cast<uint4*>(k_cache + dst_row * QSA_NKV * QSA_HD)[tid] =
+                reinterpret_cast<const uint4*>(k_cache + src_row * QSA_NKV * QSA_HD)[tid];
+            reinterpret_cast<uint4*>(v_cache + dst_row * QSA_NKV * QSA_HD)[tid] =
+                reinterpret_cast<const uint4*>(v_cache + src_row * QSA_NKV * QSA_HD)[tid];
+        }
+    }
+    const int rem = base % IDX_R;
+    for (int e = 0; e < rem; ++e) stail[e][tid] = raw_tail[(long long)e * IDX_HD + tid];
+    for (int d = 0; d < n; ++d) {
+        const int src_node = __ldg(d_path + d);
+        stail[rem + d][tid] = raw_tail[(long long)(rem + src_node) * IDX_HD + tid];
+    }
+    __syncthreads();
+    const int c_base = base / IDX_R;
+    const int c_end = (base + n) / IDX_R;
+    for (int i = 0; c_base + i < c_end; ++i) {
+        const int b = c_base + i;
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < IDX_R; ++j) s += bf(stail[IDX_R * i + j][tid]);
+        const float mean = rbf(s / (float)IDX_R);
+        const float o = head_norm_rope(mean, k_ln_w, eps, IDX_HD, IDX_R * b, theta, xs, red);
+        block_keys[(long long)b * IDX_HD + tid] = f2bf(o);
+    }
+    const int nb = base + n;
+    const int keep = nb % IDX_R;
+    const int from = IDX_R * c_end - IDX_R * c_base;
+    for (int j = 0; j < keep; ++j) raw_tail[(long long)j * IDX_HD + tid] = stail[from + j][tid];
+}
+
+// Device-side greedy tree acceptance: walks from root 0 following the unique child matching
+// `argmax[node]`, writing `emitted[0..n)`, `d_path[0..n)`, and `*acc = n` (>= 1).
+extern "C" __global__ void qwen4_accept_tree_greedy(
+    const int* __restrict__ argmax, const int* __restrict__ tokens, const int* __restrict__ parents,
+    int M, const int* __restrict__ eos, int n_eos, const int* __restrict__ d_budget,
+    int* __restrict__ emitted, int* __restrict__ d_path, int* __restrict__ acc) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const int budget = *d_budget;
+    int n = 0;
+    int node = 0;
+    for (int step = 0; step < M; ++step) {
+        const int t = argmax[node];
+        d_path[n] = node;
+        emitted[n] = t;
+        ++n;
+        bool stop = n >= budget;
+        for (int e = 0; e < n_eos; ++e) stop |= t == eos[e];
+        if (stop) break;
+        int next = -1;
+        for (int c = node + 1; c < M; ++c) {
+            if (parents[c] == node && tokens[c] == t) {
+                next = c;
+                break;
+            }
+        }
+        if (next < 0) break;
+        node = next;
+    }
+    *acc = n;
+}
+
+// In-place compaction of drafter tap rows along accepted path `d_path[0..n)`:
+// since `d_path[d] >= d` is strictly increasing, ascending copies per independent column `c`
+// never alias. grid ceil(row_elems / 256), block 256.
+extern "C" __global__ void qwen4_compact_tree_taps_bf16(
+    bf16* __restrict__ taps, long long row_elems, const int* __restrict__ d_path,
+    int n_host, const int* __restrict__ d_n) {
+    const long long c = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = resolve_n(n_host, d_n);
+    if (n <= 1 || c >= row_elems) return;
+    for (int d = 1; d < n; ++d) {
+        const int src = __ldg(d_path + d);
+        if (src != d) taps[(long long)d * row_elems + c] = taps[(long long)src * row_elems + c];
+    }
+}
+
+// Tree commit epilogue: copies logits row `d_path[n - 1]` of `src` to `dst [V]` and advances `*d_pos += n`.
+extern "C" __global__ void qwen4_commit_tree_finalize(
+    const float* __restrict__ src, long long ld, float* __restrict__ dst, int V,
+    const int* __restrict__ d_path, int n_host, const int* __restrict__ d_n,
+    int* __restrict__ d_pos) {
+    const int n = resolve_n(n_host, d_n);
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (src && n > 0 && i < V) {
+        const int last_node = __ldg(d_path + (n - 1));
+        dst[i] = src[(long long)last_node * ld + i];
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0 && d_pos) *d_pos += n;
 }

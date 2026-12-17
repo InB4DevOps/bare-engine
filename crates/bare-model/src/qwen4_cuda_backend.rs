@@ -147,6 +147,21 @@ fn prefill_row_scratch_bytes(d: &Dims, ple_embed_dim: usize) -> Result<usize, St
     Ok(per_row)
 }
 
+fn tree_depth_span(parents: &[i32]) -> usize {
+    let mut depths = [0usize; MAX_VERIFY_B];
+    let mut max_d = 0usize;
+    for (i, &p) in parents.iter().enumerate() {
+        let d = if p >= 0 && (p as usize) < i {
+            depths[p as usize] + 1
+        } else {
+            0
+        };
+        depths[i] = d;
+        max_d = max_d.max(d);
+    }
+    max_d + 1
+}
+
 fn prefill_pass_rows(remaining: usize, capacity: usize) -> usize {
     if remaining < MIN_PREFILL_ROWS {
         remaining
@@ -452,14 +467,17 @@ enum Phase {
     Prefill,
     Decode,
     Verify,
+    VerifyTree,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Seq {
     Decode,
     Verify,
+    VerifyTree,
     Commit,
     Accept,
+    AcceptTree,
 }
 
 #[derive(Clone, Copy)]
@@ -1155,6 +1173,41 @@ impl CudaQwen4Backend {
             .map_err(e)
     }
 
+    fn upload_tree(&mut self, tokens: &[u32], parents: &[i32; MAX_VERIFY_B]) -> Result<(), String> {
+        let mut packed = [0i32; MAX_VERIFY_B * 2];
+        for (i, &t) in tokens.iter().enumerate() {
+            packed[i] = t as i32;
+        }
+        packed[MAX_VERIFY_B..].copy_from_slice(parents);
+        self.net
+            .io
+            .tokens
+            .copy_from_host(bytes_of(&packed), &self.net.stream)
+            .map_err(e)
+    }
+
+    fn download_tree_accept(&self) -> Result<([i32; MAX_VERIFY_B], [i32; MAX_VERIFY_B], usize), String> {
+        let mut raw = [0u8; (MAX_VERIFY_B * 2 + 1) * 4];
+        bare_cuda::copy_from_device_on_stream(
+            &mut raw,
+            self.net.d_tree_path(),
+            &self.net.stream,
+        )
+        .map_err(e)?;
+        let words: Vec<i32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i32::from_le_bytes(*b))
+            .collect();
+        let mut path = [0i32; MAX_VERIFY_B];
+        let mut emitted = [0i32; MAX_VERIFY_B];
+        path.copy_from_slice(&words[..MAX_VERIFY_B]);
+        emitted.copy_from_slice(&words[MAX_VERIFY_B..MAX_VERIFY_B * 2]);
+        let acc = words[MAX_VERIFY_B * 2] as usize;
+        Ok((path, emitted, acc))
+    }
+
     fn upload_i32(
         &mut self,
         which: fn(&mut Io) -> &mut DeviceBuffer,
@@ -1271,6 +1324,7 @@ impl CudaQwen4Backend {
         let argmax = self.download_out(1)?;
         Ok(Qwen4DeviceStep {
             argmax: vec![argmax[0] as u32],
+            path: Vec::new(),
             logits: full.unwrap_or(p(&self.net.io.committed)),
             logit_rows: if full.is_some() { n } else { 1 },
             accepted: None,
@@ -1972,8 +2026,12 @@ impl Net {
             offsets: p(&pw.heads_offsets_i64),
             eos: self.d.ple_eos as i32,
         };
-        let verify = st.phase == Phase::Verify;
-        k.ple_hash_gather(s, &table, p(&pr.hist), ids, m, 0, sc.ple_emb, !verify)?;
+        let verify = matches!(st.phase, Phase::Verify | Phase::VerifyTree);
+        if st.phase == Phase::VerifyTree {
+            k.ple_hash_gather_tree(s, &table, p(&pr.hist), ids, self.d_tree_parents(), m, sc.ple_emb)?;
+        } else {
+            k.ple_hash_gather(s, &table, p(&pr.hist), ids, m, 0, sc.ple_emb, !verify)?;
+        }
         k.dense_linear_grouped(
             s,
             sc.ple_emb,
@@ -2037,6 +2095,23 @@ impl Net {
             HIDDEN,
             eps,
         )?;
+        if st.phase == Phase::VerifyTree {
+            return k.ple_gate_conv_add_tree(
+                s,
+                sc.ple_qn,
+                sc.ple_kn,
+                sc.ple_v,
+                p(&pw.norm_conv_bf16),
+                p(&pw.conv1d_bf16),
+                p(&pr.conv),
+                p(&pr.nrows),
+                sc.ple_gate,
+                sc.x,
+                self.d_tree_parents(),
+                m,
+                eps,
+            );
+        }
         let (nrows, commit) = if verify {
             (p(&pr.nrows), None)
         } else {
@@ -2101,7 +2176,7 @@ impl Net {
             unreachable!("DeltaNet stage")
         };
         let (k, s, sc, m) = (&self.k, &self.stream, &self.s, st.m);
-        let verify = st.phase == Phase::Verify;
+        let verify = matches!(st.phase, Phase::Verify | Phase::VerifyTree);
         let (pre, post, a, b) = if verify {
             (p(&dn.pre), p(&dn.post), p(&dn.a), p(&dn.b))
         } else {
@@ -2135,8 +2210,12 @@ impl Net {
                 ("b", b, LoraOut::Bf16Add),
             ],
         )?;
-        let commit = (!verify).then_some(Rows::Host(m as i32));
-        k.deltanet_conv_silu(s, pre, post, p(&dn.conv), p(conv1d_bf16), m, commit)?;
+        if st.phase == Phase::VerifyTree {
+            k.deltanet_conv_silu_tree(s, pre, post, p(&dn.conv), p(conv1d_bf16), self.d_tree_parents(), m)?;
+        } else {
+            let commit = (!verify).then_some(Rows::Host(m as i32));
+            k.deltanet_conv_silu(s, pre, post, p(&dn.conv), p(conv1d_bf16), m, commit)?;
+        }
         let inp = self.dn_in(stage, post, a, b);
         match st.phase {
             Phase::Prefill if self.exec_mode == crate::ExecMode::Fast && m >= 64 => {
@@ -2145,6 +2224,16 @@ impl Net {
             Phase::Prefill => k.deltanet_prefill_chunk64(s, &inp, p(&dn.ssm), sc.dn_o, m)?,
             Phase::Decode => k.deltanet_step_in_place(s, &inp, p(&dn.ssm), sc.dn_o)?,
             Phase::Verify => k.deltanet_verify_m8(s, &inp, p(&dn.ssm), sc.dn_o, m)?,
+            Phase::VerifyTree => k.deltanet_verify_tree_m8(
+                s,
+                &inp,
+                p(&dn.ssm),
+                sc.dn_pre,
+                sc.dn_post,
+                sc.dn_o,
+                self.d_tree_parents(),
+                m,
+            )?,
         }
         k.rmsnorm_gated_sigmoid(s, sc.dn_o, sc.dn_z, p(norm_bf16), sc.dn_y, m, self.d.eps)?;
         k.dense_linear_grouped(
@@ -2234,72 +2323,123 @@ impl Net {
             });
         }
         let off = |ptr: u64, r: usize, width: usize| ptr + (r * width * 2) as u64;
-        for q0 in (0..m).step_by(QSA_ROWS) {
-            let mm = (m - q0).min(QSA_ROWS);
-            let pos = match st.pos {
-                Pos::Host(base) => Pos::Host(base + q0 as i32),
-                device => device,
-            };
-            k.qsa_qkv_prep(
+        if st.phase == Phase::VerifyTree {
+            k.qsa_qkv_prep_tree(
                 s,
-                off(sc.qg, q0, QG_W),
-                off(sc.kp, q0, KV_W),
-                off(sc.vp, q0, KV_W),
+                sc.qg,
+                sc.kp,
+                sc.vp,
                 p(q_norm_bf16),
                 p(k_norm_bf16),
                 sc.q_out,
                 &cache,
-                mm,
-                pos,
+                self.d_tree_parents(),
+                m,
+                st.pos,
                 d.theta,
                 d.eps,
             )?;
-            let raw_tail = if st.phase == Phase::Prefill {
-                k.qsa_tail_commit(s, p(&q.tail), sc.tail_s, pos, Rows::Host(0))?;
-                sc.tail_s
-            } else {
-                p(&q.tail)
-            };
             let idx = QsaIndexer {
                 q_ln: p(index_q_norm_bf16),
                 k_ln: p(index_k_norm_bf16),
                 block_keys: p(&q.block_keys),
-                raw_tail,
+                raw_tail: p(&q.tail),
                 scores: sc.scores,
                 max_blocks: d.max_blocks as i32,
                 budget_blocks: d.budget_blocks as i32,
             };
-            k.qsa_indexer_and_select(
+            k.qsa_indexer_and_select_tree(
                 s,
-                off(sc.iqk, q0, IQK_W),
+                sc.iqk,
                 sc.iq,
                 &idx,
                 &sel,
-                mm,
-                pos,
+                self.d_tree_parents(),
+                m,
+                st.pos,
                 d.theta,
                 d.eps,
             )?;
             k.qsa_sparse_attn_gated_at(
                 s,
                 sc.q_out,
-                off(sc.qg, q0, QG_W),
+                sc.qg,
                 &cache,
                 &sel,
                 sc.o_part,
                 sc.ml,
-                off(sc.attn, q0, ATTN_OUT),
-                mm,
-                Some(pos),
+                sc.attn,
+                m,
+                Some(st.pos),
             )?;
-            match st.phase {
-                Phase::Prefill => {
-                    k.qsa_tail_commit(s, sc.tail_s, p(&q.tail), pos, Rows::Host(mm as i32))?
+        } else {
+            for q0 in (0..m).step_by(QSA_ROWS) {
+                let mm = (m - q0).min(QSA_ROWS);
+                let pos = match st.pos {
+                    Pos::Host(base) => Pos::Host(base + q0 as i32),
+                    device => device,
+                };
+                k.qsa_qkv_prep(
+                    s,
+                    off(sc.qg, q0, QG_W),
+                    off(sc.kp, q0, KV_W),
+                    off(sc.vp, q0, KV_W),
+                    p(q_norm_bf16),
+                    p(k_norm_bf16),
+                    sc.q_out,
+                    &cache,
+                    mm,
+                    pos,
+                    d.theta,
+                    d.eps,
+                )?;
+                let raw_tail = if st.phase == Phase::Prefill {
+                    k.qsa_tail_commit(s, p(&q.tail), sc.tail_s, pos, Rows::Host(0))?;
+                    sc.tail_s
+                } else {
+                    p(&q.tail)
+                };
+                let idx = QsaIndexer {
+                    q_ln: p(index_q_norm_bf16),
+                    k_ln: p(index_k_norm_bf16),
+                    block_keys: p(&q.block_keys),
+                    raw_tail,
+                    scores: sc.scores,
+                    max_blocks: d.max_blocks as i32,
+                    budget_blocks: d.budget_blocks as i32,
+                };
+                k.qsa_indexer_and_select(
+                    s,
+                    off(sc.iqk, q0, IQK_W),
+                    sc.iq,
+                    &idx,
+                    &sel,
+                    mm,
+                    pos,
+                    d.theta,
+                    d.eps,
+                )?;
+                k.qsa_sparse_attn_gated_at(
+                    s,
+                    sc.q_out,
+                    off(sc.qg, q0, QG_W),
+                    &cache,
+                    &sel,
+                    sc.o_part,
+                    sc.ml,
+                    off(sc.attn, q0, ATTN_OUT),
+                    mm,
+                    Some(pos),
+                )?;
+                match st.phase {
+                    Phase::Prefill => {
+                        k.qsa_tail_commit(s, sc.tail_s, p(&q.tail), pos, Rows::Host(mm as i32))?
+                    }
+                    Phase::Decode => {
+                        k.qsa_tail_commit(s, p(&q.tail), p(&q.tail), pos, Rows::Host(mm as i32))?
+                    }
+                    Phase::Verify | Phase::VerifyTree => {}
                 }
-                Phase::Decode => {
-                    k.qsa_tail_commit(s, p(&q.tail), p(&q.tail), pos, Rows::Host(mm as i32))?
-                }
-                Phase::Verify => {}
             }
         }
         k.dense_linear_grouped(
@@ -2552,6 +2692,26 @@ impl Net {
         k.moe_combine(s, &sc.routing, &sc.moe, true, sc.moe_out, m, d.topk)
     }
 
+    /// Device sub-regions inside `io.tokens` (`QWEN4_MAX_PREFILL_B = 8192` i32 slots) used only
+    /// during `m <= 8` tree verify / accept / commit:
+    /// - `[0..8)`: `tokens`
+    /// - `[8..16)`: `parents`
+    /// - `[16..24)`: `d_path`
+    /// - `[24..32)`: `d_emitted`
+    /// - `[32]`: `d_tree_acc`
+    fn d_tree_parents(&self) -> u64 {
+        p(&self.io.tokens) + (MAX_VERIFY_B * 4) as u64
+    }
+    fn d_tree_path(&self) -> u64 {
+        p(&self.io.tokens) + (MAX_VERIFY_B * 2 * 4) as u64
+    }
+    fn d_tree_emitted(&self) -> u64 {
+        p(&self.io.tokens) + (MAX_VERIFY_B * 3 * 4) as u64
+    }
+    fn d_tree_acc(&self) -> u64 {
+        p(&self.io.tokens) + (MAX_VERIFY_B * 4 * 4) as u64
+    }
+
     /// Replays the stateful part of the last `m`-row verify for `acc` accepted rows, copies
     /// the committed logits row and advances the device position.
     fn commit(&self, m: usize, acc: Rows) -> Result<(), CudaError> {
@@ -2589,6 +2749,65 @@ impl Net {
         )
     }
 
+    /// Commits the accepted node path `d_path[0..acc)` of the last `m`-node `VerifyTree`.
+    fn commit_tree(&self, m: usize, d_path: u64, acc: Rows) -> Result<(), CudaError> {
+        let (k, s) = (&self.k, &self.stream);
+        let pos = Pos::Device(p(&self.io.pos));
+        for (lw, rt) in self.w.layers.iter().zip(&self.layers) {
+            if let Some(pr) = &rt.ple {
+                k.ple_commit_tree_state(
+                    s,
+                    p(&pr.hist),
+                    p(&pr.conv),
+                    p(&self.io.tokens),
+                    p(&pr.nrows),
+                    d_path,
+                    acc,
+                )?;
+            }
+            if let Some(dn) = &rt.dn {
+                k.deltanet_conv_commit_tree(s, p(&dn.conv), p(&dn.pre), d_path, acc)?;
+                let inp = self.dn_in(&lw.stage, p(&dn.post), p(&dn.a), p(&dn.b));
+                k.deltanet_commit_tree_m8(s, &inp, p(&dn.ssm), d_path, m, acc)?;
+            }
+            if let (Some(q), Qwen4StageWeights::FullQsa { index_k_norm_bf16, .. }) =
+                (&rt.qsa, &lw.stage)
+            {
+                let cache = QsaCache {
+                    k: p(&q.k),
+                    v: p(&q.v),
+                    block_table: q.block_table,
+                    page_size: q.page_size,
+                };
+                k.qsa_commit_tree(
+                    s,
+                    &cache,
+                    p(&q.tail),
+                    p(index_k_norm_bf16),
+                    p(&q.block_keys),
+                    d_path,
+                    pos,
+                    acc,
+                    self.d.theta,
+                    self.d.eps,
+                )?;
+            }
+        }
+        let tap_row_elems = self.taps.layers.len() * HIDDEN;
+        k.compact_tree_taps(s, self.taps.ptr, tap_row_elems, d_path, acc)?;
+        let v = self.d.vocab;
+        k.commit_tree_finalize(
+            s,
+            p(&self.io.work),
+            v,
+            p(&self.io.committed),
+            v,
+            d_path,
+            acc,
+            p(&self.io.pos),
+        )
+    }
+
     /// The launch sequence of one graph.
     fn seq(&self, seq: Seq, m: usize) -> Result<(), CudaError> {
         let pos = Pos::Device(p(&self.io.pos));
@@ -2600,6 +2819,10 @@ impl Net {
             logits: p(&self.io.work),
             logit_from: 0,
             argmax_all: true,
+        };
+        let verify_tree = Step {
+            phase: Phase::VerifyTree,
+            ..verify
         };
         match seq {
             Seq::Decode => {
@@ -2617,6 +2840,7 @@ impl Net {
                     .commit_finalize(&self.stream, 0, 0, 0, 0, Rows::Host(1), p(&self.io.pos))
             }
             Seq::Verify => self.forward(&verify),
+            Seq::VerifyTree => self.forward(&verify_tree),
             Seq::Commit => self.commit(m, Rows::Device(p(&self.io.acc))),
             Seq::Accept => {
                 self.forward(&verify)?;
@@ -2632,6 +2856,26 @@ impl Net {
                     acc,
                 )?;
                 self.commit(m, Rows::Device(acc))
+            }
+            Seq::AcceptTree => {
+                self.forward(&verify_tree)?;
+                let d_path = self.d_tree_path();
+                let d_emitted = self.d_tree_emitted();
+                let d_acc = self.d_tree_acc();
+                self.k.accept_tree_greedy(
+                    &self.stream,
+                    p(&self.io.out),
+                    p(&self.io.tokens),
+                    self.d_tree_parents(),
+                    m,
+                    p(&self.io.eos),
+                    self.d.n_eos,
+                    p(&self.io.budget),
+                    d_emitted,
+                    d_path,
+                    d_acc,
+                )?;
+                self.commit_tree(m, d_path, Rows::Device(d_acc))
             }
         }
     }
@@ -2722,13 +2966,14 @@ impl Qwen4Backend for CudaQwen4Backend {
         if !self.graphs_on {
             return Ok(());
         }
-        for &(m, _) in widths {
-            if !self.graphs.contains_key(&(Seq::Accept, m)) {
+        for &(m, tree) in widths {
+            let seq = if tree { Seq::AcceptTree } else { Seq::Accept };
+            if !self.graphs.contains_key(&(seq, m)) {
                 let net = &self.net;
                 let graph =
-                    CudaGraphExec::capture(&net.stream, || net.seq(Seq::Accept, m)).map_err(e)?;
+                    CudaGraphExec::capture(&net.stream, || net.seq(seq, m)).map_err(e)?;
                 self.captures += 1;
-                self.graphs.insert((Seq::Accept, m), graph);
+                self.graphs.insert((seq, m), graph);
             }
         }
         Ok(())
@@ -2823,6 +3068,7 @@ impl Qwen4Backend for CudaQwen4Backend {
                 let out = self.download_out(1)?;
                 Ok(Qwen4DeviceStep {
                     argmax: vec![out[0] as u32],
+                    path: Vec::new(),
                     logits: committed,
                     logit_rows: 1,
                     accepted: None,
@@ -2839,10 +3085,29 @@ impl Qwen4Backend for CudaQwen4Backend {
                 let out = self.download_out(m)?;
                 Ok(Qwen4DeviceStep {
                     argmax: out.iter().map(|&t| t as u32).collect(),
+                    path: Vec::new(),
                     logits: p(&self.net.io.work),
                     logit_rows: m,
                     accepted: None,
                     qsa_max_attended: self.attended(self.pos, m),
+                })
+            }
+            Qwen4StepKind::VerifyTree { parents } => {
+                if m > MAX_VERIFY_B {
+                    return Err("Qwen4 verify batch must be in 1..=8".into());
+                }
+                let span = tree_depth_span(&parents[..m]);
+                self.upload_tree(tokens, &parents)?;
+                self.launch(Seq::VerifyTree, m)?;
+                self.last_verify = m;
+                let out = self.download_out(m)?;
+                Ok(Qwen4DeviceStep {
+                    argmax: out.iter().map(|&t| t as u32).collect(),
+                    path: Vec::new(),
+                    logits: p(&self.net.io.work),
+                    logit_rows: m,
+                    accepted: None,
+                    qsa_max_attended: self.attended(self.pos, span),
                 })
             }
             Qwen4StepKind::VerifyAccept { budget } => {
@@ -2861,6 +3126,30 @@ impl Qwen4Backend for CudaQwen4Backend {
                 self.pos += acc;
                 Ok(Qwen4DeviceStep {
                     argmax: out[..acc].iter().map(|&t| t as u32).collect(),
+                    path: Vec::new(),
+                    logits: committed,
+                    logit_rows: 1,
+                    accepted: Some(acc),
+                    qsa_max_attended: attended,
+                })
+            }
+            Qwen4StepKind::VerifyAcceptTree { parents, budget } => {
+                if m > MAX_VERIFY_B || budget == 0 {
+                    return Err("Qwen4 verify batch must be in 1..=8 with a budget".into());
+                }
+                let span = tree_depth_span(&parents[..m]);
+                self.upload_tree(tokens, &parents)?;
+                self.upload_i32(|io| &mut io.budget, budget.min(i32::MAX as usize) as i32)?;
+                self.launch(Seq::AcceptTree, m)?;
+                let (path, emitted, acc) = self.download_tree_accept()?;
+                if !(1..=m).contains(&acc) {
+                    return Err(format!("Qwen4 device tree acceptance returned {acc} of {m}"));
+                }
+                let attended = self.attended(self.pos, span);
+                self.pos += acc;
+                Ok(Qwen4DeviceStep {
+                    argmax: emitted[..acc].iter().map(|&t| t as u32).collect(),
+                    path: path[..acc].iter().map(|&i| i as usize).collect(),
                     logits: committed,
                     logit_rows: 1,
                     accepted: Some(acc),

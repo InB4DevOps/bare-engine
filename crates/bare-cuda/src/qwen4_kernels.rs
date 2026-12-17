@@ -384,6 +384,21 @@ pub struct Qwen4Kernels {
     argmax: *mut c_void,
     accept: *mut c_void,
     commit_finalize: *mut c_void,
+    ple_hash_tree: *mut c_void,
+    ple_conv_add_tree: *mut c_void,
+    ple_commit_tree: *mut c_void,
+    dn_conv_tree: *mut c_void,
+    dn_conv_commit_tree: *mut c_void,
+    dn_recurrent_tree: *mut c_void,
+    qsa_prep_tree: *mut c_void,
+    idx_prep_tree: *mut c_void,
+    idx_scores_committed_r8: *mut c_void,
+    idx_tree_local_scores: *mut c_void,
+    idx_select_tree: *mut c_void,
+    qsa_commit_tree: *mut c_void,
+    accept_tree: *mut c_void,
+    compact_tree_taps: *mut c_void,
+    commit_tree_finalize: *mut c_void,
 }
 
 // SAFETY: `Qwen4Kernels` holds its `CudaModule` (`Send + Sync`) plus `CUfunction` handles
@@ -459,6 +474,21 @@ impl Qwen4Kernels {
             argmax: get("qwen4_argmax_rows")?,
             accept: get("qwen4_accept_greedy")?,
             commit_finalize: get("qwen4_commit_finalize")?,
+            ple_hash_tree: get("qwen4_ple_hash_gather_tree_fp8_to_bf16")?,
+            ple_conv_add_tree: get("qwen4_ple_conv_add_tree_bf16")?,
+            ple_commit_tree: get("qwen4_ple_commit_tree_state")?,
+            dn_conv_tree: get("qwen4_deltanet_conv_silu_tree_bf16")?,
+            dn_conv_commit_tree: get("qwen4_deltanet_conv_commit_tree_bf16")?,
+            dn_recurrent_tree: get("qwen4_deltanet_recurrent_tree_m8")?,
+            qsa_prep_tree: get("qwen4_qsa_qkv_prep_tree_bf16")?,
+            idx_prep_tree: get("qwen4_qsa_indexer_prep_tree_bf16")?,
+            idx_scores_committed_r8: get("qwen4_qsa_block_scores_committed_r8")?,
+            idx_tree_local_scores: get("qwen4_qsa_tree_local_scores_bf16")?,
+            idx_select_tree: get("qwen4_qsa_select_tree")?,
+            qsa_commit_tree: get("qwen4_qsa_commit_tree_bf16")?,
+            accept_tree: get("qwen4_accept_tree_greedy")?,
+            compact_tree_taps: get("qwen4_compact_tree_taps_bf16")?,
+            commit_tree_finalize: get("qwen4_commit_tree_finalize")?,
             qwen4_dense_gemv_grouped: get("qwen4_dense_gemv_grouped")?,
             qwen4_dense_gemm_mma_grouped: get("qwen4_dense_gemm_mma_grouped")?,
             _module: module,
@@ -2746,6 +2776,565 @@ impl Qwen4Kernels {
                 Arg::L(ld as i64),
                 Arg::P(dst),
                 Arg::I(v as i32),
+                Arg::I(n_host),
+                Arg::P(d_n),
+                Arg::P(d_pos),
+            ],
+        )
+    }
+
+    // --------------------------------------------------------- single-pass tree verify / commit
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_hash_gather_tree(
+        &self,
+        stream: &CudaStream,
+        table: &PleTable,
+        hist: u64,
+        ids: u64,
+        parents: u64,
+        m: usize,
+        emb: u64,
+    ) -> Result<(), CudaError> {
+        if m == 0 {
+            return Ok(());
+        }
+        self.launch(
+            self.ple_hash_tree,
+            (m as u32, 1, 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::P(hist),
+                Arg::P(ids),
+                Arg::P(parents),
+                Arg::I(m as i32),
+                Arg::I(table.eos),
+                Arg::P(table.multipliers),
+                Arg::P(table.vocab_sizes),
+                Arg::P(table.offsets),
+                Arg::P(table.shard_ptrs),
+                Arg::L(table.shard_rows),
+                Arg::F(table.weight_scale),
+                Arg::P(emb),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gate_conv_add_tree(
+        &self,
+        stream: &CudaStream,
+        q_normed: u64,
+        k_normed: u64,
+        v: u64,
+        norm_conv_w: u64,
+        conv_w: u64,
+        conv_state: u64,
+        n_rows: u64,
+        gate: u64,
+        x: u64,
+        parents: u64,
+        m: usize,
+        eps: f32,
+    ) -> Result<(), CudaError> {
+        ensure((1..=DN_MAX_VERIFY_ROWS).contains(&m), || {
+            format!("ple_gate_conv_add_tree M {m} not in 1..=8")
+        })?;
+        self.launch(
+            self.ple_gate_norm,
+            (m as u32, 1, 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::P(q_normed),
+                Arg::P(k_normed),
+                Arg::P(v),
+                Arg::P(norm_conv_w),
+                Arg::P(gate),
+                Arg::P(n_rows),
+                Arg::I(m as i32),
+                Arg::F(eps),
+            ],
+        )?;
+        self.launch(
+            self.ple_conv_add_tree,
+            (cdiv(RESID, 256), 1, 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::P(x),
+                Arg::P(v),
+                Arg::P(gate),
+                Arg::P(n_rows),
+                Arg::P(conv_state),
+                Arg::P(conv_w),
+                Arg::P(parents),
+                Arg::I(m as i32),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_commit_tree_state(
+        &self,
+        stream: &CudaStream,
+        hist: u64,
+        conv_state: u64,
+        ids: u64,
+        n_rows: u64,
+        d_path: u64,
+        accepted: Rows,
+    ) -> Result<(), CudaError> {
+        let (n_host, d_n) = accepted.split();
+        self.launch(
+            self.ple_commit_tree,
+            (cdiv(RESID, 256), 1, 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::P(hist),
+                Arg::P(conv_state),
+                Arg::P(ids),
+                Arg::P(n_rows),
+                Arg::P(d_path),
+                Arg::I(n_host),
+                Arg::P(d_n),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_conv_silu_tree(
+        &self,
+        stream: &CudaStream,
+        input: u64,
+        out: u64,
+        state: u64,
+        w: u64,
+        parents: u64,
+        m: usize,
+    ) -> Result<(), CudaError> {
+        ensure((1..=DN_MAX_VERIFY_ROWS).contains(&m), || {
+            format!("deltanet_conv_silu_tree M {m} not in 1..=8")
+        })?;
+        self.launch(
+            self.dn_conv_tree,
+            (cdiv(DN_CONV_DIM, 256), 1, 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::P(input),
+                Arg::P(out),
+                Arg::P(state),
+                Arg::P(w),
+                Arg::P(parents),
+                Arg::I(m as i32),
+                Arg::I(DN_CONV_DIM as i32),
+            ],
+        )
+    }
+
+    pub fn deltanet_conv_commit_tree(
+        &self,
+        stream: &CudaStream,
+        state: u64,
+        input: u64,
+        d_path: u64,
+        accepted: Rows,
+    ) -> Result<(), CudaError> {
+        let (n_host, d_n) = accepted.split();
+        self.launch(
+            self.dn_conv_commit_tree,
+            (cdiv(DN_CONV_DIM, 256), 1, 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::P(state),
+                Arg::P(input),
+                Arg::I(DN_CONV_DIM as i32),
+                Arg::P(d_path),
+                Arg::I(n_host),
+                Arg::P(d_n),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_verify_tree_m8(
+        &self,
+        stream: &CudaStream,
+        inp: &DeltaNetIn,
+        state: u64,
+        fork_lo: u64,
+        fork_hi: u64,
+        o: u64,
+        parents: u64,
+        m: usize,
+    ) -> Result<(), CudaError> {
+        ensure((1..=DN_MAX_VERIFY_ROWS).contains(&m), || {
+            format!("deltanet_verify_tree_m8 M {m} not in 1..=8")
+        })?;
+        self.launch(
+            self.dn_recurrent_tree,
+            (DN_V_HEADS as u32, 1, 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::P(inp.qkv),
+                Arg::I(inp.ld_qkv),
+                Arg::P(inp.a),
+                Arg::P(inp.b),
+                Arg::I(inp.ld_ab),
+                Arg::P(inp.a_log),
+                Arg::P(inp.dt_bias),
+                Arg::P(state),
+                Arg::P(fork_lo),
+                Arg::P(fork_hi),
+                Arg::P(o),
+                Arg::P(parents),
+                Arg::P(0),
+                Arg::I(m as i32),
+                Arg::I(0),
+                Arg::I(m as i32),
+                Arg::P(0),
+            ],
+        )
+    }
+
+    pub fn deltanet_commit_tree_m8(
+        &self,
+        stream: &CudaStream,
+        inp: &DeltaNetIn,
+        state: u64,
+        d_path: u64,
+        m: usize,
+        accepted: Rows,
+    ) -> Result<(), CudaError> {
+        ensure((1..=DN_MAX_VERIFY_ROWS).contains(&m), || {
+            format!("deltanet_commit_tree_m8 M {m} not in 1..=8")
+        })?;
+        let (n_host, d_n) = accepted.split();
+        self.launch(
+            self.dn_recurrent_tree,
+            (DN_V_HEADS as u32, 1, 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::P(inp.qkv),
+                Arg::I(inp.ld_qkv),
+                Arg::P(inp.a),
+                Arg::P(inp.b),
+                Arg::I(inp.ld_ab),
+                Arg::P(inp.a_log),
+                Arg::P(inp.dt_bias),
+                Arg::P(state),
+                Arg::P(0),
+                Arg::P(0),
+                Arg::P(0),
+                Arg::P(0),
+                Arg::P(d_path),
+                Arg::I(m as i32),
+                Arg::I(1),
+                Arg::I(n_host),
+                Arg::P(d_n),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_qkv_prep_tree(
+        &self,
+        stream: &CudaStream,
+        qg: u64,
+        kp: u64,
+        vp: u64,
+        q_norm: u64,
+        k_norm: u64,
+        q_out: u64,
+        cache: &QsaCache,
+        parents: u64,
+        m: usize,
+        pos: Pos,
+        theta: f32,
+        eps: f32,
+    ) -> Result<(), CudaError> {
+        ensure((1..=DN_MAX_VERIFY_ROWS).contains(&m), || {
+            format!("qsa_qkv_prep_tree M {m} not in 1..=8")
+        })?;
+        let (base, d_pos) = pos.split();
+        self.launch(
+            self.qsa_prep_tree,
+            ((QSA_HEADS + QSA_KV_HEADS) as u32, m as u32, 1),
+            QSA_HEAD_DIM as u32,
+            0,
+            stream,
+            [
+                Arg::P(qg),
+                Arg::P(kp),
+                Arg::P(vp),
+                Arg::P(q_norm),
+                Arg::P(k_norm),
+                Arg::P(q_out),
+                Arg::P(cache.k),
+                Arg::P(cache.v),
+                Arg::P(cache.block_table),
+                Arg::I(cache.page_size),
+                Arg::P(parents),
+                Arg::I(m as i32),
+                Arg::I(base),
+                Arg::P(d_pos),
+                Arg::F(theta),
+                Arg::F(eps),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexer_and_select_tree(
+        &self,
+        stream: &CudaStream,
+        iqk: u64,
+        iq_out: u64,
+        idx: &QsaIndexer,
+        sel: &QsaSelection,
+        parents: u64,
+        m: usize,
+        pos: Pos,
+        theta: f32,
+        eps: f32,
+    ) -> Result<(), CudaError> {
+        ensure((1..=DN_MAX_VERIFY_ROWS).contains(&m), || {
+            format!("qsa_indexer_and_select_tree M {m} not in 1..=8")
+        })?;
+        ensure(sel.max_sel >= 4 * idx.budget_blocks + 3, || {
+            format!("max_sel {} < 4 * budget + 3", sel.max_sel)
+        })?;
+        let (base, d_pos) = pos.split();
+        self.launch(
+            self.idx_prep_tree,
+            ((IDX_HEADS + 1) as u32, m as u32, 1),
+            IDX_HEAD_DIM as u32,
+            0,
+            stream,
+            [
+                Arg::P(iqk),
+                Arg::P(idx.q_ln),
+                Arg::P(iq_out),
+                Arg::P(idx.raw_tail),
+                Arg::P(parents),
+                Arg::I(m as i32),
+                Arg::I(base),
+                Arg::P(d_pos),
+                Arg::F(theta),
+                Arg::F(eps),
+            ],
+        )?;
+        let (run_scores, max_c_bound) = match pos {
+            Pos::Host(b) if b >= 0 => {
+                let max_c = ((b as usize) + m) / IDX_RATIO;
+                let capped = max_c.min(idx.max_blocks as usize);
+                (max_c > (idx.budget_blocks as usize), capped)
+            }
+            _ => (true, idx.max_blocks as usize),
+        };
+        if run_scores && max_c_bound > 0 {
+            self.launch(
+                self.idx_scores_committed_r8,
+                (cdiv(max_c_bound, 32), cdiv(m, 8), 1),
+                128,
+                0,
+                stream,
+                [
+                    Arg::P(iq_out),
+                    Arg::P(idx.block_keys),
+                    Arg::I(m as i32),
+                    Arg::I(base),
+                    Arg::P(d_pos),
+                    Arg::P(idx.scores),
+                    Arg::I(idx.max_blocks),
+                ],
+            )?;
+            self.launch(
+                self.idx_tree_local_scores,
+                (m as u32, 1, 1),
+                IDX_HEAD_DIM as u32,
+                0,
+                stream,
+                [
+                    Arg::P(iq_out),
+                    Arg::P(idx.raw_tail),
+                    Arg::P(idx.k_ln),
+                    Arg::P(parents),
+                    Arg::I(m as i32),
+                    Arg::I(base),
+                    Arg::P(d_pos),
+                    Arg::F(theta),
+                    Arg::F(eps),
+                    Arg::P(idx.scores),
+                    Arg::I(idx.max_blocks),
+                ],
+            )?;
+        }
+        self.launch(
+            self.idx_select_tree,
+            (m as u32, 1, 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::P(parents),
+                Arg::I(m as i32),
+                Arg::I(base),
+                Arg::P(d_pos),
+                Arg::I(idx.budget_blocks),
+                Arg::P(idx.scores),
+                Arg::I(idx.max_blocks),
+                Arg::P(sel.idx),
+                Arg::P(sel.count),
+                Arg::I(sel.max_sel),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_commit_tree(
+        &self,
+        stream: &CudaStream,
+        cache: &QsaCache,
+        raw_tail: u64,
+        k_ln: u64,
+        block_keys: u64,
+        d_path: u64,
+        pos: Pos,
+        accepted: Rows,
+        theta: f32,
+        eps: f32,
+    ) -> Result<(), CudaError> {
+        let (base, d_pos) = pos.split();
+        let (n_host, d_n) = accepted.split();
+        self.launch(
+            self.qsa_commit_tree,
+            (1, 1, 1),
+            IDX_HEAD_DIM as u32,
+            0,
+            stream,
+            [
+                Arg::P(cache.k),
+                Arg::P(cache.v),
+                Arg::P(cache.block_table),
+                Arg::I(cache.page_size),
+                Arg::P(raw_tail),
+                Arg::P(k_ln),
+                Arg::P(block_keys),
+                Arg::P(d_path),
+                Arg::I(base),
+                Arg::P(d_pos),
+                Arg::I(n_host),
+                Arg::P(d_n),
+                Arg::F(theta),
+                Arg::F(eps),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_tree_greedy(
+        &self,
+        stream: &CudaStream,
+        argmax: u64,
+        tokens: u64,
+        parents: u64,
+        m: usize,
+        eos: u64,
+        n_eos: usize,
+        budget: u64,
+        emitted: u64,
+        d_path: u64,
+        acc: u64,
+    ) -> Result<(), CudaError> {
+        self.launch(
+            self.accept_tree,
+            (1, 1, 1),
+            32,
+            0,
+            stream,
+            [
+                Arg::P(argmax),
+                Arg::P(tokens),
+                Arg::P(parents),
+                Arg::I(m as i32),
+                Arg::P(eos),
+                Arg::I(n_eos as i32),
+                Arg::P(budget),
+                Arg::P(emitted),
+                Arg::P(d_path),
+                Arg::P(acc),
+            ],
+        )
+    }
+
+    pub fn compact_tree_taps(
+        &self,
+        stream: &CudaStream,
+        taps: u64,
+        row_elems: usize,
+        d_path: u64,
+        accepted: Rows,
+    ) -> Result<(), CudaError> {
+        if taps == 0 || row_elems == 0 {
+            return Ok(());
+        }
+        let (n_host, d_n) = accepted.split();
+        self.launch(
+            self.compact_tree_taps,
+            (cdiv(row_elems, 256), 1, 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::P(taps),
+                Arg::L(row_elems as i64),
+                Arg::P(d_path),
+                Arg::I(n_host),
+                Arg::P(d_n),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_tree_finalize(
+        &self,
+        stream: &CudaStream,
+        src: u64,
+        ld: usize,
+        dst: u64,
+        v: usize,
+        d_path: u64,
+        n: Rows,
+        d_pos: u64,
+    ) -> Result<(), CudaError> {
+        let (n_host, d_n) = n.split();
+        self.launch(
+            self.commit_tree_finalize,
+            (cdiv(v.max(1), 256), 1, 1),
+            256,
+            0,
+            stream,
+            [
+                Arg::P(src),
+                Arg::L(ld as i64),
+                Arg::P(dst),
+                Arg::I(v as i32),
+                Arg::P(d_path),
                 Arg::I(n_host),
                 Arg::P(d_n),
                 Arg::P(d_pos),

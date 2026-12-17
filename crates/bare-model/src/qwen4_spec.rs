@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use crate::dflash2::DFlash2Engine;
+use crate::dflash2::{DFlash2Engine, DraftTree};
 use crate::dspark::DraftLenController;
 use crate::engine::{GenOutput, MAX_VERIFY_B};
 use crate::lookup::{append_lookup_continuation, SuffixLookup};
@@ -309,6 +309,80 @@ fn drafter_share(accepted: usize, examined: usize, drafted: usize) -> (usize, us
     (accepted.min(drafted), examined.min(drafted))
 }
 
+/// Score-margin ceiling (`top1 - top2`) below which an early DFlash2 position spawns a
+/// runner-up branch into spare `M <= 8` verify slots (`BARE_QWEN4_TREE_VERIFY=0` disables).
+fn qwen4_tree_margin_cap(model: &str, greedy_no_logits: bool) -> f32 {
+    if !greedy_no_logits || model != "qwen4_moe" {
+        return 0.0;
+    }
+    if std::env::var("BARE_QWEN4_TREE_VERIFY").as_deref() == Ok("0") {
+        return 0.0;
+    }
+    if let Ok(raw) = std::env::var("BARE_QWEN4_TREE_MARGIN") {
+        if let Ok(v) = raw.trim().parse::<f32>() {
+            return if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        }
+    }
+    2.2
+}
+
+/// Grafts up to two zero-backbone-cost runner-up branches from [`DraftTree`] into spare
+/// `M <= 8` verify slots at uncertain early draft steps (`s < 3`, `margin[s] < margin_cap`).
+/// High-confidence chains (`margin >= margin_cap`) stay linear (`None`) so no extra MoE
+/// experts are activated unnecessarily.
+fn extend_draft_tree(
+    mut draft: Vec<u32>,
+    drafted: usize,
+    tree: &DraftTree,
+    max_nodes: usize,
+    remaining: usize,
+    margin_cap: f32,
+) -> (Vec<u32>, Option<Vec<i32>>) {
+    let max_nodes = max_nodes.min(MAX_VERIFY_B);
+    if margin_cap <= 0.0 || draft.len() >= max_nodes || remaining <= draft.len() || drafted == 0 {
+        return (draft, None);
+    }
+    let horizon = drafted.min(3).min(tree.alt.len()).min(tree.margin.len());
+    let mut cands: Vec<(usize, f32)> = (0..horizon)
+        .filter_map(|s| {
+            let m = tree.margin[s];
+            let alt = tree.alt[s];
+            (m.is_finite() && m < margin_cap && draft.get(s + 1).copied() != Some(alt))
+                .then_some((s, m + 0.35 * (s as f32)))
+        })
+        .collect();
+    if cands.is_empty() {
+        return (draft, None);
+    }
+    cands.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut parents: Vec<i32> = (-1..(draft.len() as i32 - 1)).collect();
+    let (s0, p0) = cands[0];
+    let alt0_idx = draft.len();
+    draft.push(tree.alt[s0]);
+    parents.push(s0 as i32);
+
+    if draft.len() < max_nodes {
+        let second_branch = cands.get(1).copied();
+        let can_extend_alt0 = s0 <= 1
+            && tree.margin[s0] <= 1.6
+            && remaining > s0 + 2
+            && tree.alt_next.get(s0).copied().flatten().is_some();
+        if let Some((s1, _)) = second_branch.filter(|&(_, p1)| !can_extend_alt0 || p1 < p0 + 0.5) {
+            draft.push(tree.alt[s1]);
+            parents.push(s1 as i32);
+        } else if can_extend_alt0 {
+            if let Some(next0) = tree.alt_next[s0] {
+                draft.push(next0);
+                parents.push(alt0_idx as i32);
+            }
+        } else if let Some((s1, _)) = second_branch {
+            draft.push(tree.alt[s1]);
+            parents.push(s1 as i32);
+        }
+    }
+    (draft, Some(parents))
+}
+
 /// Fill spare verify rows with a suffix-lookup continuation of the drafted chain.
 ///
 /// Returns `(draft, appended)`. When a high-confidence lookup already replaced
@@ -523,14 +597,23 @@ fn generate(
         .unwrap_or(1)
         .min(drafter.cfg.block_size.saturating_sub(1))
         .max(1);
+    let tree_margin = qwen4_tree_margin_cap(target.model_type(), !policy.needs_logits());
     if policy.needs_logits() {
         let verify_ms: Vec<usize> = (1..=max_k + 1).collect();
         target.prewarm_verify_graphs(&verify_ms)?;
+        drafter.prewarm_draft_graphs(target, 1..=max_k)?;
+    } else if tree_margin > 0.0 {
+        let mut accept_ms: Vec<(usize, bool)> = (1..=max_k + 1).map(|m| (m, false)).collect();
+        for m in 3..=MAX_VERIFY_B {
+            accept_ms.push((m, true));
+        }
+        target.prewarm_accept_graphs(&accept_ms)?;
+        drafter.prewarm_tree_draft_graphs(target, 1..=max_k)?;
     } else {
         let accept_ms: Vec<(usize, bool)> = (1..=max_k + 1).map(|m| (m, false)).collect();
         target.prewarm_accept_graphs(&accept_ms)?;
+        drafter.prewarm_draft_graphs(target, 1..=max_k)?;
     }
-    drafter.prewarm_draft_graphs(target, 1..=max_k)?;
     let decode_start = Instant::now();
     let mut anchor = first;
     let mut keep_going = true;
@@ -562,6 +645,7 @@ fn generate(
             )
         });
         let from_lookup = lookup_proposal.is_some();
+        let mut draft_tree_info: Option<DraftTree> = None;
         let (draft, q) = if let Some(ids) = lookup_proposal {
             (
                 std::iter::once(anchor).chain(ids.iter().copied()).collect(),
@@ -569,6 +653,11 @@ fn generate(
             )
         } else if k == 0 {
             (vec![anchor], Vec::new())
+        } else if policy.sampling.is_greedy() && tree_margin > 0.0 {
+            let t = drafter.draft_tree(target, anchor, base, k)?;
+            let chain = t.chain.clone();
+            draft_tree_info = Some(t);
+            (chain, Vec::new())
         } else if policy.sampling.is_greedy() {
             (drafter.draft_block(target, anchor, base, k)?, Vec::new())
         } else {
@@ -586,24 +675,73 @@ fn generate(
         // drafted prefix. The target verifies every appended row identically,
         // so greedy output is unchanged by construction. Sampled rows without
         // a proposal q fall back to the target's own distribution.
+        let drafted_chain_len = draft.len() - 1;
         let (draft, appended) =
             lookup_extend_draft(draft, lookup.as_deref(), max_draft, from_lookup);
+        let chain_proposed = draft.len() - 1;
+        let max_tree_nodes = MAX_VERIFY_B.min(target.max_seq_len() - base);
+        let (draft, tree_parents) = match draft_tree_info.as_ref() {
+            Some(t) if !from_lookup => extend_draft_tree(
+                draft,
+                drafted_chain_len,
+                t,
+                max_tree_nodes,
+                remaining,
+                tree_margin,
+            ),
+            _ => (draft, None),
+        };
 
         let mut accepted = 0;
         let mut examined = 0;
+        let mut chain_accepted = 0;
+        let chain_examined;
         let mut emitted = Vec::new();
         if !policy.needs_logits() {
-            let out = target.verify_accept_commit(&draft, None, remaining)?;
-            for (row, &token) in out.emitted.iter().enumerate() {
-                let candidate = draft.get(row + 1).copied();
-                let matched = candidate == Some(token);
-                examined += usize::from(candidate.is_some());
-                accepted += usize::from(matched);
-                keep_going = policy.emit(token)? && !eos.contains(&token);
-                emitted.push(token);
-                if !keep_going {
-                    break;
+            let out = target.verify_accept_commit(&draft, tree_parents.as_deref(), remaining)?;
+            if tree_parents.is_some() {
+                let mut on_chain = true;
+                for (step_idx, &token) in out.emitted.iter().enumerate() {
+                    if step_idx > 0 {
+                        accepted += 1;
+                        let node = out.path.get(step_idx).copied().unwrap_or(usize::MAX);
+                        if on_chain && node == step_idx && step_idx <= chain_proposed {
+                            chain_accepted += 1;
+                        } else {
+                            on_chain = false;
+                        }
+                    }
+                    keep_going = policy.emit(token)? && !eos.contains(&token);
+                    emitted.push(token);
+                    if !keep_going {
+                        break;
+                    }
                 }
+                let max_depth_proposed = chain_proposed.max(accepted);
+                examined = if out.hit_stop || accepted >= max_depth_proposed {
+                    accepted
+                } else {
+                    accepted + 1
+                };
+                chain_examined = if on_chain && (out.hit_stop || chain_accepted >= chain_proposed) {
+                    chain_accepted
+                } else {
+                    (chain_accepted + 1).min(chain_proposed)
+                };
+            } else {
+                for (row, &token) in out.emitted.iter().enumerate() {
+                    let candidate = draft.get(row + 1).copied();
+                    let matched = candidate == Some(token);
+                    examined += usize::from(candidate.is_some());
+                    accepted += usize::from(matched);
+                    keep_going = policy.emit(token)? && !eos.contains(&token);
+                    emitted.push(token);
+                    if !keep_going {
+                        break;
+                    }
+                }
+                chain_accepted = accepted;
+                chain_examined = examined;
             }
             if out.hit_stop {
                 keep_going = false;
@@ -657,21 +795,24 @@ fn generate(
                 keep_going = policy.emit(token)? && !eos.contains(&token);
                 emitted.push(token);
             }
+            chain_accepted = accepted;
+            chain_examined = examined;
         }
         if let Some(index) = lookup.as_deref_mut() {
             index.push_tokens(&emitted);
             if from_lookup || appended > 0 {
-                index.observe(accepted, examined);
+                index.observe(chain_accepted, chain_examined);
             }
         }
-        // Rows past the drafter's own were appended from the lookup (A3).
-        let proposed = draft.len() - 1;
+        // Rows past the drafter's own were appended from the lookup (A3) or tree branches.
+        let proposed = chain_proposed.max(accepted);
         output.positions.record(proposed, accepted, examined);
         lengths.note_request(accepted, examined);
         if !from_lookup {
-            // The DFlash2 controller only learns from rows DFlash2 drafted.
-            let drafted = proposed - appended;
-            let (drafter_accepted, drafter_examined) = drafter_share(accepted, examined, drafted);
+            // The DFlash2 controller only learns from primary-chain rows DFlash2 drafted.
+            let drafted = chain_proposed - appended;
+            let (drafter_accepted, drafter_examined) =
+                drafter_share(chain_accepted, chain_examined, drafted);
             output
                 .drafter_positions
                 .record(drafted, drafter_accepted, drafter_examined);
@@ -1042,5 +1183,42 @@ mod lookup_extension_tests {
             lookup_extend_draft(draft, Some(&lookup()), 5, false),
             (vec![50, 1, 2, 3, 4, 20], 1)
         );
+    }
+
+    #[test]
+    fn tree_extension_grafts_uncertain_branches_and_skips_confident_chains() {
+        let confident = DraftTree {
+            chain: vec![10, 11, 12, 13, 14, 15],
+            alt: vec![21, 22, 23, 24, 25],
+            alt_next: vec![Some(31), Some(32), Some(33), Some(34), None],
+            margin: vec![4.0, 3.5, 5.0, 2.8, 3.1],
+        };
+        let (toks, parents) = extend_draft_tree(confident.chain.clone(), 5, &confident, 8, 32, 2.2);
+        assert_eq!(toks, vec![10, 11, 12, 13, 14, 15]);
+        assert!(parents.is_none());
+
+        // Uncertain pos 0 (margin 0.4 <= 1.6): grafts alt[0] and its continuation alt_next[0].
+        let uncertain_root = DraftTree {
+            chain: vec![10, 11, 12, 13, 14, 15],
+            alt: vec![21, 22, 23, 24, 25],
+            alt_next: vec![Some(31), Some(32), Some(33), Some(34), None],
+            margin: vec![0.4, 3.0, 4.0, 4.0, 4.0],
+        };
+        let (toks, parents) =
+            extend_draft_tree(uncertain_root.chain.clone(), 5, &uncertain_root, 8, 32, 2.2);
+        assert_eq!(toks, vec![10, 11, 12, 13, 14, 15, 21, 31]);
+        assert_eq!(parents, Some(vec![-1, 0, 1, 2, 3, 4, 0, 6]));
+
+        // Two close early uncertainties (pos 0 and pos 1): grafts both runner-up branches, pos 0 first.
+        let two_forks = DraftTree {
+            chain: vec![10, 11, 12, 13, 14, 15],
+            alt: vec![21, 22, 23, 24, 25],
+            alt_next: vec![Some(31), Some(32), Some(33), Some(34), None],
+            margin: vec![0.8, 0.7, 4.0, 4.0, 4.0],
+        };
+        let (toks, parents) =
+            extend_draft_tree(two_forks.chain.clone(), 5, &two_forks, 8, 32, 2.2);
+        assert_eq!(toks, vec![10, 11, 12, 13, 14, 15, 21, 22]);
+        assert_eq!(parents, Some(vec![-1, 0, 1, 2, 3, 4, 0, 1]));
     }
 }
