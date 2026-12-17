@@ -65,32 +65,61 @@ impl Qwen35Engine {
     /// Reserve after the upload peak has passed. None selects up to four
     /// checkpoints within the same guarded budget used for model loading.
     pub fn configure_prefix_cache(&mut self, requested: Option<usize>) -> Result<(), String> {
+        self.configure_prefix_cache_with(requested, DeviceBuffer::alloc)
+    }
+
+    fn configure_prefix_cache_with(
+        &mut self,
+        requested: Option<usize>,
+        mut alloc: impl FnMut(usize) -> Result<DeviceBuffer, CudaError>,
+    ) -> Result<(), String> {
         let bytes: usize = self.prefix_regions(self.capacity).iter().map(|r| r.1).sum();
         let per_slot = bytes + size_of_val(self.logits.as_slice());
         let count = slot_count(requested, self.prefix.headroom, per_slot as u64)?;
         self.ctx.set_current().map_err(cuda)?;
-        // Slot counts use the full headroom after required allocations. If
-        // both cannot fit, release the optional layout and any captured
-        // launches that reference it before allocating checkpoint buffers.
+        // Checkpoints have priority over either optional decode layout.
         let remaining = self.prefix.headroom - (count * per_slot) as u64;
-        if self.decode_cache.as_ref().is_some_and(|c| c.arena.len_bytes() as u64 > remaining) {
-            self.stream.synchronize().map_err(cuda)?;
-            for graph in &mut self.decode_graphs {
-                graph.take();
-            }
-            self.decode_cache = None;
+        if self.decode_storage().is_some_and(|s| s.len_bytes() as u64 > remaining) {
+            self.release_decode_storage()?;
         }
         self.prefix.clear();
         self.prefix.slots.clear();
-        self.prefix.slots = (0..count)
-            .map(|_| {
-                Ok(Checkpoint {
-                    pos: 0,
-                    state: DeviceBuffer::alloc(bytes).map_err(cuda)?,
-                    logits: vec![0.; self.logits.len()],
+        let logits = self.logits.len();
+        let mut reserve = || {
+            (0..count)
+                .map(|_| {
+                    Ok(Checkpoint {
+                        pos: 0,
+                        state: alloc(bytes)?,
+                        logits: vec![0.; logits],
+                    })
                 })
-            })
-            .collect::<Result<_, String>>()?;
+                .collect::<Result<Vec<_>, CudaError>>()
+        };
+        self.prefix.slots = match reserve() {
+            // Actual free memory can drop after preflight. The failed collect
+            // has dropped its partial slots; reclaim the layout and retry once.
+            Err(err) if err.code == CUDA_ERROR_OUT_OF_MEMORY && self.decode_storage().is_some() => {
+                self.release_decode_storage()?;
+                reserve().map_err(cuda)?
+            }
+            result => result.map_err(cuda)?,
+        };
+        Ok(())
+    }
+
+    fn decode_storage(&self) -> Option<&DeviceBuffer> {
+        self.decode_cache.as_ref().map(|cache| &cache.arena).or(self.mlp_scales.as_ref())
+    }
+
+    fn release_decode_storage(&mut self) -> Result<(), String> {
+        // Retire captured addresses before reclaiming their storage.
+        self.stream.synchronize().map_err(cuda)?;
+        for graph in &mut self.decode_graphs {
+            graph.take();
+        }
+        self.decode_cache = None;
+        self.mlp_scales = None;
         Ok(())
     }
 
@@ -245,6 +274,81 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires GB10 and the pinned target checkpoint"]
+    fn prefix_slots_can_reclaim_decode_scales_after_graph_capture() {
+        check_scale_reclamation(false);
+    }
+
+    #[test]
+    #[ignore = "requires GB10 and the pinned target checkpoint"]
+    fn prefix_slots_retry_after_unexpected_out_of_memory() {
+        check_scale_reclamation(true);
+    }
+
+    fn check_scale_reclamation(simulate_oom: bool) {
+        let ctx = CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
+        let dir = std::env::var("BARE_QWEN35_MODEL").unwrap();
+        let mut e = Qwen35Engine::load(
+            Path::new(&dir),
+            ctx,
+            // Leave room for compact scales but not the full weight cache.
+            &MemoryGuard::new(bare_runtime::mem_guard::MemoryGuardConfig {
+                max_mem_bytes: Some(32 << 30),
+                ..Default::default()
+            }),
+            128,
+        )
+        .unwrap();
+        assert!(e.decode_cache.is_none());
+        let bytes = e.mlp_scales.as_ref().unwrap().len_bytes();
+        // Layer observation forces eager execution, including at the second position.
+        let tokens = [42, 198];
+        let bits = |e: &Qwen35Engine| e.logits().iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let expected = tokens.map(|id| {
+            let prediction = e.prefill_observed(&[id], &[0], |_, _| Ok(())).unwrap();
+            (prediction, bits(&e))
+        });
+        let check_replay = |e: &mut Qwen35Engine| {
+            e.reset_caches().unwrap();
+            for (id, (prediction, logits)) in tokens.into_iter().zip(&expected) {
+                assert_eq!(e.decode_step(id).unwrap(), *prediction);
+                assert_eq!(&bits(e), logits);
+            }
+        };
+        check_replay(&mut e);
+        // One initial run, then a graph after each of the 16 full attentions.
+        assert_eq!(e.decode_graphs.iter().filter(|g| g.get().is_some()).count(), 17);
+        e.reset_caches().unwrap();
+        let slot = e.prefix_regions(128).iter().map(|r| r.1).sum::<usize>()
+            + size_of_val(e.logits.as_slice());
+        if simulate_oom {
+            e.prefix.headroom = (bytes + 2 * slot) as u64;
+            let mut attempts = 0;
+            e.configure_prefix_cache_with(Some(2), |size| {
+                attempts += 1;
+                if attempts == 2 {
+                    return Err(CudaError {
+                        code: 2,
+                        name: "CUDA_ERROR_OUT_OF_MEMORY".into(),
+                        message: "simulated pressure on second slot".into(),
+                        op: "cuMemAlloc_v2",
+                    });
+                }
+                DeviceBuffer::alloc(size)
+            }).unwrap();
+            assert_eq!(attempts, 4);
+            assert_eq!(e.prefix_slots(), 2);
+        } else {
+            e.prefix.headroom = (bytes + slot - 1) as u64;
+            e.configure_prefix_cache(Some(1)).unwrap();
+            assert_eq!(e.prefix_slots(), 1);
+        }
+        assert!(e.mlp_scales.is_none());
+        assert!(e.decode_graphs.iter().all(|g| g.get().is_none()));
+        check_replay(&mut e);
+    }
+
+    #[test]
     fn reuse_stops_at_a_committed_boundary() {
         let tokens = [1, 2, 3, 4, 5, 6];
         let best =
@@ -279,6 +383,7 @@ mod tests {
         };
         let cached = run(&mut engine);
         assert!(engine.decode_cache.is_some());
+        assert!(engine.mlp_scales.is_none());
         engine.configure_prefix_cache(None).unwrap();
         assert!(engine.decode_cache.is_none());
         assert_eq!(engine.prefix_slots(), 4);

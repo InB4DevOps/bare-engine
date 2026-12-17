@@ -125,6 +125,13 @@ impl Qwen35Binding<'_> {
 }
 
 impl MemoryEstimate {
+    /// Optional target-only scales, allocated after upload from spare capacity.
+    /// Prefix checkpoints can reclaim these bytes.
+    pub fn decode_scale_bytes(&self, budget: &MemoryBudget) -> Option<usize> {
+        let bytes = FIRST_FP8_MLP * bare_cuda::qwen35_kernels::MlpScales::BYTES;
+        (budget.hard_ceiling_bytes.checked_sub(self.total_bytes)? >= bytes as u64).then_some(bytes)
+    }
+
     pub fn check_budget(&self, budget: &MemoryBudget) -> Result<(), String> {
         if self.total_bytes.max(self.upload_peak_bytes) > budget.hard_ceiling_bytes {
             return Err(self.shortfall(budget.hard_ceiling_bytes));

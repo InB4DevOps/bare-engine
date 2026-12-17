@@ -1,5 +1,7 @@
 use super::{config::*, *};
-use crate::{engine::argmax_f32, BareModelEngine};
+#[cfg(test)]
+use crate::engine::argmax_f32;
+use crate::BareModelEngine;
 use bare_cuda::qwen35_kernels::*;
 use bare_cuda::{
     copy_device_async, copy_from_device_sync, copy_to_device_sync, CudaContext, CudaError,
@@ -9,6 +11,7 @@ use bare_runtime::mem_guard::MemoryGuard;
 use std::path::Path;
 
 pub const PREFILL_CHUNK: usize = 2048;
+const CUDA_ERROR_OUT_OF_MEMORY: i32 = 2;
 mod draft;
 mod flash;
 mod prefix;
@@ -27,7 +30,47 @@ fn cuda(e: CudaError) -> String {
 }
 
 fn sampleable_argmax(scores: &[f32], vocab_size: usize) -> u32 {
-    argmax_f32(&scores[..vocab_size]) as u32
+    blocked_argmax(&scores[..vocab_size]) as u32
+}
+
+fn blocked_argmax(scores: &[f32]) -> usize {
+    let mut best = f32::NEG_INFINITY;
+    let mut index = 0;
+    let (blocks, tail) = scores.as_chunks::<16>();
+    for (i, block) in blocks.iter().enumerate() {
+        // A non-short-circuit comparison lets LLVM screen a cache line with
+        // SIMD. Scan winning lines in order to keep first ties and skip NaNs.
+        if block.iter().fold(false, |any, &x| any | (x > best)) {
+            for (j, &x) in block.iter().enumerate() {
+                if x > best {
+                    best = x;
+                    index = i * 16 + j;
+                }
+            }
+        }
+    }
+    for (j, &x) in tail.iter().enumerate() {
+        if x > best {
+            best = x;
+            index = blocks.len() * 16 + j;
+        }
+    }
+    index
+}
+
+#[cfg(test)]
+#[test]
+fn logit_blocks_keep_first_winner_across_ties_nans_and_short_tails() {
+    let mut scores = vec![f32::NEG_INFINITY; 83];
+    for (i, value) in [
+        (0, f32::NAN), (15, -0.), (16, 0.), (31, f32::NAN), (32, 1.),
+        (47, 1.), (59, 2.), (60, 2.), (80, 3.), (81, f32::INFINITY),
+    ] {
+        scores[i] = value;
+    }
+    for n in 0..=scores.len() {
+        assert_eq!(blocked_argmax(&scores[..n]), argmax_f32(&scores[..n]), "n={n}");
+    }
 }
 
 #[cfg(test)]
@@ -62,7 +105,6 @@ impl DecodeCache {
         }
         // The live memory ceiling can change during upload. Only the extra
         // layout is optional; propagate any other CUDA error.
-        const CUDA_ERROR_OUT_OF_MEMORY: i32 = 2;
         let arena = match DeviceBuffer::alloc(bytes as usize) {
             Err(e) if e.code == CUDA_ERROR_OUT_OF_MEMORY => return Ok(None),
             result => result?,
@@ -100,6 +142,7 @@ pub struct Qwen35Engine {
     stream: CudaStream,
     decode_cache: Option<DecodeCache>,
     arena: DeviceBuffer,
+    mlp_scales: Option<DeviceBuffer>,
     weights: Qwen35Weights,
     config: Qwen35Config,
     kv: DeviceBuffer,
@@ -239,6 +282,7 @@ impl Qwen35Engine {
             solo: None,
             solo_active: false,
             decode_graphs: (0..LAYERS).map(|_| Default::default()).collect(),
+            mlp_scales: None,
             config,
             kv: alloc(plan.kv_bytes)?,
             matrices: alloc(plan.recurrent_bytes)?,
@@ -276,8 +320,33 @@ impl Qwen35Engine {
             crate::startup::step(crate::startup::Step::SoloSpec);
             engine.solo = Some(pair.load(&engine)?);
         }
+        // The full decode cache already includes an alternate MLP scale layout.
+        if depth == 0 && drafter.is_none() && engine.decode_cache.is_none() {
+            if let Some(bytes) = plan.decode_scale_bytes(&budget) {
+                match DeviceBuffer::alloc(bytes) {
+                    Ok(scales) => {
+                        engine.mlp_scales = Some(scales);
+                        engine.pack_mlp_scales().map_err(cuda)?;
+                    }
+                    Err(err) if err.code == CUDA_ERROR_OUT_OF_MEMORY => {}
+                    Err(err) => return Err(cuda(err)),
+                }
+            }
+        }
         engine.reset_caches()?;
         Ok(engine)
+    }
+    fn pack_mlp_scales(&self) -> Result<(), CudaError> {
+        for (i, layer) in self.weights.layers.iter().enumerate() {
+            if let (Mlp::Nvfp4(w), Some(dst)) = (&layer.mlp, self.layer_scales(i)) {
+                unsafe { self.kernels.pack_mlp_scales(&self.stream, w.device(self), dst)? };
+            }
+        }
+        Ok(())
+    }
+
+    fn layer_scales(&self, layer: usize) -> Option<MlpScales<'_>> {
+        MlpScales::for_layer(self.mlp_scales.as_ref()?, layer)
     }
     pub(crate) fn dflash_stream(&self) -> &CudaStream {
         &self.stream
@@ -564,6 +633,11 @@ trait DeviceWeights {
         self.device(engine)
     }
 }
+impl Projections<Nvfp4> {
+    fn device(&self, e: &Qwen35Engine) -> [ProjectionWeights; 3] {
+        [self.gate.device(e), self.up.device(e), self.down.device(e)]
+    }
+}
 impl DeviceWeights for Fp8 {
     fn for_rows(&self, e: &Qwen35Engine, rows: u32) -> ProjectionWeights {
         if rows == 1 {
@@ -662,7 +736,15 @@ impl<'a> Chunk<'a> {
         } else {
             None
         };
-        for (i, layer) in e.weights.layers.iter().enumerate() {
+        // Target decode can replay every position-independent run at once.
+        // Start a new group at full attention, whose position changes each
+        // step. Keep per-layer boundaries for observations and draft taps.
+        let group_decode = graphs.is_some() && self.rows == 1 && e.flash.is_none() && e.solo.is_none();
+        for group in e.weights.layers.chunk_by(|_, next| {
+            group_decode && matches!(next.attention, Attention::Linear(_))
+        }) {
+            let i = full + linear;
+            let layer = &group[0];
             let branch = (i != 0).then_some(self.branch);
             // Full attention takes the current position by value: enqueue that part eagerly.
             if let Attention::Full(w) = &layer.attention {
@@ -695,14 +777,17 @@ impl<'a> Chunk<'a> {
                 full += 1;
             }
             let enqueue = || {
-                if let Attention::Linear(w) = &layer.attention {
-                    self.norm(layer.input_norm, branch)?;
-                    self.linear(w, linear, checkpoint, i)?;
+                let mut ordinal = linear;
+                for (offset, layer) in group.iter().enumerate() {
+                    let index = i + offset;
+                    if let Attention::Linear(w) = &layer.attention {
+                        self.norm(layer.input_norm, (index != 0).then_some(self.branch))?;
+                        self.linear(w, ordinal, checkpoint, index)?;
+                        ordinal += 1;
+                    }
+                    self.layer_mlp(layer, index)?;
                 }
-                match &layer.mlp {
-                    Mlp::Fp8(w) => self.mlp(w, layer.post_attention_norm),
-                    Mlp::Nvfp4(w) => self.mlp(w, layer.post_attention_norm),
-                }
+                Ok(())
             };
             if let Some(graphs) = graphs {
                 let slot = &graphs[i];
@@ -715,9 +800,7 @@ impl<'a> Chunk<'a> {
             } else {
                 enqueue().map_err(cuda)?;
             }
-            if matches!(layer.attention, Attention::Linear(_)) {
-                linear += 1;
-            }
+            linear = i + group.len() - full;
             if e.flash_active {
                 let flash = e.flash.as_ref().unwrap();
                 if let Some(slot) = flash.taps.iter().position(|&id| id == i) {
@@ -945,6 +1028,28 @@ impl<'a> Chunk<'a> {
             }
         }
         self.project(Some(gated), &w.o, Q, HIDDEN, self.branch)
+    }
+    fn layer_mlp(&self, layer: &Layer, index: usize) -> Result<(), CudaError> {
+        let norm = layer.post_attention_norm;
+        match &layer.mlp {
+            Mlp::Fp8(w) => self.mlp(w, norm),
+            Mlp::Nvfp4(w) => {
+                let (1, true, Some(scales)) = (self.rows, w.reuse_gate_input, self.e.layer_scales(index)) else {
+                    return self.mlp(w, norm);
+                };
+                let input = GateUpInput::PostAttention {
+                    residual: self.residual,
+                    branch: self.branch,
+                    weight: self.e.ptr(norm),
+                    eps: self.e.config.rms_norm_eps,
+                };
+                unsafe {
+                    self.e.kernels.decode_mlp(
+                        &self.e.stream, input, w.device(self.e), scales, self.operands, self.scratch,
+                    )
+                }
+            }
+        }
     }
     fn mlp(&self, w: &Projections<impl DeviceWeights>, norm: TensorId) -> Result<(), CudaError> {
         let gate = self.operands;

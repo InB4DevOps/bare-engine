@@ -66,6 +66,38 @@ extern "C" __global__ void qwen35_quant_fp8_vector(const __nv_bfloat16 *x, uint8
     }
 }
 
+// A single 5120- or 6144-wide row fits in one CTA with four BF16 pairs
+// per thread. Keep the pairs live through the reduction instead of reloading.
+extern "C" __global__ void qwen35_quant_fp8_one(
+    const __nv_bfloat162 *in, __nv_fp8x2_storage_t *out, float *scales, uint32_t k
+) {
+    const int t = threadIdx.x, lane = t % 32;
+    float2 values[4];
+    float peak = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 v = __bfloat1622float2(in[j * blockDim.x + t]);
+        values[j] = v;
+        peak = fmaxf(peak, fmaxf(fabsf(v.x), fabsf(v.y)));
+    }
+    // fmaxf starting from zero excludes NaNs. Nonnegative floats have
+    // the same ordering as their unsigned bits, including +infinity.
+    __shared__ unsigned maxima[24];
+    unsigned bits = __reduce_max_sync(0xffffffff, __float_as_uint(peak));
+    if (lane == 0) maxima[t / 32] = bits;
+    __syncthreads();
+    bits = lane < k / 256 ? maxima[lane] : 0;
+    const float row_max = __uint_as_float(__reduce_max_sync(0xffffffff, bits));
+    const float scale = fmaxf(row_max / 448.f, 1.f / (448.f * 512.f));
+    if (t == 0) *scales = scale;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 v = values[j];
+        out[j * blockDim.x + t] = __nv_cvt_float2_to_fp8x2(
+            make_float2(v.x / scale, v.y / scale), __NV_SATFINITE, __NV_E4M3);
+    }
+}
+
 __device__ __forceinline__ float reciprocal_ftz(float x) {
     float r;
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
@@ -582,6 +614,45 @@ extern "C" __global__ void qwen35_project_nvfp4_tiled_scales(
         projection<true, true, true, 4, true>(aq, w, as, ws, input_global, weight_global, m, k, n, out, wide);
 }
 
+// One byte base and eight bytes of unsigned offsets for the sixteen E4M3
+// codes in a row fragment. Keep the two planes contiguous across channels.
+// 0xff always selects the original prefill fragment, including for all-0xff.
+struct MlpScales {
+    static constexpr int count = 5120 * 17408 / 256;
+    uint2 offsets[count];
+    uint8_t base[count];
+};
+static_assert(sizeof(MlpScales) == 9 * MlpScales::count);
+
+extern "C" __global__ void qwen35_pack_mlp_scales(const uint4 *src, MlpScales *dst) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint4 v = src[i];
+    const auto *bytes = reinterpret_cast<const unsigned char *>(&v);
+    unsigned lo = 255, hi = 0;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        lo = min(lo, unsigned(bytes[j]));
+        hi = max(hi, unsigned(bytes[j]));
+    }
+    // No borrow between bytes: lo is the minimum over the whole fragment.
+    unsigned bias = lo * 0x01010101u;
+    dst->offsets[i] = {(v.x - bias) | ((v.y - bias) << 4),
+                       (v.z - bias) | ((v.w - bias) << 4)};
+    dst->base[i] = hi - lo <= 15 ? lo : 255;
+}
+
+__device__ __forceinline__ uint4 mlp_scales(const MlpScales *s, const uint4 *raw, int i) {
+    const uint2 v = s->offsets[i];
+    const unsigned base = s->base[i];
+    if (base == 255) return raw[i];
+    const unsigned b = base * 0x01010101u, mask = 0x0f0f0f0fu;
+    return {(v.x & mask) + b, ((v.x >> 4) & mask) + b,
+            (v.y & mask) + b, ((v.y >> 4) & mask) + b};
+}
+
+template<bool Streaming>
+__device__ __forceinline__ void load_gate_up_stripe(const uint4 *p, uint4 (&v)[2]);
+
 // Native SM121 block-scaled MMA. A packed 128-byte stripe holds four
 // successive K=64 fragments, with all four scale words in one aligned load.
 // In the gate/up prefill variant, two token tiles share each weight fragment.
@@ -589,22 +660,26 @@ template<int K, int N, int Rows, int TokenTiles, int Warps, int Unroll>
 __device__ void nvfp4_mlp_tile(
     const uint32_t *__restrict__ aq, const uint32_t *__restrict__ packed,
     const uint32_t *__restrict__ activation_scales, const uint32_t *__restrict__ weight_scales,
-    __nv_bfloat16 *out, const float *input_global, const float *weight_global) {
+    __nv_bfloat16 *out, const float *input_global, const float *weight_global,
+    const MlpScales *compact = nullptr) {
     constexpr int words = K / 8, scale_words = K / 64;
     const int lane = threadIdx.x % 32, group = lane / 4, sub = lane % 4;
     const int first_row = blockIdx.x * (16 * TokenTiles);
     const int channel = (blockIdx.y * Warps + threadIdx.x / 32) * 8;
     const int tile = channel / 512 * 512, within = channel % 512;
     const auto *weights = reinterpret_cast<const uint4 *>(packed + tile * words) + (within * 4 + lane) * 2;
-    const auto *scales = reinterpret_cast<const uint4 *>(weight_scales + tile * scale_words) + within + group;
+    const auto *scales = reinterpret_cast<const uint4 *>(weight_scales);
+    const int scale_base = tile * (K / 256) + within + group;
     float acc[TokenTiles][4] = {};
 #pragma unroll Unroll
     for (int stripe = 0; stripe < scale_words / 4; ++stripe) {
-        const uint4 b[2] = {weights[stripe * (512 * 8)], weights[stripe * (512 * 8) + 1]};
-        const uint4 sb = scales[stripe * 512];
+        uint4 b[2];
+        load_gate_up_stripe<Rows == 1>(weights + stripe * (512 * 8), b);
+        const int si = scale_base + stripe * 512;
+        const uint4 sb = Rows == 1 ? mlp_scales(compact, scales, si) : scales[si];
 #pragma unroll
         for (int t = 0; t < TokenTiles; ++t) {
-            const int row = first_row + 16 * t + group, row1 = min(row + 8, Rows - 1);
+            const int row = Rows == 1 ? 0 : first_row + 16 * t + group, row1 = min(row + 8, Rows - 1);
             const auto *sa_row = activation_scales + ((sub & 1) ? row1 : row) * scale_words;
             const uint4 sa = reinterpret_cast<const uint4 *>(sa_row)[stripe];
 #pragma unroll
@@ -628,6 +703,12 @@ __device__ void nvfp4_mlp_tile(
             if (r < Rows) out[r * N + channel + sub * 2 + i % 2] = __float2bfloat16_rn(acc[t][i] * alpha);
         }
     }
+}
+
+extern "C" __global__ void qwen35_decode_down(
+    const uint32_t *aq, const uint32_t *w, const uint32_t *as, const uint32_t *ws,
+    __nv_bfloat16 *out, const float *ig, const float *wg, const MlpScales *compact) {
+    nvfp4_mlp_tile<17408, 5120, 1, 1, 4, 4>(aq, w, as, ws, out, ig, wg, compact);
 }
 
 extern "C" __global__ void qwen35_project_nvfp4_mlp(
@@ -668,12 +749,14 @@ __device__ __forceinline__ void load_gate_up_stripe(const uint4 *p, uint4 (&v)[2
     }
 }
 
-template<int Rows, int Unroll, bool Cached = false>
+enum class GateScales { Native, Cached, Compact };
+
+template<int Rows, int Unroll, GateScales Layout = GateScales::Native>
 __device__ void gate_up_tile(
     const uint32_t *aq, const uint4 *activation_scales,
     const uint4 *gate, const uint4 *up, const uint4 *gate_scales, const uint4 *up_scales,
     const float *input_global, const float *gate_global, const float *up_global,
-    __nv_bfloat16 *out) {
+    __nv_bfloat16 *out, const MlpScales *compact = nullptr) {
     constexpr int k = 5120, n = 17408;
     constexpr bool Verify = Rows <= 8;
     const int lane = threadIdx.x % 32, group = lane / 4, sub = lane % 4;
@@ -690,7 +773,9 @@ __device__ void gate_up_tile(
         load_gate_up_stripe<Verify>(gate + wi, gate_words);
         load_gate_up_stripe<Verify>(up + wi, up_words);
         const auto *selected = (Verify && (sub & 1)) ? up_scales : gate_scales;
-        const uint4 gs = Cached ? decode_scales(selected, si) : selected[si];
+        const uint4 gs = Layout == GateScales::Cached ? decode_scales(selected, si)
+                       : Layout == GateScales::Compact ? mlp_scales(compact + (sub & 1), selected, si)
+                       : selected[si];
         const uint4 us = Verify ? uint4{} : up_scales[si];
         const int scale_row = (!Verify && (sub & 1)) ? row1 : row;
         const uint4 as = activation_scales[scale_row * (k / 256) + stripe];
@@ -731,7 +816,14 @@ extern "C" __global__ void qwen35_nvfp4_cached_gate_up(
     const uint32_t *aq, const uint4 *as, const uint4 *g, const uint4 *u,
     const uint4 *gs, const uint4 *us, const float *ig, const float *gg, const float *ug,
     uint32_t rows, __nv_bfloat16 *out) {
-    gate_up_tile<1, 2, true>(aq, as, g, u, gs, us, ig, gg, ug, out);
+    gate_up_tile<1, 2, GateScales::Cached>(aq, as, g, u, gs, us, ig, gg, ug, out);
+}
+
+extern "C" __global__ void qwen35_decode_gate_up(
+    const uint32_t *aq, const uint4 *as, const uint4 *g, const uint4 *u,
+    const uint4 *gs, const uint4 *us, const float *ig, const float *gg, const float *ug,
+    __nv_bfloat16 *out, const MlpScales *compact) {
+    gate_up_tile<1, 4, GateScales::Compact>(aq, as, g, u, gs, us, ig, gg, ug, out, compact);
 }
 
 extern "C" __global__ void qwen35_nvfp4_gate_up(

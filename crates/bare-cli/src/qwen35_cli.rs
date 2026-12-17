@@ -130,6 +130,9 @@ pub(super) fn inspect(
     ] {
         println!("  {label}: {bytes}");
     }
+    if let Some(bytes) = estimate.decode_scale_bytes(&budget).filter(|_| mtp == 0 && decode_cache == 0) {
+        println!("  Optional target decode scales (reclaimable): +{bytes}");
+    }
     println!(
         "MemoryGuard: {} | available after reserve: {} bytes",
         budget.profile, budget.hard_ceiling_bytes
