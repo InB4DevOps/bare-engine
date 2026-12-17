@@ -1248,6 +1248,21 @@ pub struct Qwen4ServeBackend {
     pending_checkpoint: bool,
 }
 
+fn parse_qwen4_l1_cache_bytes(val: Option<&str>) -> usize {
+    const DEFAULT_L1_BYTES: usize = 512 * 1024 * 1024;
+    const MIN_L1_BYTES: usize = 64 * 1024 * 1024;
+    let Some(raw) = val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_L1_BYTES;
+    };
+    match raw.parse::<f64>() {
+        Ok(gib) if gib.is_finite() && gib > 0.0 => {
+            let bytes = (gib * (1024.0 * 1024.0 * 1024.0)).round() as usize;
+            bytes.max(MIN_L1_BYTES)
+        }
+        _ => DEFAULT_L1_BYTES,
+    }
+}
+
 impl Qwen4ServeBackend {
     pub fn load(
         model_dir: &Path,
@@ -1284,7 +1299,9 @@ impl Qwen4ServeBackend {
                 .map(|cfg| SsdPrefixTier::open(cfg, meta.fingerprint()))
                 .transpose()?,
         };
-        let l1_bytes = 512 * 1024 * 1024;
+        let l1_bytes = parse_qwen4_l1_cache_bytes(
+            std::env::var("BARE_QWEN4_L1_CACHE_GB").ok().as_deref(),
+        );
         let mut cache = Qwen4PrefixCache::new(l1_bytes, meta, l2)?;
         cache.set_active_adapter(rt.lora_fp, lora.default_name());
         Ok(Self {
@@ -2618,5 +2635,18 @@ mod tests {
         assert_eq!(models[1].id, "a");
         assert_eq!(models[1].parent.as_deref(), Some("m"));
         assert_eq!(adapter_hex(&bare_model::BASE_ADAPTER_FP), "00000000000000000000000000000000");
+    }
+
+    #[test]
+    fn qwen4_l1_cache_bytes_parses_env_override_and_defaults() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+        assert_eq!(parse_qwen4_l1_cache_bytes(None), 512 * MIB);
+        assert_eq!(parse_qwen4_l1_cache_bytes(Some("8")), 8 * GIB);
+        assert_eq!(parse_qwen4_l1_cache_bytes(Some("0.5")), 512 * MIB);
+        assert_eq!(parse_qwen4_l1_cache_bytes(Some("0.01")), 64 * MIB);
+        assert_eq!(parse_qwen4_l1_cache_bytes(Some("0")), 512 * MIB);
+        assert_eq!(parse_qwen4_l1_cache_bytes(Some("-1")), 512 * MIB);
+        assert_eq!(parse_qwen4_l1_cache_bytes(Some("abc")), 512 * MIB);
     }
 }
