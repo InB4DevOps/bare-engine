@@ -757,6 +757,131 @@ extern "C" __global__ void dflash2_select_step_tree_f32(
     if (tid == 0 && M >= 1) tree_out[8 + M - 1] = -1;
 }
 
+// Sampled selector: like dflash2_select_step_f32, but step p scores its 16 candidates
+// conditioned on the token actually *sampled* at step p - 1 (out_tokens[0] = anchor),
+// turns the scores into a proposal q with the target's penalties, top_k (< 16),
+// temperature and top_p, and samples one candidate with the host uniform u[p].
+// io (f32 words): [0..8) uniforms in, [8..136) i32 penalty state per candidate in
+// (0 unseen, 1 prompt only, 2 generated), [136..264) q per candidate out (0 = dropped).
+// Candidates sampled earlier in this block count as generated. temperature <= 0 gives
+// a one-hot q on the penalized argmax.
+extern "C" __global__ void dflash2_select_step_sampled_f32(
+    int32_t* __restrict__ out_tokens,     // [M + 1]
+    float* __restrict__ io,               // [264]
+    const int32_t* __restrict__ top_ids,  // [M, 16]
+    const float* __restrict__ top_vals,   // [M, 16]
+    const uint16_t* __restrict__ h_proj,  // [M, 256] BF16
+    const uint16_t* __restrict__ pred_cb, // [V_pad, 256] BF16
+    const uint16_t* __restrict__ succ_cb, // [V_pad, 256] BF16
+    float softcap,
+    int M,
+    float temperature,
+    float top_p,
+    int top_k,
+    float presence,
+    float repetition,
+    int vocab
+) {
+    int tid = threadIdx.x;
+    __shared__ float smem_q[256];
+    __shared__ float cand_scores[16];
+    __shared__ int32_t prev_token;
+
+    const float* u = io;
+    const int32_t* flags = reinterpret_cast<const int32_t*>(io + 8);
+    float* q_out = io + 136;
+
+    if (tid == 0) {
+        prev_token = out_tokens[0];
+    }
+    __syncthreads();
+
+    for (int p = 0; p < M; ++p) {
+        dflash2_score_step(prev_token, p, top_ids, top_vals, h_proj, pred_cb, succ_cb, softcap,
+                           smem_q, cand_scores);
+        if (tid == 0) {
+            float v[16];
+            int32_t id[16];
+            float prob[16];
+            for (int j = 0; j < 16; ++j) {
+                id[j] = top_ids[p * 16 + j];
+                float s = cand_scores[j];
+                if (id[j] < 0 || id[j] >= vocab || isnan(s)) {
+                    s = -INFINITY;
+                } else {
+                    int state = flags[p * 16 + j];
+                    for (int t = 1; t <= p; ++t) {
+                        if (out_tokens[t] == id[j]) state = 2;
+                    }
+                    if (state >= 1 && repetition != 1.0f) {
+                        s = s > 0.0f ? s / repetition : s * repetition;
+                    }
+                    if (state == 2) s -= presence;
+                }
+                v[j] = s;
+            }
+            int k = (top_k > 0 && top_k < 16) ? top_k : 16;
+            bool any = false;
+            float max_v = -INFINITY;
+            int best = 0;
+            for (int j = 0; j < 16; ++j) {
+                int rank = 0;
+                for (int i = 0; i < 16; ++i) {
+                    if (v[i] > v[j] || (v[i] == v[j] && i < j)) ++rank;
+                }
+                if (rank >= k || !isfinite(v[j])) v[j] = -INFINITY;
+                if (isfinite(v[j])) {
+                    if (!any || v[j] > max_v) {
+                        max_v = v[j];
+                        best = j;
+                    }
+                    any = true;
+                }
+            }
+            if (!any || temperature <= 0.0f) {
+                for (int j = 0; j < 16; ++j) prob[j] = j == best ? 1.0f : 0.0f;
+            } else {
+                float inv_t = 1.0f / fmaxf(temperature, 1e-6f);
+                float sum = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    prob[j] = isfinite(v[j]) ? expf((v[j] - max_v) * inv_t) : 0.0f;
+                    sum += prob[j];
+                }
+                for (int j = 0; j < 16; ++j) prob[j] /= sum;
+                if (top_p < 1.0f) {
+                    // Keep the smallest most-likely prefix whose mass reaches top_p.
+                    bool keep[16];
+                    float kept = 0.0f;
+                    for (int j = 0; j < 16; ++j) {
+                        float before = 0.0f;
+                        for (int i = 0; i < 16; ++i) {
+                            if (prob[i] > prob[j] || (prob[i] == prob[j] && i < j)) before += prob[i];
+                        }
+                        keep[j] = prob[j] > 0.0f && (j == best || before < top_p);
+                        if (keep[j]) kept += prob[j];
+                    }
+                    for (int j = 0; j < 16; ++j) prob[j] = keep[j] ? prob[j] / kept : 0.0f;
+                }
+            }
+            float cum = 0.0f;
+            int chosen = -1;
+            int last = best;
+            for (int j = 0; j < 16; ++j) {
+                if (prob[j] > 0.0f) {
+                    last = j;
+                    cum += prob[j];
+                    if (chosen < 0 && u[p] < cum) chosen = j;
+                }
+                q_out[p * 16 + j] = prob[j];
+            }
+            if (chosen < 0) chosen = last;
+            out_tokens[p + 1] = id[chosen];
+            prev_token = id[chosen];
+        }
+        __syncthreads();
+    }
+}
+
 // Gather compact rows for the draft projection. Row width is in 32-bit words.
 extern "C" __global__ void dflash2_gather_shortlist_rows(
     uint32_t* __restrict__ dst, const uint32_t* __restrict__ src,

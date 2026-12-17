@@ -116,6 +116,15 @@ impl TokenHistory {
         }
     }
 
+    /// Penalty state of `token`: `0` unseen (or disabled), `1` prompt only, `2` generated.
+    pub fn state(&self, token: u32) -> u8 {
+        match self.seen.get(&token) {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        }
+    }
+
     pub fn extend(&mut self, tokens: &[u32]) {
         for &t in tokens {
             self.push(t);
@@ -163,10 +172,16 @@ pub fn apply_penalties(logits: &mut [f32], history: &TokenHistory, pending: &[u3
 
 /// Masks every logit below the `k`-th largest to `-inf`; `k == 0` or `k >= len` is a no-op.
 pub fn apply_top_k(logits: &mut [f32], k: usize) {
+    apply_top_k_with(logits, k, &mut Vec::new());
+}
+
+/// [`apply_top_k`] with a caller-owned selection buffer.
+fn apply_top_k_with(logits: &mut [f32], k: usize, sorted: &mut Vec<f32>) {
     if k == 0 || k >= logits.len() {
         return;
     }
-    let mut sorted: Vec<f32> = logits.iter().map(|&v| if v.is_nan() { f32::NEG_INFINITY } else { v }).collect();
+    sorted.clear();
+    sorted.extend(logits.iter().map(|&v| if v.is_nan() { f32::NEG_INFINITY } else { v }));
     let (_, kth, _) = sorted.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
     let threshold = *kth;
     // Keep exactly k: everything strictly above the threshold, then ties in index order.
@@ -188,23 +203,12 @@ pub fn apply_top_k(logits: &mut [f32], k: usize) {
 /// First index wins ties, like the plain greedy argmax.
 pub fn penalized_argmax(logits: &[f32], unpadded_vocab: usize, params: &SamplingParams, history: &TokenHistory, pending: &[u32]) -> u32 {
     let n = unpadded_vocab.min(logits.len());
-    let argmax = |l: &[f32]| {
-        let mut best_i = 0usize;
-        let mut best_v = f32::NEG_INFINITY;
-        for (i, &v) in l.iter().enumerate() {
-            if v > best_v {
-                best_v = v;
-                best_i = i;
-            }
-        }
-        best_i as u32
-    };
     if !params.has_penalties() {
-        return argmax(&logits[..n]);
+        return first_argmax(&logits[..n]);
     }
     let mut buf = logits[..n].to_vec();
     apply_penalties(&mut buf, history, pending, params.presence_penalty, params.repetition_penalty);
-    argmax(&buf)
+    first_argmax(&buf)
 }
 
 /// Fast zero-dependency SplitMix64 PRNG.
@@ -244,10 +248,25 @@ impl Rng {
 /// Converts raw logits `[0..unpadded_vocab]` into a normalized probability distribution
 /// using temperature scaling and optional nucleus (`top_p`) filtering.
 pub fn logits_to_probs(logits: &[f32], unpadded_vocab: usize, temperature: f32, top_p: f32) -> Vec<f32> {
+    let mut probs = Vec::new();
+    logits_to_probs_into(logits, unpadded_vocab, temperature, top_p, &mut probs, &mut Vec::new());
+    probs
+}
+
+/// [`logits_to_probs`] into caller-owned buffers (`probs` is resized to the vocabulary).
+fn logits_to_probs_into(
+    logits: &[f32],
+    unpadded_vocab: usize,
+    temperature: f32,
+    top_p: f32,
+    probs: &mut Vec<f32>,
+    candidates: &mut Vec<(usize, f32)>,
+) {
     let n = unpadded_vocab.min(logits.len());
-    let mut probs = vec![0.0f32; n];
+    probs.clear();
+    probs.resize(n, 0.0);
     if n == 0 {
-        return probs;
+        return;
     }
 
     let temp = temperature.max(1e-6);
@@ -270,20 +289,19 @@ pub fn logits_to_probs(logits: &[f32], unpadded_vocab: usize, temperature: f32, 
     }
     if sum <= 0.0 {
         probs[0] = 1.0;
-        return probs;
+        return;
     }
     let inv_sum = (1.0 / sum) as f32;
-    for p in &mut probs {
+    for p in probs.iter_mut() {
         *p *= inv_sum;
     }
 
     // top_p <= 0 keeps only the most likely token (nearly greedy), never the whole vocabulary.
     if top_p < 1.0 {
-        let mut candidates: Vec<(usize, f32)> = probs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &p)| if p > 1e-7 { Some((i, p)) } else { None })
-            .collect();
+        candidates.clear();
+        candidates.extend(
+            probs.iter().enumerate().filter_map(|(i, &p)| if p > 1e-7 { Some((i, p)) } else { None }),
+        );
         if candidates.is_empty() {
             let mut best_i = 0usize;
             let mut best_p = -1.0f32;
@@ -295,7 +313,7 @@ pub fn logits_to_probs(logits: &[f32], unpadded_vocab: usize, temperature: f32, 
             }
             probs.fill(0.0);
             probs[best_i] = 1.0;
-            return probs;
+            return;
         }
         candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         let mut cum = 0.0f32;
@@ -314,8 +332,6 @@ pub fn logits_to_probs(logits: &[f32], unpadded_vocab: usize, temperature: f32, 
             probs[tok] = p * norm;
         }
     }
-
-    probs
 }
 
 pub fn sample_from_probs(probs: &[f32], rng: &mut Rng) -> u32 {
@@ -400,6 +416,455 @@ pub fn sample_fixed_proposal(p: &[f32], candidate: u32, rng: &mut Rng) -> u32 {
         }
     }
     unreachable!("positive residual mass")
+}
+
+/// Most candidates a sparse drafter proposal carries (the DFlash2 selector's top 16).
+pub const SPARSE_PROPOSAL_CAP: usize = 16;
+
+/// A drafter proposal `q` with at most [`SPARSE_PROPOSAL_CAP`] non-zero entries, stored
+/// inline so sampled drafting never materializes a vocabulary-sized vector. Every token
+/// not listed has `q = 0`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SparseProposal {
+    len: u8,
+    ids: [u32; SPARSE_PROPOSAL_CAP],
+    probs: [f32; SPARSE_PROPOSAL_CAP],
+}
+
+impl SparseProposal {
+    /// Adds `prob` to `token`; non-positive (or NaN) mass is ignored. Returns `false` when
+    /// a new token does not fit.
+    pub fn push(&mut self, token: u32, prob: f32) -> bool {
+        if prob.is_nan() || prob <= 0.0 {
+            return true;
+        }
+        let len = self.len as usize;
+        if let Some(i) = self.ids[..len].iter().position(|&t| t == token) {
+            self.probs[i] += prob;
+            return true;
+        }
+        if len == SPARSE_PROPOSAL_CAP {
+            return false;
+        }
+        self.ids[len] = token;
+        self.probs[len] = prob;
+        self.len += 1;
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// `(token, q)` pairs in insertion order.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+        self.ids[..self.len()].iter().copied().zip(self.probs[..self.len()].iter().copied())
+    }
+
+    /// `q(token)`; zero for every token not in the proposal.
+    pub fn prob_of(&self, token: u32) -> f32 {
+        self.iter().find_map(|(t, p)| (t == token).then_some(p)).unwrap_or(0.0)
+    }
+
+    /// The proposal as a dense vector of length `n` (tests and dense legacy callers).
+    pub fn to_dense(&self, n: usize) -> Vec<f32> {
+        let mut q = vec![0.0f32; n];
+        for (t, p) in self.iter() {
+            if let Some(v) = q.get_mut(t as usize) {
+                *v = p;
+            }
+        }
+        q
+    }
+
+    /// Entries sorted by token id, for merging against a dense target.
+    fn sorted(&self) -> ([(u32, f32); SPARSE_PROPOSAL_CAP], usize) {
+        let mut out = [(u32::MAX, 0.0f32); SPARSE_PROPOSAL_CAP];
+        for (slot, e) in out.iter_mut().zip(self.iter()) {
+            *slot = e;
+        }
+        out[..self.len()].sort_unstable_by_key(|e| e.0);
+        (out, self.len())
+    }
+}
+
+/// Largest `top_k` served by the sparse target path (`O(V)` selection pass, `O(k)` softmax).
+pub const SPARSE_TOP_K_MAX: usize = 256;
+
+/// The target distribution `p` of one verified row, dense or sparse. Both forms sample
+/// bit-identically to the dense reference functions on the equivalent dense vector.
+#[derive(Debug, Clone, Copy)]
+pub enum TargetProbs<'a> {
+    Dense(&'a [f32]),
+    /// Non-zero entries sorted by token id over a vocabulary of `n` tokens.
+    Sparse { n: usize, entries: &'a [(u32, f32)] },
+}
+
+impl TargetProbs<'_> {
+    /// Vocabulary size the distribution is defined over.
+    pub fn len(&self) -> usize {
+        match *self {
+            Self::Dense(p) => p.len(),
+            Self::Sparse { n, .. } => n,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// `p(token)`; zero outside the vocabulary.
+    pub fn prob(&self, token: u32) -> f32 {
+        match *self {
+            Self::Dense(p) => p.get(token as usize).copied().unwrap_or(0.0),
+            Self::Sparse { entries, .. } => entries
+                .binary_search_by_key(&token, |e| e.0)
+                .map_or(0.0, |i| entries[i].1),
+        }
+    }
+
+    /// The distribution as a dense vector (tests).
+    pub fn to_dense(&self) -> Vec<f32> {
+        match *self {
+            Self::Dense(p) => p.to_vec(),
+            Self::Sparse { n, entries } => {
+                let mut p = vec![0.0f32; n];
+                for &(t, v) in entries {
+                    p[t as usize] = v;
+                }
+                p
+            }
+        }
+    }
+
+    /// [`sample_from_probs`].
+    pub fn sample(&self, rng: &mut Rng) -> u32 {
+        match *self {
+            Self::Dense(p) => sample_from_probs(p, rng),
+            Self::Sparse { entries, .. } => sample_sparse(entries, rng),
+        }
+    }
+
+    /// [`sample_fixed_proposal`].
+    pub fn sample_fixed(&self, candidate: u32, rng: &mut Rng) -> u32 {
+        let entries = match *self {
+            Self::Dense(p) => return sample_fixed_proposal(p, candidate, rng),
+            Self::Sparse { entries, .. } => entries,
+        };
+        let mass = f64::from(self.prob(candidate));
+        let rest: f64 = entries.iter().filter(|e| e.0 != candidate).map(|e| f64::from(e.1)).sum();
+        if rest == 0.0 || f64::from(rng.next_f32()) * (mass + rest) < mass {
+            return candidate;
+        }
+        let mut u = f64::from(rng.next_f32()) * rest;
+        for &(i, prob) in entries {
+            if i != candidate {
+                u -= f64::from(prob);
+                if u < 0.0 {
+                    return i;
+                }
+            }
+        }
+        unreachable!("positive residual mass")
+    }
+
+    /// [`sample_residual`] against a sparse proposal: samples `norm(max(0, p - q))`.
+    pub fn sample_residual(&self, q: &SparseProposal, rng: &mut Rng) -> u32 {
+        match *self {
+            Self::Dense(p) => sample_residual_sparse_q(p, q, rng),
+            Self::Sparse { entries, .. } => {
+                let mut sum = 0.0f64;
+                for &(t, pv) in entries {
+                    let diff = pv - q.prob_of(t);
+                    if diff > 0.0 {
+                        sum += diff as f64;
+                    }
+                }
+                if sum <= 1e-12 {
+                    return sample_sparse(entries, rng);
+                }
+                let target = (rng.next_f32() as f64) * sum;
+                let mut cum = 0.0f64;
+                let mut last_pos = 0u32;
+                for &(t, pv) in entries {
+                    let diff = pv - q.prob_of(t);
+                    if diff > 0.0 {
+                        last_pos = t;
+                        cum += diff as f64;
+                        if target < cum {
+                            return t;
+                        }
+                    }
+                }
+                last_pos
+            }
+        }
+    }
+
+    /// Speculative verification of `candidate` drawn from `q`: accept with probability
+    /// `min(1, p / q)`, else draw from the residual. The result is distributed as `p`.
+    pub fn verify(&self, candidate: u32, q: &SparseProposal, rng: &mut Rng) -> u32 {
+        let qc = q.prob_of(candidate);
+        if qc > 0.0 && rng.next_f32() * qc < self.prob(candidate) {
+            candidate
+        } else {
+            self.sample_residual(q, rng)
+        }
+    }
+}
+
+/// [`sample_from_probs`] over sparse entries sorted by token id.
+fn sample_sparse(entries: &[(u32, f32)], rng: &mut Rng) -> u32 {
+    let u = rng.next_f32();
+    let mut cum = 0.0f32;
+    let mut last_nonzero = 0u32;
+    for &(i, p) in entries {
+        if p > 0.0 {
+            last_nonzero = i;
+            cum += p;
+            if u < cum {
+                return i;
+            }
+        }
+    }
+    last_nonzero
+}
+
+/// [`sample_residual`] with a sparse `q`: identical result to the dense call on
+/// `q.to_dense(p.len())`, in `O(V + 16)` without allocating.
+pub fn sample_residual_sparse_q(p: &[f32], q: &SparseProposal, rng: &mut Rng) -> u32 {
+    let (qs, m) = q.sorted();
+    let qs = &qs[..m];
+    let walk = |f: &mut dyn FnMut(usize, f32) -> bool| {
+        let mut j = 0usize;
+        for (i, &pv) in p.iter().enumerate() {
+            while j < qs.len() && (qs[j].0 as usize) < i {
+                j += 1;
+            }
+            let qv = if j < qs.len() && qs[j].0 as usize == i { qs[j].1 } else { 0.0 };
+            if f(i, pv - qv) {
+                return;
+            }
+        }
+    };
+    let mut sum = 0.0f64;
+    walk(&mut |_, diff| {
+        if diff > 0.0 {
+            sum += diff as f64;
+        }
+        false
+    });
+    if sum <= 1e-12 {
+        return sample_from_probs(p, rng);
+    }
+    let target = (rng.next_f32() as f64) * sum;
+    let mut cum = 0.0f64;
+    let mut last_pos = 0usize;
+    let mut chosen = None;
+    walk(&mut |i, diff| {
+        if diff > 0.0 {
+            last_pos = i;
+            cum += diff as f64;
+            if target < cum {
+                chosen = Some(i);
+                return true;
+            }
+        }
+        false
+    });
+    chosen.unwrap_or(last_pos) as u32
+}
+
+/// Top-k ordering key: larger value first, then lower token id (NaN ranks as `-inf`,
+/// `-0.0` as `+0.0`, matching [`apply_top_k`]'s IEEE threshold comparisons).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TopKey {
+    v: f32,
+    idx: u32,
+}
+
+impl Eq for TopKey {}
+
+impl Ord for TopKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.v.total_cmp(&other.v).then(other.idx.cmp(&self.idx))
+    }
+}
+
+impl PartialOrd for TopKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Reusable buffers for computing target distributions across verify rows, so the
+/// sampled speculative path does no per-row vocabulary-sized allocation.
+#[derive(Debug, Default)]
+pub struct SamplingScratch {
+    logits: Vec<f32>,
+    sorted: Vec<f32>,
+    probs: Vec<f32>,
+    cand: Vec<(usize, f32)>,
+    heap: std::collections::BinaryHeap<std::cmp::Reverse<TopKey>>,
+    sparse: Vec<(u32, f32)>,
+}
+
+impl SamplingScratch {
+    /// [`SamplingParams::probs`] without per-call allocation. Temperature zero and
+    /// `0 < top_k <` [`SPARSE_TOP_K_MAX`] return a sparse distribution built from a single
+    /// selection pass and an `O(k)` softmax; everything else reuses dense buffers. The
+    /// result is bit-identical to `params.probs(...)`.
+    pub fn target_probs<'s>(
+        &'s mut self,
+        params: &SamplingParams,
+        logits: &[f32],
+        unpadded_vocab: usize,
+        history: &TokenHistory,
+        pending: &[u32],
+    ) -> TargetProbs<'s> {
+        let n = unpadded_vocab.min(logits.len());
+        let Self { logits: buf, sorted, probs, cand, heap, sparse } = self;
+        let penalties = params.has_penalties();
+        let src: &[f32] = if penalties {
+            buf.clear();
+            buf.extend_from_slice(&logits[..n]);
+            apply_penalties(buf, history, pending, params.presence_penalty, params.repetition_penalty);
+            buf
+        } else {
+            &logits[..n]
+        };
+        if params.temperature <= 0.0 {
+            sparse.clear();
+            if n > 0 {
+                sparse.push((first_argmax(src), 1.0));
+            }
+            return TargetProbs::Sparse { n, entries: sparse };
+        }
+        if params.top_k > 0 && params.top_k <= SPARSE_TOP_K_MAX {
+            sparse_top_k_probs(src, params.top_k, params.temperature, params.top_p, heap, sparse);
+            return TargetProbs::Sparse { n, entries: sparse };
+        }
+        if params.top_k > 0 {
+            if !penalties {
+                buf.clear();
+                buf.extend_from_slice(&logits[..n]);
+            }
+            apply_top_k_with(buf, params.top_k, sorted);
+            logits_to_probs_into(buf, n, params.temperature, params.top_p, probs, cand);
+        } else {
+            logits_to_probs_into(src, n, params.temperature, params.top_p, probs, cand);
+        }
+        TargetProbs::Dense(probs)
+    }
+}
+
+/// First index of the maximum (the plain greedy argmax; `0` when nothing beats `-inf`).
+fn first_argmax(l: &[f32]) -> u32 {
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in l.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    best_i as u32
+}
+
+/// `apply_top_k` + `logits_to_probs` restricted to the `k` survivors: one selection pass
+/// over `logits` with a `k`-entry heap, then the reference softmax / `top_p` arithmetic
+/// in the same token order, so every probability is bit-identical to the dense path.
+fn sparse_top_k_probs(
+    logits: &[f32],
+    k: usize,
+    temperature: f32,
+    top_p: f32,
+    heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<TopKey>>,
+    out: &mut Vec<(u32, f32)>,
+) {
+    use std::cmp::Reverse;
+    heap.clear();
+    for (i, &v) in logits.iter().enumerate() {
+        let key = TopKey { v: if v.is_nan() { f32::NEG_INFINITY } else { v + 0.0 }, idx: i as u32 };
+        if heap.len() < k {
+            heap.push(Reverse(key));
+        } else if let Some(mut worst) = heap.peek_mut() {
+            // Later ids lose ties, so only a strictly larger value displaces the worst.
+            if key.v > worst.0.v {
+                *worst = Reverse(key);
+            }
+        }
+    }
+    out.clear();
+    out.extend(heap.drain().map(|Reverse(key)| (key.idx, logits[key.idx as usize])));
+    out.sort_unstable_by_key(|e| e.0);
+    // `logits_to_probs` over the masked vector: only finite survivors carry mass.
+    let n = logits.len();
+    let temp = temperature.max(1e-6);
+    let inv_t = 1.0f32 / temp;
+    let mut max_v = f32::NEG_INFINITY;
+    for &(_, v) in out.iter() {
+        if v.is_finite() && v > max_v {
+            max_v = v;
+        }
+    }
+    out.retain(|e| e.1.is_finite());
+    let mut sum = 0.0f64;
+    for e in out.iter_mut() {
+        let p = ((e.1 - max_v) * inv_t).exp();
+        e.1 = p;
+        sum += p as f64;
+    }
+    if sum <= 0.0 {
+        out.clear();
+        if n > 0 {
+            out.push((0, 1.0));
+        }
+        return;
+    }
+    let inv_sum = (1.0 / sum) as f32;
+    for e in out.iter_mut() {
+        e.1 *= inv_sum;
+    }
+    if top_p < 1.0 {
+        // Same filter, stable sort and accumulation order as `logits_to_probs`; `out` is
+        // in token order, so the stable sort breaks probability ties by lower token id.
+        if !out.iter().any(|e| e.1 > 1e-7) {
+            // Unreachable while the maximum carries mass >= 1 / k; mirrors the reference.
+            let mut best = (0u32, -1.0f32);
+            for &(t, p) in out.iter() {
+                if p > best.1 {
+                    best = (t, p);
+                }
+            }
+            let best_t = if best.1 > 0.0 { best.0 } else { 0 };
+            out.clear();
+            out.push((best_t, 1.0));
+            return;
+        }
+        out.retain(|e| e.1 > 1e-7);
+        out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut cum = 0.0f32;
+        let mut keep = 0usize;
+        for (idx, &(_, p)) in out.iter().enumerate() {
+            cum += p;
+            keep = idx + 1;
+            if cum >= top_p {
+                break;
+            }
+        }
+        out.truncate(keep);
+        let kept_sum: f32 = out.iter().map(|&(_, p)| p).sum();
+        let norm = if kept_sum > 0.0 { 1.0 / kept_sum } else { 1.0 };
+        for e in out.iter_mut() {
+            e.1 *= norm;
+        }
+        out.sort_unstable_by_key(|e| e.0);
+    }
 }
 
 #[cfg(test)]
@@ -572,6 +1037,176 @@ mod tests {
                 "bin {i}: expected {}, got {emp}",
                 p[i]
             );
+        }
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// Logits with heavy ties, signed zeros and non-finite values to stress tie-breaking.
+    fn tricky_logits(n: usize, seed: u64) -> Vec<f32> {
+        let mut rng = Rng::from_seed(Some(seed));
+        (0..n)
+            .map(|i| match rng.next_u64() % 97 {
+                0 => f32::NAN,
+                1 => f32::NEG_INFINITY,
+                2 if i % 5 == 0 => f32::INFINITY,
+                3 => -0.0,
+                4 => 0.0,
+                r if r < 40 => (r % 7) as f32 * 0.5, // many exact ties
+                _ => (rng.next_f32() - 0.5) * 12.0,
+            })
+            .collect()
+    }
+
+    fn proposal(rng: &mut Rng, n: usize, hot: &[u32]) -> SparseProposal {
+        let mut q = SparseProposal::default();
+        let mut raw = [0.0f32; SPARSE_PROPOSAL_CAP];
+        let mut ids = [0u32; SPARSE_PROPOSAL_CAP];
+        for j in 0..SPARSE_PROPOSAL_CAP {
+            ids[j] = if j < hot.len() && j % 2 == 0 { hot[j] } else { (rng.next_u64() % n as u64) as u32 };
+            raw[j] = if j % 5 == 4 { 0.0 } else { rng.next_f32() + 0.01 };
+        }
+        let sum: f32 = raw.iter().sum();
+        for j in 0..SPARSE_PROPOSAL_CAP {
+            q.push(ids[j], raw[j] / sum);
+        }
+        q
+    }
+
+    #[test]
+    fn scratch_target_is_bit_identical_to_reference_probs_and_sampling() {
+        let n = 3001;
+        let logits = tricky_logits(n + 7, 11); // padded rows beyond `n` must be ignored
+        let prompt: Vec<u32> = (0..400).map(|i| (i * 37 % n) as u32).collect();
+        let mut scratch = SamplingScratch::default();
+        let mut cases = 0;
+        for &temperature in &[0.0f32, 0.7, 1.3] {
+            for &top_p in &[1.0f32, 0.95, 0.5, 0.0] {
+                for &top_k in &[0usize, 1, 5, 20, 256, 257, 5000] {
+                    for &(presence, repetition) in &[(0.0f32, 1.0f32), (0.5, 1.0), (0.0, 1.3), (-0.3, 0.8)] {
+                        let sp = SamplingParams { temperature, top_p, top_k, presence_penalty: presence, repetition_penalty: repetition, ..Default::default() };
+                        let mut history = sp.history(&prompt);
+                        history.extend(&[5, 17, 2999, 17]);
+                        let pending = [17u32, 40, 41, 40];
+                        let reference = sp.probs(&logits, n, &history, &pending);
+                        let target = scratch.target_probs(&sp, &logits, n, &history, &pending);
+                        assert_eq!(target.len(), reference.len());
+                        let fast = target.to_dense();
+                        assert_eq!(bits(&fast), bits(&reference), "t={temperature} p={top_p} k={top_k} pres={presence} rep={repetition}");
+                        if temperature <= 0.0 || (1..=SPARSE_TOP_K_MAX).contains(&top_k) {
+                            assert!(matches!(target, TargetProbs::Sparse { .. }));
+                        }
+                        for (tok, &pv) in reference.iter().enumerate() {
+                            assert_eq!(target.prob(tok as u32).to_bits(), pv.to_bits());
+                        }
+                        // Identical draws for every sampling primitive, given the same stream.
+                        let mut qrng = Rng::from_seed(Some(cases));
+                        let hot: Vec<u32> = (0..n as u32).filter(|&t| reference[t as usize] > 0.0).take(8).collect();
+                        for round in 0..12u64 {
+                            let q = proposal(&mut qrng, n, &hot);
+                            let qd = q.to_dense(n);
+                            let cand = if round % 2 == 0 { hot.first().copied().unwrap_or(3) } else { (round * 131 % n as u64) as u32 };
+                            let (mut a, mut b) = (Rng::from_seed(Some(round + 1)), Rng::from_seed(Some(round + 1)));
+                            assert_eq!(target.sample(&mut a), sample_from_probs(&reference, &mut b));
+                            assert_eq!(target.sample_residual(&q, &mut a), sample_residual(&reference, &qd, &mut b));
+                            assert_eq!(sample_residual_sparse_q(&reference, &q, &mut a), sample_residual(&reference, &qd, &mut b));
+                            assert_eq!(target.sample_fixed(cand, &mut a), sample_fixed_proposal(&reference, cand, &mut b));
+                            let accepted_ref = {
+                                let qc = qd[cand as usize];
+                                if qc > 0.0 && b.next_f32() * qc < reference[cand as usize] { cand } else { sample_residual(&reference, &qd, &mut b) }
+                            };
+                            assert_eq!(target.verify(cand, &q, &mut a), accepted_ref);
+                        }
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 3 * 4 * 7 * 4);
+        // Reused scratch across vocabulary sizes leaves no stale state.
+        let small = [1.0f32, 3.0, 3.0, 2.0];
+        let sp = SamplingParams { temperature: 0.9, top_k: 2, ..Default::default() };
+        let got = scratch.target_probs(&sp, &small, 4, &TokenHistory::default(), &[]).to_dense();
+        assert_eq!(bits(&got), bits(&sp.probs(&small, 4, &TokenHistory::default(), &[])));
+        assert!(got[1] > 0.0 && got[2] > 0.0 && got[0] == 0.0 && got[3] == 0.0);
+    }
+
+    #[test]
+    fn sparse_top_k_keeps_lowest_ids_on_ties_and_handles_degenerate_rows() {
+        let mut scratch = SamplingScratch::default();
+        let none = TokenHistory::default();
+        // Ties at the threshold: the lowest token ids win, like `apply_top_k`.
+        let l = [2.0f32, 5.0, 2.0, 2.0, -0.0, 0.0, 5.0];
+        for k in 1..=8 {
+            let sp = SamplingParams { temperature: 1.0, top_k: k, ..Default::default() };
+            let got = scratch.target_probs(&sp, &l, 7, &none, &[]).to_dense();
+            assert_eq!(bits(&got), bits(&sp.probs(&l, 7, &none, &[])), "k={k}");
+        }
+        // No finite logit: the reference falls back to token 0.
+        let dead = [f32::NAN, f32::NEG_INFINITY, f32::INFINITY];
+        for k in [1usize, 2, 3] {
+            let sp = SamplingParams { temperature: 0.8, top_k: k, top_p: 0.9, ..Default::default() };
+            let got = scratch.target_probs(&sp, &dead, 3, &none, &[]).to_dense();
+            assert_eq!(got, sp.probs(&dead, 3, &none, &[]));
+            assert_eq!(got, [1.0, 0.0, 0.0]);
+        }
+        // Penalized greedy is a one-hot sparse row.
+        let sp = penalized(20, 2.0, 1.0, 0.0);
+        let mut h = sp.history(&[]);
+        h.push(1);
+        let t = scratch.target_probs(&sp, &[1.0, 3.0, 2.5], 3, &h, &[]);
+        assert!(matches!(t, TargetProbs::Sparse { entries: [(2, 1.0)], n: 3 }));
+    }
+
+    #[test]
+    fn sparse_proposal_merges_duplicates_and_drops_empty_mass() {
+        let mut q = SparseProposal::default();
+        assert!(q.is_empty());
+        assert!(q.push(7, 0.25) && q.push(3, 0.0) && q.push(7, 0.25) && q.push(9, 0.5));
+        assert!(q.push(1, f32::NAN));
+        assert_eq!(q.len(), 2);
+        assert_eq!((q.prob_of(7), q.prob_of(9), q.prob_of(3)), (0.5, 0.5, 0.0));
+        assert_eq!(q.to_dense(10), [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5]);
+        for t in 0..14u32 {
+            assert!(q.push(100 + t, 0.01));
+        }
+        assert!(!q.push(500, 0.01));
+        assert_eq!(q.len(), SPARSE_PROPOSAL_CAP);
+    }
+
+    #[test]
+    fn sparse_rejection_sampling_recovers_the_target_distribution() {
+        // top_k = 4 sparse target vs a 16-way proposal that overlaps it only partly.
+        let logits = [0.5f32, 2.0, -1.0, 1.5, 0.0, 3.0, -2.0, 1.0];
+        let sp = SamplingParams { temperature: 0.8, top_k: 4, top_p: 0.97, ..Default::default() };
+        let p = sp.probs(&logits, 8, &TokenHistory::default(), &[]);
+        let mut q = SparseProposal::default();
+        for (t, w) in [(0u32, 0.3f32), (1, 0.1), (2, 0.2), (5, 0.1), (6, 0.3)] {
+            q.push(t, w);
+        }
+        let mut scratch = SamplingScratch::default();
+        let target = scratch.target_probs(&sp, &logits, 8, &TokenHistory::default(), &[]);
+        let mut rng = Rng::from_seed(Some(5));
+        let mut counts = [0usize; 8];
+        let trials = 200_000;
+        for _ in 0..trials {
+            let u = rng.next_f32();
+            let mut cum = 0.0;
+            let mut x = 6;
+            for (t, w) in q.iter() {
+                cum += w;
+                if u < cum {
+                    x = t;
+                    break;
+                }
+            }
+            counts[target.verify(x, &q, &mut rng) as usize] += 1;
+        }
+        for i in 0..8 {
+            let emp = counts[i] as f32 / trials as f32;
+            assert!((emp - p[i]).abs() < 0.006, "bin {i}: expected {}, got {emp}", p[i]);
         }
     }
 }

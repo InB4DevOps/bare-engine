@@ -17,6 +17,7 @@ pub struct Dflash2Kernels {
     topk16_stage2: *mut c_void,
     select_step: *mut c_void,
     select_step_tree: *mut c_void,
+    select_step_sampled: *mut c_void,
     mask_embed_fill: *mut c_void,
     rope_neox_posptr: *mut c_void,
     attn_flash_splitk_posptr: *mut c_void,
@@ -68,6 +69,26 @@ fn launch_raw(
     }
 }
 
+/// f32 words of the sampled selector's `io` buffer (see [`Dflash2Kernels::select_step_sampled`]).
+pub const SAMPLED_IO_WORDS: usize = 264;
+/// Word offset of the i32 penalty states in the sampled selector's `io` buffer.
+pub const SAMPLED_IO_FLAGS: usize = 8;
+/// Word offset of the output proposal probabilities in the sampled selector's `io` buffer.
+pub const SAMPLED_IO_Q: usize = 136;
+
+/// Target sampling parameters the sampled selector folds into its proposal.
+#[derive(Clone, Copy, Debug)]
+pub struct SampledSelectParams {
+    pub temperature: f32,
+    pub top_p: f32,
+    /// `0` or `>= 16` keeps all 16 candidates.
+    pub top_k: i32,
+    pub presence: f32,
+    pub repetition: f32,
+    /// Candidates with an id at or above this are never proposed.
+    pub vocab: i32,
+}
+
 impl Dflash2Kernels {
     pub fn load() -> Result<Self, CudaError> {
         let module = CudaModule::from_cubin(DFLASH2_CUBIN)?;
@@ -84,6 +105,7 @@ impl Dflash2Kernels {
             topk16_stage2: get("dflash2_topk16_stage2_f32")?,
             select_step: get("dflash2_select_step_f32")?,
             select_step_tree: get("dflash2_select_step_tree_f32")?,
+            select_step_sampled: get("dflash2_select_step_sampled_f32")?,
             mask_embed_fill: get("dflash2_mask_embed_fill_bf16")?,
             rope_neox_posptr: get("dflash2_rope_neox_posptr_bf16")?,
             attn_flash_splitk_posptr: get("dflash2_attn_flash_splitk_posptr_bf16")?,
@@ -317,6 +339,50 @@ impl Dflash2Kernels {
             &mut m as *mut _ as *mut c_void,
         ];
         launch_raw(self.select_step_tree, (1, 1, 1), (256, 1, 1), stream, &mut p)
+    }
+
+    /// Sampled selector: step `p` scores its 16 candidates conditioned on the token sampled
+    /// at step `p - 1` and samples from the proposal `q` built with the target's penalties,
+    /// `top_k`, temperature and `top_p`. `io` holds [`SAMPLED_IO_WORDS`] f32 words: uniforms
+    /// `[0..8)` and i32 penalty states `[8..136)` in, `q` per candidate `[136..264)` out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_step_sampled(
+        &self,
+        stream: &CudaStream,
+        mut out_tokens: u64,
+        mut io: u64,
+        mut top_ids: u64,
+        mut top_vals: u64,
+        mut h_proj: u64,
+        mut pred_cb: u64,
+        mut succ_cb: u64,
+        mut softcap: f32,
+        mut m: i32,
+        params: SampledSelectParams,
+    ) -> Result<(), CudaError> {
+        if m <= 0 || m > 8 {
+            return Ok(());
+        }
+        let SampledSelectParams { mut temperature, mut top_p, mut top_k, mut presence, mut repetition, mut vocab } =
+            params;
+        let mut p = [
+            &mut out_tokens as *mut _ as *mut c_void,
+            &mut io as *mut _ as *mut c_void,
+            &mut top_ids as *mut _ as *mut c_void,
+            &mut top_vals as *mut _ as *mut c_void,
+            &mut h_proj as *mut _ as *mut c_void,
+            &mut pred_cb as *mut _ as *mut c_void,
+            &mut succ_cb as *mut _ as *mut c_void,
+            &mut softcap as *mut _ as *mut c_void,
+            &mut m as *mut _ as *mut c_void,
+            &mut temperature as *mut _ as *mut c_void,
+            &mut top_p as *mut _ as *mut c_void,
+            &mut top_k as *mut _ as *mut c_void,
+            &mut presence as *mut _ as *mut c_void,
+            &mut repetition as *mut _ as *mut c_void,
+            &mut vocab as *mut _ as *mut c_void,
+        ];
+        launch_raw(self.select_step_sampled, (1, 1, 1), (256, 1, 1), stream, &mut p)
     }
 
     pub fn mask_embed_fill(
@@ -1206,5 +1272,212 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// CPU mirror of `dflash2_select_step_sampled_f32` for one step: proposal `q` over the
+    /// 16 candidates and the sampled candidate index.
+    #[allow(clippy::too_many_arguments)]
+    fn sampled_step_reference(
+        scores: &[f32],
+        ids: &[i32],
+        states: &[i32],
+        sampled_so_far: &[i32],
+        params: SampledSelectParams,
+        u: f32,
+    ) -> ([f32; 16], usize) {
+        let mut v = [0.0f32; 16];
+        for j in 0..16 {
+            let mut s = scores[j];
+            if ids[j] < 0 || ids[j] >= params.vocab || s.is_nan() {
+                s = f32::NEG_INFINITY;
+            } else {
+                let state = if sampled_so_far.contains(&ids[j]) { 2 } else { states[j] };
+                if state >= 1 && params.repetition != 1.0 {
+                    s = if s > 0.0 { s / params.repetition } else { s * params.repetition };
+                }
+                if state == 2 {
+                    s -= params.presence;
+                }
+            }
+            v[j] = s;
+        }
+        let k = if params.top_k > 0 && params.top_k < 16 { params.top_k as usize } else { 16 };
+        let orig = v;
+        let mut best = None::<usize>;
+        for j in 0..16 {
+            let rank = (0..16).filter(|&i| orig[i] > orig[j] || (orig[i] == orig[j] && i < j)).count();
+            if rank >= k || !orig[j].is_finite() {
+                v[j] = f32::NEG_INFINITY;
+            }
+            if v[j].is_finite() && best.is_none_or(|b| v[j] > v[b]) {
+                best = Some(j);
+            }
+        }
+        let mut prob = [0.0f32; 16];
+        let best_j = best.unwrap_or(0);
+        if best.is_none() || params.temperature <= 0.0 {
+            prob[best_j] = 1.0;
+        } else {
+            let inv_t = 1.0 / params.temperature.max(1e-6);
+            for j in 0..16 {
+                prob[j] = if v[j].is_finite() { ((v[j] - v[best_j]) * inv_t).exp() } else { 0.0 };
+            }
+            let sum: f32 = prob.iter().sum();
+            prob.iter_mut().for_each(|p| *p /= sum);
+            if params.top_p < 1.0 {
+                let mut keep = [false; 16];
+                let mut kept = 0.0f32;
+                for j in 0..16 {
+                    let before: f32 = (0..16)
+                        .filter(|&i| prob[i] > prob[j] || (prob[i] == prob[j] && i < j))
+                        .map(|i| prob[i])
+                        .sum();
+                    keep[j] = prob[j] > 0.0 && (j == best_j || before < params.top_p);
+                    if keep[j] {
+                        kept += prob[j];
+                    }
+                }
+                for j in 0..16 {
+                    prob[j] = if keep[j] { prob[j] / kept } else { 0.0 };
+                }
+            }
+        }
+        let mut cum = 0.0f32;
+        let mut last = best_j;
+        for j in 0..16 {
+            if prob[j] > 0.0 {
+                last = j;
+                cum += prob[j];
+                if u < cum {
+                    return (prob, j);
+                }
+            }
+        }
+        (prob, last)
+    }
+
+    #[test]
+    fn dflash2_sampled_selector_conditions_on_sampled_tokens_and_matches_cpu() {
+        let Some(dev) = crate::test_device() else { return };
+        let _ctx = CudaContext::primary(&dev).expect("cuda init");
+        let stream = CudaStream::new().expect("stream");
+        let kernels = Dflash2Kernels::load().expect("load dflash2 cubin");
+
+        let m = 6usize;
+        let rows = 64usize;
+        let rank = 256usize;
+        let softcap = 30.0f32;
+        let vocab = 60i32; // ids 60.. are padding and must never be proposed
+
+        let mut top_ids = vec![0i32; m * 16];
+        let mut top_vals = vec![0.0f32; m * 16];
+        for p in 0..m {
+            for j in 0..16 {
+                top_ids[p * 16 + j] = ((p * 11 + j * 4 + 1) % rows) as i32;
+                top_vals[p * 16 + j] = 2.0 - j as f32 * 0.15;
+            }
+        }
+        top_ids[2 * 16 + 3] = 61;
+        let h_proj: Vec<u16> =
+            (0..m * rank).map(|i| f32_to_bf16((((i * 7) % 19) as f32 - 9.0) * 0.02)).collect();
+        let pred_cb: Vec<u16> =
+            (0..rows * rank).map(|i| f32_to_bf16((((i * 13) % 23) as f32 - 11.0) * 0.03)).collect();
+        let succ_cb: Vec<u16> =
+            (0..rows * rank).map(|i| f32_to_bf16((((i * 5) % 17) as f32 - 8.0) * 0.03)).collect();
+        let d_ids = upload(&stream, &top_ids);
+        let d_vals = upload(&stream, &top_vals);
+        let d_h = upload(&stream, &h_proj);
+        let d_pred = upload(&stream, &pred_cb);
+        let d_succ = upload(&stream, &succ_cb);
+
+        let score = |prev: i32, p: usize, j: usize| {
+            let cand = top_ids[p * 16 + j] as usize;
+            let mut dot = 0.0f32;
+            for r in 0..rank {
+                dot += bf16_to_f32(pred_cb[prev as usize * rank + r])
+                    * bf16_to_f32(h_proj[p * rank + r])
+                    * bf16_to_f32(succ_cb[cand * rank + r]);
+            }
+            let s = top_vals[p * 16 + j] + dot;
+            softcap * (s / softcap).tanh()
+        };
+
+        let base = SampledSelectParams {
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 0,
+            presence: 0.5,
+            repetition: 1.0,
+            vocab,
+        };
+        let cases = [
+            base,
+            SampledSelectParams { top_k: 5, repetition: 1.3, top_p: 1.0, temperature: 1.0, ..base },
+            SampledSelectParams { temperature: 0.0, ..base },
+            SampledSelectParams { top_p: 0.3, temperature: 1.5, presence: -0.4, ..base },
+            SampledSelectParams { top_p: 0.0, ..base },
+        ];
+        let mut seed = 0x1234_5678u32;
+        let mut distinct_paths = std::collections::HashSet::new();
+        for (case, params) in cases.iter().enumerate() {
+            for trial in 0..24 {
+                let mut io = vec![0.0f32; SAMPLED_IO_WORDS];
+                for u in io.iter_mut().take(8) {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *u = (seed >> 8) as f32 / (1u32 << 24) as f32;
+                }
+                let mut states = vec![0i32; m * 16];
+                for (i, s) in states.iter_mut().enumerate() {
+                    *s = ((i * 7 + trial) % 5).min(2) as i32 * i32::from(i % 3 == 0);
+                }
+                for (i, &s) in states.iter().enumerate() {
+                    io[SAMPLED_IO_FLAGS + i] = f32::from_bits(s as u32);
+                }
+                let anchor = (trial * 5 % rows) as i32;
+                let mut toks = vec![0i32; m + 1];
+                toks[0] = anchor;
+                let d_toks = upload(&stream, &toks);
+                let d_io = upload(&stream, &io);
+                kernels
+                    .select_step_sampled(
+                        &stream, d_toks.ptr, d_io.ptr, d_ids.ptr, d_vals.ptr, d_h.ptr, d_pred.ptr,
+                        d_succ.ptr, softcap, m as i32, *params,
+                    )
+                    .expect("select_step_sampled");
+                let gpu_toks: Vec<i32> = download(&stream, &d_toks, m + 1);
+                let gpu_io: Vec<f32> = download(&stream, &d_io, SAMPLED_IO_WORDS);
+                assert_eq!(gpu_toks[0], anchor);
+                for p in 0..m {
+                    let prev = gpu_toks[p];
+                    let scores: Vec<f32> = (0..16).map(|j| score(prev, p, j)).collect();
+                    let (q, chosen) = sampled_step_reference(
+                        &scores,
+                        &top_ids[p * 16..p * 16 + 16],
+                        &states[p * 16..p * 16 + 16],
+                        &gpu_toks[1..=p],
+                        *params,
+                        io[p],
+                    );
+                    let gpu_q = &gpu_io[SAMPLED_IO_Q + p * 16..SAMPLED_IO_Q + p * 16 + 16];
+                    for j in 0..16 {
+                        assert!((gpu_q[j] - q[j]).abs() < 1e-4, "case {case} p={p} j={j}: {} vs {}", gpu_q[j], q[j]);
+                        if top_ids[p * 16 + j] >= vocab {
+                            assert_eq!(gpu_q[j], 0.0);
+                        }
+                    }
+                    assert!((gpu_q.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+                    assert_eq!(gpu_toks[p + 1], top_ids[p * 16 + chosen], "case {case} trial {trial} p={p}");
+                    if params.top_k == 5 {
+                        assert!(gpu_q.iter().filter(|&&v| v > 0.0).count() <= 5);
+                    }
+                    if params.temperature <= 0.0 || params.top_p <= 0.0 {
+                        assert_eq!(gpu_q.iter().filter(|&&v| v > 0.0).count(), 1);
+                    }
+                }
+                distinct_paths.insert(gpu_toks.clone());
+            }
+        }
+        // Sampling (not the greedy chain) drives the predecessor: many distinct paths.
+        assert!(distinct_paths.len() > 10, "{}", distinct_paths.len());
     }
 }

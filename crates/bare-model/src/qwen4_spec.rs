@@ -7,7 +7,7 @@ use crate::dspark::DraftLenController;
 use crate::engine::{GenOutput, MAX_VERIFY_B};
 use crate::lookup::{append_lookup_continuation, SuffixLookup};
 use crate::model_engine::SpecTargetEngine;
-use crate::sampling::{sample_from_probs, sample_residual, Rng, SamplingParams, TokenHistory};
+use crate::sampling::{Rng, SamplingParams, SamplingScratch, SparseProposal, TargetProbs, TokenHistory};
 use crate::structured::{StructuredEvent, StructuredSampler};
 
 #[derive(Clone, Copy, Debug)]
@@ -176,6 +176,8 @@ struct Policy<'a, 'schema> {
     on_tokens: &'a mut dyn FnMut(&[u32]) -> bool,
     /// Penalty context for unstructured sampling; structured samplers keep their own.
     history: TokenHistory,
+    /// Reused target-distribution buffers: no vocabulary-sized allocation per verify row.
+    scratch: SamplingScratch,
 }
 
 impl<'a, 'schema> Policy<'a, 'schema> {
@@ -190,6 +192,7 @@ impl<'a, 'schema> Policy<'a, 'schema> {
             structured,
             on_tokens,
             history: TokenHistory::default(),
+            scratch: SamplingScratch::default(),
         }
     }
 
@@ -213,7 +216,7 @@ impl<'a, 'schema> Policy<'a, 'schema> {
         vocab: usize,
         logits: &[f32],
         greedy: u32,
-        proposal: Option<(u32, Option<&[f32]>)>,
+        proposal: Option<(u32, Option<&SparseProposal>)>,
     ) -> Result<u32, String> {
         if self.sampling.is_greedy() {
             return match &mut self.structured {
@@ -223,26 +226,23 @@ impl<'a, 'schema> Policy<'a, 'schema> {
                 _ => Ok(greedy),
             };
         }
+        let structured_p;
         let p = match &mut self.structured {
-            Some((sampler, _)) => sampler.probabilities(logits, vocab, self.sampling)?,
-            None => self.sampling.probs(logits, vocab, &self.history, &[]),
+            Some((sampler, _)) => {
+                structured_p = sampler.probabilities(logits, vocab, self.sampling)?;
+                TargetProbs::Dense(&structured_p)
+            }
+            None => self.scratch.target_probs(self.sampling, logits, vocab, &self.history, &[]),
         };
         Ok(match proposal {
             Some((candidate, None)) => {
                 if candidate as usize >= p.len() {
                     return Err("lookup token outside Qwen4 vocabulary".into());
                 }
-                crate::sampling::sample_fixed_proposal(&p, candidate, &mut self.rng)
+                p.sample_fixed(candidate, &mut self.rng)
             }
-            Some((candidate, Some(q))) => {
-                let index = candidate as usize;
-                if q[index] > 0.0 && self.rng.next_f32() * q[index] < p[index] {
-                    candidate
-                } else {
-                    sample_residual(&p, q, &mut self.rng)
-                }
-            }
-            None => sample_from_probs(&p, &mut self.rng),
+            Some((candidate, Some(q))) => p.verify(candidate, q, &mut self.rng),
+            None => p.sample(&mut self.rng),
         })
     }
 
@@ -661,12 +661,13 @@ fn generate(
         } else if policy.sampling.is_greedy() {
             (drafter.draft_block(target, anchor, base, k)?, Vec::new())
         } else {
-            drafter.draft_block_sampled(
+            drafter.draft_block_sampled_sparse(
                 target,
                 anchor,
                 base,
                 k,
                 policy.sampling,
+                &policy.history,
                 &mut policy.rng,
             )?
         };
@@ -771,7 +772,7 @@ fn generate(
                     let proposal = if from_lookup {
                         candidate.map(|id| (id, None))
                     } else {
-                        candidate.zip(q.get(row).map(|v| Some(v.as_slice())))
+                        candidate.zip(q.get(row).map(Some))
                     };
                     let token = policy.select(vocab, logits, top, proposal)?;
                     let matched = candidate == Some(token);
@@ -784,7 +785,15 @@ fn generate(
                     }
                 }
                 target.commit_verified(emitted.len())?;
-                drafter.commit_context(target, taps, base, emitted.len())?;
+                // Like the greedy path: only the final step waits for the drafter context;
+                // otherwise it stays queued on the stream ahead of the next draft.
+                let final_step =
+                    !keep_going || output.generation.token_ids.len() + emitted.len() >= limit;
+                if final_step {
+                    drafter.commit_context(target, taps, base, emitted.len())?;
+                } else {
+                    drafter.enqueue_context(target, taps, base, emitted.len())?;
+                }
             } else {
                 // Older targets can provide the committed token's logits without
                 // exposing their speculative rows to the model-agnostic driver.

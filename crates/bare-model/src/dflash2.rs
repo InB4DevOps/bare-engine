@@ -3,7 +3,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use bare_cuda::dflash2_kernels::Dflash2Kernels;
+use bare_cuda::dflash2_kernels::{Dflash2Kernels, SampledSelectParams, SAMPLED_IO_FLAGS, SAMPLED_IO_Q, SAMPLED_IO_WORDS};
 use bare_cuda::dspark_kernels::DsparkKernels;
 use bare_cuda::{CudaError, CudaGraphExec, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
@@ -13,7 +13,7 @@ use serde::Deserialize;
 use crate::engine::InklingEngine;
 use crate::model_engine::SpecTargetEngine;
 use crate::safetensors::{SafetensorsArchive, TensorView};
-use crate::sampling::{logits_to_probs, sample_from_probs, Rng, SamplingParams};
+use crate::sampling::{Rng, SamplingParams, SparseProposal, TokenHistory};
 
 const CTX_PREFILL_BATCH: usize = 1024;
 const TOPK_CHUNKS: usize = 64;
@@ -281,7 +281,8 @@ impl DFlash2Config {
         row.and_then(|n| n.checked_mul(shortlist))
             .and_then(|n| n.checked_add(base))
             .and_then(|n| n.checked_add(if fp8 { extra } else { 0 }))
-            .and_then(|n| n.checked_add((1 + 24 + self.block_size) * 4))
+            // pos, tree selector output, draft tokens and sampled selector I/O.
+            .and_then(|n| n.checked_add((1 + 24 + self.block_size + SAMPLED_IO_WORDS) * 4))
             .ok_or_else(|| "DFlash2 device size overflow".into())
     }
 
@@ -517,6 +518,8 @@ pub struct DFlash2Engine {
     sel_scores_f32: u64,
     // Tree selector output: i32 alt [8], alt successor [8]; f32 margin [8].
     tree_out_buf: DeviceBuffer,
+    /// Sampled selector I/O: uniforms and penalty states in, sparse proposals out.
+    sampled_io: DeviceBuffer,
 }
 
 fn upload_tensor_slabs(
@@ -631,6 +634,7 @@ impl DFlash2Engine {
             + self.shared_weight_bytes()
             + self.pos_buf.len_bytes()
             + self.tree_out_buf.len_bytes()
+            + self.sampled_io.len_bytes()
             + self.draft_toks_buf.len_bytes()
     }
 
@@ -904,6 +908,7 @@ impl DFlash2Engine {
         let mask_embed = alloc(h * 2)?;
         let pos_buf = DeviceBuffer::alloc_managed(4).map_err(|e| e.to_string())?;
         let tree_out_buf = DeviceBuffer::alloc_managed(24 * 4).map_err(|e| e.to_string())?;
+        let sampled_io = DeviceBuffer::alloc_managed(SAMPLED_IO_WORDS * 4).map_err(|e| e.to_string())?;
         let mut draft_toks_buf = DeviceBuffer::alloc_managed(blk * 4).map_err(|e| e.to_string())?;
         unsafe {
             draft_toks_buf.as_host_slice_mut::<i32>()[0] = cfg.mask_token_id as i32;
@@ -980,6 +985,7 @@ impl DFlash2Engine {
             draft_graphs: std::array::from_fn(|_| None),
             tree_draft_graphs: std::array::from_fn(|_| None),
             tree_out_buf,
+            sampled_io,
             cfg,
             d2k,
             dk,
@@ -1979,6 +1985,8 @@ impl DFlash2Engine {
         }
     }
 
+    /// [`Self::draft_block_sampled_sparse`] without penalty history, with each proposal
+    /// expanded to a dense vector over the drafter vocabulary (legacy callers).
     pub fn draft_block_sampled(
         &mut self,
         engine: &dyn SpecTargetEngine,
@@ -1988,53 +1996,160 @@ impl DFlash2Engine {
         sampling: &SamplingParams,
         rng: &mut Rng,
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
-        let k_steps = draft_steps.clamp(1, self.cfg.block_size - 1);
+        let (tokens, q) = self.draft_block_sampled_sparse(
+            engine,
+            anchor_tok,
+            start_pos,
+            draft_steps,
+            sampling,
+            &TokenHistory::default(),
+            rng,
+        )?;
+        let n = self.valid_vocab_size;
+        Ok((tokens, q.iter().map(|q| q.to_dense(n)).collect()))
+    }
+
+    /// Sampled draft block with sparse proposals. Step `s` scores its 16 selector
+    /// candidates conditioned on the token sampled at step `s - 1` (the anchor at `s = 0`)
+    /// and folds the target's penalties (`history` plus the block's own earlier samples),
+    /// `top_k < 16`, temperature and `top_p` into its proposal `q`, so `q` tracks the
+    /// target `p` closely. Any normalized `q` keeps speculative rejection sampling exact.
+    /// Returns the block (anchor first) and one proposal per draft token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_block_sampled_sparse(
+        &mut self,
+        engine: &dyn SpecTargetEngine,
+        anchor_tok: u32,
+        start_pos: usize,
+        draft_steps: usize,
+        sampling: &SamplingParams,
+        history: &TokenHistory,
+        rng: &mut Rng,
+    ) -> Result<(Vec<u32>, Vec<SparseProposal>), String> {
+        let k_steps = draft_steps.clamp(1, self.cfg.block_size - 1).min(8);
         let blk = k_steps + 1;
-        self.launch_draft_graph(DraftTarget::Spec(engine), anchor_tok, start_pos, blk)?;
-
-
-        let mut top_ids = vec![0i32; k_steps * TOP_K];
-        let mut sel_scores = vec![0.0f32; k_steps * TOP_K];
+        // The greedy draft graph computes the backbone, the 16 candidates per step and a
+        // greedy chain; the sampled selector below replaces that chain.
+        self.ensure_draft_graph(DraftTarget::Spec(engine), blk)?;
+        // The previous draft was synchronized before its outputs were read.
         unsafe {
-            let ids_bytes = std::slice::from_raw_parts_mut(
-                top_ids.as_mut_ptr() as *mut u8,
-                top_ids.len() * 4,
-            );
-            bare_cuda::copy_from_device_sync(ids_bytes, self.topk_ids)
-                .map_err(|e| e.to_string())?;
-            let sc_bytes = std::slice::from_raw_parts_mut(
-                sel_scores.as_mut_ptr() as *mut u8,
-                sel_scores.len() * 4,
-            );
-            bare_cuda::copy_from_device_sync(sc_bytes, self.sel_scores_f32)
-                .map_err(|e| e.to_string())?;
+            self.draft_toks_buf.as_host_slice_mut::<i32>()[0] = anchor_tok as i32;
+            self.pos_buf.as_host_slice_mut::<i32>()[0] = start_pos as i32;
+            let io = self.sampled_io.as_host_slice_mut::<f32>();
+            for u in &mut io[..k_steps] {
+                *u = rng.next_f32();
+            }
+            io[SAMPLED_IO_FLAGS..SAMPLED_IO_FLAGS + k_steps * TOP_K].fill(0.0);
         }
-
-        let mut tokens = Vec::with_capacity(blk);
-        tokens.push(anchor_tok);
-        let mut q_probs = Vec::with_capacity(k_steps);
-        let mut step_logits = vec![f32::NEG_INFINITY; self.valid_vocab_size];
-
-        for step in 0..k_steps {
-            step_logits.fill(f32::NEG_INFINITY);
-            for j in 0..TOP_K {
-                let id = top_ids[step * TOP_K + j] as usize;
-                if id < self.valid_vocab_size {
-                    step_logits[id] = sel_scores[step * TOP_K + j];
+        let stream = engine.stream();
+        self.draft_graphs[blk].as_ref().unwrap().launch(stream).map_err(|e| e.to_string())?;
+        let mut ids = [0i32; 8 * TOP_K];
+        let ids = &mut ids[..k_steps * TOP_K];
+        let read_ids = |ids: &mut [i32]| {
+            stream.synchronize().map_err(|e| e.to_string())?;
+            // SAFETY: i32 is plain data and the synchronized draft initialized these slots.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr().cast::<u8>(), ids.len() * 4) };
+            bare_cuda::copy_from_device_sync(bytes, self.topk_ids).map_err(|e| e.to_string())
+        };
+        let penalties = sampling.has_penalties() && history.is_enabled();
+        if penalties {
+            read_ids(ids)?;
+            unsafe {
+                let flags = &mut self.sampled_io.as_host_slice_mut::<f32>()[SAMPLED_IO_FLAGS..];
+                for (slot, &id) in flags.iter_mut().zip(ids.iter()) {
+                    *slot = f32::from_bits(u32::from(history.state(id as u32)));
                 }
             }
-            let q = logits_to_probs(
-                &step_logits,
-                self.valid_vocab_size,
-                sampling.temperature,
-                sampling.top_p,
-            );
-            let next_tok = sample_from_probs(&q, rng);
-            tokens.push(next_tok);
-            q_probs.push(q);
         }
+        let params = SampledSelectParams {
+            temperature: sampling.temperature,
+            top_p: sampling.top_p,
+            top_k: sampling.top_k.min(TOP_K) as i32,
+            presence: sampling.presence_penalty,
+            repetition: sampling.repetition_penalty,
+            vocab: self.valid_vocab_size as i32,
+        };
+        self.d2k
+            .select_step_sampled(
+                stream,
+                self.draft_toks_buf.as_device_ptr(),
+                self.sampled_io.as_device_ptr(),
+                self.topk_ids,
+                self.topk_vals,
+                self.h_proj_bf16,
+                self.weights.pred_codebook,
+                self.weights.succ_codebook,
+                self.cfg.final_logit_softcapping.unwrap_or(0.0),
+                k_steps as i32,
+                params,
+            )
+            .map_err(|e| e.to_string())?;
+        if penalties {
+            stream.synchronize().map_err(|e| e.to_string())?;
+        } else {
+            read_ids(ids)?;
+        }
+        let (tokens, proposals) = unsafe {
+            let toks = self.draft_toks_buf.as_host_slice::<i32>();
+            let q = &self.sampled_io.as_host_slice::<f32>()[SAMPLED_IO_Q..];
+            sparse_proposals(&toks[..blk], ids, q, self.valid_vocab_size)
+        };
+        Ok((tokens, proposals))
+    }
+}
 
-        Ok((tokens, q_probs))
+/// Splits the sampled selector's outputs into the draft block and one
+/// [`SparseProposal`] per step; padding ids and dropped candidates carry no mass.
+fn sparse_proposals(toks: &[i32], ids: &[i32], q: &[f32], vocab: usize) -> (Vec<u32>, Vec<SparseProposal>) {
+    let tokens = toks.iter().map(|&t| t as u32).collect();
+    let proposals = ids
+        .as_chunks::<TOP_K>()
+        .0
+        .iter()
+        .zip(q.as_chunks::<TOP_K>().0)
+        .map(|(ids, q)| {
+            let mut proposal = SparseProposal::default();
+            for (&id, &prob) in ids.iter().zip(q) {
+                if id >= 0 && (id as usize) < vocab {
+                    proposal.push(id as u32, prob);
+                }
+            }
+            proposal
+        })
+        .collect();
+    (tokens, proposals)
+}
+
+#[test]
+fn sampled_selector_outputs_become_exact_sparse_proposals() {
+    use crate::sampling::{sample_residual, TargetProbs};
+    let vocab = 50usize;
+    let toks = [7i32, 3, 44];
+    let mut ids = [0i32; 2 * TOP_K];
+    let mut q = [0.0f32; 2 * TOP_K];
+    for j in 0..TOP_K {
+        ids[j] = j as i32 * 3; // 48 is the last in-vocabulary id
+        ids[TOP_K + j] = 40 + j as i32; // 50.. are padding rows
+        q[j] = if j < 4 { 0.25 } else { 0.0 };
+        q[TOP_K + j] = if j % 2 == 0 { 1.0 / 8.0 } else { 0.0 };
+    }
+    q[TOP_K + 14] = 0.125; // padding id 54 carries mass that must be dropped
+    let (tokens, proposals) = sparse_proposals(&toks, &ids, &q, vocab);
+    assert_eq!(tokens, [7, 3, 44]);
+    assert_eq!(proposals.len(), 2);
+    assert_eq!(proposals[0].iter().collect::<Vec<_>>(), [(0, 0.25), (3, 0.25), (6, 0.25), (9, 0.25)]);
+    assert_eq!(proposals[1].len(), 5);
+    assert_eq!(proposals[1].prob_of(54), 0.0);
+    assert_eq!(proposals[1].prob_of(44), 0.125);
+    // The sparse proposal verifies exactly like its dense expansion (legacy API).
+    let p: Vec<f32> = (0..vocab).map(|i| if i % 4 == 0 { 1.0 / 13.0 } else { 0.0 }).collect();
+    for (seed, proposal) in proposals.iter().enumerate() {
+        let dense = proposal.to_dense(vocab);
+        for round in 0..16u64 {
+            let mut a = Rng::from_seed(Some(seed as u64 * 97 + round + 1));
+            let mut b = a.clone();
+            assert_eq!(TargetProbs::Dense(&p).sample_residual(proposal, &mut a), sample_residual(&p, &dense, &mut b));
+        }
     }
 }
 
