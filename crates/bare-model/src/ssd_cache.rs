@@ -150,7 +150,7 @@ pub struct SsdStats {
 
 // One slot includes the active write. No queue of waiting snapshots.
 const MAX_SPILL_BYTES: usize = 2 << 30;
-type SpillResult = Result<(Entry, bool, std::time::Duration), String>;
+type SpillResult = Result<(Entry, bool, std::time::Duration, Vec<u8>), String>;
 
 /// LRU-capped directory of spilled conversation states for one fingerprint.
 pub struct SsdPrefixTier {
@@ -160,6 +160,9 @@ pub struct SsdPrefixTier {
     clock: u64,
     staging: Option<RegisteredStagingBuffer>,
     writer: Option<JoinHandle<SpillResult>>,
+    /// Owned host pages recycled between spills so a large checkpoint never pays a
+    /// synchronous zero-fill of its multi-GB payload on the request path.
+    spare_storage: Option<Vec<u8>>,
     #[cfg(test)]
     before_publish: Option<std::sync::mpsc::SyncSender<()>>,
     stats: SsdStats,
@@ -213,6 +216,7 @@ impl SsdPrefixTier {
             clock,
             staging: None,
             writer: None,
+            spare_storage: None,
             #[cfg(test)]
             before_publish: None,
             stats: SsdStats { rejected, ..Default::default() },
@@ -359,13 +363,25 @@ impl SsdPrefixTier {
         let start = Instant::now();
         let header = header_block_bytes(tokens.len(), &adapter);
         let len = header + align_up(payload, STAGING_ALIGN);
-        let mut storage = Vec::<u8>::new();
-        if storage.try_reserve_exact(len + STAGING_ALIGN - 1).is_err() {
-            return Ok(false);
+        // Reuse the pages returned by the previous writer. A fresh buffer is zeroed once;
+        // every later spill only overwrites its payload and alignment tail. This removes
+        // the synchronous multi-GB `resize(..., 0)` from the request path.
+        let mut storage = self.spare_storage.take().unwrap_or_default();
+        if storage.len() < len + STAGING_ALIGN - 1 {
+            if storage.try_reserve_exact(len + STAGING_ALIGN - 1 - storage.len()).is_err() {
+                self.spare_storage = Some(storage);
+                return Ok(false);
+            }
+            storage.resize(len + STAGING_ALIGN - 1, 0);
         }
         let offset = storage.as_ptr().align_offset(STAGING_ALIGN);
-        storage.resize(offset + len, 0);
-        capture(&mut storage[offset + header..offset + header + payload])?;
+        // `capture` fills every payload byte on success and `write_header` clears the
+        // entire header block, so only the alignment padding tail needs zeroing now.
+        storage[offset + header + payload..offset + len].fill(0);
+        if let Err(error) = capture(&mut storage[offset + header..offset + header + payload]) {
+            self.spare_storage = Some(storage);
+            return Err(error);
+        }
 
         let mut entry = self.new_entry(tokens.to_vec(), adapter, header, payload);
         let evicted = self.make_room(&entry);
@@ -376,7 +392,7 @@ impl SsdPrefixTier {
             for path in evicted {
                 let _ = fs::remove_file(path);
             }
-            let bytes = &mut storage[offset..];
+            let bytes = &mut storage[offset..offset + len];
             entry.payload_sum = checksum(&bytes[header..header + payload]);
             entry.encode_header(bytes, fp);
             #[cfg(test)]
@@ -384,7 +400,7 @@ impl SsdPrefixTier {
                 let _ = sender.send(());
             }
             let direct = publish(&entry.path, bytes)?;
-            Ok((entry, direct, start.elapsed()))
+            Ok((entry, direct, start.elapsed(), storage))
         }).map_err(|e| e.to_string())?);
         Ok(true)
     }
@@ -399,7 +415,12 @@ impl SsdPrefixTier {
 
     pub(crate) fn finish_spill(&mut self) -> Result<(), String> {
         if let Some(writer) = self.writer.take() {
-            let (entry, direct, elapsed) = writer.join().map_err(|_| "SSD writer panicked")??;
+            let (entry, direct, elapsed, storage) = writer.join().map_err(|_| "SSD writer panicked")??;
+            // Hand the initialized pages back to the next spill. Only keep the largest
+            // buffer seen so a smaller checkpoint does not pin an oversized allocation.
+            if self.spare_storage.as_ref().is_none_or(|keep| keep.len() < storage.len()) {
+                self.spare_storage = Some(storage);
+            }
             self.record_spill(entry, direct, elapsed);
         }
         Ok(())
@@ -580,7 +601,42 @@ fn unique_suffix() -> String {
 }
 
 /// Fast 64-bit checksum (4 independent multiply-rotate lanes over 32-byte blocks).
+///
+/// The arithmetic is intentionally identical to the original lane loop: the four lanes
+/// stay unrolled so `.bssd` payload sums remain bit-for-bit compatible with every file
+/// already on disk.
+#[inline]
 pub fn checksum(data: &[u8]) -> u64 {
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    let mut a0 = P1 ^ data.len() as u64;
+    let mut a1 = P2;
+    let mut a2 = P1.rotate_left(17);
+    let mut a3 = P2.rotate_left(31);
+    let (chunks, remainder) = data.as_chunks::<32>();
+    for c in chunks {
+        let w0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+        a0 = (a0 ^ w0.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        let w1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+        a1 = (a1 ^ w1.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        let w2 = u64::from_le_bytes(c[16..24].try_into().unwrap());
+        a2 = (a2 ^ w2.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        let w3 = u64::from_le_bytes(c[24..32].try_into().unwrap());
+        a3 = (a3 ^ w3.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+    }
+    let mut h = a0.rotate_left(1) ^ a1.rotate_left(7) ^ a2.rotate_left(12) ^ a3.rotate_left(18);
+    for &b in remainder {
+        h = (h ^ b as u64).wrapping_mul(P1).rotate_left(11);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(P2);
+    h ^ (h >> 29)
+}
+
+/// Original lane-loop form, kept only so tests can prove the optimized `checksum`
+/// returns the exact same bits for every input length and alignment.
+#[cfg(test)]
+fn checksum_reference(data: &[u8]) -> u64 {
     const P1: u64 = 0x9E37_79B1_85EB_CA87;
     const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
     let mut acc = [P1 ^ data.len() as u64, P2, P1.rotate_left(17), P2.rotate_left(31)];
@@ -1068,6 +1124,34 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The writer hands its pages back so the next spill never re-zeroes a multi-GB
+    /// payload. Verify both the recycling and that the second file is still exact.
+    #[test]
+    fn spill_storage_is_recycled_between_writes() {
+        let dir = tmpdir("recycle");
+        let src = FakeSource::new(vec![1], 8);
+        let mut tier = SsdPrefixTier::open(SsdCacheConfig::new(&dir, 8192), src.fp).unwrap();
+        assert!(tier.spare_storage.is_none());
+        assert!(tier.enqueue_spill(&[1], 8, BASE_ADAPTER_FP, |_| Ok(())).unwrap());
+        assert!(tier.finish_spill().is_ok());
+        let recycled = tier.spare_storage.as_ref().unwrap().as_ptr();
+        let want_len = header_block_bytes(1, &BASE_ADAPTER_FP) + 8 + STAGING_ALIGN - 1;
+        assert!(tier.spare_storage.as_ref().unwrap().len() >= want_len);
+        assert!(tier.enqueue_spill(&[2], 8, BASE_ADAPTER_FP, |_| Ok(())).unwrap());
+        // The recycled buffer was taken by the second spill, not reallocated.
+        assert!(tier.spare_storage.is_none());
+        assert!(tier.finish_spill().is_ok());
+        assert_eq!(tier.spare_storage.as_ref().unwrap().as_ptr(), recycled);
+        for entry in &tier.entries {
+            let bytes = fs::read(&entry.path).unwrap();
+            assert_eq!(bytes.len(), entry.file_bytes as usize);
+            assert_eq!(entry.payload_sum, checksum(&bytes[entry.header_bytes..entry.header_bytes + 8]));
+            let tail = &bytes[entry.header_bytes + 8..];
+            assert!(tail.iter().all(|&b| b == 0), "alignment tail must stay zeroed");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn checksum_detects_changes_and_lengths() {
         let a = vec![7u8; 1000];
@@ -1076,6 +1160,36 @@ mod tests {
         assert_ne!(checksum(&a), checksum(&b));
         assert_ne!(checksum(&a[..999]), checksum(&a));
         assert_eq!(checksum(&a), checksum(&a.clone()));
+    }
+
+    /// The unrolled checksum must be bit-identical to the original for every size and
+    /// alignment so existing `.bssd` files keep validating byte-for-byte.
+    #[test]
+    fn checksum_is_bit_identical_across_sizes_and_alignments() {
+        let mut seed = 0x243F_6A88_85A3_08D3u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8
+        };
+        let mut buf = vec![0u8; 4096 + 64];
+        for byte in &mut buf {
+            *byte = next();
+        }
+        for len in 0..=1024 {
+            for shift in 0..32 {
+                let slice = &buf[shift..shift + len];
+                assert_eq!(
+                    checksum(slice),
+                    checksum_reference(slice),
+                    "len={len} shift={shift}"
+                );
+            }
+        }
+        for len in [2048, 4095, 4096, 8192, 1 << 20] {
+            assert_eq!(checksum(&buf[..len.min(buf.len())]), checksum_reference(&buf[..len.min(buf.len())]));
+        }
     }
 
     #[test]

@@ -816,6 +816,19 @@ impl Qwen4PrefixCache {
         self.restore_entry(index, view, false)
     }
 
+    /// Restores an L1 entry while keeping the snapshot in the cache.
+    ///
+    /// Unlike [`Self::restore`], the snapshot is not dropped from `self.entries`, so a
+    /// repeated hit on the same prefix never needs a `capture_from_device` + `put` round
+    /// trip (which would re-allocate and copy the full ~3 GB state back from the device).
+    pub fn restore_retained(
+        &mut self,
+        index: usize,
+        view: &mut Qwen4DeviceStateView,
+    ) -> Result<(Vec<u32>, usize), String> {
+        self.restore_entry(index, view, true)
+    }
+
     /// Restore the entry selected by `prepare_restore` without recapturing it.
     pub(crate) fn restore_latest(
         &mut self,
@@ -1193,6 +1206,50 @@ mod tests {
         fill(&buffers, 99); // clobber all device state
         snap.restore_to_device(&mut view).unwrap();
         read(&buffers, 3);
+    }
+
+    /// `restore_retained` keeps the L1 entry so the very same snapshot can restore the
+    /// device again on a repeated prefix hit, without any re-capture.
+    #[test]
+    fn restore_retained_keeps_the_entry_for_repeated_restores() {
+        if CudaDevice::count().unwrap_or(0) <= 0 {
+            return;
+        }
+        let device = CudaDevice::get(0).unwrap();
+        let _ctx = CudaContext::primary(&device).unwrap();
+        let (mut view, buffers) = view();
+        fill(&buffers, 11);
+        let tokens = vec![9u32; view.pos];
+        let bytes = Qwen4Snapshot::capture_from_device(&view, &tokens, &metadata(false), None)
+            .unwrap()
+            .host_bytes();
+        let mut cache = Qwen4PrefixCache::new(bytes + 1, metadata(false), None).unwrap();
+        cache
+            .put(Qwen4Snapshot::capture_from_device(&view, &tokens, &metadata(false), None).unwrap())
+            .unwrap();
+        let policy = Qwen4CacheUse { min_trailing: 1, has_visual: false };
+        let prompt = {
+            let mut p = tokens.clone();
+            p.push(1234);
+            p
+        };
+        let used = cache.used_bytes;
+        assert_eq!(cache.stored_slots(), 1);
+        for round in 0..3 {
+            fill(&buffers, 200 + round);
+            let (idx, reuse) = cache.best(&prompt, policy).expect("retained L1 hit");
+            assert_eq!(reuse, tokens.len());
+            assert_eq!(cache.restore_retained(idx, &mut view).unwrap(), (tokens.clone(), tokens.len()));
+            read(&buffers, 11);
+            assert_eq!(cache.stored_slots(), 1, "round {round}: entry must stay in L1");
+            assert_eq!(cache.used_bytes, used, "round {round}: accounting unchanged");
+        }
+        // A plain restore still consumes the entry.
+        fill(&buffers, 250);
+        let idx = cache.best(&prompt, policy).unwrap().0;
+        assert_eq!(cache.restore(idx, &mut view).unwrap(), (tokens.clone(), tokens.len()));
+        assert_eq!(cache.stored_slots(), 0);
+        assert_eq!(cache.used_bytes, 0);
     }
 
     #[test]

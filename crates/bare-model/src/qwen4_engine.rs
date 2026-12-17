@@ -56,6 +56,17 @@ fn tap_bytes(config: &Qwen4Config, context: usize, layers: usize) -> Result<usiz
         .ok_or_else(|| "Qwen4 tap size overflow".into())
 }
 
+/// First absolute sequence position that is still live in a DFlash2 context ring of
+/// `ctx_ring_len` rows after prefilling `len` tokens.
+///
+/// The ring is indexed by `position % ctx_ring_len`, so every row strictly before this
+/// boundary is overwritten by a later prefill token before decode starts. Those rows
+/// never need a `commit_context` call at all; the final `ctx_ring_len` rows reproduce
+/// the exact ring contents the unwindowed prefill would have left behind.
+pub fn dflash2_live_window_start(len: usize, ctx_ring_len: usize) -> usize {
+    len.saturating_sub(ctx_ring_len.max(1))
+}
+
 impl<'a> Qwen4Startup<'a> {
     pub(crate) fn reservations(
         &self,
@@ -3018,5 +3029,25 @@ impl crate::qwen4_batch::Qwen4ServingLane for CudaPagedQwen4Lane {
     fn commit(&mut self, count: usize) -> Result<(), String> {
         self._ctx.set_current().map_err(cuda_err)?;
         self.lane.commit(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dflash2_live_window_start;
+
+    #[test]
+    fn dflash2_window_start_covers_exactly_the_overwritten_rows() {
+        let ring = 2048;
+        assert_eq!(dflash2_live_window_start(0, ring), 0);
+        assert_eq!(dflash2_live_window_start(ring, ring), 0);
+        assert_eq!(dflash2_live_window_start(ring + 1, ring), 1);
+        assert_eq!(dflash2_live_window_start(100_000, ring), 97_952);
+        assert_eq!(dflash2_live_window_start(100_000, 0), 100_000);
+        // The final ring_len rows are always kept; one more token evicts exactly one.
+        for len in [1, 2, ring - 1, ring, ring + 1, 4097, 8192, 100_000] {
+            let start = dflash2_live_window_start(len, ring);
+            assert_eq!(len - start, len.min(ring));
+        }
     }
 }
