@@ -4,7 +4,10 @@
 
 use bare_model::startup::{self, Event as LoadEvent, Step};
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::AtomicU64, Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 use std::time::Instant;
 
 use bare_model::prefix_cache::ssd_cache::{SsdCacheConfig, SsdPrefixTier};
@@ -20,7 +23,7 @@ use bare_model::qwen4_spec::{
 };
 use bare_model::structured::{Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
 use bare_model::{
-    checkpoint_fingerprint, generate_stream, inspect_lora_dir,
+    checkpoint_fingerprint, generate_stream, generate_stream_after, inspect_lora_dir,
     AdapterFingerprint, BareModelEngine, DFlash2Config, DFlash2Engine, DraftShortlist,
     GenOutput, InklingEngine, LoraAdapterInfo, LoraAdapterSpec, Qwen4CacheMetadata,
     Qwen4CacheUse, Qwen4ChatEncoder, Qwen4Config, Qwen4PrefixCache, Qwen4Snapshot,
@@ -1001,6 +1004,7 @@ fn generate_with_text(
 
     if let Some((schema, vocab)) = schema {
         let mut sampler = StructuredSampler::for_qwen4(schema, vocab, effort, sampling.seed)?;
+        sampler.set_history(sampling.history(prompt));
         let t_pre = Instant::now();
         let _ = engine.prefill(prompt)?;
         let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
@@ -1431,13 +1435,11 @@ impl Qwen4ServeBackend {
         }
 
         let sampling = SamplingParams {
-            temperature: params.temperature,
-            top_p: params.top_p,
-            seed: params.seed,
             stop: Vec::new(),
+            ..crate::sampling_params(params)
         };
         let tools: Vec<Value> = params.tools.clone().unwrap_or_default();
-        let mut parser = Qwen4StreamParser::new(&tools, "qwen4-serve", effort != "off");
+        let mut parser = Qwen4StreamParser::new(&tools, serve_tool_call_prefix(), effort != "off");
         let mut hold = Utf8Hold::default();
         let mut reasoning = Qwen4ReasoningCounter::new(effort != "off");
         let schema = match &params.response_format {
@@ -1534,6 +1536,7 @@ impl Qwen4ServeBackend {
                 }
             } else if let (Some(schema), Some(vocab)) = (schema.as_ref(), vocabulary.as_ref()) {
                 let mut sampler = StructuredSampler::for_qwen4(schema, vocab, effort, sampling.seed)?;
+                sampler.set_history(sampling.history(&prompt));
                 let t_pre = Instant::now();
                 let _ = engine.prefill(&prompt[reuse..])?;
                 let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
@@ -1576,7 +1579,7 @@ impl Qwen4ServeBackend {
                 };
                 GenOutput { token_ids: tokens, prefill_ms, decode_ms, decode_tok_s }
             } else {
-                let g = generate_stream(engine, &prompt[reuse..], max_new, &sampling, &mut |ids| {
+                let g = generate_stream_after(engine, &prompt[..reuse], &prompt[reuse..], max_new, &sampling, &mut |ids| {
                     out_ids.extend_from_slice(ids);
                     collect_events(
                         ids, &eos_ids, &self.text, &mut parser, &mut hold, &mut reasoning, on_event, &mut stats,
@@ -1620,6 +1623,19 @@ impl Drop for Qwen4ServeBackend {
     fn drop(&mut self) {
         let _ = self.checkpoint_committed_state();
     }
+}
+
+/// Monotonic serve request counter. Tool-call IDs are `<prefix>-<index>`, so a per-request
+/// prefix keeps IDs unique across turns (clients such as Hermes key results by ID).
+static SERVE_REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_serve_request() -> u64 {
+    SERVE_REQUEST_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Tool-call ID prefix for one serve request: `qwen4-serve-r{n}`.
+fn serve_tool_call_prefix() -> String {
+    format!("qwen4-serve-r{}", next_serve_request())
 }
 
 impl InferenceBackend for Qwen4ServeBackend {
@@ -2038,6 +2054,7 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
             if job.count_only {
                 continue;
             }
+            let request_seq = next_serve_request();
             for choice_idx in 0..job.choices {
                 if job.is_cancelled() {
                     job.cancel_choice(choice_idx);
@@ -2067,7 +2084,7 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
                     }
                 };
                 owned.push(Box::new(OwnedRequest {
-                    id: format!("qwen4-{job_idx}-{choice_idx}"),
+                    id: format!("qwen4-r{request_seq}-{choice_idx}"),
                     messages_json: qwen4_messages_json(&params, job.wire.as_ref()),
                     tools_json: job
                         .wire
@@ -2083,12 +2100,7 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
                     effort: params.qwen4_reasoning_effort().to_owned(),
                     adapter: active_lora,
                     max_new_tokens: params.max_tokens.max(1),
-                    sampling: SamplingParams {
-                        temperature: params.temperature,
-                        top_p: params.top_p,
-                        seed: params.seed,
-                        stop: params.stop.clone(),
-                    },
+                    sampling: crate::sampling_params(&params),
                     draft_steps: self.draft_steps,
                 }));
                 schemas.push(Box::new(schema));
@@ -2185,6 +2197,32 @@ pub fn load_http_serve_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_tool_call_ids_are_unique_across_requests() {
+        let call = "<tool_call>\n<function=x>\n</function>\n</tool_call>";
+        let ids: Vec<String> = (0..3)
+            .map(|_| {
+                let mut parser = Qwen4StreamParser::new(&[], serve_tool_call_prefix(), false);
+                let mut events = parser.push(call);
+                events.extend(parser.finish());
+                match events.as_slice() {
+                    [Qwen4StreamEvent::ToolCall { id, index: 0, .. }] => id.clone(),
+                    other => panic!("expected one tool call, got {other:?}"),
+                }
+            })
+            .collect();
+        for id in &ids {
+            let n = id
+                .strip_prefix("qwen4-serve-r")
+                .and_then(|rest| rest.strip_suffix("-0"))
+                .and_then(|n| n.parse::<u64>().ok());
+            assert!(n.is_some_and(|n| n > 0), "{id}");
+        }
+        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2], "{ids:?}");
+        let (a, b) = (next_serve_request(), next_serve_request());
+        assert!(b > a);
+    }
 
     #[test]
     fn resolves_bundled_drafter_and_explicit_path() {

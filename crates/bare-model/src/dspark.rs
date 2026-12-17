@@ -1492,6 +1492,7 @@ pub fn generate_speculative_sampled_stream(
     engine: &mut InklingEngine,
     dspark: &mut crate::dflash2::SpecDrafter,
     prompt_ids: &[u32],
+    context: &[u32],
     visual_spans: &[(usize, u64, usize)],
     max_new_tokens: usize,
     draft_steps: usize,
@@ -1522,13 +1523,9 @@ pub fn generate_speculative_sampled_stream(
     let _ = engine.prefill_chunked(prompt_ids, visual_spans, |eng, base_pos, taps, count| {
         dspark.commit_context(eng, taps, base_pos, count)
     })?;
-    let first_probs = crate::sampling::logits_to_probs(
-        engine.prefill_logits(),
-        unpadded,
-        sampling.temperature,
-        sampling.top_p,
-    );
-    let first_tok = crate::sampling::sample_from_probs(&first_probs, &mut rng);
+    let mut history = sampling.history(context);
+    let first_tok = sampling.sample(engine.prefill_logits(), unpadded, &history, &mut rng);
+    history.push(first_tok);
     let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
 
     let mut generated = Vec::with_capacity(max_new_tokens);
@@ -1591,12 +1588,8 @@ pub fn generate_speculative_sampled_stream(
         let step_start_idx = generated.len();
 
         for i in 0..k_steps {
-            let p_i = crate::sampling::logits_to_probs(
-                engine.logits_row_slice(i),
-                unpadded,
-                sampling.temperature,
-                sampling.top_p,
-            );
+            // Row i follows the anchor and the i accepted drafts `draft[1..=i]`.
+            let p_i = sampling.probs(engine.logits_row_slice(i), unpadded, &history, &draft[1..=i]);
             let x = draft[i + 1] as usize;
             let q_x = q_probs[i].get(x).copied().unwrap_or(0.0);
             let p_x = p_i.get(x).copied().unwrap_or(0.0);
@@ -1614,11 +1607,11 @@ pub fn generate_speculative_sampled_stream(
                     break;
                 }
                 if i + 1 == k_steps {
-                    let p_bonus = crate::sampling::logits_to_probs(
+                    let p_bonus = sampling.probs(
                         engine.logits_row_slice(k_steps),
                         unpadded,
-                        sampling.temperature,
-                        sampling.top_p,
+                        &history,
+                        &draft[1..=k_steps],
                     );
                     let bonus_tok = crate::sampling::sample_from_probs(&p_bonus, &mut rng);
                     accepted_in_step += 1;
@@ -1640,6 +1633,7 @@ pub fn generate_speculative_sampled_stream(
             }
         }
 
+        history.extend(&generated[step_start_idx..]);
         if !on_tokens(&generated[step_start_idx..]) {
             hit_eos = true;
         }
@@ -1824,6 +1818,9 @@ pub fn generate_speculative_structured_stream(
         drafter.commit_context(engine, taps, pos, count)
     })?;
     let vocab = engine.config().text_config.unpadded_vocab_size;
+    if sampling.has_penalties() {
+        sampler.set_history(sampling.history(history));
+    }
     let mut anchor = sampler.next(engine.prefill_logits(), vocab, sampling)?;
     let first = sampler.accept(anchor)?;
     let at_end = matches!(first, StructuredEvent::End);

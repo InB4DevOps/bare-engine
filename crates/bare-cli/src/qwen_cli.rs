@@ -343,12 +343,7 @@ impl InferenceBackend for QwenBackend {
         if !on_event(StreamEvent::Start { prompt_tokens, cached_tokens: reuse }) {
             return Ok(GenerateStats { prompt_tokens, cached_tokens: reuse, ssd_spilled: pick.ssd_spilled, ssd_restored: pick.ssd_restored, ..Default::default() });
         }
-        let sampling = SamplingParams {
-            temperature: params.temperature,
-            top_p: params.top_p,
-            seed: params.seed,
-            stop: params.stop.clone(),
-        };
+        let sampling = crate::sampling_params(params);
         // Chat prompts that disable thinking already contain the closed think block.
         let mut in_think = params.is_chat && params.reasoning_effort > 0.0;
         let mut detok = Detok::new();
@@ -414,7 +409,14 @@ impl InferenceBackend for QwenBackend {
             }
             true
         };
-        let gen = generate_stream(&mut self.q.engine, &ids[prefilled..], params.max_tokens, &sampling, &mut on_tokens)?;
+        let gen = bare_model::generate_stream_after(
+            &mut self.q.engine,
+            &ids[..prefilled],
+            &ids[prefilled..],
+            params.max_tokens,
+            &sampling,
+            &mut on_tokens,
+        )?;
         let completion_tokens = gen.token_ids.len();
         let finish_reason = if completion_tokens >= params.max_tokens && !stopped { "length" } else { "stop" };
         Ok(GenerateStats {

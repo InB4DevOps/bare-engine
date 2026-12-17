@@ -7,7 +7,7 @@ use crate::dspark::DraftLenController;
 use crate::engine::{GenOutput, MAX_VERIFY_B};
 use crate::lookup::{append_lookup_continuation, SuffixLookup};
 use crate::model_engine::SpecTargetEngine;
-use crate::sampling::{logits_to_probs, sample_from_probs, sample_residual, Rng, SamplingParams};
+use crate::sampling::{sample_from_probs, sample_residual, Rng, SamplingParams, TokenHistory};
 use crate::structured::{StructuredEvent, StructuredSampler};
 
 #[derive(Clone, Copy, Debug)]
@@ -174,6 +174,8 @@ struct Policy<'a, 'schema> {
     rng: Rng,
     structured: Option<StructuredOutput<'a, 'schema>>,
     on_tokens: &'a mut dyn FnMut(&[u32]) -> bool,
+    /// Penalty context for unstructured sampling; structured samplers keep their own.
+    history: TokenHistory,
 }
 
 impl<'a, 'schema> Policy<'a, 'schema> {
@@ -187,6 +189,18 @@ impl<'a, 'schema> Policy<'a, 'schema> {
             rng: Rng::from_seed(sampling.seed),
             structured,
             on_tokens,
+            history: TokenHistory::default(),
+        }
+    }
+
+    /// Seeds the penalty context with the full prompt; free when penalties are off.
+    fn start(&mut self, prompt: &[u32]) {
+        if !self.sampling.has_penalties() {
+            return;
+        }
+        match &mut self.structured {
+            Some((sampler, _)) => sampler.set_history(self.sampling.history(prompt)),
+            None => self.history = self.sampling.history(prompt),
         }
     }
 
@@ -211,12 +225,7 @@ impl<'a, 'schema> Policy<'a, 'schema> {
         }
         let p = match &mut self.structured {
             Some((sampler, _)) => sampler.probabilities(logits, vocab, self.sampling)?,
-            None => logits_to_probs(
-                logits,
-                vocab,
-                self.sampling.temperature,
-                self.sampling.top_p,
-            ),
+            None => self.sampling.probs(logits, vocab, &self.history, &[]),
         };
         Ok(match proposal {
             Some((candidate, None)) => {
@@ -243,6 +252,7 @@ impl<'a, 'schema> Policy<'a, 'schema> {
             let terminal = matches!(delta, StructuredEvent::End);
             return Ok(event(delta) && !terminal);
         }
+        self.history.push(token);
         Ok((self.on_tokens)(&[token]))
     }
 }
@@ -491,6 +501,7 @@ fn generate(
         target.reset_caches()?;
     }
     let top = prefill(target, drafter, &prompt[reuse..])?;
+    policy.start(prompt);
     let first = if policy.needs_logits() {
         policy.select(vocab, target.logits(), top, None)?
     } else {

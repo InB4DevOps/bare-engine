@@ -2129,7 +2129,7 @@ fn qwen4_sampled_lookup_accepts_and_rejects() {
         target.reset_caches().unwrap();
         let out = bare_model::qwen4_spec::generate_dflash2_sampled_with_lookup(
             &mut target, &mut draft, &prompt, SpecOptions { max_new_tokens: 9, draft_steps: 7 },
-            &bare_model::SamplingParams { temperature: 1.0, top_p: 0.0, seed: Some(42), stop: vec![] },
+            &bare_model::SamplingParams { temperature: 1.0, top_p: 0.0, seed: Some(42), ..Default::default() },
             &mut SuffixLookup::new(&history), &mut |_| true,
         ).unwrap();
         assert_eq!(out.lookup_steps, 1);

@@ -317,7 +317,7 @@ impl ModelCatalog {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct GenerateParams {
     pub requested_model: Option<String>,
     pub prompt: String,
@@ -332,6 +332,12 @@ pub struct GenerateParams {
     pub max_tokens: usize,
     pub temperature: f32,
     pub top_p: f32,
+    /// Keep only the `top_k` most likely tokens; `0` disables it.
+    pub top_k: usize,
+    /// Subtracted from logits of tokens already generated, in `-2.0..=2.0`.
+    pub presence_penalty: f32,
+    /// HF-style repetition penalty over prompt and output tokens, in `(0.0, 4.0]`; `1.0` is off.
+    pub repetition_penalty: f32,
     pub seed: Option<u64>,
     pub stop: Vec<String>,
     pub reasoning_effort: f32,
@@ -341,6 +347,36 @@ pub struct GenerateParams {
     pub choice_index: usize,
     pub choice_count: usize,
     pub retain_prompt: bool,
+}
+
+impl Default for GenerateParams {
+    fn default() -> Self {
+        Self {
+            requested_model: None,
+            prompt: String::new(),
+            prompt_ids: None,
+            unsupported_options: Vec::new(),
+            messages: Vec::new(),
+            tools: None,
+            tool_choice: None,
+            is_chat: false,
+            max_tokens: 0,
+            temperature: 0.0,
+            top_p: 0.0,
+            top_k: 0,
+            presence_penalty: 0.0,
+            repetition_penalty: 1.0,
+            seed: None,
+            stop: Vec::new(),
+            reasoning_effort: 0.0,
+            image_urls: Vec::new(),
+            response_format: ResponseFormat::default(),
+            refusal_guard: false,
+            choice_index: 0,
+            choice_count: 0,
+            retain_prompt: false,
+        }
+    }
 }
 
 impl GenerateParams {
@@ -809,6 +845,12 @@ struct CompletionReq {
     #[serde(default)]
     top_p: Option<f32>,
     #[serde(default)]
+    top_k: Option<i64>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
     stop: Option<Value>,
@@ -837,6 +879,12 @@ struct ChatCompletionReq {
     temperature: Option<f32>,
     #[serde(default)]
     top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<i64>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    repetition_penalty: Option<f32>,
     #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
@@ -920,6 +968,7 @@ fn parse_completion_request(body: &[u8]) -> Result<(CompletionReq, usize), Strin
     let parsed: CompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     let max_tokens = parse_token_limit(parsed.max_tokens.as_ref(), "max_tokens", default_max_tokens())?;
     validate_sampling(parsed.temperature, parsed.top_p)?;
+    validate_penalties(parsed.top_k, parsed.presence_penalty, parsed.repetition_penalty)?;
     Ok((parsed, max_tokens))
 }
 
@@ -932,6 +981,29 @@ fn validate_sampling(temperature: Option<f32>, top_p: Option<f32>) -> Result<(),
         return Err("top_p must be between 0 and 1".into());
     }
     Ok(())
+}
+
+/// Validated `(top_k, presence_penalty, repetition_penalty)` with defaults applied.
+/// `top_k` 0 or -1 (vLLM's spelling) disables it; `presence_penalty` is OpenAI's
+/// `-2..=2`; `repetition_penalty` must be finite in `(0, 4]`.
+fn validate_penalties(
+    top_k: Option<i64>,
+    presence_penalty: Option<f32>,
+    repetition_penalty: Option<f32>,
+) -> Result<(usize, f32, f32), String> {
+    let top_k = match top_k.unwrap_or(0) {
+        -1 => 0,
+        k => usize::try_from(k).map_err(|_| String::from("top_k must be a non-negative integer or -1"))?,
+    };
+    let presence = presence_penalty.unwrap_or(0.0);
+    if !presence.is_finite() || !(-2.0..=2.0).contains(&presence) {
+        return Err("presence_penalty must be between -2 and 2".into());
+    }
+    let repetition = repetition_penalty.unwrap_or(1.0);
+    if !repetition.is_finite() || repetition <= 0.0 || repetition > 4.0 {
+        return Err("repetition_penalty must be greater than 0 and at most 4".into());
+    }
+    Ok((top_k, presence, repetition))
 }
 
 /// Reject what would otherwise generate from an empty or partial prompt.
@@ -975,6 +1047,8 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
     };
     validate_chat_messages(&parsed.messages)?;
     validate_sampling(parsed.temperature, parsed.top_p)?;
+    let (top_k, presence_penalty, repetition_penalty) =
+        validate_penalties(parsed.top_k, parsed.presence_penalty, parsed.repetition_penalty)?;
     validate_choices(parsed.n, parsed.stream, parsed.temperature.unwrap_or(0.0))?;
     let thinking = if B::strict_text_api() {
         let kwargs = parsed.chat_template_kwargs.map(serde_json::from_value::<TemplateKwargs>)
@@ -1024,6 +1098,9 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
             max_tokens,
             temperature: parsed.temperature.unwrap_or(0.0),
             top_p: parsed.top_p.unwrap_or(1.0),
+            top_k,
+            presence_penalty,
+            repetition_penalty,
             seed: parsed.seed,
             stop,
             reasoning_effort,
@@ -2048,6 +2125,10 @@ fn handle_connection<B: BatchInferenceBackend>(
                 max_tokens,
                 temperature: parsed.temperature.unwrap_or(0.0),
                 top_p: parsed.top_p.unwrap_or(1.0),
+                // Validated by parse_completion_request.
+                top_k: parsed.top_k.map_or(0, |k| usize::try_from(k).unwrap_or(0)),
+                presence_penalty: parsed.presence_penalty.unwrap_or(0.0),
+                repetition_penalty: parsed.repetition_penalty.unwrap_or(1.0),
                 seed: parsed.seed,
                 stop,
                 reasoning_effort: 0.0,
@@ -3424,6 +3505,14 @@ mod tests {
             ("/v1/chat/completions", json!({"messages":user,"top_p":1.5}), "top_p must be between 0 and 1"),
             ("/v1/completions", json!({"prompt":"hi","temperature":3}), "temperature must be between 0 and 2"),
             ("/v1/completions", json!({"prompt":"hi","top_p":-0.1}), "top_p must be between 0 and 1"),
+            ("/v1/chat/completions", json!({"messages":user,"presence_penalty":2.5}), "presence_penalty must be between -2 and 2"),
+            ("/v1/chat/completions", json!({"messages":user,"presence_penalty":-2.01}), "presence_penalty must be between -2 and 2"),
+            ("/v1/chat/completions", json!({"messages":user,"repetition_penalty":0}), "repetition_penalty must be greater than 0 and at most 4"),
+            ("/v1/chat/completions", json!({"messages":user,"repetition_penalty":4.5}), "repetition_penalty must be greater than 0 and at most 4"),
+            ("/v1/chat/completions", json!({"messages":user,"top_k":-2}), "top_k must be a non-negative integer or -1"),
+            ("/v1/completions", json!({"prompt":"hi","presence_penalty":3}), "presence_penalty must be between -2 and 2"),
+            ("/v1/completions", json!({"prompt":"hi","repetition_penalty":-1}), "repetition_penalty must be greater than 0 and at most 4"),
+            ("/v1/completions", json!({"prompt":"hi","top_k":-5}), "top_k must be a non-negative integer or -1"),
         ];
         let requests: Vec<String> = cases
             .iter()
@@ -3452,6 +3541,30 @@ mod tests {
             body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             assert!(parse_chat_request::<PanicFixture>(body.to_string().as_bytes()).is_ok(), "{body}");
         }
+    }
+
+    #[test]
+    fn openai_penalties_and_top_k_parse_with_defaults() {
+        let user = json!([{"role":"user","content":"hi"}]);
+        let (params, _) =
+            parse_chat_request::<PanicFixture>(json!({"messages":user}).to_string().as_bytes()).unwrap();
+        assert_eq!((params.top_k, params.presence_penalty, params.repetition_penalty), (0, 0.0, 1.0));
+        assert!(params.unsupported_options.is_empty());
+        let body = json!({"messages":user,"top_k":40,"presence_penalty":-2,"repetition_penalty":4});
+        let (params, _) = parse_chat_request::<PanicFixture>(body.to_string().as_bytes()).unwrap();
+        assert_eq!((params.top_k, params.presence_penalty, params.repetition_penalty), (40, -2.0, 4.0));
+        assert!(params.unsupported_options.is_empty(), "{:?}", params.unsupported_options);
+        let body = json!({"messages":user,"top_k":-1,"repetition_penalty":1e-3});
+        let (params, _) = parse_chat_request::<PanicFixture>(body.to_string().as_bytes()).unwrap();
+        assert_eq!((params.top_k, params.repetition_penalty), (0, 1e-3));
+        assert_eq!(validate_penalties(None, None, None), Ok((0, 0.0, 1.0)));
+        assert!(validate_penalties(None, Some(f32::NAN), None).is_err());
+        assert!(validate_penalties(None, None, Some(f32::INFINITY)).is_err());
+        let (parsed, _) =
+            parse_completion_request(json!({"prompt":"hi","top_k":7,"presence_penalty":0.5,"repetition_penalty":1.2}).to_string().as_bytes()).unwrap();
+        assert_eq!((parsed.top_k, parsed.presence_penalty, parsed.repetition_penalty), (Some(7), Some(0.5), Some(1.2)));
+        let defaults = GenerateParams::default();
+        assert_eq!((defaults.top_k, defaults.presence_penalty, defaults.repetition_penalty), (0, 0.0, 1.0));
     }
 
     #[test]

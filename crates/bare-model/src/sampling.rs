@@ -1,9 +1,17 @@
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct SamplingParams {
     pub temperature: f32,
     pub top_p: f32,
+    /// Keep only the `top_k` most likely tokens before `top_p`; `0` disables it.
+    pub top_k: usize,
+    /// Subtracted from the logit of every token already generated (OpenAI / vLLM semantics).
+    pub presence_penalty: f32,
+    /// Divides positive and multiplies negative logits of every token already seen in the
+    /// prompt or the output (HF / vLLM semantics); `1.0` disables it.
+    pub repetition_penalty: f32,
     pub seed: Option<u64>,
     pub stop: Vec<String>,
 }
@@ -13,6 +21,9 @@ impl Default for SamplingParams {
         Self {
             temperature: 0.0,
             top_p: 1.0,
+            top_k: 0,
+            presence_penalty: 0.0,
+            repetition_penalty: 1.0,
             seed: None,
             stop: Vec::new(),
         }
@@ -20,9 +31,180 @@ impl Default for SamplingParams {
 }
 
 impl SamplingParams {
+    /// True only for the plain argmax fast path: temperature zero and no penalty that could
+    /// move the argmax. `top_k` never changes the argmax, so it keeps the fast path.
+    /// Penalized greedy decoding reports `false` and goes through the logits path, where
+    /// [`SamplingParams::probs`] returns a one-hot distribution on the penalized argmax.
     pub fn is_greedy(&self) -> bool {
-        self.temperature <= 0.0
+        self.temperature <= 0.0 && !self.has_penalties()
     }
+
+    /// Whether repetition or presence penalties are active.
+    pub fn has_penalties(&self) -> bool {
+        self.presence_penalty != 0.0 || self.repetition_penalty != 1.0
+    }
+
+    /// Whether any logit processing beyond temperature / `top_p` is requested.
+    pub fn has_logit_processing(&self) -> bool {
+        self.top_k > 0 || self.has_penalties()
+    }
+
+    /// Token history used by penalties; empty and free when penalties are off.
+    pub fn history(&self, context: &[u32]) -> TokenHistory {
+        TokenHistory::new(self.has_penalties(), context)
+    }
+
+    /// The target distribution after penalties, `top_k`, temperature and `top_p`.
+    /// `pending` are tokens appended after `history` (e.g. accepted draft tokens in a
+    /// speculative verify block) and count as generated output. With default penalties and
+    /// `top_k` this is bit-identical to [`logits_to_probs`]. At temperature zero it is a
+    /// one-hot distribution on [`penalized_argmax`].
+    pub fn probs(&self, logits: &[f32], unpadded_vocab: usize, history: &TokenHistory, pending: &[u32]) -> Vec<f32> {
+        let n = unpadded_vocab.min(logits.len());
+        if self.temperature <= 0.0 {
+            let mut probs = vec![0.0f32; n];
+            if n > 0 {
+                probs[penalized_argmax(logits, n, self, history, pending) as usize] = 1.0;
+            }
+            return probs;
+        }
+        if !self.has_logit_processing() {
+            return logits_to_probs(logits, n, self.temperature, self.top_p);
+        }
+        let mut buf = logits[..n].to_vec();
+        if self.has_penalties() {
+            apply_penalties(&mut buf, history, pending, self.presence_penalty, self.repetition_penalty);
+        }
+        apply_top_k(&mut buf, self.top_k);
+        logits_to_probs(&buf, n, self.temperature, self.top_p)
+    }
+
+    /// Samples the next token with [`SamplingParams::probs`].
+    pub fn sample(&self, logits: &[f32], unpadded_vocab: usize, history: &TokenHistory, rng: &mut Rng) -> u32 {
+        sample_from_probs(&self.probs(logits, unpadded_vocab, history, &[]), rng)
+    }
+}
+
+/// Tokens seen so far, for repetition (prompt + output) and presence (output) penalties.
+/// Disabled histories ignore every push so default sampling does no extra work.
+#[derive(Debug, Clone, Default)]
+pub struct TokenHistory {
+    enabled: bool,
+    /// token -> whether it appeared in the generated output.
+    seen: HashMap<u32, bool>,
+}
+
+impl TokenHistory {
+    pub fn new(enabled: bool, prompt: &[u32]) -> Self {
+        let mut h = Self { enabled, seen: HashMap::new() };
+        if enabled {
+            for &t in prompt {
+                h.seen.entry(t).or_insert(false);
+            }
+        }
+        h
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Records one generated token.
+    pub fn push(&mut self, token: u32) {
+        if self.enabled {
+            self.seen.insert(token, true);
+        }
+    }
+
+    pub fn extend(&mut self, tokens: &[u32]) {
+        for &t in tokens {
+            self.push(t);
+        }
+    }
+}
+
+/// Applies the repetition penalty to every token in `history` / `pending` (positive logits
+/// divided, negative multiplied) and then subtracts `presence` from every generated token.
+pub fn apply_penalties(logits: &mut [f32], history: &TokenHistory, pending: &[u32], presence: f32, repetition: f32) {
+    let n = logits.len();
+    let rep = |v: f32| if v > 0.0 { v / repetition } else { v * repetition };
+    let use_rep = repetition != 1.0;
+    for (&t, &in_output) in &history.seen {
+        let t = t as usize;
+        if t >= n {
+            continue;
+        }
+        let mut v = logits[t];
+        if use_rep {
+            v = rep(v);
+        }
+        if in_output {
+            v -= presence;
+        }
+        logits[t] = v;
+    }
+    for (i, &t) in pending.iter().enumerate() {
+        if (t as usize) >= n || pending[..i].contains(&t) {
+            continue;
+        }
+        let v = &mut logits[t as usize];
+        match history.seen.get(&t) {
+            Some(true) => {}
+            Some(false) => *v -= presence,
+            None => {
+                if use_rep {
+                    *v = rep(*v);
+                }
+                *v -= presence;
+            }
+        }
+    }
+}
+
+/// Masks every logit below the `k`-th largest to `-inf`; `k == 0` or `k >= len` is a no-op.
+pub fn apply_top_k(logits: &mut [f32], k: usize) {
+    if k == 0 || k >= logits.len() {
+        return;
+    }
+    let mut sorted: Vec<f32> = logits.iter().map(|&v| if v.is_nan() { f32::NEG_INFINITY } else { v }).collect();
+    let (_, kth, _) = sorted.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
+    let threshold = *kth;
+    // Keep exactly k: everything strictly above the threshold, then ties in index order.
+    let above = logits.iter().filter(|&&v| v > threshold).count();
+    let mut ties_left = k - above;
+    for v in logits.iter_mut() {
+        if *v > threshold {
+            continue;
+        }
+        if *v == threshold && ties_left > 0 {
+            ties_left -= 1;
+        } else {
+            *v = f32::NEG_INFINITY;
+        }
+    }
+}
+
+/// Argmax over `logits[..unpadded_vocab]` after repetition / presence penalties.
+/// First index wins ties, like the plain greedy argmax.
+pub fn penalized_argmax(logits: &[f32], unpadded_vocab: usize, params: &SamplingParams, history: &TokenHistory, pending: &[u32]) -> u32 {
+    let n = unpadded_vocab.min(logits.len());
+    let argmax = |l: &[f32]| {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in l.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        best_i as u32
+    };
+    if !params.has_penalties() {
+        return argmax(&logits[..n]);
+    }
+    let mut buf = logits[..n].to_vec();
+    apply_penalties(&mut buf, history, pending, params.presence_penalty, params.repetition_penalty);
+    argmax(&buf)
 }
 
 /// Fast zero-dependency SplitMix64 PRNG.
@@ -242,6 +424,128 @@ mod tests {
         }
         let full = logits_to_probs(&logits, 4, 0.7, 1.0);
         assert!(full.iter().all(|&p| p > 0.0));
+    }
+
+    fn penalized(top_k: usize, presence: f32, repetition: f32, temperature: f32) -> SamplingParams {
+        SamplingParams { temperature, top_k, presence_penalty: presence, repetition_penalty: repetition, ..Default::default() }
+    }
+
+    #[test]
+    fn defaults_keep_the_greedy_fast_path_and_bit_identical_probs() {
+        let d = SamplingParams::default();
+        assert!(d.is_greedy());
+        assert!(!d.has_penalties() && !d.has_logit_processing());
+        assert!(!d.history(&[1, 2, 3]).is_enabled());
+        // top_k alone never moves the argmax, so greedy stays on the fast path.
+        assert!(penalized(5, 0.0, 1.0, 0.0).is_greedy());
+        assert!(!penalized(0, 0.5, 1.0, 0.0).is_greedy());
+        assert!(!penalized(0, 0.0, 1.2, 0.0).is_greedy());
+
+        let logits = [0.3f32, -1.7, 2.25, 0.0, 1.5, -0.25, 3.0, f32::NEG_INFINITY];
+        for (t, p) in [(0.7f32, 1.0f32), (1.0, 0.9), (1.3, 0.5)] {
+            let sp = SamplingParams { temperature: t, top_p: p, ..Default::default() };
+            let history = sp.history(&[2, 6]);
+            let new = sp.probs(&logits, 7, &history, &[4]);
+            let old = logits_to_probs(&logits, 7, t, p);
+            assert_eq!(new.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                old.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            let (mut a, mut b) = (Rng::from_seed(Some(9)), Rng::from_seed(Some(9)));
+            for _ in 0..32 {
+                assert_eq!(sp.sample(&logits, 7, &history, &mut a), sample_from_probs(&old, &mut b));
+            }
+        }
+        // Default penalties: penalized argmax is the plain argmax.
+        let h = TokenHistory::new(true, &[6]);
+        assert_eq!(penalized_argmax(&logits, 7, &SamplingParams::default(), &h, &[6]), 6);
+    }
+
+    #[test]
+    fn top_k_masks_all_but_the_k_largest() {
+        let mut l = [1.0f32, 5.0, 3.0, 4.0, 2.0];
+        apply_top_k(&mut l, 2);
+        assert_eq!(l, [f32::NEG_INFINITY, 5.0, f32::NEG_INFINITY, 4.0, f32::NEG_INFINITY]);
+        // Ties keep exactly k, earliest index first.
+        let mut t = [2.0f32, 3.0, 2.0, 2.0];
+        apply_top_k(&mut t, 2);
+        assert_eq!(t, [2.0, 3.0, f32::NEG_INFINITY, f32::NEG_INFINITY]);
+        let mut unchanged = [1.0f32, 2.0];
+        apply_top_k(&mut unchanged, 0);
+        apply_top_k(&mut unchanged, 9);
+        assert_eq!(unchanged, [1.0, 2.0]);
+
+        let sp = penalized(2, 0.0, 1.0, 1.0);
+        let p = sp.probs(&[1.0, 5.0, 3.0, 4.0, 2.0], 5, &TokenHistory::default(), &[]);
+        assert_eq!((p[0], p[2], p[4]), (0.0, 0.0, 0.0));
+        assert!((p[1] + p[3] - 1.0).abs() < 1e-6 && p[1] > p[3]);
+        // top_k applies before top_p: k = 3 then nucleus 0.5 keeps only the top token.
+        let sp = SamplingParams { top_p: 0.5, ..penalized(3, 0.0, 1.0, 1.0) };
+        assert_eq!(sp.probs(&[1.0, 5.0, 3.0, 4.0, 2.0], 5, &TokenHistory::default(), &[]), [0.0, 1.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn repetition_penalty_divides_positive_and_multiplies_negative_logits() {
+        let mut l = [2.0f32, -2.0, 4.0, -1.0, 0.5];
+        let h = TokenHistory::new(true, &[0, 1, 0]); // prompt tokens count too
+        apply_penalties(&mut l, &h, &[3, 3], 0.0, 2.0);
+        assert_eq!(l, [1.0, -4.0, 4.0, -2.0, 0.5]);
+        // Disabled histories are inert.
+        let mut l = [2.0f32, -2.0];
+        apply_penalties(&mut l, &TokenHistory::new(false, &[0, 1]), &[], 0.5, 2.0);
+        assert_eq!(l, [2.0, -2.0]);
+    }
+
+    #[test]
+    fn presence_penalty_applies_once_to_generated_tokens_only() {
+        let mut l = [2.0f32, 2.0, 2.0, 2.0];
+        let mut h = TokenHistory::new(true, &[0]); // prompt-only: no presence penalty
+        h.push(1);
+        h.push(1); // counted once
+        apply_penalties(&mut l, &h, &[2, 2, 0], 0.5, 1.0);
+        assert_eq!(l, [1.5, 1.5, 1.5, 2.0]);
+        // Repetition then presence, each token once even when pending repeats history.
+        let mut l = [2.0f32, 2.0, 2.0];
+        apply_penalties(&mut l, &h, &[1, 2], 1.0, 2.0);
+        assert_eq!(l, [1.0, 0.0, 0.0]);
+        let mut l = [1.0f32, 1.0];
+        apply_penalties(&mut l, &TokenHistory::new(true, &[]), &[1], -1.0, 1.0);
+        assert_eq!(l, [1.0, 2.0]);
+    }
+
+    #[test]
+    fn penalized_greedy_applies_penalties_before_argmax() {
+        let logits = [1.0f32, 3.0, 2.5, -1.0];
+        let mut h = TokenHistory::new(true, &[]);
+        let presence = penalized(0, 1.0, 1.0, 0.0);
+        assert_eq!(penalized_argmax(&logits, 4, &presence, &h, &[]), 1);
+        h.push(1);
+        assert_eq!(penalized_argmax(&logits, 4, &presence, &h, &[]), 2);
+        assert_eq!(penalized_argmax(&logits, 4, &presence, &h, &[2]), 1);
+        let rep = penalized(0, 0.0, 1.5, 0.0);
+        assert_eq!(penalized_argmax(&logits, 4, &rep, &TokenHistory::new(true, &[1]), &[]), 2);
+        // Temperature 0 with penalties: one-hot on the penalized argmax, so any proposal
+        // verification (fixed, residual or direct) deterministically yields it.
+        let p = presence.probs(&logits, 4, &h, &[]);
+        assert_eq!(p, [0.0, 0.0, 1.0, 0.0]);
+        let mut rng = Rng::from_seed(Some(3));
+        for _ in 0..16 {
+            assert_eq!(sample_from_probs(&p, &mut rng), 2);
+            assert_eq!(sample_fixed_proposal(&p, 1, &mut rng), 2);
+            assert_eq!(sample_fixed_proposal(&p, 2, &mut rng), 2);
+            assert_eq!(sample_residual(&p, &[0.0, 1.0, 0.0, 0.0], &mut rng), 2);
+        }
+        // Only the first `unpadded_vocab` logits are eligible.
+        assert_eq!(penalized_argmax(&[0.0, 1.0, 9.0], 2, &rep, &TokenHistory::default(), &[]), 1);
+    }
+
+    #[test]
+    fn penalized_sampling_shifts_mass_away_from_repeats() {
+        let logits = [2.0f32, 2.0];
+        let sp = penalized(0, 0.0, 2.0, 1.0);
+        let mut h = sp.history(&[]);
+        h.push(0);
+        let p = sp.probs(&logits, 2, &h, &[]);
+        assert!((p[0] - 1.0 / (1.0 + 1f32.exp())).abs() < 1e-6, "{p:?}");
+        assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-6);
     }
 
     #[test]

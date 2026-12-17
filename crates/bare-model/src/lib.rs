@@ -48,7 +48,7 @@ pub use lora::{
     compute_adapter_fingerprint, inspect_lora_dir, AdapterFingerprint, LoraAdapterInfo,
     LoraAdapterSpec, BASE_ADAPTER_FP, MAX_LORA_RANK,
 };
-pub use model_engine::{generate_stream, BareModelEngine, ModelKind, SpecTargetEngine, TapSink};
+pub use model_engine::{generate_stream, generate_stream_after, BareModelEngine, ModelKind, SpecTargetEngine, TapSink};
 pub use prefix_cache::{PrefixCache, PrefixLru, PrefixPick, PrefixStore, QwenPrefixCache};
 pub use qwen3_moe::{
     render_qwen_chat, Qwen3MoeConfig, Qwen3MoeEngine, QwenBinding, QwenSnapshot, ShardedSafetensors,
@@ -70,7 +70,10 @@ pub use qwen4_weights::{
     Qwen4PleWeights, Qwen4StageWeights, Qwen4UploadStats, Qwen4Weights,
 };
 pub use safetensors::{DType, MmapFile, SafetensorsArchive, TensorMeta, TensorView};
-pub use sampling::{find_stop_suffix, logits_to_probs, sample_from_probs, Rng, SamplingParams};
+pub use sampling::{
+    apply_penalties, apply_top_k, find_stop_suffix, logits_to_probs, penalized_argmax, sample_from_probs, Rng,
+    SamplingParams, TokenHistory,
+};
 pub use tokenizer::{
     format_chat_prompt, parse_reasoning_effort, parse_reasoning_effort_str, render_chat_prompt,
     BareTokenizer, InklingStreamParser, ParsedDelta,

@@ -21,7 +21,7 @@ use crate::qwen4_protocol::{
     ChatOptions, ChatValue, Qwen4ChatEncoder, Qwen4ReasoningCounter, Qwen4StreamEvent, Qwen4StreamParser,
     Qwen4Tokenizer,
 };
-use crate::sampling::{logits_to_probs, sample_from_probs, sample_residual, Rng, SamplingParams};
+use crate::sampling::{sample_from_probs, sample_residual, Rng, SamplingParams, TokenHistory};
 use crate::structured::{Schema, StructuredEvent, StructuredSampler, TokenVocabulary};
 use crate::{
     BareModelEngine, DFlash2Engine, DraftShortlist, Qwen4Config, SpecTargetEngine, SuffixLookup,
@@ -1320,6 +1320,8 @@ struct Selection<'a, 'schema> {
     sampling: &'a SamplingParams,
     rng: Rng,
     eos: Vec<u32>,
+    /// Penalty context for unstructured sampling; structured samplers keep their own.
+    history: TokenHistory,
 }
 
 impl Selection<'_, '_> {
@@ -1340,12 +1342,7 @@ impl Selection<'_, '_> {
         }
         let p = match &mut self.sampler {
             Some(sampler) => sampler.probabilities(logits, vocab, self.sampling)?,
-            None => logits_to_probs(
-                logits,
-                vocab,
-                self.sampling.temperature,
-                self.sampling.top_p,
-            ),
+            None => self.sampling.probs(logits, vocab, &self.history, &[]),
         };
         Ok(match proposal {
             Some((candidate, None)) => {
@@ -1373,6 +1370,7 @@ impl Selection<'_, '_> {
         if let Some(sampler) = &mut self.sampler {
             return Ok(Some(TokenEvent::Structured(sampler.accept(token)?)));
         }
+        self.history.push(token);
         Ok((!self.eos.contains(&token)).then_some(TokenEvent::Token(token)))
     }
 }
@@ -1508,7 +1506,14 @@ fn run_active_lane(
         sampling: &request.sampling,
         rng: Rng::from_seed(request.sampling.seed),
         eos: lane.eos_ids().to_vec(),
+        history: TokenHistory::default(),
     };
+    if request.sampling.has_penalties() {
+        match &mut selection.sampler {
+            Some(sampler) => sampler.set_history(request.sampling.history(prompt)),
+            None => selection.history = request.sampling.history(prompt),
+        }
+    }
     let mut rng = Rng::from_seed(request.sampling.seed.map(|seed| seed ^ 0x9e3779b97f4a7c15));
     let mut lookup =
         (request.suffix_lookup && lane.supports_suffix_lookup())

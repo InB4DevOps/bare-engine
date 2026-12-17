@@ -2134,9 +2134,11 @@ impl InklingEngine {
         }
     }
 
+    /// `context` is the full prompt (including any reused prefix) for penalties.
     pub fn generate_sampled_multimodal_stream(
         &mut self,
         prompt_ids: &[u32],
+        context: &[u32],
         visual_spans: &[(usize, u64, usize)],
         max_new_tokens: usize,
         sampling: &crate::sampling::SamplingParams,
@@ -2148,6 +2150,7 @@ impl InklingEngine {
         let t_pre = Instant::now();
         let unpadded = self.cfg.text_config.unpadded_vocab_size;
         let mut rng = crate::sampling::Rng::from_seed(sampling.seed);
+        let mut history = sampling.history(context);
 
         let first_tok = if sampling.is_greedy() {
             if visual_spans.is_empty() && prompt_ids.len() <= 8 {
@@ -2159,13 +2162,7 @@ impl InklingEngine {
             }
         } else {
             let _ = self.prefill_chunked(prompt_ids, visual_spans, |_, _, _, _| Ok(()))?;
-            let probs = crate::sampling::logits_to_probs(
-                self.prefill_logits(),
-                unpadded,
-                sampling.temperature,
-                sampling.top_p,
-            );
-            crate::sampling::sample_from_probs(&probs, &mut rng)
+            sampling.sample(self.prefill_logits(), unpadded, &history, &mut rng)
         };
         let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
 
@@ -2176,6 +2173,7 @@ impl InklingEngine {
 
         for step in 0..max_new_tokens {
             generated.push(next_tok);
+            history.push(next_tok);
             if !on_tokens(&[next_tok]) || next_tok == eos || step + 1 == max_new_tokens {
                 break;
             }
@@ -2183,13 +2181,7 @@ impl InklingEngine {
             next_tok = if sampling.is_greedy() {
                 argmax_f32(&logits) as u32
             } else {
-                let probs = crate::sampling::logits_to_probs(
-                    &logits,
-                    unpadded,
-                    sampling.temperature,
-                    sampling.top_p,
-                );
-                crate::sampling::sample_from_probs(&probs, &mut rng)
+                sampling.sample(&logits, unpadded, &history, &mut rng)
             };
         }
         let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;

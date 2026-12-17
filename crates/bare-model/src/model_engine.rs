@@ -14,7 +14,7 @@ use bare_cuda::{CudaContext, CudaStream};
 
 use crate::engine::{argmax_f32, AcceptOutcome, GenOutput, InklingEngine};
 use crate::qwen3_moe::Qwen3MoeEngine;
-use crate::sampling::{logits_to_probs, sample_from_probs, Rng, SamplingParams};
+use crate::sampling::{Rng, SamplingParams, TokenHistory};
 
 pub trait BareModelEngine {
     /// `model_type` from config.json.
@@ -164,19 +164,39 @@ pub fn generate_stream(
     sampling: &SamplingParams,
     on_tokens: &mut dyn FnMut(&[u32]) -> bool,
 ) -> Result<GenOutput, String> {
+    generate_stream_after(engine, &[], prompt, max_new_tokens, sampling, on_tokens)
+}
+
+/// [`generate_stream`] when `prompt` extends `resident` tokens that are already cached:
+/// `resident ++ prompt` is the context the repetition penalty sees.
+pub fn generate_stream_after(
+    engine: &mut dyn BareModelEngine,
+    resident: &[u32],
+    prompt: &[u32],
+    max_new_tokens: usize,
+    sampling: &SamplingParams,
+    on_tokens: &mut dyn FnMut(&[u32]) -> bool,
+) -> Result<GenOutput, String> {
     if prompt.is_empty() {
         return Err(String::from("prompt cannot be empty"));
     }
     let started = Instant::now();
     engine.prepare_generation(sampling.is_greedy());
     let first = engine.prefill(prompt)?;
-    generate_prefilled_stream(engine, first, max_new_tokens, sampling, on_tokens, started)
+    let history = if sampling.has_penalties() {
+        sampling.history(&[resident, prompt].concat())
+    } else {
+        TokenHistory::default()
+    };
+    generate_prefilled_stream(engine, history, first, max_new_tokens, sampling, on_tokens, started)
 }
 
 /// Decode after a caller-managed prefill or a restore of the prompt's logits.
 /// `first` is the greedy prediction at that boundary, ignored when sampling.
+/// `history` holds the prompt context for penalties (see [`SamplingParams::history`]).
 pub fn generate_prefilled_stream(
     engine: &mut dyn BareModelEngine,
+    mut history: TokenHistory,
     first: u32,
     max_new_tokens: usize,
     sampling: &SamplingParams,
@@ -185,22 +205,22 @@ pub fn generate_prefilled_stream(
 ) -> Result<GenOutput, String> {
     let mut rng = Rng::from_seed(sampling.seed);
     let vocab = engine.vocab_size();
-    let pick = |engine: &dyn BareModelEngine, greedy_tok: u32, rng: &mut Rng| -> u32 {
+    let pick = |engine: &dyn BareModelEngine, greedy_tok: u32, rng: &mut Rng, history: &TokenHistory| -> u32 {
         if sampling.is_greedy() {
             greedy_tok
         } else {
-            let probs = logits_to_probs(engine.logits(), vocab, sampling.temperature, sampling.top_p);
-            sample_from_probs(&probs, rng)
+            sampling.sample(engine.logits(), vocab, history, rng)
         }
     };
     let max_new_tokens = max_new_tokens.min(engine.remaining_output_tokens());
-    let mut next = pick(engine, first, &mut rng);
+    let mut next = pick(engine, first, &mut rng, &history);
     let prefill_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let mut generated = Vec::with_capacity(max_new_tokens.min(engine.max_seq_len()));
     let t_dec = Instant::now();
     while generated.len() < max_new_tokens {
         generated.push(next);
+        history.push(next);
         if !on_tokens(&[next]) || engine.is_stop_token(next) || generated.len() == max_new_tokens {
             break;
         }
@@ -212,7 +232,7 @@ pub fn generate_prefilled_stream(
         } else {
             engine.decode_step(next)?
         };
-        next = pick(engine, g, &mut rng);
+        next = pick(engine, g, &mut rng, &history);
     }
     let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
     let decode_tok_s = if generated.len() > 1 && decode_ms > 0.0 {

@@ -1259,7 +1259,7 @@ impl Schema {
     }
 }
 
-use crate::sampling::{logits_to_probs, sample_from_probs, Rng, SamplingParams};
+use crate::sampling::{sample_from_probs, Rng, SamplingParams, TokenHistory};
 
 pub enum StructuredEvent {
     Reasoning(String),
@@ -1278,6 +1278,8 @@ pub struct StructuredSampler<'a> {
     pending: Vec<u8>,
     masked: Vec<f32>,
     rng: Rng,
+    /// Prompt and accepted tokens for repetition / presence penalties.
+    history: TokenHistory,
 }
 
 impl<'a> StructuredSampler<'a> {
@@ -1324,7 +1326,13 @@ impl<'a> StructuredSampler<'a> {
             pending: Vec::new(),
             masked: Vec::new(),
             rng: Rng::from_seed(seed),
+            history: TokenHistory::default(),
         }
+    }
+
+    /// Penalty context (see [`SamplingParams::history`]); every accepted token is appended.
+    pub fn set_history(&mut self, history: TokenHistory) {
+        self.history = history;
     }
 
     pub fn complete(&self) -> bool {
@@ -1370,6 +1378,7 @@ impl<'a> StructuredSampler<'a> {
             pending: self.pending.clone(),
             masked: Vec::new(),
             rng: Rng::from_seed(Some(1)),
+            history: self.history.clone(),
         }
     }
 
@@ -1453,15 +1462,11 @@ impl<'a> StructuredSampler<'a> {
         if !self.masked.iter().any(|score| score.is_finite()) {
             return Err("no finite logits satisfy the structured output grammar".into());
         }
-        Ok(logits_to_probs(
-            &self.masked,
-            self.masked.len(),
-            params.temperature,
-            params.top_p,
-        ))
+        Ok(params.probs(&self.masked, self.masked.len(), &self.history, &[]))
     }
 
     pub fn accept(&mut self, token: u32) -> Result<StructuredEvent, String> {
+        self.history.push(token);
         if let Some(boundary) = self.boundary {
             if token == boundary {
                 self.boundary = None;

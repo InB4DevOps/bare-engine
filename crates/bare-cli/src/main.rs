@@ -1081,6 +1081,21 @@ fn run_inference(args: &[String]) -> Result<(), String> {
                 sampling.temperature = parse_f32_flag(args, &mut i, "--temperature")?
             }
             "--top-p" => sampling.top_p = parse_f32_flag(args, &mut i, "--top-p")?,
+            "--top-k" => sampling.top_k = parse_u64_flag(args, &mut i, "--top-k")? as usize,
+            "--presence-penalty" => {
+                let v = parse_f32_flag(args, &mut i, "--presence-penalty")?;
+                if !v.is_finite() || !(-2.0..=2.0).contains(&v) {
+                    return Err("--presence-penalty must be between -2 and 2".into());
+                }
+                sampling.presence_penalty = v;
+            }
+            "--repetition-penalty" => {
+                let v = parse_f32_flag(args, &mut i, "--repetition-penalty")?;
+                if !v.is_finite() || v <= 0.0 || v > 4.0 {
+                    return Err("--repetition-penalty must be greater than 0 and at most 4".into());
+                }
+                sampling.repetition_penalty = v;
+            }
             "--seed" => sampling.seed = Some(parse_u64_flag(args, &mut i, "--seed")?),
             "--stop" => sampling.stop.push(parse_str_flag(args, &mut i, "--stop")?),
             "--reasoning-effort" => {
@@ -1102,7 +1117,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N>] [--no-shortlist]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N>] [--no-shortlist]"
                 );
                 return Ok(());
             }
@@ -1288,6 +1303,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
                 &mut engine,
                 dspark,
                 &prompt_ids,
+                &prompt_ids,
                 &vis_spans,
                 max_tokens,
                 draft_steps,
@@ -1321,6 +1337,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         println!("Output     : {text}");
     } else {
         let gen = engine.generate_sampled_multimodal_stream(
+            &prompt_ids,
             &prompt_ids,
             &vis_spans,
             max_tokens,
@@ -2017,6 +2034,19 @@ fn response_schema(format: &ResponseFormat) -> Result<Option<Schema>, String> {
     }
 }
 
+/// The request's sampling knobs, including `top_k` and the repetition / presence penalties.
+pub(crate) fn sampling_params(params: &GenerateParams) -> SamplingParams {
+    SamplingParams {
+        temperature: params.temperature,
+        top_p: params.top_p,
+        top_k: params.top_k,
+        presence_penalty: params.presence_penalty,
+        repetition_penalty: params.repetition_penalty,
+        seed: params.seed,
+        stop: params.stop.clone(),
+    }
+}
+
 /// Shared, non-speculative target decoding from the already-prefilled logits.
 #[allow(clippy::too_many_arguments)] // engine, step closure, sampler and the request's accounting
 fn decode_structured<E: BareModelEngine>(
@@ -2030,10 +2060,8 @@ fn decode_structured<E: BareModelEngine>(
     on_event: &mut dyn FnMut(StreamEvent) -> bool,
 ) -> Result<GenerateStats, String> {
     let sampling = SamplingParams {
-        temperature: params.temperature,
-        top_p: params.top_p,
-        seed: params.seed,
         stop: Vec::new(),
+        ..sampling_params(params)
     };
     let started = Instant::now();
     let mut stats = GenerateStats {
@@ -2304,12 +2332,7 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                         continue;
                     }
                 };
-                let sampling = SamplingParams {
-                    temperature: params.temperature,
-                    top_p: params.top_p,
-                    seed: params.seed,
-                    stop: params.stop.clone(),
-                };
+                let sampling = sampling_params(params);
                 let max_new = params
                     .max_tokens
                     .min(self.inner.engine.max_seq_len.saturating_sub(prompt_tokens));
@@ -2632,12 +2655,7 @@ impl InferenceBackend for BareBackend {
         };
         let reuse = pick.reuse;
         log_prefix_cache(pick, prompt_tokens);
-        let sampling = SamplingParams {
-            temperature: params.temperature,
-            top_p: params.top_p,
-            seed: params.seed,
-            stop: params.stop.clone(),
-        };
+        let sampling = sampling_params(params);
 
         if !on_event(StreamEvent::Start {
             prompt_tokens,
@@ -2724,6 +2742,7 @@ impl InferenceBackend for BareBackend {
                 &stop_ids,
                 params.seed,
             );
+            sampler.set_history(sampling.history(&prompt_ids));
             let result = if let Some(drafter) = self.dspark.as_mut() {
                 let mut ttft_ms = None;
                 generate_speculative_structured_stream(
@@ -2889,6 +2908,7 @@ impl InferenceBackend for BareBackend {
                         &mut self.engine,
                         dspark,
                         active_prompt,
+                        &prompt_ids,
                         active_visual,
                         max_new,
                         self.draft_steps,
@@ -2906,6 +2926,7 @@ impl InferenceBackend for BareBackend {
             } else {
                 let gen = self.engine.generate_sampled_multimodal_stream(
                     active_prompt,
+                    &prompt_ids,
                     active_visual,
                     max_new,
                     &sampling,
@@ -3010,6 +3031,7 @@ impl InferenceBackend for QwenServingBackend {
                 &self.stop_ids,
                 params.seed,
             );
+            sampler.set_history(sampling_params(params).history(&prompt));
             self.q.engine.prefill(&prompt[prefilled..])?;
             let mut stats = decode_structured(
                 &mut self.q.engine,
@@ -3031,12 +3053,7 @@ impl InferenceBackend for QwenServingBackend {
             return Ok(stats);
         }
 
-        let sampling = SamplingParams {
-            temperature: params.temperature,
-            top_p: params.top_p,
-            seed: params.seed,
-            stop: params.stop.clone(),
-        };
+        let sampling = sampling_params(params);
         let mut utf8_tokens = Vec::new();
         let mut read = 0;
         let mut prefix = 0;
@@ -3045,8 +3062,9 @@ impl InferenceBackend for QwenServingBackend {
         let mut content_started = false;
         let mut stopped = false;
         let tokenizer = &self.q.tokenizer;
-        let generated = bare_model::generate_stream(
+        let generated = bare_model::generate_stream_after(
             &mut self.q.engine,
+            &prompt[..prefilled],
             &prompt[prefilled..],
             params.max_tokens,
             &sampling,

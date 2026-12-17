@@ -553,6 +553,7 @@ impl Backend {
         let mut running = true;
         let gen = generate_prefilled_stream(
             &mut self.engine,
+            output.sampling.history(ids),
             first,
             output.max_tokens,
             output.sampling,
@@ -698,12 +699,7 @@ impl InferenceBackend for Backend {
     ) -> Result<GenerateStats, String> {
         let ids = request_ids(params, &self.tokenizer, &self.template)?;
         let (tools, required) = selected_tools(params)?;
-        let sampling = SamplingParams {
-            temperature: params.temperature,
-            top_p: params.top_p,
-            seed: params.seed,
-            stop: params.stop.clone(),
-        };
+        let sampling = crate::sampling_params(params);
         let output = Output {
             chat: params.is_chat,
             tools,

@@ -25,7 +25,7 @@ use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::mem_guard::MemoryGuard;
 
 use super::{InklingEngine, LaneView, MAX_VERIFY_B};
-use crate::sampling::{logits_to_probs, sample_from_probs, Rng, SamplingParams};
+use crate::sampling::{Rng, SamplingParams, TokenHistory};
 
 /// Tokens per page of the global KV pool.
 pub const PAGE_TOKENS: usize = KV_PAGE_TOKENS;
@@ -152,7 +152,7 @@ pub struct LaneSeq {
     pub lora_fp: crate::lora::AdapterFingerprint,
     pages: Vec<i32>,
     /// Temperature / top-p sampling with the lane's own RNG (None: greedy).
-    sampler: Option<(SamplingParams, Rng)>,
+    sampler: Option<(SamplingParams, Rng, TokenHistory)>,
 }
 
 /// Per-step timing of `InklingBatchEngine::step`.
@@ -483,11 +483,16 @@ impl InklingBatchEngine {
         let unpadded = engine.cfg.text_config.unpadded_vocab_size;
         let mut sampler = (!sampling.is_greedy()).then(|| {
             let rng = Rng::from_seed(sampling.seed);
-            (sampling, rng)
+            let history = sampling.history(prompt);
+            (sampling, rng, history)
         });
         let first = match sampler.as_mut() {
             None => greedy_first,
-            Some((sp, rng)) => sample_from_probs(&logits_to_probs(engine.prefill_logits(), unpadded, sp.temperature, sp.top_p), rng),
+            Some((sp, rng, history)) => {
+                let tok = sp.sample(engine.prefill_logits(), unpadded, history, rng);
+                history.push(tok);
+                tok
+            }
         };
         let pos = engine.pos;
         let mut pages = Vec::new();
@@ -578,8 +583,10 @@ impl InklingBatchEngine {
             let lane = self.lanes[slot].as_mut().unwrap();
             let tok = match lane.sampler.as_mut() {
                 None => argmax[row],
-                Some((sp, rng)) => {
-                    sample_from_probs(&logits_to_probs(engine.logits_row_slice(row), unpadded, sp.temperature, sp.top_p), rng)
+                Some((sp, rng, history)) => {
+                    let tok = sp.sample(engine.logits_row_slice(row), unpadded, history, rng);
+                    history.push(tok);
+                    tok
                 }
             };
             lane.pos += 1;
@@ -818,7 +825,7 @@ mod tests {
         {
             let eos = eng.config().eos_token_id;
             let unpadded = eng.config().text_config.unpadded_vocab_size;
-            let sp = |i: usize| crate::sampling::SamplingParams { temperature: 0.8, top_p: 0.95, seed: Some(1000 + i as u64), stop: Vec::new() };
+            let sp = |i: usize| crate::sampling::SamplingParams { temperature: 0.8, top_p: 0.95, seed: Some(1000 + i as u64), ..Default::default() };
             let mut srefs = Vec::new();
             for (i, prompt) in prompts.iter().enumerate().take(4) {
                 let mut rng = crate::sampling::Rng::from_seed(sp(i).seed);

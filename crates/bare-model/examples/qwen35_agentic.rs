@@ -97,6 +97,7 @@ fn turn(
         .map_err(|err| err.to_string())?;
     let out = generate_prefilled_stream(
         e,
+        Default::default(),
         first,
         budget,
         &Default::default(),
