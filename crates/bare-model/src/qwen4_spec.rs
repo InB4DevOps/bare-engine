@@ -262,8 +262,10 @@ fn prefill(
     drafter: &mut DFlash2Engine,
     tokens: &[u32],
 ) -> Result<u32, String> {
+    let end = target.pos() + tokens.len();
+    let window_start = crate::qwen4_engine::dflash2_live_window_start(end, drafter.ctx_ring_len());
     target.prefill_with_taps(tokens, &mut |target, pos, taps, rows| {
-        drafter.commit_context(target, taps, pos, rows)
+        drafter.commit_context_from(target, taps, pos, rows, window_start)
     })
 }
 

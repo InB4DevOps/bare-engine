@@ -1286,87 +1286,59 @@ fn choose_restore_source(cached: usize, l1_len: usize, l2_len: usize) -> Restore
     }
 }
 
-/// Boundary at which the caller must stop pre-prefilling and hand the tail to
-/// `generate_dflash2_*` / `generate_stream_after`.
+/// Start of the final `1..=QWEN4_MAX_PREFILL_B` prefill chunk handed to the generator.
 ///
-/// For DFlash2 `tail` is the `ctx_ring_len` window, so the generation prefill populates
-/// every live ring slot byte-for-byte while all earlier rows skip DFlash2 entirely.
-/// A one-token tail region is left to the generator so no prefill chunk is ever
-/// dispatched through the single-token (decode) kernel path.
-fn final_prefill_chunk_start(prompt_len: usize, reuse: usize, tail: usize) -> usize {
-    let boundary = dflash2_live_window_start(prompt_len, tail).max(reuse);
-    if boundary > reuse && boundary - reuse < 2 {
+/// Stepping `[reuse..final_start)` in fixed `QWEN4_MAX_PREFILL_B` slices produces the
+/// exact same chunk boundaries as `prompt[reuse..].chunks(QWEN4_MAX_PREFILL_B)`, so
+/// cancellation-observable serving prefill is bit-for-bit identical to unchunked EXACT
+/// prefill across every prompt length while never introducing ragged intermediate tails.
+fn final_prefill_chunk_start(prompt_len: usize, reuse: usize) -> usize {
+    let suffix = prompt_len.saturating_sub(reuse);
+    if suffix <= QWEN4_MAX_PREFILL_B {
         reuse
     } else {
-        boundary
+        let rem = suffix % QWEN4_MAX_PREFILL_B;
+        let tail = if rem == 0 { QWEN4_MAX_PREFILL_B } else { rem };
+        prompt_len - tail
     }
 }
 
-/// Evenly divide `[reuse, final_start)` into chunks of at most `max_chunk`. Spreading
-/// the remainder avoids a trailing one-token chunk (which would select the decode
-/// kernel instead of the prefill kernel and change device state).
-fn prefill_chunk_plan(reuse: usize, final_start: usize, max_chunk: usize) -> Vec<(usize, usize)> {
-    let len = final_start.saturating_sub(reuse);
-    if len == 0 {
-        return Vec::new();
-    }
-    let chunks = len.div_ceil(max_chunk.max(1)).max(1);
-    let base = len / chunks;
-    let extra = len % chunks;
-    let mut out = Vec::with_capacity(chunks);
-    let mut pos = reuse;
-    for i in 0..chunks {
-        let n = base + usize::from(i < extra);
-        out.push((pos, pos + n));
-        pos += n;
-    }
-    out
-}
-
-/// Prefill in cancellation-observable chunks. Returns `true` as soon as an event sink
-/// reports a disconnect; the already-committed prefix stays in the engine for the
-/// checkpoint that `after_turn` performs on the cancellation path.
+/// Prefill `[reuse..final_start)` in exact `QWEN4_MAX_PREFILL_B` cancellation-observable
+/// chunks. Returns `(cancelled, prefill_ms)`; on disconnect the already-committed prefix
+/// stays in the engine for `after_turn`'s checkpoint.
 fn stream_prefill_chunks(
     prompt: &[u32],
     reuse: usize,
     final_start: usize,
     mut prefill: impl FnMut(&[u32]) -> Result<(), String>,
     mut progress: impl FnMut(usize) -> bool,
-) -> Result<bool, String> {
-    for (start, end) in prefill_chunk_plan(reuse, final_start, QWEN4_MAX_PREFILL_B) {
-        prefill(&prompt[start..end])?;
-        if !progress(end - start) {
-            return Ok(true);
+) -> Result<(bool, f64), String> {
+    if final_start <= reuse {
+        return Ok((false, 0.0));
+    }
+    let started = Instant::now();
+    for chunk in prompt[reuse..final_start].chunks(QWEN4_MAX_PREFILL_B) {
+        prefill(chunk)?;
+        if !progress(chunk.len()) {
+            return Ok((true, started.elapsed().as_secs_f64() * 1000.0));
         }
     }
-    Ok(false)
+    Ok((false, started.elapsed().as_secs_f64() * 1000.0))
 }
 
-/// Rows of a prefill chunk that are already outside DFlash2's live context window.
-fn dflash2_ctx_skip(base: usize, window_start: usize, rows: usize) -> usize {
-    window_start.saturating_sub(base).min(rows)
-}
-
-/// Prefill one chunk and commit only the rows that survive in DFlash2's sliding ring.
-/// When the whole chunk is before the window no `fc`/`k_proj`/`v_proj` work runs at all.
+/// Prefill one chunk and commit only the `CTX_PREFILL_BATCH`-aligned rows that survive in
+/// DFlash2's sliding ring. Chunks strictly before `window_start` skip DFlash2 completely.
 fn prefill_dflash2_chunk(
     engine: &mut Qwen4Engine,
     drafter: &mut DFlash2Engine,
     chunk: &[u32],
     window_start: usize,
 ) -> Result<(), String> {
-    let base = engine.pos();
-    let skip = dflash2_ctx_skip(base, window_start, chunk.len());
-    if skip == chunk.len() {
+    if engine.pos() + chunk.len() <= window_start {
         engine.prefill(chunk)?;
     } else {
         engine.prefill_with_taps(chunk, &mut |target, pos, taps, rows| {
-            let skip = skip.min(rows);
-            if skip == rows {
-                return Ok(());
-            }
-            let tap_offset = (skip * drafter.cfg.num_taps() * target.hidden_size() * 2) as u64;
-            drafter.commit_context(target, taps + tap_offset, pos + skip, rows - skip)
+            drafter.commit_context_from(target, taps, pos, rows, window_start)
         })?;
     }
     Ok(())
@@ -1598,13 +1570,12 @@ impl Qwen4ServeBackend {
             let Qwen4Runtime { engine, drafter, .. } = &mut *rt;
             let eos_ids = engine.eos_token_ids().to_vec();
             if let Some(draft) = drafter.as_mut() {
-                // Prefill everything outside DFlash2's live context window up front, in
-                // cancellation-observable chunks. The final `ctx_ring_len` rows are left
-                // to generate_dflash2_* so every ring slot is populated byte-for-byte
-                // while no DFlash2 work is spent on rows that would be overwritten.
+                // Prefill all full 8192-token chunks before the final chunk in
+                // cancellation-observable steps, skipping DFlash2 work outside the live
+                // context ring while matching `chunks(QWEN4_MAX_PREFILL_B)` bit-for-bit.
                 let window_start = dflash2_live_window_start(prompt.len(), draft.ctx_ring_len());
-                let final_start = final_prefill_chunk_start(prompt.len(), reuse, draft.ctx_ring_len());
-                let cancelled = stream_prefill_chunks(
+                let final_start = final_prefill_chunk_start(prompt.len(), reuse);
+                let (cancelled, pre_chunk_ms) = stream_prefill_chunks(
                     &prompt,
                     reuse,
                     final_start,
@@ -1635,7 +1606,7 @@ impl Qwen4ServeBackend {
                 };
                 if let (Some(schema), Some(vocab)) = (schema.as_ref(), vocabulary.as_ref()) {
                     let mut sampler = StructuredSampler::for_qwen4(schema, vocab, effort, sampling.seed)?;
-                    let out = generate_dflash2_structured_stream(
+                    let mut out = generate_dflash2_structured_stream(
                         engine, draft, &prompt, spec_opts, &sampling, &mut sampler,
                         &mut |event| {
                             if !on_event(StreamEvent::OutputTokens(1)) {
@@ -1660,12 +1631,13 @@ impl Qwen4ServeBackend {
                             emit_server_event(text, on_event, &mut stats, &t_request)
                         },
                     )?;
+                    out.generation.prefill_ms += pre_chunk_ms;
                     out_ids.extend_from_slice(&out.generation.token_ids);
                     stats.accept_rate_pct = Some(out.accepted as f64 / out.examined.max(1) as f64 * 100.0);
                     stats.mean_k = Some(out.generation.token_ids.len() as f64 / out.steps.max(1) as f64);
                     out.generation
                 } else {
-                    let out = if sampling.is_greedy() {
+                    let mut out = if sampling.is_greedy() {
                         generate_dflash2_stream(
                             engine, draft, &prompt, spec_opts, Some(&mut lookup), &mut collect,
                         )?
@@ -1674,6 +1646,7 @@ impl Qwen4ServeBackend {
                             engine, draft, &prompt, spec_opts, &sampling, &mut lookup, &mut collect,
                         )?
                     };
+                    out.generation.prefill_ms += pre_chunk_ms;
                     if stats.finish_reason != "cancelled"
                         && out.generation.token_ids.last().is_some_and(|t| engine.eos_token_ids().contains(t))
                     {
@@ -1684,8 +1657,8 @@ impl Qwen4ServeBackend {
                     out.generation
                 }
             } else if let (Some(schema), Some(vocab)) = (schema.as_ref(), vocabulary.as_ref()) {
-                let final_start = final_prefill_chunk_start(prompt.len(), reuse, QWEN4_MAX_PREFILL_B);
-                let cancelled = stream_prefill_chunks(
+                let final_start = final_prefill_chunk_start(prompt.len(), reuse);
+                let (cancelled, pre_chunk_ms) = stream_prefill_chunks(
                     &prompt,
                     reuse,
                     final_start,
@@ -1702,7 +1675,7 @@ impl Qwen4ServeBackend {
                 sampler.set_history(sampling.history(&prompt));
                 let t_pre = Instant::now();
                 let _ = engine.prefill(&prompt[final_start..])?;
-                let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+                let prefill_ms = pre_chunk_ms + t_pre.elapsed().as_secs_f64() * 1000.0;
                 let t_dec = Instant::now();
                 let mut tokens = Vec::new();
                 for step in 0..max_new {
@@ -1742,8 +1715,8 @@ impl Qwen4ServeBackend {
                 };
                 GenOutput { token_ids: tokens, prefill_ms, decode_ms, decode_tok_s }
             } else {
-                let final_start = final_prefill_chunk_start(prompt.len(), reuse, QWEN4_MAX_PREFILL_B);
-                let cancelled = stream_prefill_chunks(
+                let final_start = final_prefill_chunk_start(prompt.len(), reuse);
+                let (cancelled, pre_chunk_ms) = stream_prefill_chunks(
                     &prompt,
                     reuse,
                     final_start,
@@ -1756,13 +1729,14 @@ impl Qwen4ServeBackend {
                     self.pending_checkpoint = true;
                     return Ok(stats);
                 }
-                let g = generate_stream_after(engine, &prompt[..final_start], &prompt[final_start..], max_new, &sampling, &mut |ids| {
+                let mut g = generate_stream_after(engine, &prompt[..final_start], &prompt[final_start..], max_new, &sampling, &mut |ids| {
                     out_ids.extend_from_slice(ids);
                     collect_events(
                         ids, &eos_ids, &self.text, &mut parser, &mut hold, &mut reasoning, on_event, &mut stats,
                         &t_request, &mut first,
                     ) && !ids.iter().any(|id| eos_ids.contains(id))
                 })?;
+                g.prefill_ms += pre_chunk_ms;
                 if stats.finish_reason != "cancelled" && g.token_ids.last().is_some_and(|t| eos_ids.contains(t)) {
                     stats.finish_reason = "stop".into();
                 }
@@ -2390,49 +2364,32 @@ mod tests {
     }
 
     #[test]
-    fn dflash2_prefill_tail_leaves_exactly_one_live_ring_window() {
-        let ring = 2048;
-        // Long prompt: every pre-prefilled row is outside the window, the final
-        // `ring` rows go through generate_dflash2_* and fill all 2048 ring slots.
-        let start = final_prefill_chunk_start(100_000, 0, ring);
-        assert_eq!(start, 97_952);
-        assert_eq!(100_000 - start, ring);
-        // A cached prefix can only move the split forward, never past the window.
-        assert_eq!(final_prefill_chunk_start(100_000, 50_000, ring), 97_952);
-        // No wasted helper prefill when the whole suffix fits in the window, or when
-        // the leftover region is a single token (which would select the decode path).
-        assert_eq!(final_prefill_chunk_start(2048, 0, ring), 0);
-        assert_eq!(final_prefill_chunk_start(2049, 0, ring), 0);
-        assert_eq!(final_prefill_chunk_start(2050, 0, ring), 2);
-        assert_eq!(final_prefill_chunk_start(100_000, 99_000, ring), 99_000);
-        // Non-DFlash2 paths leave the final 8192-token chunk to generate_stream_after.
-        assert_eq!(final_prefill_chunk_start(100_000, 0, QWEN4_MAX_PREFILL_B), 91_808);
-    }
-
-    #[test]
-    fn prefill_chunk_plan_covers_the_suffix_without_one_token_chunks() {
-        for (reuse, final_start) in [(0, 0), (0, 2), (0, 8192), (0, 8193), (5, 100_000), (97_000, 97_952)] {
-            let plan = prefill_chunk_plan(reuse, final_start, QWEN4_MAX_PREFILL_B);
-            let mut pos = reuse;
-            for (start, end) in plan {
-                assert_eq!(start, pos);
-                assert!(end > start && end - start <= QWEN4_MAX_PREFILL_B);
-                if final_start - reuse >= 2 {
-                    assert!(end - start >= 2, "chunk {start}..{end} would select the decode kernel");
-                }
-                pos = end;
+    fn final_prefill_chunk_start_matches_exact_8k_chunk_boundaries() {
+        for reuse in [0, 1, 5, 2048, 8192, 50_000] {
+            for suffix in [0, 1, 2, 2048, 8191, 8192, 8193, 16_384, 16_385, 50_000] {
+                let len = reuse + suffix;
+                let final_start = final_prefill_chunk_start(len, reuse);
+                let streamed: Vec<usize> = (reuse..final_start)
+                    .step_by(QWEN4_MAX_PREFILL_B)
+                    .map(|s| (s + QWEN4_MAX_PREFILL_B).min(final_start) - s)
+                    .chain((final_start < len).then_some(len - final_start))
+                    .collect();
+                let reference: Vec<usize> = (0..suffix)
+                    .step_by(QWEN4_MAX_PREFILL_B)
+                    .map(|s| (s + QWEN4_MAX_PREFILL_B).min(suffix) - s)
+                    .collect();
+                assert_eq!(streamed, reference, "reuse={reuse} suffix={suffix}");
             }
-            assert_eq!(pos, final_start);
         }
     }
 
     #[test]
     fn stream_prefill_chunks_stops_at_the_first_disconnect() {
         let prompt: Vec<u32> = (0..30_000).collect();
-        let final_start = final_prefill_chunk_start(prompt.len(), 0, QWEN4_MAX_PREFILL_B);
+        let final_start = final_prefill_chunk_start(prompt.len(), 0);
         let mut prefilled = Vec::new();
         let mut events = Vec::new();
-        let cancelled = stream_prefill_chunks(
+        let (cancelled, elapsed_ms) = stream_prefill_chunks(
             &prompt,
             0,
             final_start,
@@ -2447,20 +2404,10 @@ mod tests {
         )
         .unwrap();
         assert!(cancelled);
+        assert!(elapsed_ms >= 0.0);
+        assert_eq!(prefilled, vec![QWEN4_MAX_PREFILL_B, QWEN4_MAX_PREFILL_B]);
         assert_eq!(prefilled, events);
-        assert_eq!(prefilled.len(), 2);
         assert!(prefilled.iter().sum::<usize>() < final_start);
-    }
-
-    #[test]
-    fn dflash2_context_skip_only_commits_live_ring_rows() {
-        // Whole chunk before the window: no DFlash2 work at all.
-        assert_eq!(dflash2_ctx_skip(0, 2048, 8192), 2048);
-        assert_eq!(dflash2_ctx_skip(100, 2048, 100), 100);
-        // A chunk straddling the boundary commits only its live tail.
-        assert_eq!(dflash2_ctx_skip(2000, 2048, 100), 48);
-        assert_eq!(dflash2_ctx_skip(2048, 2048, 100), 0);
-        assert_eq!(dflash2_ctx_skip(3000, 2048, 100), 0);
     }
 
     #[test]

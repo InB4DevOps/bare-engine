@@ -1300,6 +1300,28 @@ impl DFlash2Engine {
         engine.stream().synchronize().map_err(|e| e.to_string())
     }
 
+    /// Like [`Self::commit_context`], skipping complete `CTX_PREFILL_BATCH` tiles (or the
+    /// entire chunk) strictly before `window_start` that would be overwritten in the
+    /// sliding ring before decode starts. Keeping `skip` aligned to `CTX_PREFILL_BATCH`
+    /// ensures every surviving ring slot is computed by the exact same batch width,
+    /// pointer, and position as an unwindowed prefill.
+    pub fn commit_context_from(
+        &mut self,
+        engine: &dyn SpecTargetEngine,
+        taps_bf16: u64,
+        start_pos: usize,
+        count: usize,
+        window_start: usize,
+    ) -> Result<(), String> {
+        let raw_skip = window_start.saturating_sub(start_pos).min(count);
+        if raw_skip == count {
+            return Ok(());
+        }
+        let skip = (raw_skip / CTX_PREFILL_BATCH) * CTX_PREFILL_BATCH;
+        let tap_offset = (skip * self.cfg.num_taps() * self.cfg.hidden_size * 2) as u64;
+        self.commit_context(engine, taps_bf16 + tap_offset, start_pos + skip, count - skip)
+    }
+
     pub(crate) fn enqueue_context(
         &self,
         engine: &dyn SpecTargetEngine,
