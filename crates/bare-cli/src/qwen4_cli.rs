@@ -1784,9 +1784,23 @@ fn next_serve_request() -> u64 {
     SERVE_REQUEST_SEQ.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// Tool-call ID prefix for one serve request: `qwen4-serve-r{n}`.
+/// Per-process boot nonce folded into served tool-call IDs so clients that persist
+/// conversation transcripts across `bare serve` restarts (such as Hermes) never see
+/// duplicate IDs when `SERVE_REQUEST_SEQ` restarts from 1.
+fn serve_boot_nonce() -> u64 {
+    static NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *NONCE.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        nanos ^ ((std::process::id() as u64).rotate_left(32))
+    })
+}
+
+/// Tool-call ID prefix for one serve request: `qwen4-serve-{nonce}-r{n}`.
 fn serve_tool_call_prefix() -> String {
-    format!("qwen4-serve-r{}", next_serve_request())
+    format!("qwen4-serve-{:x}-r{}", serve_boot_nonce(), next_serve_request())
 }
 
 impl InferenceBackend for Qwen4ServeBackend {
@@ -2235,7 +2249,7 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
                     }
                 };
                 owned.push(Box::new(OwnedRequest {
-                    id: format!("qwen4-r{request_seq}-{choice_idx}"),
+                    id: format!("qwen4-{:x}-r{request_seq}-{choice_idx}", serve_boot_nonce()),
                     messages_json: qwen4_messages_json(&params, job.wire.as_ref()),
                     tools_json: job
                         .wire
@@ -2424,9 +2438,10 @@ mod tests {
                 }
             })
             .collect();
+        let expected_prefix = format!("qwen4-serve-{:x}-r", serve_boot_nonce());
         for id in &ids {
             let n = id
-                .strip_prefix("qwen4-serve-r")
+                .strip_prefix(&expected_prefix)
                 .and_then(|rest| rest.strip_suffix("-0"))
                 .and_then(|n| n.parse::<u64>().ok());
             assert!(n.is_some_and(|n| n > 0), "{id}");
