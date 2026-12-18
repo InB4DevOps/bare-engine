@@ -1,10 +1,10 @@
-# Recipe: `RadixArk/Qwen4-35B-A3B-NVFP4` on NVIDIA DGX Spark (BARE v0.9.1)
+# Recipe: Qwen4-35B-A3B NVFP4 on NVIDIA DGX Spark
 
 Qwen4-35B-A3B is a 35 B-parameter text MoE with ~3 B active parameters per token:
 40 layers (30 Gated DeltaNet `linear_attention` + 10 QSA `full_attention` at layers
 3, 7, …, 39), 4-stream hyper-connections, a 256-expert NVFP4 MoE (top-8), and a
-parallel lookup embedding (PLE) at 1-indexed layer 2. A bundled DFlash2 drafter
-(5 target taps, 8-token blocks) is available in `<model_dir>/Dflash2`. The
+parallel lookup embedding (PLE) at 1-indexed layer 2. The RadixArk checkpoint
+bundles a DFlash2 drafter (5 target taps, 8-token blocks) in `<model_dir>/Dflash2`. The
 multimodal tower (`model.visual.*`) and MTP tensors are present in the checkpoint
 but are **not loaded**: BARE runs text-only and rejects `--image` requests.
 
@@ -17,7 +17,85 @@ but are **not loaded**: BARE runs text-only and rejects `--image` requests.
 | Verified on | BARE `sm_121a` CUDA backend (`--fp8-dense --spec`), CUDA 13.0, 1× NVIDIA DGX Spark (128 GB GB10) |
 | Context | default 262,144 tokens; opt-in 524,288 / 1,048,576 (`--max-seq-len`) |
 
-## Measured DGX Spark (1× GB10) performance
+## AEON4 mixed-precision checkpoint
+
+`AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4` uses the same text architecture.
+BARE detects its layout from ModelOpt metadata. Use the **128 GB profile**:
+the text weights occupy 59.0 GiB, including 38.1 GiB of BF16 PLE tables.
+The 64 GB profile allows only 56 GiB after the OS reserve, even before
+allocating context. Use a local directory or let BARE cache the repository:
+
+```bash
+model=AEON-7/AEON4-35B-A3B-LIBERATED-NVFP4
+bare inspect "$model"
+bare chat "$model"
+bare bench "$model" --warmup 1 --iters 5
+bare run "$model" --prompt "Explain how a GPU works." --max-tokens 128
+bare serve "$model"
+```
+
+By default, the loader preserves NVFP4 group-16 experts, 320 E4M3 projections
+with per-output-channel scales, 128 unscaled BF16 PLE shards, and BF16 input
+embeddings and LM head. `--fp8-dense` additionally converts the LM head and
+PLE key/value projections. It does not requantize the native FP8 weights.
+The benchmark JSON reports `execution.dense`, `execution.ple`,
+`execution.lm_head` and `execution.native_fp8_projections`; `fp8_dense`
+records the optional flag.
+
+The native tokenizer uses `tiktoken.model` and `tokenizer_config.json`;
+`generation_config.json` supplies both stop IDs. AEON4 has no bundled
+`Dflash2/`. For speculative decoding, pass `--drafter /path/to/drafter`
+with a local Qwen4 DFlash2 checkpoint. `--spec` alone looks for a bundled
+drafter.
+
+### AEON4 decode on one GB10
+
+Measured on a 128 GB DGX Spark (CUDA 13.0.88, driver 580.178.04) with the
+AEON4 changes on BARE `5220a07` (v0.9.2), target revision
+`2bc98267306f` and `RadixArk/Qwen4-35B-A3B-Dflash2` revision `cb9d9b218715`.
+The code and prose prompts come from
+[`benchmarks/reference/qwen4-35b-a3b.json`](../benchmarks/reference/qwen4-35b-a3b.json).
+Each run generated 256 greedy tokens. Plain and speculative decoding
+produced the same token hash at each precision. `--fp8-dense` can change
+the output relative to the checkpoint's original precision.
+
+| Prompt | `--fp8-dense` | Plain tok/s | DFlash2 tok/s | Acceptance | Output hash |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Rust LRU cache (`code`) | off | 48.8 | 122.8 | 82.3% | `14655042696648227281` |
+| Rust LRU cache (`code`) | on | 54.8 | 128.2 | 79.6% | `7275665284425158782` |
+| Unified memory (`prose`) | on | 54.4 | 74.5 | 54.0% | `9855622947969456235` |
+
+To reproduce from the repository root with `model` set as above:
+
+```bash
+draft=/path/to/Qwen4-35B-A3B-Dflash2
+manifest=benchmarks/reference/qwen4-35b-a3b.json
+for task in code prose; do
+  prompt=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["prompts"][sys.argv[1]]["text"])' "$task" < "$manifest")
+  args=(--mode exact --max-seq-len 8192 --chat --reasoning-effort off
+        --prompt "$prompt" --tokens 256 --warmup 1 --iters 3 --json --no-color)
+  if [[ $task == code ]]; then
+    flock /tmp/bare-gpu.lock bare bench "$model" "${args[@]}"
+    flock /tmp/bare-gpu.lock bare bench "$model" "${args[@]}" --drafter "$draft"
+  fi
+  flock /tmp/bare-gpu.lock bare bench "$model" "${args[@]}" --fp8-dense
+  flock /tmp/bare-gpu.lock bare bench "$model" "${args[@]}" --fp8-dense --drafter "$draft"
+done
+```
+
+**Precision:** BARE uses BF16 activations for the native FP8 projections.
+ModelOpt's `FP8_PER_CHANNEL_PER_TOKEN` also quantizes the input per token,
+so its logits can differ. The synthetic tests compare CUDA prefill and
+decode logits with BARE's reference backend:
+
+```bash
+export BARE_AEON4_SYNTH=/tmp/aeon4-synth
+python3 -P scripts/gen_qwen4_synth.py --aeon4 --out "$BARE_AEON4_SYNTH"
+flock /tmp/bare-gpu.lock cargo test -p bare-model -p bare-cli aeon4_ -- --ignored --test-threads=1
+flock /tmp/bare-gpu.lock cargo test -p bare-cuda --test qwen4_kbench bf16_ple_gathers_exact_bits_across_shards
+```
+
+## Measured RadixArk DGX Spark (1× GB10) performance
 
 Measured end-to-end on the real 35B `RadixArk/Qwen4-35B-A3B-NVFP4` checkpoint (stock `top-8` routing, 248,320 vocabulary, `--fp8-dense --spec` with bundled `Dflash2/`, 64K FP8 draft shortlist, `Qwen4TapMode::AttnHcMixNext`, `temperature=0.0`, `809–812 MiB` host RSS). Every speculative run passed 0-ULP greedy token-hash equality against plain non-speculative target decoding (`spec_equals_plain_greedy: PASS` and `bssd_warm_equals_cold: PASS`).
 
@@ -61,7 +139,7 @@ mmap-residents the 47 GB checkpoint. The token embedding stays BF16 even with
 `bare run`, `bench`, `chat` and `serve` pin the calling thread to P-cores; set
 `BARE_NO_PIN=1` to opt out.
 
-## 2. Inspect the checkpoint (header-only, ~0.5 s)
+## 2. Inspect the checkpoint (headers and PLE bounds)
 
 ```bash
 flock /tmp/bare-gpu.lock target/release/bare inspect ~/Qwen4-35B-A3B \
@@ -77,12 +155,13 @@ taps `[19,23,27,31,35]`, `block_size=8`, `mask_token_id=248077`.
 
 ## 3. Memory table
 
-State layout: 64,613,392 B fixed per lane (60 MiB FP32 DeltaNet SSM + conv/PLE
-histories + QSA tail) and 21,120 B per token per lane (20,480 KV + 640 indexer).
+State layout: 65,581,072 B fixed per lane (60 MiB FP32 DeltaNet SSM + conv/PLE
+histories, index padding and logits) and 21,120 B per token per lane (20,480 KV + 640 indexer).
 The OS reserve defaults to 8 GiB at ≤72 GiB and 12 GiB above that. The table
-shows state totals and the initial context estimate, which allows 2.5 GiB for
-scratch and uses a single drafter estimate. Actual startup limits can be lower,
-especially with multiple lanes.
+shows historical RadixArk estimates with a single drafter allowance. Current
+planning uses the checkpoint's weight layout, layer counts, and drafter,
+including per-lane shortlist and tap buffers. Actual startup limits can be
+lower, especially with multiple lanes.
 
 | Machine | Dense mode | Lanes | 262K state | 524K state | 1M state | Max context |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
