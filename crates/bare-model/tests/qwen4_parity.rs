@@ -1693,7 +1693,7 @@ fn engine_digest(dir: &Path, mode: ExpertMode, fp8: bool) -> String {
 
 #[derive(serde::Serialize, Deserialize, Default)]
 struct PinnedDigests {
-    /// `checkpoint_fingerprint` of the synthetic checkpoint the digests were taken on.
+    /// Portable manifest fingerprint of the synthetic checkpoint used for the digests.
     checkpoint: String,
     /// Commit (or release) the digests were recorded on.
     recorded_on: String,
@@ -1712,7 +1712,7 @@ fn qwen4_pinned_engine_digests() {
     }
     let dir = synthetic();
     let path = fixtures().join("digests.json");
-    let checkpoint: String = checkpoint_fingerprint(&dir)
+    let checkpoint: String = bare_model::qwen4_cache::checkpoint_manifest_fingerprint(&dir)
         .unwrap()
         .iter()
         .map(|b| format!("{b:02x}"))

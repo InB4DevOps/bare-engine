@@ -1420,16 +1420,14 @@ impl Qwen4ServeBackend {
             return false;
         }
         let est_snap_bytes = 66 * 1024 * 1024 + rt.engine.pos() * 21_120;
-        let l1_cap_bytes = self.cache.lock().unwrap().capacity_bytes();
-        if est_snap_bytes <= l1_cap_bytes {
-            if let Ok(meta) = cache_metadata(&rt) {
-                if let Ok(snap) = rt.engine.capture_snapshot(rt.drafter.as_ref(), meta) {
-                    let mut cache = self.cache.lock().unwrap();
-                    let _ = cache.put(snap);
-                }
+        let cache = self.cache.get_mut().unwrap();
+        if est_snap_bytes <= cache.capacity_bytes() {
+            // Snapshot the loaded weights' identity even if the files have since changed.
+            let meta = cache.metadata().clone();
+            if let Ok(snap) = rt.engine.capture_snapshot(rt.drafter.as_ref(), meta) {
+                let _ = cache.put(snap);
             }
         }
-        let mut cache = self.cache.lock().unwrap();
         if cache.ssd_tier().is_some() {
             if let Ok(view) = rt.engine.state_view(rt.drafter.as_ref()) {
                 let committed = rt.engine.tokens();
@@ -2367,6 +2365,32 @@ pub fn load_http_serve_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "set BARE_QWEN4_NATIVE_DIR and BARE_QWEN4_EXTERNAL_DRAFT; requires CUDA"]
+    fn native_external_draft_capture_uses_loaded_checkpoint_identity() {
+        let dir = PathBuf::from(std::env::var_os("BARE_QWEN4_NATIVE_DIR").unwrap());
+        assert!(dir.join("tiktoken.model").is_file());
+        assert!(!dir.join("tokenizer.json").exists());
+        assert!(!dir.join("tokenizer-compat/tokenizer.json").exists());
+        assert!(!dir.join("Dflash2").exists());
+        let opts = Qwen4CliOptions {
+            drafter: Some(std::env::var_os("BARE_QWEN4_EXTERNAL_DRAFT").unwrap().into()),
+            max_seq_len: Some(512),
+            ..Default::default()
+        };
+        let mut backend = Qwen4ServeBackend::load(&dir, "native".into(), &opts).unwrap();
+        let ids = backend.text.encode("hello world<|im_end|>").unwrap();
+        assert_eq!(ids, [14556, 1814, 248046]);
+        let rt = backend.rt.get_mut().unwrap();
+        assert!(rt.cfg.native_fp8_projections > 0);
+        prefill_dflash2_chunk(&mut rt.engine, rt.drafter.as_mut().unwrap(), &ids, 0).unwrap();
+        // Simulate the checkpoint directory being moved after loading.
+        rt.model_dir = dir.join("no-longer-present");
+        backend.pending_checkpoint = true;
+        backend.checkpoint_committed_state();
+        assert_eq!(backend.cache.get_mut().unwrap().stored_slots(), 1);
+    }
 
     #[test]
     fn l1_wins_every_tie_with_the_slow_l2_tier() {

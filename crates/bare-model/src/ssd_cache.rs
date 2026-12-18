@@ -235,6 +235,10 @@ impl SsdPrefixTier {
         &self.cfg
     }
 
+    pub(crate) fn fingerprint(&self) -> SsdFingerprint {
+        self.fp
+    }
+
     pub fn stats(&self) -> SsdStats {
         self.stats
     }
