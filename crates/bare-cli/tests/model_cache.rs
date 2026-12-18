@@ -82,6 +82,119 @@ fn resolved(stderr: &str) -> &Path {
     Path::new(error.split_once("/tokenizer.json:").unwrap().0)
 }
 
+fn qwen4_target(dir: &Path) {
+    target(dir, b"weights");
+    let config = serde_json::json!({
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "model_type": "qwen4_moe_text", "hidden_size": 2048, "vocab_size": 248320,
+            "num_hidden_layers": 1, "layer_types": ["full_attention"],
+            "hc_count": 4, "hc_lowrank": 256, "num_experts": 2, "num_experts_per_tok": 1,
+            "moe_intermediate_size": 512, "num_attention_heads": 16,
+            "num_key_value_heads": 2, "head_dim": 256, "eos_token_id": 248044
+        },
+        "quantization_config": {
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "model.language_model.layers.0.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
+            }
+        }
+    });
+    fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    fs::write(dir.join("generation_config.json"), r#"{"eos_token_id":[248046,248044]}"#).unwrap();
+}
+
+#[test]
+fn qwen4_offline_snapshot_accepts_embedded_quantization() {
+    let cache = Cache::new("qwen4-embedded");
+    let dir = cache.snap(A);
+    qwen4_target(&dir);
+    let output = cache.run(false, true);
+    assert!(output.contains(&dir.display().to_string()), "{output}");
+    assert!(!output.contains("HF_HUB_OFFLINE"), "{output}");
+    assert_eq!(bare_model::Qwen4Config::from_dir(dir).unwrap().nvfp4_expert_layers, 1);
+}
+
+#[test]
+fn qwen4_repairs_generation_config_with_compat_tokenizer() {
+    let cache = Cache::new("qwen4-compat");
+    let dir = cache.bare().join("snapshots").join(A);
+    qwen4_target(&dir);
+    fs::write(cache.bare().join(".bare-revision"), A).unwrap();
+    fs::create_dir(dir.join("tokenizer-compat")).unwrap();
+    fs::rename(dir.join("tokenizer.json"), dir.join("tokenizer-compat/tokenizer.json")).unwrap();
+    fs::create_dir_all(cache.snap(A)).unwrap();
+    fs::rename(dir.join("generation_config.json"), cache.snap(A).join("generation_config.json")).unwrap();
+    let output = cache.run(false, true);
+    let cfg = bare_model::Qwen4Config::from_dir(&dir).unwrap();
+    assert_eq!(cfg.eos_token_ids, [248046, 248044], "{output}");
+    assert!(!output.contains("HF_HUB_OFFLINE"), "{output}");
+}
+
+#[test]
+fn qwen4_repairs_incomplete_embedded_quantization_from_sidecar() {
+    let cache = Cache::new("qwen4-sidecar");
+    let dir = cache.bare().join("snapshots").join(A);
+    qwen4_target(&dir);
+    fs::write(cache.bare().join(".bare-revision"), A).unwrap();
+    fs::create_dir_all(cache.snap(A)).unwrap();
+    let path = dir.join("config.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let sidecar = serde_json::json!({"quantization": config["quantization_config"]});
+    fs::write(cache.snap(A).join("hf_quant_config.json"), sidecar.to_string()).unwrap();
+    config["quantization_config"]["quantized_layers"] = serde_json::json!({});
+    fs::write(path, config.to_string()).unwrap();
+    let output = cache.run(false, true);
+    let cfg = bare_model::Qwen4Config::from_dir(&dir).unwrap_or_else(|e| panic!("{e}: {output}"));
+    assert_eq!(cfg.nvfp4_expert_layers, 1);
+    assert!(!output.contains("HF_HUB_OFFLINE"), "{output}");
+}
+
+#[test]
+fn qwen4_snapshot_includes_native_tokenizer_and_generation_stops() {
+    let cache = Cache::new("qwen4");
+    let source = cache.0.join(A);
+    target(&source, b"weights");
+    fs::write(
+        source.join("config.json"),
+        r#"{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text"}}"#,
+    )
+    .unwrap();
+    for (name, data) in [
+        ("tiktoken.model", "IQ== 0\n"),
+        ("tokenizer_config.json", "{}"),
+        (
+            "generation_config.json",
+            r#"{"eos_token_id":[248046,248044]}"#,
+        ),
+        ("hf_quant_config.json", "{}"),
+    ] {
+        fs::write(source.join(name), data).unwrap();
+    }
+    cache.install_curl(
+        r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    case "$1" in -o) shift; dst=$1 ;; https://*) url=$1 ;; esac
+    shift
+done
+case "$url" in
+    */api/models/test/target*) printf '{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}' ;;
+    */resolve/*) /bin/cp "$HOME/${url#*/resolve/}" "$dst" ;;
+    *) exit 2 ;;
+esac
+"#,
+    );
+    let output = cache.run(false, false);
+    let dir = cache.bare().join("snapshots").join(A);
+    for file in [
+        "tiktoken.model",
+        "tokenizer_config.json",
+        "generation_config.json",
+    ] {
+        assert!(dir.join(file).is_file(), "{file} missing: {output}");
+    }
+}
+
 #[test]
 fn legacy_target_requires_matching_snapshot_for_offline_upgrade() {
     let cache = Cache::new("legacy");

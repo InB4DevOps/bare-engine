@@ -244,13 +244,55 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
-/// 128-bit identity of a checkpoint (config + shard index). Only file metadata and small
-/// JSON files are read; no tensor payload is touched.
+/// Host-local cache identity. Replacing or modifying a shard must invalidate
+/// persisted states, even when its tensor names and shapes did not change.
 pub fn checkpoint_fingerprint(dir: impl AsRef<Path>) -> Result<[u8; 16], String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    let dir = dir.as_ref();
+    let manifest = checkpoint_manifest_fingerprint(dir)?;
+    let index = dir.join("model.safetensors.index.json");
+    if !index.is_file() {
+        return Ok(manifest);
+    }
+    let bytes = std::fs::read(&index).map_err(|e| format!("{}: {e}", index.display()))?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let map = json["weight_map"].as_object().ok_or("missing weight_map")?;
+    let names = map
+        .values()
+        .map(|name| name.as_str().ok_or("invalid shard name"))
+        .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+    let mut hash = Sha256::new();
+    hash.update(manifest);
+    for name in names {
+        let meta = dir
+            .join(name)
+            .metadata()
+            .map_err(|e| format!("{name}: {e}"))?;
+        for value in [
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime() as u64,
+            meta.mtime_nsec() as u64,
+        ] {
+            hash.update(value.to_le_bytes());
+        }
+    }
+    Ok(hash.finalize()[..16].try_into().unwrap())
+}
+
+/// Portable identity for pinned numerical fixtures, independent of host file metadata.
+pub fn checkpoint_manifest_fingerprint(dir: impl AsRef<Path>) -> Result<[u8; 16], String> {
     let dir = dir.as_ref();
     let mut a = 0xcbf2_9ce4_8422_2325u64;
     let mut b = 0x9e37_79b9_7f4a_7c15u64;
-    for name in ["config.json", "generation_config.json", "model.safetensors.index.json"] {
+    for name in [
+        "config.json",
+        "generation_config.json",
+        "hf_quant_config.json",
+        "model.safetensors.index.json",
+    ] {
         if let Ok(bytes) = std::fs::read(dir.join(name)) {
             for chunk in bytes.as_chunks::<8>().0 {
                 let word = u64::from_le_bytes(*chunk);
@@ -640,7 +682,7 @@ impl Qwen4PrefixCache {
         l2: Option<SsdPrefixTier>,
     ) -> Result<Self, String> {
         if let Some(tier) = &l2 {
-            if tier.ssd_fingerprint_checked(&metadata.fingerprint())? != metadata.fingerprint() {
+            if tier.fingerprint() != metadata.fingerprint() {
                 return Err(String::from("SSD tier belongs to a different Qwen4 checkpoint/mode"));
             }
         }
@@ -977,28 +1019,6 @@ fn read_available() -> Option<u64> {
     Some(host.mem_available_bytes.min(host.mem_total_bytes))
 }
 
-// Small extension trait so `new` can verify the on-disk tier identity without exposing
-// private fields. The fingerprint comparison is independent of how the tier was opened.
-trait CheckedFingerprint {
-    fn ssd_fingerprint_checked(&self, expected: &SsdFingerprint) -> Result<SsdFingerprint, String>;
-}
-
-impl CheckedFingerprint for SsdPrefixTier {
-    fn ssd_fingerprint_checked(&self, expected: &SsdFingerprint) -> Result<SsdFingerprint, String> {
-        // All entries in a tier were filtered by `SsdPrefixTier::open` against its own
-        // fingerprint. `fingerprint_usage` reports it without reading any payload.
-        let dir = self.config().dir.clone();
-        let usage = crate::prefix_cache::ssd_cache::fingerprint_usage(&dir)?;
-        if usage.is_empty() {
-            return Ok(*expected);
-        }
-        if !usage.iter().any(|u| u.fingerprint == *expected) {
-            return Err(String::from("SSD tier contains a different fingerprint"));
-        }
-        Ok(*expected)
-    }
-}
-
 struct Qwen4SsdSource<'a> {
     view: &'a mut Qwen4DeviceStateView,
     tokens: Vec<u32>,
@@ -1113,6 +1133,33 @@ mod tests {
             tap_layer_ids: vec![1, 2, 3, 4, 5],
             tap_mode: 1,
         }
+    }
+
+    #[test]
+    fn ssd_upgrade_ignores_old_entries_but_rejects_misconfigured_tiers() {
+        let dir = std::env::temp_dir().join(format!("qwen4-ssd-upgrade-{}", std::process::id()));
+        let cfg = SsdCacheConfig::new(&dir, 1 << 20);
+        let old = metadata(false);
+        let mut current = old.clone();
+        current.checkpoint_fingerprint[0] ^= 1;
+        let mut tier = SsdPrefixTier::open(cfg.clone(), old.fingerprint()).unwrap();
+        assert!(tier
+            .enqueue_spill(&[42], 4, BASE_ADAPTER_FP, |dst| {
+                dst.fill(7);
+                Ok(())
+            })
+            .unwrap());
+        tier.finish_spill().unwrap();
+        drop(tier);
+
+        let tier = SsdPrefixTier::open(cfg.clone(), current.fingerprint()).unwrap();
+        let cache = Qwen4PrefixCache::new(0, current, Some(tier)).unwrap();
+        assert!(cache.ssd_tier().unwrap().is_empty());
+        let tier = SsdPrefixTier::open(cfg.clone(), old.fingerprint()).unwrap();
+        assert_eq!(tier.len(), 1);
+        let wrong = SsdPrefixTier::open(cfg, metadata(true).fingerprint()).unwrap();
+        assert!(Qwen4PrefixCache::new(0, old, Some(wrong)).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn view() -> (Qwen4DeviceStateView, HashMap<usize, DeviceBuffer>) {
@@ -1392,6 +1439,25 @@ mod tests {
         assert!(cache.restore(0, &mut view).is_err());
         assert!(cache.restore_from_l2(&mut view, &prompt, use_).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_identity_changes_when_shard_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("bare-shard-identity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"lm_head.weight":"part.safetensors"}}"#,
+        )
+        .unwrap();
+        let shard = dir.join("part.safetensors");
+        std::fs::write(&shard, b"old").unwrap();
+        let old = checkpoint_fingerprint(&dir).unwrap();
+        assert_eq!(old, checkpoint_fingerprint(&dir).unwrap());
+        std::fs::write(dir.join("new"), b"new").unwrap();
+        std::fs::rename(dir.join("new"), shard).unwrap();
+        assert_ne!(old, checkpoint_fingerprint(&dir).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -374,6 +374,14 @@ pub mod qwen4 {
     }
 }
 
+/// Per-lane state geometry for the selected checkpoint.
+#[derive(Clone, Copy, Debug)]
+pub struct Qwen4StateLayout {
+    pub fixed: u64,
+    pub per_token: u64,
+    pub context_limit: usize,
+}
+
 /// Result of sizing a Qwen4 run for a given memory ceiling.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen4MemoryBudget {
@@ -390,9 +398,9 @@ pub struct Qwen4MemoryBudget {
 }
 
 impl Qwen4MemoryBudget {
-    /// Bytes of growing state consumed at exactly `tokens` tokens.
+    /// Fixed and growing state across all lanes at `tokens` tokens per lane.
     pub fn state_bytes_at(&self, tokens: usize) -> u64 {
-        self.fixed_state_bytes + tokens as u64 * self.state_bytes_per_token
+        self.fixed_state_bytes + tokens as u64 * self.state_bytes_per_token * self.lanes as u64
     }
 }
 
@@ -439,18 +447,45 @@ impl MemoryGuard {
         drafter_bytes: u64,
         lanes: usize,
     ) -> Qwen4MemoryBudget {
+        Qwen4StateLayout {
+            fixed: qwen4::FIXED_STATE_PER_LANE_BYTES,
+            per_token: qwen4::STATE_BYTES_PER_TOKEN,
+            context_limit: qwen4::MAX_CONTEXT_TOKENS,
+        }
+        .budget(
+            total_bytes,
+            os_reserve_bytes,
+            weights_bytes,
+            drafter_bytes,
+            lanes,
+        )
+    }
+}
+
+impl Qwen4StateLayout {
+    pub fn budget(
+        self,
+        total_bytes: u64,
+        os_reserve_bytes: u64,
+        weights_bytes: u64,
+        drafter_bytes: u64,
+        lanes: usize,
+    ) -> Qwen4MemoryBudget {
         let lanes = lanes.max(1);
         let safety_bytes = qwen4::SAFETY_BYTES;
-        let fixed_state_bytes = qwen4::fixed_state_bytes(lanes);
+        let fixed_state_bytes = self.fixed.saturating_mul(lanes as u64);
         let available_state_bytes = total_bytes
             .saturating_sub(os_reserve_bytes)
             .saturating_sub(weights_bytes)
             .saturating_sub(drafter_bytes)
             .saturating_sub(safety_bytes)
             .saturating_sub(fixed_state_bytes);
-        let per_token = qwen4::STATE_BYTES_PER_TOKEN * lanes as u64;
-        let max_context_tokens =
-            ((available_state_bytes / per_token).min(qwen4::MAX_CONTEXT_TOKENS as u64)) as usize;
+        let per_token = self.per_token.saturating_mul(lanes as u64);
+        let max_context_tokens = available_state_bytes
+            .checked_div(per_token)
+            .unwrap_or(0)
+            .min(self.context_limit.min(qwen4::MAX_CONTEXT_TOKENS) as u64)
+            as usize;
         Qwen4MemoryBudget {
             total_bytes,
             os_reserve_bytes,
@@ -459,7 +494,7 @@ impl MemoryGuard {
             lanes,
             safety_bytes,
             fixed_state_bytes,
-            state_bytes_per_token: qwen4::STATE_BYTES_PER_TOKEN,
+            state_bytes_per_token: self.per_token,
             available_state_bytes,
             max_context_tokens,
         }

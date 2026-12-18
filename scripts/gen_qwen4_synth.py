@@ -27,6 +27,7 @@ Reduced (documented in docs/qwen4-spec.md, "Synthetic checkpoint"):
 
 Usage:
   python3 -P scripts/gen_qwen4_synth.py --out /tmp/qwen4-synth [--seed 20261208]
+  python3 -P scripts/gen_qwen4_synth.py --aeon4 [--out /tmp/aeon4-synth]
 """
 
 from __future__ import annotations
@@ -322,18 +323,41 @@ def shard_of(name: str) -> int:
     return 3
 
 
+def aeon4_layout(tensors: dict[str, torch.Tensor], quantized: dict):
+    """ModelOpt per-output-channel E4M3 projections and unscaled BF16 PLE."""
+    for name, w in list(tensors.items()):
+        if ".ngram_embedding.shard_" in name:
+            tensors[name] = (w.float() / 60).to(torch.bfloat16)
+        elif ".ngram_embedding.weight_scale" in name:
+            del tensors[name]
+        elif name.endswith(".weight") and w.ndim == 2 and any(
+            part in name for part in (".linear_attn.", ".self_attn.", ".mlp.shared_expert.")
+        ):
+            scale = w.float().abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / 448
+            tensors[name] = (w.float() / scale).to(torch.float8_e4m3fn)
+            tensors[name + "_scale"] = scale
+            quantized[name.removesuffix(".weight")] = {"quant_algo": "FP8_PER_CHANNEL_PER_TOKEN"}
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", type=Path, default=Path("/tmp/qwen4-synth"))
+    ap.add_argument("--out", type=Path, help="defaults to /tmp/qwen4-synth or /tmp/aeon4-synth")
     ap.add_argument("--seed", type=int, default=20261208)
+    ap.add_argument("--aeon4", action="store_true", help="generate native FP8 projections and BF16 PLE")
     args = ap.parse_args()
     from safetensors.torch import save_file
 
-    out = args.out
+    out = args.out or Path("/tmp/aeon4-synth" if args.aeon4 else "/tmp/qwen4-synth")
     (out / "Dflash2").mkdir(parents=True, exist_ok=True)
     cfg = text_config()
     g = Gen(args.seed)
     tensors = build_target(g, cfg)
+    quantized = {f"{PREFIX}layers.{i}.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
+                 for i in range(cfg["num_hidden_layers"])}
+    if args.aeon4:
+        aeon4_layout(tensors, quantized)
+    else:
+        quantized[f"{PREFIX}layers.1.ple.ple_embedding.ngram_embedding"] = {"quant_algo": "FP8"}
     n_files = 3
     files = {k: f"model-{shard_of(k):05d}-of-{n_files:05d}.safetensors" for k in tensors}
     total = 0
@@ -344,9 +368,6 @@ def main():
         save_file(part, str(out / fname), metadata={"format": "pt"})
     (out / "model.safetensors.index.json").write_text(json.dumps(
         {"metadata": {"total_size": total}, "weight_map": dict(sorted(files.items()))}, indent=2))
-    quantized = {f"{PREFIX}layers.{i}.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
-                 for i in range(cfg["num_hidden_layers"])}
-    quantized[f"{PREFIX}layers.1.ple.ple_embedding.ngram_embedding"] = {"quant_algo": "FP8"}
     top = {
         "architectures": ["Qwen4MoeForConditionalGeneration"], "model_type": "qwen4_moe",
         "language_model_only": True, "tie_word_embeddings": False,

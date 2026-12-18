@@ -734,6 +734,7 @@ fn with_commas(n: usize) -> String {
 
 fn qwen4_budget_row(
     label: &str,
+    layout: bare_runtime::mem_guard::Qwen4StateLayout,
     total_bytes: u64,
     weights_bytes: u64,
     drafter_bytes: u64,
@@ -743,7 +744,7 @@ fn qwen4_budget_row(
     } else {
         12 * GIB
     };
-    let b = MemoryGuard::qwen4_budget(total_bytes, os_reserve, weights_bytes, drafter_bytes, 1);
+    let b = layout.budget(total_bytes, os_reserve, weights_bytes, drafter_bytes, 1);
     format!(
         "{label:<14}: max {} tokens | state {:.2} GiB @ max | ceiling {:.2} GiB (os reserve {:.0} GiB)",
         with_commas(b.max_context_tokens),
@@ -812,16 +813,33 @@ fn run_inspect_qwen4(
         "Hyper-conn    : {} streams, lowrank {} | final hyper_connection_mixer present",
         cfg.hc_count, cfg.hc_lowrank
     );
+    let ple_kind = if cfg.ple_dtype() == bare_model::DType::BF16 {
+        "BF16"
+    } else {
+        "FP8"
+    };
+    let ple_rows = inspect
+        .ple_shards
+        .bytes
+        .checked_div(
+            inspect.ple_shards.tensors
+                * (cfg.hidden_size / 16 * cfg.ple_dtype().element_size_bytes()) as u64,
+        )
+        .unwrap_or(0);
     println!(
-        "PLE           : layer_ids {:?} (1-indexed) -> {} layer(s) | {} FP8 shards [{}, {}]",
+        "PLE           : layer_ids {:?} (1-indexed) -> {} layer(s) | {} {ple_kind} shards [{ple_rows}, {}]",
         cfg.ple_layer_ids,
         cfg.ple_layers_zero_based().len(),
         cfg.split_ngram_parts,
-        qwen4_config_shard_rows(),
         cfg.hidden_size / 16
     );
+    let projection = if cfg.native_fp8_projections > 0 {
+        "FP8"
+    } else {
+        "BF16"
+    };
     println!(
-        "MoE           : {} experts, top-{} | intermediate {} | shared_expert BF16 + gate [1, {}]",
+        "MoE           : {} experts, top-{} | intermediate {} | shared_expert {projection} + gate [1, {}]",
         cfg.num_experts, cfg.num_experts_per_tok, cfg.moe_intermediate_size, cfg.hidden_size
     );
     println!(
@@ -866,8 +884,8 @@ fn run_inspect_qwen4(
         inspect.shards
     );
     println!(
-        "Quantization  : {} | NVFP4 group_size 16 x{} experts | FP8 PLE",
-        cfg.quant_algo, cfg.nvfp4_expert_layers
+        "Quantization  : {} | NVFP4 group_size 16 x{} expert layers | {ple_kind} PLE | {} native FP8 projections",
+        cfg.quant_algo, cfg.nvfp4_expert_layers, cfg.native_fp8_projections
     );
     println!("EOS tokens    : [{eos}]");
     println!(
@@ -907,16 +925,17 @@ fn run_inspect_qwen4(
         );
     }
 
-    let weights_bytes = if fp8_dense {
-        MemoryGuard::qwen4_active_text_weights_bytes(true)
-    } else {
-        inspect.text_payload_bytes()
-    };
-    let drafter_bytes = if drafter_inspect.is_some() {
-        MemoryGuard::qwen4_drafter_bytes(fp8_dense)
-    } else {
-        0
-    };
+    let weights_bytes = bare_model::Qwen4Weights::planned_gpu_bytes(dir, cfg, fp8_dense)?;
+    let layout = cfg.state_layout();
+    let drafter_bytes = qwen4_cli::draft_bytes(
+        dir,
+        cfg,
+        &qwen4_cli::Qwen4CliOptions {
+            drafter: drafter_dir,
+            fp8_dense,
+            ..Default::default()
+        },
+    )?;
 
     println!();
     println!("=== Memory Budget (fp8_dense={fp8_dense}) ===");
@@ -937,19 +956,19 @@ fn run_inspect_qwen4(
     );
     println!(
         "Fixed state   : {} bytes ({:.2} MiB) per lane",
-        MemoryGuard::qwen4_fixed_state_per_lane_bytes(),
-        MemoryGuard::qwen4_fixed_state_per_lane_bytes() as f64 / MIB as f64
+        layout.fixed,
+        layout.fixed as f64 / MIB as f64
     );
     println!(
         "Growing state : {} bytes/token ({:.2} KiB/token)",
-        MemoryGuard::qwen4_state_bytes_per_token(),
-        round2(MemoryGuard::qwen4_state_bytes_per_token() as f64 / 1024.0)
+        layout.per_token,
+        round2(layout.per_token as f64 / 1024.0)
     );
     println!(
         "State tiers   : 262,144 tok -> {:.2} GiB | 524,288 tok -> {:.2} GiB | 1,048,576 tok -> {:.2} GiB",
-        round2(bare_runtime::mem_guard::qwen4::context_state_bytes(262_144) as f64 / GIB as f64),
-        round2(bare_runtime::mem_guard::qwen4::context_state_bytes(524_288) as f64 / GIB as f64),
-        round2(bare_runtime::mem_guard::qwen4::context_state_bytes(1_048_576) as f64 / GIB as f64)
+        round2((layout.per_token * 262_144) as f64 / GIB as f64),
+        round2((layout.per_token * 524_288) as f64 / GIB as f64),
+        round2((layout.per_token * 1_048_576) as f64 / GIB as f64)
     );
     let mut budgets = vec![
         (String::from("128 GiB"), 128 * GIB),
@@ -963,7 +982,7 @@ fn run_inspect_qwen4(
     for (label, total) in budgets {
         println!(
             "{}",
-            qwen4_budget_row(&label, total, weights_bytes, drafter_bytes)
+            qwen4_budget_row(&label, layout, total, weights_bytes, drafter_bytes)
         );
     }
     println!(
@@ -971,10 +990,6 @@ fn run_inspect_qwen4(
         t0.elapsed().as_secs_f64() * 1000.0
     );
     Ok(())
-}
-
-fn qwen4_config_shard_rows() -> usize {
-    bare_model::qwen4_config::PLE_NGRAM_SHARD_ROWS
 }
 
 /// Images spliced into a prompt: (token offset of the image, image payload, image token count).
@@ -3581,6 +3596,13 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         return Err("--prefix-cache-ram-percent requires Qwen4 multi-lane serving (--batch-lanes 2..=16)".into());
     }
     if qwen4 {
+        let cfg = Qwen4Config::from_dir(&dir)?;
+        if cfg.native_fp8_projections > 0 {
+            let dense = cfg.dense_label(engine_options.fp8_dense);
+            serve_config.execution =
+                Some(engine_options.exec_mode.execution_label_with_dense(dense));
+            bare_model::startup::report(bare_model::startup::Event::Dense(dense));
+        }
         let mut opts = qwen4_cli_opts(
             engine_options.fp8_dense,
             engine_options.use_spec,

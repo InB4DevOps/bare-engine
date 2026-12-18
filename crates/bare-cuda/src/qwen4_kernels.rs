@@ -107,10 +107,11 @@ pub struct DeltaNetIn {
 /// PLE n-gram table and hashing parameters.
 #[derive(Clone, Copy, Debug)]
 pub struct PleTable {
-    /// Device array of `split_ngram_parts` u64 pointers to FP8 shards `[shard_rows, 128]`.
+    /// Device array of `split_ngram_parts` u64 pointers to shards `[shard_rows, 128]`.
     pub shard_ptrs: u64,
     pub shard_rows: i64,
-    pub weight_scale: f32,
+    /// Some(scale) for E4M3, None for unscaled BF16.
+    pub weight_scale: Option<f32>,
     /// `layer_multipliers [3]`, `ngram_heads_vocab_sizes [16]`, `ngram_heads_offsets [16]` (i64).
     pub multipliers: u64,
     pub vocab_sizes: u64,
@@ -428,7 +429,7 @@ impl Qwen4Kernels {
             hc_up_mix_prefill: get("qwen4_hc_up_mix_prefill_bf16")?,
             hc_combine: get("qwen4_hc_combine_bf16")?,
             hc_combine_rmsnorm: get("qwen4_hc_combine_rmsnorm_bf16")?,
-            ple_hash: get("qwen4_ple_hash_gather_fp8_to_bf16")?,
+            ple_hash: get("qwen4_ple_hash_gather")?,
             ple_gate_norm: get("qwen4_ple_gate_norm_bf16")?,
             ple_conv_add: get("qwen4_ple_conv_add_bf16")?,
             ple_commit: get("qwen4_ple_commit_state")?,
@@ -474,7 +475,7 @@ impl Qwen4Kernels {
             argmax: get("qwen4_argmax_rows")?,
             accept: get("qwen4_accept_greedy")?,
             commit_finalize: get("qwen4_commit_finalize")?,
-            ple_hash_tree: get("qwen4_ple_hash_gather_tree_fp8_to_bf16")?,
+            ple_hash_tree: get("qwen4_ple_hash_gather_tree")?,
             ple_conv_add_tree: get("qwen4_ple_conv_add_tree_bf16")?,
             ple_commit_tree: get("qwen4_ple_commit_tree_state")?,
             dn_conv_tree: get("qwen4_deltanet_conv_silu_tree_bf16")?,
@@ -1170,7 +1171,8 @@ impl Qwen4Kernels {
                 Arg::P(table.offsets),
                 Arg::P(table.shard_ptrs),
                 Arg::L(table.shard_rows),
-                Arg::F(table.weight_scale),
+                Arg::F(table.weight_scale.unwrap_or(1.0)),
+                Arg::I(table.weight_scale.is_none() as i32),
                 Arg::P(row_ids),
                 Arg::P(emb),
                 Arg::I(commit as i32),
@@ -2816,7 +2818,8 @@ impl Qwen4Kernels {
                 Arg::P(table.offsets),
                 Arg::P(table.shard_ptrs),
                 Arg::L(table.shard_rows),
-                Arg::F(table.weight_scale),
+                Arg::F(table.weight_scale.unwrap_or(1.0)),
+                Arg::I(table.weight_scale.is_none() as i32),
                 Arg::P(emb),
             ],
         )

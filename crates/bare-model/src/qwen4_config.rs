@@ -1,9 +1,8 @@
-//! Qwen4-35B-A3B (MoE) target and DFlash2 drafter configuration, plus a header-only
+//! Qwen4-35B-A3B (MoE) target and DFlash2 drafter configuration, plus a lightweight
 //! checkpoint validator.
 //!
-//! Nothing here reads tensor payloads: every check goes through the safetensors headers
-//! (`ShardedSafetensors` / `SafetensorsArchive`), so validating the 46.9 GB target and the
-//! 790 MB drafter costs milliseconds instead of minutes.
+//! Validation uses safetensors headers plus the PLE head offsets and vocabulary
+//! sizes (256 bytes per PLE layer) to check lookup bounds without loading weights.
 //!
 //! The checkpoint is a text-only Qwen4 MoE stack (40 layers: 30 Gated DeltaNet
 //! `linear_attention` layers and 10 QSA `full_attention` layers at 3, 7, ..., 39) with
@@ -18,7 +17,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::qwen3_moe::ShardedSafetensors;
-use crate::safetensors::{DType, SafetensorsArchive, TensorView};
+use crate::safetensors::{DType, SafetensorsArchive, TensorMeta, TensorView};
 
 /// Prefix shared by every text tensor in the checkpoint.
 pub const TEXT_PREFIX: &str = "model.language_model.";
@@ -109,6 +108,8 @@ pub struct Qwen4Config {
     pub quant_algo: String,
     pub nvfp4_expert_layers: usize,
     pub nvfp4_dense_layers: usize,
+    /// ModelOpt E4M3 attention and shared-expert weights with one scale per output row.
+    pub native_fp8_projections: usize,
     pub fp8_ple_layers: Vec<usize>,
 }
 
@@ -363,6 +364,9 @@ impl Qwen4Config {
             }
         }
         if !text.ple_layer_ids.is_empty() {
+            if text.ngram_size != 3 || text.heads_per_ngram != 8 {
+                return Err("Qwen4 PLE requires ngram_size=3 and heads_per_ngram=8".into());
+            }
             if text.ple_embed_dim != 2048 {
                 return Err(format!(
                     "ple_embed_dim {}, expected 2048",
@@ -442,10 +446,24 @@ impl Qwen4Config {
             }
             nvfp4_expert_layers += 1;
         }
+        const ROWWISE: &str = "FP8_PER_CHANNEL_PER_TOKEN";
+        let native_fp8_projections = quant
+            .quantized_layers
+            .iter()
+            .filter(|(k, v)| k.starts_with(TEXT_PREFIX) && v.quant_algo == ROWWISE)
+            .count();
         for (idx, ple_one_based) in text.ple_layer_ids.iter().enumerate() {
             let layer = ple_one_based.saturating_sub(1);
             let name =
                 format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding");
+            if native_fp8_projections != 0 {
+                if quant.quantized_layers.contains_key(&name) {
+                    return Err(format!(
+                        "{name}: expected unquantized BF16 PLE with {ROWWISE}"
+                    ));
+                }
+                continue;
+            }
             let Some(q) = quant.quantized_layers.get(&name) else {
                 return Err(format!("quantization config is missing {name}"));
             };
@@ -477,7 +495,7 @@ impl Qwen4Config {
             })
             .unwrap_or(0.25);
 
-        Ok(Self {
+        let cfg = Self {
             model_type,
             text_model_type,
             hidden_size: text.hidden_size,
@@ -519,8 +537,86 @@ impl Qwen4Config {
             quant_algo: quant.quant_algo,
             nvfp4_expert_layers,
             nvfp4_dense_layers,
+            native_fp8_projections,
             fp8_ple_layers,
-        })
+        };
+        if native_fp8_projections != 0 {
+            let mut expected = 0;
+            for layer in 0..cfg.num_hidden_layers {
+                for (path, _, _) in cfg.projections(layer) {
+                    let name = format!("{TEXT_PREFIX}layers.{layer}.{path}");
+                    if !quant
+                        .quantized_layers
+                        .get(&name)
+                        .is_some_and(|q| q.quant_algo == ROWWISE)
+                    {
+                        return Err(format!("{name}: expected {ROWWISE} in quantization config"));
+                    }
+                    expected += 1;
+                }
+            }
+            if native_fp8_projections != expected {
+                return Err(format!(
+                    "expected {expected} {ROWWISE} projections, got {native_fp8_projections}"
+                ));
+            }
+        }
+        Ok(cfg)
+    }
+
+    pub fn ple_dtype(&self) -> DType {
+        if self.native_fp8_projections > 0 {
+            DType::BF16
+        } else {
+            DType::F8E4M3
+        }
+    }
+
+    pub fn dense_label(&self, fp8_dense: bool) -> &'static str {
+        if fp8_dense {
+            "fp8"
+        } else if self.native_fp8_projections > 0 {
+            "fp8+bf16"
+        } else {
+            "bf16"
+        }
+    }
+
+    /// (path, output rows, input columns) for the ModelOpt projection set.
+    fn projections(&self, layer: usize) -> impl Iterator<Item = (&'static str, usize, usize)> {
+        let h = self.hidden_size;
+        let s = self.shared_expert_intermediate_size;
+        let attn = match self.layer_kinds[layer] {
+            Qwen4LayerKind::FullAttention => {
+                let q = self.num_attention_heads * self.head_dim;
+                let kv = self.num_key_value_heads * self.head_dim;
+                let ix = (self.indexer_n_heads + 1) * self.indexer_head_dim;
+                [
+                    ("self_attn.q_proj", 2 * q, h),
+                    ("self_attn.k_proj", kv, h),
+                    ("self_attn.v_proj", kv, h),
+                    ("self_attn.o_proj", h, q),
+                    ("self_attn.indexer.index_qk_proj", ix, h),
+                ]
+            }
+            Qwen4LayerKind::LinearAttention => {
+                let k = self.linear_num_key_heads * self.linear_key_head_dim;
+                let n = self.linear_num_value_heads;
+                let v = n * self.linear_value_head_dim;
+                [
+                    ("linear_attn.in_proj_qkv", 2 * k + v, h),
+                    ("linear_attn.in_proj_z", v, h),
+                    ("linear_attn.in_proj_a", n, h),
+                    ("linear_attn.in_proj_b", n, h),
+                    ("linear_attn.out_proj", h, v),
+                ]
+            }
+        };
+        attn.into_iter().chain([
+            ("mlp.shared_expert.gate_proj", s, h),
+            ("mlp.shared_expert.up_proj", s, h),
+            ("mlp.shared_expert.down_proj", h, s),
+        ])
     }
 
     pub fn full_attention_layers(&self) -> Vec<usize> {
@@ -560,7 +656,7 @@ pub fn reject_multimodal_inputs(image_count: usize, video_count: usize) -> Resul
 }
 
 // ---------------------------------------------------------------------------------------
-// Header-only checkpoint validation
+// Checkpoint validation
 // ---------------------------------------------------------------------------------------
 
 /// Per-group byte totals gathered from tensor headers.
@@ -570,7 +666,7 @@ pub struct Qwen4TensorGroup {
     pub bytes: u64,
 }
 
-/// A validated, header-only view of the target checkpoint.
+/// A validated view of the target checkpoint.
 #[derive(Debug, Clone)]
 pub struct Qwen4Inspect {
     pub config: Qwen4Config,
@@ -595,6 +691,40 @@ fn expect(
     view.expect_dtype(dtype)
         .map_err(|e| format!("{name}: {e}"))?;
     view.expect_shape(shape).map_err(|e| format!("{name}: {e}"))
+}
+
+pub(crate) fn validate_ple_ranges(
+    offsets: &[i64],
+    sizes: &[i64],
+    rows: usize,
+    shards: usize,
+) -> Result<(), String> {
+    let capacity = rows
+        .checked_mul(shards)
+        .and_then(|n| i64::try_from(n).ok())
+        .ok_or("PLE table capacity overflow")?;
+    if offsets.len() != 16 || sizes.len() != 16 {
+        return Err("PLE requires 16 offsets and vocabulary sizes".into());
+    }
+    for (head, (&offset, &size)) in offsets.iter().zip(sizes).enumerate() {
+        if offset < 0 || size <= 0 || offset.checked_add(size).is_none_or(|end| end > capacity) {
+            return Err(format!(
+                "invalid PLE head {head}: offset {offset}, size {size}, capacity {capacity}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_row_scale(meta: &TensorMeta, rows: usize) -> Result<(), String> {
+    let shape = meta.shape.as_slice();
+    if meta.dtype != DType::F32 || (shape != [rows] && shape != [rows, 1]) {
+        return Err(format!(
+            "{}: expected F32 [{rows}] or [{rows}, 1], got {:?} {shape:?}",
+            meta.name, meta.dtype
+        ));
+    }
+    Ok(())
 }
 
 fn expect_scalar(st: &ShardedSafetensors, name: &str, dtype: DType) -> Result<(), String> {
@@ -636,7 +766,7 @@ fn classify(name: &str) -> &'static str {
 }
 
 impl Qwen4Inspect {
-    /// Validates the whole target checkpoint using only safetensors headers.
+    /// Validates the checkpoint's tensor headers and PLE lookup bounds.
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, String> {
         let dir = dir.as_ref();
         let config = Qwen4Config::from_dir(dir)?;
@@ -783,53 +913,17 @@ impl Qwen4Inspect {
                     &[4 * h, cfg.hc_lowrank],
                 )?;
             }
-            if cfg.layer_kinds[layer] == Qwen4LayerKind::FullAttention {
-                let q_dim = 2 * cfg.num_attention_heads * cfg.head_dim;
-                let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-                let o_in = cfg.num_attention_heads * cfg.head_dim;
-                expect(
-                    st,
-                    &format!("{p}.self_attn.q_proj.weight"),
-                    DType::BF16,
-                    &[q_dim, h],
-                )?;
-                expect(
-                    st,
-                    &format!("{p}.self_attn.k_proj.weight"),
-                    DType::BF16,
-                    &[kv_dim, h],
-                )?;
-                expect(
-                    st,
-                    &format!("{p}.self_attn.v_proj.weight"),
-                    DType::BF16,
-                    &[kv_dim, h],
-                )?;
-                expect(
-                    st,
-                    &format!("{p}.self_attn.o_proj.weight"),
-                    DType::BF16,
-                    &[h, o_in],
-                )?;
-            } else {
-                expect(
-                    st,
-                    &format!("{p}.linear_attn.in_proj_qkv.weight"),
-                    DType::BF16,
-                    &[4 * h, h],
-                )?;
-                expect(
-                    st,
-                    &format!("{p}.linear_attn.in_proj_z.weight"),
-                    DType::BF16,
-                    &[2 * h, h],
-                )?;
-                expect(
-                    st,
-                    &format!("{p}.linear_attn.out_proj.weight"),
-                    DType::BF16,
-                    &[h, 2 * h],
-                )?;
+            for (path, rows, cols) in cfg.projections(layer) {
+                let name = format!("{p}.{path}.weight");
+                if cfg.native_fp8_projections > 0 {
+                    expect(st, &name, DType::F8E4M3, &[rows, cols])?;
+                    let (_, scale) = st.get(&format!("{name}_scale"))?;
+                    validate_row_scale(scale.meta, rows)?;
+                } else {
+                    expect(st, &name, DType::BF16, &[rows, cols])?;
+                }
+            }
+            if cfg.layer_kinds[layer] == Qwen4LayerKind::LinearAttention {
                 expect(
                     st,
                     &format!("{p}.linear_attn.conv1d.weight"),
@@ -898,24 +992,6 @@ impl Qwen4Inspect {
                 expect_scalar(st, &format!("{p}.up_proj.input_scale"), DType::F32)?;
                 expect_scalar(st, &format!("{p}.down_proj.input_scale"), DType::F32)?;
             }
-            expect(
-                st,
-                &format!("{TEXT_PREFIX}layers.{layer}.mlp.shared_expert.gate_proj.weight"),
-                DType::BF16,
-                &[cfg.shared_expert_intermediate_size, h],
-            )?;
-            expect(
-                st,
-                &format!("{TEXT_PREFIX}layers.{layer}.mlp.shared_expert.up_proj.weight"),
-                DType::BF16,
-                &[cfg.shared_expert_intermediate_size, h],
-            )?;
-            expect(
-                st,
-                &format!("{TEXT_PREFIX}layers.{layer}.mlp.shared_expert.down_proj.weight"),
-                DType::BF16,
-                &[h, cfg.shared_expert_intermediate_size],
-            )?;
         }
         Ok(())
     }
@@ -942,21 +1018,35 @@ impl Qwen4Inspect {
             expect(
                 st,
                 &format!("{emb}.ngram_embedding.shard_{shard}.weight"),
-                DType::F8E4M3,
+                cfg.ple_dtype(),
                 &[shard_rows, h / 16],
             )?;
         }
-        expect_scalar(
-            st,
-            &format!("{emb}.ngram_embedding.weight_scale"),
-            DType::F32,
-        )?;
-        expect(st, &format!("{emb}.ngram_heads_offsets"), DType::I64, &[16])?;
-        expect(
-            st,
-            &format!("{emb}.ngram_heads_vocab_sizes"),
-            DType::I64,
-            &[16],
+        let scale = format!("{emb}.ngram_embedding.weight_scale");
+        if cfg.ple_dtype() == DType::F8E4M3 {
+            expect_scalar(st, &scale, DType::F32)?;
+        } else if st.get(&scale).is_ok() {
+            return Err(format!("unexpected {scale} for BF16 PLE"));
+        }
+        let heads = |suffix: &str| -> Result<Vec<i64>, String> {
+            let name = format!("{emb}.ngram_heads_{suffix}");
+            expect(st, &name, DType::I64, &[16])?;
+            Ok(st
+                .get(&name)?
+                .1
+                .data
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .copied()
+                .map(i64::from_le_bytes)
+                .collect())
+        };
+        validate_ple_ranges(
+            &heads("offsets")?,
+            &heads("vocab_sizes")?,
+            shard_rows,
+            cfg.split_ngram_parts,
         )?;
         expect(st, &format!("{emb}.layer_multipliers"), DType::I64, &[3])?;
         expect(
@@ -1218,6 +1308,36 @@ mod tests {
     }
 
     #[test]
+    fn ple_head_ranges_must_fit_shards() {
+        assert!(validate_ple_ranges(&[6; 16], &[2; 16], 4, 2).is_ok());
+        for (offset, size) in [(0, 0), (0, -1), (-1, 1), (6, 3), (i64::MAX, 1)] {
+            assert!(validate_ple_ranges(&[offset; 16], &[size; 16], 4, 2).is_err());
+        }
+    }
+
+    #[test]
+    fn row_scales_require_one_f32_per_output_channel() {
+        let mut scale = TensorMeta {
+            name: "q_proj.weight_scale".into(),
+            dtype: DType::F32,
+            shape: vec![32],
+            data_offsets: (0, 128),
+        };
+        validate_row_scale(&scale, 32).unwrap();
+        scale.shape = vec![32, 1];
+        validate_row_scale(&scale, 32).unwrap();
+        scale.dtype = DType::BF16;
+        assert!(validate_row_scale(&scale, 32).is_err());
+        scale.dtype = DType::F32;
+        for shape in [vec![1, 32], vec![31], vec![32, 2], vec![]] {
+            scale.shape = shape;
+            assert!(validate_row_scale(&scale, 32)
+                .unwrap_err()
+                .contains(&scale.name));
+        }
+    }
+
+    #[test]
     fn parses_synthetic_qwen4_config() {
         let dir = std::env::temp_dir().join(format!(
             "bare-qwen4-config-{}-{}",
@@ -1299,6 +1419,58 @@ mod tests {
         assert_eq!(cfg.ple_layers_zero_based(), vec![1]);
         assert_eq!(cfg.nvfp4_expert_layers, 40);
         assert_eq!(cfg.eos_token_ids, vec![248046, 248044]);
+
+        // A missing PLE declaration alone must not silently change the table dtype.
+        layers.remove("model.language_model.layers.1.ple.ple_embedding.ngram_embedding");
+        let parse = |layers: &serde_json::Map<String, serde_json::Value>| {
+            fs::write(
+                dir.join("hf_quant_config.json"),
+                serde_json::json!({"quantization": {"quant_algo": "MIXED_PRECISION", "quantized_layers": layers}})
+                    .to_string(),
+            ).unwrap();
+            Qwen4Config::from_dir(&dir)
+        };
+        assert!(parse(&layers).is_err());
+        for i in 0..40 {
+            let attn = if i % 4 == 3 {
+                [
+                    "self_attn.q_proj",
+                    "self_attn.k_proj",
+                    "self_attn.v_proj",
+                    "self_attn.o_proj",
+                    "self_attn.indexer.index_qk_proj",
+                ]
+            } else {
+                [
+                    "linear_attn.in_proj_qkv",
+                    "linear_attn.in_proj_z",
+                    "linear_attn.in_proj_a",
+                    "linear_attn.in_proj_b",
+                    "linear_attn.out_proj",
+                ]
+            };
+            for path in attn.into_iter().chain([
+                "mlp.shared_expert.gate_proj",
+                "mlp.shared_expert.up_proj",
+                "mlp.shared_expert.down_proj",
+            ]) {
+                layers.insert(
+                    format!("model.language_model.layers.{i}.{path}"),
+                    serde_json::json!({"quant_algo": "FP8_PER_CHANNEL_PER_TOKEN"}),
+                );
+            }
+        }
+        let native = parse(&layers).unwrap();
+        assert!(native.fp8_ple_layers.is_empty());
+        for (field, invalid) in [("heads_per_ngram", 4), ("ngram_size", 2)] {
+            let mut bad = config.clone();
+            bad["text_config"][field] = invalid.into();
+            fs::write(dir.join("config.json"), bad.to_string()).unwrap();
+            assert!(parse(&layers).is_err(), "accepted invalid {field}");
+        }
+        fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        layers.remove("model.language_model.layers.39.self_attn.indexer.index_qk_proj");
+        assert!(parse(&layers).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

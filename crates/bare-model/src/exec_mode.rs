@@ -58,9 +58,12 @@ impl ExecMode {
     /// The `X-Bare-Execution` value: mode, dense-weight precision and reordered ops,
     /// e.g. `mode=exact; dense=fp8; reordered-ops=none`.
     pub fn execution_label(self, fp8_dense: bool) -> String {
+        self.execution_label_with_dense(if fp8_dense { "fp8" } else { "bf16" })
+    }
+
+    pub fn execution_label_with_dense(self, dense: &str) -> String {
         let ops = self.reordered_ops();
         let ops = if ops.is_empty() { "none".to_owned() } else { ops.join(",") };
-        let dense = if fp8_dense { "fp8" } else { "bf16" };
         format!("mode={}; dense={dense}; reordered-ops={ops}", self.as_str())
     }
 }

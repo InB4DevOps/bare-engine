@@ -28,6 +28,15 @@ use crate::{
 };
 
 pub const MAX_QWEN4_LANES: usize = 16;
+
+pub fn validate_paged_lanes(lanes: usize) -> Result<(), String> {
+    if !(1..=MAX_QWEN4_LANES).contains(&lanes) {
+        return Err(format!(
+            "Qwen4 paged lanes must be 1..={MAX_QWEN4_LANES}, got {lanes}"
+        ));
+    }
+    Ok(())
+}
 pub const DEFAULT_QWEN4_CONTEXT: usize = 262_144;
 pub const MAX_QWEN4_CONTEXT: usize = 1_048_576;
 const KV_ROW_BYTES: usize = 2 * 256 * 2;
@@ -1143,6 +1152,9 @@ impl RawTokenBytes {
         } else {
             dir.join("tokenizer.json")
         };
+        if !path.is_file() && dir.join("tiktoken.model").is_file() {
+            return crate::qwen4_shortlist::tiktoken_pieces(dir).map(Self);
+        }
         let tokenizer =
             tokenizers::Tokenizer::from_file(path).map_err(|error| error.to_string())?;
         let alphabet = crate::tokenizer::byte_level_alphabet();

@@ -204,8 +204,34 @@ fn validate_ranks(ranks: Vec<u8>) -> Result<Vec<u8>, String> {
     Ok(ranks)
 }
 
-fn read_tiktoken(mut reader: impl BufRead) -> Result<Vec<u8>, String> {
+fn read_tiktoken(reader: impl BufRead) -> Result<Vec<u8>, String> {
     let mut ranks = vec![u8::MAX; QWEN4_BASE_VOCAB_SIZE];
+    visit_tiktoken(reader, |id, bytes| put_rank(&mut ranks, id, bytes))?;
+    validate_ranks(ranks)
+}
+
+pub(crate) fn tiktoken_pieces(dir: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let path = dir.join("tiktoken.model");
+    let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut pieces = vec![Vec::new(); QWEN4_BASE_VOCAB_SIZE];
+    visit_tiktoken(BufReader::new(file), |id, bytes| {
+        let piece = pieces.get_mut(id).ok_or("tiktoken rank out of range")?;
+        if !piece.is_empty() || bytes.is_empty() {
+            return Err(format!("duplicate or empty tiktoken rank {id}"));
+        }
+        piece.extend_from_slice(bytes);
+        Ok(())
+    })?;
+    if let Some(id) = pieces.iter().position(Vec::is_empty) {
+        return Err(format!("missing tiktoken rank {id}"));
+    }
+    Ok(pieces)
+}
+
+fn visit_tiktoken(
+    mut reader: impl BufRead,
+    mut visit: impl FnMut(usize, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
     let mut line = String::new();
     let mut bytes = Vec::new();
     while reader
@@ -226,10 +252,10 @@ fn read_tiktoken(mut reader: impl BufRead) -> Result<Vec<u8>, String> {
         BASE64_STANDARD
             .decode_vec(encoded, &mut bytes)
             .map_err(|error| format!("invalid tiktoken piece for rank {id}: {error}"))?;
-        put_rank(&mut ranks, id, &bytes)?;
+        visit(id, &bytes)?;
         line.clear();
     }
-    validate_ranks(ranks)
+    Ok(())
 }
 
 fn read_compat(path: &Path) -> Result<Vec<u8>, String> {

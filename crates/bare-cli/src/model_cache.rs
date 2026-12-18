@@ -45,9 +45,26 @@ fn index_shards(dir: &Path, text_only: bool) -> Option<Vec<String>> {
 }
 
 fn target_files(dir: &Path, kind: ModelKind, need_spec: bool) -> Result<Vec<String>, String> {
-    let tokenizer = if kind == ModelKind::Qwen4Moe { "tiktoken.model" } else { "tokenizer.json" };
-    let mut files = vec!["config.json".into(), tokenizer.into()];
-    if kind != ModelKind::Qwen35 {
+    let mut files = vec!["config.json".into()];
+    if kind == ModelKind::Qwen4Moe {
+        files.push("generation_config.json".into());
+        if let Some(json) = ["tokenizer-compat/tokenizer.json", "tokenizer.json"]
+            .into_iter()
+            .find(|name| dir.join(name).is_file())
+        {
+            files.push(json.into());
+        } else {
+            files.push("tiktoken.model".into());
+            files.push("tokenizer_config.json".into());
+        }
+    } else {
+        files.push("tokenizer.json".into());
+    }
+    // Only skip the sidecar if the runtime accepts the embedded declarations.
+    let embedded_quant = kind == ModelKind::Qwen4Moe
+        && !dir.join("hf_quant_config.json").is_file()
+        && bare_model::Qwen4Config::from_dir(dir).is_ok();
+    if kind != ModelKind::Qwen35 && !embedded_quant {
         files.push("hf_quant_config.json".into());
     }
     match kind {
@@ -78,8 +95,8 @@ fn cached_target(dir: &Path, need_spec: bool) -> Option<ModelKind> {
         .iter()
         .all(|f| {
             dir.join(f).is_file()
-                || (kind != ModelKind::Qwen35
-                    && matches!(f.as_str(), "tokenizer.json" | "tiktoken.model")
+                || (matches!(kind, ModelKind::Qwen3Moe | ModelKind::Inkling)
+                    && f == "tokenizer.json"
                     && ["tokenizer.json", "tiktoken.model", "tokenizer-compat/tokenizer.json"]
                         .iter().any(|name| dir.join(name).is_file()))
         })
@@ -213,9 +230,7 @@ impl<'a> Snapshot<'a> {
         }
         // Historical downloads include this file; a pre-existing HF target
         // can run without it.
-        if matches!(kind, ModelKind::Qwen3Moe | ModelKind::Qwen4Moe)
-            && cached_target(&self.hub, need_spec).is_none()
-        {
+        if kind == ModelKind::Qwen3Moe && cached_target(&self.hub, need_spec).is_none() {
             self.file("tokenizer_config.json")?;
         }
         for file in target_files(&self.dir, kind, need_spec)? {

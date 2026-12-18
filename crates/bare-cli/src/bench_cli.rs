@@ -757,6 +757,14 @@ fn quant_from_config(config: &Value) -> String {
         return "unknown".to_owned();
     };
     let algorithm = quant["quant_algo"].as_str().unwrap_or_default();
+    if config["model_type"] == "qwen4_moe" && algorithm == "MIXED_PRECISION" {
+        if let Some(layers) = quant["quantized_layers"].as_object() {
+            let has = |algo: &str| layers.values().any(|q| q["quant_algo"] == algo);
+            if has("NVFP4") && has("FP8_PER_CHANNEL_PER_TOKEN") {
+                return "NVFP4 + FP8 + BF16".into();
+            }
+        }
+    }
     let method = quant["quant_method"].as_str().unwrap_or_default();
     let quant_type = quant["quant_type"].as_str().unwrap_or_default();
     let bits = quant["config_groups"]["group_0"]["weights"]["num_bits"]
@@ -2372,6 +2380,21 @@ fn clean(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_bench_identifies_mixed_qwen4() {
+        let config = serde_json::json!({
+            "model_type": "qwen4_moe",
+            "quantization_config": {
+                "quant_algo": "MIXED_PRECISION", "quant_method": "modelopt",
+                "quantized_layers": {
+                    "model.language_model.layers.0.mlp.experts": {"quant_algo": "NVFP4"},
+                    "model.language_model.layers.0.linear_attn.in_proj_a": {"quant_algo": "FP8_PER_CHANNEL_PER_TOKEN"}
+                }
+            }
+        });
+        assert_eq!(quant_from_config(&config), "NVFP4 + FP8 + BF16");
+    }
 
     #[test]
     fn sweep_skips_qwen_prompt_overflow_but_surfaces_other_errors() {

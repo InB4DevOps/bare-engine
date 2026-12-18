@@ -1,15 +1,16 @@
 //! Streaming Qwen4-35B-A3B weight loader, NVFP4 expert repacker and `--fp8-dense`
 //! rowwise converter.
 //!
-//! The 47 GB checkpoint is **never** mmap'd as a whole: the shard headers are read with
+//! The checkpoint is **never** mmap'd as a whole: the shard headers are read with
 //! `pread`, and the tensor payloads are streamed through per-worker 64 MiB staging
 //! buffers straight into preallocated `DeviceBuffer`s. Each finished shard is dropped
 //! from the OS page cache with `POSIX_FADV_DONTNEED`, so a GB10's unified LPDDR5X is
 //! not charged twice for the weights.
 //!
 //! `embed_tokens` always stays BF16 (the drafter and the 4-stream input gather raw BF16
-//! rows). With `fp8_dense`, every eligible large dense matrix is quantised on the worker
-//! threads before upload, so no dead BF16 GPU matrix is ever allocated alongside it.
+//! rows). Native E4M3 projections and their row scales are uploaded unchanged.
+//! With `fp8_dense`, eligible BF16 matrices are quantised on the worker threads
+//! before upload, so no dead BF16 GPU matrix is ever allocated alongside them.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
@@ -89,8 +90,8 @@ pub enum Qwen4StageWeights {
     Linear {
         in_proj_qkv: DenseMatrix,
         in_proj_z: DenseMatrix,
-        in_proj_a_bf16: DeviceBuffer,
-        in_proj_b_bf16: DeviceBuffer,
+        in_proj_a: DenseMatrix,
+        in_proj_b: DenseMatrix,
         conv1d_bf16: DeviceBuffer,
         a_log_bf16: DeviceBuffer,
         dt_bias_bf16: DeviceBuffer,
@@ -104,19 +105,19 @@ pub enum Qwen4StageWeights {
         o_proj: DenseMatrix,
         q_norm_bf16: DeviceBuffer,
         k_norm_bf16: DeviceBuffer,
-        index_qk_proj_bf16: DeviceBuffer,
+        index_qk_proj: DenseMatrix,
         index_q_norm_bf16: DeviceBuffer,
         index_k_norm_bf16: DeviceBuffer,
     },
 }
 
-/// Parallel lookup embedding: many small FP8 tables plus a device pointer table.
+/// Parallel lookup embedding: scaled E4M3 or unscaled BF16 tables.
 pub struct Qwen4PleWeights {
-    pub shards_fp8: Vec<DeviceBuffer>,
-    /// `[split_ngram_parts]` U64 device pointers to `shards_fp8`.
+    pub shards: Vec<DeviceBuffer>,
+    /// `[split_ngram_parts]` U64 device pointers to `shards`.
     pub d_shard_ptrs: DeviceBuffer,
     pub shard_rows: usize,
-    pub weight_scale: f32,
+    pub weight_scale: Option<f32>,
     pub heads_offsets_i64: DeviceBuffer,
     pub heads_offsets_host: [i64; 16],
     pub heads_vocab_sizes_i64: DeviceBuffer,
@@ -188,6 +189,19 @@ pub struct Qwen4Weights {
 }
 
 impl Qwen4Weights {
+    /// Header-only device footprint including scale buffers and PLE pointer tables.
+    /// Use the upload layout so native and load-time FP8 are never counted twice.
+    pub fn planned_gpu_bytes(
+        dir: &Path,
+        cfg: &Qwen4Config,
+        fp8_dense: bool,
+    ) -> Result<u64, String> {
+        let index = ShardIndex::open(dir)?;
+        let mut builder = LayoutBuilder::default();
+        build_layout(cfg, &index, &mut builder, &mut Vec::new(), fp8_dense)?;
+        Ok(builder.total_bytes() as u64)
+    }
+
     /// Streams a Qwen4 checkpoint into GPU buffers. No full-checkpoint mmap, no dead
     /// BF16 copy for `--fp8-dense`, and `model.visual.*` / `mtp.*` are never read.
     pub fn from_dir(
@@ -703,8 +717,8 @@ enum StageSlots {
     Linear {
         qkv: MatrixSlot,
         z: MatrixSlot,
-        a: usize,
-        b: usize,
+        a: MatrixSlot,
+        b: MatrixSlot,
         conv: usize,
         alog: usize,
         dtbias: usize,
@@ -718,7 +732,7 @@ enum StageSlots {
         o: MatrixSlot,
         q_norm: usize,
         k_norm: usize,
-        index_qk: usize,
+        index_qk: MatrixSlot,
         index_q_norm: usize,
         index_k_norm: usize,
     },
@@ -829,6 +843,13 @@ fn add_raw(
     Ok(buf)
 }
 
+#[derive(Clone, Copy)]
+enum MatrixLoad {
+    Bf16,
+    Quantize,
+    NativeFp8,
+}
+
 fn add_matrix(
     b: &mut LayoutBuilder,
     index: &ShardIndex,
@@ -836,8 +857,22 @@ fn add_matrix(
     name: String,
     rows: usize,
     cols: usize,
-    fp8: bool,
+    mode: MatrixLoad,
 ) -> Result<MatrixSlot, String> {
+    if matches!(mode, MatrixLoad::NativeFp8) {
+        let scales = format!("{name}_scale");
+        let (_, _, meta) = index.locate(&scales)?;
+        crate::qwen4_config::validate_row_scale(meta, rows)?;
+        let w = add_raw(b, index, tasks, name, DType::F8E4M3, &[rows, cols])?;
+        let s = add_raw(b, index, tasks, scales, DType::F32, &meta.shape)?;
+        return Ok(MatrixSlot {
+            rows,
+            cols,
+            bf16: None,
+            fp8_w: Some(w),
+            fp8_s: Some(s),
+        });
+    }
     let (_, _, meta) = index.locate(&name)?;
     if meta.dtype != DType::BF16 || meta.shape.as_slice() != [rows, cols] {
         return Err(format!(
@@ -846,7 +881,7 @@ fn add_matrix(
         ));
     }
     let len = rows * cols * 2;
-    if fp8 {
+    if matches!(mode, MatrixLoad::Quantize) {
         let wbuf = b.add(rows * cols);
         let sbuf = b.add(rows * 4);
         add_tensor(
@@ -903,7 +938,7 @@ fn add_hc(
         format!("{prefix}.input_mix_weight_down.weight"),
         lowrank,
         wide,
-        false,
+        MatrixLoad::Bf16,
     )?
     .bf16
     .unwrap();
@@ -914,7 +949,7 @@ fn add_hc(
         format!("{prefix}.input_mix_weight_up.weight"),
         wide,
         lowrank,
-        false,
+        MatrixLoad::Bf16,
     )?
     .bf16
     .unwrap();
@@ -927,7 +962,7 @@ fn add_hc(
                 format!("{prefix}.block_inject_weight.weight"),
                 streams,
                 wide,
-                false,
+                MatrixLoad::Bf16,
             )?
             .bf16
             .unwrap(),
@@ -958,6 +993,16 @@ fn build_layout(
     let qdim = 2 * cfg.num_attention_heads * cfg.head_dim;
     let kvdim = cfg.num_key_value_heads * cfg.head_dim;
     let odim = cfg.num_attention_heads * cfg.head_dim;
+    let optional = if fp8_dense {
+        MatrixLoad::Quantize
+    } else {
+        MatrixLoad::Bf16
+    };
+    let (projection, small) = if cfg.native_fp8_projections > 0 {
+        (MatrixLoad::NativeFp8, MatrixLoad::NativeFp8)
+    } else {
+        (optional, MatrixLoad::Bf16)
+    };
 
     let embed = add_matrix(
         b,
@@ -966,7 +1011,7 @@ fn build_layout(
         format!("{TEXT_PREFIX}embed_tokens.weight"),
         cfg.vocab_size,
         h,
-        false,
+        MatrixLoad::Bf16,
     )?
     .bf16
     .unwrap();
@@ -980,7 +1025,15 @@ fn build_layout(
         cfg.hc_count,
         false,
     )?;
-    let lm_head = add_matrix(b, index, tasks, "lm_head.weight".into(), cfg.vocab_size, h, fp8_dense)?;
+    let lm_head = add_matrix(
+        b,
+        index,
+        tasks,
+        "lm_head.weight".into(),
+        cfg.vocab_size,
+        h,
+        optional,
+    )?;
 
     let ple_layers = cfg.ple_layers_zero_based();
     let mut layer_slots = Vec::with_capacity(cfg.num_hidden_layers);
@@ -1015,7 +1068,7 @@ fn build_layout(
                 format!("{a}.q_proj.weight"),
                 qdim,
                 h,
-                fp8_dense,
+                projection,
             )?;
             let k = add_matrix(
                 b,
@@ -1024,7 +1077,7 @@ fn build_layout(
                 format!("{a}.k_proj.weight"),
                 kvdim,
                 h,
-                fp8_dense,
+                projection,
             )?;
             let v = add_matrix(
                 b,
@@ -1033,7 +1086,7 @@ fn build_layout(
                 format!("{a}.v_proj.weight"),
                 kvdim,
                 h,
-                fp8_dense,
+                projection,
             )?;
             let o = add_matrix(
                 b,
@@ -1042,7 +1095,7 @@ fn build_layout(
                 format!("{a}.o_proj.weight"),
                 h,
                 odim,
-                fp8_dense,
+                projection,
             )?;
             let indexer = format!("{a}.indexer");
             let index_heads = (cfg.indexer_n_heads + 1) * cfg.indexer_head_dim;
@@ -1074,10 +1127,8 @@ fn build_layout(
                     format!("{indexer}.index_qk_proj.weight"),
                     index_heads,
                     h,
-                    false,
-                )?
-                .bf16
-                .unwrap(),
+                    small,
+                )?,
                 index_q_norm: add_raw(
                     b,
                     index,
@@ -1105,7 +1156,7 @@ fn build_layout(
                     format!("{a}.in_proj_qkv.weight"),
                     2 * kd + vd,
                     h,
-                    fp8_dense,
+                    projection,
                 )?,
                 z: add_matrix(
                     b,
@@ -1114,7 +1165,7 @@ fn build_layout(
                     format!("{a}.in_proj_z.weight"),
                     vd,
                     h,
-                    fp8_dense,
+                    projection,
                 )?,
                 a: add_matrix(
                     b,
@@ -1123,10 +1174,8 @@ fn build_layout(
                     format!("{a}.in_proj_a.weight"),
                     nv,
                     h,
-                    false,
-                )?
-                .bf16
-                .unwrap(),
+                    small,
+                )?,
                 b: add_matrix(
                     b,
                     index,
@@ -1134,10 +1183,8 @@ fn build_layout(
                     format!("{a}.in_proj_b.weight"),
                     nv,
                     h,
-                    false,
-                )?
-                .bf16
-                .unwrap(),
+                    small,
+                )?,
                 conv: add_raw(
                     b,
                     index,
@@ -1177,7 +1224,7 @@ fn build_layout(
                     format!("{a}.out_proj.weight"),
                     h,
                     vd,
-                    fp8_dense,
+                    projection,
                 )?,
             }
         };
@@ -1190,23 +1237,16 @@ fn build_layout(
             for s in 0..cfg.split_ngram_parts {
                 let name = format!("{emb}.ngram_embedding.shard_{s}.weight");
                 let (_, _, meta) = index.locate(&name)?;
-                if meta.dtype != DType::F8E4M3 || meta.shape.len() != 2 || meta.shape[1] != h / 16 {
-                    return Err(format!("{name}: expected F8_E4M3 [rows, {}]", h / 16));
+                let rows = meta.shape.first().copied().unwrap_or(0);
+                if rows == 0 {
+                    return Err(format!("{name}: expected non-empty PLE shard"));
                 }
-                let rows = meta.shape[0];
                 if shard_rows.is_none() {
                     shard_rows = Some(rows);
                 } else if shard_rows != Some(rows) {
                     return Err(format!("{name}: shard rows differ across PLE shards"));
                 }
-                let buf = b.add(rows * meta.shape[1]);
-                add_tensor(
-                    index,
-                    tasks,
-                    name,
-                    rows * meta.shape[1],
-                    Dest::Raw { buf, offset: 0 },
-                )?;
+                let buf = add_raw(b, index, tasks, name, cfg.ple_dtype(), &[rows, h / 16])?;
                 shard_bufs.push(buf);
             }
             let d_ptrs = b.add(cfg.split_ngram_parts * 8);
@@ -1232,13 +1272,19 @@ fn build_layout(
                 add_tensor(index, tasks, name, bytes, Dest::Host { slot })?;
             }
             let scale_name = format!("{emb}.ngram_embedding.weight_scale");
-            add_tensor(
-                index,
-                tasks,
-                scale_name,
-                4,
-                Dest::Host { slot: HostSlot::PleScale(layer) },
-            )?;
+            if cfg.ple_dtype() == DType::F8E4M3 {
+                add_scalar_into(
+                    index,
+                    tasks,
+                    scale_name,
+                    DType::F32,
+                    Dest::Host {
+                        slot: HostSlot::PleScale(layer),
+                    },
+                )?;
+            } else if index.weight_map.contains_key(&scale_name) {
+                return Err(format!("unexpected {scale_name} for BF16 PLE"));
+            }
             let key = add_matrix(
                 b,
                 index,
@@ -1246,7 +1292,7 @@ fn build_layout(
                 format!("{ple}.key_proj.weight"),
                 wide,
                 h,
-                fp8_dense,
+                optional,
             )?;
             let value = add_matrix(
                 b,
@@ -1255,7 +1301,7 @@ fn build_layout(
                 format!("{ple}.value_proj.weight"),
                 h,
                 h,
-                fp8_dense,
+                optional,
             )?;
             let norm_key = add_raw(
                 b,
@@ -1317,7 +1363,7 @@ fn build_layout(
             format!("{m}.gate.weight"),
             e,
             h,
-            false,
+            MatrixLoad::Bf16,
         )?
         .bf16
         .unwrap();
@@ -1328,7 +1374,7 @@ fn build_layout(
             format!("{m}.shared_expert.gate_proj.weight"),
             shared,
             h,
-            fp8_dense,
+            projection,
         )?;
         let shared_up = add_matrix(
             b,
@@ -1337,7 +1383,7 @@ fn build_layout(
             format!("{m}.shared_expert.up_proj.weight"),
             shared,
             h,
-            fp8_dense,
+            projection,
         )?;
         let shared_down = add_matrix(
             b,
@@ -1346,7 +1392,7 @@ fn build_layout(
             format!("{m}.shared_expert.down_proj.weight"),
             h,
             shared,
-            fp8_dense,
+            projection,
         )?;
         let shared_gate_vec = add_matrix(
             b,
@@ -1355,7 +1401,7 @@ fn build_layout(
             format!("{m}.shared_expert_gate.weight"),
             1,
             h,
-            false,
+            MatrixLoad::Bf16,
         )?
         .bf16
         .unwrap();
@@ -1505,8 +1551,8 @@ fn build_weights(
             StageSlots::Linear { qkv, z, a, b, conv, alog, dtbias, norm, out } => Qwen4StageWeights::Linear {
                 in_proj_qkv: dense(arena, qkv),
                 in_proj_z: dense(arena, z),
-                in_proj_a_bf16: take(arena, a),
-                in_proj_b_bf16: take(arena, b),
+                in_proj_a: dense(arena, a),
+                in_proj_b: dense(arena, b),
                 conv1d_bf16: take(arena, conv),
                 a_log_bf16: take(arena, alog),
                 dt_bias_bf16: take(arena, dtbias),
@@ -1521,7 +1567,7 @@ fn build_weights(
                     o_proj: dense(arena, o),
                     q_norm_bf16: take(arena, q_norm),
                     k_norm_bf16: take(arena, k_norm),
-                    index_qk_proj_bf16: take(arena, index_qk),
+                    index_qk_proj: dense(arena, index_qk),
                     index_q_norm_bf16: take(arena, index_q_norm),
                     index_k_norm_bf16: take(arena, index_k_norm),
                 }
@@ -1548,6 +1594,12 @@ fn build_weights(
                     p.head_count,
                     "PLE ngram_heads_vocab_sizes",
                 )?;
+                crate::qwen4_config::validate_ple_ranges(
+                    &offsets,
+                    &vocabs,
+                    p.shard_rows,
+                    cfg.split_ngram_parts,
+                )?;
                 let multipliers = host_i64(
                     &host.ple_multipliers.remove(&layer).ok_or("missing PLE multipliers")?,
                     p.multiplier_count,
@@ -1571,13 +1623,20 @@ fn build_weights(
                 copy_to_device_sync(multipliers_dev.as_device_ptr(), bytemuck_i64(&multipliers))
                     .map_err(|e| e.to_string())?;
                 Some(Qwen4PleWeights {
-                    shards_fp8: shards,
+                    shards,
                     d_shard_ptrs: d_ptrs,
                     shard_rows: p.shard_rows,
-                    weight_scale: host_f32(
-                        &host.ple_scale.remove(&layer).ok_or("missing PLE weight_scale")?,
-                        "PLE weight_scale",
-                    )?,
+                    weight_scale: if cfg.ple_dtype() == DType::F8E4M3 {
+                        Some(host_f32(
+                            &host
+                                .ple_scale
+                                .remove(&layer)
+                                .ok_or("missing PLE weight_scale")?,
+                            "PLE weight_scale",
+                        )?)
+                    } else {
+                        None
+                    },
                     heads_offsets_i64: offsets_dev,
                     heads_offsets_host: offsets_host,
                     heads_vocab_sizes_i64: vocabs_dev,
@@ -1684,6 +1743,50 @@ mod tests {
         let mut out = vec![0u8; len];
         copy_from_device_sync(&mut out, ptr).unwrap();
         out
+    }
+
+    #[test]
+    #[ignore = "requires CUDA and scripts/gen_qwen4_synth.py --aeon4 --out /tmp/aeon4-synth"]
+    fn aeon4_native_upload() {
+        let dir = PathBuf::from(
+            std::env::var_os("BARE_AEON4_SYNTH").unwrap_or_else(|| "/tmp/aeon4-synth".into()),
+        );
+        let inspect = crate::Qwen4Inspect::from_dir(&dir).unwrap();
+        assert_eq!(inspect.config.native_fp8_projections, 48);
+        let ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+        let guard = MemoryGuard::new(MemoryGuardConfig::default());
+        let map = index_names(&dir);
+        for extra in [false, true] {
+            let w = Qwen4Weights::from_dir(&dir, &ctx, &guard, extra).unwrap();
+            let planned = Qwen4Weights::planned_gpu_bytes(&dir, &inspect.config, extra).unwrap();
+            assert_eq!(planned, w.total_gpu_bytes());
+            if !extra {
+                assert_eq!(
+                    planned,
+                    inspect.text_payload_bytes() + 8 * inspect.ple_shards.tensors
+                );
+            }
+            assert_eq!(w.lm_head.scale_ptr().is_some(), extra);
+            assert_eq!(w.stats.fp8_tensors, if extra { 3 } else { 0 });
+            let gate = &w.layers[0].moe.shared_gate;
+            let name = format!("{TEXT_PREFIX}layers.0.mlp.shared_expert.gate_proj.weight");
+            let codes = raw_view(&dir, &map, &name);
+            let scales = raw_view(&dir, &map, &format!("{name}_scale"));
+            assert_eq!(device_bytes(gate.weight_ptr(), codes.len()), codes);
+            assert_eq!(
+                device_bytes(gate.scale_ptr().unwrap(), scales.len()),
+                scales
+            );
+            let ple = w.layers[1].ple.as_ref().unwrap();
+            let name =
+                format!("{TEXT_PREFIX}layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight");
+            let bytes = raw_view(&dir, &map, &name);
+            assert!(ple.weight_scale.is_none());
+            assert_eq!(
+                device_bytes(ple.shards[0].as_device_ptr(), bytes.len()),
+                bytes
+            );
+        }
     }
 
     fn e4m3_value(code: u8) -> f32 {
@@ -1823,14 +1926,14 @@ mod tests {
         for (i, chunk) in ptrs.as_chunks::<8>().0.iter().enumerate() {
             assert_eq!(
                 u64::from_le_bytes(*chunk),
-                ple.shards_fp8[i].as_device_ptr()
+                ple.shards[i].as_device_ptr()
             );
         }
         assert_eq!(ple.heads_offsets_host.len(), 16);
         assert_eq!(ple.heads_vocab_sizes_host.len(), 16);
         assert_eq!(ple.layer_multipliers_host.len(), 3);
         assert!(ple.layer_multipliers_host.iter().any(|&v| v != 0));
-        assert!(ple.weight_scale > 0.0);
+        assert!(ple.weight_scale.unwrap() > 0.0);
     }
 
     #[test]

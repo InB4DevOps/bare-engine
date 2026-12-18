@@ -21,6 +21,7 @@ pub enum Event {
     Shards(usize, usize),
     Context(usize),
     Experts(&'static str),
+    Dense(&'static str),
     Prefill(usize),
     CacheBytes(u64),
     Shortlist(usize),
