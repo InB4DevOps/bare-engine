@@ -530,6 +530,56 @@ fn gpu() -> Option<Gpu> {
     Some(Gpu { k, s, _ctx: ctx })
 }
 
+#[test]
+fn bf16_ple_gathers_exact_bits_across_shards() {
+    let Some(g) = gpu() else { return };
+    // Eight rows per head; head 8 starts the second shard. Each BF16 lane is distinct.
+    let rows: Vec<u16> = (0..16 * 8 * 128).map(|i| 0x3800 + i).collect();
+    let a = up(&as_bytes(&rows[..64 * 128]));
+    let b = up(&as_bytes(&rows[64 * 128..]));
+    let ptrs = up(&as_bytes(&[p(&a), p(&b)]));
+    let offsets = up(&as_bytes(&(0i64..16).map(|h| 8 * h).collect::<Vec<_>>()));
+    let sizes = up(&as_bytes(&[8i64; 16]));
+    let mult = up(&as_bytes(&[1i64; 3]));
+    let ids = up(&as_bytes(&[1i32, 2, 3, 4]));
+    let hist = up(&as_bytes(&[5u32, 6]));
+    let emb = zeros(4 * 4096);
+    let tab = PleTable {
+        shard_ptrs: p(&ptrs),
+        shard_rows: 64,
+        weight_scale: None,
+        multipliers: p(&mult),
+        vocab_sizes: p(&sizes),
+        offsets: p(&offsets),
+        eos: 0,
+    };
+    // With unit multipliers, each pair is the XOR of the last two and three IDs.
+    let check = |expected: [(usize, usize); 4]| {
+        let actual = g.dl_u16(p(&emb), 4 * 16 * 128);
+        for (t, (bigram, trigram)) in expected.into_iter().enumerate() {
+            for h in 0..16 {
+                let src = (8 * h + if h < 8 { bigram } else { trigram }) * 128;
+                let dst = (16 * t + h) * 128;
+                assert_eq!(
+                    &actual[dst..dst + 128],
+                    &rows[src..src + 128],
+                    "token {t}, head {h}"
+                );
+            }
+        }
+    };
+    // Tree paths: 1 -> 2 -> 4 and 1 -> 3. Verification must not commit history.
+    let parents = up(&as_bytes(&[-1i32, 0, 0, 1]));
+    g.k.ple_hash_gather_tree(&g.s, &tab, p(&hist), p(&ids), p(&parents), 4, p(&emb))
+        .unwrap();
+    check([(7, 2), (3, 5), (2, 4), (6, 7)]);
+    assert_eq!(g.dl_i32(p(&hist), 2), [5, 6]);
+    g.k.ple_hash_gather(&g.s, &tab, p(&hist), p(&ids), 4, 0, p(&emb), true)
+        .unwrap();
+    check([(7, 2), (3, 5), (1, 0), (7, 5)]);
+    assert_eq!(g.dl_i32(p(&hist), 2), [3, 4]);
+}
+
 fn up(bytes: &[u8]) -> DeviceBuffer {
     let b = DeviceBuffer::alloc(bytes.len().max(256)).unwrap();
     copy_to_device_sync(b.as_device_ptr(), bytes).unwrap();
@@ -725,7 +775,7 @@ impl Model {
         PleTable {
             shard_ptrs: self.put(&format!("{pe}.ptrs"), &as_bytes(&ptrs)),
             shard_rows: rows,
-            weight_scale: scale,
+            weight_scale: Some(scale),
             multipliers: self.w(&format!("{pe}.layer_multipliers")),
             vocab_sizes: self.w(&format!("{pe}.ngram_heads_vocab_sizes")),
             offsets: self.w(&format!("{pe}.ngram_heads_offsets")),

@@ -949,13 +949,13 @@ extern "C" __global__ void qwen4_hc_combine_rmsnorm_bf16(
 }
 
 // =======================================================================================
-// 4.4 PLE n-gram hash + FP8 gather.
+// 4.4 PLE n-gram hash + scaled FP8 or unscaled BF16 gather.
 // Token history: full = hist[0], hist[1], ids[0..M) (hist[1] is the newest committed id).
 // For row t: tok0 = ids[t], tok1 = full[t+1], tok2 = (tok1 == eos) ? eos : full[t].
 // (An eos in the window ends the segment; substituting eos for an eos is a no-op, so only
 // tok2 needs the check.) Bigram heads 0..7: tok0*m0 ^ tok1*m1; trigram heads 8..15 add
 // ^ tok2*m2 (int64 wrap-around). row = (key mod vocab[h]) + offset[h], non-negative.
-// emb[t, 128h + j] = bf16(f32(fp8 table[row, j]) * weight_scale).
+// BF16 rows are copied verbatim; E4M3 rows are multiplied by weight_scale.
 // CTA 0 handles rows 0 and 1 (the only rows that read `hist`), CTA b >= 1 handles row b+1,
 // so CTA 0 can update `hist` after its reads when `commit` != 0. grid max(M - 1, 1),
 // block 256 (16 heads x 16 threads x 8 bytes).
@@ -964,7 +964,7 @@ __device__ __forceinline__ void ple_row(int t, uint32_t h0, uint32_t h1, const i
                                         const long long* __restrict__ mult, const long long* __restrict__ vocab,
                                         const long long* __restrict__ offs,
                                         const unsigned long long* __restrict__ shard_ptrs, long long shard_rows,
-                                        float scale, long long* __restrict__ row_ids, bf16* __restrict__ emb,
+                                        float scale, int is_bf16, long long* __restrict__ row_ids, bf16* __restrict__ emb,
                                         int heads, int head_dim, int ngram_heads) {
     const int h = threadIdx.x / 16, sub = threadIdx.x % 16;
     if (h >= heads) return;
@@ -982,8 +982,13 @@ __device__ __forceinline__ void ple_row(int t, uint32_t h0, uint32_t h1, const i
     if (row_ids && sub == 0) row_ids[(long long)t * heads + h] = row;
     const long long shard = row / shard_rows;
     const long long local = row - shard * shard_rows;
-    const uint8_t* src = reinterpret_cast<const uint8_t*>(shard_ptrs[shard]) + local * head_dim;
     bf16* dst = emb + (long long)t * heads * head_dim + h * head_dim;
+    if (is_bf16) {
+        const bf16* src = reinterpret_cast<const bf16*>(shard_ptrs[shard]) + local * head_dim;
+        reinterpret_cast<uint4*>(dst)[sub] = reinterpret_cast<const uint4*>(src)[sub];
+        return;
+    }
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(shard_ptrs[shard]) + local * head_dim;
     for (int j = sub * 8; j < head_dim; j += 128) {
         uint2 u = *reinterpret_cast<const uint2*>(src + j);
         uint8_t b[8];
@@ -999,16 +1004,16 @@ __device__ __forceinline__ void ple_row(int t, uint32_t h0, uint32_t h1, const i
     }
 }
 
-extern "C" __global__ void qwen4_ple_hash_gather_fp8_to_bf16(
+extern "C" __global__ void qwen4_ple_hash_gather(
     uint32_t* __restrict__ hist, const int* __restrict__ ids, int M, int eos, const long long* __restrict__ mult,
     const long long* __restrict__ vocab, const long long* __restrict__ offs,
-    const unsigned long long* __restrict__ shard_ptrs, long long shard_rows, float scale, long long* __restrict__ row_ids,
+    const unsigned long long* __restrict__ shard_ptrs, long long shard_rows, float scale, int is_bf16, long long* __restrict__ row_ids,
     bf16* __restrict__ emb, int commit) {
     const int heads = 16, head_dim = 128, ngram_heads = 8;
     const uint32_t h0 = hist[0], h1 = hist[1];
     if (blockIdx.x == 0) {
-        if (M > 0) ple_row(0, h0, h1, ids, eos, mult, vocab, offs, shard_ptrs, shard_rows, scale, row_ids, emb, heads, head_dim, ngram_heads);
-        if (M > 1) ple_row(1, h0, h1, ids, eos, mult, vocab, offs, shard_ptrs, shard_rows, scale, row_ids, emb, heads, head_dim, ngram_heads);
+        if (M > 0) ple_row(0, h0, h1, ids, eos, mult, vocab, offs, shard_ptrs, shard_rows, scale, is_bf16, row_ids, emb, heads, head_dim, ngram_heads);
+        if (M > 1) ple_row(1, h0, h1, ids, eos, mult, vocab, offs, shard_ptrs, shard_rows, scale, is_bf16, row_ids, emb, heads, head_dim, ngram_heads);
         __syncthreads();
         if (commit && threadIdx.x == 0 && M > 0) {
             hist[0] = M >= 2 ? (uint32_t)ids[M - 2] : h1;
@@ -1016,7 +1021,7 @@ extern "C" __global__ void qwen4_ple_hash_gather_fp8_to_bf16(
         }
     } else {
         const int t = blockIdx.x + 1;
-        if (t < M) ple_row(t, h0, h1, ids, eos, mult, vocab, offs, shard_ptrs, shard_rows, scale, row_ids, emb, heads, head_dim, ngram_heads);
+        if (t < M) ple_row(t, h0, h1, ids, eos, mult, vocab, offs, shard_ptrs, shard_rows, scale, is_bf16, row_ids, emb, heads, head_dim, ngram_heads);
     }
 }
 
@@ -3987,49 +3992,23 @@ __device__ __forceinline__ int tree_ancestors(const int* __restrict__ parents, i
     return d;
 }
 
-// PLE n-gram hash + FP8 gather over a parent-before-child tree (non-committing verify).
-// grid M, block 256 (16 heads x 16 threads x 8 bytes).
-extern "C" __global__ void qwen4_ple_hash_gather_tree_fp8_to_bf16(
+// PLE gather over a parent-before-child tree (non-committing verify).
+// grid M, block 256 (16 heads x 16 threads).
+extern "C" __global__ void qwen4_ple_hash_gather_tree(
     const uint32_t* __restrict__ hist, const int* __restrict__ ids, const int* __restrict__ parents,
     int M, int eos, const long long* __restrict__ mult, const long long* __restrict__ vocab,
     const long long* __restrict__ offs, const unsigned long long* __restrict__ shard_ptrs,
-    long long shard_rows, float scale, bf16* __restrict__ emb) {
+    long long shard_rows, float scale, int is_bf16, bf16* __restrict__ emb) {
     const int t = blockIdx.x;
     if (t >= M) return;
     const int heads = 16, head_dim = 128, ngram_heads = 8;
-    const int h = threadIdx.x / 16, sub = threadIdx.x % 16;
-    if (h >= heads) return;
-    const uint32_t h0 = hist[0], h1 = hist[1];
     const int p1 = __ldg(parents + t);
     const int p2 = p1 >= 0 ? __ldg(parents + p1) : -1;
-    const long long t0 = ids[t];
-    const long long t1 = p1 < 0 ? (long long)h1 : (long long)ids[p1];
-    const long long prev2 = p1 < 0 ? (long long)h0 : (p2 < 0 ? (long long)h1 : (long long)ids[p2]);
-    const long long t2 = (t1 == (long long)eos) ? (long long)eos : prev2;
-    unsigned long long key = (unsigned long long)t0 * (unsigned long long)mult[0];
-    key ^= (unsigned long long)t1 * (unsigned long long)mult[1];
-    if (h >= ngram_heads) key ^= (unsigned long long)t2 * (unsigned long long)mult[2];
-    const long long vs = vocab[h];
-    long long rem = ((long long)key) % vs;
-    if (rem < 0) rem += vs;
-    const long long row = rem + offs[h];
-    const long long shard = row / shard_rows;
-    const long long local = row - shard * shard_rows;
-    const uint8_t* src = reinterpret_cast<const uint8_t*>(shard_ptrs[shard]) + local * head_dim;
-    bf16* dst = emb + (long long)t * heads * head_dim + h * head_dim;
-    for (int j = sub * 8; j < head_dim; j += 128) {
-        uint2 u = *reinterpret_cast<const uint2*>(src + j);
-        uint8_t b[8];
-        *reinterpret_cast<uint2*>(b) = u;
-        uint32_t o[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            uint32_t lo = f2bf(fp8_e4m3_to_f32(b[2 * i]) * scale);
-            uint32_t hi = f2bf(fp8_e4m3_to_f32(b[2 * i + 1]) * scale);
-            o[i] = lo | (hi << 16);
-        }
-        *reinterpret_cast<uint4*>(dst + j) = make_uint4(o[0], o[1], o[2], o[3]);
-    }
+    // Each node is a one-token sequence with its own two-token history.
+    const uint32_t h1 = p1 < 0 ? hist[1] : ids[p1];
+    const uint32_t h0 = p1 < 0 ? hist[0] : (p2 < 0 ? hist[1] : ids[p2]);
+    ple_row(0, h0, h1, ids + t, eos, mult, vocab, offs, shard_ptrs, shard_rows, scale, is_bf16,
+            nullptr, emb + t * heads * head_dim, heads, head_dim, ngram_heads);
 }
 
 // PLE conv + residual add over a verify tree (M <= 8, non-committing). grid 4H / 256, block 256.

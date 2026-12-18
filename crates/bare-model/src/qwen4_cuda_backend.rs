@@ -828,6 +828,8 @@ impl CudaQwen4Backend {
         let shared_input_ready = CudaEvent::new().map_err(e)?;
         let shared_done = CudaEvent::new().map_err(e)?;
         let ik = InklingKernels::load().map_err(e)?;
+        // Native FP8 projections use Qwen4Kernels with each matrix's own scale.
+        // The extra kernels are for the optional FP8 LM head and drafter.
         let fk = if w.fp8_dense {
             Some(Fp8DenseKernels::load().map_err(e)?)
         } else {
@@ -1494,8 +1496,8 @@ impl Qwen4Weights {
                 Qwen4StageWeights::Linear {
                     in_proj_qkv,
                     in_proj_z,
-                    in_proj_a_bf16,
-                    in_proj_b_bf16,
+                    in_proj_a,
+                    in_proj_b,
                     out_proj,
                     ..
                 } => {
@@ -1534,8 +1536,8 @@ impl Qwen4Weights {
                     ));
                     m.insert("z", z);
                     for (name, key, buf) in [
-                        ("a", "in_proj_a", in_proj_a_bf16),
-                        ("b", "in_proj_b", in_proj_b_bf16),
+                        ("a", "in_proj_a", in_proj_a),
+                        ("b", "in_proj_b", in_proj_b),
                     ] {
                         let id = reg.add(hook(
                             format!("{a}.{key}"),
@@ -1544,7 +1546,7 @@ impl Qwen4Weights {
                             0,
                             DN_V_HEADS,
                             true,
-                            bf16_target(buf, DN_V_HEADS),
+                            dense_target(buf),
                         ));
                         m.insert(name, id);
                     }
@@ -1564,7 +1566,7 @@ impl Qwen4Weights {
                     k_proj,
                     v_proj,
                     o_proj,
-                    index_qk_proj_bf16,
+                    index_qk_proj,
                     ..
                 } => {
                     let a = format!("{pre}.self_attn");
@@ -1593,7 +1595,7 @@ impl Qwen4Weights {
                         0,
                         IQK_W,
                         true,
-                        bf16_target(index_qk_proj_bf16, IQK_W),
+                        dense_target(index_qk_proj),
                     ));
                     m.insert("iqk", ix);
                 }
@@ -2165,8 +2167,8 @@ impl Net {
         let Qwen4StageWeights::Linear {
             in_proj_qkv,
             in_proj_z,
-            in_proj_a_bf16,
-            in_proj_b_bf16,
+            in_proj_a,
+            in_proj_b,
             conv1d_bf16,
             norm_bf16,
             out_proj,
@@ -2191,8 +2193,8 @@ impl Net {
             &[
                 (dense(in_proj_qkv), pre, DN_CONV_DIM, DN_CONV_DIM),
                 (dense(in_proj_z), sc.dn_z, DN_O, DN_O),
-                (Dense::bf16(p(in_proj_a_bf16)), a, DN_V_HEADS, DN_V_HEADS),
-                (Dense::bf16(p(in_proj_b_bf16)), b, DN_V_HEADS, DN_V_HEADS),
+                (dense(in_proj_a), a, DN_V_HEADS, DN_V_HEADS),
+                (dense(in_proj_b), b, DN_V_HEADS, DN_V_HEADS),
             ],
             false,
         )?;
@@ -2270,7 +2272,7 @@ impl Net {
             o_proj,
             q_norm_bf16,
             k_norm_bf16,
-            index_qk_proj_bf16,
+            index_qk_proj,
             index_q_norm_bf16,
             index_k_norm_bf16,
         } = stage
@@ -2288,7 +2290,7 @@ impl Net {
                 (dense(q_proj), sc.qg, QG_W, QG_W),
                 (dense(k_proj), sc.kp, KV_W, KV_W),
                 (dense(v_proj), sc.vp, KV_W, KV_W),
-                (Dense::bf16(p(index_qk_proj_bf16)), sc.iqk, IQK_W, IQK_W),
+                (dense(index_qk_proj), sc.iqk, IQK_W, IQK_W),
             ],
             false,
         )?;

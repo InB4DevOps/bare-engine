@@ -1493,6 +1493,7 @@ fn tensor_floats(view: TensorView<'_>) -> Result<Vec<f32>, String> {
 struct Matrix {
     buffer: DeviceBuffer,
     lo: Option<DeviceBuffer>,
+    row_scales: Option<Vec<f32>>,
     n: usize,
     k: usize,
 }
@@ -1506,6 +1507,7 @@ impl Matrix {
         Ok(Self {
             buffer: upload(view.data, stream)?,
             lo: None,
+            row_scales: None,
             n,
             k,
         })
@@ -1532,6 +1534,7 @@ impl Matrix {
         Ok(Self {
             buffer: upload(bytes(&hi), stream)?,
             lo,
+            row_scales: None,
             n,
             k,
         })
@@ -1611,6 +1614,26 @@ impl Math {
             let dest = unsafe { &mut input.as_host_slice_mut::<u16>()[..x.len()] };
             for (slot, &value) in dest.iter_mut().zip(x) {
                 *slot = bf_bits(value);
+            }
+            if let Some(scales) = &matrix.row_scales {
+                self.kernels
+                    .linear_f32_batched(
+                        &self.stream,
+                        input.as_device_ptr(),
+                        matrix.buffer.as_device_ptr(),
+                        m as i32,
+                        matrix.k as i32,
+                        matrix.n as i32,
+                        output.as_device_ptr(),
+                    )
+                    .map_err(cuda_err)?;
+                self.stream.synchronize().map_err(cuda_err)?;
+                // SAFETY: the projection initialized the synchronized f32 scratch.
+                let values = unsafe { &output.as_host_slice::<f32>()[..count] };
+                for (i, dst) in result.iter_mut().enumerate() {
+                    *dst = bf(values[i] * scales[i % matrix.n]);
+                }
+                return Ok(result);
             }
             self.kernels
                 .linear_bf16_batched(
@@ -1692,7 +1715,34 @@ impl<'a> Loader<'a> {
     }
 
     fn matrix(&self, name: &str) -> Result<Matrix, String> {
-        Matrix::from_tensor(self.tensor(name)?, self.stream)
+        let w = self.tensor(name)?;
+        if w.meta.dtype != DType::F8E4M3 {
+            return Matrix::from_tensor(w, self.stream);
+        }
+        let &[n, k] = w.meta.shape.as_slice() else {
+            return Err(format!("{} is not a matrix", w.meta.name));
+        };
+        let scale = self.tensor(&format!("{name}_scale"))?;
+        crate::qwen4_config::validate_row_scale(scale.meta, n)?;
+        // The reference GEMM can represent each E4M3 code exactly in BF16.
+        // Apply its row scale after the FP32 dot product, before BF16 rounding.
+        let table: [u16; 256] = std::array::from_fn(|b| bf_bits(fp8(b as u8)));
+        let codes: Vec<_> = w.data.iter().map(|&b| table[b as usize]).collect();
+        let scales = scale
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect();
+        Ok(Matrix {
+            buffer: upload(bytes(&codes), self.stream)?,
+            lo: None,
+            row_scales: Some(scales),
+            n,
+            k,
+        })
     }
 
     fn weight(&self, name: &str) -> Result<Vec<f32>, String> {
@@ -2276,7 +2326,7 @@ struct PleWeights {
     shards: Vec<String>,
     rows_per_shard: usize,
     row_width: usize,
-    scale: f32,
+    scale: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -2293,6 +2343,7 @@ impl PleWeights {
             .map(|i| format!("{}shard_{i}.weight", table.prefix))
             .collect();
         let first = table.tensor("shard_0.weight")?;
+        first.expect_dtype(c.ple_dtype())?;
         let &[rows_per_shard, row_width] = first.meta.shape.as_slice() else {
             return Err("invalid PLE shard geometry".into());
         };
@@ -2301,6 +2352,14 @@ impl PleWeights {
         {
             return Err("invalid PLE embedding dimension".into());
         }
+        let vocab_sizes = embedding.integers("ngram_heads_vocab_sizes")?;
+        let offsets = embedding.integers("ngram_heads_offsets")?;
+        crate::qwen4_config::validate_ple_ranges(
+            &offsets,
+            &vocab_sizes,
+            rows_per_shard,
+            c.split_ngram_parts,
+        )?;
         Ok(Self {
             key: loader.matrix("key_proj.weight")?,
             value: loader.matrix("value_proj.weight")?,
@@ -2309,12 +2368,14 @@ impl PleWeights {
             conv_norm: loader.weight("norm_conv.weight")?,
             conv: loader.weight("conv1d.weight")?,
             multipliers: embedding.integers("layer_multipliers")?,
-            vocab_sizes: embedding.integers("ngram_heads_vocab_sizes")?,
-            offsets: embedding.integers("ngram_heads_offsets")?,
+            vocab_sizes,
+            offsets,
             shards,
             rows_per_shard,
             row_width,
-            scale: table.scalar("weight_scale")?,
+            scale: (c.ple_dtype() == DType::F8E4M3)
+                .then(|| table.scalar("weight_scale"))
+                .transpose()?,
         })
     }
 
@@ -2330,6 +2391,7 @@ impl PleWeights {
             .iter()
             .map(|name| archive.get(name).map(|(_, t)| t.data))
             .collect::<Result<_, _>>()?;
+        let row_bytes = self.row_width * c.ple_dtype().element_size_bytes();
         let mut output = Vec::with_capacity(c.ple_embed_dim * ids.len());
         for &token in ids {
             let mut hash = i64::from(token).wrapping_mul(self.multipliers[0]);
@@ -2343,12 +2405,21 @@ impl PleWeights {
                 for head in range {
                     let row = hash.rem_euclid(self.vocab_sizes[head]) + self.offsets[head];
                     let row = usize::try_from(row).map_err(|_| "negative PLE row")?;
-                    let offset = row % self.rows_per_shard * self.row_width;
+                    let offset = row % self.rows_per_shard * row_bytes;
                     let data = shard_data
                         .get(row / self.rows_per_shard)
-                        .and_then(|shard| shard.get(offset..offset + self.row_width))
+                        .and_then(|shard| shard.get(offset..offset + row_bytes))
                         .ok_or("PLE table row out of range")?;
-                    output.extend(data.iter().map(|&code| bf(fp8(code) * self.scale)));
+                    if let Some(scale) = self.scale {
+                        output.extend(data.iter().map(|&code| bf(fp8(code) * scale)));
+                    } else {
+                        output.extend(
+                            data.as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|&v| fp(u16::from_le_bytes(v))),
+                        );
+                    }
                 }
             }
             state.ids.rotate_left(1);

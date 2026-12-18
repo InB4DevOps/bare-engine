@@ -357,6 +357,34 @@ fn qwen4_reference_backend_t13() {
     assert!(minimum >= 0.999);
 }
 
+#[test]
+#[ignore = "requires CUDA and scripts/gen_qwen4_synth.py --aeon4 --out /tmp/aeon4-synth"]
+fn aeon4_native_matches_reference() {
+    let _serial = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = PathBuf::from(
+        std::env::var_os("BARE_AEON4_SYNTH").unwrap_or_else(|| "/tmp/aeon4-synth".into()),
+    );
+    let mut oracle = reference(&dir, ExpertMode::W4A4);
+    let mut target = engine(&dir, ExpertMode::W4A4);
+    let ids = fixture("t13").prompt_ids;
+    oracle.prefill(&ids[..11]).unwrap();
+    target.prefill(&ids[..11]).unwrap();
+    assert_eq!(oracle.logits_rows().len(), 11 * target.vocab_size());
+    assert_eq!(target.logits_rows().len(), oracle.logits_rows().len());
+    for (got, expected) in target
+        .logits_rows()
+        .chunks_exact(target.vocab_size())
+        .zip(oracle.logits_rows().chunks_exact(target.vocab_size()))
+    {
+        assert!(cosine(got, expected) >= 0.999);
+    }
+    for &token in &ids[11..] {
+        oracle.decode_step(token).unwrap();
+        target.decode_step(token).unwrap();
+        assert!(cosine(target.logits(), oracle.logits()) >= 0.999);
+    }
+}
+
 /// CUDA graph replay == eager launches, and M = 1 == row 0 of M = 8, bit for bit
 /// (logits and drafter taps), across prefill, decode, verify, commit and device accept.
 #[test]
