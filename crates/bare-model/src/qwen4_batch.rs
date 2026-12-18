@@ -28,6 +28,15 @@ use crate::{
 };
 
 pub const MAX_QWEN4_LANES: usize = 16;
+
+pub fn validate_paged_lanes(lanes: usize) -> Result<(), String> {
+    if !(1..=MAX_QWEN4_LANES).contains(&lanes) {
+        return Err(format!(
+            "Qwen4 paged lanes must be 1..={MAX_QWEN4_LANES}, got {lanes}"
+        ));
+    }
+    Ok(())
+}
 pub const DEFAULT_QWEN4_CONTEXT: usize = 262_144;
 pub const MAX_QWEN4_CONTEXT: usize = 1_048_576;
 const KV_ROW_BYTES: usize = 2 * 256 * 2;

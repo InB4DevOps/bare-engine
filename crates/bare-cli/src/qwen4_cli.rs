@@ -435,41 +435,55 @@ fn has_tokenizer(dir: &Path) -> bool {
     .any(|name| dir.join(name).is_file())
 }
 
+pub fn draft_bytes(dir: &Path, cfg: &Qwen4Config, opts: &Qwen4CliOptions) -> Result<u64, String> {
+    let Some(draft) = resolve_drafter_dir(dir, opts)? else {
+        return Ok(0);
+    };
+    let shortlist = if opts.no_shortlist || !has_tokenizer(dir) {
+        0
+    } else {
+        opts.shortlist_len.min(cfg.vocab_size)
+    };
+    let context = opts
+        .max_seq_len
+        .unwrap_or(DEFAULT_QWEN4_CONTEXT)
+        .min(cfg.max_position_embeddings);
+    bare_model::qwen4_engine::Qwen4Startup::draft_reservation(
+        &draft,
+        cfg,
+        context,
+        opts.fp8_dense,
+        shortlist,
+        opts.lanes,
+    )
+}
+
 /// Dynamic context sizing checked against the Qwen4 memory budget.
 pub fn plan_max_seq_len(
+    dir: &Path,
     cfg: &Qwen4Config,
     opts: &Qwen4CliOptions,
     guard: &MemoryGuard,
 ) -> Result<usize, String> {
-    let mut weights = MemoryGuard::qwen4_active_text_weights_bytes(opts.fp8_dense);
-    if cfg.num_hidden_layers < 40 {
-        weights = (weights * cfg.num_hidden_layers.max(1) as u64) / 40;
-    }
-    let drafter = if opts.use_spec {
-        MemoryGuard::qwen4_drafter_bytes(opts.fp8_dense)
-    } else {
-        0
-    };
+    let weights = bare_model::Qwen4Weights::planned_gpu_bytes(dir, cfg, opts.fp8_dense)?;
+    let drafter = draft_bytes(dir, cfg, opts)?;
     let budget = guard.compute_budget(weights).map_err(|e| e.to_string())?;
-    plan_max_seq_len_from_budget(
+    let plan = cfg.state_layout().budget(
         budget.hard_ceiling_bytes + budget.os_reserve_bytes,
         budget.os_reserve_bytes,
         weights,
         drafter,
         opts.lanes.max(1),
+    );
+    check_context(
+        plan,
         opts.max_seq_len.unwrap_or(DEFAULT_QWEN4_CONTEXT),
         cfg.max_position_embeddings,
     )
 }
 
-/// Pure form of [`plan_max_seq_len`], used for unit tests and the recipe memory table.
-#[allow(clippy::too_many_arguments)]
-pub fn plan_max_seq_len_from_budget(
-    total_bytes: u64,
-    os_reserve_bytes: u64,
-    weights_bytes: u64,
-    drafter_bytes: u64,
-    lanes: usize,
+fn check_context(
+    budget: bare_runtime::mem_guard::Qwen4MemoryBudget,
     requested: usize,
     architecturally_supported: usize,
 ) -> Result<usize, String> {
@@ -480,19 +494,12 @@ pub fn plan_max_seq_len_from_budget(
         return Err(format!("--max-seq-len {requested} exceeds the Qwen4 model context limit"));
     }
     let cap = requested.min(MAX_QWEN4_CONTEXT).min(architecturally_supported.max(1));
-    let budget = MemoryGuard::qwen4_budget(
-        total_bytes,
-        os_reserve_bytes,
-        weights_bytes,
-        drafter_bytes,
-        lanes,
-    );
     if cap > budget.max_context_tokens {
         return Err(format!(
             "--max-seq-len {cap} exceeds the Qwen4 memory budget of {} tokens ({} lanes, {:.2} GiB weights); choose a smaller context or --max-mem-gb",
             budget.max_context_tokens,
-            lanes,
-            weights_bytes as f64 / GIB as f64
+            budget.lanes,
+            budget.weights_bytes as f64 / GIB as f64
         ));
     }
     Ok(cap)
@@ -591,7 +598,7 @@ pub fn load_qwen4_engine(model_dir: &Path, opts: &Qwen4CliOptions) -> Result<Qwe
         max_mem_bytes: opts.max_mem_gb.map(|gb| gb * GIB),
         os_reserve_bytes: opts.os_reserve_gb.map(|gb| gb * GIB),
     });
-    let max_seq_len = plan_max_seq_len(&cfg, opts, &guard)?;
+    let max_seq_len = plan_max_seq_len(model_dir, &cfg, opts, &guard)?;
     startup::report(LoadEvent::Context(max_seq_len));
     let drafter_dir = resolve_drafter_dir(model_dir, opts)?;
     let tap_mode = match std::env::var("BARE_QWEN4_TAP_MODE").ok().as_deref() {
@@ -1153,6 +1160,16 @@ pub fn bench_qwen4(
     }
     let n = bench_iters as f64;
     let output_hash = hash_tokens(&output);
+    let mut execution = crate::execution_json(opts.exec_mode, opts.fp8_dense, true);
+    execution["dense"] = rt.cfg.dense_label(opts.fp8_dense).into();
+    execution["ple"] = if rt.cfg.ple_dtype() == bare_model::DType::BF16 {
+        "bf16"
+    } else {
+        "fp8"
+    }
+    .into();
+    execution["lm_head"] = if opts.fp8_dense { "fp8" } else { "bf16" }.into();
+    execution["native_fp8_projections"] = rt.cfg.native_fp8_projections.into();
     let json = serde_json::json!({
         "model": model_dir.to_string_lossy(),
         "spec": opts.use_spec,
@@ -1166,7 +1183,7 @@ pub fn bench_qwen4(
         "accept_rate_pct": accept / n,
         "mean_k": mean_k / n,
         "output_hash": output_hash,
-        "execution": crate::execution_json(opts.exec_mode, opts.fp8_dense, true),
+        "execution": execution,
         "rss_mib": peak_rss_mib(),
         "gpu_mib": gpu_memory_mib(),
         "lora": rt.lora.default_name(),
@@ -1174,6 +1191,11 @@ pub fn bench_qwen4(
         "lora_scale": rt.lora.scale,
     });
     let mut tags = vec![opts.exec_mode.as_str()];
+    let mut provenance = crate::bench_cli::local_provenance(model_dir, opts.use_spec);
+    if rt.cfg.native_fp8_projections > 0 {
+        tags.extend(["native-fp8", "bf16-ple"]);
+        provenance.quant = "NVFP4 + FP8 + BF16".into();
+    }
     if opts.fp8_dense {
         tags.push("fp8-dense");
     }
@@ -1187,7 +1209,7 @@ pub fn bench_qwen4(
             iterations: samples,
             cold_load_ms: rt.load_ms,
             output_hash: Some(output_hash),
-            provenance: crate::bench_cli::local_provenance(model_dir, opts.use_spec),
+            provenance,
             json,
             presentation,
         },
@@ -2045,6 +2067,7 @@ impl Qwen4MultiLaneServeBackend {
         if opts.lanes <= 1 {
             return Ok(None);
         }
+        bare_model::qwen4_batch::validate_paged_lanes(opts.lanes)?;
         if !has_tokenizer(model_dir) {
             eprintln!("note: Qwen4 synthetic byte-tokenizer checkpoint; using single-lane backend");
             return Ok(None);
@@ -2054,7 +2077,7 @@ impl Qwen4MultiLaneServeBackend {
             max_mem_bytes: opts.max_mem_gb.map(|gb| gb * GIB),
             os_reserve_bytes: opts.os_reserve_gb.map(|gb| gb * GIB),
         });
-        let max_seq_len = plan_max_seq_len(&cfg, opts, &guard)?;
+        let max_seq_len = plan_max_seq_len(model_dir, &cfg, opts, &guard)?;
         startup::report(LoadEvent::Context(max_seq_len));
         let lora = LoraCliConfig::build(&opts.lora_flags, false)?;
         let drafter_dir = resolve_drafter_dir(model_dir, opts)?;
@@ -2366,6 +2389,22 @@ pub fn load_http_serve_backend(
 mod tests {
     use super::*;
 
+    fn plan_max_seq_len_from_budget(
+        total: u64,
+        reserve: u64,
+        weights: u64,
+        draft: u64,
+        lanes: usize,
+        requested: usize,
+        limit: usize,
+    ) -> Result<usize, String> {
+        check_context(
+            MemoryGuard::qwen4_budget(total, reserve, weights, draft, lanes),
+            requested,
+            limit,
+        )
+    }
+
     #[test]
     #[ignore = "set BARE_QWEN4_NATIVE_DIR and BARE_QWEN4_EXTERNAL_DRAFT; requires CUDA"]
     fn native_external_draft_capture_uses_loaded_checkpoint_identity() {
@@ -2594,7 +2633,8 @@ mod tests {
         };
         let result = Qwen4MultiLaneServeBackend::load_http_multilane(&dir, "test".into(), &opts, 0);
         std::fs::remove_dir_all(dir).unwrap();
-        assert!(matches!(result, Err(e) if e.contains("paged lanes")));
+        let error = result.err().expect("too many lanes must fail at startup");
+        assert!(error.contains("paged lanes"), "{error}");
     }
 
     #[test]
@@ -2612,6 +2652,46 @@ mod tests {
             let json = crate::execution_json(mode, false, qwen4);
             assert_eq!(json["reordered_ops"], serde_json::json!(expected));
         }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA and scripts/gen_qwen4_synth.py --aeon4 --out /tmp/aeon4-synth"]
+    fn aeon4_bench_reports_native_precision() {
+        let dir = PathBuf::from(
+            std::env::var_os("BARE_AEON4_SYNTH").unwrap_or_else(|| "/tmp/aeon4-synth".into()),
+        );
+        let opts = Qwen4CliOptions {
+            max_seq_len: Some(512),
+            warmup: 1,
+            iters: 1,
+            ..Qwen4CliOptions::new()
+        };
+        let req = RunRequest {
+            prompt: "What is 2 + 2?".into(),
+            raw: true,
+            max_tokens: 4,
+        };
+        let report = bench_qwen4(
+            &dir,
+            &opts,
+            &req,
+            crate::bench_cli::Presentation {
+                json: true,
+                no_color: true,
+            },
+        )
+        .unwrap();
+        let line = report
+            .lines()
+            .find_map(|s| s.strip_prefix("BARE_BENCH_JSON "))
+            .unwrap();
+        let json: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(json["completion_tokens"], 4);
+        assert_eq!(json["fp8_dense"], false);
+        assert_eq!(json["execution"]["dense"], "fp8+bf16");
+        assert_eq!(json["execution"]["ple"], "bf16");
+        assert_eq!(json["execution"]["lm_head"], "bf16");
+        assert_eq!(json["execution"]["native_fp8_projections"], 48);
     }
 
     #[test]

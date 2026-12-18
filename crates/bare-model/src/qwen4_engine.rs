@@ -68,6 +68,32 @@ pub fn dflash2_live_window_start(len: usize, ctx_ring_len: usize) -> usize {
 }
 
 impl<'a> Qwen4Startup<'a> {
+    /// DFlash2, shortlist and tap reservations across all lanes. Only the
+    /// read-only weight arenas are shared by the paged serving backend.
+    pub fn draft_reservation(
+        dir: &Path,
+        config: &Qwen4Config,
+        context: usize,
+        fp8: bool,
+        shortlist: usize,
+        lanes: usize,
+    ) -> Result<u64, String> {
+        let draft = crate::DFlash2Config::from_dir(dir)?;
+        let lane = draft.qwen4_device_bytes(dir, context, config.vocab_size, fp8, shortlist)?;
+        let shared = if lanes > 1 {
+            draft.qwen4_shared_bytes(dir, fp8)?
+        } else {
+            0
+        };
+        let taps = tap_bytes(config, context, draft.num_taps())?;
+        lane.checked_sub(shared)
+            .and_then(|n| n.checked_add(taps))
+            .and_then(|n| n.checked_mul(lanes.max(1)))
+            .and_then(|n| n.checked_add(shared))
+            .map(|n| n as u64)
+            .ok_or_else(|| "invalid Qwen4 draft reservation".into())
+    }
+
     pub(crate) fn reservations(
         &self,
         config: &Qwen4Config,
@@ -788,14 +814,10 @@ impl Qwen4Engine {
         mode: crate::ExecMode,
     ) -> Result<Vec<Box<dyn crate::qwen4_batch::Qwen4ServingLane>>, String> {
         use crate::qwen4_batch::{
-            Qwen4PagedKvPool, Qwen4PagedLane, Qwen4SpecLane, MAX_QWEN4_LANES,
+            validate_paged_lanes, Qwen4PagedKvPool, Qwen4PagedLane, Qwen4SpecLane,
         };
         let rows = configured_prefill_rows_from_env()?;
-        if !(1..=MAX_QWEN4_LANES).contains(&lanes) {
-            return Err(format!(
-                "Qwen4 paged lanes must be 1..={MAX_QWEN4_LANES}, got {lanes}"
-            ));
-        }
+        validate_paged_lanes(lanes)?;
         let device = CudaDevice::get(device_ordinal).map_err(cuda_err)?;
         let ctx = CudaContext::primary(&device).map_err(cuda_err)?;
         let weights = CudaQwen4Backend::load_weights(dir, &ctx, fp8_dense, guard)?;

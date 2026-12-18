@@ -170,6 +170,7 @@ impl Screen {
             }
             Event::Shards(i, n) => self.progress = Some((i, n)),
             Event::Experts(kind) => self.quant = self.quant.replacen("NVFP4", kind, 1),
+            Event::Dense(kind) => self.quant = format!("NVFP4 + {}", kind.to_ascii_uppercase()),
             Event::Context(n) => self.context = Some(n),
             Event::Prefill(n) => self.prefill = Some(n),
             Event::CacheBytes(n) => self.cache = Some(n),

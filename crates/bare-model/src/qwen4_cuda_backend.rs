@@ -210,6 +210,28 @@ impl PrefillBudget {
     }
 }
 
+const DN_STATE_BYTES: usize = 3 * DN_CONV_DIM * 2 + DN_V_HEADS * DN_HEAD_DIM * DN_HEAD_DIM * 4;
+const PLE_HISTORY_BYTES: usize = PLE_CONV_STATE * RESID * 2;
+const INDEX_PAD: usize = 16;
+const EXTRA_BLOCKS: usize = 4;
+
+impl Qwen4Config {
+    /// Standalone state estimate at index-block boundaries. The allocation
+    /// planner additionally rounds partial blocks and paged serving pools.
+    pub fn state_layout(&self) -> bare_runtime::mem_guard::Qwen4StateLayout {
+        let qsa = self.full_attention_layers().len();
+        let fixed = (self.num_hidden_layers - qsa) * DN_STATE_BYTES
+            + self.ple_layer_ids.len() * (16 + PLE_HISTORY_BYTES)
+            + qsa * (INDEX_PAD + EXTRA_BLOCKS) * IDX_HEAD_DIM * 2
+            + (self.vocab_size * 4).max(16);
+        bare_runtime::mem_guard::Qwen4StateLayout {
+            fixed: fixed as u64,
+            per_token: (qsa * (KV_W * 4 + IDX_HEAD_DIM * 2 / IDX_RATIO)) as u64,
+            context_limit: self.max_position_embeddings,
+        }
+    }
+}
+
 /// Per-lane scratch, total state, and the part of state allocated up front
 /// in the shared paged KV pool (including block tables).
 fn fixed_state_and_scratch_bytes(
@@ -269,13 +291,12 @@ fn fixed_state_and_scratch_bytes(
         (max_seq_len, d.max_blocks, 0, alloc_pad(8))
     };
     let kv = cadd(table, cmul(qsa_layers, cmul(kv_rows, KV_W * 4)?)?)?;
-    let indexer = cmul(cadd(blocks, 16)?, IDX_HEAD_DIM * 2)?;
-    let dn_per_layer = 3 * DN_CONV_DIM * 2 + DN_V_HEADS * DN_HEAD_DIM * DN_HEAD_DIM * 4;
-    let ple_per_layer = history + PLE_CONV_STATE * RESID * 2;
+    let indexer = cmul(cadd(blocks, INDEX_PAD)?, IDX_HEAD_DIM * 2)?;
+    let ple_per_layer = history + PLE_HISTORY_BYTES;
     let mut state = kv;
     for term in [
         cmul(qsa_layers, indexer)?,
-        cmul(linear_layers, dn_per_layer)?,
+        cmul(linear_layers, DN_STATE_BYTES)?,
         cmul(ple_layers, ple_per_layer)?,
         alloc_pad(cmul(d.vocab, 4)?),
     ] {
@@ -725,7 +746,7 @@ impl CudaQwen4Backend {
         }
         let budget_blocks = c.indexer_budget / c.indexer_compress_ratio;
         let max_sel = cadd(cmul(4, budget_blocks)?, 3)?;
-        let max_blocks = cadd(max_seq_len.div_ceil(IDX_RATIO), 4)?;
+        let max_blocks = cadd(max_seq_len.div_ceil(IDX_RATIO), EXTRA_BLOCKS)?;
         let d = Dims {
             vocab: c.vocab_size,
             topk: c.num_experts_per_tok,
