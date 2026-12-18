@@ -1143,6 +1143,9 @@ impl RawTokenBytes {
         } else {
             dir.join("tokenizer.json")
         };
+        if !path.is_file() && dir.join("tiktoken.model").is_file() {
+            return crate::qwen4_shortlist::tiktoken_pieces(dir).map(Self);
+        }
         let tokenizer =
             tokenizers::Tokenizer::from_file(path).map_err(|error| error.to_string())?;
         let alphabet = crate::tokenizer::byte_level_alphabet();

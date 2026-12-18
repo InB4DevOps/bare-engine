@@ -1076,6 +1076,16 @@ impl TokenVocabulary {
         } else {
             dir.join("tokenizer.json")
         };
+        if !path.is_file() && dir.join("tiktoken.model").is_file() {
+            let mut pieces: Vec<_> = crate::qwen4_shortlist::tiktoken_pieces(dir)?
+                .into_iter()
+                .map(|piece| Some(piece.into_boxed_slice()))
+                .collect();
+            pieces.resize_with(QWEN4_VOCAB_SIZE, || None);
+            let mut vocabulary = Self::new(pieces);
+            vocabulary.is_qwen4 = true;
+            return Ok(vocabulary);
+        }
         let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         let json = serde_json::from_slice(&bytes)
             .map_err(|error| format!("{}: {error}", path.display()))?;

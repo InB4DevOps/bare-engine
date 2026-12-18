@@ -31,6 +31,88 @@ pub struct Qwen4Tokenizer {
     controls: HashMap<String, u32>,
 }
 
+/// Published Qwen4 tokenizers contain base64 byte pieces in merge-rank order.
+/// Build the ByteLevel BPE in memory without running checkpoint Python code.
+fn native_tokenizer(dir: &Path) -> Result<Tokenizer, String> {
+    use tokenizers::models::bpe::{Vocab, BPE};
+    use tokenizers::pre_tokenizers::{
+        byte_level::ByteLevel,
+        sequence::Sequence,
+        split::{Split, SplitPattern},
+    };
+    use tokenizers::SplitDelimiterBehavior;
+
+    let path = dir.join("tokenizer_config.json");
+    let config: Value = serde_json::from_slice(
+        &std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?,
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    let regex = config["pretokenize_regex"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("missing or empty Qwen4 pretokenize_regex")?;
+    let split = Split::new(
+        SplitPattern::Regex(regex.to_owned()),
+        SplitDelimiterBehavior::Isolated,
+        false,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut alphabet = ['\0'; 256];
+    for (&ch, &byte) in crate::tokenizer::byte_level_alphabet() {
+        alphabet[byte as usize] = ch;
+    }
+    let pieces = crate::qwen4_shortlist::tiktoken_pieces(dir)?;
+    let mut vocab = Vocab::default();
+    let mut merges = Vec::with_capacity(pieces.len());
+    for (rank, bytes) in pieces.iter().enumerate() {
+        let piece: String = bytes.iter().map(|&b| alphabet[b as usize]).collect();
+        // All pairs producing this piece have its rank. Whole pre-token matches
+        // also work for vocabulary entries with no binary decomposition.
+        for (i, _) in piece.char_indices().skip(1) {
+            let (left, right) = piece.split_at(i);
+            if vocab.contains_key(left) && vocab.contains_key(right) {
+                merges.push((left.to_owned(), right.to_owned()));
+            }
+        }
+        if vocab.insert(piece, rank as u32).is_some() {
+            return Err(format!("duplicate tiktoken piece at rank {rank}"));
+        }
+    }
+    if alphabet
+        .iter()
+        .any(|ch| !vocab.contains_key(&ch.to_string()))
+    {
+        return Err("Qwen4 vocabulary is missing a byte token".into());
+    }
+    let bpe = BPE::builder()
+        .vocab_and_merges(vocab, merges)
+        .ignore_merges(true)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut tokenizer = Tokenizer::new(bpe);
+    let byte_level = ByteLevel::new(false, false, false);
+    tokenizer.with_pre_tokenizer(Some(Sequence::new(vec![split.into(), byte_level.into()])));
+    tokenizer.with_decoder(Some(byte_level));
+    let special: Vec<_> = (BASE_VOCAB_SIZE..VOCAB_SIZE)
+        .map(|id| {
+            let name = config["added_tokens_decoder"][id.to_string()]["content"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("<|reserved_token_{id}|>"));
+            AddedToken::from(name, true)
+        })
+        .collect();
+    tokenizer.add_special_tokens(&special);
+    // The tokenizer skips duplicates and reuses IDs for ordinary BPE pieces.
+    // Check the declared positions before reading back the assigned IDs.
+    for (id, token) in (BASE_VOCAB_SIZE..VOCAB_SIZE).zip(&special) {
+        if tokenizer.token_to_id(&token.content) != Some(id) {
+            return Err(format!("expected control {:?} at ID {id}", token.content));
+        }
+    }
+    Ok(tokenizer)
+}
+
 impl Qwen4Tokenizer {
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, String> {
         let dir = dir.as_ref();
@@ -40,8 +122,11 @@ impl Qwen4Tokenizer {
         } else {
             dir.join("tokenizer.json")
         };
-        let mut literal =
-            Tokenizer::from_file(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut literal = if !path.is_file() && dir.join("tiktoken.model").is_file() {
+            native_tokenizer(dir).map_err(|error| format!("{}: {error}", dir.display()))?
+        } else {
+            Tokenizer::from_file(&path).map_err(|error| format!("{}: {error}", path.display()))?
+        };
         let added = literal.get_added_tokens_decoder();
         let mut controls = HashMap::new();
         let mut special = Vec::new();
@@ -1591,6 +1676,118 @@ print(json.dumps(oracle, ensure_ascii=False))
             }
         }
         json!([normal, calls])
+    }
+
+    #[test]
+    fn native_tiktoken_preserves_merge_order_bytes_and_controls() {
+        use base64::prelude::{Engine as _, BASE64_STANDARD};
+        use std::fs;
+
+        let dir = env::temp_dir().join(format!("bare-qwen4-native-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut ranks = String::new();
+        for byte in 0..=255u8 {
+            writeln!(ranks, "{} {byte}", BASE64_STANDARD.encode([byte])).unwrap();
+        }
+        // "ab" outranks "bc". Pad with unique binary pieces outside our test strings.
+        ranks.push_str("YWI= 256\nYmM= 257\n");
+        for id in 258..BASE_VOCAB_SIZE {
+            writeln!(ranks, "{} {id}", BASE64_STANDARD.encode(id.to_be_bytes())).unwrap();
+        }
+        fs::write(dir.join("tiktoken.model"), ranks).unwrap();
+        let mut config = json!({
+            "pretokenize_regex": r"\p{L}+",
+            "added_tokens_decoder": {
+                "248044": {"content": "<|endoftext|>"},
+                "248045": {"content": "<|im_start|>"},
+                "248046": {"content": "<|im_end|>"},
+                "248058": {"content": "<tool_call>"},
+                "248059": {"content": "</tool_call>"},
+                "248068": {"content": "<think>"},
+                "248069": {"content": "</think>"}
+            }
+        });
+        let path = dir.join("tokenizer_config.json");
+        fs::write(&path, config.to_string()).unwrap();
+        let tokenizer = Qwen4Tokenizer::from_dir(&dir).unwrap();
+        let text = "abcé<|im_end|>";
+        let ids = tokenizer.tokenize_segment(text, true).unwrap();
+        assert_eq!(ids, [256, 99, 195, 169, 248046]);
+        assert_eq!(tokenizer.decode(&ids).unwrap(), text);
+        assert_eq!(
+            tokenizer.tokenize_segment("<think>", false).unwrap(),
+            [60, 116, 104, 105, 110, 107, 62]
+        );
+        drop(tokenizer);
+
+        let mut blank = config.clone();
+        blank["pretokenize_regex"] = json!("");
+        fs::write(&path, blank.to_string()).unwrap();
+        assert!(Qwen4Tokenizer::from_dir(&dir).is_err(), "empty regex accepted");
+
+        // A duplicate name must not silently shift later control IDs.
+        config["added_tokens_decoder"]["248070"] = json!({"content": "<think>"});
+        config["added_tokens_decoder"]["248071"] = json!({"content": "<custom>"});
+        config["added_tokens_decoder"]["248319"] = json!({"content": "<last>"});
+        fs::write(&path, config.to_string()).unwrap();
+        assert!(Qwen4Tokenizer::from_dir(&dir).is_err(), "duplicate control accepted");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_tiktoken_rejects_malformed_metadata_and_ranks() {
+        let dir = env::temp_dir().join(format!("bare-qwen4-invalid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("tokenizer_config.json");
+        let model = dir.join("tiktoken.model");
+        std::fs::write(config, r#"{"pretokenize_regex":"."}"#).unwrap();
+        for (ranks, expected) in [
+            ("YQ== 0\nYg== 0\n", "duplicate or empty tiktoken rank"),
+            ("!!! 0\n", "invalid tiktoken piece"),
+            ("YQ== 0\n", "missing tiktoken rank 1"),
+        ] {
+            std::fs::write(&model, ranks).unwrap();
+            let err = Qwen4Tokenizer::from_dir(&dir).err().unwrap();
+            assert!(err.contains(expected), "{err}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "set BARE_QWEN4_REFERENCE_DIR to a local Qwen4 tokenizer with both formats"]
+    fn qwen4_native_tiktoken_matches_compat() {
+        let root = std::path::PathBuf::from(env::var_os("BARE_QWEN4_REFERENCE_DIR").unwrap());
+        let dir = env::temp_dir().join(format!("bare-qwen4-tiktoken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in ["tiktoken.model", "tokenizer_config.json"] {
+            std::fs::copy(root.join(file), dir.join(file)).unwrap();
+        }
+        let native = Qwen4Tokenizer::from_dir(&dir).unwrap();
+        let compat = Qwen4Tokenizer::from_dir(root.join("tokenizer-compat")).unwrap();
+        assert_eq!(
+            native
+                .tokenize_segment("hello world<|im_end|>", true)
+                .unwrap(),
+            [14556, 1814, 248046]
+        );
+        for text in [
+            "I’m testing Rust's byte-pair encodings.\n\t123456!  ",
+            "你好 🙂 新加坡, déjà vu 🌍",
+            "<|im_start|>assistant\n<think></think><tool_call><|reserved_token_248319|>",
+            "fn main() { println!(\"{}\", 123); }\r\n",
+        ] {
+            for special in [false, true] {
+                let ids = native.tokenize_segment(text, special).unwrap();
+                assert_eq!(
+                    ids,
+                    compat.tokenize_segment(text, special).unwrap(),
+                    "{text}"
+                );
+                assert_eq!(native.decode(&ids).unwrap(), text);
+            }
+        }
+        crate::structured::TokenVocabulary::from_dir(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // Run explicitly with BARE_QWEN4_REFERENCE_DIR set when the model lives elsewhere.

@@ -425,6 +425,16 @@ pub fn resolve_drafter_dir(model_dir: &Path, opts: &Qwen4CliOptions) -> Result<O
     }
 }
 
+fn has_tokenizer(dir: &Path) -> bool {
+    [
+        "tokenizer.json",
+        "tokenizer-compat/tokenizer.json",
+        "tiktoken.model",
+    ]
+    .iter()
+    .any(|name| dir.join(name).is_file())
+}
+
 /// Dynamic context sizing checked against the Qwen4 memory budget.
 pub fn plan_max_seq_len(
     cfg: &Qwen4Config,
@@ -517,11 +527,12 @@ enum Qwen4Text {
 }
 
 impl Qwen4Text {
-    fn from_dir(dir: &Path, vocab: usize) -> Self {
-        match Qwen4Tokenizer::from_dir(dir) {
-            Ok(t) => Self::Real(Box::new(t)),
-            Err(_) => Self::Byte { vocab },
+    fn from_dir(dir: &Path, vocab: usize) -> Result<Self, String> {
+        // Only the reduced-vocabulary test fixture has no tokenizer.
+        if vocab == 8192 && !has_tokenizer(dir) {
+            return Ok(Self::Byte { vocab });
         }
+        Ok(Self::Real(Box::new(Qwen4Tokenizer::from_dir(dir)?)))
     }
 
     fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
@@ -596,10 +607,7 @@ pub fn load_qwen4_engine(model_dir: &Path, opts: &Qwen4CliOptions) -> Result<Qwe
     };
     let drafter_cfg = drafter_dir.as_deref().map(DFlash2Config::from_dir).transpose()?;
     let lora = LoraCliConfig::build(&opts.lora_flags, true)?;
-    let has_tokenizer = model_dir.join("tiktoken.model").is_file()
-        || model_dir.join("tokenizer.json").is_file()
-        || model_dir.join("tokenizer-compat/tokenizer.json").is_file();
-    let shortlist = if drafter_dir.is_some() && has_tokenizer && !opts.no_shortlist {
+    let shortlist = if drafter_dir.is_some() && has_tokenizer(model_dir) && !opts.no_shortlist {
         startup::step(Step::Shortlist);
         let shortlist = DraftShortlist::for_qwen4(model_dir, opts.shortlist_len.min(cfg.vocab_size))?;
         startup::report(LoadEvent::Shortlist(shortlist.token_ids().len()));
@@ -805,7 +813,7 @@ pub fn run_qwen4(model_dir: &Path, opts: &Qwen4CliOptions, req: &RunRequest) -> 
     if !req.raw && opts.system.is_none() && opts.reasoning_effort.is_none() {
         // Plain prompt still renders through the chat template in chat mode.
     }
-    let text = Qwen4Text::from_dir(model_dir, Qwen4Config::from_dir(model_dir)?.vocab_size);
+    let text = Qwen4Text::from_dir(model_dir, Qwen4Config::from_dir(model_dir)?.vocab_size)?;
     let mut rt = load_qwen4_engine(model_dir, opts)?;
     let prompt = render_prompt(&text, &req.prompt, req.raw, opts)?;
     let effort = opts.reasoning_effort.as_deref().map(normalize_reasoning_effort).transpose()?
@@ -1074,7 +1082,7 @@ pub fn bench_qwen4(
     req: &RunRequest,
     presentation: crate::bench_cli::Presentation,
 ) -> Result<String, String> {
-    let text = Qwen4Text::from_dir(model_dir, Qwen4Config::from_dir(model_dir)?.vocab_size);
+    let text = Qwen4Text::from_dir(model_dir, Qwen4Config::from_dir(model_dir)?.vocab_size)?;
     let mut rt = load_qwen4_engine(model_dir, opts)?;
     let prompt = render_prompt(&text, &req.prompt, req.raw, opts)?;
     let effort = opts.reasoning_effort.as_deref().map(normalize_reasoning_effort).transpose()?
@@ -1372,7 +1380,7 @@ impl Qwen4ServeBackend {
         let lora = LoraCliConfig::build(&opts.lora_flags, auto_default)?;
         rt.lora_fp = activate_lora(&mut rt.engine, &lora, lora.default_name(), |_, _| {})?;
         rt.lora = lora.clone();
-        let text = Qwen4Text::from_dir(model_dir, rt.cfg.vocab_size);
+        let text = Qwen4Text::from_dir(model_dir, rt.cfg.vocab_size)?;
         let meta = cache_metadata(&rt)?;
         let l2 = match &opts.ssd_cache {
             Some(cfg) => Some(SsdPrefixTier::open(cfg.clone(), meta.fingerprint())?),
@@ -2039,10 +2047,7 @@ impl Qwen4MultiLaneServeBackend {
         if opts.lanes <= 1 {
             return Ok(None);
         }
-        let has_tokenizer = model_dir.join("tokenizer.json").is_file()
-            || model_dir.join("tiktoken.model").is_file()
-            || model_dir.join("tokenizer-compat/tokenizer.json").is_file();
-        if !has_tokenizer {
+        if !has_tokenizer(model_dir) {
             eprintln!("note: Qwen4 synthetic byte-tokenizer checkpoint; using single-lane backend");
             return Ok(None);
         }
@@ -2505,6 +2510,12 @@ mod tests {
     }
 
     #[test]
+    fn production_vocab_requires_valid_tokenizer() {
+        let invalid = Path::new("/nonexistent-bare-qwen4-tokenizer");
+        assert!(Qwen4Text::from_dir(invalid, 248_320).is_err());
+    }
+
+    #[test]
     fn validate_response_formats() {
         assert!(<Qwen4ServeBackend as InferenceBackend>::validate_response_format(&ResponseFormat::Text).is_ok());
         assert!(<Qwen4ServeBackend as InferenceBackend>::validate_response_format(&ResponseFormat::JsonObject).is_ok());
@@ -2595,7 +2606,8 @@ mod tests {
             os_reserve_gb: Some(2),
             ..Qwen4CliOptions::new()
         };
-        let text = Qwen4Text::from_dir(dir, Qwen4Config::from_dir(dir).unwrap().vocab_size);
+        let text =
+            Qwen4Text::from_dir(dir, Qwen4Config::from_dir(dir).unwrap().vocab_size).unwrap();
         let Some(mut rt) = load_or_skip_for_headroom(load_qwen4_engine(dir, &opts)) else {
             return;
         };
@@ -2648,7 +2660,7 @@ mod tests {
     fn eos_tokens_are_stripped_from_decoded_stream() {
         let dir = Path::new("/home/decapostos/Qwen4-35B-A3B");
         let text = if dir.join("tiktoken.model").is_file() {
-            Qwen4Text::from_dir(dir, 248_320)
+            Qwen4Text::from_dir(dir, 248_320).unwrap()
         } else {
             Qwen4Text::Byte { vocab: 248_320 }
         };
@@ -2684,7 +2696,7 @@ mod tests {
     fn multibyte_characters_stream_whole_one_token_at_a_time() {
         let dir = Path::new("/home/decapostos/Qwen4-35B-A3B");
         let text = if dir.join("tiktoken.model").is_file() {
-            Qwen4Text::from_dir(dir, 248_320)
+            Qwen4Text::from_dir(dir, 248_320).unwrap()
         } else {
             Qwen4Text::Byte { vocab: 248_320 }
         };
