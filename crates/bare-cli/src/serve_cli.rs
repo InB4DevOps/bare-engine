@@ -753,8 +753,13 @@ impl Display {
         self.plan(steps, lanes);
     }
 
-    pub(super) fn qwen3(&self) {
-        self.plan(vec![Step::Plan, Step::Weights, Step::Cache], 1);
+    pub(super) fn single_lane(&self, dflash: bool) {
+        let mut steps = vec![Step::Plan, Step::Weights];
+        if dflash {
+            steps.push(Step::Dflash);
+        }
+        steps.push(Step::Cache);
+        self.plan(steps, 1);
     }
 
     pub(super) fn qwen35(&self, accelerator: &crate::qwen35_cli::Accelerator) {

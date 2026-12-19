@@ -719,6 +719,9 @@ pub trait InferenceBackend {
     /// completion SSE finish/usage frames. Existing backends retain their wire format.
     fn strict_text_api() -> bool where Self: Sized { false }
 
+    /// A template-specific default, used only when the caller omits thinking settings.
+    fn default_reasoning_effort() -> Option<f32> where Self: Sized { None }
+
     fn solospec_loaded(&self) -> bool { false }
 
     /// Configured serving capacity, which can be smaller than the model limit.
@@ -1062,7 +1065,7 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
         parsed.enable_thinking,
         parsed.reasoning_effort.as_ref(),
         None,
-        0.9,
+        B::default_reasoning_effort().unwrap_or(0.9),
     )?;
     thinking.apply_to_history(&mut parsed.messages);
     let stop = parse_stop_sequences(parsed.stop, B::strict_text_api())?;
@@ -2034,9 +2037,13 @@ fn handle_connection<B: BatchInferenceBackend>(
                         &mut stream, "200 OK", "Cache-Control: no-store\r\n", &body,
                     );
                 }
-                ("GET", "/v1/models") => write_json_response(
-                    &mut stream, "200 OK", &catalog.models_json().to_string(),
-                ),
+                ("GET", "/v1/models") => {
+                    let mut models = catalog.models_json();
+                    if let Some(effort) = B::default_reasoning_effort() {
+                        models["default_reasoning_effort"] = json!(effort);
+                    }
+                    write_json_response(&mut stream, "200 OK", &models.to_string());
+                }
                 _ => write_json_response(&mut stream, "404 Not Found", r#"{"error":"not found"}"#),
             }
             if keep {
@@ -2199,7 +2206,9 @@ fn handle_connection<B: BatchInferenceBackend>(
         }
         PostRoute::Messages { count_only } => {
             let parsed = match reject_visual_request(&body, policy.multimodal_rejection)
-                .and_then(|()| anthropic::parse(&body, count_only, B::strict_text_api()))
+                .and_then(|()| anthropic::parse_with_effort(
+                    &body, count_only, B::strict_text_api(), B::default_reasoning_effort().unwrap_or(0.0),
+                ))
                 .and_then(|parsed| {
                     B::validate_response_format(&parsed.params.response_format)?;
                     let wire = policy.ordered_chat

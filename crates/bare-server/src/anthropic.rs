@@ -189,7 +189,14 @@ fn translate_message(msg: &Value, messages: &mut Vec<Value>, strict_text: bool) 
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn parse(body: &[u8], count_only: bool, strict_text: bool) -> Result<Parsed, String> {
+    parse_with_effort(body, count_only, strict_text, 0.0)
+}
+
+pub(crate) fn parse_with_effort(
+    body: &[u8], count_only: bool, strict_text: bool, default_effort: f32,
+) -> Result<Parsed, String> {
     let req: Request = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     if req.model.trim().is_empty() || req.messages.is_empty() {
         return Err("model and a nonempty messages array are required".into());
@@ -237,7 +244,7 @@ pub(crate) fn parse(body: &[u8], count_only: bool, strict_text: bool) -> Result<
         req.enable_thinking,
         req.reasoning_effort.as_ref(),
         native_thinking,
-        0.0,
+        default_effort,
     )?;
     let response_format = match req
         .output_config

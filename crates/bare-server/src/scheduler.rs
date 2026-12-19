@@ -436,6 +436,7 @@ pub trait BatchInferenceBackend {
     fn solospec_loaded(&self) -> bool { false }
     fn max_seq_len(&self) -> Option<usize> { None }
     fn strict_text_api() -> bool where Self: Sized { false }
+    fn default_reasoning_effort() -> Option<f32> where Self: Sized { None }
     fn model_id(&self) -> &str;
     fn listed_models(&self) -> Vec<crate::ServedModelInfo> {
         vec![crate::ServedModelInfo {
@@ -491,6 +492,7 @@ impl<B: InferenceBackend> BatchInferenceBackend for B {
     fn solospec_loaded(&self) -> bool { InferenceBackend::solospec_loaded(self) }
     fn max_seq_len(&self) -> Option<usize> { InferenceBackend::max_seq_len(self) }
     fn strict_text_api() -> bool { B::strict_text_api() }
+    fn default_reasoning_effort() -> Option<f32> { B::default_reasoning_effort() }
     fn request_validator(&self) -> crate::RequestValidator {
         InferenceBackend::request_validator(self)
     }

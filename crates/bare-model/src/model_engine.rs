@@ -121,6 +121,7 @@ pub enum ModelKind {
     Qwen3Moe,
     Qwen35,
     Qwen4Moe,
+    MuseGlimmer,
 }
 
 impl ModelKind {
@@ -130,8 +131,9 @@ impl ModelKind {
             "qwen3_moe" => Ok(Self::Qwen3Moe),
             "qwen3_5" => Ok(Self::Qwen35),
             "qwen4_moe" | "qwen4_moe_text" => Ok(Self::Qwen4Moe),
+            "muse_glimmer" | "muse_glimmer_text" => Ok(Self::MuseGlimmer),
             other => Err(format!(
-                "unsupported model_type {other:?} (supported: inkling2_loop, qwen3_moe, qwen3_5, qwen4_moe, qwen4_moe_text)"
+                "unsupported model_type {other:?} (supported: inkling2_loop, qwen3_moe, qwen3_5, qwen4_moe, qwen4_moe_text, muse_glimmer)"
             )),
         }
     }
@@ -399,5 +401,22 @@ mod tests {
             ModelKind::Qwen4Moe
         );
         assert!(ModelKind::detect_json(r#"{"model_type":"unknown"}"#).is_err());
+    }
+
+    #[test]
+    fn detects_muse_glimmer_model_types() {
+        assert_eq!(ModelKind::from_model_type("muse_glimmer").unwrap(), ModelKind::MuseGlimmer);
+        assert_eq!(ModelKind::from_model_type("muse_glimmer_text").unwrap(), ModelKind::MuseGlimmer);
+        assert_eq!(
+            ModelKind::detect_json(r#"{"model_type":"muse_glimmer"}"#).unwrap(),
+            ModelKind::MuseGlimmer
+        );
+        assert_eq!(
+            ModelKind::detect_json(
+                r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#
+            )
+            .unwrap(),
+            ModelKind::MuseGlimmer
+        );
     }
 }

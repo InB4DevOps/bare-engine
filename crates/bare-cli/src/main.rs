@@ -38,6 +38,7 @@ use bare_server::{
 mod bench_cli;
 mod chat_cli;
 mod monitor_cli;
+mod muse_glimmer_cli;
 mod qwen4_cli;
 mod model_cache;
 use model_cache::{download_hf_file, hf_hub_dir, resolve_model_dir};
@@ -66,6 +67,7 @@ USAGE
 Model and speed
     --spec  --drafter <dflash2|dspark|solospec[:dir]|path>  --draft-steps <auto|1..=7>
     Qwen3.8 SoloSpec: use temperature 0 for greedy drafts. Press m to see counts.
+    Muse Glimmer: --drafter <assistant_dir> uses DFlash-2 for greedy requests.
     -mtp <1..=3>  (qwen3_5; --mtp defaults to 1)
     --fp8-dense  --shortlist-len <N>  --no-shortlist  --exact-prefill
     --max-seq-len <N|512K|1M>  --batch-lanes <1..=16>  --prefix-slots <auto|N>
@@ -282,6 +284,9 @@ fn resolve_decode_model(
     }
     let dir = resolve_model_dir(&spec.to_string_lossy(), use_spec, mtp != 0)?;
     let kind = ModelKind::detect(&dir)?;
+    if kind == ModelKind::MuseGlimmer && use_spec && !matches!(choice, DrafterChoice::Dflash2(Some(_))) {
+        return Err("Muse Glimmer DFlash-2 requires --drafter <assistant_dir>".into());
+    }
     if kind != ModelKind::Qwen35 {
         if matches!(choice, DrafterChoice::SoloSpec(_)) {
             return Err("SoloSpec requires qwen3_5".into());
@@ -594,6 +599,7 @@ fn run_diag(args: &[String]) -> Result<(), String> {
 }
 
 fn run_inspect(args: &[String]) -> Result<(), String> {
+    let mut target_flags = qwen35_cli::TargetOnlyFlags::default();
     let mut mtp = 0;
     let mut model_dir: Option<PathBuf> = None;
     let mut context = None;
@@ -603,6 +609,7 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     let mut lora_flags = qwen4_cli::LoraFlags::default();
     let mut i = 0;
     while i < args.len() {
+        target_flags.observe(&args[i]);
         if lora_flags.parse_flag(args, &mut i)? {
             i += 1;
             continue;
@@ -634,11 +641,19 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare inspect <model_dir_or_hf_repo>"))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), true, mtp != 0)?;
-    if ModelKind::detect(&dir)? == ModelKind::Qwen35 {
+    let kind = ModelKind::detect(&dir)?;
+    if kind == ModelKind::Qwen35 {
         return qwen35_cli::inspect(&dir, context, mem_cfg, mtp);
     }
     if mtp != 0 {
         return Err("--mtp requires qwen3_5".into());
+    }
+    if kind == ModelKind::MuseGlimmer {
+        target_flags.check_muse(false)?;
+        if drafter.is_some() {
+            return Err("Muse Glimmer inspect requires native NVFP4 without adapters or drafters".into());
+        }
+        return muse_glimmer_cli::inspect(&dir, context, mem_cfg);
     }
     if context.is_some() {
         return Err("inspect --max-seq-len requires qwen3_5".into());
@@ -1146,6 +1161,18 @@ fn run_inference(args: &[String]) -> Result<(), String> {
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
     let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
+    if kind == ModelKind::MuseGlimmer {
+        qwen35_flags.check_muse(use_spec)?;
+        if raw_prompt && (system.is_some() || reasoning_effort.is_some()) {
+            return Err("--system and --reasoning-effort require a chat prompt".into());
+        }
+        if let Some(value) = reasoning_effort {
+            muse_glimmer_cli::effort_name(value)?;
+        }
+        let request = muse_glimmer_cli::prompt(prompt, !raw_prompt, system, reasoning_effort, max_tokens);
+        let draft = muse_glimmer_cli::assistant(&drafter_choice, draft_steps);
+        return muse_glimmer_cli::run(&dir, max_seq_len, mem_cfg, draft, request, &sampling);
+    }
     if kind == ModelKind::Qwen35 {
         qwen35_flags.check()?;
         let accelerator = qwen_accelerator(&drafter_choice, use_spec, mtp)?;
@@ -1666,12 +1693,9 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         if !tokens_set {
             tokens = bench_cli::HTTP_DEFAULT_TOKENS;
         }
-        let reasoning_effort = if let Some(value) = reasoning_raw {
-            parse_reasoning_effort_str(&value)?;
-            value
-        } else {
-            "off".to_owned()
-        };
+        if let Some(value) = &reasoning_raw {
+            parse_reasoning_effort_str(value)?;
+        }
         let resolved_url = url
             .filter(|value| !value.is_empty())
             .or_else(|| {
@@ -1695,7 +1719,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             tokens,
             warmup,
             iters: sweep_iters,
-            reasoning_effort,
+            reasoning_effort: reasoning_raw,
             json: emit_json,
             json_out,
         })?;
@@ -1737,6 +1761,17 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         .unwrap_or(0.9);
     let model_spec = model_dir.expect("model path is set");
     let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
+    if kind == ModelKind::MuseGlimmer {
+        qwen35_flags.check_muse(use_spec)?;
+        if reasoning_raw.is_some() {
+            muse_glimmer_cli::effort_name(reasoning_effort)?;
+        }
+        let request = muse_glimmer_cli::prompt(prompt, chat, None, reasoning_raw.map(|_| reasoning_effort), tokens);
+        let draft = muse_glimmer_cli::assistant(&drafter_choice, draft_steps);
+        return muse_glimmer_cli::bench(&dir, max_seq_len, mem_cfg, draft, request, qwen35_cli::BenchOptions {
+            tokens, warmup, iters: iters.max(1), presentation, json_out: json_out.as_deref(), model: &model_spec,
+        });
+    }
     if kind == ModelKind::Qwen35 {
         qwen35_flags.check()?;
         let accelerator = qwen_accelerator(&drafter_choice, use_spec, mtp)?;
@@ -3595,6 +3630,21 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     if prefix_cache_ram_percent.is_some() && (!qwen4 || batch_lanes == 1) {
         return Err("--prefix-cache-ram-percent requires Qwen4 multi-lane serving (--batch-lanes 2..=16)".into());
     }
+    if kind == ModelKind::MuseGlimmer {
+        qwen35_flags.check_muse(engine_options.use_spec)?;
+        if batch_lanes != 1 || prefix_slots.is_some_and(|n| n != 1) {
+            return Err("Muse Glimmer supports one live sequence and one resident prefix".into());
+        }
+        ui.single_lane(matches!(engine_options.drafter_choice, DrafterChoice::Dflash2(Some(_))));
+        serve_config.execution = Some(format!("mode={}; dense=nvfp4; reordered-ops=none", engine_options.exec_mode));
+        let backend = muse_glimmer_cli::Backend::for_chat(
+            &dir, model_spec.to_string_lossy().trim_end_matches('/').to_owned(), &engine_options,
+        )?;
+        if serve_config.on_listening.is_none() {
+            println!("bare serve listening on http://{bind_addr} (muse_glimmer text, max_seq_len={})", backend.capacity());
+        }
+        return serve_http_with_config(&bind_addr, backend, serve_config);
+    }
     if qwen4 {
         let cfg = Qwen4Config::from_dir(&dir)?;
         if cfg.native_fp8_projections > 0 {
@@ -3674,7 +3724,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         );
     }
     if kind == ModelKind::Qwen3Moe {
-        ui.qwen3();
+        ui.single_lane(false);
         warn_no_spec(engine_options.use_spec, engine_options.draft_steps);
         let opts = engine_options.qwen_options();
         let model_id = model_spec
@@ -5057,7 +5107,7 @@ mod bench_http_tests {
         });
         let response = match (method.as_str(), path.as_str()) {
             ("GET", "/v1/models") => {
-                http_ok("application/json", r#"{"data":[{"id":"ctx-live"}]}"#)
+                http_ok("application/json", r#"{"data":[{"id":"ctx-live"}],"default_reasoning_effort":0.99}"#)
             }
             ("POST", "/v1/messages/count_tokens") => {
                 let count = counted_tokens(&body);
@@ -5114,6 +5164,24 @@ mod bench_http_tests {
             ),
         };
         let _ = stream.write_all(&response);
+    }
+
+    #[test]
+    fn muse_glimmer_http_bench_respects_server_effort_and_explicit_overrides() {
+        let (url, log) = spawn_ctx_mock(Some(2048));
+        bench_output(&args(&["--url", &url, "--prompt", "hello"])).unwrap();
+        bench_output(&args(&["--url", &url, "--ctx", "128", "--iters", "1"])).unwrap();
+        bench_output(&args(&["--url", &url, "--prompt", "hello", "--reasoning-effort", "low"])).unwrap();
+        let requests: Vec<serde_json::Value> = log.lock().unwrap().iter()
+            .filter(|item| item.path == "/v1/chat/completions")
+            .map(|item| serde_json::from_str(&item.body).unwrap())
+            .collect();
+        // Single prompt, calibration probe, measured sweep, explicit override.
+        assert_eq!(requests.len(), 4);
+        for request in &requests[..3] {
+            assert!(request.get("reasoning_effort").is_none(), "{request}");
+        }
+        assert_eq!(requests[3]["reasoning_effort"], "low");
     }
 
     #[test]

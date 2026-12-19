@@ -42,10 +42,20 @@ pub(crate) struct HttpBench {
     pub tokens: usize,
     pub warmup: usize,
     pub iters: usize,
-    pub reasoning_effort: String,
+    pub reasoning_effort: Option<String>,
     pub json: bool,
     /// When set, pretty-printed JSON is written here instead of a stdout JSON line.
     pub json_out: Option<String>,
+}
+
+impl HttpBench {
+    fn effort(&self, models: &Value) -> Option<&str> {
+        // Keep the historical benchmark default unless the backend advertises
+        // its own. In that case omit the field so the server applies it.
+        self.reasoning_effort.as_deref().or_else(|| {
+            (!models["default_reasoning_effort"].is_number()).then_some("off")
+        })
+    }
 }
 
 /// Report provenance printed in the header of every `bare bench` report.
@@ -485,7 +495,7 @@ fn median_usize(values: &[usize]) -> usize {
 }
 
 /// UTC calendar date (`YYYY-MM-DD`) derived from the system clock, no external crate needed.
-fn utc_date() -> String {
+pub(super) fn utc_date() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -657,7 +667,7 @@ struct CtxCalibrator {
 }
 
 impl CtxCalibrator {
-    fn new(connection: &HttpConnection, model: &str, effort: &str) -> Self {
+    fn new(connection: &HttpConnection, model: &str, effort: Option<&str>) -> Self {
         let probe = uncached_prompt("Reply with the single word OK.");
         let counted = count_tokens(connection, model, &probe);
         let actual = chat_once(connection, model, &probe, 1, effort).map(|stat| stat.prompt_tokens);
@@ -919,7 +929,8 @@ pub(crate) fn benchmark_ctx_sweep(opts: &HttpBench) -> Result<BenchView, String>
         meta.quant,
         opts.iters.max(1)
     ));
-    let calibrator = CtxCalibrator::new(&connection, &model, &opts.reasoning_effort);
+    let effort = opts.effort(&models);
+    let calibrator = CtxCalibrator::new(&connection, &model, effort);
     let corpus = ctx_corpus(0x5eed_1234_5678_9abc);
     let iters = opts.iters.max(1);
     let mut rows = Vec::with_capacity(opts.ctx_sizes.len());
@@ -968,7 +979,7 @@ pub(crate) fn benchmark_ctx_sweep(opts: &HttpBench) -> Result<BenchView, String>
                 iter + 1,
                 iters
             ));
-            match chat_once(&connection, &model, &prompt, opts.tokens, &opts.reasoning_effort) {
+            match chat_once(&connection, &model, &prompt, opts.tokens, effort) {
                 Ok(sample) => {
                     observed_spec |= sample.mean_k > 0.0 || sample.accept_rate_pct > 0.0;
                     samples.push(sample);
@@ -1158,6 +1169,7 @@ pub(crate) fn benchmark_http(opts: &HttpBench) -> Result<BenchView, String> {
     provenance.solospec_loaded = meta.solospec_loaded;
     let iters = opts.iters.max(1);
     let warmup_tokens = opts.tokens.min(16);
+    let effort = opts.effort(&models);
 
     let view = if let Some(prompt) = &opts.prompt {
         for _ in 0..opts.warmup {
@@ -1166,7 +1178,7 @@ pub(crate) fn benchmark_http(opts: &HttpBench) -> Result<BenchView, String> {
                 &model,
                 prompt,
                 warmup_tokens,
-                &opts.reasoning_effort,
+                effort,
             )?;
         }
         let mut samples = Vec::with_capacity(iters);
@@ -1176,7 +1188,7 @@ pub(crate) fn benchmark_http(opts: &HttpBench) -> Result<BenchView, String> {
                 &model,
                 prompt,
                 opts.tokens,
-                &opts.reasoning_effort,
+                effort,
             )?);
         }
         let snapshot = connection
@@ -1199,7 +1211,7 @@ pub(crate) fn benchmark_http(opts: &HttpBench) -> Result<BenchView, String> {
                 &model,
                 &uncached_prompt(HTTP_CODE_PROMPT),
                 warmup_tokens,
-                &opts.reasoning_effort,
+                effort,
             )?;
         }
         let mut prefill_runs = Vec::with_capacity(iters);
@@ -1212,21 +1224,21 @@ pub(crate) fn benchmark_http(opts: &HttpBench) -> Result<BenchView, String> {
                 &model,
                 &prefill_prompt,
                 1,
-                &opts.reasoning_effort,
+                effort,
             )?);
             code_runs.push(chat_once(
                 &connection,
                 &model,
                 &uncached_prompt(HTTP_CODE_PROMPT),
                 opts.tokens,
-                &opts.reasoning_effort,
+                effort,
             )?);
             prose_runs.push(chat_once(
                 &connection,
                 &model,
                 &uncached_prompt(HTTP_PROSE_PROMPT),
                 opts.tokens,
-                &opts.reasoning_effort,
+                effort,
             )?);
         }
         let snapshot = connection
@@ -1848,17 +1860,19 @@ fn chat_once(
     model: &str,
     prompt: &str,
     max_tokens: usize,
-    reasoning_effort: &str,
+    reasoning_effort: Option<&str>,
 ) -> Result<IterStat, String> {
-    let request = json!({
+    let mut request = json!({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.0,
         "max_tokens": max_tokens,
         "stream": true,
         "stream_options": {"include_usage": true},
-        "reasoning_effort": reasoning_effort,
     });
+    if let Some(effort) = reasoning_effort {
+        request["reasoning_effort"] = json!(effort);
+    }
     let started = Instant::now();
     let body = connection.post("/v1/chat/completions", &request)?;
     let mut reader = BufReader::new(body);
@@ -2465,7 +2479,7 @@ mod tests {
             tokens: 64,
             warmup: 1,
             iters: 2,
-            reasoning_effort: "off".into(),
+            reasoning_effort: None,
             json: false,
             json_out: None,
         };
@@ -2539,7 +2553,7 @@ mod tests {
             tokens: 256,
             warmup: 0,
             iters: 1,
-            reasoning_effort: "off".into(),
+            reasoning_effort: None,
             json: false,
             json_out: None,
         };
@@ -2911,7 +2925,7 @@ mod tests {
             tokens: 256,
             warmup: 0,
             iters: iterations,
-            reasoning_effort: "off".into(),
+            reasoning_effort: None,
             json: false,
             json_out: None,
         };
@@ -3039,7 +3053,7 @@ mod tests {
             tokens: 256,
             warmup: 0,
             iters: 1,
-            reasoning_effort: "off".into(),
+            reasoning_effort: None,
             json: false,
             json_out: None,
         };

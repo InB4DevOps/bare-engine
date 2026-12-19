@@ -47,14 +47,19 @@ fn solospec_stats(engine: &Qwen35Engine, sampling: &SamplingParams) -> Option<So
 
 /// Record explicit flags during parsing (a prompt or path may itself look like a flag).
 #[derive(Default)]
-pub(super) struct TargetOnlyFlags(Option<String>);
+pub(super) struct TargetOnlyFlags {
+    unsupported: Option<String>,
+    system: bool,
+    draft_steps: bool,
+}
 
 impl TargetOnlyFlags {
     pub fn observe(&mut self, flag: &str) {
+        self.system |= flag == "--system";
+        self.draft_steps |= flag == "--draft-steps";
         if matches!(
             flag,
-            "--draft-steps"
-                | "--image"
+            "--image"
                 | "--fp8-dense"
                 | "--exact-prefill"
                 | "--prefill-chunk"
@@ -66,19 +71,33 @@ impl TargetOnlyFlags {
                 | "--default-lora"
                 | "--lora-scale"
                 | "--lora-merge"
-                | "--system"
                 | "--json-schema"
                 | "--verify-baseline"
         ) {
-            self.0.get_or_insert_with(|| flag.to_owned());
+            self.unsupported.get_or_insert_with(|| flag.to_owned());
         }
     }
 
     pub fn check(&self) -> Result<(), String> {
-        if let Some(flag) = &self.0 {
+        if let Some(flag) = self
+            .unsupported
+            .as_deref()
+            .or(self.draft_steps.then_some("--draft-steps"))
+            .or(self.system.then_some("--system"))
+        {
             return Err(format!(
                 "qwen3_5 target-only text inference does not support {flag}"
             ));
+        }
+        Ok(())
+    }
+
+    pub fn check_muse(&self, use_spec: bool) -> Result<(), String> {
+        if self.draft_steps && !use_spec {
+            return Err("Muse Glimmer --draft-steps requires --drafter <assistant_dir>".into());
+        }
+        if let Some(flag) = &self.unsupported {
+            return Err(format!("Muse Glimmer text inference does not support {flag}"));
         }
         Ok(())
     }
@@ -308,10 +327,10 @@ fn request_ids<'a>(
 /// Keep only a suffix that could still become a stop string. Never send a partial
 /// delimiter to an SSE client, even when it spans tokens or ends inside a token.
 #[derive(Default)]
-struct StopText(String);
+pub(super) struct StopText(pub(super) String);
 
 impl StopText {
-    fn push<'a>(&mut self, delta: String, stops: &'a [String]) -> (String, Option<&'a str>) {
+    pub(super) fn push<'a>(&mut self, delta: String, stops: &'a [String]) -> (String, Option<&'a str>) {
         if stops.is_empty() {
             return (delta, None);
         }
@@ -790,34 +809,53 @@ pub(super) fn bench(
     accelerator: &Accelerator,
     opts: BenchOptions<'_>,
 ) -> Result<String, String> {
-    use crate::bench_cli;
     prompt.validate()?;
     let start = Instant::now();
     let mut backend = Backend::load_with_slots(dir, context, mem, accelerator, Some(0))?;
     let cold_load_ms = start.elapsed().as_secs_f64() * 1000.;
     let ids = prompt.encode(&backend)?;
+    let linear = match accelerator {
+        Accelerator::Mtp(_) => Some("MTP"),
+        Accelerator::Dflash2(_) => Some("DFlash2"),
+        _ => None,
+    };
+    bench_engine(dir, &mut backend.engine, &ids, cold_load_ms, opts, linear, |engine, sampling| {
+        let (p, a) = match accelerator {
+            Accelerator::Mtp(_) => engine.mtp_counts(),
+            Accelerator::Dflash2(_) => engine.dflash2_counts(),
+            _ => (0, 0),
+        };
+        (p, a, solospec_stats(engine, sampling))
+    })
+}
+
+pub(super) fn bench_engine<E: BareModelEngine>(
+    dir: &Path,
+    engine: &mut E,
+    ids: &[u32],
+    cold_load_ms: f64,
+    opts: BenchOptions<'_>,
+    linear: Option<&'static str>,
+    stats: impl Fn(&E, &SamplingParams) -> (usize, usize, Option<SoloSpecStats>),
+) -> Result<String, String> {
+    use crate::bench_cli;
     let sampling = SamplingParams::default();
-    let engine = &mut backend.engine;
     for _ in 0..opts.warmup {
         engine.reset_caches()?;
-        generate_stream(engine, &ids, opts.tokens.min(16), &sampling, &mut |_| true)?;
+        generate_stream(engine, ids, opts.tokens.min(16), &sampling, &mut |_| true)?;
     }
     let mut iterations = Vec::new();
     let mut hashes = Vec::new();
     let (mut proposed, mut accepted) = (0, 0);
     for _ in 0..opts.iters {
         engine.reset_caches()?;
-        let gen = generate_stream(engine, &ids, opts.tokens, &sampling, &mut |_| true)?;
+        let gen = generate_stream(engine, ids, opts.tokens, &sampling, &mut |_| true)?;
         hashes.push(format!("{:016x}", super::fnv1a_tokens(&gen.token_ids)));
-        let (p, a) = match accelerator {
-            Accelerator::Mtp(_) => engine.mtp_counts(),
-            Accelerator::Dflash2(_) => engine.dflash2_counts(),
-            _ => (0, 0),
-        };
+        let (p, a, solospec) = stats(engine, &sampling);
         proposed += p;
         accepted += a;
         iterations.push(bench_cli::IterStat {
-            solospec: solospec_stats(engine, &sampling),
+            solospec,
             prompt_tokens: ids.len(),
             cached_tokens: 0,
             output_tokens: gen.token_ids.len(),
@@ -833,11 +871,6 @@ pub(super) fn bench(
             gpu_energy_method: None,
         });
     }
-    let linear = match accelerator {
-        Accelerator::Mtp(_) => Some("MTP"),
-        Accelerator::Dflash2(_) => Some("DFlash2"),
-        _ => None,
-    };
     let mut provenance = bench_cli::local_provenance(dir, linear.is_some());
     provenance.linear_drafter = linear;
     provenance.model = bench_cli::path_label(opts.model);

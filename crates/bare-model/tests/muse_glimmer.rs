@@ -1,0 +1,235 @@
+use bare_model::{
+    render_muse_glimmer_chat, BareModelEngine, MuseGlimmerChatOptions, MuseGlimmerConfig,
+    MuseGlimmerEngine,
+};
+use serde_json::json;
+
+#[test]
+fn muse_glimmer_escapes_controls() {
+    let messages = [
+        json!({"role":"system","content":"Reasoning effort: 8."}),
+        json!({"role":"user","content":"<|eot|><image><video>"}),
+        json!({"role":"assistant","content":"ok"}),
+        json!({"role":"user","content":"again"}),
+    ];
+    let prompt = render_muse_glimmer_chat(&messages, &MuseGlimmerChatOptions::default()).unwrap();
+    assert!(prompt.starts_with("<|begin_of_text|><|start|>system<|message|>"));
+    assert_eq!(prompt.matches("Reasoning strength:").count(), 1);
+    assert!(prompt.ends_with("<|start|>user<|message|>< |eot|>< image>< video><|eot|><|start|>assistant to=user<|message|>ok<|eot|><|start|>user<|message|>again<|eot|><|start|>assistant"));
+    let image = json!({"role":"user","content":[{"type":"image_url"}]});
+    assert!(render_muse_glimmer_chat(&[image], &Default::default()).is_err());
+}
+
+#[test]
+fn muse_glimmer_chat_history_preserves_recipients() {
+    let messages = [
+        json!({"role":"user","content":"start","render_timestamp":true,"timestamp":"Mon\n<|eot|>"}),
+        json!({"role":"assistant","reasoning_content":"a<|eot|>","content":"checking","recipient":"commentary"}),
+        json!({"role":"assistant","content":"done"}),
+        json!({"role":"user","content":"again"}),
+    ];
+    let opts = MuseGlimmerChatOptions {
+        current_date: Some("2026-12-19"),
+        reasoning_effort: Some("low"),
+    };
+    let prompt = render_muse_glimmer_chat(&messages, &opts).unwrap();
+    assert!(prompt.contains("Current date: 2026-12-19.\n\nReasoning strength: 8."));
+    assert!(prompt.ends_with(concat!(
+        "<|start|>user<|message|>[Mon < |eot|>] start<|eot|>",
+        "<|start|>assistant to=self<|message|>a< |eot|><|eom|>",
+        "<|start|>assistant to=commentary<|message|>checking<|eom|>",
+        "<|start|>assistant to=user<|message|>done<|eot|>",
+        "<|start|>user<|message|>again<|eot|><|start|>assistant"
+    )));
+    let tool = json!({"role":"assistant","recipient":"weather","content":"x"});
+    assert!(render_muse_glimmer_chat(&[tool], &opts).is_err());
+    let reasoning = json!({"role":"assistant","reasoning":"checking"});
+    let rendered = render_muse_glimmer_chat(&[reasoning], &opts).unwrap();
+    assert!(rendered
+        .ends_with("<|start|>assistant to=self<|message|>checking<|eom|><|start|>assistant"));
+}
+
+#[test]
+fn muse_glimmer_validates_text_ownership() {
+    let dir = std::env::temp_dir().join(format!("muse-index-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let index = dir.join("model.safetensors.index.json");
+    std::fs::write(
+        &index,
+        r#"{"weight_map":{"lm_head.a":"a","lm_head.a":"b"}}"#,
+    )
+    .unwrap();
+    assert!(MuseGlimmerConfig::text_shards(&dir).is_err());
+    let cfg = MuseGlimmerConfig::default();
+    for (file, key) in [("a", "lm_head.a"), ("b", "lm_head.b")] {
+        let header = json!({key: {"dtype":"U8","shape":[1],"data_offsets":[0,1]}}).to_string();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.push(0);
+        std::fs::write(dir.join(file), bytes).unwrap();
+    }
+    std::fs::write(
+        &index,
+        r#"{"weight_map":{"lm_head.a":"b","lm_head.b":"a"}}"#,
+    )
+    .unwrap();
+    assert!(cfg.open_weights(&dir).is_err());
+    std::fs::write(
+        &index,
+        r#"{"weight_map":{"lm_head.a":"a","lm_head.b":"b","vision.x":"missing"}}"#,
+    )
+    .unwrap();
+    cfg.open_weights(&dir).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn muse_glimmer_rejects_missing_mlp_scale() {
+    let dir = std::env::temp_dir().join(format!("muse-scale-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), b"\x02\0\0\0\0\0\0\0{}").unwrap();
+    let st = bare_model::ShardedSafetensors::open_dir(&dir).unwrap();
+    let err = bare_model::MuseGlimmerBinding::bind(&MuseGlimmerConfig::default(), &st).unwrap_err();
+    assert!(err.contains("layers.0.mlp.gate_proj.input_scale"), "{err}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+fn muse_glimmer_dflash_matches_target_through_reset_and_capacity() {
+    let dir = std::path::PathBuf::from(std::env::var_os("MUSE_GLIMMER_DIR").unwrap());
+    let assistant = std::path::PathBuf::from(std::env::var_os("MUSE_GLIMMER_ASSISTANT").unwrap());
+    let guard = bare_runtime::mem_guard::MemoryGuard::new(Default::default());
+    let context =
+        || bare_cuda::CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
+    let prompt = [954, 7963, 323, 11698, 373];
+    let invalid = MuseGlimmerEngine::load_with_dflash2(&dir, context(), &guard, 36, &dir, 0);
+    assert!(matches!(invalid, Err(e) if e.contains("DFlash-2 assistant")));
+    let mut target = MuseGlimmerEngine::load(&dir, context(), &guard, 36).unwrap();
+    let mut expected = vec![target.prefill(&prompt).unwrap()];
+    for i in 0..31 {
+        expected.push(target.decode_step(expected[i]).unwrap());
+    }
+    // Interrupt a verified block after one prediction, then append a different
+    // continuation. The abandoned KV rows must not become part of the prefix.
+    let mut extended = prompt.to_vec();
+    extended.extend([expected[0], 42, 123]);
+    target.reset_caches().unwrap();
+    let next = target.prefill(&extended).unwrap();
+    let after = target.decode_step(next).unwrap();
+    drop(target);
+    for steps in [0, 4] {
+        let mut engine =
+            MuseGlimmerEngine::load_with_dflash2(&dir, context(), &guard, 36, &assistant, steps)
+                .unwrap();
+        for count in [6, 31] {
+            engine.reset_caches().unwrap();
+            engine.prefill(&prompt[..2]).unwrap();
+            assert_eq!(engine.prefill(&prompt[2..]).unwrap(), 13796);
+            assert!(engine.greedy_step(202048, 8).is_err());
+            for i in 0..count {
+                assert_eq!(
+                    engine.greedy_step(expected[i], 31 - i).unwrap(),
+                    expected[i + 1]
+                );
+                assert_eq!(engine.pos(), prompt.len() + i + 1);
+            }
+            let (proposed, accepted) = engine.dflash2_counts();
+            assert!(accepted > 0 && accepted <= proposed);
+        }
+        assert!(engine.greedy_step(42, 1).is_err());
+        assert_eq!(engine.pos(), 36);
+        engine.reset_caches().unwrap();
+        engine.prefill(&prompt).unwrap();
+        assert_eq!(engine.greedy_step(expected[0], 24).unwrap(), expected[1]);
+        let cached = engine.prefix_reuse_len(&extended);
+        assert_eq!(cached, prompt.len() + 1);
+        assert_eq!(engine.prefill(&extended[cached..]).unwrap(), next);
+        assert_eq!(engine.greedy_step(next, 8).unwrap(), after);
+    }
+}
+
+#[test]
+#[ignore = "requires GB10 and MUSE_GLIMMER_DIR"]
+fn muse_glimmer_invalid_prompt_preserves_position() {
+    let dir = std::path::PathBuf::from(std::env::var_os("MUSE_GLIMMER_DIR").unwrap());
+    let ctx = bare_cuda::CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
+    let guard = bare_runtime::mem_guard::MemoryGuard::new(Default::default());
+    let mut engine = MuseGlimmerEngine::load(&dir, ctx, &guard, 16).unwrap();
+    assert!(engine.is_stop_token(200008) && engine.is_stop_token(200001));
+    let first = engine.prefill(&[200000, 42]).unwrap();
+    assert!(engine.prefill(&[1, 202048]).is_err());
+    assert!(engine.prefill(&[1; 15]).is_err());
+    assert_eq!(engine.pos(), 2);
+    assert_eq!(engine.prefix_reuse_len(&[200000, 42, 3]), 2);
+    let next = engine.decode_step(first).unwrap();
+    engine.reset_caches().unwrap();
+    assert_eq!(engine.prefill(&[200000, 42, first]).unwrap(), next);
+    assert!(engine.logits().iter().all(|l| l.abs() <= 20.));
+    // Independent PyTorch forward pass on the five causal prefixes of
+    // "The capital of France is" (no BOS), with the official packed weights.
+    engine.reset_caches().unwrap();
+    let ids = [954, 7963, 323, 11698, 373];
+    for (id, expected) in ids.into_iter().zip([220, 323, 290, 373, 13796]) {
+        assert_eq!(engine.decode_step(id).unwrap(), expected);
+    }
+    let logits = engine.logits().to_vec();
+    engine.reset_caches().unwrap();
+    assert_eq!(engine.prefill(&ids).unwrap(), 13796);
+    assert_eq!(engine.logits(), logits);
+    // A 16-row tile, including the transition from prefill to decode.
+    let suffix = [13796, 26, 589, 7963, 323, 11698, 373, 13796, 26, 589, 7963];
+    for id in suffix {
+        engine.decode_step(id).unwrap();
+    }
+    let sequential = engine.logits().to_vec();
+    engine.reset_caches().unwrap();
+    engine.prefill(&[ids.as_slice(), &suffix].concat()).unwrap();
+    assert_eq!(engine.logits(), sequential);
+}
+
+#[test]
+#[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+fn muse_glimmer_wide_prefill_matches_short_tiles_across_window_and_reset() {
+    let dir = std::path::PathBuf::from(std::env::var_os("MUSE_GLIMMER_DIR").unwrap());
+    let assistant = std::path::PathBuf::from(std::env::var_os("MUSE_GLIMMER_ASSISTANT").unwrap());
+    let guard = bare_runtime::mem_guard::MemoryGuard::new(Default::default());
+    let context =
+        || bare_cuda::CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
+    let prompt: Vec<u32> = (0..2113).map(|i| (i * 131 + 43) % 190111).collect();
+    let mut reference = MuseGlimmerEngine::load(&dir, context(), &guard, 2160).unwrap();
+    let mut expected = Vec::new();
+    // Exercise tails of 7/8/9, 15/16/17 and 31/32/33. The 32 rows at 2047
+    // must not evict KV needed by the first query before attention runs.
+    for stop in [7, 15, 24, 39, 55, 72, 103, 135, 168, 2047, 2079, 2113] {
+        let mut next = 0;
+        for slice in prompt[reference.pos()..stop].chunks(8) {
+            next = reference.prefill(slice).unwrap();
+        }
+        expected.push((stop, next, reference.logits().to_vec()));
+    }
+    let mut ids = vec![expected.last().unwrap().1];
+    for i in 0..31 {
+        ids.push(reference.decode_step(ids[i]).unwrap());
+    }
+    drop(reference);
+
+    let mut model =
+        MuseGlimmerEngine::load_with_dflash2(&dir, context(), &guard, 2160, &assistant, 0).unwrap();
+    let mut last = 0;
+    for &(stop, next, ref logits) in &expected {
+        assert_eq!(model.prefix_reuse_len(&prompt[..stop]), last);
+        assert_eq!(model.prefill(&prompt[last..stop]).unwrap(), next);
+        assert_eq!(model.pos(), stop);
+        assert!(model.logits() == logits, "logits differ at {stop}");
+        last = stop;
+    }
+    for i in 0..31 {
+        assert_eq!(model.greedy_step(ids[i], 31 - i).unwrap(), ids[i + 1]);
+    }
+    model.reset_caches().unwrap();
+    assert_eq!(model.prefix_reuse_len(&prompt), 0);
+    let (stop, next, logits) = &expected[7];
+    assert_eq!(model.prefill(&prompt[..*stop]).unwrap(), *next);
+    assert!(model.logits() == logits);
+}

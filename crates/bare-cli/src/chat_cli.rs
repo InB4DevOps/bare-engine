@@ -53,6 +53,7 @@ Chat options
 Standalone engine options
     --spec  --drafter <dflash2|dspark|solospec[:dir]|path>  --draft-steps <auto|1..=7>
     Qwen3.8: --drafter solospec uses greedy decoding; sampling uses the target.
+    Muse Glimmer: --drafter <assistant_dir> --temperature 0 enables DFlash-2.
     --mtp <1..=3> (qwen3_5, mutually exclusive with --drafter)
     --fp8-dense  --shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling)  --no-shortlist
     --max-seq-len <N>  --exact-prefill  --max-mem-gb <N>
@@ -64,6 +65,7 @@ Enter /help in chat for interactive commands. End a line with \\ to continue it.
 struct Settings {
     system: Option<String>,
     qwen35: bool,
+    muse_glimmer: bool,
     effort: f32,
     temperature: f32,
     top_p: f32,
@@ -79,6 +81,7 @@ impl Default for Settings {
         Self {
             system: None,
             qwen35: false,
+            muse_glimmer: false,
             effort: 0.0,
             temperature: 0.0,
             top_p: 1.0,
@@ -93,6 +96,7 @@ impl Default for Settings {
 #[derive(Default)]
 struct Options {
     settings: Settings,
+    effort_explicit: bool,
     engine: EngineOptions,
     qwen35_flags: qwen35_cli::TargetOnlyFlags,
     mtp: usize,
@@ -117,6 +121,7 @@ impl Options {
                 "--model" => options.model_id = Some(parse_str_flag(args, &mut i, flag)?),
                 "--system" => options.settings.system = Some(parse_str_flag(args, &mut i, flag)?),
                 "--reasoning-effort" => {
+                    options.effort_explicit = true;
                     options.settings.effort =
                         parse_reasoning_effort_str(&parse_str_flag(args, &mut i, flag)?)?
                 }
@@ -207,6 +212,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             api_key,
             options.model_id.clone(),
         )?;
+        if !options.effort_explicit {
+            if let Some(effort) = http.default_effort {
+                options.settings.effort = effort;
+            }
+        }
         Transport::Http(http)
     } else {
         let model = options
@@ -219,6 +229,17 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         )?;
         let ssd = engine.ssd_config()?;
         let (backend, max_seq_len): (Box<dyn InferenceBackend>, _) = match kind {
+            ModelKind::MuseGlimmer => {
+                options.qwen35_flags.check_muse(engine.use_spec)?;
+                options.settings.muse_glimmer = true;
+                if !options.effort_explicit {
+                    options.settings.effort = crate::muse_glimmer_cli::DEFAULT_EFFORT;
+                }
+                crate::muse_glimmer_cli::effort_name(options.settings.effort)?;
+                let backend = crate::muse_glimmer_cli::Backend::for_chat(&dir, model.to_owned(), engine)?;
+                let len = backend.capacity();
+                (Box::new(backend), len)
+            }
             ModelKind::Qwen35 => {
                 options.qwen35_flags.check()?;
                 bare_model::tokenizer::Qwen35ChatTemplate::validate_effort(options.settings.effort)?;
@@ -955,6 +976,9 @@ fn command(
             parse_reasoning_effort_str(arg).and_then(|effort| {
                 if settings.qwen35 {
                     bare_model::tokenizer::Qwen35ChatTemplate::validate_effort(effort)?;
+                }
+                if settings.muse_glimmer {
+                    crate::muse_glimmer_cli::effort_name(effort)?;
                 }
                 Ok(effort)
             })
@@ -3105,6 +3129,7 @@ fn handle_http_model_command(
 
 struct HttpClient {
     connection: HttpConnection,
+    default_effort: Option<f32>,
     base_model: String,
     model: String,
     available_models: Vec<String>,
@@ -3144,6 +3169,7 @@ impl HttpClient {
         let base_model = discovered.unwrap_or_else(|| active.clone());
         Ok(Self {
             connection,
+            default_effort: response["default_reasoning_effort"].as_f64().map(|n| n as f32),
             base_model,
             model: active,
             available_models,
@@ -3455,6 +3481,7 @@ mod tests {
 
     fn fixture_http(base: &str) -> Transport {
         Transport::Http(HttpClient {
+            default_effort: None,
             connection: HttpConnection::new(
                 "http://127.0.0.1:8080",
                 None,
@@ -4498,6 +4525,7 @@ mod tests {
             drop(stream);
         });
         let client = HttpClient {
+            default_effort: None,
             connection: HttpConnection::new(&url, None, Duration::from_secs(30), Duration::from_secs(30))
                 .unwrap(),
             base_model: "m".into(),
