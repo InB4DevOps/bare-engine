@@ -17,6 +17,13 @@ use serde_json::json;
 const DEFAULT_CONTEXT: usize = 32768;
 pub(super) const DEFAULT_EFFORT: f32 = 0.99;
 
+pub(super) fn assistant(choice: &super::DrafterChoice, steps: usize) -> Option<(&Path, usize)> {
+    match choice {
+        super::DrafterChoice::Dflash2(Some(path)) => Some((path, steps)),
+        _ => None,
+    }
+}
+
 pub(super) fn effort_name(value: f32) -> Result<&'static str, String> {
     match value {
         0.2 => Ok("low"),
@@ -183,6 +190,7 @@ impl Backend {
         model_id: String,
         context: Option<usize>,
         mem: MemoryGuardConfig,
+        draft: Option<(&Path, usize)>,
     ) -> Result<Self, String> {
         startup::step(Step::Plan);
         let tok = Arc::new(tokenizer(dir)?);
@@ -192,7 +200,13 @@ impl Backend {
         let dev = CudaDevice::get(0).map_err(|e| e.to_string())?;
         let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
         startup::step(Step::Weights);
-        let engine = MuseGlimmerEngine::load(dir, ctx, &MemoryGuard::new(mem), cap)?;
+        let guard = MemoryGuard::new(mem);
+        let engine = match draft {
+            Some((path, steps)) => {
+                MuseGlimmerEngine::load_with_dflash2(dir, ctx, &guard, cap, path, steps)?
+            }
+            None => MuseGlimmerEngine::load(dir, ctx, &guard, cap)?,
+        };
         startup::step(Step::Cache);
         Ok(Self {
             engine,
@@ -208,7 +222,8 @@ impl Backend {
         id: String,
         opts: &super::EngineOptions,
     ) -> Result<Self, String> {
-        Self::load(dir, id, opts.max_seq_len, opts.mem_cfg.clone())
+        let draft = assistant(&opts.drafter_choice, opts.draft_steps);
+        Self::load(dir, id, opts.max_seq_len, opts.mem_cfg.clone(), draft)
     }
 
     fn generate(
@@ -252,6 +267,8 @@ impl Backend {
         let mut matched = None;
         let mut error = None;
         let mut connected = true;
+        let (proposed_before, accepted_before) = self.engine.dflash2_counts();
+        let rounds_before = self.engine.dflash2_rounds();
         let gen = generate_prefilled_stream(
             &mut self.engine,
             sampling.history(&ids),
@@ -304,6 +321,10 @@ impl Backend {
             .token_ids
             .last()
             .is_some_and(|&id| self.engine.is_stop_token(id));
+        let (proposed, accepted) = self.engine.dflash2_counts();
+        let proposed = proposed - proposed_before;
+        let accepted = accepted - accepted_before;
+        let rounds = self.engine.dflash2_rounds() - rounds_before;
         let stats = GenerateStats {
             prompt_tokens: ids.len(),
             cached_tokens,
@@ -311,6 +332,8 @@ impl Backend {
             completion_tokens: gen.token_ids.len(),
             ttft_ms: Some(gen.prefill_ms),
             decode_tok_s: Some(gen.decode_tok_s),
+            accept_rate_pct: (proposed > 0).then(|| 100. * accepted as f64 / proposed as f64),
+            mean_k: (rounds > 0).then(|| proposed as f64 / rounds as f64),
             finish_reason: if eos || matched.is_some() {
                 "stop"
             } else {
@@ -366,11 +389,12 @@ pub(super) fn run(
     dir: &Path,
     context: Option<usize>,
     mem: MemoryGuardConfig,
+    draft: Option<(&Path, usize)>,
     p: GenerateParams,
     sampling: &SamplingParams,
 ) -> Result<(), String> {
     let start = Instant::now();
-    let mut backend = Backend::load(dir, String::new(), context, mem)?;
+    let mut backend = Backend::load(dir, String::new(), context, mem, draft)?;
     let load = start.elapsed().as_secs_f64() * 1000.;
     let mut output = String::new();
     let (gen, stats) = backend.generate(&p, sampling, &|| false, &mut |ev| {
@@ -391,16 +415,33 @@ pub(super) fn bench(
     dir: &Path,
     context: Option<usize>,
     mem: MemoryGuardConfig,
+    draft: Option<(&Path, usize)>,
     p: GenerateParams,
     opts: BenchOptions<'_>,
 ) -> Result<String, String> {
     let start = Instant::now();
-    let mut backend = Backend::load(dir, String::new(), context, mem)?;
+    let mut backend = Backend::load(dir, String::new(), context, mem, draft)?;
     let load = start.elapsed().as_secs_f64() * 1000.;
     let ids = request_ids(&backend.tok, &p, backend.capacity())?;
-    bench_engine(dir, &mut backend.engine, &ids, load, opts, None, |_, _| {
-        (0, 0, None)
-    })
+    let label = draft.map(|(_, steps)| {
+        if steps == 0 {
+            "DFlash2 tree"
+        } else {
+            "DFlash2"
+        }
+    });
+    bench_engine(
+        dir,
+        &mut backend.engine,
+        &ids,
+        load,
+        opts,
+        label,
+        |engine, _| {
+            let (proposed, accepted) = engine.dflash2_counts();
+            (proposed, accepted, None)
+        },
+    )
 }
 
 #[test]
@@ -453,6 +494,60 @@ fn muse_glimmer_recipient_boundaries() {
 }
 
 #[test]
+#[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+fn muse_glimmer_serving_reports_drafts_per_request() {
+    let dir = std::env::var_os("MUSE_GLIMMER_DIR").unwrap();
+    let draft = std::env::var_os("MUSE_GLIMMER_ASSISTANT").unwrap();
+    let steps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let observed = steps.clone();
+    let _subscription = startup::observe(
+        false,
+        |n| n.to_string(),
+        move |event| {
+            if let Event::Step(step) = event {
+                observed.borrow_mut().push(step);
+            }
+        },
+    );
+    let mut backend = Backend::load(
+        Path::new(&dir),
+        String::new(),
+        Some(64),
+        Default::default(),
+        Some((Path::new(&draft), 4)),
+    )
+    .unwrap();
+    let mut prompt = vec![954, 7963, 323, 11698, 373];
+    let mut p = GenerateParams {
+        prompt_ids: Some(prompt.clone()),
+        max_tokens: 16,
+        ..Default::default()
+    };
+    let (gen, stats) = backend
+        .generate(&p, &SamplingParams::default(), &|| false, &mut |_| true)
+        .unwrap();
+    let (proposed, accepted) = backend.engine.dflash2_counts();
+    assert!(accepted > 0);
+    assert_eq!(
+        stats.accept_rate_pct,
+        Some(100. * accepted as f64 / proposed as f64)
+    );
+    assert!(matches!(stats.mean_k, Some(k) if k > 0. && k <= 4.));
+    assert_eq!(
+        *steps.borrow(),
+        [Step::Plan, Step::Weights, Step::Dflash, Step::Cache]
+    );
+    prompt.extend_from_slice(&gen.token_ids);
+    p.prompt_ids = Some(prompt);
+    p.max_tokens = 2;
+    let (_, next) = backend
+        .generate(&p, &SamplingParams::default(), &|| false, &mut |_| true)
+        .unwrap();
+    assert!(next.cached_tokens > 0);
+    assert_eq!((next.accept_rate_pct, next.mean_k), (None, None));
+}
+
+#[test]
 #[ignore = "requires GB10 and MUSE_GLIMMER_DIR"]
 fn muse_glimmer_cancel_prefill() {
     let dir = std::env::var_os("MUSE_GLIMMER_DIR").unwrap();
@@ -461,6 +556,7 @@ fn muse_glimmer_cancel_prefill() {
         String::new(),
         Some(128),
         Default::default(),
+        None,
     )
     .unwrap();
     let p = GenerateParams {

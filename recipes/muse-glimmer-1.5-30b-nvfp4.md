@@ -29,6 +29,29 @@ bare run "$MODEL" --raw --prompt 'The capital of France is' --max-tokens 1
 # Output     :  Paris
 ```
 
+## Faster greedy decoding
+
+The optimized NVFP4 kernels run by default. For speculative decoding, download
+the [matching DFlash-2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
+and pass its **local directory** to `chat`, `run`, `bench` or `serve`:
+
+```bash
+ASSISTANT="$PWD/models/glimmer-assistant"
+hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --revision 29586efd3008f8df8f0c6fd573ec283e3cd85e43 --local-dir "$ASSISTANT"
+bare chat "$MODEL" --drafter "$ASSISTANT" --temperature 0 \
+  --max-mem-gb 64 --reasoning-effort low
+bare bench "$MODEL" --drafter "$ASSISTANT" --max-mem-gb 64 \
+  --prompt 'The capital of France is' --tokens 32 --warmup 0 --iters 1
+```
+
+`--draft-steps auto` (default) checks up to three proposals and, when the
+selector scores are close, an alternate branch. Use `--draft-steps 4` to
+check a single chain of four proposals instead (range: 1–7). Only tokens
+verified by the target are emitted. Sampling uses the target distribution.
+The assistant adds about 1.8 GiB including its KV cache and workspace.
+`inspect` reports the target alone.
+
 ## Serve one sequence at a time
 
 ```bash
@@ -72,11 +95,22 @@ bare bench --url http://127.0.0.1:8080 --tokens 96 --warmup 0 --iters 1 \
   other layers attend to the last 2,048 tokens with RoPE. Prefill processes
   up to eight tokens per tile. The engine can reuse a resident prefix when
   the next prompt extends it exactly.
-- Text only. Images, video, tools, structured output, LoRA, speculative
-  decoding, FP8 conversion, alternate prefill modes, SSD prefix caching
+- Text only. Images, video, tools, structured output, LoRA,
+  FP8 conversion, alternate prefill modes, SSD prefix caching
   and multiple serving lanes are unsupported.
 
 ## Verification
+
+On NVIDIA GB10, the optimized target, linear DFlash-2 (`--draft-steps 4`)
+and automatic tree mode all reproduced the original 32-token hash
+`3e6fceddff6aade1` for the raw benchmark above. On a 2,048-token technical
+prose chat prompt with low reasoning effort and no prefix reuse, automatic
+tree mode decoded at 25.4 tokens/s in one run, compared with 10.6 tokens/s
+before optimization (`ac07da3`). Both runs produced the same hash across
+all 256 output tokens, including internal messages. Decode rates exclude
+prompt processing and model load.
+
+### Original target-only baseline
 
 Measured on NVIDIA GB10 with CUDA 13.0.88 and driver 580.178.04, using
 BARE 0.9.2 (working tree based on `2858afb`) and checkpoint revision
@@ -121,10 +155,10 @@ The live HTTP benchmark above processed 164 uncached prompt tokens in
 at 12.13 tokens/s. Both counts include internal messages.
 
 To run the checkpoint-backed tests, set `MUSE_GLIMMER_DIR` to the local
-directory containing `config.json`:
+target directory containing `config.json` and use the assistant from above:
 
 ```bash
-flock /tmp/bare-gpu.lock cargo test --locked -p bare-model -p bare-cuda \
-  --test muse_glimmer -- --include-ignored
-flock /tmp/bare-gpu.lock cargo test --locked -p bare-cli muse_glimmer -- --include-ignored
+export MUSE_GLIMMER_ASSISTANT="$ASSISTANT"
+flock /tmp/bare-gpu.lock cargo test --locked -p bare-model -p bare-cuda -p bare-cli \
+  muse_glimmer -- --include-ignored --test-threads=1
 ```

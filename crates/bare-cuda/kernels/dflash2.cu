@@ -232,6 +232,47 @@ extern "C" __global__ void dflash2_topk16_stage2_f32(
     }
 }
 
+// Top-k can return a sentinel for non-finite logits. Never index a codebook
+// with it, including on subsequent steps that consume a rejected proposal.
+__device__ __forceinline__ void dflash2_score_step(
+    int32_t prev, int p, int vocab,
+    const int32_t* __restrict__ top_ids, const float* __restrict__ top_vals,
+    const uint16_t* __restrict__ h_proj, const uint16_t* __restrict__ pred_cb,
+    const uint16_t* __restrict__ succ_cb, float softcap,
+    float* smem_q, float* cand_scores
+) {
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    bool valid_prev = prev >= 0 && prev < vocab;
+    smem_q[tid] = valid_prev ? bf16_to_f32(pred_cb[(size_t)prev * 256 + tid]) *
+                              bf16_to_f32(h_proj[(size_t)p * 256 + tid]) : NAN;
+    __syncthreads();
+    for (int pass = 0; pass < 2; ++pass) {
+        int j = warp + pass * 8;
+        int32_t cand = top_ids[p * 16 + j];
+        if (cand < 0 || cand >= vocab) {
+            if (lane == 0) cand_scores[j] = NAN;
+            continue;
+        }
+        float dot = 0.0f;
+        const uint16_t* s_row = succ_cb + (size_t)cand * 256;
+        for (int k = 0; k < 8; ++k) {
+            int r = lane + k * 32;
+            dot += smem_q[r] * bf16_to_f32(s_row[r]);
+        }
+        dot = warp_reduce_sum(dot);
+        if (lane == 0) {
+            float score = top_vals[p * 16 + j] + dot;
+            if (softcap > 0.0f && isfinite(score)) {
+                score = softcap * tanhf(score / softcap);
+            }
+            cand_scores[j] = score;
+        }
+    }
+    __syncthreads();
+}
+
 // Sequential CandidateSelector over M = B - 1 draft steps (1 block of 256 threads).
 // out_tokens[0] must already contain the anchor token.
 // Fills out_tokens[1..M] and optionally out_scores[M, 16] (if out_scores != nullptr).
@@ -245,7 +286,7 @@ extern "C" __global__ void dflash2_select_step_f32(
     const uint16_t* __restrict__ pred_cb, // [V_pad, 256] BF16
     const uint16_t* __restrict__ succ_cb, // [V_pad, 256] BF16
     float softcap,
-    int M
+    int M, int vocab
 ) {
     int tid = threadIdx.x;
     int warp = tid >> 5;
@@ -261,44 +302,18 @@ extern "C" __global__ void dflash2_select_step_f32(
     __syncthreads();
 
     for (int p = 0; p < M; ++p) {
-        int32_t prev = prev_token;
-        // tid in 0..255 loads one rank element
-        float q = bf16_to_f32(pred_cb[(size_t)prev * 256 + tid]) *
-                  bf16_to_f32(h_proj[(size_t)p * 256 + tid]);
-        smem_q[tid] = q;
-        __syncthreads();
-
-        // 8 warps handle 2 candidates each (j = warp, warp + 8)
-        for (int pass = 0; pass < 2; ++pass) {
-            int j = warp + pass * 8;
-            int32_t cand = top_ids[p * 16 + j];
-            float dot = 0.0f;
-            const uint16_t* s_row = succ_cb + (size_t)cand * 256;
-            for (int k = 0; k < 8; ++k) {
-                int r = lane + k * 32;
-                dot += smem_q[r] * bf16_to_f32(s_row[r]);
-            }
-            dot = warp_reduce_sum(dot);
-            if (lane == 0) {
-                float score = top_vals[p * 16 + j] + dot;
-                if (softcap > 0.0f) {
-                    score = softcap * tanhf(score / softcap);
-                }
-                cand_scores[j] = score;
-                if (out_scores != nullptr) {
-                    out_scores[p * 16 + j] = score;
-                }
-            }
-        }
-        __syncthreads();
+        dflash2_score_step(prev_token, p, vocab, top_ids, top_vals, h_proj, pred_cb, succ_cb,
+                           softcap, smem_q, cand_scores);
 
         if (warp == 0) {
             float v = (lane < 16) ? cand_scores[lane] : -INFINITY;
             int32_t id = (lane < 16) ? top_ids[p * 16 + lane] : INT32_MAX;
+            if (out_scores != nullptr && lane < 16) out_scores[p * 16 + lane] = v;
+            bool invalid = __any_sync(0xFFFFFFFFu, lane < 16 && !isfinite(v));
             warp_reduce_argmax(v, id);
             if (lane == 0) {
-                out_tokens[p + 1] = id;
-                prev_token = id;
+                prev_token = invalid ? -1 : id;
+                out_tokens[p + 1] = prev_token;
             }
         }
         __syncthreads();
@@ -649,43 +664,6 @@ DFLASH2_NVFP4_HEAD(6)
 DFLASH2_NVFP4_HEAD(7)
 #undef DFLASH2_NVFP4_HEAD
 
-// Candidate scores of selector step p given the previous token (same arithmetic as
-// dflash2_select_step_f32). Whole block (256 threads); scores land in cand_scores[16].
-__device__ __forceinline__ void dflash2_score_step(
-    int32_t prev, int p,
-    const int32_t* __restrict__ top_ids, const float* __restrict__ top_vals,
-    const uint16_t* __restrict__ h_proj, const uint16_t* __restrict__ pred_cb,
-    const uint16_t* __restrict__ succ_cb, float softcap,
-    float* smem_q, float* cand_scores
-) {
-    int tid = threadIdx.x;
-    int warp = tid >> 5;
-    int lane = tid & 31;
-    float q = bf16_to_f32(pred_cb[(size_t)prev * 256 + tid]) *
-              bf16_to_f32(h_proj[(size_t)p * 256 + tid]);
-    smem_q[tid] = q;
-    __syncthreads();
-    for (int pass = 0; pass < 2; ++pass) {
-        int j = warp + pass * 8;
-        int32_t cand = top_ids[p * 16 + j];
-        float dot = 0.0f;
-        const uint16_t* s_row = succ_cb + (size_t)cand * 256;
-        for (int k = 0; k < 8; ++k) {
-            int r = lane + k * 32;
-            dot += smem_q[r] * bf16_to_f32(s_row[r]);
-        }
-        dot = warp_reduce_sum(dot);
-        if (lane == 0) {
-            float score = top_vals[p * 16 + j] + dot;
-            if (softcap > 0.0f) {
-                score = softcap * tanhf(score / softcap);
-            }
-            cand_scores[j] = score;
-        }
-    }
-    __syncthreads();
-}
-
 // Tree-drafting selector: the greedy chain of dflash2_select_step_f32 (same tokens and
 // scores) plus, for every step p, the runner-up candidate alt[p], the top-1 minus top-2
 // score margin, and the greedy successor of alt[p] at step p + 1 (one extra selector pass
@@ -701,7 +679,7 @@ extern "C" __global__ void dflash2_select_step_tree_f32(
     const uint16_t* __restrict__ pred_cb, // [V_pad, 256] BF16
     const uint16_t* __restrict__ succ_cb, // [V_pad, 256] BF16
     float softcap,
-    int M
+    int M, int vocab
 ) {
     int tid = threadIdx.x;
     int warp = tid >> 5;
@@ -718,12 +696,13 @@ extern "C" __global__ void dflash2_select_step_tree_f32(
     __syncthreads();
 
     for (int p = 0; p < M; ++p) {
-        dflash2_score_step(prev_token, p, top_ids, top_vals, h_proj, pred_cb, succ_cb, softcap,
+        dflash2_score_step(prev_token, p, vocab, top_ids, top_vals, h_proj, pred_cb, succ_cb, softcap,
                            smem_q, cand_scores);
         if (warp == 0) {
             float v = (lane < 16) ? cand_scores[lane] : -INFINITY;
             int32_t id = (lane < 16) ? top_ids[p * 16 + lane] : INT32_MAX;
             if (out_scores != nullptr && lane < 16) out_scores[p * 16 + lane] = v;
+            bool invalid = __any_sync(0xFFFFFFFFu, lane < 16 && !isfinite(v));
             float bv = v;
             int32_t bi = id;
             warp_reduce_argmax(bv, bi);
@@ -733,6 +712,7 @@ extern "C" __global__ void dflash2_select_step_tree_f32(
             int32_t i2 = (lane < 16 && id != bi) ? id : INT32_MAX;
             warp_reduce_argmax(v2, i2);
             if (lane == 0) {
+                if (invalid || i2 == INT32_MAX) bi = i2 = -1;
                 out_tokens[p + 1] = bi;
                 prev_token = bi;
                 s_alt[p] = i2;
@@ -744,13 +724,17 @@ extern "C" __global__ void dflash2_select_step_tree_f32(
     }
 
     for (int p = 0; p + 1 < M; ++p) {
-        dflash2_score_step(s_alt[p], p + 1, top_ids, top_vals, h_proj, pred_cb, succ_cb, softcap,
+        dflash2_score_step(s_alt[p], p + 1, vocab, top_ids, top_vals, h_proj, pred_cb, succ_cb, softcap,
                            smem_q, cand_scores);
         if (warp == 0) {
             float v = (lane < 16) ? cand_scores[lane] : -INFINITY;
             int32_t id = (lane < 16) ? top_ids[(p + 1) * 16 + lane] : INT32_MAX;
+            bool invalid = __any_sync(0xFFFFFFFFu, lane < 16 && !isfinite(v));
             warp_reduce_argmax(v, id);
-            if (lane == 0) tree_out[8 + p] = id;
+            if (lane == 0) {
+                tree_out[8 + p] = invalid ? -1 : id;
+                if (invalid) out_tokens[p + 1] = -1;
+            }
         }
         __syncthreads();
     }
@@ -780,7 +764,8 @@ extern "C" __global__ void dflash2_select_step_sampled_f32(
     int top_k,
     float presence,
     float repetition,
-    int vocab
+    int vocab,
+    int codebook_rows
 ) {
     int tid = threadIdx.x;
     __shared__ float smem_q[256];
@@ -797,7 +782,8 @@ extern "C" __global__ void dflash2_select_step_sampled_f32(
     __syncthreads();
 
     for (int p = 0; p < M; ++p) {
-        dflash2_score_step(prev_token, p, top_ids, top_vals, h_proj, pred_cb, succ_cb, softcap,
+        // A padded anchor can index the codebook but cannot be proposed.
+        dflash2_score_step(prev_token, p, codebook_rows, top_ids, top_vals, h_proj, pred_cb, succ_cb, softcap,
                            smem_q, cand_scores);
         if (tid == 0) {
             float v[16];

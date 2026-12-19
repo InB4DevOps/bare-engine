@@ -65,6 +65,8 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/qwen35_fp8_cache.cuh");
     println!("cargo:rerun-if-changed=kernels/qwen35_flash.cuh");
     println!("cargo:rerun-if-changed=kernels/qwen35_solo.cuh");
+    println!("cargo:rerun-if-changed=kernels/muse_glimmer_decode.cuh");
+    println!("cargo:rerun-if-changed=kernels/muse_glimmer_dp4a.cuh");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let nvcc = find_nvcc();

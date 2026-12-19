@@ -88,6 +88,49 @@ fn muse_glimmer_causal_tile_across_wraps() {
 }
 
 #[test]
+fn muse_glimmer_branch_skips_sibling_keys_across_ring_wrap() {
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let m = MuseGlimmerKernels::load().unwrap();
+    // [anchor, A, B, C, alt-A, alt-B]. Uniform attention, sigmoid gate = 1/2.
+    let q = buffer(&vec![0.; 6 * 4096]);
+    let k = buffer(&vec![1.; 6 * 256]);
+    let v = buffer(
+        &[2., 4., 6., 8., 10., 12.]
+            .into_iter()
+            .flat_map(|x| [x; 256])
+            .collect::<Vec<_>>(),
+    );
+    let keys = buffer(&[0.; 16 * 256]);
+    let values = buffer(&[0.; 16 * 256]);
+    let out = buffer(&[0.; 6 * 4096]);
+    m.tree(
+        &s,
+        q.as_device_ptr(),
+        k.as_device_ptr(),
+        v.as_device_ptr(),
+        keys.as_device_ptr(),
+        values.as_device_ptr(),
+        q.as_device_ptr(),
+        out.as_device_ptr(),
+        13,
+        16,
+        500000.,
+        4,
+        6,
+        4,
+        1,
+    )
+    .unwrap();
+    s.synchronize().unwrap();
+    for (i, expected) in [0.25, 0.75, 1.5, 2.5, 1.5, 3.].into_iter().enumerate() {
+        assert_eq!(at(&out, i * 4096), expected);
+    }
+    // Siblings use the same RoPE position, but occupy distinct physical slots.
+    assert_eq!(at(&keys, 14 * 256), at(&keys, 256));
+}
+
+#[test]
 fn muse_glimmer_window_boundary() {
     let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
     let s = CudaStream::new().unwrap();
@@ -116,6 +159,108 @@ fn muse_glimmer_window_boundary() {
         // Uniform attention on 2049 keys, followed by sigmoid(0).
         assert_eq!(first(&out), want);
     }
+}
+
+#[test]
+fn muse_glimmer_packed_projections_match_reference_at_every_tile_width() {
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    let reference = bare_cuda::qwen_kernels::QwenKernels::load().unwrap();
+    let upload = |bytes: &[u8]| {
+        let b = DeviceBuffer::alloc(bytes.len()).unwrap();
+        copy_to_device_sync(b.as_device_ptr(), bytes).unwrap();
+        b
+    };
+    let (k, n) = (6656usize, 16usize);
+    let x = buffer(
+        &(0..8 * k)
+            .map(|i| ((i * 71 % 509) as f32 - 254.) / 32.)
+            .collect::<Vec<_>>(),
+    );
+    let weights = upload(
+        &(0..k * n / 2)
+            .map(|i| (i * 137 + i / 31) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let scales = upload(
+        &(0..k * n / 16)
+            .map(|i| (1 + i * 29 % 126) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let global = upload(&0.125f32.to_le_bytes());
+    let quant = DeviceBuffer::alloc(8 * k * 2).unwrap();
+    let packed = DeviceBuffer::alloc(8 * k * 2).unwrap();
+    let output = DeviceBuffer::alloc(8 * n * 2).unwrap();
+    let expected = DeviceBuffer::alloc(8 * n * 2).unwrap();
+    let w = weights.as_device_ptr();
+    let sc = scales.as_device_ptr();
+    let g = global.as_device_ptr();
+    for rows in 1..=8 {
+        let len = rows * k as u32;
+        mg.quantize(&stream, x.as_device_ptr(), quant.as_device_ptr(), len, 0.5)
+            .unwrap();
+        mg.pack_int(&stream, x.as_device_ptr(), packed.as_device_ptr(), len, 0.5)
+            .unwrap();
+        for (src, input, is_packed) in [
+            (x.as_device_ptr(), x.as_device_ptr(), false),
+            (quant.as_device_ptr(), packed.as_device_ptr(), true),
+        ] {
+            reference
+                .linear_nvfp4_batched(
+                    &stream,
+                    src,
+                    w,
+                    sc,
+                    g,
+                    rows as i32,
+                    k as i32,
+                    n as i32,
+                    expected.as_device_ptr(),
+                )
+                .unwrap();
+            mg.projection(
+                &stream,
+                input,
+                w,
+                sc,
+                g,
+                k as i32,
+                n as i32,
+                output.as_device_ptr(),
+                rows,
+                is_packed,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+            let mut want = vec![0; rows as usize * n * 2];
+            let mut got = want.clone();
+            copy_from_device_sync(&mut want, expected.as_device_ptr()).unwrap();
+            copy_from_device_sync(&mut got, output.as_device_ptr()).unwrap();
+            assert_eq!(got, want, "rows={rows}, packed={is_packed}");
+        }
+    }
+    // Reject unsupported dimensions rather than truncating the grid or indexing
+    // a nonexistent specialization.
+    for (width, outputs, rows) in [(6656, 15, 1), (6655, 16, 1), (6656, 16, 0), (6656, 16, 9)] {
+        assert!(mg
+            .projection(
+                &stream,
+                x.as_device_ptr(),
+                w,
+                sc,
+                g,
+                width,
+                outputs,
+                output.as_device_ptr(),
+                rows,
+                false
+            )
+            .is_err());
+    }
+    assert!(mg
+        .pack_int(&stream, x.as_device_ptr(), packed.as_device_ptr(), 255, 0.5)
+        .is_err());
 }
 
 #[test]

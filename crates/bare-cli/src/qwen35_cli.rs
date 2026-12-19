@@ -50,15 +50,16 @@ fn solospec_stats(engine: &Qwen35Engine, sampling: &SamplingParams) -> Option<So
 pub(super) struct TargetOnlyFlags {
     unsupported: Option<String>,
     system: bool,
+    draft_steps: bool,
 }
 
 impl TargetOnlyFlags {
     pub fn observe(&mut self, flag: &str) {
         self.system |= flag == "--system";
+        self.draft_steps |= flag == "--draft-steps";
         if matches!(
             flag,
-            "--draft-steps"
-                | "--image"
+            "--image"
                 | "--fp8-dense"
                 | "--exact-prefill"
                 | "--prefill-chunk"
@@ -78,7 +79,12 @@ impl TargetOnlyFlags {
     }
 
     pub fn check(&self) -> Result<(), String> {
-        if let Some(flag) = self.unsupported.as_deref().or(self.system.then_some("--system")) {
+        if let Some(flag) = self
+            .unsupported
+            .as_deref()
+            .or(self.draft_steps.then_some("--draft-steps"))
+            .or(self.system.then_some("--system"))
+        {
             return Err(format!(
                 "qwen3_5 target-only text inference does not support {flag}"
             ));
@@ -86,9 +92,12 @@ impl TargetOnlyFlags {
         Ok(())
     }
 
-    pub fn check_muse(&self) -> Result<(), String> {
+    pub fn check_muse(&self, use_spec: bool) -> Result<(), String> {
+        if self.draft_steps && !use_spec {
+            return Err("Muse Glimmer --draft-steps requires --drafter <assistant_dir>".into());
+        }
         if let Some(flag) = &self.unsupported {
-            return Err(format!("Muse Glimmer target-only text inference does not support {flag}"));
+            return Err(format!("Muse Glimmer text inference does not support {flag}"));
         }
         Ok(())
     }

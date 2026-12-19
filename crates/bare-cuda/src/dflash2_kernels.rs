@@ -87,6 +87,8 @@ pub struct SampledSelectParams {
     pub repetition: f32,
     /// Candidates with an id at or above this are never proposed.
     pub vocab: i32,
+    /// Physical row count, including padding that can hold an anchor.
+    pub codebook_rows: i32,
 }
 
 impl Dflash2Kernels {
@@ -274,6 +276,8 @@ impl Dflash2Kernels {
         )
     }
 
+    /// Bounds-check codebook reads against `vocab`. A non-finite score or
+    /// invalid index produces a -1 token, which the caller must reject.
     #[allow(clippy::too_many_arguments)]
     pub fn select_step(
         &self,
@@ -287,6 +291,7 @@ impl Dflash2Kernels {
         mut succ_cb: u64,
         mut softcap: f32,
         mut m: i32,
+        mut vocab: i32,
     ) -> Result<(), CudaError> {
         if m <= 0 {
             return Ok(());
@@ -301,6 +306,7 @@ impl Dflash2Kernels {
             &mut succ_cb as *mut _ as *mut c_void,
             &mut softcap as *mut _ as *mut c_void,
             &mut m as *mut _ as *mut c_void,
+            &mut vocab as *mut _ as *mut c_void,
         ];
         launch_raw(self.select_step, (1, 1, 1), (256, 1, 1), stream, &mut p)
     }
@@ -322,6 +328,7 @@ impl Dflash2Kernels {
         mut succ_cb: u64,
         mut softcap: f32,
         mut m: i32,
+        mut vocab: i32,
     ) -> Result<(), CudaError> {
         if m <= 0 || m > 8 {
             return Ok(());
@@ -337,6 +344,7 @@ impl Dflash2Kernels {
             &mut succ_cb as *mut _ as *mut c_void,
             &mut softcap as *mut _ as *mut c_void,
             &mut m as *mut _ as *mut c_void,
+            &mut vocab as *mut _ as *mut c_void,
         ];
         launch_raw(self.select_step_tree, (1, 1, 1), (256, 1, 1), stream, &mut p)
     }
@@ -363,8 +371,9 @@ impl Dflash2Kernels {
         if m <= 0 || m > 8 {
             return Ok(());
         }
-        let SampledSelectParams { mut temperature, mut top_p, mut top_k, mut presence, mut repetition, mut vocab } =
-            params;
+        let SampledSelectParams {
+            mut temperature, mut top_p, mut top_k, mut presence, mut repetition, mut vocab, mut codebook_rows,
+        } = params;
         let mut p = [
             &mut out_tokens as *mut _ as *mut c_void,
             &mut io as *mut _ as *mut c_void,
@@ -381,6 +390,7 @@ impl Dflash2Kernels {
             &mut presence as *mut _ as *mut c_void,
             &mut repetition as *mut _ as *mut c_void,
             &mut vocab as *mut _ as *mut c_void,
+            &mut codebook_rows as *mut _ as *mut c_void,
         ];
         launch_raw(self.select_step_sampled, (1, 1, 1), (256, 1, 1), stream, &mut p)
     }
@@ -809,6 +819,51 @@ mod tests {
     }
 
     #[test]
+    fn dflash2_rejects_nonfinite_draft_candidates() {
+        let Some(dev) = crate::test_device() else { return };
+        let _ctx = CudaContext::primary(&dev).unwrap();
+        let stream = CudaStream::new().unwrap();
+        let kernels = Dflash2Kernels::load().unwrap();
+        let table = upload(&stream, &[0u16; 16 * 256]);
+        let tree = DeviceBuffer::alloc(24 * 4).unwrap();
+        for invalid in [f32::INFINITY, f32::NAN, f32::NEG_INFINITY] {
+            let mut rows = [0f32; 32];
+            rows[..16].fill(invalid);
+            let logits = upload(&stream, &rows);
+            let (vals, ids, sv, si) = (
+                DeviceBuffer::alloc(128).unwrap(),
+                DeviceBuffer::alloc(128).unwrap(),
+                DeviceBuffer::alloc(128).unwrap(),
+                DeviceBuffer::alloc(128).unwrap(),
+            );
+            kernels
+                .topk16(
+                    &stream, vals.ptr, ids.ptr, sv.ptr, si.ptr, logits.ptr, 2, 16, 1,
+                )
+                .unwrap();
+            for branch in [false, true] {
+                let tokens = upload(&stream, &[0i32; 3]);
+                let t = table.ptr;
+                if branch {
+                    kernels
+                        .select_step_tree(
+                            &stream, tokens.ptr, 0, tree.ptr, ids.ptr, vals.ptr, t, t, t, 0., 2, 16,
+                        )
+                        .unwrap();
+                } else {
+                    kernels
+                        .select_step(
+                            &stream, tokens.ptr, 0, ids.ptr, vals.ptr, t, t, t, 0., 2, 16,
+                        )
+                        .unwrap();
+                }
+                let result: Vec<i32> = download(&stream, &tokens, 3);
+                assert_eq!(result, [0, -1, -1]);
+            }
+        }
+    }
+
+    #[test]
     fn dflash2_topk16_and_selector_match_cpu() {
         let Some(dev) = crate::test_device() else { return };
         let _ctx = CudaContext::primary(&dev).expect("cuda init");
@@ -896,6 +951,7 @@ mod tests {
                 d_succ_cb.ptr,
                 softcap,
                 m as i32,
+                vocab as i32,
             )
             .expect("select_step");
 
@@ -1409,6 +1465,7 @@ mod tests {
             presence: 0.5,
             repetition: 1.0,
             vocab,
+            codebook_rows: rows as i32,
         };
         let cases = [
             base,
@@ -1460,7 +1517,7 @@ mod tests {
                     );
                     let gpu_q = &gpu_io[SAMPLED_IO_Q + p * 16..SAMPLED_IO_Q + p * 16 + 16];
                     for j in 0..16 {
-                        assert!((gpu_q[j] - q[j]).abs() < 1e-4, "case {case} p={p} j={j}: {} vs {}", gpu_q[j], q[j]);
+                        assert!((gpu_q[j] - q[j]).abs() < 1e-4, "case {case} anchor={anchor} p={p} j={j}: {} vs {}", gpu_q[j], q[j]);
                         if top_ids[p * 16 + j] >= vocab {
                             assert_eq!(gpu_q[j], 0.0);
                         }

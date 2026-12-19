@@ -67,6 +67,7 @@ USAGE
 Model and speed
     --spec  --drafter <dflash2|dspark|solospec[:dir]|path>  --draft-steps <auto|1..=7>
     Qwen3.8 SoloSpec: use temperature 0 for greedy drafts. Press m to see counts.
+    Muse Glimmer: --drafter <assistant_dir> uses DFlash-2 for greedy requests.
     -mtp <1..=3>  (qwen3_5; --mtp defaults to 1)
     --fp8-dense  --shortlist-len <N>  --no-shortlist  --exact-prefill
     --max-seq-len <N|512K|1M>  --batch-lanes <1..=16>  --prefix-slots <auto|N>
@@ -283,8 +284,8 @@ fn resolve_decode_model(
     }
     let dir = resolve_model_dir(&spec.to_string_lossy(), use_spec, mtp != 0)?;
     let kind = ModelKind::detect(&dir)?;
-    if kind == ModelKind::MuseGlimmer && use_spec {
-        return Err("Muse Glimmer does not support speculative decoding".into());
+    if kind == ModelKind::MuseGlimmer && use_spec && !matches!(choice, DrafterChoice::Dflash2(Some(_))) {
+        return Err("Muse Glimmer DFlash-2 requires --drafter <assistant_dir>".into());
     }
     if kind != ModelKind::Qwen35 {
         if matches!(choice, DrafterChoice::SoloSpec(_)) {
@@ -648,7 +649,7 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
         return Err("--mtp requires qwen3_5".into());
     }
     if kind == ModelKind::MuseGlimmer {
-        target_flags.check_muse()?;
+        target_flags.check_muse(false)?;
         if drafter.is_some() {
             return Err("Muse Glimmer inspect requires native NVFP4 without adapters or drafters".into());
         }
@@ -1161,7 +1162,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
     let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
     if kind == ModelKind::MuseGlimmer {
-        qwen35_flags.check_muse()?;
+        qwen35_flags.check_muse(use_spec)?;
         if raw_prompt && (system.is_some() || reasoning_effort.is_some()) {
             return Err("--system and --reasoning-effort require a chat prompt".into());
         }
@@ -1169,7 +1170,8 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             muse_glimmer_cli::effort_name(value)?;
         }
         let request = muse_glimmer_cli::prompt(prompt, !raw_prompt, system, reasoning_effort, max_tokens);
-        return muse_glimmer_cli::run(&dir, max_seq_len, mem_cfg, request, &sampling);
+        let draft = muse_glimmer_cli::assistant(&drafter_choice, draft_steps);
+        return muse_glimmer_cli::run(&dir, max_seq_len, mem_cfg, draft, request, &sampling);
     }
     if kind == ModelKind::Qwen35 {
         qwen35_flags.check()?;
@@ -1760,12 +1762,13 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let model_spec = model_dir.expect("model path is set");
     let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
     if kind == ModelKind::MuseGlimmer {
-        qwen35_flags.check_muse()?;
+        qwen35_flags.check_muse(use_spec)?;
         if reasoning_raw.is_some() {
             muse_glimmer_cli::effort_name(reasoning_effort)?;
         }
         let request = muse_glimmer_cli::prompt(prompt, chat, None, reasoning_raw.map(|_| reasoning_effort), tokens);
-        return muse_glimmer_cli::bench(&dir, max_seq_len, mem_cfg, request, qwen35_cli::BenchOptions {
+        let draft = muse_glimmer_cli::assistant(&drafter_choice, draft_steps);
+        return muse_glimmer_cli::bench(&dir, max_seq_len, mem_cfg, draft, request, qwen35_cli::BenchOptions {
             tokens, warmup, iters: iters.max(1), presentation, json_out: json_out.as_deref(), model: &model_spec,
         });
     }
@@ -3628,11 +3631,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         return Err("--prefix-cache-ram-percent requires Qwen4 multi-lane serving (--batch-lanes 2..=16)".into());
     }
     if kind == ModelKind::MuseGlimmer {
-        qwen35_flags.check_muse()?;
+        qwen35_flags.check_muse(engine_options.use_spec)?;
         if batch_lanes != 1 || prefix_slots.is_some_and(|n| n != 1) {
             return Err("Muse Glimmer supports one live sequence and one resident prefix".into());
         }
-        ui.qwen3();
+        ui.single_lane(matches!(engine_options.drafter_choice, DrafterChoice::Dflash2(Some(_))));
         serve_config.execution = Some(format!("mode={}; dense=nvfp4; reordered-ops=none", engine_options.exec_mode));
         let backend = muse_glimmer_cli::Backend::for_chat(
             &dir, model_spec.to_string_lossy().trim_end_matches('/').to_owned(), &engine_options,
@@ -3721,7 +3724,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         );
     }
     if kind == ModelKind::Qwen3Moe {
-        ui.qwen3();
+        ui.single_lane(false);
         warn_no_spec(engine_options.use_spec, engine_options.draft_steps);
         let opts = engine_options.qwen_options();
         let model_id = model_spec

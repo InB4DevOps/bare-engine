@@ -95,6 +95,61 @@ fn muse_glimmer_rejects_missing_mlp_scale() {
 }
 
 #[test]
+#[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+fn muse_glimmer_dflash_matches_target_through_reset_and_capacity() {
+    let dir = std::path::PathBuf::from(std::env::var_os("MUSE_GLIMMER_DIR").unwrap());
+    let assistant = std::path::PathBuf::from(std::env::var_os("MUSE_GLIMMER_ASSISTANT").unwrap());
+    let guard = bare_runtime::mem_guard::MemoryGuard::new(Default::default());
+    let context =
+        || bare_cuda::CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
+    let prompt = [954, 7963, 323, 11698, 373];
+    let invalid = MuseGlimmerEngine::load_with_dflash2(&dir, context(), &guard, 36, &dir, 0);
+    assert!(matches!(invalid, Err(e) if e.contains("DFlash-2 assistant")));
+    let mut target = MuseGlimmerEngine::load(&dir, context(), &guard, 36).unwrap();
+    let mut expected = vec![target.prefill(&prompt).unwrap()];
+    for i in 0..31 {
+        expected.push(target.decode_step(expected[i]).unwrap());
+    }
+    // Interrupt a verified block after one prediction, then append a different
+    // continuation. The abandoned KV rows must not become part of the prefix.
+    let mut extended = prompt.to_vec();
+    extended.extend([expected[0], 42, 123]);
+    target.reset_caches().unwrap();
+    let next = target.prefill(&extended).unwrap();
+    let after = target.decode_step(next).unwrap();
+    drop(target);
+    for steps in [0, 4] {
+        let mut engine =
+            MuseGlimmerEngine::load_with_dflash2(&dir, context(), &guard, 36, &assistant, steps)
+                .unwrap();
+        for count in [6, 31] {
+            engine.reset_caches().unwrap();
+            engine.prefill(&prompt[..2]).unwrap();
+            assert_eq!(engine.prefill(&prompt[2..]).unwrap(), 13796);
+            assert!(engine.greedy_step(202048, 8).is_err());
+            for i in 0..count {
+                assert_eq!(
+                    engine.greedy_step(expected[i], 31 - i).unwrap(),
+                    expected[i + 1]
+                );
+                assert_eq!(engine.pos(), prompt.len() + i + 1);
+            }
+            let (proposed, accepted) = engine.dflash2_counts();
+            assert!(accepted > 0 && accepted <= proposed);
+        }
+        assert!(engine.greedy_step(42, 1).is_err());
+        assert_eq!(engine.pos(), 36);
+        engine.reset_caches().unwrap();
+        engine.prefill(&prompt).unwrap();
+        assert_eq!(engine.greedy_step(expected[0], 24).unwrap(), expected[1]);
+        let cached = engine.prefix_reuse_len(&extended);
+        assert_eq!(cached, prompt.len() + 1);
+        assert_eq!(engine.prefill(&extended[cached..]).unwrap(), next);
+        assert_eq!(engine.greedy_step(next, 8).unwrap(), after);
+    }
+}
+
+#[test]
 #[ignore = "requires GB10 and MUSE_GLIMMER_DIR"]
 fn muse_glimmer_invalid_prompt_preserves_position() {
     let dir = std::path::PathBuf::from(std::env::var_os("MUSE_GLIMMER_DIR").unwrap());

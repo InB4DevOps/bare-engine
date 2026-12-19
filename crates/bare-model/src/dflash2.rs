@@ -713,6 +713,14 @@ impl DFlash2Engine {
                 "DFlash2 top-16 covers at most {MAX_TOPK_VOCAB} vocabulary entries, target has {valid_vocab_size}"
             ));
         }
+        if cfg.vocab_size < valid_vocab_size || cfg.vocab_size > i32::MAX as usize {
+            return Err("DFlash2 codebook size incompatible with target vocabulary".into());
+        }
+        for cb in ["predecessor_codebook", "successor_codebook"] {
+            let view = archive.get(&format!("candidate_selector.{cb}"))?;
+            view.expect_dtype(crate::DType::BF16)?;
+            view.expect_shape(&[cfg.vocab_size, 256])?;
+        }
         let num_taps = cfg.num_taps();
         if let DraftTarget::Spec(engine) = engine {
             if num_taps == 0 || num_taps != engine.num_tap_layers() {
@@ -1849,6 +1857,7 @@ impl DFlash2Engine {
                 self.weights.succ_codebook,
                 self.cfg.final_logit_softcapping.unwrap_or(0.0),
                 (blk - 1) as i32,
+                self.valid_vocab_size as i32,
             )
         }).map_err(|e| launch_error.unwrap_or_else(|| e.to_string()))?;
         self.draft_graphs[blk] = Some(graph);
@@ -1907,6 +1916,9 @@ impl DFlash2Engine {
         unsafe {
             let s = self.draft_toks_buf.as_host_slice::<i32>();
             for &tok in &s[..blk] {
+                if tok as usize >= self.valid_vocab_size {
+                    return Err("invalid DFlash2 selector result".into());
+                }
                 out.push(tok as u32);
             }
         }
@@ -1954,6 +1966,7 @@ impl DFlash2Engine {
                 self.weights.succ_codebook,
                 self.cfg.final_logit_softcapping.unwrap_or(0.0),
                 (blk - 1) as i32,
+                self.valid_vocab_size as i32,
             )
         })
         .map_err(|e| launch_error.unwrap_or_else(|| e.to_string()))?;
@@ -1998,6 +2011,9 @@ impl DFlash2Engine {
             let toks = self.draft_toks_buf.as_host_slice::<i32>();
             let out = self.tree_out_buf.as_host_slice::<i32>();
             let margins = self.tree_out_buf.as_host_slice::<f32>();
+            if toks[..blk].iter().any(|&t| t as usize >= self.valid_vocab_size) {
+                return Err("invalid DFlash2 tree selector result".into());
+            }
             Ok(DraftTree {
                 chain: toks[..blk].iter().map(|&t| t as u32).collect(),
                 alt: out[..k_steps].iter().map(|&t| t as u32).collect(),
@@ -2090,6 +2106,7 @@ impl DFlash2Engine {
             presence: sampling.presence_penalty,
             repetition: sampling.repetition_penalty,
             vocab: self.valid_vocab_size as i32,
+            codebook_rows: self.cfg.vocab_size as i32,
         };
         self.d2k
             .select_step_sampled(
@@ -2113,6 +2130,9 @@ impl DFlash2Engine {
         }
         let (tokens, proposals) = unsafe {
             let toks = self.draft_toks_buf.as_host_slice::<i32>();
+            if toks[..blk].iter().any(|&t| t as usize >= self.valid_vocab_size) {
+                return Err("invalid DFlash2 sampled selector result".into());
+            }
             let q = &self.sampled_io.as_host_slice::<f32>()[SAMPLED_IO_Q..];
             sparse_proposals(&toks[..blk], ids, q, self.valid_vocab_size)
         };

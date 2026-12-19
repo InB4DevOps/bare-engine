@@ -69,10 +69,12 @@ extern "C" __global__ void mg_swiglu(bf *gate, const bf *up) {
 
 // One warp per head. Q alone is rescaled. NeoX rotates halves on local layers.
 extern "C" __global__ void mg_qkv(bf *q, const bf *k, const bf *v, bf *keys, bf *values,
-                                  int pos, int capacity, float theta) {
+                                  int pos, int capacity, float theta, int main_rows, int skip) {
     int h = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
     int src = row * 256 + (h - 32) * 128;
     int dst = ((pos + row) % capacity) * 256 + (h - 32) * 128;
+    // Alternate rows have separate physical slots but share the main path's positions.
+    if (row >= main_rows) pos -= skip;
     const bf *x = h < 32 ? q + row * 4096 + h * 128 : k + src;
     bf *y = h < 32 ? q + row * 4096 + h * 128 : keys + dst;
     float a[4], sum = 0;
@@ -104,45 +106,8 @@ extern "C" __global__ void mg_qkv(bf *q, const bf *k, const bf *v, bf *keys, bf 
     }
 }
 
-// Eight warps stream disjoint keys, then merge online softmax states.
-extern "C" __global__ void mg_attention(const bf *q, const bf *keys, const bf *values,
-    const bf *gate, bf *out, int pos, int capacity, int window) {
-    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    int h = blockIdx.x, row = blockIdx.y, end = pos + row + 1;
-    int start = window ? max(0, end - window) : 0;
-    int qi = (row * 32 + h) * 128 + lane;
-    float mx = -INFINITY, den = 0, acc[4] = {}, query[4];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) query[i] = float(q[qi + i * 32]);
-    for (int t = start + warp; t < end; t += 8) {
-        int offset = (t % capacity) * 256 + (h / 16) * 128 + lane;
-        float dot = 0;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) dot += query[i] * float(keys[offset + i * 32]);
-        float score = warp_sum(dot) * 0.08838834765f;
-        float next = fmaxf(mx, score), alpha = expf(mx - next), beta = expf(score - next);
-        den = den * alpha + beta;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i)
-            acc[i] = acc[i] * alpha + beta * float(values[offset + i * 32]);
-        mx = next;
-    }
-    __shared__ float maxima[8], sums[8], partial[8][128];
-    if (!lane) { maxima[warp] = mx; sums[warp] = den; }
-    for (int i = 0; i < 4; ++i) partial[warp][lane + i * 32] = acc[i];
-    __syncthreads();
-    int d = threadIdx.x;
-    if (d >= 128) return;
-    float top = maxima[0], sum = 0, val = 0;
-    for (int w = 1; w < 8; ++w) top = fmaxf(top, maxima[w]);
-    for (int w = 0; w < 8; ++w) {
-        float factor = expf(maxima[w] - top);
-        sum += factor * sums[w];
-        val += factor * partial[w][d];
-    }
-    int j = (row * 32 + h) * 128 + d;
-    out[j] = bf(val / sum) * bf(1.f / (1.f + expf(-float(gate[j]))));
-}
+#include "muse_glimmer_decode.cuh"
+#include "muse_glimmer_dp4a.cuh"
 
 extern "C" __global__ void mg_logits(const bf *head, float *out, int n) {
     int j = blockIdx.x * 256 + threadIdx.x;

@@ -53,6 +53,7 @@ Chat options
 Standalone engine options
     --spec  --drafter <dflash2|dspark|solospec[:dir]|path>  --draft-steps <auto|1..=7>
     Qwen3.8: --drafter solospec uses greedy decoding; sampling uses the target.
+    Muse Glimmer: --drafter <assistant_dir> --temperature 0 enables DFlash-2.
     --mtp <1..=3> (qwen3_5, mutually exclusive with --drafter)
     --fp8-dense  --shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling)  --no-shortlist
     --max-seq-len <N>  --exact-prefill  --max-mem-gb <N>
@@ -229,7 +230,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         let ssd = engine.ssd_config()?;
         let (backend, max_seq_len): (Box<dyn InferenceBackend>, _) = match kind {
             ModelKind::MuseGlimmer => {
-                options.qwen35_flags.check_muse()?;
+                options.qwen35_flags.check_muse(engine.use_spec)?;
                 options.settings.muse_glimmer = true;
                 if !options.effort_explicit {
                     options.settings.effort = crate::muse_glimmer_cli::DEFAULT_EFFORT;
