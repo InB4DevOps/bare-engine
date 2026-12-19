@@ -1293,6 +1293,16 @@ pub struct StructuredSampler<'a> {
 }
 
 impl<'a> StructuredSampler<'a> {
+    /// Muse Glimmer: JSON starts immediately; `<|eot|>` (200008) and EOS stop the body.
+    pub fn for_muse_glimmer(
+        schema: &'a Schema,
+        vocabulary: &'a TokenVocabulary,
+        seed: Option<u64>,
+    ) -> Self {
+        const MUSE_STOP: [u32; 2] = [200001, 200008];
+        Self::new(schema, vocabulary, None, &[], &MUSE_STOP, seed)
+    }
+
     /// Start JSON immediately in off mode, or after Qwen4's closing think token.
     /// The JSON grammar accepts leading whitespace, including whitespace merged
     /// into the first JSON token.
