@@ -196,12 +196,14 @@ fn muse_glimmer_wide_prefill_matches_short_tiles_across_window_and_reset() {
     let guard = bare_runtime::mem_guard::MemoryGuard::new(Default::default());
     let context =
         || bare_cuda::CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
-    let prompt: Vec<u32> = (0..2113).map(|i| (i * 131 + 43) % 190111).collect();
-    let mut reference = MuseGlimmerEngine::load(&dir, context(), &guard, 2160).unwrap();
+    let prompt: Vec<u32> = (0..2176).map(|i| (i * 131 + 43) % 190111).collect();
+    let mut reference = MuseGlimmerEngine::load(&dir, context(), &guard, 2224).unwrap();
     let mut expected = Vec::new();
-    // Exercise tails of 7/8/9, 15/16/17 and 31/32/33. The 32 rows at 2047
+    // Exercise tails of 7/8/9, 15/16/17, 31/32/33 and 63/64/65. The 128 rows at 2047
     // must not evict KV needed by the first query before attention runs.
-    for stop in [7, 15, 24, 39, 55, 72, 103, 135, 168, 2047, 2079, 2113] {
+    for stop in [
+        7, 15, 24, 39, 55, 72, 103, 135, 168, 231, 295, 360, 2047, 2175, 2176,
+    ] {
         let mut next = 0;
         for slice in prompt[reference.pos()..stop].chunks(8) {
             next = reference.prefill(slice).unwrap();
@@ -215,7 +217,7 @@ fn muse_glimmer_wide_prefill_matches_short_tiles_across_window_and_reset() {
     drop(reference);
 
     let mut model =
-        MuseGlimmerEngine::load_with_dflash2(&dir, context(), &guard, 2160, &assistant, 0).unwrap();
+        MuseGlimmerEngine::load_with_dflash2(&dir, context(), &guard, 2224, &assistant, 0).unwrap();
     let mut last = 0;
     for &(stop, next, ref logits) in &expected {
         assert_eq!(model.prefix_reuse_len(&prompt[..stop]), last);

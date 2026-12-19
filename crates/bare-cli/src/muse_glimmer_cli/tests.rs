@@ -133,34 +133,55 @@ fn muse_glimmer_serving_reports_drafts_per_request() {
 }
 
 #[test]
-#[ignore = "requires GB10 and MUSE_GLIMMER_DIR"]
+#[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
 fn muse_glimmer_cancel_prefill() {
-    let dir = std::env::var_os("MUSE_GLIMMER_DIR").unwrap();
-    let chunk = prefill_chunk_size();
-    let prompt_len = chunk * 2;
-    let options = MuseOptions {
-        context: Some(prompt_len),
-        prefill_chunk: chunk,
-        ..Default::default()
-    };
-    let mut backend = Backend::load(Path::new(&dir), String::new(), options, None).unwrap();
+    use bare_cuda::ffi::{CUresult, CUstream, CUDA_SUCCESS};
+    unsafe extern "C" {
+        fn cuStreamQuery(stream: CUstream) -> CUresult;
+    }
+
+    let chunk = DEFAULT_PREFILL_CHUNK;
+    let prompt: Vec<u32> = (0..2 * chunk as u32 + 1)
+        .map(|i| (43 + 131 * i) % 190111)
+        .collect();
     let p = GenerateParams {
-        prompt_ids: Some(vec![42; prompt_len]),
-        max_tokens: 1,
+        prompt_ids: Some(prompt.clone()),
+        max_tokens: 8,
         ..Default::default()
     };
-    let mut progress = 0;
-    let result = backend.generate_stream(&p, &mut |ev| {
-        if let StreamEvent::PrefillTokens(n) = ev {
-            progress += n;
-            return false;
-        }
-        true
-    });
-    assert!(matches!(result, Err(e) if e.contains("cancelled")));
-    assert_eq!(progress, chunk, "cancellation stops after the first chunk");
-    assert!(progress < prompt_len);
-    assert_eq!(backend.engine.pos(), progress);
+    for draft in [false, true] {
+        let mut backend = load(
+            draft,
+            MuseOptions {
+                prefill_chunk: chunk,
+                ..Default::default()
+            },
+        );
+        let stream = backend.engine.stream().raw();
+        let mut progress = 0;
+        let result = backend.generate_stream(&p, &mut |ev| {
+            if let StreamEvent::PrefillTokens(n) = ev {
+                // SAFETY: the backend owns this stream for the entire call.
+                assert_eq!(
+                    unsafe { cuStreamQuery(stream) },
+                    CUDA_SUCCESS,
+                    "progress before GPU completion"
+                );
+                progress += n;
+                return false;
+            }
+            true
+        });
+        assert!(matches!(result, Err(e) if e.contains("cancelled")));
+        assert_eq!(progress, chunk);
+        assert_eq!(backend.engine.resident(), &prompt[..progress]);
+        let resumed = turn(&mut backend, &p);
+        assert_eq!(resumed.stats.cached_tokens, progress);
+        drop(backend);
+        let fresh = turn(&mut load(draft, MuseOptions::default()), &p);
+        assert_eq!(fresh.stats.cached_tokens, 0);
+        assert_eq!(resumed.ids, fresh.ids);
+    }
 }
 
 fn load(draft: bool, options: MuseOptions) -> Backend {

@@ -487,7 +487,7 @@ fn muse_options(
         show_thinking,
         prefill_chunk: prefill_chunk
             .map(muse_glimmer_cli::clamp_prefill_chunk)
-            .unwrap_or_else(muse_glimmer_cli::prefill_chunk_size),
+            .unwrap_or_else(|| muse_glimmer_cli::prefill_chunk_size(exec_mode)),
     }
 }
 

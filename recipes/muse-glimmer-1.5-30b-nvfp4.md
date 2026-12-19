@@ -75,10 +75,11 @@ sums reported in `FAST_OPS` / the bench `execution` object and HTTP
 - FAST prefill uses native `m16n8k64` `mxf4nvf4` MLPs, BF16 MMA projections and
   causal Flash attention, and reaches about 5x EXACT prefill throughput (measured
   4.95x at 2K, 5.00x at 8K and 5.30x at 32K).
-- `bare run`, `chat` and `serve` prefill in 1024-token chunks using
-  `prefill_tokens_no_logits` for every chunk except the last (skipping the
-  final norm, LM-head pass and synchronous logits copy); override with
-  `--prefill-chunk <32..=4096>` or `BARE_MUSE_PREFILL_CHUNK`.
+- `bare run`, `chat` and `serve` check cancellation after each completed
+  128-token EXACT chunk (1024 in FAST). Only the final chunk runs the output
+  norm, LM head and logits copy. Intermediate chunks wait for target and
+  assistant KV writes before reporting progress. Override the chunk size
+  with `BARE_MUSE_PREFILL_CHUNK` or `bare run --prefill-chunk <32..=4096>`.
 - Decode uses 16-row exact DFlash-2 verification, fused sibling projections,
   gate/up/SwiGLU and norm kernels, and grouped split-K GQA-16 Flash-Decode.
   In FAST mode the M=1..=16 step/verify kernels use Tensor Cores.
@@ -192,7 +193,7 @@ Output hashes were identical across all three arms at each size: `21993a6370b522
 (2K), `51e2ce322dedef71` (8K), `05f71cbedff81ed8` (32K). DFlash-2 prefill at 2K/8K also
 matched (`21993a6370b522e4` / `51e2ce322dedef71`) in both EXACT and FAST.
 
-### `bare run` 1024-token chunking check
+### `bare run` 1024-token chunking check (v0.9.3)
 
 `bare bench` bypasses `Backend::generate`'s chunk loop; `bare run` exercises it. On an
 exact 2,048-token raw prompt with `--max-tokens 1`, every path emitted token ID `[262]`:

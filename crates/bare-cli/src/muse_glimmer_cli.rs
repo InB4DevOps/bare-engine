@@ -32,24 +32,24 @@ use serde_json::{json, Value};
 
 const DEFAULT_CONTEXT: usize = 32768;
 pub(super) const DEFAULT_EFFORT: f32 = 0.99;
-const DEFAULT_PREFILL_CHUNK: usize = 1024;
+const DEFAULT_PREFILL_CHUNK: usize = 128;
 const MIN_PREFILL_CHUNK: usize = 32;
 const MAX_PREFILL_CHUNK: usize = 4096;
 
-/// Tokens per cancellable prefill forward pass. The old `chunks(32)` loop forced
-/// one full 202,048-row `lm_head` pass and an 808 KB synchronous D2H copy every
-/// 32 tokens (64 of each on a 2,048-token prompt). 1024 keeps cancellation and
-/// progress reporting, but cuts that to two passes. Overridable for A/B and
-/// tuning; any value is clamped into `32..=4096`.
+/// Tokens between progress and cancellation checks. Only the last chunk
+/// runs the output head, regardless of the chunk size.
 pub(super) fn clamp_prefill_chunk(n: usize) -> usize {
     n.clamp(MIN_PREFILL_CHUNK, MAX_PREFILL_CHUNK)
 }
 
-pub(super) fn prefill_chunk_size() -> usize {
+pub(super) fn prefill_chunk_size(mode: ExecMode) -> usize {
     let from_env = std::env::var("BARE_MUSE_PREFILL_CHUNK")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok());
-    from_env.map(clamp_prefill_chunk).unwrap_or(DEFAULT_PREFILL_CHUNK)
+    from_env.map(clamp_prefill_chunk).unwrap_or(match mode {
+        ExecMode::Exact => DEFAULT_PREFILL_CHUNK,
+        ExecMode::Fast => 1024,
+    })
 }
 
 /// Resolve `--drafter dflash2` to a concrete assistant checkpoint. The
@@ -103,7 +103,7 @@ impl Default for MuseOptions {
             no_shortlist: false,
             nvfp4_kv: false,
             show_thinking: false,
-            prefill_chunk: prefill_chunk_size(),
+            prefill_chunk: prefill_chunk_size(ExecMode::Exact),
         }
     }
 }
@@ -649,6 +649,7 @@ impl Backend {
         options.context = opts.max_seq_len;
         options.mem_cfg = opts.mem_cfg.clone();
         options.exec_mode = opts.exec_mode;
+        options.prefill_chunk = prefill_chunk_size(opts.exec_mode);
         options.ssd_cache = opts.ssd_config()?;
         options.shortlist_len = opts.shortlist_len;
         options.no_shortlist = opts.no_shortlist;
@@ -726,6 +727,12 @@ impl Backend {
             }
             if chunks.peek().is_some() {
                 self.engine.prefill_tokens_no_logits(chunk)?;
+                // No logits copy to wait on here. Report only completed KV writes
+                // and don't let later chunks queue ahead of cancellation.
+                if let Err(e) = self.engine.stream().synchronize() {
+                    self.engine.reset_caches()?;
+                    return Err(e.to_string());
+                }
             } else {
                 first = Some(self.engine.prefill(chunk)?);
             }
