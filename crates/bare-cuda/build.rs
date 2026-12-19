@@ -1,6 +1,8 @@
-use std::env;
+use std::collections::BTreeSet;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::{env, fs};
 
 /// Every kernel is built for exactly this target: NVIDIA GB10 (DGX Spark), compute
 /// capability 12.1 with the architecture-specific feature set ("a"). `prefill_mma.cu`'s
@@ -16,6 +18,15 @@ fn cuda_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/usr/local/cuda"))
 }
 
+fn on_path(name: &Path) -> Option<PathBuf> {
+    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join(name))
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
 fn find_nvcc() -> PathBuf {
     let candidate = cuda_home().join("bin/nvcc");
     if candidate.is_file() {
@@ -25,16 +36,53 @@ fn find_nvcc() -> PathBuf {
     if default_nvcc.is_file() {
         return default_nvcc.to_path_buf();
     }
-    PathBuf::from("nvcc")
+    on_path(Path::new("nvcc")).unwrap_or_else(|| PathBuf::from("nvcc"))
 }
 
-fn compile_kernel(nvcc: &Path, src_rel: &str, cubin_name: &str, out_dir: &Path) {
-    println!("cargo:rerun-if-changed={src_rel}");
+fn track_toolchain(nvcc: &Path) {
+    println!("cargo:rerun-if-changed={}", nvcc.display());
+    // Even an absolute nvcc uses PATH to select its host preprocessor.
+    println!("cargo:rerun-if-env-changed=PATH");
+    println!("cargo:rerun-if-env-changed=NVCC_CCBIN");
+    let host = env::var_os("NVCC_CCBIN")
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| PathBuf::from("gcc"), PathBuf::from);
+    let host = if host.is_dir() {
+        host.join("gcc")
+    } else if host.components().count() == 1 {
+        on_path(&host).unwrap_or(host)
+    } else {
+        host
+    };
+    let bin = nvcc.parent().expect("missing nvcc directory");
+    for path in [
+        host,
+        bin.join("nvcc.profile"),
+        bin.join("ptxas"),
+        bin.join("../nvvm/bin/cicc"),
+        bin.join("../nvvm/libdevice"),
+    ] {
+        if path.exists() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+}
+
+fn compile_kernel(
+    nvcc: &Path,
+    src_rel: &str,
+    cubin_name: &str,
+    out_dir: &Path,
+    inputs: &mut BTreeSet<String>,
+) {
     let out = out_dir.join(cubin_name);
+    let deps = out.with_extension("d");
     let status = Command::new(nvcc)
         .arg("-cubin")
         .arg(GENCODE)
         .arg("-O3")
+        .args(["-MD", "-MT", cubin_name, "-MF"])
+        .arg(&deps)
         .arg(src_rel)
         .arg("-o")
         .arg(&out)
@@ -55,34 +103,60 @@ fn compile_kernel(nvcc: &Path, src_rel: &str, cubin_name: &str, out_dir: &Path) 
              architecture-specific feature set."
         );
     }
+
+    // NVCC lists one prerequisite per continuation line, including toolkit
+    // headers and transitive includes outside the local kernel directory.
+    let rule = fs::read_to_string(deps).expect("missing nvcc dependency file");
+    let (_, paths) = rule.split_once(':').expect("invalid nvcc dependency rule");
+    for path in paths.lines() {
+        let path = path.trim_end_matches('\\').trim();
+        if !path.is_empty() {
+            inputs.insert(path.replace("\\ ", " "));
+        }
+    }
 }
 
 fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=BARE_CUDA_STUBS");
-    println!("cargo:rerun-if-changed=kernels/nvfp4_mma.cuh");
-    println!("cargo:rerun-if-changed=kernels/qwen35_nvfp4_tma.cuh");
-    println!("cargo:rerun-if-changed=kernels/qwen35_fp8_cache.cuh");
-    println!("cargo:rerun-if-changed=kernels/qwen35_flash.cuh");
-    println!("cargo:rerun-if-changed=kernels/qwen35_solo.cuh");
-    println!("cargo:rerun-if-changed=kernels/muse_glimmer_decode.cuh");
-    println!("cargo:rerun-if-changed=kernels/muse_glimmer_dp4a.cuh");
+    // Cargo scans directories recursively. Track new and nested CUDA headers
+    // too, since include_bytes! only sees the generated cubins.
+    println!("cargo:rerun-if-changed=kernels");
+    println!("cargo:rerun-if-env-changed=NVCC_PREPEND_FLAGS");
+    println!("cargo:rerun-if-env-changed=NVCC_APPEND_FLAGS");
+    println!("cargo:rerun-if-env-changed=CPATH");
+    println!("cargo:rerun-if-env-changed=CPLUS_INCLUDE_PATH");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let nvcc = find_nvcc();
+    track_toolchain(&nvcc);
 
-    compile_kernel(&nvcc, "kernels/smoke.cu", "smoke.cubin", &out_dir);
-    compile_kernel(&nvcc, "kernels/inkling2.cu", "inkling2.cubin", &out_dir);
-    compile_kernel(&nvcc, "kernels/fp8_dense.cu", "fp8_dense.cubin", &out_dir);
-    compile_kernel(&nvcc, "kernels/prefill_mma.cu", "prefill_mma.cubin", &out_dir);
-    compile_kernel(&nvcc, "kernels/qwen.cu", "qwen.cubin", &out_dir);
-    compile_kernel(&nvcc, "kernels/qwen35.cu", "qwen35.cubin", &out_dir);
-    compile_kernel(&nvcc, "kernels/dspark.cu", "dspark.cubin", &out_dir);
-    compile_kernel(&nvcc, "kernels/dflash2.cu", "dflash2.cubin", &out_dir);
-    compile_kernel(&nvcc, "kernels/vision.cu", "vision.cubin", &out_dir);
-    compile_kernel(&nvcc, "kernels/qwen4.cu", "qwen4.cubin", &out_dir);
-    compile_kernel(&nvcc, "kernels/lora.cu", "lora.cubin", &out_dir);
-    compile_kernel(&nvcc, "kernels/muse_glimmer.cu", "muse_glimmer.cubin", &out_dir);
+    let mut inputs = BTreeSet::new();
+    for module in [
+        "smoke",
+        "inkling2",
+        "fp8_dense",
+        "prefill_mma",
+        "qwen",
+        "qwen35",
+        "dspark",
+        "dflash2",
+        "vision",
+        "qwen4",
+        "lora",
+        "muse_glimmer",
+    ] {
+        compile_kernel(
+            &nvcc,
+            &format!("kernels/{module}.cu"),
+            &format!("{module}.cubin"),
+            &out_dir,
+            &mut inputs,
+        );
+    }
+    for input in inputs {
+        println!("cargo:rerun-if-changed={input}");
+    }
 
     // Headless CI (no GPU driver installed): link against the toolkit's libcuda.so stub.
     // The resulting binaries build and link but need a real driver to run.
