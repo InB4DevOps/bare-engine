@@ -51,7 +51,7 @@ impl Draft {
             + 2 * aligned(2 * 128)
             + 2 * aligned(DC * DH * 2);
         let selector = aligned(256 * H * 2) + 2 * aligned(V * 256 * 2);
-        let scratch = aligned(TAPS.len() * H * B * 2) + 10 * aligned(2 * B * H);
+        let scratch = aligned(TAPS.len() * H * PREFILL * 2) + 10 * aligned(2 * PREFILL * H);
         5 * layer + matrix_bytes(H, TAPS.len() * H) + 2 * aligned(2 * H) + selector + scratch
     }
 
@@ -135,10 +135,10 @@ impl Draft {
         let selector = u.bf16("candidate_selector.hidden_projection.weight", &[256, H])?;
         let pred = u.bf16("candidate_selector.predecessor_codebook", &[V, 256])?;
         let succ = u.bf16("candidate_selector.successor_codebook", &[V, 256])?;
-        let taps = u.alloc(TAPS.len() * H * B * 2)?;
+        let taps = u.alloc(TAPS.len() * H * PREFILL * 2)?;
         let mut temp = [0; 10];
         for p in &mut temp {
-            *p = u.alloc(2 * B * H)?;
+            *p = u.alloc(2 * PREFILL * H)?;
         }
         run_copy_tasks(&st, &u.tasks)?;
         Ok(Self {
@@ -317,5 +317,56 @@ impl Draft {
             )?;
         }
         read_ids(ids, toks, s)
+    }
+}
+
+#[test]
+#[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+fn muse_glimmer_wide_taps_match_short_tiles_across_assistant_ring_wrap() {
+    let dir = std::env::var_os("MUSE_GLIMMER_DIR").unwrap();
+    let assistant = std::env::var_os("MUSE_GLIMMER_ASSISTANT").unwrap();
+    let engine = MuseGlimmerEngine::load_with_dflash2(
+        Path::new(&dir),
+        CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap(),
+        &MemoryGuard::new(Default::default()),
+        PREFILL,
+        Path::new(&assistant),
+        0,
+    )
+    .unwrap();
+    let draft = engine.draft.as_ref().unwrap();
+    let prompt: Vec<u32> = (0..32).map(|i| 43 + 131 * i).collect();
+    // Keep target positions contiguous from zero, but project these taps
+    // across the assistant wrap. Target corrections can mask bad draft KV.
+    let capture = |width| {
+        for (i, tokens) in prompt.chunks(width).enumerate() {
+            let pos = i * width;
+            engine.forward(tokens, pos as u32, None).unwrap();
+            draft.context(&engine, DC - 16 + pos, width).unwrap();
+        }
+        let mut result = Vec::new();
+        for layer in &draft.layers {
+            for ptr in [layer.k, layer.v] {
+                for slot in [DC - 16, 0] {
+                    let src = ptr + (slot * DH * 2) as u64;
+                    let mut data = vec![0; 16 * DH * 2];
+                    bare_cuda::copy_from_device_on_stream(&mut data, src, &engine.stream).unwrap();
+                    // Clear the reference so a missing wide write cannot pass.
+                    bare_cuda::copy_to_device_sync(src, &vec![0; data.len()]).unwrap();
+                    result.push(data);
+                }
+            }
+        }
+        result
+    };
+    let narrow = capture(8);
+    let wide = capture(32);
+    for (i, (a, b)) in narrow.iter().zip(wide).enumerate() {
+        assert!(
+            a == &b,
+            "assistant KV mismatch in layer {}, part {}",
+            i / 4,
+            i % 4
+        );
     }
 }

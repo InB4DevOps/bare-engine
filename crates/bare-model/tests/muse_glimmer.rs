@@ -177,7 +177,7 @@ fn muse_glimmer_invalid_prompt_preserves_position() {
     engine.reset_caches().unwrap();
     assert_eq!(engine.prefill(&ids).unwrap(), 13796);
     assert_eq!(engine.logits(), logits);
-    // Two full tiles, including the transition from prefill to decode.
+    // A 16-row tile, including the transition from prefill to decode.
     let suffix = [13796, 26, 589, 7963, 323, 11698, 373, 13796, 26, 589, 7963];
     for id in suffix {
         engine.decode_step(id).unwrap();
@@ -186,4 +186,50 @@ fn muse_glimmer_invalid_prompt_preserves_position() {
     engine.reset_caches().unwrap();
     engine.prefill(&[ids.as_slice(), &suffix].concat()).unwrap();
     assert_eq!(engine.logits(), sequential);
+}
+
+#[test]
+#[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+fn muse_glimmer_wide_prefill_matches_short_tiles_across_window_and_reset() {
+    let dir = std::path::PathBuf::from(std::env::var_os("MUSE_GLIMMER_DIR").unwrap());
+    let assistant = std::path::PathBuf::from(std::env::var_os("MUSE_GLIMMER_ASSISTANT").unwrap());
+    let guard = bare_runtime::mem_guard::MemoryGuard::new(Default::default());
+    let context =
+        || bare_cuda::CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
+    let prompt: Vec<u32> = (0..2113).map(|i| (i * 131 + 43) % 190111).collect();
+    let mut reference = MuseGlimmerEngine::load(&dir, context(), &guard, 2160).unwrap();
+    let mut expected = Vec::new();
+    // Exercise tails of 7/8/9, 15/16/17 and 31/32/33. The 32 rows at 2047
+    // must not evict KV needed by the first query before attention runs.
+    for stop in [7, 15, 24, 39, 55, 72, 103, 135, 168, 2047, 2079, 2113] {
+        let mut next = 0;
+        for slice in prompt[reference.pos()..stop].chunks(8) {
+            next = reference.prefill(slice).unwrap();
+        }
+        expected.push((stop, next, reference.logits().to_vec()));
+    }
+    let mut ids = vec![expected.last().unwrap().1];
+    for i in 0..31 {
+        ids.push(reference.decode_step(ids[i]).unwrap());
+    }
+    drop(reference);
+
+    let mut model =
+        MuseGlimmerEngine::load_with_dflash2(&dir, context(), &guard, 2160, &assistant, 0).unwrap();
+    let mut last = 0;
+    for &(stop, next, ref logits) in &expected {
+        assert_eq!(model.prefix_reuse_len(&prompt[..stop]), last);
+        assert_eq!(model.prefill(&prompt[last..stop]).unwrap(), next);
+        assert_eq!(model.pos(), stop);
+        assert!(model.logits() == logits, "logits differ at {stop}");
+        last = stop;
+    }
+    for i in 0..31 {
+        assert_eq!(model.greedy_step(ids[i], 31 - i).unwrap(), ids[i + 1]);
+    }
+    model.reset_caches().unwrap();
+    assert_eq!(model.prefix_reuse_len(&prompt), 0);
+    let (stop, next, logits) = &expected[7];
+    assert_eq!(model.prefill(&prompt[..*stop]).unwrap(), *next);
+    assert!(model.logits() == logits);
 }

@@ -11,19 +11,20 @@ use std::collections::VecDeque;
 mod draft;
 use draft::{Draft, TAPS};
 
-const B: usize = 8;
+const B: usize = 8; // Maximum verification width. Only verification needs multiple logits.
+const PREFILL: usize = 32;
 const SCRATCH: [usize; 12] = [
-    B * H,
-    B * H,
-    B * H,
-    B * Q,
-    B * KV,
-    B * KV,
-    B * Q,
-    B * Q,
-    B * I,
-    B * I,
-    B * I,
+    PREFILL * H,
+    PREFILL * H,
+    PREFILL * H,
+    PREFILL * Q,
+    PREFILL * KV,
+    PREFILL * KV,
+    PREFILL * Q,
+    PREFILL * Q,
+    PREFILL * I,
+    PREFILL * I,
+    PREFILL * I,
     B * V,
 ];
 
@@ -49,7 +50,7 @@ fn capacity(max_seq_len: usize, theta: f32) -> usize {
     if theta == 0. {
         max_seq_len
     } else {
-        max_seq_len.min(WINDOW + B - 1)
+        max_seq_len.min(WINDOW + PREFILL - 1)
     }
 }
 
@@ -342,14 +343,14 @@ impl MuseGlimmerEngine {
             self.linear(&l.proj[4], attn, tmp, rows)?;
             mg.norm(s, tmp, post, x, H as u32, rows, 1e-8, true, true)?;
             mg.norm(s, x, ff_pre, norm, H as u32, rows, 1e-5, true, false)?;
-            mg.pack_int(s, norm, quant, H as u32 * rows, l.inputs[0])?;
+            mg.pack_int(s, norm, quant, H as u32, rows, l.inputs[0])?;
             self.packed_linear(&l.proj[5], quant, ff, rows)?;
             if l.inputs[1] != l.inputs[0] {
-                mg.pack_int(s, norm, quant, H as u32 * rows, l.inputs[1])?;
+                mg.pack_int(s, norm, quant, H as u32, rows, l.inputs[1])?;
             }
             self.packed_linear(&l.proj[6], quant, up, rows)?;
             mg.swiglu(s, ff, up, rows)?;
-            mg.pack_int(s, ff, quant, I as u32 * rows, l.inputs[2])?;
+            mg.pack_int(s, ff, quant, I as u32, rows, l.inputs[2])?;
             self.packed_linear(&l.proj[7], quant, tmp, rows)?;
             mg.norm(s, tmp, ff_post, x, H as u32, rows, 1e-8, true, true)?;
             if let Some(d) = &self.draft {
@@ -389,14 +390,23 @@ impl MuseGlimmerEngine {
 
     fn run(&mut self, tokens: &[u32]) -> Result<(), CudaError> {
         self.ctx.set_current()?;
-        for (i, tile) in tokens.chunks(B).enumerate() {
-            let pos = self.pos() + i * B;
+        let mut offset = 0;
+        while offset < tokens.len() {
+            let pos = self.pos() + offset;
+            // Use exact widths: padding would commit extra target and assistant KV.
+            let width = match tokens.len() - offset {
+                PREFILL.. => PREFILL,
+                16.. => 16,
+                tail => tail.min(B),
+            };
+            let tile = &tokens[offset..offset + width];
             self.forward(tile, pos as u32, None)?;
             if let Some(d) = &self.draft {
-                d.context(self, pos, tile.len())?;
+                d.context(self, pos, width)?;
             }
-            if (i + 1) * B >= tokens.len() {
-                self.output(tile.len() - 1, 1)?;
+            offset += width;
+            if offset == tokens.len() {
+                self.output(width - 1, 1)?;
             }
         }
         // SAFETY: the initialized f32 storage is writable for exactly V * 4 bytes.

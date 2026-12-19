@@ -172,95 +172,129 @@ fn muse_glimmer_packed_projections_match_reference_at_every_tile_width() {
         copy_to_device_sync(b.as_device_ptr(), bytes).unwrap();
         b
     };
-    let (k, n) = (6656usize, 16usize);
-    let x = buffer(
-        &(0..8 * k)
-            .map(|i| ((i * 71 % 509) as f32 - 254.) / 32.)
-            .collect::<Vec<_>>(),
-    );
-    let weights = upload(
-        &(0..k * n / 2)
-            .map(|i| (i * 137 + i / 31) as u8)
-            .collect::<Vec<_>>(),
-    );
-    let scales = upload(
-        &(0..k * n / 16)
-            .map(|i| (1 + i * 29 % 126) as u8)
-            .collect::<Vec<_>>(),
-    );
-    let global = upload(&0.125f32.to_le_bytes());
-    let quant = DeviceBuffer::alloc(8 * k * 2).unwrap();
-    let packed = DeviceBuffer::alloc(8 * k * 2).unwrap();
-    let output = DeviceBuffer::alloc(8 * n * 2).unwrap();
-    let expected = DeviceBuffer::alloc(8 * n * 2).unwrap();
-    let w = weights.as_device_ptr();
-    let sc = scales.as_device_ptr();
-    let g = global.as_device_ptr();
-    for rows in 1..=8 {
-        let len = rows * k as u32;
-        mg.quantize(&stream, x.as_device_ptr(), quant.as_device_ptr(), len, 0.5)
+    for k in [6656usize, 19968] {
+        let n = 64usize;
+        let x = buffer(
+            &(0..32 * k)
+                .map(|i| ((i * 71 % 509) as f32 - 254.) / 32.)
+                .collect::<Vec<_>>(),
+        );
+        let weights = upload(
+            &(0..k * n / 2)
+                .map(|i| (i * 137 + i / 31) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let scales = upload(
+            &(0..k * n / 16)
+                .map(|i| (1 + i * 29 % 126) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let global = upload(&0.125f32.to_le_bytes());
+        let quant = DeviceBuffer::alloc(32 * k * 2).unwrap();
+        let packed = DeviceBuffer::alloc(32 * k * 2).unwrap();
+        let output = DeviceBuffer::alloc(32 * n * 2).unwrap();
+        let expected = DeviceBuffer::alloc(32 * n * 2).unwrap();
+        let w = weights.as_device_ptr();
+        let sc = scales.as_device_ptr();
+        let g = global.as_device_ptr();
+        for rows in (1..=8).chain([16, 32]) {
+            let len = rows * k as u32;
+            mg.quantize(&stream, x.as_device_ptr(), quant.as_device_ptr(), len, 0.5)
+                .unwrap();
+            mg.pack_int(
+                &stream,
+                x.as_device_ptr(),
+                packed.as_device_ptr(),
+                k as u32,
+                rows,
+                0.5,
+            )
             .unwrap();
-        mg.pack_int(&stream, x.as_device_ptr(), packed.as_device_ptr(), len, 0.5)
-            .unwrap();
-        for (src, input, is_packed) in [
-            (x.as_device_ptr(), x.as_device_ptr(), false),
-            (quant.as_device_ptr(), packed.as_device_ptr(), true),
-        ] {
-            reference
-                .linear_nvfp4_batched(
+            for (src, input, is_packed) in [
+                (x.as_device_ptr(), x.as_device_ptr(), false),
+                (quant.as_device_ptr(), packed.as_device_ptr(), true),
+            ] {
+                for start in (0..rows).step_by(8) {
+                    reference
+                        .linear_nvfp4_batched(
+                            &stream,
+                            src + u64::from(start) * k as u64 * 2,
+                            w,
+                            sc,
+                            g,
+                            rows.min(8) as i32,
+                            k as i32,
+                            n as i32,
+                            expected.as_device_ptr() + u64::from(start) * n as u64 * 2,
+                        )
+                        .unwrap();
+                }
+                mg.projection(
                     &stream,
-                    src,
+                    input,
                     w,
                     sc,
                     g,
-                    rows as i32,
                     k as i32,
                     n as i32,
-                    expected.as_device_ptr(),
+                    output.as_device_ptr(),
+                    rows,
+                    is_packed,
                 )
                 .unwrap();
-            mg.projection(
-                &stream,
-                input,
-                w,
-                sc,
-                g,
-                k as i32,
-                n as i32,
-                output.as_device_ptr(),
-                rows,
-                is_packed,
-            )
-            .unwrap();
-            stream.synchronize().unwrap();
-            let mut want = vec![0; rows as usize * n * 2];
-            let mut got = want.clone();
-            copy_from_device_sync(&mut want, expected.as_device_ptr()).unwrap();
-            copy_from_device_sync(&mut got, output.as_device_ptr()).unwrap();
-            assert_eq!(got, want, "rows={rows}, packed={is_packed}");
+                stream.synchronize().unwrap();
+                let mut want = vec![0; rows as usize * n * 2];
+                let mut got = want.clone();
+                copy_from_device_sync(&mut want, expected.as_device_ptr()).unwrap();
+                copy_from_device_sync(&mut got, output.as_device_ptr()).unwrap();
+                assert_eq!(got, want, "k={k}, rows={rows}, packed={is_packed}");
+            }
         }
-    }
-    // Reject unsupported dimensions rather than truncating the grid or indexing
-    // a nonexistent specialization.
-    for (width, outputs, rows) in [(6656, 15, 1), (6655, 16, 1), (6656, 16, 0), (6656, 16, 9)] {
+        // Reject unsupported dimensions rather than truncating the grid or indexing
+        // a nonexistent specialization.
+        for (width, outputs, rows) in [(6656, 15, 1), (6655, 16, 1), (6656, 16, 0), (6656, 16, 9)] {
+            assert!(mg
+                .projection(
+                    &stream,
+                    x.as_device_ptr(),
+                    w,
+                    sc,
+                    g,
+                    width,
+                    outputs,
+                    output.as_device_ptr(),
+                    rows,
+                    false
+                )
+                .is_err());
+        }
+        for (width, rows) in [(255, 1), (256, 32)] {
+            assert!(mg
+                .pack_int(
+                    &stream,
+                    x.as_device_ptr(),
+                    packed.as_device_ptr(),
+                    width,
+                    rows,
+                    0.5
+                )
+                .is_err());
+        }
         assert!(mg
             .projection(
                 &stream,
-                x.as_device_ptr(),
+                packed.as_device_ptr(),
                 w,
                 sc,
                 g,
-                width,
-                outputs,
+                256,
+                16,
                 output.as_device_ptr(),
-                rows,
-                false
+                32,
+                true
             )
             .is_err());
     }
-    assert!(mg
-        .pack_int(&stream, x.as_device_ptr(), packed.as_device_ptr(), 255, 0.5)
-        .is_err());
 }
 
 #[test]

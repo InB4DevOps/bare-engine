@@ -93,8 +93,9 @@ bare bench --url http://127.0.0.1:8080 --tokens 96 --warmup 0 --iters 1 \
 - The 52 layers use packed W4A16_NVFP4 attention and calibrated NVFP4 MLP
   activations. Every fourth layer keeps the full BF16 KV history. The
   other layers attend to the last 2,048 tokens with RoPE. Prefill processes
-  up to eight tokens per tile. The engine can reuse a resident prefix when
-  the next prompt extends it exactly.
+  up to 32 tokens per tile. Decode and speculative verification use one to
+  eight rows. The engine can reuse a resident prefix when the next prompt
+  extends it exactly.
 - Text only. Images, video, tools, structured output, LoRA,
   FP8 conversion, alternate prefill modes, SSD prefix caching
   and multiple serving lanes are unsupported.
@@ -109,6 +110,32 @@ tree mode decoded at 25.4 tokens/s in one run, compared with 10.6 tokens/s
 before optimization (`ac07da3`). Both runs produced the same hash across
 all 256 output tokens, including internal messages. Decode rates exclude
 prompt processing and model load.
+
+### Uncached 2,048-token prefill
+
+On GB10 with CUDA 13.0.88, the 32-row kernel processed the prompt in
+11.9 seconds target-only and 12.2 seconds with DFlash-2. The baseline is the
+eight-row kernel at `19bd825`, with the same decode optimizations.
+
+| Mode | Prompt | Baseline tok/s | 32-row tok/s | Gain | Decode tok/s |
+|---|---|---:|---:|---:|---:|
+| Target | Prose | 90.15 | 172.06 | +90.86% | 11.9 |
+| Target | Rust | 90.08 | 171.97 | +90.91% | 11.9 |
+| DFlash-2 auto | Prose | 88.89 | 167.47 | +88.40% | 25.4 |
+| DFlash-2 auto | Rust | 88.86 | 167.53 | +88.53% | 34.1 |
+
+These are medians from three alternating pairs of fresh `bare chat`
+processes per case, with `--max-seq-len 33024 --max-mem-gb 64`,
+`--reasoning-effort low --temperature 0 --max-tokens 256` and no prefix
+reuse. The input count includes the template. Prefill time is displayed
+TTFT minus queued time; visible TTFT also includes internal generation.
+Separate token captures matched all 256 greedy IDs per case, including
+internal messages. Decode rates were unchanged to the precision shown.
+
+The MLP uses integer Tensor Cores for each 16-value NVFP4 scale group,
+then applies the scales and sums in the original FP32 order. This keeps
+the checkpoint's packed weights. Wider buffers and local KV rings add
+5.16 MiB to the target arena, or 9.73 MiB total with the assistant.
 
 ### Original target-only baseline
 
