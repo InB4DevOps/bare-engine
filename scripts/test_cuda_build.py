@@ -36,6 +36,8 @@ class CudaBuild(unittest.TestCase):
             outer = root / "outer.cuh"
             outer.write_text("#define VALUE 1\n")
             env = dict(os.environ, CARGO_TARGET_DIR=str(root / "target"))
+            for key in ("NVCC_CCBIN", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS"):
+                env.pop(key, None)
 
             def build():
                 subprocess.run(["cargo", "run", "--offline"], cwd=root, env=env, check=True)
@@ -48,8 +50,27 @@ class CudaBuild(unittest.TestCase):
             outer.write_text("#define VALUE 2\n")
             external = build()
             self.assertNotEqual(local, external, "transitive header change was ignored")
-            env["NVCC_APPEND_FLAGS"] = env.get("NVCC_APPEND_FLAGS", "") + " -DPROBE=1"
-            self.assertNotEqual(external, build(), "NVCC flag change was ignored")
+            env["NVCC_APPEND_FLAGS"] = "-DPROBE=1"
+            flagged = build()
+            self.assertNotEqual(external, flagged, "NVCC flag change was ignored")
+
+            # Keep each flag string constant while changing the file it names.
+            with self.subTest(input="options file"):
+                options = root / "probe.opts"
+                env["NVCC_APPEND_FLAGS"] = f"--options-file={options}"
+                options.write_text("-DPROBE=0\n")
+                self.assertEqual(build(), external)
+                options.write_text("-DPROBE=1\n")
+                self.assertEqual(build(), flagged, "NVCC options file edit was ignored")
+
+            with self.subTest(input="host compiler"):
+                env.pop("NVCC_APPEND_FLAGS")
+                host = root / "gcc"
+                env["NVCC_PREPEND_FLAGS"] = f"-ccbin {host}"
+                for value, expected in enumerate([external, flagged]):
+                    host.write_text(f'#!/bin/sh\nexec "{shutil.which("gcc")}" -DPROBE={value} "$@"\n')
+                    host.chmod(0o755)
+                    self.assertEqual(build(), expected, "NVCC host compiler edit was ignored")
 
 
 if __name__ == "__main__":

@@ -39,8 +39,24 @@ fn find_nvcc() -> PathBuf {
     on_path(Path::new("nvcc")).unwrap_or_else(|| PathBuf::from("nvcc"))
 }
 
-fn track_toolchain(nvcc: &Path) {
+fn track_toolchain(nvcc: &Path, out_dir: &Path) {
     println!("cargo:rerun-if-changed={}", nvcc.display());
+    for key in ["NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS"] {
+        println!("cargo:rerun-if-env-changed={key}");
+        let flags = env::var_os(key).unwrap_or_default();
+        // NVCC depfiles omit options files and compiler overrides. These can
+        // be nested, so avoid duplicating NVCC's argument parser. A missing
+        // path makes Cargo rerun this script on every such build.
+        if ["--options-file", "-optf", "--compiler-bindir", "-ccbin"]
+            .iter()
+            .any(|option| flags.to_string_lossy().contains(option))
+        {
+            println!(
+                "cargo:rerun-if-changed={}",
+                out_dir.join("untracked-nvcc-inputs").display()
+            );
+        }
+    }
     // Even an absolute nvcc uses PATH to select its host preprocessor.
     println!("cargo:rerun-if-env-changed=PATH");
     println!("cargo:rerun-if-env-changed=NVCC_CCBIN");
@@ -122,14 +138,12 @@ fn main() {
     // Cargo scans directories recursively. Track new and nested CUDA headers
     // too, since include_bytes! only sees the generated cubins.
     println!("cargo:rerun-if-changed=kernels");
-    println!("cargo:rerun-if-env-changed=NVCC_PREPEND_FLAGS");
-    println!("cargo:rerun-if-env-changed=NVCC_APPEND_FLAGS");
     println!("cargo:rerun-if-env-changed=CPATH");
     println!("cargo:rerun-if-env-changed=CPLUS_INCLUDE_PATH");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let nvcc = find_nvcc();
-    track_toolchain(&nvcc);
+    track_toolchain(&nvcc, &out_dir);
 
     let mut inputs = BTreeSet::new();
     for module in [
