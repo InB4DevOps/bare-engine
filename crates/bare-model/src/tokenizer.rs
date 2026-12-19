@@ -81,7 +81,7 @@ impl BareTokenizer {
 
     /// Validate the prefix of head rows that may be sampled or embedded,
     /// including added tokens. A count alone cannot detect holes in token IDs.
-    pub(crate) fn contiguous_vocab_size(&self, head_width: usize) -> Result<usize, String> {
+    pub fn contiguous_vocab_size(&self, head_width: usize) -> Result<usize, String> {
         let mut ids: Vec<_> = self.inner.get_vocab(true).into_values().collect();
         ids.sort_unstable();
         ids.dedup();

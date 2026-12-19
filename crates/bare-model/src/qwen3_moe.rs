@@ -275,13 +275,13 @@ pub struct QwenBinding {
     pub layers: Vec<QwenLayerNames>,
 }
 
-fn expect(st: &ShardedSafetensors, name: &str, dtype: DType, shape: &[usize]) -> Result<(), String> {
+pub(crate) fn expect(st: &ShardedSafetensors, name: &str, dtype: DType, shape: &[usize]) -> Result<(), String> {
     let (_, v) = st.get(name)?;
     v.expect_dtype(dtype).map_err(|e| format!("{name}: {e}"))?;
     v.expect_shape(shape).map_err(|e| format!("{name}: {e}"))
 }
 
-fn bind_nvfp4(st: &ShardedSafetensors, prefix: &str, out_f: usize, in_f: usize) -> Result<Nvfp4Names, String> {
+pub(crate) fn bind_nvfp4(st: &ShardedSafetensors, prefix: &str, out_f: usize, in_f: usize) -> Result<Nvfp4Names, String> {
     let n = Nvfp4Names {
         weight: format!("{prefix}.weight"),
         weight_scale: format!("{prefix}.weight_scale"),
@@ -377,16 +377,16 @@ struct GpuQwenLayer {
 }
 
 /// One "file range -> device address" copy.
-struct CopyTask {
-    file: usize,
-    off: u64,
-    len: usize,
-    dst: u64,
+pub(crate) struct CopyTask {
+    pub(crate) file: usize,
+    pub(crate) off: u64,
+    pub(crate) len: usize,
+    pub(crate) dst: u64,
 }
 
 /// Executes copy tasks on 8 threads (tasks over 32 MiB are split so large tensors such as
 /// the embedding table do not leave one thread running alone at the end).
-fn run_copy_tasks(st: &ShardedSafetensors, tasks: &[CopyTask]) -> Result<(), String> {
+pub(crate) fn run_copy_tasks(st: &ShardedSafetensors, tasks: &[CopyTask]) -> Result<(), String> {
     const PIECE: usize = 32 << 20;
     let mut pieces = Vec::with_capacity(tasks.len());
     for t in tasks {
@@ -432,7 +432,7 @@ fn run_copy_tasks(st: &ShardedSafetensors, tasks: &[CopyTask]) -> Result<(), Str
 
 /// How a staged tensor reaches its final device location.
 #[derive(Clone, Copy)]
-enum Scatter {
+pub(crate) enum Scatter {
     /// Contiguous copy.
     Plain,
     /// Rows of `row` bytes written with a stride of `2 * row` (gate / up interleave).
@@ -441,7 +441,7 @@ enum Scatter {
 
 /// One layer's upload: coalesced file spans, their staging offsets, and the scatter of
 /// every tensor from staging to its destination.
-struct SpanPlan {
+pub(crate) struct SpanPlan {
     spans: Vec<CopyTask>, // dst = staging offset (relative)
     scatter: Vec<(u64, u64, usize, Scatter)>, // (staging offset, dst, len, how)
     stage_bytes: usize,
@@ -449,7 +449,7 @@ struct SpanPlan {
 
 /// Groups tensors by shard, sorts by file offset and starts a new span at gaps over 4 MiB,
 /// so the staging buffer holds about only the bytes that are needed whatever the file order.
-fn plan_spans(st: &ShardedSafetensors, places: &[(String, u64, Scatter)]) -> Result<SpanPlan, String> {
+pub(crate) fn plan_spans(st: &ShardedSafetensors, places: &[(String, u64, Scatter)]) -> Result<SpanPlan, String> {
     const GAP: u64 = 4 << 20;
     let mut items = Vec::with_capacity(places.len());
     for (name, dst, how) in places {
@@ -477,7 +477,7 @@ fn plan_spans(st: &ShardedSafetensors, places: &[(String, u64, Scatter)]) -> Res
 }
 
 impl SpanPlan {
-    fn run(&self, st: &ShardedSafetensors, staging: u64, stream: &CudaStream, ik: &InklingKernels) -> Result<(), String> {
+    pub(crate) fn run(&self, st: &ShardedSafetensors, staging: u64, stream: &CudaStream, ik: &InklingKernels) -> Result<(), String> {
         let tasks: Vec<CopyTask> = self
             .spans
             .iter()
@@ -512,13 +512,13 @@ impl SpanPlan {
     }
 }
 
-fn upload_bytes(arena: &mut UnifiedArena, bytes: &[u8]) -> Result<u64, String> {
+pub(crate) fn upload_bytes(arena: &mut UnifiedArena, bytes: &[u8]) -> Result<u64, String> {
     let s = arena.alloc_aligned(bytes.len().max(16), DEFAULT_ARENA_ALIGN).map_err(|e| e.to_string())?;
     bare_cuda::copy_to_device_sync(s.device_ptr, bytes).map_err(|e| e.to_string())?;
     Ok(s.device_ptr)
 }
 
-fn upload_f32(arena: &mut UnifiedArena, vals: &[f32]) -> Result<u64, String> {
+pub(crate) fn upload_f32(arena: &mut UnifiedArena, vals: &[f32]) -> Result<u64, String> {
     let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     upload_bytes(arena, &bytes)
 }

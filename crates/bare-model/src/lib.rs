@@ -7,6 +7,7 @@ pub mod gpu_weights;
 pub mod lookup;
 pub mod lora;
 pub mod model_engine;
+pub mod muse_glimmer;
 pub mod prefix_cache;
 pub mod qwen3_moe;
 pub mod qwen35;
@@ -49,6 +50,10 @@ pub use lora::{
     LoraAdapterSpec, BASE_ADAPTER_FP, MAX_LORA_RANK,
 };
 pub use model_engine::{generate_stream, generate_stream_after, BareModelEngine, ModelKind, SpecTargetEngine, TapSink};
+pub use muse_glimmer::{
+    render_muse_glimmer_chat, MuseGlimmerBinding, MuseGlimmerChatOptions, MuseGlimmerConfig, MuseGlimmerEngine,
+    MuseGlimmerLayerNames,
+};
 pub use prefix_cache::{PrefixCache, PrefixLru, PrefixPick, PrefixStore, QwenPrefixCache};
 pub use qwen3_moe::{
     render_qwen_chat, Qwen3MoeConfig, Qwen3MoeEngine, QwenBinding, QwenSnapshot, ShardedSafetensors,

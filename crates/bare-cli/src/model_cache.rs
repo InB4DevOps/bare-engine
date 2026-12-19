@@ -68,6 +68,11 @@ fn target_files(dir: &Path, kind: ModelKind, need_spec: bool) -> Result<Vec<Stri
         files.push("hf_quant_config.json".into());
     }
     match kind {
+        ModelKind::MuseGlimmer => {
+            files.push("generation_config.json".into());
+            files.push(INDEX.into());
+            files.extend(bare_model::MuseGlimmerConfig::text_shards(dir)?);
+        }
         ModelKind::Qwen3Moe | ModelKind::Qwen4Moe | ModelKind::Qwen35 => {
             files.push(INDEX.into());
             if kind == ModelKind::Qwen35 {
@@ -101,6 +106,21 @@ fn cached_target(dir: &Path, need_spec: bool) -> Option<ModelKind> {
                         .iter().any(|name| dir.join(name).is_file()))
         })
         .then_some(kind)
+}
+
+#[test]
+fn muse_glimmer_cache_files() {
+    let dir = std::env::temp_dir().join(format!("muse-cache-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config.json"), r#"{"model_type":"muse_glimmer"}"#).unwrap();
+    fs::write(dir.join(INDEX), r#"{"weight_map":{"lm_head.weight":"text.safetensors","model.vision_tower.x":"vision.safetensors"}}"#).unwrap();
+    for file in ["tokenizer.json", "generation_config.json", "hf_quant_config.json"] {
+        fs::write(dir.join(file), "{}").unwrap();
+    }
+    assert_eq!(cached_target(&dir, false), None);
+    fs::write(dir.join("text.safetensors"), "text").unwrap();
+    assert_eq!(cached_target(&dir, false), Some(ModelKind::MuseGlimmer));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 fn ready(dir: &Path, need_spec: bool, mtp: bool) -> bool {

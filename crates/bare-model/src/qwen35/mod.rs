@@ -1,5 +1,6 @@
 //! Direct checkpoint binding, memory planning and dense hybrid CUDA inference.
 mod archive;
+pub(crate) use archive::TextIndex;
 pub mod config;
 mod engine;
 mod mtp;

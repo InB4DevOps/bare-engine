@@ -17,7 +17,7 @@ pub fn is_relative_shard_path(name: &str) -> bool {
 }
 
 #[derive(Deserialize)]
-struct Index {
+pub(crate) struct TextIndex {
     #[serde(deserialize_with = "read_assignments")]
     weight_map: BTreeMap<String, String>,
 }
@@ -50,28 +50,40 @@ fn read_assignments<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, 
 /// Only this checked type can be passed to `Qwen35Binding::bind`.
 pub struct Qwen35Archive(ShardedSafetensors);
 
-impl Qwen35Archive {
-    pub fn open_dir(dir: &Path) -> Result<Self, String> {
+impl TextIndex {
+    pub(crate) fn read(dir: &Path) -> Result<Self, String> {
         let index = dir.join("model.safetensors.index.json");
         let bytes = fs::read(&index).map_err(|e| format!("{}: {e}", index.display()))?;
-        let Index { weight_map } =
-            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", index.display()))?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", index.display()))
+    }
+
+    pub(crate) fn text_shards(&self) -> Result<Vec<String>, String> {
         let mut files = BTreeSet::new();
-        for (tensor, filename) in &weight_map {
+        for (tensor, filename) in &self.weight_map {
             if !is_relative_shard_path(filename) {
                 return Err(format!("invalid shard path {filename:?} for {tensor}"));
             }
-            let path = dir.join(filename);
-            if !files.contains(&path) && (is_text_tensor(tensor) || path.is_file()) {
-                files.insert(path);
+            if is_text_tensor(tensor) {
+                files.insert(filename.clone());
             }
         }
-        // A shard omitted entirely from the index can still contain text weights.
-        for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-            let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
-            if path.extension().is_some_and(|ext| ext == "safetensors") && path.is_file() {
-                files.insert(path);
+        Ok(files.into_iter().collect())
+    }
+
+    pub(crate) fn open(&self, dir: &Path, scan_extra: bool) -> Result<ShardedSafetensors, String> {
+        let weight_map = &self.weight_map;
+        let mut files: BTreeSet<_> = self.text_shards()?.iter().map(|f| dir.join(f)).collect();
+        if scan_extra {
+            files.extend(weight_map.values().map(|f| dir.join(f)).filter(|p| p.is_file()));
+            // A shard omitted entirely from the index can still contain text weights.
+            for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+                let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+                if path.extension().is_some_and(|ext| ext == "safetensors") && path.is_file() {
+                    files.insert(path);
+                }
             }
+        } else if files.is_empty() {
+            return Err("no indexed text shards".into());
         }
         let mut archives = Vec::new();
         let select = |name: &str| {
@@ -112,7 +124,13 @@ impl Qwen35Archive {
                 ));
             }
         }
-        Ok(Self(shards))
+        Ok(shards)
+    }
+}
+
+impl Qwen35Archive {
+    pub fn open_dir(dir: &Path) -> Result<Self, String> {
+        TextIndex::read(dir)?.open(dir, true).map(Self)
     }
 
     /// Archive views and source file offsets for the uploader.
