@@ -60,11 +60,29 @@ __device__ __forceinline__ void dot(const bf *__restrict__ x, const uint2 *const
                 acc[r][t] += s[r];
         }
     }
+}
+template <int R, int M>
+__device__ __forceinline__ void reduce_dot(float (&acc)[R][M]) {
 #pragma unroll
     for (int r = 0; r < R; r++)
 #pragma unroll
         for (int t = 0; t < M; t++)
             acc[r][t] = warp_sum(acc[r][t]);
+}
+// Two channels x sixteen tokens fill a warp. The target and draft both keep
+// their gate partials in rows 0..1 and up partials in rows 2..3.
+__device__ __forceinline__ void swiglu16(const float (&acc)[4][16], float gg, float gu, int n,
+                                         bf *out) {
+    float gate[32], up[32];
+#pragma unroll
+    for (int i = 0; i < 32; i++) {
+        gate[i] = acc[i / 16][i % 16];
+        up[i] = acc[2 + i / 16][i % 16];
+    }
+    float a = float(bf(warp_sum32(gate) * gg));
+    bf b = bf(warp_sum32(up) * gu);
+    int lane = threadIdx.x & 31;
+    out[(lane % 16) * n + lane / 16] = bf(a / (1.f + expf(-a))) * b;
 }
 // Eight output channels per block: launch with 256 / channels(M) threads.
 template <int M, int U>
@@ -82,6 +100,7 @@ __device__ __forceinline__ void proj(const bf *__restrict__ x, const uint2 *__re
     }
     float acc[R][M];
     dot<M, R, M == 1 ? 7 : U>(x, ww, ss, k, acc);
+    reduce_dot(acc);
     if (threadIdx.x & 31)
         return;
 #pragma unroll
@@ -114,17 +133,45 @@ __device__ __forceinline__ void fused(const bf *x, const Segments &m, int k) {
     }
     float acc[R][M];
     dot<M, R, M == 1 ? 7 : 1>(x, ww, ss, k, acc);
-    if (threadIdx.x & 31)
-        return;
-    int seg = 0, first = 0;
-    while (c >= m.end[seg])
-        first = m.end[seg++];
-    int n = m.end[seg] - first;
+    if constexpr (M == 16) {
+        // All lanes store results. Constant indices keep the segment table
+        // in kernel parameters instead of copying it to each thread's stack.
+        int first = 0, end = m.end[0];
+        bf *dst = m.out[0];
+        float gain = m.g[0];
 #pragma unroll
-    for (int r = 0; r < R; r++)
+        for (int j = 1; j < 4; j++) {
+            if (c >= end) {
+                first = end;
+                end = m.end[j];
+                dst = m.out[j];
+                gain = m.g[j];
+            }
+        }
+        int n = end - first;
 #pragma unroll
-        for (int t = 0; t < M; t++)
-            m.out[seg][t * n + c + r - first] = bf(acc[r][t] * m.g[seg]);
+        for (int pair = 0; pair < R; pair += 2) {
+            float v[32];
+#pragma unroll
+            for (int i = 0; i < 32; i++)
+                v[i] = acc[pair + i / 16][i % 16];
+            int lane = threadIdx.x & 31;
+            dst[(lane % 16) * n + c + pair + lane / 16 - first] = bf(warp_sum32(v) * gain);
+        }
+    } else {
+        reduce_dot(acc);
+        if (threadIdx.x & 31)
+            return;
+        int seg = 0, first = 0;
+        while (c >= m.end[seg])
+            first = m.end[seg++];
+        int n = m.end[seg] - first;
+#pragma unroll
+        for (int r = 0; r < R; r++)
+#pragma unroll
+            for (int t = 0; t < M; t++)
+                m.out[seg][t * n + c + r - first] = bf(acc[r][t] * m.g[seg]);
+    }
 }
 #define FUSED(M)                                                                                   \
     extern "C" __global__ void fused##M(const bf *x, Segments m, int k) {                          \
@@ -133,22 +180,16 @@ __device__ __forceinline__ void fused(const bf *x, const Segments &m, int k) {
 FUSED(1) FUSED(2) FUSED(3) FUSED(4) FUSED(5) FUSED(6) FUSED(7) FUSED(8)
 FUSED(9) FUSED(10) FUSED(11) FUSED(12) FUSED(13) FUSED(14) FUSED(15) FUSED(16)
 
-// W4A16 gate, up and SwiGLU for the sixteen-row draft block, one channel per warp.
+// W4A16 gate, up and SwiGLU for the sixteen-row draft block, two channels per warp.
 extern "C" __global__ void draft_mlp16(const bf *x, const uint2 *wg, const uint2 *wu,
                                        const __nv_fp8_e4m3 *sg, const __nv_fp8_e4m3 *su, float gg,
                                        float gu, int k, int n, bf *out) {
-    int c = blockIdx.x * 2 + threadIdx.x / 32, row = c * (k / 16);
-    const uint2 *w[2] = {wg + row, wu + row};
-    const __nv_fp8_e4m3 *sc[2] = {sg + row, su + row};
-    float acc[2][16];
-    dot<16, 2, 1>(x, w, sc, k, acc);
-    if (threadIdx.x & 31)
-        return;
-#pragma unroll
-    for (int t = 0; t < 16; t++) {
-        float a = float(bf(acc[0][t] * gg));
-        out[t * n + c] = bf(a / (1.f + expf(-a))) * bf(acc[1][t] * gu);
-    }
+    int c = blockIdx.x * 2, stride = k / 16, row = c * stride;
+    const uint2 *w[4] = {wg + row, wg + row + stride, wu + row, wu + row + stride};
+    const __nv_fp8_e4m3 *sc[4] = {sg + row, sg + row + stride, su + row, su + row + stride};
+    float acc[4][16];
+    dot<16, 4, 1>(x, w, sc, k, acc);
+    swiglu16(acc, gg, gu, n, out + c);
 }
 #define PROJ(M, U)                                                                                 \
     extern "C" __global__ void projection##M(const bf *x, const uint2 *w, const __nv_fp8_e4m3 *sc, \

@@ -277,6 +277,8 @@ fn muse_glimmer_fused_kernels_match_separate_launches_at_every_width() {
     );
     let globals = [0.125f32, 0.375];
     let g = upload(&globals.map(f32::to_le_bytes).concat());
+    let gains = [0.25f32, 0.5, 0.75, 1.];
+    let scales = upload(&gains.map(f32::to_le_bytes).concat());
     let (xp, wp, scp) = (x.as_device_ptr(), w.as_device_ptr(), sc.as_device_ptr());
     let wide = (K * N / 2) as u64;
     let outs = [(); 6].map(|()| alloc(16 * N * 2));
@@ -285,16 +287,21 @@ fn muse_glimmer_fused_kernels_match_separate_launches_at_every_width() {
     let (k, n) = (K as i32, N as i32);
     for rows in 1..=16u32 {
         let len = rows as usize * N * 2;
-        // Siblings with their own global scales, against one row-by-row reference.
-        for row in 0..u64::from(rows) {
-            for (i, out) in [a, b].into_iter().enumerate() {
-                let i = i as u64;
-                let (src, dst) = (xp + row * 2 * K as u64, out + row * 2 * N as u64);
-                let (w, sc, g) = (wp + i * wide, scp + i * wide / 8, g.as_device_ptr() + i * 4);
-                m.projection(&s, src, w, sc, g, k, n, dst, 1, false)
+        // BF16 projection has no 9..15-row kernels. Use the same scalar reference
+        // for every fused width, including 16.
+        let reference = |start: u64, width: i32, scale, out: u64| {
+            let offset = start * K as u64 / 16;
+            let (w, sc) = (wp + 8 * offset, scp + offset);
+            for row in 0..u64::from(rows) {
+                let src = xp + row * 2 * K as u64;
+                let dst = out + row * 2 * width as u64;
+                m.projection(&s, src, w, sc, scale, k, width, dst, 1, false)
                     .unwrap();
             }
-        }
+        };
+        let g0 = g.as_device_ptr();
+        reference(0, n, g0, a);
+        reference(N as u64, n, g0 + 4, b);
         let segments = Segments {
             w: wp,
             sc: scp,
@@ -308,6 +315,28 @@ fn muse_glimmer_fused_kernels_match_separate_launches_at_every_width() {
         s.synchronize().unwrap();
         assert_eq!(bytes(&outs[3], len), bytes(&outs[0], len), "rows={rows}");
         assert_eq!(bytes(&outs[4], len), bytes(&outs[1], len), "rows={rows}");
+        // Unequal widths and scales expose a wrong stride or gain at each boundary.
+        let four = Segments {
+            out: [want, fused_a, fused_b, got],
+            g: gains,
+            end: [8, 64, 88, 128],
+            ..segments
+        };
+        m.fused(&s, xp, four, k, rows).unwrap();
+        let mut start = 0;
+        for (i, end) in four.end.into_iter().enumerate() {
+            let width = end - start;
+            let scale = scales.as_device_ptr() + 4 * i as u64;
+            reference(start as u64, width, scale, a);
+            s.synchronize().unwrap();
+            let size = 2 * rows as usize * width as usize;
+            assert_eq!(
+                bytes(&outs[i + 2], size),
+                bytes(&outs[0], size),
+                "rows={rows}, segment={i}"
+            );
+            start = end;
+        }
         // A head that skips its middle 64 rows.
         let skipping = Segments {
             out: [got, 0, 0, 0],
@@ -317,16 +346,15 @@ fn muse_glimmer_fused_kernels_match_separate_launches_at_every_width() {
             ..segments
         };
         m.fused(&s, xp, skipping, k, rows).unwrap();
+        reference(0, 24, g0, fused_a);
+        reference(24 + N as u64, 40, g0, fused_b);
         s.synchronize().unwrap();
-        let g0 = g.as_device_ptr();
-        m.projection(&s, xp, wp, scp, g0, k, 24, fused_a, 1, false)
-            .unwrap();
-        let (skip_w, skip_sc) = (wp + wide + 24 * 3328, scp + wide / 8 + 24 * 416);
-        m.projection(&s, xp, skip_w, skip_sc, g0, k, 40, fused_b, 1, false)
-            .unwrap();
-        s.synchronize().unwrap();
-        let expected = [bytes(&outs[3], 48), bytes(&outs[4], 80)].concat();
-        assert_eq!(bytes(&outs[5], 128), expected, "rows={rows}");
+        let left = bytes(&outs[3], 48 * rows as usize);
+        let right = bytes(&outs[4], 80 * rows as usize);
+        for (i, row) in bytes(&outs[5], len).as_chunks::<128>().0.iter().enumerate() {
+            assert_eq!(&row[..48], &left[i * 48..][..48], "rows={rows}, row={i}");
+            assert_eq!(&row[48..], &right[i * 80..][..80], "rows={rows}, row={i}");
+        }
         // Gate, up and SwiGLU.
         m.pack_int(&s, xp, quant.as_device_ptr(), K as u32, rows, 0.5)
             .unwrap();
@@ -366,6 +394,19 @@ fn muse_glimmer_fused_kernels_match_separate_launches_at_every_width() {
         m.gate_up(&s, gate_up, rows).unwrap();
         assert_eq!(swiglu(), bytes(&outs[2], len), "rows={rows}");
         if rows == 16 {
+            // Different input scales require separate packed rows for gate and up.
+            let other = alloc(16 * K * 2);
+            let second = other.as_device_ptr();
+            m.pack_int(&s, xp, second, K as u32, rows, 0.3).unwrap();
+            m.projection(&s, second, up, up_sc, g0 + 4, k, n, b, rows, true)
+                .unwrap();
+            let separate = GateUp {
+                x: [quant, second],
+                ..gate_up
+            };
+            m.gate_up(&s, separate, rows).unwrap();
+            assert_eq!(swiglu(), bytes(&outs[2], len), "separate gate/up inputs");
+
             m.projection(&s, xp, wp, scp, g0, k, n, a, rows, false)
                 .unwrap();
             m.projection(&s, xp, up, up_sc, g0 + 4, k, n, b, rows, false)
