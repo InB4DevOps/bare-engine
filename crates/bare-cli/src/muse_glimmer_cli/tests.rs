@@ -141,46 +141,67 @@ fn muse_glimmer_cancel_prefill() {
     }
 
     let chunk = DEFAULT_PREFILL_CHUNK;
-    let prompt: Vec<u32> = (0..2 * chunk as u32 + 1)
-        .map(|i| (43 + 131 * i) % 190111)
-        .collect();
-    let p = GenerateParams {
-        prompt_ids: Some(prompt.clone()),
-        max_tokens: 8,
-        ..Default::default()
-    };
-    for draft in [false, true] {
-        let mut backend = load(
-            draft,
-            MuseOptions {
-                prefill_chunk: chunk,
-                ..Default::default()
-            },
-        );
-        let stream = backend.engine.stream().raw();
-        let mut progress = 0;
-        let result = backend.generate_stream(&p, &mut |ev| {
-            if let StreamEvent::PrefillTokens(n) = ev {
-                // SAFETY: the backend owns this stream for the entire call.
-                assert_eq!(
-                    unsafe { cuStreamQuery(stream) },
-                    CUDA_SUCCESS,
-                    "progress before GPU completion"
-                );
-                progress += n;
-                return false;
-            }
-            true
-        });
-        assert!(matches!(result, Err(e) if e.contains("cancelled")));
-        assert_eq!(progress, chunk);
-        assert_eq!(backend.engine.resident(), &prompt[..progress]);
-        let resumed = turn(&mut backend, &p);
-        assert_eq!(resumed.stats.cached_tokens, progress);
-        drop(backend);
-        let fresh = turn(&mut load(draft, MuseOptions::default()), &p);
-        assert_eq!(fresh.stats.cached_tokens, 0);
-        assert_eq!(resumed.ids, fresh.ids);
+    // Callback rejection with a one-token tail; server cancellation with a full final chunk.
+    for (len, by_flag) in [(2 * chunk + 1, false), (2048, true)] {
+        let prompt: Vec<u32> = (0..len as u32).map(|i| (43 + 131 * i) % 190111).collect();
+        let p = GenerateParams {
+            prompt_ids: Some(prompt.clone()),
+            max_tokens: 8,
+            ..Default::default()
+        };
+        let stop = if by_flag { len / 2 } else { chunk };
+        let sampling = super::super::sampling_params(&p);
+        // Bypass the backend chunk loop for the target-only reference.
+        let reference = bare_model::generate_stream(
+            &mut load(false, MuseOptions::default()).engine,
+            &prompt,
+            p.max_tokens,
+            &sampling,
+            &mut |_| true,
+        )
+        .unwrap();
+        for draft in [false, true] {
+            let mut backend = load(
+                draft,
+                MuseOptions {
+                    prefill_chunk: chunk,
+                    ..Default::default()
+                },
+            );
+            let stream = backend.engine.stream().raw();
+            let mut progress = 0;
+            let cancelled = std::cell::Cell::new(false);
+            let result = backend.generate_cancellable(&p, &|| cancelled.get(), &mut |ev| {
+                if let StreamEvent::PrefillTokens(n) = ev {
+                    // SAFETY: the backend owns this stream for the entire call.
+                    assert_eq!(
+                        unsafe { cuStreamQuery(stream) },
+                        CUDA_SUCCESS,
+                        "progress before GPU completion"
+                    );
+                    progress += n;
+                    if progress == stop {
+                        cancelled.set(by_flag);
+                        return by_flag;
+                    }
+                }
+                true
+            });
+            assert!(matches!(result, Err(e) if e.contains("cancelled")));
+            assert_eq!(progress, stop);
+            assert_eq!(backend.engine.resident(), &prompt[..progress]);
+            let (resumed, stats) = backend
+                .generate(&p, None, &sampling, &|| false, &mut |ev| {
+                    if let StreamEvent::PrefillTokens(n) = ev {
+                        progress += n;
+                    }
+                    true
+                })
+                .unwrap();
+            assert_eq!(stats.cached_tokens, stop);
+            assert_eq!(progress, len);
+            assert_eq!(resumed.token_ids, reference.token_ids);
+        }
     }
 }
 
@@ -284,7 +305,12 @@ fn png(rgb: [u8; 3]) -> String {
 #[test]
 #[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
 fn muse_glimmer_e2e_images_with_dflash2() {
-    let mut backend = load(true, MuseOptions { exec_mode: ExecMode::Fast, ..Default::default() });
+    let options = MuseOptions {
+        exec_mode: ExecMode::Fast,
+        prefill_chunk: prefill_chunk_size(ExecMode::Fast),
+        ..Default::default()
+    };
+    let mut backend = load(true, options.clone());
     let question = "What is the single colour of this image? Answer with one word.";
     turn(&mut backend, &low_effort("Say hi.", 64));
     assert!(backend.vision.is_none(), "text-only serving must not load the encoder");
@@ -309,7 +335,7 @@ fn muse_glimmer_e2e_images_with_dflash2() {
     assert!(cached.content.contains('5'), "{}", cached.content);
     // Without an assistant the same tokens follow from the same prefix, and when the image spans chunks.
     drop(backend);
-    let mut plain = load(false, MuseOptions { exec_mode: ExecMode::Fast, ..Default::default() });
+    let mut plain = load(false, options);
     turn(&mut plain, &low_effort("Say hi.", 64));
     assert_eq!(turn(&mut plain, &p).ids, red.ids);
     plain.engine.reset_caches().unwrap();

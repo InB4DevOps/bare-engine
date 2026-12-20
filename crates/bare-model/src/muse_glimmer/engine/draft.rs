@@ -319,6 +319,8 @@ fn muse_glimmer_wide_taps_match_short_tiles_across_assistant_ring_wrap() {
     let prompt: Vec<u32> = (0..PREFILL as u32).map(|i| 43 + 131 * i).collect();
     // Keep target positions contiguous from zero, but project these taps
     // across the assistant wrap. Target corrections can mask bad draft KV.
+    // Cross the boundary within a launch at every tested width.
+    let before_wrap = PREFILL / 2 - 1;
     let mut capture = |width| {
         for (i, tokens) in prompt.chunks(width).enumerate() {
             let pos = i * width;
@@ -330,15 +332,15 @@ fn muse_glimmer_wide_taps_match_short_tiles_across_assistant_ring_wrap() {
             }
             let draft = engine.draft.as_ref().unwrap();
             draft
-                .context(&engine, Some(DC - PREFILL / 2 + pos), width)
+                .context(&engine, Some(DC - before_wrap + pos), width)
                 .unwrap();
         }
         let mut result = Vec::new();
         for layer in &engine.draft.as_ref().unwrap().layers {
             for ptr in [layer.k, layer.v] {
-                for slot in [DC - PREFILL / 2, 0] {
+                for (slot, rows) in [(DC - before_wrap, before_wrap), (0, PREFILL - before_wrap)] {
                     let src = ptr + (slot * DH * 2) as u64;
-                    let mut data = vec![0; PREFILL / 2 * DH * 2];
+                    let mut data = vec![0; rows * DH * 2];
                     bare_cuda::copy_from_device_on_stream(&mut data, src, &engine.stream).unwrap();
                     // Clear the reference so a missing wide write cannot pass.
                     bare_cuda::copy_to_device_sync(src, &vec![0; data.len()]).unwrap();
