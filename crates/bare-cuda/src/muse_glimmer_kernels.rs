@@ -114,6 +114,7 @@ pub struct MuseGlimmerKernels {
     projection16: *mut c_void,
     embed_norm: *mut c_void,
     residual_norm: *mut c_void,
+    edited_residual_norm: *mut c_void,
     step_qkv: *mut c_void,
     step_att: *mut c_void,
     step_att1: *mut c_void,
@@ -218,6 +219,7 @@ impl MuseGlimmerKernels {
             projection16: get("projection16")?,
             embed_norm: get("embed_norm")?,
             residual_norm: get("residual_norm")?,
+            edited_residual_norm: get("edited_residual_norm")?,
             step_qkv: get("step_qkv")?,
             step_att: get("step_att")?,
             step_att1: get("step_att1")?,
@@ -399,6 +401,32 @@ impl MuseGlimmerKernels {
         rows: u32,
     ) -> Result<(), CudaError> {
         launch!(self.residual_norm, s, rows, 1, 832, branch, post, x, out)
+    }
+
+    /// Apply `branch -= v * (strength * dot(v, branch))` in FP32 before post-norm.
+    /// `pair` points to 6656 device floats for `v` followed by one float for strength.
+    pub fn edited_residual_norm(
+        &self,
+        s: &CudaStream,
+        branch: u64,
+        post: u64,
+        x: u64,
+        out: NormOut,
+        rows: u32,
+        pair: u64,
+    ) -> Result<(), CudaError> {
+        launch!(
+            self.edited_residual_norm,
+            s,
+            rows,
+            1,
+            832,
+            branch,
+            post,
+            x,
+            out,
+            pair
+        )
     }
 
     pub fn begin(&self, s: &CudaStream, step: u64, begin: Begin) -> Result<(), CudaError> {
