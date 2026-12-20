@@ -56,8 +56,10 @@ Standalone engine options
     Muse Glimmer: --drafter <assistant_dir> --temperature 0 enables DFlash-2.
     --mtp <1..=3> (qwen3_5, mutually exclusive with --drafter)
     --fp8-dense  --shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling)  --no-shortlist
-    --max-seq-len <N>  --exact-prefill  --max-mem-gb <N>
+    --max-seq-len <N>  --exact-prefill  --max-mem-gb <N>  --mode <exact|fast>
     --ssd-cache-dir <path>  --ssd-cache-gb <float>
+    Muse Glimmer: --drafter dflash2 auto-discovers the sibling assistant;
+    --prefix-slots <auto|1>  --nvfp4-kv  --show-thinking  (stored for Wave 2)
 
 HTTP mode defaults to BARE_CHAT_URL or http://127.0.0.1:8080, and uses BARE_API_KEY.
 Enter /help in chat for interactive commands. End a line with \\ to continue it.";
@@ -107,11 +109,15 @@ struct Options {
     engine_flag: bool,
     no_color: bool,
     help: bool,
+    raw_flags: Vec<String>,
 }
 
 impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {
-        let mut options = Self::default();
+        let mut options = Self {
+            raw_flags: args.to_vec(),
+            ..Default::default()
+        };
         let mut i = 0;
         while i < args.len() {
             let flag = args[i].as_str();
@@ -133,7 +139,17 @@ impl Options {
                 "--max-tokens" => {
                     options.settings.max_tokens = max_tokens(&parse_str_flag(args, &mut i, flag)?)?
                 }
-                "--show-thinking" => options.settings.show_thinking = true,
+                "--show-thinking" => {
+                    options.settings.show_thinking = true;
+                    options.engine.muse.show_thinking = true;
+                }
+                "--prefix-slots" => options.engine.muse.prefix_slots =
+                    if args.get(i + 1).is_some_and(|v| v == "auto") {
+                        i += 1;
+                        None
+                    } else {
+                        Some(crate::parse_u64_flag(args, &mut i, "--prefix-slots")? as usize)
+                    },
                 "--no-stats" => options.settings.stats = false,
                 "--no-color" => options.no_color = true,
                 "-h" | "--help" => {
@@ -230,7 +246,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         let ssd = engine.ssd_config()?;
         let (backend, max_seq_len): (Box<dyn InferenceBackend>, _) = match kind {
             ModelKind::MuseGlimmer => {
-                options.qwen35_flags.check_muse(engine.use_spec)?;
+                crate::muse_glimmer_cli::check_flags(&options.raw_flags, engine.use_spec)?;
                 options.settings.muse_glimmer = true;
                 if !options.effort_explicit {
                     options.settings.effort = crate::muse_glimmer_cli::DEFAULT_EFFORT;

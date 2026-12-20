@@ -8,6 +8,54 @@ use std::{
 use bare_model::{qwen35::MTP_FILE, ModelKind};
 
 const INDEX: &str = "model.safetensors.index.json";
+const MUSE_ASSISTANT_REPO: &str = "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant";
+const MUSE_ASSISTANT_NAME: &str = "Muse-Glimmer-1.5-30B-NVFP4-assistant";
+
+/// Cheap on-disk validation of a Muse Glimmer DFlash-2 assistant: the archive
+/// config must carry `dflash_config` and at least one shard must exist.
+pub(super) fn is_muse_assistant_dir(dir: &Path) -> bool {
+    dir.join("config.json").is_file()
+        && (dir.join("model.safetensors").is_file() || dir.join(INDEX).is_file())
+        && fs::read_to_string(dir.join("config.json"))
+            .is_ok_and(|s| s.contains("dflash_config"))
+}
+
+/// Resolve `--drafter dflash2` without a network round trip. Local siblings
+/// win over the HF cache so an offline, already-downloaded assistant is found
+/// immediately (the production layout is `<target>-assistant`).
+pub(super) fn muse_assistant_dir(target: &Path) -> Option<PathBuf> {
+    for var in ["BARE_MUSE_GLIMMER_ASSISTANT", "MUSE_GLIMMER_ASSISTANT"] {
+        if let Some(path) = env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty() && is_muse_assistant_dir(p))
+        {
+            return Some(path);
+        }
+    }
+    let parent = target.parent();
+    let mut candidates = Vec::new();
+    if let Some(parent) = parent {
+        candidates.push(parent.join(MUSE_ASSISTANT_NAME));
+        if let Some(name) = target.file_name() {
+            candidates.push(parent.join(format!("{}-assistant", name.to_string_lossy())));
+        }
+    }
+    candidates.push(PathBuf::from(format!("{}-assistant", target.display())));
+    for path in candidates {
+        if is_muse_assistant_dir(&path) {
+            return Some(path.canonicalize().unwrap_or(path));
+        }
+    }
+    let slug = MUSE_ASSISTANT_REPO.replace('/', "--");
+    let repo = hf_hub_dir().join(format!("models--{slug}"));
+    for dir in snapshots(&repo).into_iter().rev() {
+        if is_muse_assistant_dir(&dir) {
+            return Some(dir);
+        }
+    }
+    let flat = home_dir().join(".cache/bare/models").join(&slug);
+    is_muse_assistant_dir(&flat).then_some(flat)
+}
 
 fn home_dir() -> PathBuf {
     env::var_os("HOME")
@@ -121,6 +169,45 @@ fn muse_glimmer_cache_files() {
     fs::write(dir.join("text.safetensors"), "text").unwrap();
     assert_eq!(cached_target(&dir, false), Some(ModelKind::MuseGlimmer));
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn muse_assistant_discovers_sibling_without_download() {
+    env::remove_var("BARE_MUSE_GLIMMER_ASSISTANT");
+    env::remove_var("MUSE_GLIMMER_ASSISTANT");
+    let root = std::env::temp_dir().join(format!("muse-assistant-{}", std::process::id()));
+    let target = root.join("Muse-Glimmer-1.5-30B-NVFP4");
+    let assistant = root.join("Muse-Glimmer-1.5-30B-NVFP4-assistant");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(&assistant).unwrap();
+    fs::write(
+        assistant.join("config.json"),
+        r#"{"architectures":["DFlash2DraftModel"],"dflash_config":{"block_size":16}}"#,
+    )
+    .unwrap();
+    fs::write(assistant.join("model.safetensors"), "stub").unwrap();
+    assert!(is_muse_assistant_dir(&assistant));
+    assert_eq!(
+        muse_assistant_dir(&target),
+        Some(assistant.canonicalize().unwrap())
+    );
+    // `<target>-assistant` also resolves when the sibling name differs.
+    let other = root.join("other");
+    let renamed = other.join("target");
+    fs::create_dir_all(&renamed).unwrap();
+    let suffix = other.join("target-assistant");
+    fs::create_dir_all(&suffix).unwrap();
+    fs::write(
+        suffix.join("config.json"),
+        r#"{"dflash_config":{"block_size":16}}"#,
+    )
+    .unwrap();
+    fs::write(suffix.join("model.safetensors"), "stub").unwrap();
+    assert_eq!(
+        muse_assistant_dir(&renamed),
+        Some(suffix.canonicalize().unwrap())
+    );
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn ready(dir: &Path, need_spec: bool, mtp: bool) -> bool {
