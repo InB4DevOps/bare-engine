@@ -1,0 +1,143 @@
+{
+  "about": "Initial EXACT reference pins and GB10 baseline numbers for Muse Glimmer 1.5 30B NVFP4 at 98ca674. EXACT greedy hashes are bit-for-bit invariant to the CLI flag plumbing, DFlash-2 auto-discovery and the 32->1024 prefill chunk change; plain and dflash2 must always match. FAST has no reordered Muse kernels yet, so its pins equal EXACT. Regenerate with scripts/bench_muse.py; do not edit hashes without a recorded reason.",
+  "model": "Muse-Glimmer-1.5-30B-NVFP4",
+  "assistant": "Muse-Glimmer-1.5-30B-NVFP4-assistant",
+  "base_commit": "98ca674",
+  "recorded_on": {
+    "exact": "98ca674"
+  },
+  "base_flags": [
+    "--max-mem-gb",
+    "64",
+    "--mode",
+    "exact"
+  ],
+  "prompts": {
+    "raw": "The capital of France is",
+    "prose": "Describe a quiet morning by the sea in three paragraphs.",
+    "rust": "Write a Rust function that parses a line of JSON into a struct. Answer with code only.",
+    "math": "Prove that the sum of the first n odd numbers is n squared. Show the argument step by step.",
+    "copy": "Copy this Rust function exactly, then change only the error type to anyhow::Error:\nfn read(path: &str) -> std::io::Result<String> {\n    std::fs::read_to_string(path)\n}\n",
+    "prefill": "Deterministic repeated-prose text tokenised to exactly N tokens by scripts/muse_oracle.py tokenize; prompts are stored under the bench output directory as prompt-N.json."
+  },
+  "cases": [
+    {
+      "id": "raw/32/plain",
+      "prompt": "raw",
+      "tokens": 32,
+      "flags": []
+    },
+    {
+      "id": "raw/32/dflash2",
+      "prompt": "raw",
+      "tokens": 32,
+      "flags": ["--drafter", "dflash2"]
+    },
+    {
+      "id": "raw/512/plain",
+      "prompt": "raw",
+      "tokens": 512,
+      "flags": []
+    },
+    {
+      "id": "raw/512/dflash2",
+      "prompt": "raw",
+      "tokens": 512,
+      "flags": ["--drafter", "dflash2"]
+    },
+    {
+      "id": "prefill/2048/plain",
+      "prompt": "prefill",
+      "tokens": 2048,
+      "output_tokens": 16,
+      "flags": []
+    },
+    {
+      "id": "prefill/2048/dflash2",
+      "prompt": "prefill",
+      "tokens": 2048,
+      "output_tokens": 16,
+      "flags": ["--drafter", "dflash2"]
+    },
+    {
+      "id": "prefill/8192/plain",
+      "prompt": "prefill",
+      "tokens": 8192,
+      "output_tokens": 16,
+      "flags": []
+    },
+    {
+      "id": "prefill/8192/dflash2",
+      "prompt": "prefill",
+      "tokens": 8192,
+      "output_tokens": 16,
+      "flags": ["--drafter", "dflash2"]
+    }
+  ],
+  "expected": {
+    "exact": {
+      "raw/32/plain": "3e6fceddff6aade1",
+      "raw/32/dflash2": "3e6fceddff6aade1",
+      "raw/512/plain": "b564c84f2ab56665",
+      "raw/512/dflash2": "b564c84f2ab56665",
+      "prefill/2048/plain": "21993a6370b522e4",
+      "prefill/2048/dflash2": "21993a6370b522e4",
+      "prefill/8192/plain": "51e2ce322dedef71",
+      "prefill/8192/dflash2": "51e2ce322dedef71"
+    },
+    "fast": {}
+  },
+  "baseline_numbers": {
+    "source": "scripts/bench_muse.py on GB10 with CUDA 13.0.88; interleaved A/B B/A under flock /tmp/bare-gpu.lock; --auto-pause-qwen4-service; --iters 1; output identical in every arm",
+    "pins": {
+      "raw/32/plain": {
+        "prefill_tok_s": 55.0,
+        "ttft_ms": 91.0,
+        "decode_tok_s": 12.7
+      },
+      "raw/512/plain": {
+        "prefill_tok_s": 64.5,
+        "ttft_ms": 77.6,
+        "decode_tok_s": 11.6
+      },
+      "raw/512/dflash2": {
+        "decode_tok_s": 39.0
+      }
+    },
+    "prefill": {
+      "2048/plain": {
+        "prefill_tok_s": 188.1,
+        "ttft_ms": 10890.5,
+        "decode_tok_s": 12.1
+      },
+      "2048/dflash2": {
+        "prefill_tok_s": 181.7,
+        "ttft_ms": 11271.2,
+        "decode_tok_s": 36.1
+      },
+      "8192/plain": {
+        "prefill_tok_s": 163.5,
+        "ttft_ms": 50103.0,
+        "decode_tok_s": 11.1
+      },
+      "8192/dflash2": {
+        "prefill_tok_s": 156.4,
+        "ttft_ms": 52374.1,
+        "decode_tok_s": 33.1
+      }
+    },
+    "recipe_hashes_at_98ca674": {
+      "raw/32": "3e6fceddff6aade1",
+      "raw/512": "b564c84f2ab56665",
+      "source": "recipes/muse-glimmer-1.5-30b-nvfp4.md (two alternating runs each)"
+    }
+  },
+  "prefill_chunk_ab": {
+    "note": "bare bench shares Qwen3.5's generate_stream (one whole-prompt prefill) and therefore does not exercise BARE_MUSE_PREFILL_CHUNK; its interleaved deltas below are noise. The fix lives in Backend::generate (bare run/chat/serve): on a 2,048-token prompt the old 32-token outer loop issued 64 lm_head passes and 64 808 KB synchronous D2H copies; the 1024-token chunk issues 2 of each. scripts/bench_muse.py now measures that path with `bare run`; the synchronous run was not completed because the GPU lock was reserved for other CUDA workers.",
+    "bench_based": {
+      "2048/plain": "-0.61% prefill tok/s (range -0.92..-0.30), identical output",
+      "8192/plain": "-2.13% prefill tok/s (range -3.13..-1.13), identical output"
+    }
+  },
+  "history": []
+}

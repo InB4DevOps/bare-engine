@@ -284,8 +284,8 @@ fn resolve_decode_model(
     }
     let dir = resolve_model_dir(&spec.to_string_lossy(), use_spec, mtp != 0)?;
     let kind = ModelKind::detect(&dir)?;
-    if kind == ModelKind::MuseGlimmer && use_spec && !matches!(choice, DrafterChoice::Dflash2(Some(_))) {
-        return Err("Muse Glimmer DFlash-2 requires --drafter <assistant_dir>".into());
+    if kind == ModelKind::MuseGlimmer && use_spec && !matches!(choice, DrafterChoice::Dflash2(_)) {
+        return Err("Muse Glimmer requires --drafter dflash2 or <assistant_dir>".into());
     }
     if kind != ModelKind::Qwen35 {
         if matches!(choice, DrafterChoice::SoloSpec(_)) {
@@ -451,6 +451,37 @@ pub(crate) fn execution_json(mode: ExecMode, fp8_dense: bool, qwen4: bool) -> se
     })
 }
 
+/// Collect the flags shared by `run`, `bench`, `chat` and `serve` into the one
+/// adapter struct owned by `muse_glimmer_cli`. `--mode` is parsed through
+/// `ExecMode::parse`, so an invalid value fails before model resolution.
+#[allow(clippy::too_many_arguments)]
+fn muse_options(
+    exec_mode: ExecMode,
+    context: Option<usize>,
+    mem_cfg: MemoryGuardConfig,
+    prefix_slots: Option<usize>,
+    ssd: Option<SsdCacheConfig>,
+    shortlist: &ShortlistFlags,
+    nvfp4_kv: bool,
+    show_thinking: bool,
+    prefill_chunk: Option<usize>,
+) -> muse_glimmer_cli::MuseOptions {
+    muse_glimmer_cli::MuseOptions {
+        context,
+        mem_cfg,
+        exec_mode,
+        prefix_slots,
+        ssd_cache: ssd,
+        shortlist_len: shortlist.len,
+        no_shortlist: shortlist.disabled,
+        nvfp4_kv,
+        show_thinking,
+        prefill_chunk: prefill_chunk
+            .map(muse_glimmer_cli::clamp_prefill_chunk)
+            .unwrap_or_else(muse_glimmer_cli::prefill_chunk_size),
+    }
+}
+
 /// Wave 2 removed the Wave 1 single-lane clamp: concurrent requests may carry
 /// different LoRA adapters and are admitted into separate paged lanes.
 fn resolve_serve_batch_lanes(_lora_adapters: usize, requested: usize) -> usize {
@@ -604,7 +635,9 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = None;
     let mut context = None;
     let mut mem_cfg = MemoryGuardConfig::default();
-    let mut drafter: Option<PathBuf> = None;
+    let mut drafter = DrafterChoice::Auto;
+    let mut draft_steps = DRAFT_STEPS_AUTO;
+    let mut exec_mode = ExecMode::default();
     let mut fp8_dense = false;
     let mut lora_flags = qwen4_cli::LoraFlags::default();
     let mut i = 0;
@@ -621,13 +654,13 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
                 let gb = parse_u64_flag(args, &mut i, "--max-mem-gb")?;
                 mem_cfg.max_mem_bytes = Some(gb.saturating_mul(GIB));
             }
-            "--drafter" => {
-                drafter = Some(PathBuf::from(parse_str_flag(args, &mut i, "--drafter")?))
-            }
+            "--drafter" => parse_drafter_flag(args, &mut i, &mut drafter)?,
+            "--draft-steps" => draft_steps = parse_draft_steps_flag(args, &mut i)?,
+            "--mode" => exec_mode = parse_mode_flag(args, &mut i)?,
             "--fp8-dense" => fp8_dense = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare inspect <model_dir> [--max-seq-len <N> (qwen3_5)] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--drafter <dflash2_dir>] [--fp8-dense] [--max-mem-gb <N>] [--lora <[name=]path>] [--default-lora <name>] [--lora-scale <f32>] [--lora-merge]"
+                    "USAGE: bare inspect <model_dir> [--max-seq-len <N> (qwen3_5)] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--drafter <dflash2|dflash2_dir> (Muse Glimmer auto-discovers its assistant)] [--draft-steps <auto|1..=7>] [--mode <exact|fast>] [--fp8-dense] [--max-mem-gb <N>] [--lora <[name=]path>] [--default-lora <name>] [--lora-scale <f32>] [--lora-merge]"
                 );
                 return Ok(());
             }
@@ -649,12 +682,13 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
         return Err("--mtp requires qwen3_5".into());
     }
     if kind == ModelKind::MuseGlimmer {
-        target_flags.check_muse(false)?;
-        if drafter.is_some() {
-            return Err("Muse Glimmer inspect requires native NVFP4 without adapters or drafters".into());
-        }
-        return muse_glimmer_cli::inspect(&dir, context, mem_cfg);
+        muse_glimmer_cli::check_flags(args, !matches!(drafter, DrafterChoice::Auto))?;
+        return muse_glimmer_cli::inspect(&dir, context, mem_cfg, &drafter, draft_steps, exec_mode);
     }
+    let drafter_path = match &drafter {
+        DrafterChoice::Dflash2(Some(path)) => Some(path.as_path()),
+        _ => None,
+    };
     if context.is_some() {
         return Err("inspect --max-seq-len requires qwen3_5".into());
     }
@@ -662,9 +696,9 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
         print_lora_inspect(&lora_flags)?;
     }
     if Qwen4Config::is_qwen4_dir(&dir) {
-        return run_inspect_qwen4(&dir, &mem_cfg, drafter.as_deref(), fp8_dense);
+        return run_inspect_qwen4(&dir, &mem_cfg, drafter_path, fp8_dense);
     }
-    if drafter.is_some() || fp8_dense {
+    if drafter_path.is_some() || fp8_dense {
         return Err(String::from(
             "--drafter/--fp8-dense apply to Qwen4 checkpoints; use --spec for Inkling",
         ));
@@ -1077,6 +1111,11 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut lora_flags = qwen4_cli::LoraFlags::default();
     let mut system: Option<String> = None;
     let mut json_schema: Option<String> = None;
+    let mut muse_prefix_slots: Option<usize> = None;
+    let mut muse_ssd_dir: Option<PathBuf> = None;
+    let mut muse_ssd_bytes: Option<u64> = None;
+    let mut nvfp4_kv = false;
+    let mut show_thinking = false;
 
     let mut qwen35_flags = qwen35_cli::TargetOnlyFlags::default();
     let mut mtp = 0;
@@ -1142,12 +1181,28 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             }
             "--raw" => raw_prompt = true,
             "--mode" => exec_mode = parse_mode_flag(args, &mut i)?,
+            "--prefix-slots" => {
+                muse_prefix_slots = if args.get(i + 1).is_some_and(|v| v == "auto") {
+                    i += 1;
+                    None
+                } else {
+                    Some(parse_u64_flag(args, &mut i, "--prefix-slots")? as usize)
+                };
+            }
+            "--ssd-cache-dir" => {
+                muse_ssd_dir = Some(PathBuf::from(parse_str_flag(args, &mut i, "--ssd-cache-dir")?))
+            }
+            "--ssd-cache-gb" => {
+                muse_ssd_bytes = Some(parse_ssd_gib(&parse_str_flag(args, &mut i, "--ssd-cache-gb")?)?)
+            }
+            "--nvfp4-kv" => nvfp4_kv = true,
+            "--show-thinking" => show_thinking = true,
             "--system" => system = Some(parse_str_flag(args, &mut i, "--system")?),
             "--json-schema" => json_schema = Some(parse_str_flag(args, &mut i, "--json-schema")?),
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N>] [--no-shortlist]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N>] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--nvfp4-kv] [--show-thinking]"
                 );
                 return Ok(());
             }
@@ -1162,7 +1217,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
     let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
     if kind == ModelKind::MuseGlimmer {
-        qwen35_flags.check_muse(use_spec)?;
+        muse_glimmer_cli::check_flags(args, use_spec)?;
         if raw_prompt && (system.is_some() || reasoning_effort.is_some()) {
             return Err("--system and --reasoning-effort require a chat prompt".into());
         }
@@ -1170,8 +1225,28 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             muse_glimmer_cli::effort_name(value)?;
         }
         let request = muse_glimmer_cli::prompt(prompt, !raw_prompt, system, reasoning_effort, max_tokens);
-        let draft = muse_glimmer_cli::assistant(&drafter_choice, draft_steps);
-        return muse_glimmer_cli::run(&dir, max_seq_len, mem_cfg, draft, request, &sampling);
+        let draft = muse_glimmer_cli::assistant(&drafter_choice, draft_steps, &dir);
+        let ssd = if muse_ssd_dir.is_none() && muse_ssd_bytes.is_none() {
+            None
+        } else {
+            let path = muse_ssd_dir.clone().or_else(ssd_dir_from_env).ok_or(
+                "SSD cache options require --ssd-cache-dir or BARE_SSD_CACHE_DIR",
+            )?;
+            Some(SsdCacheConfig::new(path, muse_ssd_bytes.unwrap_or_else(ssd_budget_from_env)))
+        };
+        let options = muse_options(
+            exec_mode,
+            max_seq_len,
+            mem_cfg,
+            muse_prefix_slots,
+            ssd,
+            &shortlist,
+            nvfp4_kv,
+            show_thinking,
+            prefill_chunk,
+        );
+        options.validate()?;
+        return muse_glimmer_cli::run(&dir, options, draft, request, &sampling);
     }
     if kind == ModelKind::Qwen35 {
         qwen35_flags.check()?;
@@ -1462,8 +1537,9 @@ USAGE
                [--chat [--reasoning-effort <level>]] [--mtp <1..=3> (qwen3_5)]
                [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>]
                [--shortlist-len <N>] [--no-shortlist] [--verify-baseline (Inkling)]
+               [--prefix-slots <auto|N>] [--nvfp4-kv] [--show-thinking] (Muse Glimmer)
                [--json-schema <spec>] [--lora [name=]path] [--default-lora <name>]
-               [--lora-scale <f32>] [--lora-merge] [--ssd-cache-dir <path>]
+               [--lora-scale <f32>] [--lora-merge] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>]
                [--max-mem-gb <N>] [--os-reserve-gb <N>] [--json] [--no-color]
 
 With no model path, benchmark the running HTTP server. The default URL is
@@ -1565,6 +1641,10 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let mut lora_flags = qwen4_cli::LoraFlags::default();
     let mut json_schema: Option<String> = None;
     let mut ssd_dir: Option<PathBuf> = None;
+    let mut ssd_gb: Option<u64> = None;
+    let mut muse_prefix_slots: Option<usize> = None;
+    let mut nvfp4_kv = false;
+    let mut show_thinking = false;
     let mut verify_baseline = false;
     let mut url: Option<String> = None;
     let mut api_key: Option<String> = None;
@@ -1631,6 +1711,17 @@ fn bench_output(args: &[String]) -> Result<String, String> {
                     "--ssd-cache-dir",
                 )?))
             }
+            "--ssd-cache-gb" => ssd_gb = Some(parse_ssd_gib(&parse_str_flag(args, &mut i, "--ssd-cache-gb")?)?),
+            "--prefix-slots" => {
+                muse_prefix_slots = if args.get(i + 1).is_some_and(|v| v == "auto") {
+                    i += 1;
+                    None
+                } else {
+                    Some(parse_u64_flag(args, &mut i, "--prefix-slots")? as usize)
+                };
+            }
+            "--nvfp4-kv" => nvfp4_kv = true,
+            "--show-thinking" => show_thinking = true,
             "--mtp" | "-mtp" => mtp = parse_mtp_flag(args, &mut i)?,
             "--max-seq-len" => {
                 max_seq_len = Some(parse_context_tokens(args, &mut i)?);
@@ -1762,13 +1853,26 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let model_spec = model_dir.expect("model path is set");
     let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
     if kind == ModelKind::MuseGlimmer {
-        qwen35_flags.check_muse(use_spec)?;
+        muse_glimmer_cli::check_flags(args, use_spec)?;
         if reasoning_raw.is_some() {
             muse_glimmer_cli::effort_name(reasoning_effort)?;
         }
         let request = muse_glimmer_cli::prompt(prompt, chat, None, reasoning_raw.map(|_| reasoning_effort), tokens);
-        let draft = muse_glimmer_cli::assistant(&drafter_choice, draft_steps);
-        return muse_glimmer_cli::bench(&dir, max_seq_len, mem_cfg, draft, request, qwen35_cli::BenchOptions {
+        let draft = muse_glimmer_cli::assistant(&drafter_choice, draft_steps, &dir);
+        let ssd = ssd_dir.as_ref().map(|dir| SsdCacheConfig::new(dir.clone(), ssd_gb.unwrap_or_else(ssd_budget_from_env)));
+        let options = muse_options(
+            exec_mode,
+            max_seq_len,
+            mem_cfg,
+            muse_prefix_slots,
+            ssd,
+            &shortlist,
+            nvfp4_kv,
+            show_thinking,
+            prefill_chunk,
+        );
+        options.validate()?;
+        return muse_glimmer_cli::bench(&dir, options, draft, request, qwen35_cli::BenchOptions {
             tokens, warmup, iters: iters.max(1), presentation, json_out: json_out.as_deref(), model: &model_spec,
         });
     }
@@ -1816,7 +1920,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         opts.draft_steps = draft_steps;
         opts.lora_flags = lora_flags;
         opts.reasoning_effort = Some(reasoning_effort.to_string());
-        opts.ssd_cache = ssd_dir.map(|dir| SsdCacheConfig::new(dir, ssd_budget_from_env()));
+        opts.ssd_cache = ssd_dir.map(|dir| SsdCacheConfig::new(dir, ssd_gb.unwrap_or_else(ssd_budget_from_env)));
         let req = qwen4_cli::RunRequest {
             prompt: prompt.clone(),
             raw: !chat,
@@ -3265,6 +3369,8 @@ struct EngineOptions {
     shortlist_len: Option<usize>,
     no_shortlist: bool,
     lora_flags: qwen4_cli::LoraFlags,
+    /// Muse Glimmer flags that have no effect on other architectures.
+    muse: muse_glimmer_cli::MuseOptions,
 }
 
 impl Default for EngineOptions {
@@ -3283,6 +3389,7 @@ impl Default for EngineOptions {
             shortlist_len: None,
             no_shortlist: false,
             lora_flags: qwen4_cli::LoraFlags::default(),
+            muse: muse_glimmer_cli::MuseOptions::default(),
         }
     }
 }
@@ -3308,6 +3415,9 @@ impl EngineOptions {
             return Ok(true);
         }
         if self.lora_flags.parse_flag(args, i)? {
+            return Ok(true);
+        }
+        if self.muse.parse_flag(args, i)? {
             return Ok(true);
         }
         match args[*i].as_str() {
@@ -3590,6 +3700,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    engine_options.muse.prefix_slots = prefix_slots;
     let port = u16::try_from(port).map_err(|_| format!("--port must be 0..=65535, got {port}"))?;
     let bind_addr = bare_server::bind_address(&host, port);
     let warning = bare_server::network_auth_warning(&host, port, &serve_config);
@@ -3631,11 +3742,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         return Err("--prefix-cache-ram-percent requires Qwen4 multi-lane serving (--batch-lanes 2..=16)".into());
     }
     if kind == ModelKind::MuseGlimmer {
-        qwen35_flags.check_muse(engine_options.use_spec)?;
+        muse_glimmer_cli::check_flags(args, engine_options.use_spec)?;
         if batch_lanes != 1 || prefix_slots.is_some_and(|n| n != 1) {
             return Err("Muse Glimmer supports one live sequence and one resident prefix".into());
         }
-        ui.single_lane(matches!(engine_options.drafter_choice, DrafterChoice::Dflash2(Some(_))));
+        ui.single_lane(matches!(engine_options.drafter_choice, DrafterChoice::Dflash2(_)));
         serve_config.execution = Some(format!("mode={}; dense=nvfp4; reordered-ops=none", engine_options.exec_mode));
         let backend = muse_glimmer_cli::Backend::for_chat(
             &dir, model_spec.to_string_lossy().trim_end_matches('/').to_owned(), &engine_options,
