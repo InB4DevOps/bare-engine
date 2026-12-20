@@ -133,6 +133,69 @@ bare serve "$MODEL" --max-mem-gb 64 --port 8080 \
 - Not supported for this checkpoint: LoRA adapters, FP8 dense projections,
   alternate prefill exactness flags, multi-lane serving and vision video.
 
+## Agent & systemd setup
+
+Turnkey scripts (`start.sh` / `status.sh` / `stop.sh` / `logs.sh`), `.env.example`,
+and a ready-to-copy user unit live in the standalone repo
+[`thefullctx/muse-glimmer-1.5-30b-bare-dgx-spark`](https://github.com/thefullctx/muse-glimmer-1.5-30b-bare-dgx-spark).
+
+### Background `systemd` user service
+
+```ini
+# ~/.config/systemd/user/bare-muse.service
+[Unit]
+Description=Muse Glimmer 1.5 30B NVFP4 on BARE (DGX Spark / GB10)
+After=network-online.target
+
+[Service]
+Type=simple
+Environment="BARE_BIN=%h/.local/bin/bare"
+Environment="BARE_SSD_CACHE_DIR=%h/.cache/bare/muse-ssd"
+ExecStartPre=/usr/bin/mkdir -p %h/.cache/bare/muse-ssd
+ExecStart=/bin/sh -c 'exec "$BARE_BIN" serve meta-models/Muse-Glimmer-1.5-30B-NVFP4 --drafter dflash2 --mode fast --prefix-slots 2 --max-seq-len 65536 --ssd-cache-dir "$BARE_SSD_CACHE_DIR" --ssd-cache-gb 32 --host 127.0.0.1 --port 8080'
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload && systemctl --user enable --now bare-muse.service
+bare service --unit bare-muse.service status
+```
+
+### Claude Code (Anthropic `/v1/messages`)
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \
+ANTHROPIC_API_KEY=bare-local \
+claude --model meta-models/Muse-Glimmer-1.5-30B-NVFP4
+```
+
+### Hermes (`~/.hermes/config.yaml`)
+
+```yaml
+custom_providers:
+  - name: Muse-Glimmer-1.5-30B (bare)
+    base_url: http://127.0.0.1:8080/v1
+    model: meta-models/Muse-Glimmer-1.5-30B-NVFP4
+    api_mode: chat_completions
+    context_length: 65536
+    capabilities:
+      vision: true
+    models:
+      meta-models/Muse-Glimmer-1.5-30B-NVFP4: {}
+    models_discovered: true
+```
+
+### OpenAI-compatible clients (`/v1/chat/completions`)
+
+Point `base_url` at `http://127.0.0.1:8080/v1` with model
+`meta-models/Muse-Glimmer-1.5-30B-NVFP4`. Pass `reasoning_effort` as `low`,
+`medium`, `high`, or `xhigh` (default); `off` / `none` are unsupported.
+
 ## Uncached EXACT chat on GB10
 
 The [PR #47 prompts](https://github.com/thefullctx/bare-engine/pull/47) render
