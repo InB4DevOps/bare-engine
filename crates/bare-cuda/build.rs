@@ -156,6 +156,7 @@ fn main() {
         "dspark",
         "dflash2",
         "vision",
+        "muse_glimmer_vision",
         "qwen4",
         "lora",
         "muse_glimmer",
