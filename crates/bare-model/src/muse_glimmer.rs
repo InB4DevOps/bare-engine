@@ -5,11 +5,13 @@ use crate::safetensors::DType;
 use serde_json::Value;
 use std::path::Path;
 
+mod adapter;
 pub mod cache;
 mod engine;
 pub mod guide;
 pub mod protocol;
 pub mod vision;
+pub use adapter::MuseAdapter;
 pub use engine::{DraftLayout, KvLayout, MuseGlimmerEngine, VisualRows, DEFAULT_SHORTLIST};
 
 const H: usize = 6656;
