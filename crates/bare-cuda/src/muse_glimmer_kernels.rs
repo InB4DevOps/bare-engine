@@ -100,7 +100,9 @@ pub struct GateUp {
 #[derive(Clone, Copy, Debug)]
 pub struct Ring {
     pub kv: [u64; 2],
-    pub capacity: i64,
+    pub capacity: i32,
+    /// A `KvFormat`.
+    pub format: i32,
 }
 
 pub struct MuseGlimmerKernels {
@@ -121,8 +123,7 @@ pub struct MuseGlimmerKernels {
     draft_mlp: *mut c_void,
     draft_tree: *mut c_void,
     draft_embed: *mut c_void,
-    mma32: *mut c_void,
-    pack_mma32: *mut c_void,
+    prefill: prefill::Kernels,
     pack_int: *mut c_void,
     norm_fast: *mut c_void,
     draft_att: *mut c_void,
@@ -157,15 +158,31 @@ fn channels(rows: u32) -> u32 {
     }
 }
 
+/// Returns the number of output channels.
+fn check_segments(m: &Segments, k: i32, rows: u32) -> i32 {
+    let n = m.end.iter().copied().max().unwrap_or(0);
+    assert!((1..=16).contains(&rows) && k > 0 && k % 16 == 0 && n > 0);
+    assert!(m.end.iter().all(|end| end % 8 == 0));
+    let last = if n > m.split { n + m.gap } else { n };
+    assert!((k / 16).checked_mul(last).is_some() && k.max(n).checked_mul(16).is_some());
+    n
+}
+
 macro_rules! launch {
-    ($f:expr,$stream:expr,$x:expr,$y:expr,$threads:expr,$($arg:ident),+) => {{
+    ($f:expr,$stream:expr,$x:expr,$y:expr,$threads:expr,$($arg:ident),+) => {
+        launch!(smem 0; $f,$stream,$x,$y,$threads,$($arg),+)
+    };
+    (smem $smem:expr; $f:expr,$stream:expr,$x:expr,$y:expr,$threads:expr,$($arg:ident),+) => {{
         let mut params=[$(std::ptr::addr_of!($arg).cast_mut().cast::<c_void>()),+];
         // SAFETY: the driver copies these arguments during launch. Types and
         // order match the corresponding extern "C" kernel.
-        crate::check(unsafe {crate::ffi::cuLaunchKernel($f,$x,$y,1,$threads,1,1,0,
+        crate::check(unsafe {crate::ffi::cuLaunchKernel($f,$x,$y,1,$threads,1,1,$smem,
             $stream.raw(),params.as_mut_ptr(),std::ptr::null_mut())},stringify!($f))
     }};
 }
+mod prefill;
+pub use prefill::{Attention, FastProjection, KvFormat};
+
 impl MuseGlimmerKernels {
     pub fn load() -> Result<Self, CudaError> {
         let module = CudaModule::from_cubin(include_bytes!(concat!(
@@ -200,8 +217,7 @@ impl MuseGlimmerKernels {
             draft_mlp: get("draft_mlp16")?,
             draft_tree: get("draft_tree")?,
             draft_embed: get("draft_embed")?,
-            mma32: get("mma32")?,
-            pack_mma32: get("pack_mma32")?,
+            prefill: prefill::Kernels::load(&module)?,
             pack_int: get("pack_int")?,
             norm_fast: get("norm_fast")?,
             draft_att: get("draft_att")?,
@@ -218,25 +234,22 @@ impl MuseGlimmerKernels {
     }
 
     fn check_projection(k: i32, n: i32, rows: u32, packed: bool) -> Result<(), CudaError> {
-        let group = if packed && rows == 32 { 512 } else { 16 };
-        if !(matches!(rows, 1..=8 | 16 | 32) || packed && matches!(rows, 9..=15))
-            || k <= 0
-            || k % group != 0
-            || n <= 0
-            || n % 8 != 0
-        {
+        // Tiles of 32-row blocks use the staged kernels in muse_glimmer_prefill.cuh.
+        let wide = prefill::is_wide(rows);
+        let group = if wide { 512 } else { 16 };
+        let outputs = if wide { 16 << u32::from(packed) } else { 8 };
+        let narrow = matches!(rows, 1..=8 | 16) || packed && matches!(rows, 9..=15);
+        if !(wide || narrow) || k <= 0 || k % group != 0 || n <= 0 || n % outputs != 0 {
             return Err(CudaError {
                 code: -1,
                 name: "SHAPE".into(),
-                message: format!("expected 1..=8, 16 or 32 rows, k multiple of {group}, n multiple of 8 (rows={rows}, k={k}, n={n})"),
+                message: format!("expected 1..=8, 16 or a multiple of 32 rows, k multiple of {group}, n multiple of {outputs} (rows={rows}, k={k}, n={n})"),
                 op: "muse_glimmer_projection",
             });
         }
         // CUDA indexes input/output rows and packed weights with signed ints.
-        // MMA reads four FP4 values per word; other projections read sixteen.
-        let word = if packed && rows == 32 { 4 } else { 16 };
         if k.max(n).checked_mul(rows as i32).is_none()
-            || (k / word).checked_mul(n).is_none()
+            || (k / 16).checked_mul(n).is_none()
             || (n as u32).checked_mul(32).is_none()
         {
             return Err(CudaError {
@@ -250,6 +263,7 @@ impl MuseGlimmerKernels {
     }
 
     /// `packed` expects the layout produced by `pack_int` for the same row count.
+    /// Wide BF16 tiles expect the layout produced by `pack_wide`.
     pub fn projection(
         &self,
         s: &CudaStream,
@@ -264,32 +278,16 @@ impl MuseGlimmerKernels {
         packed: bool,
     ) -> Result<(), CudaError> {
         Self::check_projection(k, n, rows, packed)?;
+        if prefill::is_wide(rows) {
+            return self
+                .prefill
+                .project(s, x, w, sc, g, k, n, y, rows, packed);
+        }
         let blocks = n as u32 / 8;
         let threads = 256 / channels(rows);
         let f = match (packed, rows) {
-            (true, 32) => return launch!(self.mma32, s, blocks, 1, 128, x, w, sc, g, k, n, y),
             (true, _) => self.dp[rows as usize - 1],
-            (false, 16 | 32) => {
-                for row in (0..rows).step_by(16) {
-                    let src = x + u64::from(row) * k as u64 * 2;
-                    let dst = y + u64::from(row) * n as u64 * 2;
-                    launch!(
-                        self.projection16,
-                        s,
-                        blocks,
-                        1,
-                        256 / channels(16),
-                        src,
-                        w,
-                        sc,
-                        g,
-                        k,
-                        n,
-                        dst
-                    )?;
-                }
-                return Ok(());
-            }
+            (false, 16) => self.projection16,
             (false, _) => self.projections[rows as usize - 1],
         };
         launch!(f, s, blocks, 1, threads, x, w, sc, g, k, n, y)
@@ -305,8 +303,9 @@ impl MuseGlimmerKernels {
         global: f32,
     ) -> Result<(), CudaError> {
         let n = k.checked_mul(rows).unwrap_or(0);
-        let group = if rows == 32 { 512 } else { 16 };
-        if !matches!(rows, 1..=16 | 32)
+        let wide = prefill::is_wide(rows);
+        let group = if wide { 512 } else { 16 };
+        if !(wide || (1..=16).contains(&rows))
             || !k.is_multiple_of(group)
             || !(1..=i32::MAX as u32).contains(&n)
             || !n.is_multiple_of(256)
@@ -318,12 +317,10 @@ impl MuseGlimmerKernels {
                 op: "muse_glimmer_pack_int",
             });
         }
-        let f = if rows == 32 {
-            self.pack_mma32
-        } else {
-            self.pack_int
-        };
-        launch!(f, s, n / 256, 1, 256, x, out, n, global)
+        if wide {
+            return self.prefill.pack_int(s, x, out, k, n, global);
+        }
+        launch!(self.pack_int, s, n / 256, 1, 256, x, out, n, global)
     }
 
     /// Sibling matrices sharing `x`, at any width up to 16 rows. Output `i` holds
@@ -336,11 +333,7 @@ impl MuseGlimmerKernels {
         k: i32,
         rows: u32,
     ) -> Result<(), CudaError> {
-        let n = m.end.iter().copied().max().unwrap_or(0);
-        assert!((1..=16).contains(&rows) && k > 0 && k % 16 == 0 && n > 0);
-        assert!(m.end.iter().all(|end| end % 8 == 0));
-        let last = if n > m.split { n + m.gap } else { n };
-        assert!((k / 16).checked_mul(last).is_some() && k.max(n).checked_mul(16).is_some());
+        let n = check_segments(&m, k, rows);
         let f = self.fused[rows as usize - 1];
         let threads = 256 / channels(rows);
         launch!(f, s, n as u32 / 8, 1, threads, x, m, k)
@@ -423,7 +416,24 @@ impl MuseGlimmerKernels {
         )
     }
 
-    /// QKV normalization and gated attention for the rows of a [`Step`].
+    /// Normalize the Q, K and V rows of a [`Step`] and append K and V.
+    pub fn step_qkv(
+        &self,
+        s: &CudaStream,
+        q: u64,
+        k: u64,
+        v: u64,
+        keys: u64,
+        values: u64,
+        step: u64,
+        cap: u32,
+        theta: f32,
+        rows: u32,
+    ) -> Result<(), CudaError> {
+        launch!(self.step_qkv, s, 34, rows, 32, q, k, v, keys, values, step, cap, theta)
+    }
+
+    /// `step_qkv`, then gated attention. The reference for `gqa_attention`.
     pub fn step_attention(
         &self,
         s: &CudaStream,
@@ -440,21 +450,7 @@ impl MuseGlimmerKernels {
         window: u32,
         rows: u32,
     ) -> Result<(), CudaError> {
-        launch!(
-            self.step_qkv,
-            s,
-            34,
-            rows,
-            32,
-            q,
-            k,
-            v,
-            keys,
-            values,
-            step,
-            cap,
-            theta
-        )?;
+        self.step_qkv(s, q, k, v, keys, values, step, cap, theta, rows)?;
         let (f, blocks) = if rows == 1 {
             (self.step_att1, 16)
         } else {

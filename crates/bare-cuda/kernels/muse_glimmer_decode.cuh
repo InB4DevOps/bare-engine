@@ -553,15 +553,16 @@ extern "C" __global__ void begin_step(Step *st, Begin b) {
 }
 
 struct Ring {
-    bf *kv[2];
-    long capacity;
+    uint8_t *kv[2];
+    int capacity;
+    int nvfp4; // KvFormat: BF16 rows, or nibble rows followed by scale rows.
 };
 // Move the kept path of a verified tile onto consecutive slots. A path visits rows in
 // increasing order, so each column is read completely before it is written.
 extern "C" __global__ void commit_step(const Step *st, const Ring *rings, int layers, bf *taps) {
     int block = blockIdx.x, i = threadIdx.x, keep = st->keep;
-    bf col[16];
-    auto move = [&](bf *data, size_t width, int base, int capacity) {
+    auto move = [&](auto *data, size_t width, int i, int base, int capacity) {
+        std::remove_reference_t<decltype(*data)> col[16];
 #pragma unroll
         for (int r = 0; r < 16; r++)
             if (r < keep && st->path[r] != r)
@@ -573,9 +574,15 @@ extern "C" __global__ void commit_step(const Step *st, const Ring *rings, int la
     };
     if (block < 2 * layers) {
         const Ring &l = rings[block / 2];
-        move(l.kv[block % 2], 256, st->base, l.capacity);
+        uint8_t *kv = l.kv[block % 2];
+        if (!l.nvfp4)
+            move((bf *)kv, 256, i, st->base, l.capacity);
+        else if (i < 32)
+            move((unsigned *)kv, 32, i, st->base, l.capacity);
+        else if (i < 36)
+            move((unsigned *)(kv + size_t(l.capacity) * 128), 4, i - 32, st->base, l.capacity);
     } else {
-        move(taps + (block - 2 * layers) * 256, 5 * 6656, 0, 16);
+        move(taps + (block - 2 * layers) * 256, 5 * 6656, i, 0, 16);
     }
 }
 

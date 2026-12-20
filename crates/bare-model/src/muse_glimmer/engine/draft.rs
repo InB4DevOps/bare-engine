@@ -209,7 +209,7 @@ impl Draft {
     pub(super) fn propose(&self, e: &MuseGlimmerEngine) -> Result<(), CudaError> {
         let s = &e.stream;
         let (n, m, h) = (B as u32, B as i32, H as i32);
-        let [x, norm, tmp, q, _, _, _, attn, ff, _, _, head] = e.scratch;
+        let [x, norm, tmp, q, _, _, _, attn, ff, up_out, _, head] = e.scratch;
         let [k, v, conv, delta, hproj, topval, topid, sv, si, _] = self.temp;
         let tile = (e.step, 0);
         e.mg.draft_embed(
@@ -239,9 +239,15 @@ impl Draft {
                     e.linear(&l.proj[3], attn, tmp, n)?;
                 } else {
                     let (gate, up) = (&l.proj[4], &l.proj[5]);
-                    let w = [gate.w, up.w];
-                    let sc = [gate.sc, up.sc];
-                    e.mg.draft_mlp(s, conv, w, sc, [gate.g, up.g], h, I as i32, ff)?;
+                    if e.prefill.mode == ExecMode::Fast {
+                        e.linear(gate, conv, ff, n)?;
+                        e.linear(up, conv, up_out, n)?;
+                        e.mg.swiglu(s, ff, up_out, n)?;
+                    } else {
+                        let w = [gate.w, up.w];
+                        let sc = [gate.sc, up.sc];
+                        e.mg.draft_mlp(s, conv, w, sc, [gate.g, up.g], h, I as i32, ff)?;
+                    }
                     e.linear(&l.proj[6], ff, tmp, n)?;
                 }
                 self.dk
@@ -295,7 +301,7 @@ impl Draft {
 fn muse_glimmer_wide_taps_match_short_tiles_across_assistant_ring_wrap() {
     let dir = std::env::var_os("MUSE_GLIMMER_DIR").unwrap();
     let assistant = std::env::var_os("MUSE_GLIMMER_ASSISTANT").unwrap();
-    let engine = MuseGlimmerEngine::load_with_dflash2(
+    let mut engine = MuseGlimmerEngine::load_with_dflash2(
         Path::new(&dir),
         CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap(),
         &MemoryGuard::new(Default::default()),
@@ -304,21 +310,23 @@ fn muse_glimmer_wide_taps_match_short_tiles_across_assistant_ring_wrap() {
         0,
     )
     .unwrap();
-    let draft = engine.draft.as_ref().unwrap();
     let prompt: Vec<u32> = (0..32).map(|i| 43 + 131 * i).collect();
     // Keep target positions contiguous from zero, but project these taps
     // across the assistant wrap. Target corrections can mask bad draft KV.
-    let capture = |width| {
+    let mut capture = |width| {
         for (i, tokens) in prompt.chunks(width).enumerate() {
             let pos = i * width;
-            // Any prefill slice may use by-value positions.
-            engine
-                .forward(Some((tokens, pos as u32)), width as u32)
-                .unwrap();
+            if width > B {
+                engine.forward_wide(tokens, pos as u32, false).unwrap();
+            } else {
+                engine.begin(pos, tokens).unwrap();
+                engine.forward(Some(pos), width as u32).unwrap();
+            }
+            let draft = engine.draft.as_ref().unwrap();
             draft.context(&engine, Some(DC - 16 + pos), width).unwrap();
         }
         let mut result = Vec::new();
-        for layer in &draft.layers {
+        for layer in &engine.draft.as_ref().unwrap().layers {
             for ptr in [layer.k, layer.v] {
                 for slot in [DC - 16, 0] {
                     let src = ptr + (slot * DH * 2) as u64;

@@ -16,6 +16,60 @@ pub struct Patches {
     pub grid_thw: [u32; 3],
     pub values: Vec<u16>,
 }
+
+/// Tokens that enclose the placeholders of one image.
+pub const IMAGE_START_ID: u32 = 200080;
+pub const IMAGE_END_ID: u32 = 200081;
+
+impl Patches {
+    /// Placeholder rows of this image: one per 2x2 patches.
+    pub fn rows(&self) -> usize {
+        self.grid_thw[1] as usize * self.grid_thw[2] as usize / 4
+    }
+
+    /// One ID per placeholder row, derived from the pixels. They stand in for
+    /// `<|patch|>` wherever prompts are compared, so that prefix reuse never mixes up two
+    /// images. The high bit keeps them apart from text tokens.
+    pub fn cache_ids(&self) -> Vec<u32> {
+        let words = self.grid_thw.iter().flat_map(|&n| [n as u16, (n >> 16) as u16]);
+        let mut hash = words.chain(self.values.iter().copied()).fold(0xcbf29ce484222325u64, |h, w| {
+            (h ^ u64::from(w)).wrapping_mul(0x100000001b3)
+        });
+        let rows = 0..self.rows();
+        rows.map(|_| {
+            // SplitMix64.
+            hash = hash.wrapping_add(0x9e3779b97f4a7c15);
+            let z = (hash ^ (hash >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            0x8000_0000 | (z ^ (z >> 31)) as u32
+        })
+        .collect()
+    }
+}
+
+/// Replace each `<|patch|>` in `ids` by its image: start, [`Patches::cache_ids`], end.
+/// Also returns the position of every image's first row.
+pub fn expand_images(ids: &[u32], images: &[Patches]) -> Result<(Vec<u32>, Vec<usize>), String> {
+    let slots = ids.iter().filter(|&&id| id == IMAGE_TOKEN_ID).count();
+    if slots != images.len() {
+        return Err(format!("prompt has {slots} image placeholders for {} images", images.len()));
+    }
+    let (mut out, mut starts, mut next) = (Vec::with_capacity(ids.len()), vec![], images.iter());
+    for &id in ids {
+        match next.as_slice().first().filter(|_| id == IMAGE_TOKEN_ID) {
+            Some(image) => {
+                out.push(IMAGE_START_ID);
+                starts.push(out.len());
+                out.extend(image.cache_ids());
+                out.push(IMAGE_END_ID);
+                next.next();
+            }
+            None => out.push(id),
+        }
+    }
+    Ok((out, starts))
+}
+
 fn bf16(x: f32) -> u16 {
     let b = x.to_bits();
     ((b + 32767 + ((b >> 16) & 1)) >> 16) as u16

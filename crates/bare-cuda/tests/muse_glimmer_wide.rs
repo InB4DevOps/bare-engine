@@ -1,0 +1,822 @@
+//! Wide prefill tiles, grouped attention and FAST kernels of Muse Glimmer.
+use bare_cuda::muse_glimmer_kernels::{
+    Attention, FastProjection, GateUp, KvFormat, MuseGlimmerKernels, Segments,
+};
+use bare_cuda::{
+    copy_from_device_sync, copy_to_device_sync, CudaContext, CudaDevice, CudaStream, DeviceBuffer,
+};
+
+fn buffer(values: &[f32]) -> DeviceBuffer {
+    let b = DeviceBuffer::alloc(2 * values.len()).unwrap();
+    let bytes: Vec<_> = values
+        .iter()
+        .flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes())
+        .collect();
+    copy_to_device_sync(b.as_device_ptr(), &bytes).unwrap();
+    b
+}
+fn buffer_u8(bytes: &[u8]) -> DeviceBuffer {
+    let b = DeviceBuffer::alloc(bytes.len()).unwrap();
+    copy_to_device_sync(b.as_device_ptr(), bytes).unwrap();
+    b
+}
+/// Deterministic xorshift bytes.
+fn random_bytes(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..n.div_ceil(8))
+        .flat_map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x.to_le_bytes()
+        })
+        .take(n)
+        .collect()
+}
+fn random(n: usize) -> DeviceBuffer {
+    buffer_u8(&random_bytes(n, 0x9e3779b97f4a7c15))
+}
+fn read(b: &DeviceBuffer, bytes: usize) -> Vec<u8> {
+    let mut v = vec![0; bytes];
+    copy_from_device_sync(&mut v, b.as_device_ptr()).unwrap();
+    v
+}
+/// Best of `n` runs in milliseconds.
+fn timed(s: &CudaStream, n: usize, mut f: impl FnMut()) -> f64 {
+    (0..n)
+        .map(|_| {
+            s.synchronize().unwrap();
+            let t = std::time::Instant::now();
+            f();
+            s.synchronize().unwrap();
+            t.elapsed().as_secs_f64() * 1e3
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+#[test]
+fn muse_glimmer_packed_projections_match_reference_at_every_tile_width() {
+    const WIDE: usize = 512;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    let reference = bare_cuda::qwen_kernels::QwenKernels::load().unwrap();
+    let upload = |bytes: &[u8]| {
+        let b = DeviceBuffer::alloc(bytes.len()).unwrap();
+        copy_to_device_sync(b.as_device_ptr(), bytes).unwrap();
+        b
+    };
+    for k in [6656usize, 4096, 19968] {
+        let n = 64usize;
+        let x = buffer(
+            &(0..WIDE * k)
+                .map(|i| ((i * 71 % 509) as f32 - 254.) / 32.)
+                .collect::<Vec<_>>(),
+        );
+        let weights = upload(
+            &(0..k * n / 2)
+                .map(|i| (i * 137 + i / 31) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let scales = upload(
+            &(0..k * n / 16)
+                .map(|i| (1 + i * 29 % 126) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let global = upload(&0.125f32.to_le_bytes());
+        let quant = DeviceBuffer::alloc(WIDE * k * 2).unwrap();
+        let packed = DeviceBuffer::alloc(WIDE * k * 2).unwrap();
+        let wide = DeviceBuffer::alloc(WIDE * k * 2).unwrap();
+        let output = DeviceBuffer::alloc(WIDE * n * 2).unwrap();
+        let expected = DeviceBuffer::alloc(WIDE * n * 2).unwrap();
+        let w = weights.as_device_ptr();
+        let sc = scales.as_device_ptr();
+        let g = global.as_device_ptr();
+        for rows in (1..=16).chain([32, 64, 128, 512]) {
+            let len = rows * k as u32;
+            mg.quantize(&stream, x.as_device_ptr(), quant.as_device_ptr(), len, 0.5)
+                .unwrap();
+            mg.pack_int(
+                &stream,
+                x.as_device_ptr(),
+                packed.as_device_ptr(),
+                k as u32,
+                rows,
+                0.5,
+            )
+            .unwrap();
+            let mut plain = x.as_device_ptr();
+            if rows >= 32 {
+                plain = wide.as_device_ptr();
+                mg.pack_wide(&stream, x.as_device_ptr(), plain, k as u32, rows)
+                    .unwrap();
+            }
+            for (src, input, is_packed) in [
+                (x.as_device_ptr(), plain, false),
+                (quant.as_device_ptr(), packed.as_device_ptr(), true),
+            ] {
+                if !is_packed && matches!(rows, 9..=15) {
+                    continue;
+                }
+                for start in (0..rows).step_by(8) {
+                    reference
+                        .linear_nvfp4_batched(
+                            &stream,
+                            src + u64::from(start) * k as u64 * 2,
+                            w,
+                            sc,
+                            g,
+                            rows.min(8) as i32,
+                            k as i32,
+                            n as i32,
+                            expected.as_device_ptr() + u64::from(start) * n as u64 * 2,
+                        )
+                        .unwrap();
+                }
+                mg.projection(
+                    &stream,
+                    input,
+                    w,
+                    sc,
+                    g,
+                    k as i32,
+                    n as i32,
+                    output.as_device_ptr(),
+                    rows,
+                    is_packed,
+                )
+                .unwrap();
+                stream.synchronize().unwrap();
+                let mut want = vec![0; rows as usize * n * 2];
+                let mut got = want.clone();
+                copy_from_device_sync(&mut want, expected.as_device_ptr()).unwrap();
+                copy_from_device_sync(&mut got, output.as_device_ptr()).unwrap();
+                assert_eq!(got, want, "k={k}, rows={rows}, packed={is_packed}");
+            }
+        }
+        // Reject unsupported dimensions rather than truncating the grid or indexing
+        // a nonexistent specialization.
+        for (width, outputs, rows) in [(6656, 15, 1), (6655, 16, 1), (6656, 16, 0), (6656, 16, 9)] {
+            assert!(mg
+                .projection(
+                    &stream,
+                    x.as_device_ptr(),
+                    w,
+                    sc,
+                    g,
+                    width,
+                    outputs,
+                    output.as_device_ptr(),
+                    rows,
+                    false
+                )
+                .is_err());
+        }
+        for (width, rows) in [(255, 1), (256, 32)] {
+            assert!(mg
+                .pack_int(
+                    &stream,
+                    x.as_device_ptr(),
+                    packed.as_device_ptr(),
+                    width,
+                    rows,
+                    0.5
+                )
+                .is_err());
+        }
+        assert!(mg
+            .projection(
+                &stream,
+                packed.as_device_ptr(),
+                w,
+                sc,
+                g,
+                256,
+                16,
+                output.as_device_ptr(),
+                32,
+                true
+            )
+            .is_err());
+    }
+}
+
+/// BF16 values spread over `[-scale, scale]`.
+fn noise(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+    random_bytes(n * 2, seed)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| (i16::from_le_bytes(*b) as f32 / 32768.) * scale)
+        .map(|x| f32::from_bits(x.to_bits() & 0xffff0000))
+        .collect()
+}
+fn bf16s(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| f32::from_bits((u16::from_le_bytes(*b) as u32) << 16))
+        .collect()
+}
+/// Root-mean-square difference relative to the reference.
+fn relative_rms(a: &[f32], b: &[f32]) -> f64 {
+    let sq = |x: f32| f64::from(x) * f64::from(x);
+    let err: f64 = a.iter().zip(b).map(|(x, y)| sq(x - y)).sum();
+    (err / b.iter().map(|&x| sq(x)).sum::<f64>()).sqrt()
+}
+
+/// The NVFP4 KV format on the host: E4M3 block scale, then E2M1 to nearest even.
+fn fake_quantize(x: &[f32]) -> Vec<f32> {
+    let e4m3 = |x: f32| {
+        let e = x.log2().floor().max(-6.) as i32;
+        let ulp = 2f32.powi(e - 3);
+        ((x / ulp).round_ties_even() * ulp).min(448.)
+    };
+    const E2M1: [f32; 8] = [0., 0.5, 1., 1.5, 2., 3., 4., 6.];
+    x.chunks(16)
+        .flat_map(|block| {
+            let max = block.iter().fold(0f32, |m, x| m.max(x.abs()));
+            let scale = e4m3((max / 6.).max(1. / 512.));
+            block.iter().map(move |&x| {
+                let v = (x / scale).abs();
+                let best = (0..8)
+                    .min_by(|&a, &b| {
+                        let d = |i: usize| (E2M1[i] - v).abs();
+                        // Even encodings win ties.
+                        d(a).total_cmp(&d(b)).then((a % 2).cmp(&(b % 2)))
+                    })
+                    .unwrap();
+                E2M1[best].copysign(x) * scale
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn muse_glimmer_grouped_attention_matches_reference() {
+    const T: usize = 128;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    let q = buffer(&noise(T * 4096, 1, 8.));
+    let gate = buffer(&noise(T * 4096, 2, 4.));
+    let want = DeviceBuffer::alloc(T * 4096 * 2).unwrap();
+    let got = DeviceBuffer::alloc(T * 4096 * 2).unwrap();
+    let partials = DeviceBuffer::alloc(MuseGlimmerKernels::partial_bytes(T, 8)).unwrap();
+    // (position, ring capacity, window, rows)
+    let causal = [
+        (0, 4096, 0, 1),
+        (0, 4096, 0, 128),
+        (5, 4096, 0, 7),
+        (31, 4096, 0, 33),
+        (2048, 4096, 0, 8),
+        (3968, 4096, 0, 128),
+        (0, 2175, 2048, 128),
+        (1, 2175, 2048, 15),
+        (1984, 2175, 2048, 128),
+        (2047, 2175, 2048, 2),
+        (2100, 2175, 2048, 64),
+        (4301, 2175, 2048, 127),
+        (6525, 2175, 2048, 1),
+    ];
+    for nvfp4 in [false, true] {
+        let cap = 4096;
+        let (k, v) = (noise(cap * 256, 3, 3.), noise(cap * 256, 4, 2.));
+        let (bk, bv) = if nvfp4 {
+            (buffer(&fake_quantize(&k)), buffer(&fake_quantize(&v)))
+        } else {
+            (buffer(&k), buffer(&v))
+        };
+        for (pos, capacity, window, rows) in causal {
+            let (mut keys, mut values) = (bk.as_device_ptr(), bv.as_device_ptr());
+            mg.attention(
+                &s,
+                q.as_device_ptr(),
+                keys,
+                values,
+                gate.as_device_ptr(),
+                want.as_device_ptr(),
+                pos,
+                capacity,
+                window,
+                rows,
+            )
+            .unwrap();
+            let format = if nvfp4 {
+                KvFormat::Nvfp4
+            } else {
+                KvFormat::Bf16
+            };
+            let bytes = format.plane_bytes(capacity as usize);
+            let planes = [(&k, &keys), (&v, &values)].map(|(x, _)| {
+                let plane = DeviceBuffer::alloc(bytes).unwrap();
+                if nvfp4 {
+                    let x = buffer(&x[..capacity as usize * 256]);
+                    // Start mid-ring so that the packer wraps.
+                    let ring = DeviceBuffer::alloc(capacity as usize * 512).unwrap();
+                    let start = 100usize;
+                    let head = (capacity as usize - start) * 512;
+                    for (dst, src, n) in [(0, start * 512, head), (head, 0, start * 512)] {
+                        bare_cuda::copy_device_async(
+                            ring.as_device_ptr() + dst as u64,
+                            x.as_device_ptr() + src as u64,
+                            n,
+                            &s,
+                        )
+                        .unwrap();
+                    }
+                    mg.pack_kv(
+                        &s,
+                        ring.as_device_ptr(),
+                        plane.as_device_ptr(),
+                        0,
+                        start as u32,
+                        capacity,
+                        capacity,
+                    )
+                    .unwrap();
+                    s.synchronize().unwrap();
+                }
+                plane
+            });
+            if nvfp4 {
+                keys = planes[0].as_device_ptr();
+                values = planes[1].as_device_ptr();
+            }
+            let a = Attention {
+                q: q.as_device_ptr(),
+                keys,
+                values,
+                gate: gate.as_device_ptr(),
+                out: got.as_device_ptr(),
+                partials: partials.as_device_ptr(),
+                step: 0,
+                pos: pos as i32,
+                capacity: capacity as i32,
+                window: window as i32,
+            };
+            let len = rows as usize * 4096 * 2;
+            for split in [false, true] {
+                mg.gqa_attention(&s, &a, format, rows, split).unwrap();
+                s.synchronize().unwrap();
+                assert!(
+                    read(&got, len) == read(&want, len),
+                    "pos={pos} rows={rows} split={split} nvfp4={nvfp4}"
+                );
+            }
+            for splits in [1, 3, 6] {
+                mg.flash_attention(&s, &a, format, rows, splits).unwrap();
+                s.synchronize().unwrap();
+                let err = relative_rms(&bf16s(&read(&got, len)), &bf16s(&read(&want, len)));
+                // BF16 output rounding alone is 2^-9 relative at worst.
+                assert!(err < 1.5e-3, "flash error {err} at pos={pos} rows={rows}");
+            }
+        }
+    }
+}
+
+#[test]
+fn muse_glimmer_fast_projections_stay_within_bf16_rounding() {
+    const T: usize = 300;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    for (k, n) in [(6656usize, 256usize), (19968, 128), (33280, 64)] {
+        let x = buffer(&noise(T * k, 11, 3.));
+        let w: Vec<_> = (0..2)
+            .map(|i| buffer_u8(&random_bytes(k * n / 2, 12 + i)))
+            .collect();
+        // Block scales between 2^-4 and 2^3, including E4M3 subnormals.
+        let sc: Vec<_> = (0..2)
+            .map(|i| {
+                buffer_u8(
+                    &random_bytes(k * n / 16, 14 + i)
+                        .iter()
+                        .map(|b| if b % 64 == 0 { 3 } else { 24 + b % 56 })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let global = buffer_u8(&0.003f32.to_le_bytes());
+        let sized = || DeviceBuffer::alloc(T * k * 2).unwrap();
+        let (packed, tmp) = (sized(), sized());
+        let out = |i: usize| DeviceBuffer::alloc((T + i) * n * 2).unwrap();
+        let (want, gate, up, got) = (out(0), out(0), out(0), [out(0), out(0)]);
+        let matrix = |i: usize| FastProjection {
+            weights: w[i].as_device_ptr(),
+            scales: sc[i].as_device_ptr(),
+            global: global.as_device_ptr(),
+            out: got[i].as_device_ptr(),
+        };
+        let exact = |i: usize, dst: &DeviceBuffer, input: bool| {
+            for row in (0..T).step_by(8) {
+                let rows = (T - row).min(8) as u32;
+                let mut src = x.as_device_ptr() + (row * k * 2) as u64;
+                if input {
+                    mg.pack_int(&s, src, tmp.as_device_ptr(), k as u32, rows, 0.5)
+                        .unwrap();
+                    src = tmp.as_device_ptr();
+                }
+                mg.projection(
+                    &s,
+                    src,
+                    w[i].as_device_ptr(),
+                    sc[i].as_device_ptr(),
+                    global.as_device_ptr(),
+                    k as i32,
+                    n as i32,
+                    dst.as_device_ptr() + (row * n * 2) as u64,
+                    rows,
+                    input,
+                )
+                .unwrap();
+            }
+        };
+        let len = T * n * 2;
+        for rows in [1usize, 127, 128, T] {
+            mg.fast_projections(
+                &s,
+                x.as_device_ptr(),
+                &[(matrix(0), n as u32), (matrix(1), n as u32)],
+                k as u32,
+                rows as u32,
+            )
+            .unwrap();
+            for (i, got) in got.iter().enumerate() {
+                exact(i, &want, false);
+                s.synchronize().unwrap();
+                let len = rows * n * 2;
+                let err = relative_rms(&bf16s(&read(got, len)), &bf16s(&read(&want, len)));
+                println!("BF16 k={k} rows={rows} matrix={i}: {err:.2e}");
+                assert!(err < 1e-3, "BF16 k={k} rows={rows}: {err}");
+            }
+        }
+        if k == 33280 {
+            continue;
+        }
+        mg.pack_nvfp4(
+            &s,
+            x.as_device_ptr(),
+            packed.as_device_ptr(),
+            k as u32,
+            T as u32,
+            0.5,
+        )
+        .unwrap();
+        for fused in [false, true] {
+            mg.fast_mlp(
+                &s,
+                packed.as_device_ptr(),
+                matrix(0),
+                fused.then(|| matrix(1)),
+                k as u32,
+                n as u32,
+                T as u32,
+            )
+            .unwrap();
+            exact(0, &gate, true);
+            exact(1, &up, true);
+            s.synchronize().unwrap();
+            let mut want = bf16s(&read(&gate, len));
+            if fused {
+                for (g, u) in want.iter_mut().zip(bf16s(&read(&up, len))) {
+                    *g = *g / (1. + (-*g).exp()) * u;
+                }
+            }
+            let err = relative_rms(&bf16s(&read(&got[0], len)), &want);
+            println!("MLP k={k} fused={fused}: {err:.2e}");
+            assert!(err < 4e-3, "MLP k={k} fused={fused}: {err}");
+        }
+    }
+}
+
+/// The exact MLP takes block products from the FP4 MMA. Extreme operands and
+/// scales must still give the bits of the integer kernels' fused multiply-add.
+#[test]
+fn muse_glimmer_wide_mlp_is_exact_for_extreme_blocks() {
+    const T: usize = 96;
+    let (k, n) = (6656usize, 64usize);
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    // Random BF16 bit patterns: magnitudes from 2^-20 to 2^20, many per block.
+    let x: Vec<f32> = random_bytes(T * k * 4, 31)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| {
+            let bits = u32::from_le_bytes(*b);
+            f32::from_bits((bits & 0x807f0000) | ((107 + (bits & 0xffff) % 41) << 23))
+        })
+        .collect();
+    let x = buffer(&x);
+    // Mostly +-6 weights, then arbitrary ones, with every finite E4M3 scale.
+    let mut w = random_bytes(k * n / 2, 32);
+    for b in &mut w[..k * n / 4] {
+        *b = (*b & 0x88) | 0x77;
+    }
+    let sc: Vec<u8> = random_bytes(k * n / 16, 33)
+        .iter()
+        .map(|b| b % 127)
+        .collect();
+    let (w, sc) = (buffer_u8(&w), buffer_u8(&sc));
+    let g = buffer_u8(&1e-9f32.to_le_bytes());
+    let packed = DeviceBuffer::alloc(T * k * 2).unwrap();
+    let (want, got) = (
+        DeviceBuffer::alloc(T * n * 2).unwrap(),
+        DeviceBuffer::alloc(T * n * 2).unwrap(),
+    );
+    for global in [1e-3f32, 0.5, 100.] {
+        let run = |first: usize, rows: usize, dst: &DeviceBuffer| {
+            let at = |p: u64, width: usize| p + (first * width * 2) as u64;
+            let src = at(x.as_device_ptr(), k);
+            mg.pack_int(
+                &s,
+                src,
+                packed.as_device_ptr(),
+                k as u32,
+                rows as u32,
+                global,
+            )
+            .unwrap();
+            mg.projection(
+                &s,
+                packed.as_device_ptr(),
+                w.as_device_ptr(),
+                sc.as_device_ptr(),
+                g.as_device_ptr(),
+                k as i32,
+                n as i32,
+                at(dst.as_device_ptr(), n),
+                rows as u32,
+                true,
+            )
+            .unwrap();
+        };
+        for row in (0..T).step_by(8) {
+            run(row, 8, &want);
+        }
+        run(0, T, &got);
+        s.synchronize().unwrap();
+        let want = read(&want, T * n * 2);
+        assert!(bf16s(&want).iter().any(|&v| v != 0.));
+        assert!(read(&got, T * n * 2) == want, "global={global}");
+    }
+}
+
+/// Real layer shapes, for kernel timing: `-- --ignored --nocapture kbench`.
+#[test]
+#[ignore = "timing only"]
+fn muse_glimmer_kbench_projections() {
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    const T: usize = 512;
+    let weights = random(6656 * 19968 / 2);
+    let scales = buffer_u8(&vec![0x38; 6656 * 19968 / 16]);
+    let global = buffer_u8(&0.125f32.to_le_bytes());
+    let x = buffer(&vec![1.; T * 19968]);
+    let packed = DeviceBuffer::alloc(T * 19968 * 2).unwrap();
+    let y = DeviceBuffer::alloc(T * 19968 * 2).unwrap();
+    for (k, n, input) in [
+        (6656usize, 4096usize, false),
+        (4096, 6656, false),
+        (6656, 19968, true),
+        (19968, 6656, true),
+    ] {
+        for rows in [16u32, 32, 128, 512] {
+            let mut src = x.as_device_ptr();
+            if input {
+                mg.pack_int(&s, src, packed.as_device_ptr(), k as u32, rows, 0.5)
+                    .unwrap();
+                src = packed.as_device_ptr();
+            } else if rows >= 32 {
+                mg.pack_wide(&s, src, packed.as_device_ptr(), k as u32, rows)
+                    .unwrap();
+                src = packed.as_device_ptr();
+            }
+            let reps = 2048 / rows;
+            let ms = timed(&s, 3, || {
+                for _ in 0..reps {
+                    mg.projection(
+                        &s,
+                        src,
+                        weights.as_device_ptr(),
+                        scales.as_device_ptr(),
+                        global.as_device_ptr(),
+                        k as i32,
+                        n as i32,
+                        y.as_device_ptr(),
+                        rows,
+                        input,
+                    )
+                    .unwrap();
+                }
+            });
+            let gmac = (2048 * k * n) as f64 / ms / 1e6;
+            println!("k={k} n={n} mlp={input} rows={rows}: {ms:.2} ms/2K tokens, {gmac:.0} GMAC/s");
+        }
+    }
+}
+
+/// FAST decode kernels: near the exact result, and every row has the same bits
+/// whatever else is in its tile. `plain == dflash2` rests on the latter.
+#[test]
+fn muse_glimmer_fast_steps_are_row_independent() {
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    const N: usize = 256;
+    for k in [6656usize, 4096, 19968] {
+        let x = buffer(&noise(16 * k, 21, 3.));
+        // Two siblings, then the rows a shortlist skips.
+        let w = buffer_u8(&random_bytes(k * 3 * N / 2, 22));
+        let sc = random_bytes(k * 3 * N / 16, 23);
+        let sc = sc.iter().map(|b| if b % 64 == 0 { 3 } else { 24 + b % 56 });
+        let sc = buffer_u8(&sc.collect::<Vec<_>>());
+        let g = buffer_u8(&0.003f32.to_le_bytes());
+        let alloc = |n: usize| DeviceBuffer::alloc(n).unwrap();
+        let outs = [(); 4].map(|()| alloc(16 * N * 2));
+        let [a, b, want_a, want_b] = outs.each_ref().map(|o| o.as_device_ptr());
+        // Ends inside a 64-channel block, and skips rows inside another.
+        let (n, split) = (N as i32, N as i32 + 40);
+        let m = Segments {
+            w: w.as_device_ptr(),
+            sc: sc.as_device_ptr(),
+            out: [a, b, 0, 0],
+            g: [0.003, 0.003, 0., 0.],
+            end: [n, 2 * n - 24, 0, 0],
+            split,
+            gap: n,
+        };
+        let exact = Segments {
+            out: [want_a, want_b, 0, 0],
+            ..m
+        };
+        let (kk, xp) = (k as i32, x.as_device_ptr());
+        mg.fused(&s, xp, exact, kk, 16).unwrap();
+        mg.step_fused(&s, xp, m, kk, 16).unwrap();
+        s.synchronize().unwrap();
+        let widths = [N * 2, (N - 24) * 2];
+        let full = [0, 1].map(|i| read(&outs[i], 16 * widths[i]));
+        for i in 0..2 {
+            let want = read(&outs[2 + i], 16 * widths[i]);
+            let err = relative_rms(&bf16s(&full[i]), &bf16s(&want));
+            println!("step k={k} segment={i}: {err:.2e}");
+            assert!(err < 1e-3, "k={k}: {err}");
+        }
+        for (first, rows) in [(0usize, 1u32), (5, 1), (15, 1), (3, 7), (2, 9), (1, 15)] {
+            let src = xp + (first * k * 2) as u64;
+            mg.step_fused(&s, src, m, kk, rows).unwrap();
+            s.synchronize().unwrap();
+            for i in 0..2 {
+                let len = rows as usize * widths[i];
+                assert!(
+                    read(&outs[i], len) == full[i][first * widths[i]..][..len],
+                    "k={k} first={first} rows={rows}"
+                );
+            }
+        }
+        // The MLP kernels, on the rows' own packed activations.
+        let packed = alloc(16 * k * 2);
+        let matrix = |i: usize, out: u64| FastProjection {
+            weights: w.as_device_ptr() + (i * N * k / 2) as u64,
+            scales: sc.as_device_ptr() + (i * N * k / 16) as u64,
+            global: g.as_device_ptr(),
+            out,
+        };
+        if k == 4096 {
+            continue;
+        }
+        for fused in [false, true] {
+            let run = |first: usize, rows: u32| {
+                let (src, pp) = (xp + (first * k * 2) as u64, packed.as_device_ptr());
+                mg.pack_nvfp4(&s, src, pp, k as u32, rows, 0.5).unwrap();
+                let up = fused.then(|| matrix(1, 0));
+                mg.fast_mlp(&s, pp, matrix(0, a), up, k as u32, N as u32, rows)
+                    .unwrap();
+                s.synchronize().unwrap();
+                read(&outs[0], rows as usize * N * 2)
+            };
+            let full = run(0, 16);
+            for (first, rows) in [(0, 1), (9, 1), (4, 5), (1, 15)] {
+                assert!(
+                    run(first, rows) == full[first * N * 2..][..rows as usize * N * 2],
+                    "MLP k={k} fused={fused} first={first} rows={rows}"
+                );
+            }
+            let pp = packed.as_device_ptr();
+            mg.pack_int(&s, xp, pp, k as u32, 16, 0.5).unwrap();
+            for (i, dst) in [want_a, want_b].into_iter().enumerate() {
+                let f = matrix(i, dst);
+                let n = N as i32;
+                mg.projection(
+                    &s, pp, f.weights, f.scales, f.global, kk, n, dst, 16, true,
+                )
+                .unwrap();
+            }
+            s.synchronize().unwrap();
+            let mut want = bf16s(&read(&outs[2], 16 * N * 2));
+            if fused {
+                for (g, u) in want.iter_mut().zip(bf16s(&read(&outs[3], 16 * N * 2))) {
+                    *g = *g / (1. + (-*g).exp()) * u;
+                }
+            }
+            let err = relative_rms(&bf16s(&full), &want);
+            println!("step MLP k={k} fused={fused}: {err:.2e}");
+            assert!(err < 4e-3, "MLP k={k} fused={fused}: {err}");
+        }
+    }
+}
+
+/// Decode tiles at real layer shapes: `-- --ignored --nocapture kbench_step`.
+#[test]
+#[ignore = "timing only"]
+fn muse_glimmer_kbench_step() {
+    const LAYERS: u64 = 8; // More weights than any cache holds.
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    let elements = 6656 * 19968u64;
+    let weights = random((LAYERS * elements / 2) as usize);
+    let scales = buffer_u8(&vec![0x38; (LAYERS * elements / 16) as usize]);
+    let g = buffer_u8(&0.125f32.to_le_bytes());
+    let x = buffer(&vec![1.; 16 * 33280]);
+    let y = DeviceBuffer::alloc(16 * 19968 * 2).unwrap();
+    let packed = DeviceBuffer::alloc(16 * 19968 * 2).unwrap();
+    let (xp, yp, pp) = (x.as_device_ptr(), y.as_device_ptr(), packed.as_device_ptr());
+    let at = |i: u64, n: u64, k: u64| {
+        (
+            weights.as_device_ptr() + i * n * k / 2,
+            scales.as_device_ptr() + i * n * k / 16,
+        )
+    };
+    let report = |name: &str, rows: u32, n: u64, k: u64, f: &mut dyn FnMut(u64)| {
+        let count = LAYERS * elements / (n * k);
+        let ms = timed(&s, 5, || (0..count).for_each(&mut *f));
+        let gbs = (count * n * k * 9 / 16) as f64 / ms / 1e6;
+        println!("{name:9} n={n} k={k} rows={rows}: {gbs:.0} GB/s of weights");
+    };
+    for rows in [1u32, 16] {
+        for (n, k) in [(8704u64, 6656u64), (6656, 4096), (19968, 6656)] {
+            let segments = |i| {
+                let (w, sc) = at(i, n, k);
+                Segments {
+                    w,
+                    sc,
+                    out: [yp, 0, 0, 0],
+                    g: [1.; 4],
+                    end: [n as i32, 0, 0, 0],
+                    split: i32::MAX,
+                    gap: 0,
+                }
+            };
+            report("exact", rows, n, k, &mut |i| {
+                mg.fused(&s, xp, segments(i), k as i32, rows).unwrap()
+            });
+            report("fast", rows, n, k, &mut |i| {
+                mg.step_fused(&s, xp, segments(i), k as i32, rows).unwrap()
+            });
+        }
+        for (n, k, fused) in [(2 * 19968u64, 6656u64, true), (6656, 19968, false)] {
+            let gp = g.as_device_ptr();
+            let m = |i, half: u64| {
+                let (w, sc) = at(i, n, k);
+                let side = half * n / 2 * k;
+                FastProjection {
+                    weights: w + side / 2,
+                    scales: sc + side / 16,
+                    global: gp,
+                    out: yp,
+                }
+            };
+            mg.pack_int(&s, xp, pp, k as u32, rows, 0.5).unwrap();
+            report("exact MLP", rows, n, k, &mut |i| {
+                let (a, b) = (m(i, 0), m(i, 1));
+                if fused {
+                    let gate_up = GateUp {
+                        x: [pp; 2],
+                        w: [a.weights, b.weights],
+                        sc: [a.scales, b.scales],
+                        g: [0.125; 2],
+                        k: k as i32,
+                        n: n as i32 / 2,
+                        out: yp,
+                    };
+                    return mg.gate_up(&s, gate_up, rows).unwrap();
+                }
+                let (n, k) = (n as i32, k as i32);
+                mg.projection(&s, pp, a.weights, a.scales, gp, k, n, yp, rows, true)
+                    .unwrap()
+            });
+            mg.pack_nvfp4(&s, xp, pp, k as u32, rows, 0.5).unwrap();
+            report("fast MLP", rows, n, k, &mut |i| {
+                let channels = if fused { n / 2 } else { n } as u32;
+                let up = fused.then(|| m(i, 1));
+                mg.fast_mlp(&s, pp, m(i, 0), up, k as u32, channels, rows)
+                    .unwrap()
+            });
+        }
+    }
+}

@@ -3,6 +3,7 @@
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <stdint.h>
+#include <type_traits>
 
 using bf = __nv_bfloat16;
 
@@ -106,6 +107,9 @@ extern "C" __global__ void step_qkv(bf *q, const bf *k, const bf *v, bf *keys, b
 }
 #include "muse_glimmer_dp4a.cuh"
 #include "muse_glimmer_prefill.cuh"
+#include "muse_glimmer_fast.cuh"
+#include "muse_glimmer_step.cuh"
+#include "muse_glimmer_flash.cuh"
 
 extern "C" __global__ void mg_logits(const bf *head, float *out, int n) {
     int j = blockIdx.x * 256 + threadIdx.x;

@@ -583,3 +583,16 @@ fn partial_tiles() {
         }
     }
 }
+
+#[test]
+fn muse_image_rows_are_keyed_by_content() {
+    let image = |seed: u16| Patches { grid_thw: [1, 4, 6], values: (0..4 * 6 * 1176).map(|i| i as u16 ^ seed).collect() };
+    let (a, b) = (image(0), image(1));
+    assert_eq!(a.rows(), 6);
+    assert_eq!(a.cache_ids(), image(0).cache_ids());
+    assert!(a.cache_ids().iter().zip(b.cache_ids()).all(|(&x, y)| x != y && x >= 0x8000_0000));
+    let (ids, starts) = expand_images(&[1, IMAGE_TOKEN_ID, 2, IMAGE_TOKEN_ID], &[a, b]).unwrap();
+    assert_eq!((ids.len(), starts), (18, vec![2, 11]));
+    assert_eq!((ids[1], ids[8], ids[9], ids[10], ids[17]), (200080, 200081, 2, 200080, 200081));
+    assert!(expand_images(&[1, 2], &[image(0)]).is_err());
+}

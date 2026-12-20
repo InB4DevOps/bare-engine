@@ -30,6 +30,10 @@ pub const FAST_OPS: &[&str] = &[
     "deltanet_wy_prefill",
 ];
 
+/// Operations reordered by [`ExecMode::Fast`] in the Muse Glimmer engine. The
+/// MMA kernels serve prefill, decode, verification and drafting.
+pub const MUSE_FAST_OPS: &[&str] = &["muse_w4a16_mma", "muse_nvfp4_mlp_mma", "muse_flash_prefill"];
+
 impl ExecMode {
     /// Parses a `--mode` value: `exact` or `fast` (case-insensitive).
     pub fn parse(value: &str) -> Result<Self, String> {

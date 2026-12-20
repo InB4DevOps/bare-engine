@@ -3,6 +3,11 @@
 //! Swaps exchange buffer contents so captured CUDA graphs keep the live device
 //! addresses. SSD payloads store only the active SWA window, global NoPE rows,
 //! optional DFlash-2 rings, and the boundary logits.
+//!
+//! The live state can also be cut back to an earlier position, e.g. when a client
+//! drops the reasoning of the last turn. Global rows are append-only, but the local
+//! rings overwrite old tokens, so the cache keeps one copy of them from the end of
+//! the last prompt.
 
 use std::path::Path;
 
@@ -12,15 +17,13 @@ use bare_runtime::mem_guard::MemoryGuard;
 
 use super::engine::MuseGlimmerEngine;
 use super::{L, V};
-use crate::BareModelEngine;
 use crate::exec_mode::ExecMode;
 use crate::prefix_cache::ssd_cache::{
     checksum, SsdCacheConfig, SsdFingerprint, SsdPrefixTier, SsdStateSource,
 };
 use crate::prefix_cache::{PrefixLru, PrefixPick, PrefixStore};
 use crate::qwen4_cache::checkpoint_fingerprint;
-
-const KV_ROW: usize = super::KV * 2;
+use crate::BareModelEngine;
 
 /// Geometry + checkpoint identity folded into every `.bssd` header.
 #[derive(Debug, Clone)]
@@ -42,7 +45,7 @@ impl MuseCacheIdentity {
         drafter: Option<&Path>,
     ) -> Result<Self, String> {
         let layout = engine.kv_layout();
-        let local_capacity = layout.iter().find(|l| !l.3).map(|l| l.2).unwrap_or(0);
+        let local_capacity = layout.iter().find(|l| !l.global).map_or(0, |l| l.rows);
         let drafter = match drafter {
             Some(path) => {
                 let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -68,7 +71,7 @@ impl MuseCacheIdentity {
         }
         let geometry = checksum(
             format!(
-                "muse-glimmer-v1 max_seq={} local_cap={} layers={L} kv_row={KV_ROW}",
+                "muse-glimmer-v2 max_seq={} local_cap={} layers={L}",
                 self.max_seq_len, self.local_capacity
             )
             .as_bytes(),
@@ -86,49 +89,164 @@ impl MuseCacheIdentity {
     }
 }
 
-fn local_rows(pos: usize, capacity: usize) -> usize {
-    pos.min(capacity)
+/// One K or V buffer of the target or the drafter.
+struct Plane {
+    ptr: u64,
+    /// `(offset, bytes per row)` of the arrays that make up the plane.
+    arrays: Vec<(usize, usize)>,
+    rows: usize,
+    global: bool,
 }
 
-/// Compact payload size at `pos`: logits + active KV windows + optional draft rings.
-pub fn payload_bytes(engine: &MuseGlimmerEngine, pos: usize) -> usize {
-    let mut n = V * 4;
-    for (_, _, cap, _) in engine.kv_layout() {
-        n += 2 * local_rows(pos, cap) * KV_ROW;
+impl Plane {
+    /// `(offset, bytes)` regions that hold the state at `pos`.
+    fn live(&self, pos: usize) -> impl Iterator<Item = (u64, usize)> + '_ {
+        let rows = pos.min(self.rows);
+        let regions = self.arrays.iter();
+        regions.map(move |&(offset, row)| (offset as u64, row * rows)).filter(|r| r.1 > 0)
     }
-    if let Some(draft) = engine.draft_layout() {
-        n += 2 * 5 * local_rows(pos, draft.rows) * draft.row_bytes;
+    fn bytes(&self) -> usize {
+        self.arrays.iter().map(|&(_, row)| row * self.rows).sum()
     }
-    n
 }
 
-fn regions(engine: &MuseGlimmerEngine, pos: usize) -> Vec<(u64, usize)> {
+/// Every plane in a fixed order. Planes have the geometry of the current KV format.
+fn planes(engine: &MuseGlimmerEngine) -> Vec<Plane> {
     let mut out = Vec::new();
-    out.push((engine.device_logits_ptr(), V * 4));
-    for (k, v, cap, _) in engine.kv_layout() {
-        let bytes = local_rows(pos, cap) * KV_ROW;
-        out.push((k, bytes));
-        out.push((v, bytes));
+    for l in engine.kv_layout() {
+        for ptr in [l.keys, l.values] {
+            let (arrays, rows) = (l.parts(1), l.rows);
+            out.push(Plane { ptr, arrays, rows, global: l.global });
+        }
     }
-    if let Some(draft) = engine.draft_layout() {
-        let bytes = local_rows(pos, draft.rows) * draft.row_bytes;
-        for (k, v) in draft.rings {
-            out.push((k, bytes));
-            out.push((v, bytes));
+    if let Some(d) = engine.draft_layout() {
+        for (k, v) in d.rings {
+            for ptr in [k, v] {
+                out.push(Plane { ptr, arrays: vec![(0, d.row_bytes)], rows: d.rows, global: false });
+            }
         }
     }
     out
 }
 
+/// Compact payload size at `pos`: logits + active KV windows + optional draft rings.
+pub fn payload_bytes(engine: &MuseGlimmerEngine, pos: usize) -> usize {
+    regions(engine, None, pos).iter().map(|&(_, n)| n).sum()
+}
+
+/// Device regions of the state at `pos`, taking the rings from `saved` if given.
+fn regions(engine: &MuseGlimmerEngine, saved: Option<&RingCheckpoint>, pos: usize) -> Vec<(u64, usize)> {
+    let mut out = vec![(engine.device_logits_ptr(), V * 4)];
+    for (i, plane) in planes(engine).iter().enumerate() {
+        let base = saved.map_or(0, |s| s.copies[i]);
+        let base = if base == 0 { plane.ptr } else { base };
+        out.extend(plane.live(pos).map(|(offset, n)| (base + offset, n)));
+    }
+    out
+}
+
+fn text(e: impl ToString) -> String {
+    e.to_string()
+}
+
+/// Space for a copy of each plane `keep` selects. Other entries are zero.
+fn alloc_copies(
+    engine: &MuseGlimmerEngine,
+    guard: &MemoryGuard,
+    keep: impl Fn(&Plane) -> bool,
+) -> Result<(UnifiedArena, Vec<u64>), String> {
+    engine.ctx().set_current().map_err(text)?;
+    let planes = planes(engine);
+    let sizes: Vec<_> = planes.iter().map(|p| if keep(p) { p.bytes() } else { 0 }).collect();
+    let total: usize = sizes.iter().map(|n| n.next_multiple_of(DEFAULT_ARENA_ALIGN)).sum();
+    let mut arena = UnifiedArena::allocate_device(total, guard).map_err(text)?;
+    let mut copies = Vec::with_capacity(sizes.len());
+    for n in sizes {
+        copies.push(if n == 0 {
+            0
+        } else {
+            arena.alloc_aligned(n, DEFAULT_ARENA_ALIGN).map_err(text)?.device_ptr
+        });
+    }
+    Ok((arena, copies))
+}
+
+/// The rings as they were after `tokens`.
+struct RingCheckpoint {
+    _arena: UnifiedArena,
+    copies: Vec<u64>,
+    tokens: Vec<u32>,
+}
+
+impl RingCheckpoint {
+    fn copy(&self, engine: &MuseGlimmerEngine, restore: bool) -> Result<(), String> {
+        engine.ctx().set_current().map_err(text)?;
+        for (plane, &copy) in planes(engine).iter().zip(&self.copies) {
+            if copy == 0 {
+                continue;
+            }
+            for (offset, n) in plane.live(self.tokens.len()) {
+                let (live, saved) = (plane.ptr + offset, copy + offset);
+                let (dst, src) = if restore { (live, saved) } else { (saved, live) };
+                bare_cuda::copy_device_async(dst, src, n, engine.stream()).map_err(text)?;
+            }
+        }
+        Ok(())
+    }
+    /// The live global rows still extend this checkpoint.
+    fn valid(&self, engine: &MuseGlimmerEngine) -> bool {
+        !self.tokens.is_empty() && engine.resident().starts_with(&self.tokens)
+    }
+}
+
 /// Live Muse Glimmer conversation as an SSD / checkpoint source.
 pub struct MuseSsdSource<'a> {
-    pub engine: &'a mut MuseGlimmerEngine,
-    pub identity: MuseCacheIdentity,
+    engine: &'a mut MuseGlimmerEngine,
+    identity: MuseCacheIdentity,
+    saved: Option<&'a RingCheckpoint>,
 }
 
 impl<'a> MuseSsdSource<'a> {
-    pub fn new(engine: &'a mut MuseGlimmerEngine, identity: MuseCacheIdentity) -> Self {
-        Self { engine, identity }
+    /// Settles a speculative tile that is still pending.
+    pub fn new(engine: &'a mut MuseGlimmerEngine, identity: MuseCacheIdentity) -> Result<Self, String> {
+        engine.flush_pending_settle()?;
+        Ok(Self { engine, identity, saved: None })
+    }
+
+    fn tokens(&self) -> &[u32] {
+        self.saved.map_or(self.engine.resident(), |s| &s.tokens)
+    }
+
+    /// Refresh the device logits, then visit every region and its payload offset.
+    fn each(&self, mut f: impl FnMut(usize, u64, usize) -> Result<(), String>) -> Result<(), String> {
+        self.engine.ctx().set_current().map_err(text)?;
+        // Queued work may still write the device logits.
+        self.engine.stream().synchronize().map_err(text)?;
+        let logits = self.engine.logits();
+        // SAFETY: f32 has no padding and the slice covers the same memory.
+        let bytes = unsafe { std::slice::from_raw_parts(logits.as_ptr().cast(), logits.len() * 4) };
+        bare_cuda::copy_to_device_sync(self.engine.device_logits_ptr(), bytes).map_err(text)?;
+        let mut at = 0;
+        for (ptr, n) in regions(self.engine, self.saved, self.tokens().len()) {
+            f(at, ptr, n)?;
+            at += n;
+        }
+        Ok(())
+    }
+
+    /// Store this state in `tier`. The file is written in the background.
+    fn enqueue(&self, tier: &mut SsdPrefixTier) -> Result<bool, String> {
+        let Some((pos, tokens)) = self.ssd_live() else { return Ok(false) };
+        if tier.entry_tokens().contains(&tokens) {
+            return Ok(false);
+        }
+        tier.finish_spill()?;
+        let adapter = tier.active_adapter();
+        let queued = tier.enqueue_spill(&tokens, self.ssd_payload_bytes(pos), adapter, |host| {
+            self.each(|at, ptr, n| bare_cuda::copy_from_device_sync(&mut host[at..at + n], ptr).map_err(text))
+        })?;
+        // Payloads above the background writer's limit.
+        if queued { Ok(true) } else { tier.spill(self) }
     }
 }
 
@@ -138,8 +256,8 @@ impl SsdStateSource for MuseSsdSource<'_> {
     }
 
     fn ssd_live(&self) -> Option<(usize, Vec<u32>)> {
-        let pos = self.engine.pos();
-        (pos > 0 && self.engine.resident().len() == pos).then(|| (pos, self.engine.resident().to_vec()))
+        let tokens = self.tokens();
+        (!tokens.is_empty()).then(|| (tokens.len(), tokens.to_vec()))
     }
 
     fn ssd_payload_bytes(&self, pos: usize) -> usize {
@@ -147,38 +265,27 @@ impl SsdStateSource for MuseSsdSource<'_> {
     }
 
     fn ssd_gather(&self, dst: u64) -> Result<(), String> {
-        self.engine.ctx().set_current().map_err(|e| e.to_string())?;
-        // Host logits are authoritative after prefill; refresh the device copy first.
-        let logits = self.engine.logits();
-        let bytes = unsafe { std::slice::from_raw_parts(logits.as_ptr().cast(), logits.len() * 4) };
-        bare_cuda::copy_to_device_sync(self.engine.device_logits_ptr(), bytes).map_err(|e| e.to_string())?;
-        let mut off = 0u64;
-        for (src, n) in regions(self.engine, self.engine.pos()) {
-            if n > 0 {
-                bare_cuda::copy_device_async(dst + off, src, n, self.engine.stream()).map_err(|e| e.to_string())?;
-            }
-            off += n as u64;
-        }
-        self.engine.stream().synchronize().map_err(|e| e.to_string())
+        self.each(|at, ptr, n| {
+            bare_cuda::copy_device_async(dst + at as u64, ptr, n, self.engine.stream()).map_err(text)
+        })?;
+        self.engine.stream().synchronize().map_err(text)
     }
 
     fn ssd_scatter(&mut self, src: u64, pos: usize, tokens: &[u32]) -> Result<(), String> {
         if tokens.len() != pos || pos > self.engine.max_seq_len() {
             return Err(format!("muse ssd_scatter: {} tokens for pos {pos}", tokens.len()));
         }
-        self.engine.ctx().set_current().map_err(|e| e.to_string())?;
-        let mut off = 0u64;
-        let regs = regions(self.engine, pos);
-        for (dst, n) in &regs {
-            if *n > 0 {
-                bare_cuda::copy_device_async(*dst, src + off, *n, self.engine.stream()).map_err(|e| e.to_string())?;
-            }
-            off += *n as u64;
+        self.engine.ctx().set_current().map_err(text)?;
+        let mut at = 0u64;
+        for (dst, n) in regions(self.engine, None, pos) {
+            bare_cuda::copy_device_async(dst, src + at, n, self.engine.stream()).map_err(text)?;
+            at += n as u64;
         }
-        self.engine.stream().synchronize().map_err(|e| e.to_string())?;
+        self.engine.stream().synchronize().map_err(text)?;
         let mut logits = vec![0f32; V];
+        // SAFETY: every bit pattern is a valid f32, and the slice covers the vector exactly.
         let host = unsafe { std::slice::from_raw_parts_mut(logits.as_mut_ptr().cast(), V * 4) };
-        bare_cuda::copy_from_device_sync(host, self.engine.device_logits_ptr()).map_err(|e| e.to_string())?;
+        bare_cuda::copy_from_device_sync(host, self.engine.device_logits_ptr()).map_err(text)?;
         self.engine.restore_host_logits(&logits)?;
         self.engine.set_resident(tokens.to_vec());
         Ok(())
@@ -188,8 +295,7 @@ impl SsdStateSource for MuseSsdSource<'_> {
 /// One stored L1 conversation. Device addresses stay private; swaps copy bytes.
 pub struct MuseSnapshot {
     _arena: UnifiedArena,
-    kv: Vec<(u64, u64, usize)>,
-    draft: Option<Vec<(u64, u64)>>,
+    copies: Vec<u64>,
     logits: Vec<f32>,
     resident: Vec<u32>,
 }
@@ -205,58 +311,13 @@ impl MuseSnapshot {
 }
 
 fn alloc_snapshot(engine: &MuseGlimmerEngine, guard: &MemoryGuard) -> Result<MuseSnapshot, String> {
-    engine.ctx().set_current().map_err(|e| e.to_string())?;
-    let layout = engine.kv_layout();
-    let mut bytes = 0usize;
-    for (_, _, cap, _) in &layout {
-        bytes += 2 * cap * KV_ROW + 2 * DEFAULT_ARENA_ALIGN;
-    }
-    if let Some(draft) = engine.draft_layout() {
-        bytes += 2 * 5 * draft.rows * draft.row_bytes + 10 * DEFAULT_ARENA_ALIGN;
-    }
-    let mut arena = UnifiedArena::allocate_device(bytes.max(DEFAULT_ARENA_ALIGN), guard).map_err(|e| e.to_string())?;
-    let mut kv = Vec::with_capacity(layout.len());
-    for (_, _, cap, _) in layout {
-        let k = arena.alloc_aligned(cap * KV_ROW, DEFAULT_ARENA_ALIGN).map_err(|e| e.to_string())?.device_ptr;
-        let v = arena.alloc_aligned(cap * KV_ROW, DEFAULT_ARENA_ALIGN).map_err(|e| e.to_string())?.device_ptr;
-        kv.push((k, v, cap));
-    }
-    let draft = if let Some(layout) = engine.draft_layout() {
-        let mut rings = Vec::with_capacity(5);
-        for _ in 0..5 {
-            let k = arena.alloc_aligned(layout.rows * layout.row_bytes, DEFAULT_ARENA_ALIGN).map_err(|e| e.to_string())?.device_ptr;
-            let v = arena.alloc_aligned(layout.rows * layout.row_bytes, DEFAULT_ARENA_ALIGN).map_err(|e| e.to_string())?.device_ptr;
-            rings.push((k, v));
-        }
-        Some(rings)
-    } else {
-        None
-    };
-    Ok(MuseSnapshot {
-        _arena: arena,
-        kv,
-        draft,
-        logits: vec![0.; V],
-        resident: Vec::new(),
-    })
+    let (arena, copies) = alloc_copies(engine, guard, |_| true)?;
+    Ok(MuseSnapshot { _arena: arena, copies, logits: vec![0.; V], resident: Vec::new() })
 }
 
-fn swap_bytes(engine: &MuseGlimmerEngine, staging: &DeviceBuffer, a: u64, b: u64, bytes: usize) -> Result<(), String> {
-    if bytes == 0 {
-        return Ok(());
-    }
-    if bytes > staging_len(staging) {
-        return Err("Muse Glimmer swap staging is too small".into());
-    }
-    let stream = engine.stream();
-    bare_cuda::copy_device_async(staging.as_device_ptr(), a, bytes, stream).map_err(|e| e.to_string())?;
-    bare_cuda::copy_device_async(a, b, bytes, stream).map_err(|e| e.to_string())?;
-    bare_cuda::copy_device_async(b, staging.as_device_ptr(), bytes, stream).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn staging_len(buf: &DeviceBuffer) -> usize {
-    buf.len_bytes()
+/// Device bytes of one stored slot.
+pub fn slot_bytes(engine: &MuseGlimmerEngine) -> usize {
+    planes(engine).iter().map(|p| p.bytes().next_multiple_of(DEFAULT_ARENA_ALIGN)).sum()
 }
 
 /// Exchange live engine state with a stored slot without moving base pointers.
@@ -265,33 +326,29 @@ pub fn swap_state(
     snap: &mut MuseSnapshot,
     staging: &DeviceBuffer,
 ) -> Result<(), String> {
-    engine.ctx().set_current().map_err(|e| e.to_string())?;
-    let live = engine.kv_layout();
-    if live.len() != snap.kv.len() {
+    engine.flush_pending_settle()?;
+    engine.ctx().set_current().map_err(text)?;
+    let live = planes(engine);
+    if live.len() != snap.copies.len() {
         return Err("Muse snapshot layer count mismatch".into());
     }
-    let live_pos = engine.pos();
-    let snap_pos = snap.pos();
-    for (i, (k, v, cap, _)) in live.iter().enumerate() {
-        let rows = local_rows(live_pos.max(snap_pos), *cap);
-        let bytes = rows * KV_ROW;
-        swap_bytes(engine, staging, *k, snap.kv[i].0, bytes)?;
-        swap_bytes(engine, staging, *v, snap.kv[i].1, bytes)?;
-    }
-    if let (Some(draft), Some(stored)) = (engine.draft_layout(), snap.draft.as_ref()) {
-        let bytes = local_rows(live_pos.max(snap_pos), draft.rows) * draft.row_bytes;
-        for (i, (k, v)) in draft.rings.into_iter().enumerate() {
-            swap_bytes(engine, staging, k, stored[i].0, bytes)?;
-            swap_bytes(engine, staging, v, stored[i].1, bytes)?;
+    let (pos, tmp) = (engine.pos().max(snap.pos()), staging.as_device_ptr());
+    for (plane, &stored) in live.iter().zip(&snap.copies) {
+        for (offset, n) in plane.live(pos) {
+            if n > staging.len_bytes() {
+                return Err("Muse Glimmer swap staging is too small".into());
+            }
+            let (a, b) = (plane.ptr + offset, stored + offset);
+            for (dst, src) in [(tmp, a), (a, b), (b, tmp)] {
+                bare_cuda::copy_device_async(dst, src, n, engine.stream()).map_err(text)?;
+            }
         }
     }
-    engine.stream().synchronize().map_err(|e| e.to_string())?;
-    let mut live_logits = engine.logits().to_vec();
-    std::mem::swap(&mut live_logits, &mut snap.logits);
-    engine.restore_host_logits(&live_logits)?;
-    let live_tokens = engine.resident().to_vec();
-    engine.set_resident(snap.resident.clone());
-    snap.resident = live_tokens;
+    engine.stream().synchronize().map_err(text)?;
+    let logits = engine.logits().to_vec();
+    engine.restore_host_logits(&std::mem::replace(&mut snap.logits, logits))?;
+    let resident = engine.resident().to_vec();
+    engine.set_resident(std::mem::replace(&mut snap.resident, resident));
     Ok(())
 }
 
@@ -305,7 +362,7 @@ struct MuseStore<'a> {
 
 impl PrefixStore for MuseStore<'_> {
     fn live_reuse(&self, prompt: &[u32], _: bool) -> usize {
-        crate::engine::compute_prefix_reuse_len(self.engine.resident(), false, self.engine.pos(), prompt, false)
+        self.engine.prefix_reuse_len(prompt)
     }
     fn live_nonempty(&self) -> bool {
         self.engine.pos() > 0
@@ -321,37 +378,41 @@ impl PrefixStore for MuseStore<'_> {
     }
     fn spill_live(&mut self) -> bool {
         let Some(tier) = self.ssd.as_deref_mut() else { return false };
-        let identity = self.identity.clone();
-        let src = MuseSsdSource { engine: self.engine, identity };
-        match tier.spill(&src) {
-            Ok(stored) => stored,
-            Err(e) => {
-                eprintln!("[muse-prefix-cache] SSD spill failed: {e}");
-                false
-            }
-        }
+        let stored = MuseSsdSource::new(self.engine, self.identity.clone()).and_then(|src| src.enqueue(tier));
+        stored.unwrap_or_else(|e| {
+            eprintln!("[muse-prefix-cache] SSD spill failed: {e}");
+            false
+        })
     }
     fn ssd_reuse(&self, prompt: &[u32], has_visual: bool) -> usize {
         self.ssd.as_deref().map_or(0, |t| t.best_reuse(prompt, has_visual))
     }
     fn ssd_restore(&mut self, prompt: &[u32], has_visual: bool) -> Result<usize, String> {
         let Some(tier) = self.ssd.as_deref_mut() else { return Ok(0) };
-        let identity = self.identity.clone();
-        let mut dst = MuseSsdSource { engine: self.engine, identity };
+        // Making room may have queued a spill, which owns the files it evicts.
+        tier.finish_spill()?;
+        let mut dst = MuseSsdSource::new(self.engine, self.identity.clone())?;
         tier.restore(&mut dst, prompt, has_visual)
     }
 }
 
 /// Multi-slot L1 LRU plus optional `.bssd` tier for Muse Glimmer.
+///
+/// Prompts are compared by token. Callers give image rows IDs derived from the image
+/// (see `vision::Patches::cache_ids`), so equal prompts always mean equal hidden states.
 pub struct MusePrefixCache {
+    enabled: bool,
     lru: PrefixLru,
     slots: Vec<MuseSnapshot>,
     staging: DeviceBuffer,
     ssd: Option<SsdPrefixTier>,
     identity: MuseCacheIdentity,
+    rings: Option<RingCheckpoint>,
+    guard: MemoryGuard,
 }
 
 impl MusePrefixCache {
+    /// `total` counts the live conversation; zero disables reuse.
     pub fn new(
         total: usize,
         engine: &MuseGlimmerEngine,
@@ -359,30 +420,30 @@ impl MusePrefixCache {
         identity: MuseCacheIdentity,
         ssd: Option<SsdCacheConfig>,
     ) -> Result<Self, String> {
-        engine.ctx().set_current().map_err(|e| e.to_string())?;
+        engine.ctx().set_current().map_err(text)?;
         let lru = PrefixLru::new(total);
         let mut slots = Vec::with_capacity(lru.stored_slots());
         for _ in 0..lru.stored_slots() {
             slots.push(alloc_snapshot(engine, guard)?);
         }
-        let max_swap = engine
-            .kv_layout()
-            .iter()
-            .map(|(_, _, cap, _)| cap * KV_ROW)
-            .max()
-            .unwrap_or(KV_ROW)
-            .max(
-                engine
-                    .draft_layout()
-                    .map(|d| d.rows * d.row_bytes)
-                    .unwrap_or(0),
-            );
-        let staging = DeviceBuffer::alloc(max_swap.max(16)).map_err(|e| e.to_string())?;
-        let mut cache = Self { lru, slots, staging, ssd: None, identity };
-        if let Some(cfg) = ssd.filter(|_| total > 0) {
-            cache.ssd = Some(SsdPrefixTier::open(cfg, cache.identity.fingerprint())?);
-        }
-        Ok(cache)
+        // Nothing is swapped without stored slots.
+        let largest = planes(engine).iter().map(Plane::bytes).max().unwrap_or(0);
+        let staging = if slots.is_empty() { 16 } else { largest.max(16) };
+        let staging = DeviceBuffer::alloc(staging).map_err(text)?;
+        let ssd = match ssd.filter(|_| total > 0) {
+            Some(cfg) => Some(SsdPrefixTier::open(cfg, identity.fingerprint())?),
+            None => None,
+        };
+        Ok(Self {
+            enabled: total > 0,
+            lru,
+            slots,
+            staging,
+            ssd,
+            identity,
+            rings: None,
+            guard: guard.clone(),
+        })
     }
 
     pub fn stored_slots(&self) -> usize {
@@ -397,7 +458,16 @@ impl MusePrefixCache {
         &self.identity
     }
 
+    /// Make the live state the longest usable prefix of `prompt`. At least one prompt token
+    /// always remains to run, which yields the logits for the first new token.
     pub fn prepare(&mut self, engine: &mut MuseGlimmerEngine, prompt: &[u32]) -> Result<PrefixPick, String> {
+        engine.flush_pending_settle()?;
+        if let Some(tier) = self.ssd.as_mut() {
+            tier.finish_spill()?;
+        }
+        if self.enabled {
+            self.rewind(engine, prompt)?;
+        }
         let mut store = MuseStore {
             engine,
             slots: &mut self.slots,
@@ -408,18 +478,85 @@ impl MusePrefixCache {
         self.lru.prepare(&mut store, prompt, false)
     }
 
+    /// Cut the live conversation back to where `prompt` leaves it, if that beats every
+    /// stored one.
+    fn rewind(&mut self, engine: &mut MuseGlimmerEngine, prompt: &[u32]) -> Result<(), String> {
+        let resident = engine.resident();
+        let same = resident.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let shared = same.min(prompt.len().saturating_sub(1));
+        if shared == 0 || shared == resident.len() {
+            return Ok(());
+        }
+        let saved = self.rings.as_ref().filter(|s| s.valid(engine));
+        let turn = saved.map_or(0, |s| s.tokens.len());
+        let (len, restore) = if shared >= engine.first_rewind(engine.pos()) {
+            (shared, false)
+        } else if saved.is_some() && shared >= engine.first_rewind(turn) {
+            (shared.min(turn), true)
+        } else {
+            return Ok(());
+        };
+        let disk = self.ssd.as_ref().map_or(0, |t| t.best_reuse(prompt, false));
+        let stored = self.slots.iter().map(|s| s.prefix_reuse_len(prompt)).max();
+        // A prompt that only shares an earlier prefix is another conversation: move the live
+        // one into a slot rather than cutting it short.
+        let other = !self.slots.is_empty() && len + REWIND_MARGIN < turn;
+        if other || len == 0 || len <= disk.max(stored.unwrap_or(0)) {
+            return Ok(());
+        }
+        if let (true, Some(saved)) = (restore, saved) {
+            saved.copy(engine, true)?;
+        }
+        engine.set_resident(prompt[..len].to_vec());
+        Ok(())
+    }
+
+    /// Remember the rings at the end of a prompt, before generation overwrites them.
+    pub fn checkpoint_prompt(&mut self, engine: &mut MuseGlimmerEngine) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        engine.flush_pending_settle()?;
+        if self.rings.is_none() {
+            let (arena, copies) = alloc_copies(engine, &self.guard, |p| !p.global)?;
+            self.rings = Some(RingCheckpoint { _arena: arena, copies, tokens: Vec::new() });
+        }
+        let Some(rings) = self.rings.as_mut() else { return Ok(()) };
+        rings.tokens = engine.resident().to_vec();
+        rings.copy(engine, false)
+    }
+
+    /// Store the finished turn on SSD. With `reasoning`, also store the state before the
+    /// reply: the next prompt need not repeat the reasoning.
+    pub fn finish_turn(&mut self, engine: &mut MuseGlimmerEngine, reasoning: bool) -> Result<bool, String> {
+        let Some(tier) = self.ssd.as_mut() else { return Ok(false) };
+        let mut src = MuseSsdSource::new(engine, self.identity.clone())?;
+        let mut stored = false;
+        if let Some(saved) = self.rings.as_ref().filter(|s| reasoning && s.valid(src.engine)) {
+            src.saved = Some(saved);
+            stored |= src.enqueue(tier)?;
+            src.saved = None;
+        }
+        stored |= src.enqueue(tier)?;
+        Ok(stored)
+    }
+
     pub fn spill_live(&mut self, engine: &mut MuseGlimmerEngine) -> Result<bool, String> {
         let Some(tier) = self.ssd.as_mut() else { return Ok(false) };
-        let src = MuseSsdSource { engine, identity: self.identity.clone() };
-        tier.spill(&src)
+        tier.finish_spill()?;
+        tier.spill(&MuseSsdSource::new(engine, self.identity.clone())?)
     }
 
     pub fn restore_ssd(&mut self, engine: &mut MuseGlimmerEngine, prompt: &[u32]) -> Result<usize, String> {
         let Some(tier) = self.ssd.as_mut() else { return Ok(0) };
-        let mut dst = MuseSsdSource { engine, identity: self.identity.clone() };
+        tier.finish_spill()?;
+        let mut dst = MuseSsdSource::new(engine, self.identity.clone())?;
         tier.restore(&mut dst, prompt, false)
     }
 }
+
+/// Tokens of the generation header that a client may render differently.
+const REWIND_MARGIN: usize = 8;
 
 /// Checkpoint helpers for serve/chat: prompt end, and the token before `to=self`.
 pub fn checkpoint_boundaries(ids: &[u32], decode: impl Fn(&[u32]) -> String) -> (Option<usize>, Option<usize>) {

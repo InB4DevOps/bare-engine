@@ -2,20 +2,24 @@ use super::*;
 use crate::engine::{argmax_f32, compute_prefix_reuse_len};
 use crate::lookup::SuffixLookup;
 use crate::qwen3_moe::{run_copy_tasks, upload_bytes, upload_f32, CopyTask};
-use crate::BareModelEngine;
+use crate::{BareModelEngine, ExecMode};
 use bare_cuda::muse_glimmer_kernels::{
-    Begin, GateUp, MuseGlimmerKernels, NormOut, Segments, Step, STEP_ROWS,
+    Begin, GateUp, KvFormat, MuseGlimmerKernels, NormOut, Ring, Segments, Step, STEP_ROWS,
 };
-use bare_cuda::{CudaContext, CudaError, CudaGraphExec, CudaStream};
+use bare_cuda::{CudaContext, CudaError, CudaGraphExec, CudaStream, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::mem_guard::MemoryGuard;
+use std::sync::Arc;
 
 mod draft;
+#[path = "prefill.rs"]
+mod prefill;
 use draft::{Draft, TAPS};
+use prefill::{PrefillOptions, RING_ROWS};
 
 const B: usize = STEP_ROWS; // Verification width. Only verification needs multiple logits.
-const PREFILL: usize = 32;
-const _: () = assert!(PREFILL >= B);
+const PREFILL: usize = prefill::TILE_ROWS;
+const _: () = assert!(RING_ROWS >= B);
 const SCRATCH: [usize; 12] = [
     PREFILL * H,
     PREFILL * H,
@@ -39,15 +43,15 @@ fn matrix_bytes(n: usize, k: usize) -> usize {
     aligned(n * k / 2) + aligned(n * k / 16) + aligned(4)
 }
 
-// All rows of a tile are written before attention. Leave enough space for the
-// last row not to evict a key the first row still needs, and for a full
-// verification tile at the last position.
+// Wide tiles write and attend to RING_ROWS rows at a time. Leave enough space
+// for the last of them not to evict a key the first one still needs, and for a
+// full verification tile at the last position.
 fn capacity(max_seq_len: usize, theta: f32) -> usize {
     let len = max_seq_len + B - 1;
     if theta == 0. {
         len
     } else {
-        len.min(WINDOW + PREFILL - 1)
+        len.min(WINDOW + RING_ROWS - 1)
     }
 }
 
@@ -64,7 +68,7 @@ impl MuseGlimmerConfig {
         let scratch = SCRATCH.iter().map(|n| aligned(2 * n)).sum::<usize>()
             + aligned(4 * B * V)
             + aligned(std::mem::size_of::<Step>())
-            + aligned(24 * L);
+            + aligned(std::mem::size_of::<Ring>() * L);
         self.theta
             .iter()
             .try_fold(weights + scratch, |total, &theta| {
@@ -112,6 +116,23 @@ struct Layer {
     values: u64,
     capacity: u32,
     theta: f32,
+}
+/// The ring table read by `commit`.
+fn ring_table(layers: &[Layer], global: KvFormat) -> Vec<u8> {
+    layers
+        .iter()
+        .flat_map(|l| {
+            let format = if l.theta == 0. {
+                global
+            } else {
+                KvFormat::Bf16
+            };
+            let sizes = [l.capacity as i32, format as i32].map(i32::to_le_bytes);
+            let mut ring = [l.keys, l.values].map(u64::to_le_bytes).concat();
+            ring.extend(sizes.concat());
+            ring
+        })
+        .collect()
 }
 struct Upload<'a> {
     st: &'a ShardedSafetensors,
@@ -221,6 +242,8 @@ pub struct MuseGlimmerEngine {
     logits: Vec<f32>,
     resident: Vec<u32>,
     max_seq_len: usize,
+    prefill: PrefillOptions,
+    visual: Vec<VisualRows>,
     _arena: UnifiedArena,
     ctx: CudaContext,
 }
@@ -279,6 +302,8 @@ impl MuseGlimmerEngine {
         let binding = MuseGlimmerBinding::bind(&cfg, &st)?;
         let stream = CudaStream::new().map_err(|e| e.to_string())?;
         let mg = MuseGlimmerKernels::load().map_err(|e| e.to_string())?;
+        let mut prefill = PrefillOptions::allocate(guard, capacity(max_seq_len, 0.))?;
+        let bytes = bytes - prefill.global_kv_bytes();
         let mut upload = Upload {
             st: &st,
             arena: UnifiedArena::allocate_device(bytes, guard).map_err(|e| e.to_string())?,
@@ -299,12 +324,23 @@ impl MuseGlimmerEngine {
                 proj.push(upload.matrix(p, input)?);
             }
             let cap = capacity(max_seq_len, theta);
+            let kv_arena = if theta == 0. {
+                &mut prefill.global_kv
+            } else {
+                &mut upload.arena
+            };
+            let mut plane = || {
+                kv_arena
+                    .alloc_aligned(cap * KV * 2, DEFAULT_ARENA_ALIGN)
+                    .map(|s| s.device_ptr)
+                    .map_err(|e| e.to_string())
+            };
             layers.push(Layer {
                 norms,
                 proj,
                 inputs: names.inputs,
-                keys: upload.alloc(cap * KV * 2)?,
-                values: upload.alloc(cap * KV * 2)?,
+                keys: plane()?,
+                values: plane()?,
                 capacity: cap as u32,
                 theta,
             });
@@ -315,12 +351,7 @@ impl MuseGlimmerEngine {
         }
         let device_logits = upload.alloc(4 * B * V)?;
         let step = upload.alloc(std::mem::size_of::<Step>())?;
-        let rings: Vec<u8> = layers
-            .iter()
-            .flat_map(|l| [l.keys, l.values, u64::from(l.capacity)])
-            .flat_map(u64::to_le_bytes)
-            .collect();
-        let rings = upload_bytes(&mut upload.arena, &rings)?;
+        let rings = upload_bytes(&mut upload.arena, &ring_table(&layers, KvFormat::Bf16))?;
         run_copy_tasks(&st, &upload.tasks)?;
         let draft = assistant
             .map(|(path, steps)| {
@@ -350,6 +381,8 @@ impl MuseGlimmerEngine {
             logits: vec![0.; V],
             resident: Vec::new(),
             max_seq_len,
+            prefill,
+            visual: Vec::new(),
             _arena: upload.arena,
             ctx,
         };
@@ -391,13 +424,11 @@ impl MuseGlimmerEngine {
         let mut first = 0;
         while first < rows {
             let count = (rows - first).min(B as u32);
-            self.mg.fused(
-                &self.stream,
-                x + u64::from(first) * k as u64 * 2,
-                m,
-                k,
-                count,
-            )?;
+            let x = x + u64::from(first) * k as u64 * 2;
+            match self.prefill.mode {
+                ExecMode::Exact => self.mg.fused(&self.stream, x, m, k, count)?,
+                ExecMode::Fast => self.mg.step_fused(&self.stream, x, m, k, count)?,
+            }
             let mut start = 0;
             for (out, end) in m.out.iter_mut().zip(m.end) {
                 *out += u64::from(count) * (end - start).max(0) as u64 * 2;
@@ -409,6 +440,9 @@ impl MuseGlimmerEngine {
     }
 
     fn linear(&self, m: &Matrix, x: u64, y: u64, rows: u32) -> Result<(), CudaError> {
+        if prefill::is_wide(rows) {
+            return self.wide_linear(m, x, y, rows);
+        }
         self.fuse(segments(std::slice::from_ref(m), &[y]), m.k, x, rows)
     }
 
@@ -427,52 +461,58 @@ impl MuseGlimmerEngine {
         )
     }
 
-    /// MLP of `norm` (32 rows) or of the activations packed by `residual_norm`.
+    /// The pre-MLP norm of up to 16 rows: BF16 in FAST mode, else already packed.
+    fn mlp_input(&self, l: &Layer) -> NormOut {
+        let [_, norm, .., up, quant, _] = self.scratch;
+        let mut out = NormOut {
+            w: l.norms[2],
+            centered: 1.,
+            ..Default::default()
+        };
+        if self.prefill.mode == ExecMode::Fast {
+            out.out = norm;
+        } else {
+            let [a, b] = packed_inputs(l, quant, up);
+            out.packed = [a.0, if b.0 == a.0 { 0 } else { b.0 }];
+            out.global = [a.1, b.1];
+        }
+        out
+    }
+
+    /// MLP of up to 16 rows of `mlp_input` into `scratch[2]`.
     fn mlp(&self, l: &Layer, rows: u32) -> Result<(), CudaError> {
-        let s = &self.stream;
-        let mg = &self.mg;
+        let (s, mg) = (&self.stream, &self.mg);
         let [_, norm, tmp, .., ff, up, quant, _] = self.scratch;
+        if self.prefill.mode == ExecMode::Fast {
+            return self.fast_mlp(l, [norm, quant, ff, up, tmp], rows);
+        }
         let [gate, up_proj, down] = &l.proj[5..] else {
             unreachable!()
         };
-        if rows as usize <= B {
-            mg.gate_up(
-                s,
-                GateUp {
-                    x: packed_inputs(l, quant, up).map(|(x, _)| x),
-                    w: [gate.w, up_proj.w],
-                    sc: [gate.sc, up_proj.sc],
-                    g: [gate.g, up_proj.g],
-                    k: H as i32,
-                    n: I as i32,
-                    out: ff,
-                },
-                rows,
-            )?;
-            mg.pack_int(s, ff, quant, I as u32, rows, l.inputs[2])?;
-            return self.packed_linear(down, quant, tmp, rows);
-        }
-        mg.pack_int(s, norm, quant, H as u32, rows, l.inputs[0])?;
-        self.packed_linear(gate, quant, ff, rows)?;
-        if l.inputs[1] != l.inputs[0] {
-            mg.pack_int(s, norm, quant, H as u32, rows, l.inputs[1])?;
-        }
-        self.packed_linear(up_proj, quant, up, rows)?;
-        mg.swiglu(s, ff, up, rows)?;
+        mg.gate_up(
+            s,
+            GateUp {
+                x: packed_inputs(l, quant, up).map(|(x, _)| x),
+                w: [gate.w, up_proj.w],
+                sc: [gate.sc, up_proj.sc],
+                g: [gate.g, up_proj.g],
+                k: H as i32,
+                n: I as i32,
+                out: ff,
+            },
+            rows,
+        )?;
         mg.pack_int(s, ff, quant, I as u32, rows, l.inputs[2])?;
         self.packed_linear(down, quant, tmp, rows)
     }
 
-    /// Run `rows` tokens of the device tile, or a prefill slice at `pos`, leaving the final
-    /// norm of every row in `scratch[1]`.
-    fn forward(&self, prefill: Option<(&[u32], u32)>, rows: u32) -> Result<(), CudaError> {
+    /// Run `rows` tokens of the device tile, leaving the final norm of every row in
+    /// `scratch[1]`. `pos` is only known, and only needed, when image rows replace some
+    /// embeddings.
+    fn forward(&self, pos: Option<usize>, rows: u32) -> Result<(), CudaError> {
         let s = &self.stream;
         let mg = &self.mg;
-        let [x, norm, tmp, q, k, v, gate, attn, _, up, quant, _] = self.scratch;
-        let mut ids = [0; PREFILL];
-        for (dst, &id) in ids.iter_mut().zip(prefill.map_or(&[][..], |p| p.0)) {
-            *dst = id as i32;
-        }
+        let [x, norm, tmp, q, k, v, gate, attn, ..] = self.scratch;
         let pre = |w: u64, centered: f32, tap: u64| NormOut {
             w,
             out: norm,
@@ -480,50 +520,34 @@ impl MuseGlimmerEngine {
             centered,
             ..Default::default()
         };
+        let first = self.layers[0].norms[0];
         mg.embed_norm(
             s,
-            if prefill.is_some() {
-                0
-            } else {
-                self.step + Step::IDS
-            },
-            ids,
+            self.step + Step::IDS,
+            [0; 32],
             self.embed.w,
             self.embed.sc,
             self.embed.g,
             x,
-            pre(self.layers[0].norms[0], 1., 0),
+            pre(first, 1., 0),
             rows,
         )?;
+        if let Some(pos) = pos {
+            if self.splice(pos, rows as usize)? {
+                mg.norm(s, x, first, norm, H as u32, rows, 1e-5, true, false)?;
+            }
+        }
         for (index, l) in self.layers.iter().enumerate() {
-            let [_, post, ff_pre, ff_post] = l.norms;
+            let [_, post, _, ff_post] = l.norms;
             self.fuse(
                 segments(&l.proj[..4], &[q, k, v, gate]),
                 H as i32,
                 norm,
                 rows,
             )?;
-            let window = if l.theta == 0. { 0 } else { WINDOW as u32 };
-            if let Some((_, pos)) = prefill {
-                mg.qkv(s, q, k, v, l.keys, l.values, pos, l.capacity, l.theta, rows)?;
-                mg.attention(
-                    s, q, l.keys, l.values, gate, attn, pos, l.capacity, window, rows,
-                )?;
-            } else {
-                mg.step_attention(
-                    s, q, k, v, l.keys, l.values, gate, attn, self.step, l.capacity, l.theta,
-                    window, rows,
-                )?;
-            }
+            self.attend(l, [q, k, v, gate, attn], None, rows)?;
             self.linear(&l.proj[4], attn, tmp, rows)?;
-            let mut out = pre(ff_pre, 1., 0);
-            if rows as usize <= B {
-                let [a, b] = packed_inputs(l, quant, up);
-                out.out = 0;
-                out.packed = [a.0, if b.0 == a.0 { 0 } else { b.0 }];
-                out.global = [a.1, b.1];
-            }
-            mg.residual_norm(s, tmp, post, x, out, rows)?;
+            mg.residual_norm(s, tmp, post, x, self.mlp_input(l), rows)?;
             self.mlp(l, rows)?;
             let tap = self.draft.as_ref().and_then(|d| {
                 let tap = TAPS.iter().position(|&i| i == index)?;
@@ -583,7 +607,7 @@ impl MuseGlimmerEngine {
             ..Default::default()
         };
         for (dst, &id) in begin.ids.iter_mut().zip(ids) {
-            *dst = id as i32;
+            *dst = text_id(id);
         }
         let tile = self.tile.take();
         if let Some(tile) = &tile {
@@ -600,31 +624,75 @@ impl MuseGlimmerEngine {
         Ok(tile.is_some())
     }
 
-    fn run(&mut self, tokens: &[u32]) -> Result<(), CudaError> {
+    fn run(&mut self, tokens: &[u32], logits: bool) -> Result<(), CudaError> {
         self.ctx.set_current()?;
         let mut offset = 0;
         while offset < tokens.len() {
             let pos = self.pos() + offset;
-            // Use exact widths: padding would commit extra target and assistant KV.
-            let width = match tokens.len() - offset {
-                PREFILL.. => PREFILL,
-                tail => tail.min(B),
-            };
+            let width = prefill::tile_rows(self.prefill.mode, tokens.len() - offset);
             let ids = &tokens[offset..offset + width];
-            let settle = self.begin(pos, if width > B { &[] } else { ids })?;
-            if settle {
+            let wide = prefill::is_wide(width as u32);
+            if self.begin(pos, if wide { &[] } else { ids })? {
                 self.settle()?;
             }
-            self.forward((width > B).then_some((ids, pos as u32)), width as u32)?;
+            let last = logits && offset + width == tokens.len();
+            if wide {
+                self.forward_wide(ids, pos as u32, last)?;
+            } else {
+                self.forward(Some(pos), width as u32)?;
+            }
             if let Some(d) = &self.draft {
                 d.context(self, Some(pos), width)?;
             }
             offset += width;
-            if offset == tokens.len() {
+            if last {
                 self.output(width - 1, 1)?;
             }
         }
-        self.read_logits(0)
+        if logits {
+            self.read_logits(0)?;
+        }
+        Ok(())
+    }
+
+    /// Settle the last verified tile now rather than in the next forward pass, so that the
+    /// KV planes hold exactly `resident()`.
+    pub fn flush_pending_settle(&mut self) -> Result<(), String> {
+        if self.tile.is_none() {
+            return Ok(());
+        }
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        let pos = self.pos();
+        let result = self.begin(pos, &[]).and_then(|_| self.settle());
+        if let Err(e) = result {
+            self.reset_caches()?;
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, tokens: &[u32], logits: bool) -> Result<(), String> {
+        let start = self.pos();
+        if tokens.is_empty() || tokens.len() > self.max_seq_len - start {
+            return Err(format!(
+                "expected 1..={} Muse Glimmer input tokens",
+                self.max_seq_len - start
+            ));
+        }
+        let invalid = |&(i, &id): &(usize, &u32)| id as usize >= V && !self.is_visual(start + i);
+        if let Some((_, id)) = tokens.iter().enumerate().find(invalid) {
+            return Err(format!("invalid Muse Glimmer token {id}"));
+        }
+        if let Err(e) = self.run(tokens, logits) {
+            // A failed launch may have overwritten local ring entries.
+            self.reset_caches()?;
+            return Err(e.to_string());
+        }
+        self.resident.extend_from_slice(tokens);
+        if let Some(lookup) = &mut self.lookup {
+            lookup.push_tokens(tokens);
+        }
+        Ok(())
     }
 
     /// Consume `token` and return the target's next token. `cap` bounds useful proposals.
@@ -647,7 +715,10 @@ impl MuseGlimmerEngine {
         self.ctx.set_current()?;
         let copy = self.lookup.as_ref().and_then(|l| {
             let limit = (B - 1).min(cap - 1);
-            l.propose_skip_drafter(limit).map(<[u32]>::to_vec)
+            let copy = l.propose_skip_drafter(limit)?;
+            // Image rows have no token to propose.
+            let text = copy.iter().take_while(|&&id| (id as usize) < V);
+            Some(text.copied().collect::<Vec<_>>()).filter(|ids| !ids.is_empty())
         });
         let lookup = copy.is_some();
         let mut ids = vec![token];
@@ -725,7 +796,63 @@ fn packed_inputs(l: &Layer, quant: u64, up: u64) -> [(u64, f32); 2] {
     [(quant, gate), (second, up_scale)]
 }
 
-const DEFAULT_SHORTLIST: usize = 131_072;
+/// The embedded token: image rows embed token zero before their features replace it.
+fn text_id(id: u32) -> i32 {
+    if id as usize >= V || id == vision::IMAGE_TOKEN_ID {
+        0
+    } else {
+        id as i32
+    }
+}
+
+/// Projected image features, `[rows, 6656]` BF16, for the prompt rows from `pos`.
+pub struct VisualRows {
+    pub pos: usize,
+    pub rows: usize,
+    pub features: Arc<DeviceBuffer>,
+}
+
+impl MuseGlimmerEngine {
+    /// Image features for prompt rows that have yet to run. Their IDs may be any value, so a
+    /// caller can make them identify the image to prefix caches. Replaces earlier rows.
+    pub fn set_visual_rows(&mut self, rows: Vec<VisualRows>) -> Result<(), String> {
+        for r in &rows {
+            if r.features.len_bytes() < r.rows * H * 2 {
+                return Err("Muse Glimmer image features are too short".into());
+            }
+        }
+        // Queued prefill work may still read the old features.
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        self.visual = rows;
+        Ok(())
+    }
+
+    fn is_visual(&self, pos: usize) -> bool {
+        let covers = |r: &VisualRows| (r.pos..r.pos + r.rows).contains(&pos);
+        self.visual.iter().any(covers)
+    }
+
+    /// Overwrite the hidden states of image rows among `rows` from `pos`.
+    fn splice(&self, pos: usize, rows: usize) -> Result<bool, CudaError> {
+        let mut any = false;
+        for r in &self.visual {
+            let (first, end) = (pos.max(r.pos), (pos + rows).min(r.pos + r.rows));
+            if first >= end {
+                continue;
+            }
+            any = true;
+            bare_cuda::copy_device_async(
+                self.scratch[0] + ((first - pos) * H * 2) as u64,
+                r.features.as_device_ptr() + ((first - r.pos) * H * 2) as u64,
+                (end - first) * H * 2,
+                &self.stream,
+            )?;
+        }
+        Ok(any)
+    }
+}
+
+pub const DEFAULT_SHORTLIST: usize = 131_072;
 const CONTROL: usize = 200_000;
 
 /// Validate that token IDs follow merge order, as `rows` keeps a prefix of them, and return
@@ -800,24 +927,7 @@ impl BareModelEngine for MuseGlimmerEngine {
         compute_prefix_reuse_len(&self.resident, false, self.pos(), prompt, false)
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
-        if tokens.is_empty() || tokens.len() > self.max_seq_len - self.pos() {
-            return Err(format!(
-                "expected 1..={} Muse Glimmer input tokens",
-                self.max_seq_len - self.pos()
-            ));
-        }
-        if let Some(id) = tokens.iter().find(|&&id| id as usize >= V) {
-            return Err(format!("invalid Muse Glimmer token {id}"));
-        }
-        if let Err(e) = self.run(tokens) {
-            // A failed launch may have overwritten local ring entries.
-            self.reset_caches()?;
-            return Err(e.to_string());
-        }
-        self.resident.extend_from_slice(tokens);
-        if let Some(lookup) = &mut self.lookup {
-            lookup.push_tokens(tokens);
-        }
+        self.append(tokens, true)?;
         Ok(argmax_f32(&self.logits) as u32)
     }
     /// Speculative with an assistant. Whatever the caller picks from `logits`, the next call
@@ -854,38 +964,99 @@ impl BareModelEngine for MuseGlimmerEngine {
     }
 }
 
-/// DFlash-2 KV rings, tap buffer, and ring geometry for prefix snapshots.
+/// DFlash-2 KV rings and their geometry for prefix snapshots.
 pub struct DraftLayout {
     pub rings: Vec<(u64, u64)>,
     pub rows: usize,
     pub row_bytes: usize,
-    pub taps: u64,
+}
+
+/// One target layer's KV planes for prefix snapshots.
+#[derive(Clone, Copy, Debug)]
+pub struct KvLayout {
+    pub keys: u64,
+    pub values: u64,
+    /// Ring capacity in tokens.
+    pub rows: usize,
+    /// Append-only, so a row stays valid when later rows are dropped.
+    pub global: bool,
+    format: KvFormat,
+}
+impl KvLayout {
+    /// Bytes per token of one plane.
+    pub fn row_bytes(&self) -> usize {
+        self.format.plane_bytes(1)
+    }
+    pub fn plane_bytes(&self) -> usize {
+        self.format.plane_bytes(self.rows)
+    }
+    /// `(offset, bytes)` pieces of a plane that hold slots `0..rows`.
+    pub fn parts(&self, rows: usize) -> Vec<(usize, usize)> {
+        let pieces = self.format.slot_parts(0, self.rows).into_iter();
+        pieces
+            .map(|(offset, n)| (offset, n * rows.min(self.rows)))
+            .filter(|&(_, n)| n > 0)
+            .collect()
+    }
 }
 
 impl MuseGlimmerEngine {
-    pub fn ctx(&self) -> &CudaContext { &self.ctx }
-    pub fn stream(&self) -> &CudaStream { &self.stream }
-    pub fn resident(&self) -> &[u32] { &self.resident }
-    pub fn set_resident(&mut self, tokens: Vec<u32>) { self.pending.clear(); self.resident = tokens; }
-    pub fn logits_mut(&mut self) -> &mut [f32] { &mut self.logits }
-    pub fn device_logits_ptr(&self) -> u64 { self.device_logits }
-    pub fn kv_layout(&self) -> Vec<(u64, u64, usize, bool)> {
-        self.layers.iter().map(|l| (l.keys, l.values, l.capacity as usize, l.theta == 0.)).collect()
+    pub fn ctx(&self) -> &CudaContext {
+        &self.ctx
+    }
+    pub fn stream(&self) -> &CudaStream {
+        &self.stream
+    }
+    pub fn resident(&self) -> &[u32] {
+        &self.resident
+    }
+    /// Declare that the KV planes now hold `tokens`. Call `flush_pending_settle` before
+    /// replacing or shortening them.
+    pub fn set_resident(&mut self, tokens: Vec<u32>) {
+        self.tile = None;
+        self.resident = tokens;
+        if self.lookup.is_some() {
+            self.configure_lookup(true);
+        }
+    }
+    pub fn device_logits_ptr(&self) -> u64 {
+        self.device_logits
+    }
+    pub fn kv_layout(&self) -> Vec<KvLayout> {
+        self.layers
+            .iter()
+            .map(|l| KvLayout {
+                keys: l.keys,
+                values: l.values,
+                rows: l.capacity as usize,
+                global: l.theta == 0.,
+                format: self.kv_format(l),
+            })
+            .collect()
     }
     pub fn draft_layout(&self) -> Option<DraftLayout> {
         self.draft.as_ref().map(|d| DraftLayout {
             rings: d.kv_rings().collect(),
             rows: Draft::ring_rows(),
             row_bytes: Draft::row_bytes(),
-            taps: d.taps,
         })
     }
+    /// First position that local rings written up to `pos` can be cut back to: later tokens
+    /// have overwritten part of the window of earlier ones. The last tile may have written
+    /// `B` rows from its start.
+    pub fn first_rewind(&self, pos: usize) -> usize {
+        let local = capacity(self.max_seq_len, 1.);
+        match (pos + B).saturating_sub(local) {
+            0 => 0,
+            lost => lost + WINDOW,
+        }
+    }
     pub fn restore_host_logits(&mut self, logits: &[f32]) -> Result<(), String> {
-        if logits.len() != V { return Err("Muse Glimmer logits length mismatch".into()); }
+        if logits.len() != V {
+            return Err("Muse Glimmer logits length mismatch".into());
+        }
         self.logits.copy_from_slice(logits);
-        self.ctx.set_current().map_err(|e| e.to_string())?;
-        let bytes = unsafe { std::slice::from_raw_parts(logits.as_ptr().cast(), V * 4) };
-        bare_cuda::copy_to_device_sync(self.device_logits, bytes).map_err(|e| e.to_string())
+        Ok(())
     }
 }
 
