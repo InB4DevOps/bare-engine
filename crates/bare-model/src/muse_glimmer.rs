@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::path::Path;
 
 mod engine;
+pub mod vision;
 pub use engine::MuseGlimmerEngine;
 
 const H: usize = 6656;
