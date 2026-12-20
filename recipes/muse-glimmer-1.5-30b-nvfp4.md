@@ -260,7 +260,7 @@ Serving test used `bare serve --drafter dflash2 --prefix-slots 4 --ssd-cache-dir
 | Turn 1 cold uncached TTFT | 4,410.0 ms | 980.2 ms |
 | Turn 2 multi-turn L1 hit TTFT | 203.8 ms | 143.3 ms |
 | Turn 2 cached / prompt tokens | 2,251 / 2,271 | 2,256 / 2,276 |
-| First fresh-process `.bssd` restore attempt | HTTP 500 (see note) | HTTP 500 (see note) |
+| First fresh-process `.bssd` restore (fixed, no warm-up) | HTTP 200, 197.5 ms TTFT | HTTP 200, 174.3 ms TTFT |
 | `.bssd` restore TTFT (cold process, after lane warm-up) | 193.7 ms | 168.7 ms |
 | Restore cached / prompt tokens (ssd_restores += 1) | 2,293 / 2,307 | 2,302 / 2,316 |
 | Repeat fresh-process `.bssd` restore TTFT | 196.3 ms | 167.8 ms |
@@ -272,15 +272,18 @@ Serving test used `bare serve --drafter dflash2 --prefix-slots 4 --ssd-cache-dir
 | `json_schema` decode tok/s (tokens) | 52.37 (113) | 69.69 (149) |
 | `json_schema` output | valid JSON `{"capital":"Paris","millions":68.4}` | valid JSON `{"capital":"Paris","millions":68.4}` |
 
-**Honest serving gap found:** the first request on a fresh `bare serve` process that
-needs to restore `.bssd` fails with HTTP 500
-`CUDA error during cuMemHostRegister_v2 (201): CUDA_ERROR_INVALID_CONTEXT` in both
-modes (`tier.restore` allocates its registered staging buffer before the worker thread
-has a current CUDA context). After one tiny warm-up request on the same lane, the same
-restore succeeds (`cached_tokens` above, `/metrics` `bare_ssd_restores_total` increment,
-and `.bssd` files were produced by the previous process: four snapshots of
-162.5-165.2 MiB each after turn 2). This is a real engine/cache threading issue outside
-this benchmark-only task; the numbers above are reported without hiding the failure.
+**Fresh-process `.bssd` restore fix:** Wave 2C originally caught an HTTP 500
+(`CUDA error during cuMemHostRegister_v2 (201): CUDA_ERROR_INVALID_CONTEXT`) on the
+very first request of a fresh `bare serve` process because `MusePrefixCache::prepare`
+did not bind the retained primary CUDA context on the worker thread before
+`tier.restore` allocated registered staging. Fixed by calling
+`engine.ctx().set_current()` at the entry of `MusePrefixCache` methods and
+`MuseSsdSource::new`, covered by
+`muse_bssd_restore_succeeds_on_fresh_worker_thread_without_warmup` (0 differing logit
+bytes) and verified live over HTTP on a cold fresh `bare serve` process with zero
+warm-up requests: HTTP 200, `2,239/2,253` cached tokens, `bare_ssd_restores_total = 1`,
+`197.5 ms` TTFT (`EXACT`, cold `4,423.0 ms`) and `174.3 ms` TTFT (`FAST`, cold
+`962.6 ms`).
 
 ### 448x448 `--image` multimodal TTFT and decode
 

@@ -209,6 +209,7 @@ pub struct MuseSsdSource<'a> {
 impl<'a> MuseSsdSource<'a> {
     /// Settles a speculative tile that is still pending.
     pub fn new(engine: &'a mut MuseGlimmerEngine, identity: MuseCacheIdentity) -> Result<Self, String> {
+        engine.ctx().set_current().map_err(text)?;
         engine.flush_pending_settle()?;
         Ok(Self { engine, identity, saved: None })
     }
@@ -461,6 +462,7 @@ impl MusePrefixCache {
     /// Make the live state the longest usable prefix of `prompt`. At least one prompt token
     /// always remains to run, which yields the logits for the first new token.
     pub fn prepare(&mut self, engine: &mut MuseGlimmerEngine, prompt: &[u32]) -> Result<PrefixPick, String> {
+        engine.ctx().set_current().map_err(text)?;
         engine.flush_pending_settle()?;
         if let Some(tier) = self.ssd.as_mut() {
             tier.finish_spill()?;
@@ -516,6 +518,7 @@ impl MusePrefixCache {
         if !self.enabled {
             return Ok(());
         }
+        engine.ctx().set_current().map_err(text)?;
         engine.flush_pending_settle()?;
         if self.rings.is_none() {
             let (arena, copies) = alloc_copies(engine, &self.guard, |p| !p.global)?;
@@ -530,6 +533,7 @@ impl MusePrefixCache {
     /// reply: the next prompt need not repeat the reasoning.
     pub fn finish_turn(&mut self, engine: &mut MuseGlimmerEngine, reasoning: bool) -> Result<bool, String> {
         let Some(tier) = self.ssd.as_mut() else { return Ok(false) };
+        engine.ctx().set_current().map_err(text)?;
         let mut src = MuseSsdSource::new(engine, self.identity.clone())?;
         let mut stored = false;
         if let Some(saved) = self.rings.as_ref().filter(|s| reasoning && s.valid(src.engine)) {
@@ -543,12 +547,14 @@ impl MusePrefixCache {
 
     pub fn spill_live(&mut self, engine: &mut MuseGlimmerEngine) -> Result<bool, String> {
         let Some(tier) = self.ssd.as_mut() else { return Ok(false) };
+        engine.ctx().set_current().map_err(text)?;
         tier.finish_spill()?;
         tier.spill(&MuseSsdSource::new(engine, self.identity.clone())?)
     }
 
     pub fn restore_ssd(&mut self, engine: &mut MuseGlimmerEngine, prompt: &[u32]) -> Result<usize, String> {
         let Some(tier) = self.ssd.as_mut() else { return Ok(0) };
+        engine.ctx().set_current().map_err(text)?;
         tier.finish_spill()?;
         let mut dst = MuseSsdSource::new(engine, self.identity.clone())?;
         tier.restore(&mut dst, prompt, false)

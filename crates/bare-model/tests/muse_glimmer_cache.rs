@@ -270,3 +270,74 @@ fn muse_l1_pointer_preserving_swap_round_trip() {
     let after: Vec<u64> = engine.kv_layout().iter().flat_map(|l| [l.keys, l.values]).collect();
     assert_eq!(live_ptrs, after, "L1 swap moved live KV base pointers");
 }
+
+#[test]
+#[ignore = "requires GB10 and MUSE_GLIMMER_DIR"]
+fn muse_bssd_restore_succeeds_on_fresh_worker_thread_without_warmup() {
+    let dir = std::env::var("MUSE_GLIMMER_DIR").expect("MUSE_GLIMMER_DIR");
+    let ssd_dir = std::env::temp_dir().join(format!("muse-bssd-fresh-thread-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ssd_dir);
+    let prompt: Vec<u32> = (0..128).map(|i| 100 + i).collect();
+    let mut query = prompt.clone();
+    query.push(7);
+
+    let cold = {
+        let mut engine = load_engine(256, false).expect("load engine for spill");
+        let guard = MemoryGuard::new(Default::default());
+        let identity = MuseCacheIdentity::from_engine(
+            Path::new(&dir),
+            &engine,
+            bare_model::ExecMode::Exact,
+            false,
+            None,
+        )
+        .unwrap();
+        let mut cache = MusePrefixCache::new(
+            1,
+            &engine,
+            &guard,
+            identity,
+            Some(SsdCacheConfig::new(&ssd_dir, 1 << 30)),
+        )
+        .unwrap();
+        engine.prefill(&prompt).unwrap();
+        let cold = logits_bytes(&engine);
+        assert!(cache.spill_live(&mut engine).unwrap());
+        cold
+    };
+
+    let mut engine = load_engine(256, false).expect("load fresh engine");
+    let guard = MemoryGuard::new(Default::default());
+    let identity = MuseCacheIdentity::from_engine(
+        Path::new(&dir),
+        &engine,
+        bare_model::ExecMode::Exact,
+        false,
+        None,
+    )
+    .unwrap();
+    let mut cache = MusePrefixCache::new(
+        1,
+        &engine,
+        &guard,
+        identity,
+        Some(SsdCacheConfig::new(&ssd_dir, 1 << 30)),
+    )
+    .unwrap();
+
+    // Simulate `bare serve` moving the backend to a worker thread whose CUDA context starts NULL.
+    let (reuse, ssd_restored, restored_logits) = std::thread::spawn(move || {
+        let pick = cache.prepare(&mut engine, &query).unwrap();
+        let logits = logits_bytes(&engine);
+        drop(cache);
+        drop(engine);
+        (pick.reuse, pick.ssd_restored, logits)
+    })
+    .join()
+    .expect("worker thread panicked");
+
+    let _ = std::fs::remove_dir_all(&ssd_dir);
+    assert!(ssd_restored, "expected .bssd restore on fresh worker thread");
+    assert_eq!(reuse, prompt.len());
+    assert_eq!(differing_bytes(&cold, &restored_logits), 0);
+}
