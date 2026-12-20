@@ -970,3 +970,80 @@ fn muse_glimmer_commit_moves_nvfp4_rows() {
         }
     }
 }
+
+#[test]
+fn muse_glimmer_fast_rows_match_at_every_width() {
+    use bare_cuda::muse_glimmer_kernels::FastProjection;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let m = MuseGlimmerKernels::load().unwrap();
+    const N: usize = 128;
+    for k in [256usize, 6656] {
+        let x = buffer(&noise(16 * k, 1));
+        let w = upload(
+            &(0..k * N)
+                .map(|i| (i * 137 + i / 31) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let sc = upload(
+            &(0..k * N / 8)
+                .map(|i| (1 + i * 29 % 126) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let g = upload(&0.125f32.to_le_bytes());
+        let packed = DeviceBuffer::alloc(16 * k).unwrap();
+        let out = DeviceBuffer::alloc(16 * N * 2).unwrap();
+        let matrix = |i: u64| FastProjection {
+            weights: w.as_device_ptr() + i * (k * N / 2) as u64,
+            scales: sc.as_device_ptr() + i * (k * N / 16) as u64,
+            global: g.as_device_ptr(),
+            out: out.as_device_ptr(),
+        };
+        let seg = Segments {
+            w: matrix(0).weights,
+            sc: matrix(0).scales,
+            out: [out.as_device_ptr(), 0, 0, 0],
+            g: [0.125, 0., 0., 0.],
+            end: [N as i32, 0, 0, 0],
+            split: N as i32,
+            gap: 0,
+        };
+        for op in 0..3 {
+            let mut reference = Vec::new();
+            for rows in (1..=16).rev() {
+                if op == 0 {
+                    m.step_fused(&s, x.as_device_ptr(), seg, k as i32, rows)
+                        .unwrap();
+                } else {
+                    m.pack_nvfp4(
+                        &s,
+                        x.as_device_ptr(),
+                        packed.as_device_ptr(),
+                        k as u32,
+                        rows,
+                        0.125,
+                    )
+                    .unwrap();
+                    m.fast_mlp(
+                        &s,
+                        packed.as_device_ptr(),
+                        matrix(0),
+                        (op == 1).then(|| matrix(1)),
+                        k as u32,
+                        N as u32,
+                        rows,
+                    )
+                    .unwrap();
+                }
+                s.synchronize().unwrap();
+                let got = bytes(&out, rows as usize * N * 2);
+                if rows == 16 {
+                    reference = got;
+                } else {
+                    assert!(got == reference[..got.len()], "op={op} k={k} rows={rows}");
+                }
+                copy_to_device_sync(out.as_device_ptr(), &vec![0; 16 * N * 2]).unwrap();
+            }
+        }
+    }
+}

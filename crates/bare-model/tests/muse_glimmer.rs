@@ -406,3 +406,125 @@ fn muse_glimmer_proposers_never_change_greedy_or_sampled_tokens() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires GB10 and MUSE_GLIMMER_DIR"]
+fn muse_glimmer_fast_quality() {
+    use bare_model::{BareTokenizer, ExecMode};
+    use sha2::{Digest, Sha256};
+    let dir = std::path::PathBuf::from(std::env::var_os("MUSE_GLIMMER_DIR").unwrap());
+    let tokenizer = BareTokenizer::from_dir(&dir).unwrap();
+    let guard = bare_runtime::mem_guard::MemoryGuard::new(Default::default());
+    let ctx = bare_cuda::CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
+    let mut engine = MuseGlimmerEngine::load(&dir, ctx, &guard, 4352).unwrap();
+    for (name, text) in [
+        ("prose", include_str!("../../../README.md")),
+        ("rust", include_str!("../src/muse_glimmer/protocol.rs")),
+    ] {
+        let ids = tokenizer.encode(text, false).unwrap();
+        for n in [300, 2048, 4096] {
+            let mut collect = |mode| {
+                engine.reset_caches().unwrap();
+                engine.set_exec_mode(mode).unwrap();
+                engine.prefill(&ids[..n]).unwrap();
+                let mut digest = Sha256::new();
+                let mut result = Vec::new();
+                for i in 0..128 {
+                    if i > 0 {
+                        engine.decode_step(ids[n + i - 1]).unwrap();
+                    }
+                    engine.sync_logits().unwrap();
+                    let row = engine.logits();
+                    assert!(row.iter().all(|v| v.is_finite()));
+                    for v in row {
+                        digest.update(v.to_le_bytes());
+                    }
+                    result.push(row.to_vec());
+                }
+                eprintln!("{name} {n} {mode:?} {:x}", digest.finalize());
+                result
+            };
+            let exact = collect(ExecMode::Exact);
+            let fast = collect(ExecMode::Fast);
+            let mut delta = 0.;
+            let mut kl = 0.;
+            let mut nll = [0.; 2];
+            // Muse soft-caps logits at 20, so the exponential is bounded.
+            let log_z = |x: &[f32]| x.iter().map(|&v| f64::from(v).exp()).sum::<f64>().ln();
+            for (i, (a, b)) in exact.iter().zip(&fast).enumerate() {
+                let target = ids[n + i] as usize;
+                let (za, zb) = (log_z(a), log_z(b));
+                nll[0] += za - f64::from(a[target]);
+                nll[1] += zb - f64::from(b[target]);
+                for (&x, &y) in a.iter().zip(b) {
+                    let d = f64::from(x) - f64::from(y);
+                    delta += d.abs();
+                    kl += (f64::from(x) - za).exp() * (d - za + zb);
+                }
+            }
+            let mae = delta / (128 * exact[0].len()) as f64;
+            eprintln!(
+                "quality {name} {n} exact={} fast={} mae={mae} kl={}",
+                nll[0] / 128.,
+                nll[1] / 128.,
+                kl / 128.
+            );
+            assert!(kl.is_finite() && kl >= -1e-8);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+fn muse_glimmer_fast_seeded_chat_matches_plain() {
+    use bare_model::{BareTokenizer, ExecMode};
+    let dir = std::path::PathBuf::from(std::env::var_os("MUSE_GLIMMER_DIR").unwrap());
+    let assistant = std::path::PathBuf::from(std::env::var_os("MUSE_GLIMMER_ASSISTANT").unwrap());
+    let tokenizer = BareTokenizer::from_dir(&dir).unwrap();
+    let guard = bare_runtime::mem_guard::MemoryGuard::new(Default::default());
+    let context =
+        || bare_cuda::CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
+    let prompts = [
+        "Describe a quiet morning by the sea in three paragraphs.",
+        "Write a Rust function that parses a line of JSON into a struct. Answer with code only.",
+    ]
+    .map(|text| {
+        let rendered = render_muse_glimmer_chat(
+            &[json!({"role":"user","content":text})],
+            &MuseGlimmerChatOptions {
+                current_date: Some("2026-12-20"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tokenizer.encode(&rendered, false).unwrap()
+    });
+    let params = SamplingParams {
+        temperature: 1.,
+        top_p: 0.9,
+        seed: Some(42),
+        ..Default::default()
+    };
+    let run = |engine: &mut MuseGlimmerEngine| {
+        engine.set_exec_mode(ExecMode::Fast).unwrap();
+        prompts.each_ref().map(|prompt| {
+            engine.reset_caches().unwrap();
+            generate_stream(engine, prompt, 256, &params, &mut |_| true)
+                .unwrap()
+                .token_ids
+        })
+    };
+    let mut plain = MuseGlimmerEngine::load(&dir, context(), &guard, 512).unwrap();
+    let expected = run(&mut plain);
+    drop(plain);
+    let mut drafted =
+        MuseGlimmerEngine::load_with_dflash2(&dir, context(), &guard, 512, &assistant, 0).unwrap();
+    drafted
+        .configure_shortlist(&dir.join("tokenizer.json"), Some(131_072))
+        .unwrap();
+    drafted.configure_lookup(true);
+    for _ in 0..2 {
+        assert_eq!(run(&mut drafted), expected);
+        assert!(drafted.dflash2_counts().1 > 0);
+    }
+}

@@ -6,6 +6,16 @@
 #include "nvfp4_mma.cuh"
 
 namespace mg_fast {
+// E2M1 times E4M3 fits exactly in BF16. Scale both packed weights together
+// before the BF16 MMA, leaving its FP32 accumulation order unchanged.
+__device__ __forceinline__ unsigned scale_pair(unsigned bits, float scale) {
+    unsigned pair = __float_as_uint(scale) >> 16;
+    pair |= pair << 16;
+    unsigned result;
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(result) : "r"(bits), "r"(pair));
+    return result;
+}
+
 struct Maps {
     CUtensorMap x, xs, w, ws, up, us;
 };
@@ -170,20 +180,24 @@ extern "C" __global__ __launch_bounds__(288) void fast_down(
 
 // The quantizer of pack_int, stored as packed nibbles then E4M3 scales.
 extern "C" __global__ void pack_nvfp4(const bf *x, uint8_t *dst, int n, float global) {
-    int j = blockIdx.x * 256 + threadIdx.x;
-    float a = float(x[j]), mx = fabsf(a);
-    for (int d = 8; d; d >>= 1)
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, d, 16));
+    // One lane owns four adjacent values, four lanes share the block scale.
+    int j = blockIdx.x * 64 + threadIdx.x;
+    uint2 packed = reinterpret_cast<const uint2 *>(x)[j];
+    auto unpack = [](unsigned v) {
+        return make_float2(__uint_as_float(v << 16), __uint_as_float(v & 0xffff0000));
+    };
+    float2 a = unpack(packed.x), b = unpack(packed.y);
+    float mx = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y)));
+    for (int d = 2; d; d >>= 1)
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, d, 4));
     __nv_fp8_e4m3 code = __nv_fp8_e4m3(fmaxf(mx / (6.f * global), 1.f / 512.f));
-    float v = a / (float(code) * global);
-    // E2M1 rounds to nearest even, as in pack_int.
-    unsigned bits = __nv_fp4_e2m1(v).__x & 15;
-    bits |= __shfl_down_sync(0xffffffff, bits, 1) << 4;
-    bits |= __shfl_down_sync(0xffffffff, bits, 2) << 8;
+    float scale = float(code) * global;
+    auto encode = [&](float2 v) {
+        return __nv_fp4x2_e2m1(make_float2(v.x / scale, v.y / scale)).__x;
+    };
+    reinterpret_cast<uint16_t *>(dst)[j] = encode(a) | encode(b) << 8;
     if (!(j & 3))
-        reinterpret_cast<uint16_t *>(dst)[j / 4] = bits;
-    if (!(j & 15))
-        dst[n / 2 + j / 16] = code.__x;
+        dst[n / 2 + j / 4] = code.__x;
 }
 
 // BF16 activations x NVFP4 weights. E2M1 * E4M3 has at most six significant
@@ -230,9 +244,7 @@ extern "C" __global__ __launch_bounds__(256) void fast_proj(
         unpack_fp4(v.y >> 16, p[6], p[7]);
 #pragma unroll
         for (int j = 0; j < 8; j++) {
-            unsigned lo = __float_as_uint(__uint_as_float(p[j] << 16) * scale);
-            unsigned hi = __float_as_uint(__uint_as_float(p[j] & 0xffff0000) * scale);
-            p[j] = __byte_perm(lo, hi, 0x7632);
+            p[j] = scale_pair(p[j], scale);
         }
         stage[i % 2].b[ch][(group * 2) ^ (ch % 8)] = make_uint4(p[0], p[1], p[2], p[3]);
         stage[i % 2].b[ch][(group * 2 + 1) ^ (ch % 8)] = make_uint4(p[4], p[5], p[6], p[7]);
