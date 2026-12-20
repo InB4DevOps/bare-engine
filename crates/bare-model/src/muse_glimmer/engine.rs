@@ -962,6 +962,11 @@ impl BareModelEngine for MuseGlimmerEngine {
     fn logits(&self) -> &[f32] {
         &self.logits
     }
+    fn sync_logits(&mut self) -> Result<(), String> {
+        let row = self.tile.as_ref().map(|t| t.path[t.path.len() - 1]);
+        // Without a tile the last call was a prefill, which reads its logits.
+        row.map_or(Ok(()), |row| self.read_logits(row).map_err(|e| e.to_string()))
+    }
 }
 
 /// DFlash-2 KV rings and their geometry for prefix snapshots.

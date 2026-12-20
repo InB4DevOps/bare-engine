@@ -48,6 +48,21 @@ pub trait BareModelEngine {
     }
     /// Logits of the most recent `prefill` / `decode_step`.
     fn logits(&self) -> &[f32];
+    /// Make `logits` describe the last `greedy_step`, for engines that leave them on the device.
+    fn sync_logits(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Restricts generation to tokens that a protocol or grammar allows.
+pub trait TokenGuide {
+    /// `allows` accepts every token while this is false.
+    fn restricts(&self) -> bool;
+    fn allows(&self, token: u32) -> bool;
+    /// Set the logits of disallowed tokens to negative infinity.
+    fn mask(&mut self, logits: &mut [f32]) -> Result<(), String>;
+    /// Returns false once the output is complete.
+    fn accept(&mut self, token: u32) -> Result<bool, String>;
 }
 
 /// Receives each prefill chunk's taps: `(engine, base_pos, taps_bf16_ptr, count)`.
@@ -198,24 +213,58 @@ pub fn generate_stream_after(
 /// `history` holds the prompt context for penalties (see [`SamplingParams::history`]).
 pub fn generate_prefilled_stream(
     engine: &mut dyn BareModelEngine,
-    mut history: TokenHistory,
+    history: TokenHistory,
     first: u32,
     max_new_tokens: usize,
     sampling: &SamplingParams,
     on_tokens: &mut dyn FnMut(&[u32]) -> bool,
     started: Instant,
 ) -> Result<GenOutput, String> {
+    generate_guided_stream(engine, history, first, max_new_tokens, sampling, None, on_tokens, started)
+}
+
+/// [`generate_prefilled_stream`] with every token accepted by `guide`. Greedy predictions it
+/// allows cost nothing extra, so speculation keeps its speed.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_guided_stream(
+    engine: &mut dyn BareModelEngine,
+    mut history: TokenHistory,
+    first: u32,
+    max_new_tokens: usize,
+    sampling: &SamplingParams,
+    mut guide: Option<&mut dyn TokenGuide>,
+    on_tokens: &mut dyn FnMut(&[u32]) -> bool,
+    started: Instant,
+) -> Result<GenOutput, String> {
     let mut rng = Rng::from_seed(sampling.seed);
     let vocab = engine.vocab_size();
-    let pick = |engine: &dyn BareModelEngine, greedy_tok: u32, rng: &mut Rng, history: &TokenHistory| -> u32 {
-        if sampling.is_greedy() {
-            greedy_tok
-        } else {
-            sampling.sample(engine.logits(), vocab, history, rng)
+    let mut pick = |engine: &mut dyn BareModelEngine,
+                    greedy_tok: u32,
+                    history: &TokenHistory,
+                    guide: &mut Option<&mut dyn TokenGuide>|
+     -> Result<u32, String> {
+        let greedy = sampling.is_greedy();
+        let Some(guide) = guide.as_mut().filter(|g| g.restricts() && !(greedy && g.allows(greedy_tok))) else {
+            return Ok(if greedy {
+                greedy_tok
+            } else {
+                sampling.sample(engine.logits(), vocab, history, &mut rng)
+            });
+        };
+        engine.sync_logits()?;
+        let mut logits = engine.logits()[..vocab].to_vec();
+        guide.mask(&mut logits)?;
+        if !logits.iter().any(|l| l.is_finite()) {
+            return Err("no finite logits satisfy the output constraints".into());
         }
+        Ok(if greedy {
+            argmax_f32(&logits) as u32
+        } else {
+            sampling.sample(&logits, vocab, history, &mut rng)
+        })
     };
     let max_new_tokens = max_new_tokens.min(engine.remaining_output_tokens());
-    let mut next = pick(engine, first, &mut rng, &history);
+    let mut next = pick(engine, first, &history, &mut guide)?;
     let prefill_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let mut generated = Vec::with_capacity(max_new_tokens.min(engine.max_seq_len()));
@@ -223,7 +272,8 @@ pub fn generate_prefilled_stream(
     while generated.len() < max_new_tokens {
         generated.push(next);
         history.push(next);
-        if !on_tokens(&[next]) || engine.is_stop_token(next) || generated.len() == max_new_tokens {
+        let open = guide.as_mut().map_or(Ok(true), |g| g.accept(next))?;
+        if !on_tokens(&[next]) || !open || engine.is_stop_token(next) || generated.len() == max_new_tokens {
             break;
         }
         if engine.pos() + 1 > engine.max_seq_len() {
@@ -234,7 +284,7 @@ pub fn generate_prefilled_stream(
         } else {
             engine.decode_step(next)?
         };
-        next = pick(engine, g, &mut rng, &history);
+        next = pick(engine, g, &history, &mut guide)?;
     }
     let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
     let decode_tok_s = if generated.len() > 1 && decode_ms > 0.0 {

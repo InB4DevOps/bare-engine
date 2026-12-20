@@ -75,6 +75,19 @@ impl Ordered {
         }
     }
 
+    /// Compact JSON with the original key order and number spelling.
+    fn json(&self) -> String {
+        match self {
+            Self::Array(a) => format!("[{}]", a.iter().map(Self::json).collect::<Vec<_>>().join(",")),
+            Self::Object(m) => {
+                let fields = m.iter().map(|(k, v)| format!("{}:{}", Value::from(k.as_str()), v.json()));
+                format!("{{{}}}", fields.collect::<Vec<_>>().join(","))
+            }
+            Self::String(s) => Value::from(s.as_str()).to_string(),
+            other => py_dumps(other),
+        }
+    }
+
     fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s),
@@ -993,6 +1006,7 @@ enum ParseState {
 /// mid-header cancellation, EOF, or a malformed recipient.
 pub struct MuseStreamParser {
     tools: Vec<String>,
+    declarations: Vec<Value>,
     choice: MuseToolChoice,
     state: ParseState,
     header: String,
@@ -1006,6 +1020,7 @@ impl MuseStreamParser {
     pub fn new(tools: &[Value], choice: MuseToolChoice, generation_prompt_open: bool) -> Self {
         let mut parser = Self {
             tools: declared_tool_names(tools),
+            declarations: tools.to_vec(),
             choice,
             state: ParseState::Idle,
             header: String::new(),
@@ -1023,6 +1038,16 @@ impl MuseStreamParser {
 
     pub fn in_user_body(&self) -> bool {
         self.state == ParseState::Body && self.recipient == "user"
+    }
+
+    /// Private reasoning is being written.
+    pub fn in_reasoning_body(&self) -> bool {
+        self.state == ParseState::Body && self.recipient == "self"
+    }
+
+    /// Text that the user sees is being written.
+    pub fn in_content_body(&self) -> bool {
+        self.state == ParseState::Body && matches!(self.recipient.as_str(), "user" | "commentary")
     }
 
     pub fn json_mask_active(&self) -> bool {
@@ -1088,8 +1113,8 @@ impl MuseStreamParser {
         let recipient = rest.strip_prefix("to=").unwrap_or("").trim();
         self.recipient = recipient.to_string();
         let valid = matches!(recipient, "self" | "commentary" | "user")
-            || (self.choice.allows_name(recipient)
-                && (self.tools.iter().any(|n| n == recipient) || recipient == "tool"));
+            || (self.choice.allows_tools() && recipient == "tool")
+            || self.callable(recipient).is_some();
         if !valid || recipient.is_empty() {
             self.recipient.clear();
             self.state = ParseState::Body;
@@ -1105,6 +1130,15 @@ impl MuseStreamParser {
         }
         self.state = ParseState::Body;
         self.body.clear();
+    }
+
+    /// The declared tool that `name` refers to, if the request allows calling it.
+    fn callable(&self, name: &str) -> Option<String> {
+        [Some(name), name.strip_prefix("functions.")]
+            .into_iter()
+            .flatten()
+            .find(|name| self.choice.allows_name(name) && self.tools.iter().any(|n| n == name))
+            .map(str::to_owned)
     }
 
     fn emit_body_delta(&self, delta: &str, events: &mut Vec<MuseStreamEvent>) {
@@ -1124,8 +1158,14 @@ impl MuseStreamParser {
             return;
         }
         if self.recipient == "tool" {
-            if let Some((name, arguments)) = parse_atem(&self.body) {
-                if self.choice.allows_name(&name) && self.tools.iter().any(|n| n == &name) {
+            if let Some((name, args)) = parse_atem(&self.body) {
+                if let Some(name) = self.callable(&name) {
+                    let schema = tool_parameters(&self.declarations, &name);
+                    let args = args.into_iter().map(|(key, raw)| {
+                        let value = decode_atem_value(&raw, schema.map(|s| &s["properties"][&key]));
+                        (key, value)
+                    });
+                    let arguments = Ordered::Object(args.collect()).json();
                     events.push(MuseStreamEvent::ToolCall {
                         index: self.next_index,
                         id: next_tool_call_id(),
@@ -1151,13 +1191,14 @@ fn unescape_attr(value: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn parse_atem(body: &str) -> Option<(String, String)> {
+/// The called name and its parameters as written, in order.
+fn parse_atem(body: &str) -> Option<(String, Vec<(String, String)>)> {
     let invoke = body.find("<atem:invoke")?;
     let after = &body[invoke..];
     let name_key = after.find("name=\"")? + 6;
     let name_end = after[name_key..].find('"')?;
     let name = unescape_attr(&after[name_key..name_key + name_end]);
-    let mut args = Map::new();
+    let mut args: Vec<(String, String)> = Vec::new();
     let mut rest = after;
     while let Some(at) = rest.find("<atem:parameter") {
         rest = &rest[at..];
@@ -1166,27 +1207,58 @@ fn parse_atem(body: &str) -> Option<(String, String)> {
         let key = unescape_attr(&rest[key_at..key_at + key_end]);
         let open_end = rest.find('>')? + 1;
         let close = rest[open_end..].find("</atem:parameter>")?;
-        let raw = &rest[open_end..open_end + close];
-        args.insert(key, decode_atem_value(raw));
+        args.retain(|(k, _)| *k != key);
+        args.push((key, rest[open_end..open_end + close].to_owned()));
         rest = &rest[open_end + close + "</atem:parameter>".len()..];
     }
-    Some((name, Value::Object(args).to_string()))
+    Some((name, args))
 }
 
-fn decode_atem_value(raw: &str) -> Value {
-    match raw {
-        "true" => Value::Bool(true),
-        "false" => Value::Bool(false),
-        "null" => Value::Null,
-        _ => {
-            let trimmed = raw.trim_start();
-            if trimmed.starts_with('{') || trimmed.starts_with('[') {
-                serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
-            } else {
-                Value::String(raw.to_string())
-            }
+/// JSON schema of the arguments of a declared tool.
+fn tool_parameters<'a>(tools: &'a [Value], name: &str) -> Option<&'a Value> {
+    tools.iter().find_map(|tool| {
+        let func = |t: &'a Value| t.get("function").unwrap_or(t);
+        if tool["type"] == "namespace" {
+            let prefix = format!("{}.", tool["name"].as_str().unwrap_or(""));
+            let name = name.strip_prefix(&prefix).unwrap_or(name);
+            let mut members = tool["tools"].as_array()?.iter().map(func);
+            return members.find(|f| f["name"] == name).map(|f| &f["parameters"]);
         }
-    }
+        Some(func(tool)).filter(|f| f["name"] == name).map(|f| &f["parameters"])
+    })
+}
+
+/// JSON types that a property schema accepts; empty if it does not say.
+fn schema_types(schema: &Value) -> Vec<&str> {
+    let own = match &schema["type"] {
+        Value::String(one) => vec![one.as_str()],
+        Value::Array(many) => many.iter().filter_map(Value::as_str).collect(),
+        _ => vec![],
+    };
+    let variants = ["anyOf", "oneOf"].into_iter().filter_map(|key| schema[key].as_array()).flatten();
+    own.into_iter().chain(variants.flat_map(schema_types)).collect()
+}
+
+/// ATEM writes strings and scalars bare, so only the schema tells `5` from `"5"`.
+fn decode_atem_value(raw: &str, schema: Option<&Value>) -> Ordered {
+    let types = schema.map(schema_types).unwrap_or_default();
+    let text = || Ordered::String(raw.to_string());
+    let Ok(value) = Ordered::parse(raw) else { return text() };
+    let kind = match &value {
+        Ordered::Null => "null",
+        Ordered::Bool(_) => "boolean",
+        Ordered::Number(n) if n.parse::<i64>().is_ok() => "integer",
+        Ordered::Number(_) => "number",
+        Ordered::String(_) => "string",
+        Ordered::Array(_) => "array",
+        Ordered::Object(_) => "object",
+    };
+    let accepted = if types.is_empty() {
+        !matches!(kind, "string" | "integer" | "number")
+    } else {
+        kind != "string" && (types.contains(&kind) || (kind == "integer" && types.contains(&"number")))
+    };
+    if accepted { value } else { text() }
 }
 
 /// Prompt-end checkpoint: last `<|start|>assistant` generation prompt, inclusive.
@@ -1223,77 +1295,13 @@ pub fn reasoning_stripped_reuse(live: &[u32], next_prompt: &[u32], decode: impl 
     }
 }
 
-/// Structured sampler that stays unconstrained through `to=self` reasoning and
-/// engages JSON grammar only after the `to=user` body starts.
-pub struct MuseStructuredDecoder<'a> {
-    parser: MuseStreamParser,
-    sampler: Option<StructuredSampler<'a>>,
-    schema: &'a Schema,
-    vocabulary: &'a TokenVocabulary,
-    json_object: bool,
-}
-
-impl<'a> MuseStructuredDecoder<'a> {
-    pub fn new(
-        tools: &[Value],
-        choice: MuseToolChoice,
-        schema: &'a Schema,
-        vocabulary: &'a TokenVocabulary,
-        seed: Option<u64>,
-        json_object: bool,
-    ) -> Self {
-        let _ = seed;
-        Self {
-            parser: MuseStreamParser::new(tools, choice, true),
-            sampler: None,
-            schema,
-            vocabulary,
-            json_object,
-        }
-    }
-
-    pub fn json_mask_active(&self) -> bool {
-        self.parser.json_mask_active() && self.sampler.is_some()
-    }
-
-    pub fn allows(&self, token: u32) -> bool {
-        if let Some(sampler) = &self.sampler {
-            sampler.allows(token)
-        } else {
-            true
-        }
-    }
-
-    pub fn accept_token(&mut self, id: u32, delta: &str) -> Result<Vec<MuseStreamEvent>, String> {
-        let events = self.parser.push_token(id, delta);
-        if self.parser.json_mask_active() && self.sampler.is_none() {
-            let _ = self.json_object;
-            self.sampler = Some(muse_structured_sampler(self.schema, self.vocabulary, None));
-        }
-        if let Some(sampler) = self.sampler.as_mut() {
-            if id < SPECIAL_MIN || STOP_IDS.contains(&id) {
-                let _ = sampler.accept(id)?;
-            }
-        }
-        Ok(events)
-    }
-
-    pub fn next_token(&mut self, logits: &[f32], vocab: usize, params: &crate::sampling::SamplingParams) -> Result<u32, String> {
-        if let Some(sampler) = self.sampler.as_mut() {
-            sampler.next(logits, vocab, params)
-        } else {
-            Ok(crate::engine::argmax_f32(logits) as u32)
-        }
-    }
-}
-
 /// Muse Glimmer JSON / json_object sampling. Stop tokens are `<|eot|>` and EOS.
 pub fn muse_structured_sampler<'a>(
     schema: &'a Schema,
     vocabulary: &'a TokenVocabulary,
     seed: Option<u64>,
 ) -> StructuredSampler<'a> {
-    StructuredSampler::new(schema, vocabulary, None, &[], &STOP_IDS, seed)
+    StructuredSampler::for_muse_glimmer(schema, vocabulary, seed)
 }
 
 /// Convenience: compile `json_schema` or a generic object grammar.

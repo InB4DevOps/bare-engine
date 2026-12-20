@@ -102,8 +102,8 @@ fn standard_flags_are_accepted_and_validated_for_muse() {
     for (flags, expected) in [
         (&["--mode", "bogus"][..], "--mode must be exact or fast"),
         (
-            &["--prefix-slots", "4"][..],
-            "Muse Glimmer supports one resident prefix",
+            &["--prefix-slots", "0"][..],
+            "Muse Glimmer needs at least one resident prefix",
         ),
         (
             &["--drafter", "dspark"][..],
@@ -129,7 +129,7 @@ fn standard_flags_are_accepted_and_validated_for_muse() {
         "--mode",
         "fast",
         "--prefix-slots",
-        "1",
+        "2",
         "--ssd-cache-dir",
         "/tmp/muse-ssd-cache",
         "--ssd-cache-gb",

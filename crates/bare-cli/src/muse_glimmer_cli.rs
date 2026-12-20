@@ -1,19 +1,34 @@
-//! Text-only routes for the official Muse Glimmer 1.5 ModelOpt checkpoint.
-use std::{path::{Path, PathBuf}, sync::Arc, time::Instant};
+//! CLI and server routes for the official Muse Glimmer 1.5 ModelOpt checkpoint.
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use super::qwen35_cli::{bench_engine, BenchOptions, StopText};
-use bare_cuda::{CudaContext, CudaDevice};
+use bare_cuda::{CudaContext, CudaDevice, DeviceBuffer};
 use bare_model::{
-    model_engine::generate_prefilled_stream,
+    model_engine::{generate_guided_stream, TokenGuide},
+    muse_glimmer::{
+        cache::{MuseCacheIdentity, MusePrefixCache},
+        guide::MuseGuide,
+        protocol::{
+            declared_tool_names, render_chat_json, MuseStreamEvent, MuseStreamParser, MuseToolChoice, START_ID,
+        },
+        vision::{data_uri, expand_images, MuseGlimmerImageProcessor, MuseGlimmerVisionEncoder, Patches},
+        VisualRows, DEFAULT_SHORTLIST,
+    },
     prefix_cache::ssd_cache::SsdCacheConfig,
-    render_muse_glimmer_chat,
     startup::{self, Event, Step},
-    BareModelEngine, BareTokenizer, ExecMode, GenOutput, MuseGlimmerBinding,
-    MuseGlimmerChatOptions, MuseGlimmerConfig, MuseGlimmerEngine, SamplingParams,
+    structured::{Schema, TokenVocabulary},
+    BareModelEngine, BareTokenizer, ExecMode, GenOutput, MuseGlimmerBinding, MuseGlimmerConfig, MuseGlimmerEngine,
+    SamplingParams, MUSE_FAST_OPS,
 };
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB};
-use bare_server::{GenerateParams, GenerateStats, InferenceBackend, RequestValidator, StreamEvent};
-use serde_json::json;
+use bare_server::{
+    GenerateParams, GenerateStats, InferenceBackend, RequestValidator, ResponseFormat, StreamEvent, WireChat,
+};
+use serde_json::{json, Value};
 
 const DEFAULT_CONTEXT: usize = 32768;
 pub(super) const DEFAULT_EFFORT: f32 = 0.99;
@@ -61,13 +76,7 @@ pub(super) fn assistant(
     Some((path, steps))
 }
 
-/// CLI flags that Muse Glimmer accepts and stores for Wave-2 integration.
-///
-/// `bare-model`'s Muse engine currently loads NVFP4 weights with BF16 KV, one
-/// resident prefix and no shortlist/SSD tier. This struct is the single handoff
-/// point: Workstreams 1A (SSD + prefix slots), 1B (shortlist) and 1C
-/// (`--mode fast` / NVFP4 KV) each need only one line in `Backend::load` (see
-/// the WAVE-2 comments there). No flag silently lowers precision today.
+/// Settings of the Muse Glimmer engine and its prefix cache, shared by every command.
 #[derive(Clone, Debug)]
 pub(super) struct MuseOptions {
     pub(super) context: Option<usize>,
@@ -111,11 +120,10 @@ impl MuseOptions {
         Ok(true)
     }
 
-    /// Reject unsupported combinations before any CUDA allocation. Accepted
-    /// flags that are not yet wired are stored, never applied silently.
+    /// Reject unsupported combinations before any CUDA allocation.
     pub(super) fn validate(&self) -> Result<(), String> {
-        if self.prefix_slots.is_some_and(|n| n != 1) {
-            return Err("Muse Glimmer supports one resident prefix (--prefix-slots auto|1)".into());
+        if self.prefix_slots == Some(0) {
+            return Err("Muse Glimmer needs at least one resident prefix (--prefix-slots auto|1..)".into());
         }
         if !(MIN_PREFILL_CHUNK..=MAX_PREFILL_CHUNK).contains(&self.prefill_chunk) {
             return Err(format!(
@@ -126,20 +134,21 @@ impl MuseOptions {
     }
 
     /// Value of the `X-Bare-Execution` HTTP header / bench `execution` object.
-    /// Muse has no reordered kernels yet, so FAST reports `none` rather than
-    /// inheriting Qwen4's `FAST_OPS`.
     pub(super) fn execution_label(&self) -> String {
-        format!(
-            "mode={}; dense=nvfp4; reordered-ops=none",
-            self.exec_mode.as_str()
-        )
+        let ops = reordered_ops(self.exec_mode);
+        let ops = if ops.is_empty() { "none".to_owned() } else { ops.join(",") };
+        format!("mode={}; dense=nvfp4; reordered-ops={ops}", self.exec_mode.as_str())
     }
 }
 
-/// Validate Muse-only flag compatibility. Flags routed in `MuseOptions`
-/// (`--mode`, SSD/prefix slots, shortlist, NVFP4 KV, prefill chunk, thinking)
-/// are accepted; genuinely unsupported multimodal/LoRA flags are rejected
-/// before any CUDA allocation.
+fn reordered_ops(mode: ExecMode) -> &'static [&'static str] {
+    match mode {
+        ExecMode::Exact => &[],
+        ExecMode::Fast => MUSE_FAST_OPS,
+    }
+}
+
+/// Reject flags that Muse Glimmer has no use for before any CUDA allocation.
 pub(super) fn check_flags(args: &[String], use_spec: bool) -> Result<(), String> {
     // Keep the shared `--system` / `--draft-steps` contract in one place.
     let mut shared = super::qwen35_cli::TargetOnlyFlags::default();
@@ -149,18 +158,16 @@ pub(super) fn check_flags(args: &[String], use_spec: bool) -> Result<(), String>
         }
     }
     const UNSUPPORTED: &[&str] = &[
-        "--image",
         "--fp8-dense",
         "--exact-prefill",
         "--lora",
         "--default-lora",
         "--lora-scale",
         "--lora-merge",
-        "--json-schema",
         "--verify-baseline",
     ];
     if let Some(flag) = args.iter().find(|a| UNSUPPORTED.contains(&a.as_str())) {
-        return Err(format!("Muse Glimmer text inference does not support {flag}"));
+        return Err(format!("Muse Glimmer does not support {flag}"));
     }
     if args.iter().any(|a| a == "--draft-steps") && !use_spec {
         return Err("Muse Glimmer --draft-steps requires --drafter dflash2".into());
@@ -262,7 +269,7 @@ pub(super) fn inspect(
     let budget = MemoryGuard::new(mem)
         .compute_budget(bytes + weights)
         .map_err(|e| e.to_string())?;
-    println!("Muse Glimmer 1.5 30B (muse_glimmer, text)\nLayers: {} · Text shards: {}\nAttention: W4A16_NVFP4 · MLP: NVFP4 · KV: BF16\nContext: {context} (model limit {})\nArena: {:.3} GiB · Memory ceiling: {:.3} GiB · Mode: {}",
+    println!("Muse Glimmer 1.5 30B (muse_glimmer)\nLayers: {} · Text shards: {}\nAttention: W4A16_NVFP4 · MLP: NVFP4 · KV: BF16\nContext: {context} (model limit {})\nArena: {:.3} GiB · Memory ceiling: {:.3} GiB · Mode: {}",
         binding.layers.len(),MuseGlimmerConfig::text_shards(dir)?.len(),cfg.max_position_embeddings,bytes as f64/GIB as f64,budget.hard_ceiling_bytes as f64/GIB as f64,mode.as_str());
     if let Some((path, steps)) = &draft {
         println!("DFlash-2 assistant : {} ({:.3} GiB, K={})", path.display(), weights as f64 / GIB as f64, if *steps == 0 { "adaptive" } else { "linear" });
@@ -297,38 +304,179 @@ pub(super) fn prompt(
     }
 }
 
-fn request_ids(
+/// `--json-schema` takes a file or an inline schema.
+pub(super) fn schema_format(spec: &str) -> Result<ResponseFormat, String> {
+    let text = if spec.trim_start().starts_with('{') {
+        spec.to_owned()
+    } else {
+        std::fs::read_to_string(spec).map_err(|e| format!("{spec}: {e}"))?
+    };
+    serde_json::from_str(&text).map(ResponseFormat::JsonSchema).map_err(|e| format!("--json-schema: {e}"))
+}
+
+/// Download `--image <url>`. Servers never fetch URLs on behalf of a client.
+pub(super) fn fetch_image(src: String) -> Result<String, String> {
+    if !is_remote(&src) {
+        return Ok(src);
+    }
+    let out = std::process::Command::new("curl")
+        .args(["-fsSL", "--proto", "=http,https", "--max-time", "60", "--max-filesize", "67108864", "--", &src])
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("{src}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(data_uri(&out.stdout))
+}
+
+fn is_remote(src: &str) -> bool {
+    src.starts_with("http://") || src.starts_with("https://")
+}
+
+fn load_image(src: &str) -> Result<Patches, String> {
+    if is_remote(src) {
+        return Err("remote image URLs are not fetched; send the image as a base64 data URI".into());
+    }
+    MuseGlimmerImageProcessor::from_source(src)
+}
+
+/// Images decoded while a request was validated, until its generation takes them.
+#[derive(Clone, Default)]
+struct DecodedImages(Arc<Mutex<Vec<(String, Patches)>>>);
+
+impl DecodedImages {
+    const KEEP: usize = 8;
+
+    fn put(&self, sources: &[String], images: Vec<(usize, Patches)>) {
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        kept.extend(sources.iter().cloned().zip(images.into_iter().map(|(_, image)| image)));
+        let excess = kept.len().saturating_sub(Self::KEEP);
+        kept.drain(..excess);
+    }
+
+    fn take(&self, src: &str) -> Option<Patches> {
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let i = kept.iter().position(|(key, _)| key == src)?;
+        Some(kept.remove(i).1)
+    }
+}
+
+/// A tokenized request. Image rows have IDs derived from the image, and `images` gives the
+/// position of their first row.
+struct Prompt {
+    ids: Vec<u32>,
+    images: Vec<(usize, Patches)>,
+}
+
+/// Server requests may carry efforts between the levels of the template.
+fn request_effort(value: f32) -> Result<&'static str, String> {
+    match value {
+        v if v <= 0. => effort_name(v),
+        v if v <= 0.2 => Ok("low"),
+        v if v <= 0.7 => Ok("medium"),
+        // The server gives Anthropic's largest thinking budget the value 0.8.
+        v if v == 0.8 || v >= 0.95 => Ok("xhigh"),
+        _ => Ok("high"),
+    }
+}
+
+/// Tools the model may call, and how it must.
+fn request_tools(p: &GenerateParams) -> Result<(&[Value], MuseToolChoice), String> {
+    let choice = MuseToolChoice::parse(p.tool_choice.as_ref().unwrap_or(&Value::Null))?;
+    let tools = p.tools.as_deref().filter(|_| choice.allows_tools()).unwrap_or_default();
+    let names = declared_tool_names(tools);
+    let satisfiable = match &choice {
+        MuseToolChoice::Required => !tools.is_empty(),
+        MuseToolChoice::Named(_) => names.iter().any(|name| choice.allows_name(name)),
+        _ => true,
+    };
+    if names.is_empty() && !tools.is_empty() {
+        return Err("tools must declare functions with a name".into());
+    }
+    if !satisfiable {
+        return Err("tool_choice requires a tool that the request does not declare".into());
+    }
+    Ok((tools, choice))
+}
+
+fn request_schema(format: &ResponseFormat) -> Result<Option<Schema>, String> {
+    match format {
+        ResponseFormat::Text => Ok(None),
+        ResponseFormat::JsonObject => Ok(Some(Schema::object())),
+        ResponseFormat::JsonSchema(schema) => Schema::compile(schema).map(Some),
+    }
+}
+
+/// Messages as JSON. `image_urls` that no message mentions join the last user message.
+fn messages_json(p: &GenerateParams, wire: Option<&WireChat>) -> Result<String, String> {
+    if let Some(wire) = wire {
+        return Ok(wire.messages_json.clone());
+    }
+    let mut messages = p.messages.clone();
+    if messages.is_empty() {
+        messages.push(json!({"role":"user","content":p.prompt}));
+    }
+    let is_image = |part: &Value| matches!(part["type"].as_str(), Some("image" | "input_image" | "image_url"));
+    let has_image = |m: &Value| m["content"].as_array().is_some_and(|parts| parts.iter().any(is_image));
+    if !p.image_urls.is_empty() && !messages.iter().any(has_image) {
+        let user = messages.iter_mut().rfind(|m| m["role"] == "user");
+        let content = &mut user.ok_or("images require a user message")?["content"];
+        let mut parts: Vec<Value> =
+            p.image_urls.iter().map(|url| json!({"type":"image_url","image_url":{"url":url}})).collect();
+        match content.take() {
+            Value::Array(text) => parts.extend(text),
+            text => parts.push(json!({"type":"text","text":text})),
+        }
+        *content = parts.into();
+    }
+    Ok(Value::Array(messages).to_string())
+}
+
+fn request_prompt(
     tok: &BareTokenizer,
     p: &GenerateParams,
+    wire: Option<&WireChat>,
     capacity: usize,
-) -> Result<Vec<u32>, String> {
-    if !p.image_urls.is_empty()
-        || p.tools.as_ref().is_some_and(|t| !t.is_empty())
-        || p.tool_choice.is_some()
-        || p.response_format.is_structured()
-    {
-        return Err("Muse Glimmer supports only text without tools or structured output".into());
-    }
+    image: &dyn Fn(&str) -> Result<Patches, String>,
+) -> Result<Prompt, String> {
     if !p.unsupported_options.is_empty() {
         return Err(format!(
             "unsupported Muse Glimmer options: {}",
             p.unsupported_options.join(", ")
         ));
     }
-    let ids = if p.is_chat {
-        let effort = effort_name(p.reasoning_effort)?;
-        let rendered = render_muse_glimmer_chat(
-            &p.messages,
-            &MuseGlimmerChatOptions {
-                reasoning_effort: Some(effort),
-                current_date: Some(&super::bench_cli::utc_date()),
-            },
-        )?;
-        tok.encode(&rendered, false)?
-    } else if let Some(ids) = &p.prompt_ids {
-        ids.clone()
+    let (tools, _) = request_tools(p)?;
+    let schema = request_schema(&p.response_format)?;
+    let (ids, images) = if p.is_chat {
+        let mut options = json!({
+            "reasoning_effort": request_effort(p.reasoning_effort)?,
+            "current_date": super::bench_cli::utc_date(),
+        });
+        if let ResponseFormat::JsonSchema(schema) = &p.response_format {
+            options["response_format"] = json!({"type":"json_schema","json_schema":{"schema":schema}});
+        }
+        let mut options = options.to_string();
+        if !tools.is_empty() {
+            let declared = wire.and_then(|w| w.tools_json.clone());
+            let declared = declared.unwrap_or_else(|| json!(tools).to_string());
+            options.truncate(options.len() - 1);
+            options.push_str(&format!(",\"tools\":{declared}}}"));
+        }
+        let rendered = render_chat_json(&messages_json(p, wire)?, &options)?;
+        let images = p.image_urls.iter().map(|src| image(src)).collect::<Result<Vec<_>, _>>()?;
+        let (ids, starts) = expand_images(&tok.encode(&rendered, false)?, &images)?;
+        (ids, starts.into_iter().zip(images).collect())
+    } else if !p.image_urls.is_empty() || !tools.is_empty() || schema.is_some() {
+        return Err("images, tools and structured output require a chat prompt".into());
     } else {
-        tok.encode(&p.prompt, false)?
+        let ids = match &p.prompt_ids {
+            Some(ids) => ids.clone(),
+            None => tok.encode(&p.prompt, false)?,
+        };
+        if let Some(id) = ids.iter().find(|&&id| id >= 202048) {
+            return Err(format!("invalid Muse Glimmer token {id}"));
+        }
+        (ids, vec![])
     };
     if ids.is_empty() || ids.len() > capacity {
         return Err(format!(
@@ -336,76 +484,104 @@ fn request_ids(
             ids.len()
         ));
     }
-    if let Some(id) = ids.iter().find(|&&id| id >= 202048) {
-        return Err(format!("invalid Muse Glimmer token {id}"));
-    }
-    Ok(ids)
-}
-
-/// Where a Muse Glimmer `to=` field is routed. `self` is private reasoning,
-/// `commentary` and `user` are both user-visible content; `user` ends the turn.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Visibility {
-    #[default]
-    Hidden,
-    Content,
-    Reasoning,
-}
-
-/// Only a complete, explicitly directed header opens a field. Header bytes and
-/// unknown recipients must never reach the client, even on EOF: a malformed
-/// header closes the whole field rather than truncating to a valid prefix.
-#[derive(Default)]
-struct Recipient {
-    header: String,
-    body: bool,
-    target: Visibility,
-}
-impl Recipient {
-    fn observe(&mut self, id: u32, delta: &str) -> Visibility {
-        match id {
-            200022 | 200007 | 200008 | 200001 => *self = Self::default(),
-            200023 => {
-                self.target = match self.header.as_str() {
-                    " to=user" | "assistant to=user" => Visibility::Content,
-                    " to=commentary" | "assistant to=commentary" => Visibility::Content,
-                    " to=self" | "assistant to=self" => Visibility::Reasoning,
-                    _ => Visibility::Hidden,
-                };
-                self.body = true;
-            }
-            _ if self.body => {
-                return if id < 200000 { self.target } else { Visibility::Hidden }
-            }
-            _ => {
-                self.header.push_str(delta);
-                if ![
-                    " to=user",
-                    "assistant to=user",
-                    " to=commentary",
-                    "assistant to=commentary",
-                    " to=self",
-                    "assistant to=self",
-                ]
-                .iter()
-                .any(|h| h.starts_with(&self.header))
-                {
-                    self.body = true;
-                }
-            }
-        }
-        Visibility::Hidden
-    }
+    Ok(Prompt { ids, images })
 }
 
 pub(super) struct Backend {
+    /// Loaded for the first image. Dropped before `engine` releases the primary CUDA context.
+    vision: Option<MuseGlimmerVisionEncoder>,
+    cache: MusePrefixCache,
     engine: MuseGlimmerEngine,
     tok: Arc<BareTokenizer>,
+    dir: PathBuf,
+    guard: MemoryGuard,
     model_id: String,
-    /// Parsed CLI flags, stored for Wave-2 handoff (see `load`). Kept on the
-    /// backend so serve/chat can report them without a second parser.
     options: MuseOptions,
+    /// Loaded for the first constrained reply.
+    vocabulary: Option<Arc<TokenVocabulary>>,
+    decoded: DecodedImages,
+    /// The last turn is not on SSD yet. True if it contains reasoning.
+    unsaved: Option<bool>,
 }
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        let _ = self.engine.ctx().set_current();
+        let _ = self.engine.stream().synchronize();
+    }
+}
+
+/// Turns decoded tokens into server events.
+struct Reply<'a> {
+    parser: Option<MuseStreamParser>,
+    stops: StopText,
+    stop_strings: &'a [String],
+    matched: Option<&'a str>,
+    /// A message started after some content was sent.
+    separate: bool,
+    sent: bool,
+    reasoning_tokens: usize,
+    tool_calls: usize,
+}
+
+impl<'a> Reply<'a> {
+    /// Returns false to stop generating.
+    fn push(&mut self, id: u32, delta: String, event: &mut dyn FnMut(StreamEvent) -> bool) -> bool {
+        let Some(parser) = &mut self.parser else {
+            return matches!(id, 200001 | 200008) || self.content(delta, event);
+        };
+        self.separate |= id == START_ID && self.sent;
+        let events = parser.push_token(id, &delta);
+        if id < 200000 && parser.in_reasoning_body() {
+            self.reasoning_tokens += 1;
+            if !event(StreamEvent::ReasoningTokens(self.reasoning_tokens)) {
+                return false;
+            }
+        }
+        events.into_iter().all(|e| self.emit(e, event))
+    }
+
+    fn emit(&mut self, e: MuseStreamEvent, event: &mut dyn FnMut(StreamEvent) -> bool) -> bool {
+        match e {
+            MuseStreamEvent::Reasoning(text) => event(StreamEvent::Reasoning(text)),
+            MuseStreamEvent::Content(text) => {
+                let gap = if std::mem::take(&mut self.separate) { "\n\n" } else { "" };
+                self.sent = true;
+                self.content(format!("{gap}{text}"), event)
+            }
+            MuseStreamEvent::ToolCall { index, id, name, arguments } => {
+                self.tool_calls += 1;
+                event(StreamEvent::ToolCall { index, id, name, arguments })
+            }
+        }
+    }
+
+    fn content(&mut self, delta: String, event: &mut dyn FnMut(StreamEvent) -> bool) -> bool {
+        let (text, stop) = self.stops.push(delta, self.stop_strings);
+        self.matched = stop;
+        let connected = text.is_empty() || event(StreamEvent::Content(text));
+        connected && self.matched.is_none()
+    }
+
+    /// Send what was held back, including a tool call that the token limit cut short after
+    /// its last argument. `tail` is an incomplete character.
+    fn finish(&mut self, tail: String, event: &mut dyn FnMut(StreamEvent) -> bool) {
+        if self.matched.is_some() {
+            return;
+        }
+        let in_content = self.parser.as_ref().is_none_or(MuseStreamParser::in_content_body);
+        let mut text = std::mem::take(&mut self.stops.0);
+        if in_content {
+            text.push_str(&tail);
+        }
+        if !text.is_empty() && !event(StreamEvent::Content(text)) {
+            return;
+        }
+        let rest = self.parser.as_mut().map(MuseStreamParser::finish).unwrap_or_default();
+        rest.into_iter().all(|e| self.emit(e, event));
+    }
+}
+
 impl Backend {
     fn load(
         dir: &Path,
@@ -423,28 +599,45 @@ impl Backend {
         let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
         startup::step(Step::Weights);
         let guard = MemoryGuard::new(options.mem_cfg.clone());
-        // WAVE-2 WIRING (one line each, once the engine hooks land):
-        //  1A: `engine.configure_prefix_cache(options.prefix_slots, options.ssd_cache.as_ref())?`
-        //  1B: `engine.attach_shortlist(options.shortlist_len, !options.no_shortlist)?`
-        //  1C: `engine.set_exec_mode(options.exec_mode)?; engine.set_nvfp4_kv(options.nvfp4_kv)?`
-        // Today `MuseGlimmerEngine::load[_with_dflash2]` is unchanged: EXACT
-        // stays bit-identical and no precision is lowered silently.
-        let engine = match &draft {
+        let mut engine = match &draft {
             Some((path, steps)) => {
                 MuseGlimmerEngine::load_with_dflash2(dir, ctx, &guard, cap, path, *steps)?
             }
             None => MuseGlimmerEngine::load(dir, ctx, &guard, cap)?,
         };
+        engine.set_exec_mode(options.exec_mode)?;
+        engine.set_nvfp4_kv(options.nvfp4_kv)?;
+        // The engine starts with `DEFAULT_SHORTLIST`.
+        let rows = options.shortlist_len.unwrap_or(DEFAULT_SHORTLIST);
+        if draft.is_some() && (options.no_shortlist || rows != DEFAULT_SHORTLIST) {
+            let rows = (!options.no_shortlist).then_some(rows);
+            engine.configure_shortlist(&dir.join("tokenizer.json"), rows)?;
+        }
         startup::step(Step::Cache);
+        let drafter = draft.as_ref().map(|(path, _)| path.as_path());
+        let identity =
+            MuseCacheIdentity::from_engine(dir, &engine, options.exec_mode, options.nvfp4_kv, drafter)?;
+        let slots = options.prefix_slots.unwrap_or(1);
+        let cache = MusePrefixCache::new(slots, &engine, &guard, identity, options.ssd_cache.clone())?;
         Ok(Self {
             engine,
+            cache,
             tok,
+            dir: dir.to_path_buf(),
+            guard,
             model_id,
             options,
+            vision: None,
+            vocabulary: None,
+            decoded: DecodedImages::default(),
+            unsaved: None,
         })
     }
     pub(super) fn capacity(&self) -> usize {
         self.engine.max_seq_len()
+    }
+    pub(super) fn execution_label(&self) -> String {
+        self.options.execution_label()
     }
     pub(super) fn for_chat(
         dir: &Path,
@@ -462,16 +655,56 @@ impl Backend {
         Self::load(dir, id, options, draft)
     }
 
+    /// Encode the images whose rows have yet to run.
+    fn visual_rows(&mut self, images: &[(usize, Patches)], cached: usize) -> Result<Vec<VisualRows>, String> {
+        let mut out = Vec::new();
+        for (pos, image) in images.iter().filter(|(pos, image)| pos + image.rows() > cached) {
+            self.engine.ctx().set_current().map_err(|e| e.to_string())?;
+            if self.vision.is_none() {
+                self.vision = Some(MuseGlimmerVisionEncoder::load(&self.dir, &self.guard)?);
+            }
+            let features = self.vision.as_ref().unwrap().encode(image, &self.guard)?;
+            let bytes: Vec<u8> = features.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let buffer = DeviceBuffer::alloc(bytes.len()).map_err(|e| e.to_string())?;
+            bare_cuda::copy_to_device_sync(buffer.as_device_ptr(), &bytes).map_err(|e| e.to_string())?;
+            out.push(VisualRows { pos: *pos, rows: image.rows(), features: Arc::new(buffer) });
+        }
+        Ok(out)
+    }
+
+    /// Store the last turn on SSD, if that is enabled.
+    fn save_turn(&mut self) -> bool {
+        let Some(reasoning) = self.unsaved.take() else { return false };
+        self.cache.finish_turn(&mut self.engine, reasoning).unwrap_or_else(|e| {
+            eprintln!("[muse-prefix-cache] SSD spill failed: {e}");
+            false
+        })
+    }
+
     fn generate(
         &mut self,
         p: &GenerateParams,
+        wire: Option<&WireChat>,
         sampling: &SamplingParams,
         cancelled: &dyn Fn() -> bool,
         event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<(GenOutput, GenerateStats), String> {
-        let ids = request_ids(&self.tok, p, self.capacity())?;
         let started = Instant::now();
-        let cached_tokens = self.engine.prefix_reuse_len(&ids);
+        let image = |src: &str| self.decoded.take(src).map_or_else(|| load_image(src), Ok);
+        let Prompt { ids, images } = request_prompt(&self.tok, p, wire, self.capacity(), &image)?;
+        let (tools, choice) = request_tools(p)?;
+        let schema = request_schema(&p.response_format)?;
+        let forced = matches!(choice, MuseToolChoice::Required | MuseToolChoice::Named(_));
+        if self.vocabulary.is_none() && (schema.is_some() || forced) {
+            self.vocabulary = Some(Arc::new(TokenVocabulary::from_dir(&self.dir)?));
+        }
+        let vocabulary = self.vocabulary.clone();
+        let mut guide =
+            vocabulary.as_deref().and_then(|v| MuseGuide::new(schema.as_ref(), tools, &choice, v));
+
+        self.save_turn();
+        let pick = self.cache.prepare(&mut self.engine, &ids)?;
+        let cached_tokens = pick.reuse;
         if cancelled()
             || !event(StreamEvent::Start {
                 prompt_tokens: ids.len(),
@@ -480,48 +713,57 @@ impl Backend {
         {
             return Err("request cancelled".into());
         }
-        if cached_tokens == 0 {
-            self.engine.reset_caches()?;
-        }
+        // Also clears the rows of a request that was cancelled.
+        let visual = self.visual_rows(&images, cached_tokens)?;
+        self.engine.set_visual_rows(visual)?;
         let mut first = None;
-        // Bound time on the single serving lane between cancellation checks.
-        // Large chunks avoid a full lm_head pass (and an 808 KB D2H copy) per
-        // 32 prompt tokens; see `prefill_chunk_size` for the env override.
-        let chunk = self.options.prefill_chunk;
-        for chunk in ids[cached_tokens..].chunks(chunk) {
+        // Bound the time between cancellation checks on the single serving lane. Only the
+        // last chunk needs logits.
+        let mut chunks = ids[cached_tokens..].chunks(self.options.prefill_chunk).peekable();
+        while let Some(chunk) = chunks.next() {
             if cancelled() {
                 return Err("request cancelled".into());
             }
-            first = Some(self.engine.prefill(chunk)?);
+            if chunks.peek().is_some() {
+                self.engine.prefill_tokens_no_logits(chunk)?;
+            } else {
+                first = Some(self.engine.prefill(chunk)?);
+            }
             if !event(StreamEvent::PrefillTokens(chunk.len())) {
                 return Err("request cancelled".into());
             }
         }
+        self.engine.set_visual_rows(Vec::new())?;
         if cancelled() {
             return Err("request cancelled".into());
         }
+        self.cache.checkpoint_prompt(&mut self.engine)?;
         let mut decoder = self.tok.byte_level_decoder()?;
-        let mut recipient = Recipient::default();
-        let mut stops = StopText::default();
-        let mut matched = None;
+        let mut reply = Reply {
+            parser: p.is_chat.then(|| MuseStreamParser::new(tools, choice, true)),
+            stops: StopText::default(),
+            stop_strings: &sampling.stop,
+            matched: None,
+            separate: false,
+            sent: false,
+            reasoning_tokens: 0,
+            tool_calls: 0,
+        };
         let mut error = None;
         let mut connected = true;
-        let mut reasoning_tokens = 0usize;
         let (proposed_before, accepted_before) = self.engine.dflash2_counts();
         let rounds_before = self.engine.dflash2_rounds();
-        let gen = generate_prefilled_stream(
+        let gen = generate_guided_stream(
             &mut self.engine,
             sampling.history(&ids),
             first.ok_or("empty Muse Glimmer prefill")?,
             p.max_tokens,
             sampling,
+            guide.as_mut().map(|g| g as &mut dyn TokenGuide),
             &mut |tokens| {
                 for &id in tokens {
                     connected = connected && !cancelled() && event(StreamEvent::OutputTokens(1));
                     if !connected {
-                        return false;
-                    }
-                    if matches!(id, 200001 | 200008) {
                         return false;
                     }
                     let delta = match decoder.step(id) {
@@ -531,26 +773,8 @@ impl Backend {
                             return false;
                         }
                     };
-                    let target = if p.is_chat {
-                        recipient.observe(id, &delta)
-                    } else {
-                        Visibility::Content
-                    };
-                    if target == Visibility::Hidden {
-                        continue;
-                    }
-                    if target == Visibility::Reasoning {
-                        reasoning_tokens += 1;
-                        connected = delta.is_empty() || event(StreamEvent::Reasoning(delta));
-                        if !connected {
-                            return false;
-                        }
-                        continue;
-                    }
-                    let (text, stop) = stops.push(delta, &sampling.stop);
-                    matched = stop;
-                    connected = text.is_empty() || event(StreamEvent::Content(text));
-                    if matched.is_some() || !connected {
+                    if !reply.push(id, delta, event) {
+                        connected = reply.matched.is_some();
                         return false;
                     }
                 }
@@ -558,22 +782,15 @@ impl Backend {
             },
             started,
         )?;
+        self.unsaved = Some(reply.reasoning_tokens > 0);
         if let Some(e) = error {
             return Err(e);
         }
-        if connected && !cancelled() && matched.is_none() {
-            let mut tail = std::mem::take(&mut stops.0);
-            if !p.is_chat || recipient.target == Visibility::Content {
-                tail.push_str(&decoder.finish());
-            }
-            if !tail.is_empty() {
-                event(StreamEvent::Content(tail));
-            }
+        if connected && !cancelled() {
+            reply.finish(decoder.finish(), event);
         }
-        let eos = gen
-            .token_ids
-            .last()
-            .is_some_and(|&id| self.engine.is_stop_token(id));
+        let complete = guide.as_ref().is_some_and(MuseGuide::json_complete)
+            || gen.token_ids.last().is_some_and(|&id| self.engine.is_stop_token(id));
         let (proposed, accepted) = self.engine.dflash2_counts();
         let proposed = proposed - proposed_before;
         let accepted = accepted - accepted_before;
@@ -582,19 +799,23 @@ impl Backend {
             prompt_tokens: ids.len(),
             cached_tokens,
             prefix_cache_hit: Some(cached_tokens > 0),
+            ssd_restored: pick.ssd_restored,
+            ssd_spilled: pick.ssd_spilled,
             completion_tokens: gen.token_ids.len(),
             ttft_ms: Some(gen.prefill_ms),
             decode_tok_s: Some(gen.decode_tok_s),
             accept_rate_pct: (proposed > 0).then(|| 100. * accepted as f64 / proposed as f64),
             mean_k: (rounds > 0).then(|| proposed as f64 / rounds as f64),
-            finish_reason: if eos || matched.is_some() {
-                "stop"
-            } else {
+            finish_reason: if !complete && reply.matched.is_none() {
                 "length"
+            } else if reply.tool_calls > 0 {
+                "tool_calls"
+            } else {
+                "stop"
             }
             .into(),
-            stop_sequence: matched.map(str::to_owned),
-            reasoning_tokens: (reasoning_tokens > 0).then_some(reasoning_tokens),
+            stop_sequence: reply.matched.map(str::to_owned),
+            reasoning_tokens: (reply.reasoning_tokens > 0).then_some(reply.reasoning_tokens),
             ..Default::default()
         };
         Ok((gen, stats))
@@ -608,25 +829,54 @@ impl InferenceBackend for Backend {
         Some(self.capacity())
     }
     fn strict_text_api() -> bool {
-        true
+        false
     }
     fn default_reasoning_effort() -> Option<f32> {
         Some(DEFAULT_EFFORT)
     }
+    /// Keeps the key order of tool schemas and arguments, as the template renders them.
+    fn uses_ordered_chat(&self) -> bool {
+        true
+    }
+    fn validate_response_format(format: &ResponseFormat) -> Result<(), String> {
+        request_schema(format).map(|_| ())
+    }
     fn request_validator(&self) -> RequestValidator {
         let tok = self.tok.clone();
         let cap = self.capacity();
-        Arc::new(move |p| request_ids(&tok, p, cap).map(|_| ()))
+        let decoded = self.decoded.clone();
+        Arc::new(move |p| {
+            let prompt = request_prompt(&tok, p, None, cap, &load_image)?;
+            decoded.put(&p.image_urls, prompt.images);
+            Ok(())
+        })
+    }
+    fn after_turn(&mut self) -> bool {
+        self.save_turn()
     }
     fn count_tokens(&mut self, p: &GenerateParams) -> Result<usize, String> {
-        request_ids(&self.tok, p, self.capacity()).map(|v| v.len())
+        self.count_wire_tokens(p, None)
+    }
+    fn count_wire_tokens(&mut self, p: &GenerateParams, wire: Option<&WireChat>) -> Result<usize, String> {
+        let image = |src: &str| self.decoded.take(src).map_or_else(|| load_image(src), Ok);
+        request_prompt(&self.tok, p, wire, self.capacity(), &image).map(|prompt| prompt.ids.len())
     }
     fn generate_stream(
         &mut self,
         p: &GenerateParams,
         event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
-        self.generate_cancellable(p, &|| false, event)
+        self.generate_wire_stream(p, None, event)
+    }
+    /// `event` reports a closed connection at every token and prefill chunk.
+    fn generate_wire_stream(
+        &mut self,
+        p: &GenerateParams,
+        wire: Option<&WireChat>,
+        event: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<GenerateStats, String> {
+        self.generate(p, wire, &super::sampling_params(p), &|| false, event)
+            .map(|(_, stats)| stats)
     }
     fn generate_cancellable(
         &mut self,
@@ -634,7 +884,7 @@ impl InferenceBackend for Backend {
         cancelled: &dyn Fn() -> bool,
         event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
-        self.generate(p, &super::sampling_params(p), cancelled, event)
+        self.generate(p, None, &super::sampling_params(p), cancelled, event)
             .map(|(_, stats)| stats)
     }
 }
@@ -647,18 +897,28 @@ pub(super) fn run(
     sampling: &SamplingParams,
 ) -> Result<(), String> {
     let start = Instant::now();
+    let show_thinking = options.show_thinking;
     let mut backend = Backend::load(dir, String::new(), options, draft)?;
     let load = start.elapsed().as_secs_f64() * 1000.;
-    let mut output = String::new();
-    let (gen, stats) = backend.generate(&p, sampling, &|| false, &mut |ev| {
-        if let StreamEvent::Content(text) = ev {
-            output.push_str(&text);
+    let (mut output, mut reasoning) = (String::new(), String::new());
+    let (gen, stats) = backend.generate(&p, None, sampling, &|| false, &mut |ev| {
+        match ev {
+            StreamEvent::Content(text) => output.push_str(&text),
+            StreamEvent::Reasoning(text) => reasoning.push_str(&text),
+            _ => {}
         }
         true
     })?;
-    println!("=== BARE Inference (muse_glimmer) ===\nCold Load  : {load:.1} ms\nPrompt Toks: {}\nPrefill    : {:.1} ms\nDecode     : {} tokens in {:.1} ms ({:.2} tok/s)",stats.prompt_tokens,gen.prefill_ms,gen.token_ids.len(),gen.decode_ms,gen.decode_tok_s);
+    backend.save_turn();
+    println!("=== BARE Inference (muse_glimmer) ===\nCold Load  : {load:.1} ms\nPrompt Toks: {} ({} cached)\nPrefill    : {:.1} ms\nDecode     : {} tokens in {:.1} ms ({:.2} tok/s)",stats.prompt_tokens,stats.cached_tokens,gen.prefill_ms,gen.token_ids.len(),gen.decode_ms,gen.decode_tok_s);
+    if let (Some(rate), Some(k)) = (stats.accept_rate_pct, stats.mean_k) {
+        println!("DFlash-2   : {rate:.1}% of drafts accepted, {k:.1} per round");
+    }
     if !p.is_chat {
         println!("Token IDs  : {:?}", gen.token_ids);
+    }
+    if show_thinking && !reasoning.is_empty() {
+        println!("Reasoning  : {reasoning}");
     }
     println!("Output     : {output}");
     Ok(())
@@ -682,7 +942,7 @@ pub(super) fn bench(
     });
     let mut backend = Backend::load(dir, String::new(), options, draft)?;
     let load = start.elapsed().as_secs_f64() * 1000.;
-    let ids = request_ids(&backend.tok, &p, backend.capacity())?;
+    let ids = request_prompt(&backend.tok, &p, None, backend.capacity(), &load_image)?.ids;
     let json_out = opts.json_out.map(str::to_owned);
     let report = bench_engine(
         dir,
@@ -717,7 +977,7 @@ fn set_execution(value: &mut serde_json::Value, label: &str, mode: ExecMode) {
     value["execution"] = json!({
         "mode": mode.as_str(),
         "dense": "nvfp4",
-        "reordered_ops": [],
+        "reordered_ops": reordered_ops(mode),
         "label": label,
     });
 }
@@ -741,199 +1001,5 @@ fn with_execution(report: String, label: &str, mode: ExecMode) -> String {
     out
 }
 
-#[test]
-#[ignore = "requires MUSE_GLIMMER_DIR tokenizer"]
-fn muse_glimmer_default_chat_request() {
-    let dir = std::env::var_os("MUSE_GLIMMER_DIR").unwrap();
-    let tok = tokenizer(Path::new(&dir)).unwrap();
-    let mut p = prompt("Hello".into(), true, None, None, 128);
-    // Both interactive chat and HTTP enable this server-side option by default.
-    p.refusal_guard = true;
-    let ids = request_ids(&tok, &p, DEFAULT_CONTEXT).unwrap();
-    assert_eq!(ids.first(), Some(&200000));
-    assert!(tok.decode(&ids, false).unwrap().contains("Current date: "));
-    assert!(request_ids(&tok, &p, ids.len() - 1).is_err());
-    p.reasoning_effort = 0.;
-    assert!(request_ids(&tok, &p, DEFAULT_CONTEXT).is_err());
-    p.reasoning_effort = 0.2;
-    p.tools = Some(vec![json!({"type":"function"})]);
-    assert!(request_ids(&tok, &p, DEFAULT_CONTEXT).is_err());
-}
-
-#[test]
-fn muse_glimmer_recipient_boundaries() {
-    let mut recipient = Recipient::default();
-    let (mut content, mut reasoning) = (String::new(), String::new());
-    for (id, delta) in [
-        (1, " to=user"),
-        (2, "                        "),
-        (3, "self"),
-        (200023, "<|message|>"),
-        (4, "malformed"),
-        (200007, "<|eom|>"),
-        (1, " to="),
-        (2, "garbage"),
-        (200023, "<|message|>"),
-        (3, "hidden"),
-        (200007, "<|eom|>"),
-        (200022, "<|start|>"),
-        (4, "assistant"),
-        (5, " to=user"),
-        (200023, "<|message|>"),
-        (6, "answer"),
-        (200008, "<|eot|>"),
-        (200022, "<|start|>"),
-        (4, "assistant"),
-        (5, " to=self"),
-        (200023, "<|message|>"),
-        (6, "thinking"),
-        (200007, "<|eom|>"),
-        (200022, "<|start|>"),
-        (4, "assistant"),
-        (5, " to=commentary"),
-        (200023, "<|message|>"),
-        (6, "working"),
-        (200007, "<|eom|>"),
-    ] {
-        match recipient.observe(id, delta) {
-            Visibility::Content => content.push_str(delta),
-            Visibility::Reasoning => reasoning.push_str(delta),
-            Visibility::Hidden => {}
-        }
-    }
-    assert_eq!(content, "answerworking");
-    assert_eq!(reasoning, "thinking");
-}
-
-#[test]
-fn muse_glimmer_prefill_chunk_env_is_clamped() {
-    assert_eq!(clamp_prefill_chunk(1), 32);
-    assert_eq!(clamp_prefill_chunk(31), 32);
-    assert_eq!(clamp_prefill_chunk(1024), 1024);
-    assert_eq!(clamp_prefill_chunk(4096), 4096);
-    assert_eq!(clamp_prefill_chunk(999_999), 4096);
-    let options = MuseOptions {
-        prefill_chunk: clamp_prefill_chunk(2),
-        ..Default::default()
-    };
-    assert_eq!(options.prefill_chunk, 32);
-    assert!(options.validate().is_ok());
-    assert!(MuseOptions {
-        prefix_slots: Some(4),
-        ..Default::default()
-    }
-    .validate()
-    .is_err());
-    assert!(MuseOptions {
-        prefix_slots: Some(1),
-        ..Default::default()
-    }
-    .validate()
-    .is_ok());
-    let fast = MuseOptions {
-        exec_mode: ExecMode::Fast,
-        ..Default::default()
-    };
-    assert_eq!(fast.execution_label(), "mode=fast; dense=nvfp4; reordered-ops=none");
-}
-
-#[test]
-fn muse_glimmer_bench_json_reports_execution_mode() {
-    let report = "Output Hash: abc\nBARE_BENCH_JSON {\"output_hash\":\"abc\"}\n";
-    let patched = with_execution(report.to_owned(), "mode=exact; dense=nvfp4; reordered-ops=none", ExecMode::Exact);
-    let line = patched.lines().find(|l| l.starts_with("BARE_BENCH_JSON ")).unwrap();
-    let v: serde_json::Value = serde_json::from_str(line["BARE_BENCH_JSON ".len()..].trim()).unwrap();
-    assert_eq!(v["execution_mode"], "exact");
-    assert_eq!(v["execution"]["mode"], "exact");
-    assert_eq!(v["execution"]["dense"], "nvfp4");
-    assert_eq!(v["execution"]["reordered_ops"].as_array().unwrap().len(), 0);
-    assert_eq!(v["output_hash"], "abc");
-}
-
-#[test]
-#[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
-fn muse_glimmer_serving_reports_drafts_per_request() {
-    let dir = std::env::var_os("MUSE_GLIMMER_DIR").unwrap();
-    let draft = std::env::var_os("MUSE_GLIMMER_ASSISTANT").unwrap();
-    let steps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let observed = steps.clone();
-    let _subscription = startup::observe(
-        false,
-        |n| n.to_string(),
-        move |event| {
-            if let Event::Step(step) = event {
-                observed.borrow_mut().push(step);
-            }
-        },
-    );
-    let options = MuseOptions {
-        context: Some(64),
-        ..Default::default()
-    };
-    let mut backend = Backend::load(
-        Path::new(&dir),
-        String::new(),
-        options,
-        Some((PathBuf::from(&draft), 4)),
-    )
-    .unwrap();
-    let mut prompt = vec![954, 7963, 323, 11698, 373];
-    let mut p = GenerateParams {
-        prompt_ids: Some(prompt.clone()),
-        max_tokens: 16,
-        ..Default::default()
-    };
-    let (gen, stats) = backend
-        .generate(&p, &SamplingParams::default(), &|| false, &mut |_| true)
-        .unwrap();
-    let (proposed, accepted) = backend.engine.dflash2_counts();
-    assert!(accepted > 0);
-    assert_eq!(
-        stats.accept_rate_pct,
-        Some(100. * accepted as f64 / proposed as f64)
-    );
-    assert!(matches!(stats.mean_k, Some(k) if k > 0. && k <= 4.));
-    assert_eq!(
-        *steps.borrow(),
-        [Step::Plan, Step::Weights, Step::Dflash, Step::Cache]
-    );
-    prompt.extend_from_slice(&gen.token_ids);
-    p.prompt_ids = Some(prompt);
-    p.max_tokens = 2;
-    let (_, next) = backend
-        .generate(&p, &SamplingParams::default(), &|| false, &mut |_| true)
-        .unwrap();
-    assert!(next.cached_tokens > 0);
-    assert_eq!((next.accept_rate_pct, next.mean_k), (None, None));
-}
-
-#[test]
-#[ignore = "requires GB10 and MUSE_GLIMMER_DIR"]
-fn muse_glimmer_cancel_prefill() {
-    let dir = std::env::var_os("MUSE_GLIMMER_DIR").unwrap();
-    let chunk = prefill_chunk_size();
-    let prompt_len = chunk * 2;
-    let options = MuseOptions {
-        context: Some(prompt_len),
-        prefill_chunk: chunk,
-        ..Default::default()
-    };
-    let mut backend = Backend::load(Path::new(&dir), String::new(), options, None).unwrap();
-    let p = GenerateParams {
-        prompt_ids: Some(vec![42; prompt_len]),
-        max_tokens: 1,
-        ..Default::default()
-    };
-    let mut progress = 0;
-    let result = backend.generate_stream(&p, &mut |ev| {
-        if let StreamEvent::PrefillTokens(n) = ev {
-            progress += n;
-            return false;
-        }
-        true
-    });
-    assert!(matches!(result, Err(e) if e.contains("cancelled")));
-    assert_eq!(progress, chunk, "cancellation stops after the first chunk");
-    assert!(progress < prompt_len);
-    assert_eq!(backend.engine.pos(), progress);
-}
+#[cfg(test)]
+mod tests;

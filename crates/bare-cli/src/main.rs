@@ -65,7 +65,8 @@ USAGE
     bare serve <model_dir_or_hf_repo> [options]
 
 Model and speed
-    --spec  --drafter <dflash2|dspark|solospec[:dir]|path>  --draft-steps <auto|1..=7>
+    --spec  --drafter <dflash2|dspark|solospec[:dir]|path>
+    --draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)
     Qwen3.8 SoloSpec: use temperature 0 for greedy drafts. Press m to see counts.
     Muse Glimmer: --drafter <assistant_dir> uses DFlash-2 for greedy requests.
     -mtp <1..=3>  (qwen3_5; --mtp defaults to 1)
@@ -155,7 +156,8 @@ fn parse_u64_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<u64, S
         .map_err(|_| format!("invalid integer for {flag}: {next}"))
 }
 
-/// Parses `--draft-steps <auto|1..=7>`; `auto` maps to `DRAFT_STEPS_AUTO`.
+/// Parses `--draft-steps <auto|1..=15>`; `auto` maps to `DRAFT_STEPS_AUTO`. Only Muse
+/// Glimmer verifies more than seven proposals, see [`check_draft_steps`].
 fn parse_draft_steps_flag(args: &[String], idx: &mut usize) -> Result<usize, String> {
     let next = args
         .get(*idx + 1)
@@ -165,9 +167,16 @@ fn parse_draft_steps_flag(args: &[String], idx: &mut usize) -> Result<usize, Str
         return Ok(DRAFT_STEPS_AUTO);
     }
     match next.parse::<usize>() {
-        Ok(k) if (1..=7).contains(&k) => Ok(k),
-        _ => Err(format!("--draft-steps must be auto or 1..=7, got {next}")),
+        Ok(k) if (1..=15).contains(&k) => Ok(k),
+        _ => Err(format!("--draft-steps must be auto or 1..=7 (1..=15 for Muse Glimmer), got {next}")),
     }
+}
+
+pub(crate) fn check_draft_steps(kind: ModelKind, steps: usize) -> Result<(), String> {
+    if kind != ModelKind::MuseGlimmer && steps != DRAFT_STEPS_AUTO && steps > 7 {
+        return Err(format!("--draft-steps must be auto or 1..=7, got {steps}"));
+    }
+    Ok(())
 }
 
 /// FNV-1a over little-endian token ids, for quick greedy-parity checks across runs.
@@ -660,7 +669,7 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
             "--fp8-dense" => fp8_dense = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare inspect <model_dir> [--max-seq-len <N> (qwen3_5)] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--drafter <dflash2|dflash2_dir> (Muse Glimmer auto-discovers its assistant)] [--draft-steps <auto|1..=7>] [--mode <exact|fast>] [--fp8-dense] [--max-mem-gb <N>] [--lora <[name=]path>] [--default-lora <name>] [--lora-scale <f32>] [--lora-merge]"
+                    "USAGE: bare inspect <model_dir> [--max-seq-len <N> (qwen3_5)] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--drafter <dflash2|dflash2_dir> (Muse Glimmer auto-discovers its assistant)] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--mode <exact|fast>] [--fp8-dense] [--max-mem-gb <N>] [--lora <[name=]path>] [--default-lora <name>] [--lora-scale <f32>] [--lora-merge]"
                 );
                 return Ok(());
             }
@@ -675,6 +684,7 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare inspect <model_dir_or_hf_repo>"))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), true, mtp != 0)?;
     let kind = ModelKind::detect(&dir)?;
+    check_draft_steps(kind, draft_steps)?;
     if kind == ModelKind::Qwen35 {
         return qwen35_cli::inspect(&dir, context, mem_cfg, mtp);
     }
@@ -1202,7 +1212,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7>] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N>] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--nvfp4-kv] [--show-thinking]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N>] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--nvfp4-kv] [--show-thinking]"
                 );
                 return Ok(());
             }
@@ -1216,15 +1226,22 @@ fn run_inference(args: &[String]) -> Result<(), String> {
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
     let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
+    check_draft_steps(kind, draft_steps)?;
     if kind == ModelKind::MuseGlimmer {
         muse_glimmer_cli::check_flags(args, use_spec)?;
-        if raw_prompt && (system.is_some() || reasoning_effort.is_some()) {
-            return Err("--system and --reasoning-effort require a chat prompt".into());
+        if raw_prompt
+            && (system.is_some() || reasoning_effort.is_some() || json_schema.is_some() || !images.is_empty())
+        {
+            return Err("--system, --reasoning-effort, --json-schema and --image require a chat prompt".into());
         }
         if let Some(value) = reasoning_effort {
             muse_glimmer_cli::effort_name(value)?;
         }
-        let request = muse_glimmer_cli::prompt(prompt, !raw_prompt, system, reasoning_effort, max_tokens);
+        let mut request = muse_glimmer_cli::prompt(prompt, !raw_prompt, system, reasoning_effort, max_tokens);
+        if let Some(spec) = &json_schema {
+            request.response_format = muse_glimmer_cli::schema_format(spec)?;
+        }
+        request.image_urls = images.into_iter().map(muse_glimmer_cli::fetch_image).collect::<Result<_, _>>()?;
         let draft = muse_glimmer_cli::assistant(&drafter_choice, draft_steps, &dir);
         let ssd = if muse_ssd_dir.is_none() && muse_ssd_bytes.is_none() {
             None
@@ -1532,7 +1549,7 @@ USAGE
                [--ctx <2k,8k,32k,64k,128k>] [--max-ctx <N>]
                [--reasoning-effort <level>] [--json [<file>]] [--json-out <file>] [--no-color]
     bare bench <model_dir_or_hf_repo> [--tokens <N>] [--warmup <N>] [--iters <N>]
-               [--max-seq-len <N>] [--draft-steps <auto|1..=7>]
+               [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)]
                [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>]
                [--chat [--reasoning-effort <level>]] [--mtp <1..=3> (qwen3_5)]
                [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>]
@@ -1852,6 +1869,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         .unwrap_or(0.9);
     let model_spec = model_dir.expect("model path is set");
     let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
+    check_draft_steps(kind, draft_steps)?;
     if kind == ModelKind::MuseGlimmer {
         muse_glimmer_cli::check_flags(args, use_spec)?;
         if reasoning_raw.is_some() {
@@ -3728,6 +3746,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         engine_options.use_spec,
         mtp,
     )?;
+    check_draft_steps(kind, engine_options.draft_steps)?;
     let qwen4 = is_qwen4_dir(&dir);
     if !qwen4 {
         if batch_lanes > MAX_LANES {
@@ -3743,16 +3762,16 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     }
     if kind == ModelKind::MuseGlimmer {
         muse_glimmer_cli::check_flags(args, engine_options.use_spec)?;
-        if batch_lanes != 1 || prefix_slots.is_some_and(|n| n != 1) {
-            return Err("Muse Glimmer supports one live sequence and one resident prefix".into());
+        if batch_lanes != 1 {
+            return Err("Muse Glimmer supports one live sequence (--batch-lanes 1)".into());
         }
         ui.single_lane(matches!(engine_options.drafter_choice, DrafterChoice::Dflash2(_)));
-        serve_config.execution = Some(format!("mode={}; dense=nvfp4; reordered-ops=none", engine_options.exec_mode));
         let backend = muse_glimmer_cli::Backend::for_chat(
             &dir, model_spec.to_string_lossy().trim_end_matches('/').to_owned(), &engine_options,
         )?;
+        serve_config.execution = Some(backend.execution_label());
         if serve_config.on_listening.is_none() {
-            println!("bare serve listening on http://{bind_addr} (muse_glimmer text, max_seq_len={})", backend.capacity());
+            println!("bare serve listening on http://{bind_addr} (muse_glimmer, max_seq_len={})", backend.capacity());
         }
         return serve_http_with_config(&bind_addr, backend, serve_config);
     }

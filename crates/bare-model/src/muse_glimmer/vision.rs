@@ -12,6 +12,13 @@ use std::{path::Path, sync::Mutex};
 pub const IMAGE_TOKEN_ID: u32 = 200092;
 pub const EMBEDDING_WIDTH: usize = 6656;
 pub struct MuseGlimmerImageProcessor;
+/// `bytes` as an image source for [`MuseGlimmerImageProcessor::from_source`].
+pub fn data_uri(bytes: &[u8]) -> String {
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    format!("data:application/octet-stream;base64,{data}")
+}
+
 pub struct Patches {
     pub grid_thw: [u32; 3],
     pub values: Vec<u16>,
@@ -266,10 +273,10 @@ pub enum VisionStage {
 }
 
 struct Workspace {
-    arena: UnifiedArena,
-    stream: CudaStream,
     start: CudaEvent,
     end: CudaEvent,
+    stream: CudaStream,
+    arena: UnifiedArena,
 }
 
 // Pixels, residual and temporary rows, three attention operands, MLP expansion,
@@ -287,11 +294,22 @@ pub struct MuseGlimmerVisionEncoder {
     adapter1: Linear,
     adapter2: Linear,
     projection: Linear,
+    // Keep the primary CUDA context alive until workspace, kernels and weights drop.
+    _ctx: bare_cuda::CudaContext,
+}
+
+impl Drop for MuseGlimmerVisionEncoder {
+    fn drop(&mut self) {
+        let _ = self._ctx.set_current();
+    }
 }
 
 impl MuseGlimmerVisionEncoder {
     pub fn load(dir: impl AsRef<Path>, guard: &MemoryGuard) -> Result<Self, String> {
         use DType::*;
+        let dev = bare_cuda::CudaDevice::get(0).map_err(err)?;
+        let ctx = bare_cuda::CudaContext::primary(&dev).map_err(err)?;
+        ctx.set_current().map_err(err)?;
         let archive =
             SafetensorsArchive::open(dir.as_ref().join("model-00005-of-00005.safetensors"))?;
         let kernels = VisionKernels::load()?;
@@ -441,6 +459,7 @@ impl MuseGlimmerVisionEncoder {
             workspace: Mutex::new(workspace),
             kernels,
             _weights: arena,
+            _ctx: ctx,
         })
     }
 

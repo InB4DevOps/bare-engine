@@ -7,6 +7,7 @@ use std::path::Path;
 
 pub mod cache;
 mod engine;
+pub mod guide;
 pub mod protocol;
 pub mod vision;
 pub use engine::{DraftLayout, KvLayout, MuseGlimmerEngine, VisualRows, DEFAULT_SHORTLIST};

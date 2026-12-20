@@ -42,14 +42,17 @@ pub use dspark::{
     StructuredGenOutput, DRAFT_STEPS_AUTO,
 };
 pub use engine::paged_batch::{InklingBatchEngine, PagedKvPool, DEFAULT_POOL_TOKENS, MAX_LANES};
-pub use exec_mode::ExecMode;
+pub use exec_mode::{ExecMode, MUSE_FAST_OPS};
 pub use engine::{EngineSnapshot, GenOutput, InklingEngine, DEFAULT_PREFILL_B, MAX_PREFILL_B, MAX_VERIFY_B};
 pub use lookup::SuffixLookup;
 pub use lora::{
     compute_adapter_fingerprint, inspect_lora_dir, AdapterFingerprint, LoraAdapterInfo,
     LoraAdapterSpec, BASE_ADAPTER_FP, MAX_LORA_RANK,
 };
-pub use model_engine::{generate_stream, generate_stream_after, BareModelEngine, ModelKind, SpecTargetEngine, TapSink};
+pub use model_engine::{
+    generate_guided_stream, generate_stream, generate_stream_after, BareModelEngine, ModelKind, SpecTargetEngine,
+    TapSink, TokenGuide,
+};
 pub use muse_glimmer::{
     render_muse_glimmer_chat, MuseGlimmerBinding, MuseGlimmerChatOptions, MuseGlimmerConfig, MuseGlimmerEngine,
     MuseGlimmerLayerNames,

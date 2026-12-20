@@ -1214,7 +1214,7 @@ impl TokenVocabulary {
         }
     }
 
-    fn piece(&self, token: u32) -> Option<&[u8]> {
+    pub(crate) fn piece(&self, token: u32) -> Option<&[u8]> {
         self.pieces.get(token as usize)?.as_deref()
     }
 
@@ -1457,7 +1457,12 @@ impl<'a> StructuredSampler<'a> {
     pub(crate) fn probabilities(
         &mut self, logits: &[f32], vocab_size: usize, params: &SamplingParams,
     ) -> Result<Vec<f32>, String> {
-        let logits = &logits[..logits.len().min(vocab_size)];
+        self.fill_mask(&logits[..logits.len().min(vocab_size)])?;
+        Ok(params.probs(&self.masked, self.masked.len(), &self.history, &[]))
+    }
+
+    /// Copy the logits of allowed tokens to `masked`; the others are negative infinity.
+    fn fill_mask(&mut self, logits: &[f32]) -> Result<(), String> {
         let can_finish = self.boundary.is_none() && self.state.can_finish();
         self.masked.resize(logits.len(), f32::NEG_INFINITY);
         self.masked.fill(f32::NEG_INFINITY);
@@ -1482,7 +1487,14 @@ impl<'a> StructuredSampler<'a> {
         if !self.masked.iter().any(|score| score.is_finite()) {
             return Err("no finite logits satisfy the structured output grammar".into());
         }
-        Ok(params.probs(&self.masked, self.masked.len(), &self.history, &[]))
+        Ok(())
+    }
+
+    /// Set the logits of tokens that the grammar rejects to negative infinity.
+    pub fn mask(&mut self, logits: &mut [f32]) -> Result<(), String> {
+        self.fill_mask(logits)?;
+        logits.copy_from_slice(&self.masked);
+        Ok(())
     }
 
     pub fn accept(&mut self, token: u32) -> Result<StructuredEvent, String> {

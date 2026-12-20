@@ -59,7 +59,7 @@ Standalone engine options
     --max-seq-len <N>  --exact-prefill  --max-mem-gb <N>  --mode <exact|fast>
     --ssd-cache-dir <path>  --ssd-cache-gb <float>
     Muse Glimmer: --drafter dflash2 auto-discovers the sibling assistant;
-    --prefix-slots <auto|1>  --nvfp4-kv  --show-thinking  (stored for Wave 2)
+    --draft-steps <auto|1..=15>  --prefix-slots <auto|N>  --nvfp4-kv
 
 HTTP mode defaults to BARE_CHAT_URL or http://127.0.0.1:8080, and uses BARE_API_KEY.
 Enter /help in chat for interactive commands. End a line with \\ to continue it.";
@@ -243,6 +243,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         let (dir, kind) = resolve_decode_model(
             Path::new(model), &engine.drafter_choice, engine.use_spec, options.mtp,
         )?;
+        crate::check_draft_steps(kind, engine.draft_steps)?;
         let ssd = engine.ssd_config()?;
         let (backend, max_seq_len): (Box<dyn InferenceBackend>, _) = match kind {
             ModelKind::MuseGlimmer => {
