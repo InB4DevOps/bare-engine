@@ -143,7 +143,12 @@ impl MuseGlimmerEngine {
 
     /// Project one BF16 tile through several matrices. Clobbers the quantized
     /// input scratch, which is free outside the MLP.
-    fn wide_linears(&self, x: u64, outs: &[(&Matrix, u64)], rows: u32) -> Result<(), CudaError> {
+    pub(super) fn wide_linears(
+        &self,
+        x: u64,
+        outs: &[(&Matrix, u64)],
+        rows: u32,
+    ) -> Result<(), CudaError> {
         let s = &self.stream;
         let k = outs[0].0.k as u32;
         if self.prefill.mode == ExecMode::Fast {

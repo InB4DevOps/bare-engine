@@ -143,10 +143,20 @@ unsafe impl Send for MuseGlimmerKernels {}
 
 #[test]
 fn muse_glimmer_rejects_projection_index_overflow_before_launch() {
-    // At channel 131072 the first 16-bit weight word would be at offset 2^31.
-    assert!(MuseGlimmerKernels::check_projection(65536, 131080, 32, true).is_err());
+    // Keep channels tile-aligned so that shape validation alone can't pass this test.
+    for rows in [32, 64, 128, 512] {
+        for packed in [false, true] {
+            assert!(MuseGlimmerKernels::check_projection(65536, 524288, rows, packed).is_err());
+            // The staged launch uses one grid.y block per 16 or 32 channels.
+            let channels = if packed { 32 } else { 16 };
+            assert!(
+                MuseGlimmerKernels::check_projection(512, 65536 * channels, rows, packed).is_err()
+            );
+        }
+    }
+    assert!(MuseGlimmerKernels::check_projection(512, 32, u32::MAX - 31, true).is_err());
     assert!(MuseGlimmerKernels::check_projection(512, 1 << 27, 32, true).is_err());
-    assert!(MuseGlimmerKernels::check_projection(1 << 27, 8, 32, true).is_err());
+    assert!(MuseGlimmerKernels::check_projection(1 << 27, 32, 32, true).is_err());
 }
 
 /// Output channels per warp; `channels` in `muse_glimmer_decode.cuh`.
@@ -247,8 +257,10 @@ impl MuseGlimmerKernels {
                 op: "muse_glimmer_projection",
             });
         }
-        // CUDA indexes input/output rows and packed weights with signed ints.
-        if k.max(n).checked_mul(rows as i32).is_none()
+        // CUDA indexes rows and packed weights with signed ints. Staged
+        // projections also launch one grid.y block per output tile.
+        if rows > (i32::MAX / k.max(n)) as u32
+            || wide && n / outputs > 65535
             || (k / 16).checked_mul(n).is_none()
             || (n as u32).checked_mul(32).is_none()
         {

@@ -69,16 +69,22 @@ is opt-in, uses the same precision (no FP8 activations), and reorders only the
 sums reported in `FAST_OPS` / the bench `execution` object and HTTP
 `X-Bare-Execution` header:
 
-- EXACT prefill uses 512-row tiles with TMA/NVFP4 staging, 128-row KV writes
+- EXACT prefill uses tiles of up to 512 rows with TMA/NVFP4 staging, 128-row KV writes
   and exact FP4 Tensor Core single-block products accumulated in FP32 reference
   order. Rows that need no prediction stop at the last layer's K and V.
 - FAST prefill uses native `m16n8k64` `mxf4nvf4` MLPs, BF16 MMA projections and
   causal Flash attention, and reaches about 5x EXACT prefill throughput (measured
   4.95x at 2K, 5.00x at 8K and 5.30x at 32K).
-- `bare run`, `chat` and `serve` prefill in 1024-token chunks using
-  `prefill_tokens_no_logits` for every chunk except the last (skipping the
-  final norm, LM-head pass and synchronous logits copy); override with
-  `--prefill-chunk <32..=4096>` or `BARE_MUSE_PREFILL_CHUNK`.
+- `bare run`, `chat` and `serve` process 128 tokens per chunk in EXACT and
+  1024 in FAST. Only the final chunk runs the output norm, LM head and logits
+  copy. Intermediate chunks wait for target and assistant KV writes before
+  reporting progress. Chat and serving can cancel between chunks. Override
+  the chunk size with `BARE_MUSE_PREFILL_CHUNK` or
+  `bare run --prefill-chunk <32..=4096>`. Larger chunks can improve throughput
+  at the cost of waiting longer for cancellation.
+- For wide EXACT prefill, each DFlash-2 layer packs the target features once
+  for both key and value projections. Short tails and decode use the existing
+  fused projections.
 - Decode uses 16-row exact DFlash-2 verification, fused sibling projections,
   gate/up/SwiGLU and norm kernels, and grouped split-K GQA-16 Flash-Decode.
   In FAST mode the M=1..=16 step/verify kernels use Tensor Cores.
@@ -127,7 +133,75 @@ bare serve "$MODEL" --max-mem-gb 64 --port 8080 \
 - Not supported for this checkpoint: LoRA adapters, FP8 dense projections,
   alternate prefill exactness flags, multi-lane serving and vision video.
 
-## Verified GB10 benchmarks
+## Uncached EXACT chat on GB10
+
+The [PR #47 prompts](https://github.com/thefullctx/bare-engine/pull/47) render
+to 2,048 tokens each with the template date pinned to `2026-12-19`. Use the
+official target (`10be8b0`) and assistant (`29586ef`), default BF16 KV and
+fresh release processes. Repeat with `2k-code.stdin` and with
+`--drafter "$MUSE_GLIMMER_ASSISTANT"` pointing at the local assistant for
+each prompt:
+
+```bash
+bare chat "$MODEL" --temperature 0 --reasoning-effort low --max-tokens 256 \
+  --max-seq-len 33024 --max-mem-gb 64 --no-color < 2k-prose.stdin
+```
+
+Median input tok/s over three alternating pairs (AB, BA, AB), calculated
+as `2,048,000 / (TTFT_ms − queued_ms)` using the CLI's displayed timings.
+The v0.9.3 column is a single control per case with its 1,024-token default.
+
+| Prompt | Mode | #47 (`9d6c725`) | v0.9.3 (`eb0c9db`) | This build | Gain vs #47 |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Prose | Target only | 171.74 | 491.48 | 471.67 | +174.64% |
+| Rust | Target only | 171.91 | 488.90 | 471.45 | +174.24% |
+| Prose | DFlash-2 auto | 167.24 | 476.17 | 457.04 | +173.29% |
+| Rust | DFlash-2 auto | 167.20 | 476.17 | 454.81 | +172.02% |
+
+Median CLI TTFT was 4.58–4.61 s. Target-only decode reached 12.9 tok/s
+for both prompts. With v0.9.3's wider verification tree, DFlash-2 decoded
+31.1 tok/s on prose (16.0% acceptance) and 73.4 on Rust (48.0% acceptance).
+
+Separate captures matched all 1,024 greedy token IDs against PR #47,
+including hidden tokens. Prose probes at 256, 513 and 1,024 input tokens
+matched another 384 IDs across both modes. All runs had zero prefix reuse.
+
+The CLI can now report the first reasoning event before answer text appears.
+For a like-for-like comparison, we timed the first answer byte from prompt
+submission in a loaded process (one separate replay per case):
+
+| Prompt | Target only, #47 → here | DFlash-2 auto, #47 → here |
+| :--- | ---: | ---: |
+| Prose | 20.96 → 12.68 s | 15.70 → 7.18 s |
+| Rust | 15.82 → 7.93 s | 13.62 → 5.23 s |
+
+Most of the gain over #47 comes from the wide kernels in v0.9.3. To compare
+the same chunk sizes, we reran the prose prompt with DFlash-2 and one output
+token (median of three alternating pairs). At 128 tokens per chunk, throughput
+was 456.53 tok/s on v0.9.3 and 458.47 here. With `BARE_MUSE_PREFILL_CHUNK=1024`
+it was 476.28 and 478.06 tok/s, respectively. The 128-token default trades
+about 4% throughput in this case for more frequent cancellation checks.
+
+We requested cancellation 2 ms into a chunk at positions 0, 1,024 and
+1,920 of the 2,048-token prose prompt. These are median / worst observed
+milliseconds from setting the flag through return and GPU completion
+(three trials per position, loaded backend):
+
+| Default chunk | Target only | DFlash-2 auto |
+| :--- | ---: | ---: |
+| PR #47 (32) | 183 / 203 | 189 / 218 |
+| v0.9.3 (1,024) | 1,996 / 2,178 | 2,057 / 2,244 |
+| This build (128) | 270 / 296 | 278 / 306 |
+
+The committed prefix matched reported progress. Resuming after the last
+cancellation in each trial reproduced the first eight greedy IDs.
+
+At 33,024 positions the engine arenas use 15.191 GiB target-only or
+17.077 GiB with DFlash-2, the same as v0.9.3. Optional ring checkpoints
+add 82.8 or 132.8 MiB respectively. These figures exclude other allocations
+and do not measure peak process memory.
+
+## Earlier GB10 benchmarks (v0.9.3 integration)
 
 Measured on 2026-12-20 on one NVIDIA DGX Spark (GB10, 128 GB unified memory,
 `sm_121a`), driver `580.178.04`, CUDA `13.0.88`, BARE `0.9.2`. Target is
@@ -192,7 +266,7 @@ Output hashes were identical across all three arms at each size: `21993a6370b522
 (2K), `51e2ce322dedef71` (8K), `05f71cbedff81ed8` (32K). DFlash-2 prefill at 2K/8K also
 matched (`21993a6370b522e4` / `51e2ce322dedef71`) in both EXACT and FAST.
 
-### `bare run` 1024-token chunking check
+### `bare run` 1024-token chunking check (v0.9.3)
 
 `bare bench` bypasses `Backend::generate`'s chunk loop; `bare run` exercises it. On an
 exact 2,048-token raw prompt with `--max-tokens 1`, every path emitted token ID `[262]`:
@@ -205,8 +279,8 @@ exact 2,048-token raw prompt with `--max-tokens 1`, every path emitted token ID 
 | integrated EXACT, `--prefill-chunk 32` | 8658.5 |
 | integrated FAST, default chunk 1024 | 810.4 |
 
-The default matches explicit 1024 within 0.1%; 32-token chunks are 2.2x slower due to 64
-launches, and the old 98ca674 path is 2.94x slower than the default.
+The v0.9.3 default matched explicit 1024 within 0.1%; 32-token chunks were 2.2x slower
+due to 64 launches, and the old 98ca674 path was 2.94x slower than that default.
 `crates/bare-cli/src/muse_glimmer_cli.rs::generate` calls `prefill_tokens_no_logits` on
 every chunk before the last and `prefill` (logits) only on the last chunk.
 

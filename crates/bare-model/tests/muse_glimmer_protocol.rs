@@ -5,9 +5,6 @@ use bare_model::muse_glimmer::protocol::{
 use serde_json::json;
 use std::process::Command;
 
-const PY: &str = "/home/decapostos/.local/opt/tensorfold-studio/venv/bin/python";
-const TMPL: &str = "/home/decapostos/models/Muse-Glimmer-1.5-30B-NVFP4/chat_template.jinja";
-
 fn python_render(messages: &str, options: &str) -> String {
     let script = r#"
 import json, sys
@@ -22,8 +19,11 @@ opts.setdefault("add_generation_prompt", True)
 opts.setdefault("bos_token", "<|begin_of_text|>")
 print(compiled.render(messages=messages, tools=tools, **opts), end="")
 "#;
-    let out = Command::new(PY)
-        .args(["-c", script, TMPL, messages, options])
+    let dir = std::env::var_os("MUSE_GLIMMER_DIR").expect("set MUSE_GLIMMER_DIR for Jinja parity");
+    let out = Command::new(std::env::var_os("PYTHON").unwrap_or_else(|| "python3".into()))
+        .args(["-c", script])
+        .arg(std::path::Path::new(&dir).join("chat_template.jinja"))
+        .args([messages, options])
         .output()
         .expect("python jinja render");
     assert!(
