@@ -1,3 +1,10 @@
+## Latest Benchmark Suites
+
+- **Muse Glimmer 1.5 30B NVFP4 (`v0.9.3`):** [v0.9.3-muse-glimmer/README.md](v0.9.3-muse-glimmer/README.md) · [bare-muse-glimmer-1.5-benchmark.png](bare-muse-glimmer-1.5-benchmark.png) · [reference/muse-glimmer-1.5-30b-nvfp4.json](reference/muse-glimmer-1.5-30b-nvfp4.json)
+- **Qwen4-35B-A3B (`v0.9.1`):** [v0.9-qwen4/README.md](v0.9-qwen4/README.md) · [bare-qwen4-decode-benchmark.png](bare-qwen4-decode-benchmark.png) · [bare-qwen4-prefill-benchmark.png](bare-qwen4-prefill-benchmark.png)
+
+---
+
 # BARE v0.4 Benchmark Guide (DGX Spark / GB10)
 
 `scripts/bench_compare.py` benchmarks any OpenAI-compatible `/v1/chat/completions` server using only Python 3's standard library across three 2K-token workloads (`PROSE_2K_PROMPT`, `CODE_2K_PROMPT`, and `CODE_RUST_IMPL_PROMPT`), measuring:

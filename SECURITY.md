@@ -6,7 +6,7 @@ Use **Security → Report a vulnerability** on [thefullctx/bare-engine](https://
 
 ## Supported versions
 
-Security fixes target the latest `0.4.x` release on `master`.
+Security fixes target the latest `0.9.x` release on `master`.
 
 ## In scope
 
