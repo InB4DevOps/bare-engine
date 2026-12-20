@@ -107,8 +107,13 @@ fn segments(group: &[Matrix], out: &[u64]) -> Segments {
     }
     m
 }
+enum Branch {
+    Attn,
+    Mlp,
+}
 struct Layer {
     norms: [u64; 4],
+    pairs: Option<[u64; 2]>,
     /// Q, K, V and the attention gate are contiguous.
     proj: Vec<Matrix>,
     inputs: [f32; 3],
@@ -237,6 +242,7 @@ pub struct MuseGlimmerEngine {
     head: Matrix,
     norm: u64,
     layers: Vec<Layer>,
+    adapter_id: Option<[u8; 32]>,
     scratch: [u64; 12],
     device_logits: u64,
     logits: Vec<f32>,
@@ -255,7 +261,7 @@ impl MuseGlimmerEngine {
         guard: &MemoryGuard,
         max_seq_len: usize,
     ) -> Result<Self, String> {
-        Self::load_inner(dir, ctx, guard, max_seq_len, None)
+        Self::load_inner(dir, ctx, guard, max_seq_len, None, None)
     }
 
     /// Zero steps grows an adaptive tree of up to 15 proposals and copies long repeats from
@@ -268,7 +274,24 @@ impl MuseGlimmerEngine {
         assistant: &Path,
         steps: usize,
     ) -> Result<Self, String> {
-        Self::load_inner(dir, ctx, guard, max_seq_len, Some((assistant, steps)))
+        Self::load_inner(dir, ctx, guard, max_seq_len, Some((assistant, steps)), None)
+    }
+
+    /// Bind one projection edit to the target for the lifetime of the engine.
+    /// The optional DFlash-2 assistant uses the same steps as `load_with_dflash2`.
+    pub fn load_with_adapter(
+        dir: &Path,
+        ctx: CudaContext,
+        guard: &MemoryGuard,
+        max_seq_len: usize,
+        assistant: Option<(&Path, usize)>,
+        adapter: &MuseAdapter,
+    ) -> Result<Self, String> {
+        Self::load_inner(dir, ctx, guard, max_seq_len, assistant, Some(adapter))
+    }
+
+    pub fn adapter_id(&self) -> Option<[u8; 32]> {
+        self.adapter_id
     }
 
     pub fn dflash2_counts(&self) -> (usize, usize) {
@@ -286,16 +309,23 @@ impl MuseGlimmerEngine {
         guard: &MemoryGuard,
         max_seq_len: usize,
         assistant: Option<(&Path, usize)>,
+        adapter: Option<&MuseAdapter>,
     ) -> Result<Self, String> {
         let cfg = MuseGlimmerConfig::from_dir(dir)?;
-        let bytes = cfg.arena_bytes(max_seq_len)?;
+        let bytes = cfg
+            .arena_bytes(max_seq_len)?
+            .checked_add(adapter.map_or(0, MuseAdapter::arena_bytes))
+            .ok_or("Muse Glimmer arena overflow")?;
         let draft_bytes = if assistant.is_some() {
             Draft::arena_bytes()
         } else {
             0
         };
+        let total = bytes
+            .checked_add(draft_bytes)
+            .ok_or("Muse Glimmer arena overflow")?;
         guard
-            .compute_budget((bytes + draft_bytes) as u64)
+            .compute_budget(total as u64)
             .map_err(|e| e.to_string())?;
         ctx.set_current().map_err(|e| e.to_string())?;
         let st = cfg.open_weights(dir)?;
@@ -309,11 +339,14 @@ impl MuseGlimmerEngine {
             arena: UnifiedArena::allocate_device(bytes, guard).map_err(|e| e.to_string())?,
             tasks: vec![],
         };
+        let edit = adapter
+            .map(|a| upload_bytes(&mut upload.arena, a.payload()))
+            .transpose()?;
         let embed = upload.matrix(&binding.embed, 1.)?;
         let head = upload.matrix(&binding.head, 1.)?;
         let norm = upload.tensor(&binding.norm)?;
         let mut layers = Vec::with_capacity(L);
-        for (names, theta) in binding.layers.iter().zip(cfg.theta) {
+        for (index, (names, theta)) in binding.layers.iter().zip(cfg.theta).enumerate() {
             let mut norms = [0; 4];
             for (dst, name) in norms.iter_mut().zip(&names.norms) {
                 *dst = upload.tensor(name)?;
@@ -337,6 +370,7 @@ impl MuseGlimmerEngine {
             };
             layers.push(Layer {
                 norms,
+                pairs: edit.map(|base| adapter::layer_pairs(base, index)),
                 proj,
                 inputs: names.inputs,
                 keys: plane()?,
@@ -376,6 +410,7 @@ impl MuseGlimmerEngine {
             head,
             norm,
             layers,
+            adapter_id: adapter.map(MuseAdapter::id),
             scratch,
             device_logits,
             logits: vec![0.; V],
@@ -461,6 +496,30 @@ impl MuseGlimmerEngine {
         )
     }
 
+    /// Both target branches project into scratch[2]. Select the post norm
+    /// and its optional edit together, including during graph capture.
+    fn residual_norm(
+        &self,
+        l: &Layer,
+        branch: Branch,
+        x: u64,
+        out: NormOut,
+        rows: u32,
+    ) -> Result<(), CudaError> {
+        let tmp = self.scratch[2];
+        let (post, index) = match branch {
+            Branch::Attn => (l.norms[1], 0),
+            Branch::Mlp => (l.norms[3], 1),
+        };
+        match l.pairs {
+            Some(pairs) => {
+                self.mg
+                    .edited_residual_norm(&self.stream, tmp, post, x, out, rows, pairs[index])
+            }
+            None => self.mg.residual_norm(&self.stream, tmp, post, x, out, rows),
+        }
+    }
+
     /// The pre-MLP norm of up to 16 rows: BF16 in FAST mode, else already packed.
     fn mlp_input(&self, l: &Layer) -> NormOut {
         let [_, norm, .., up, quant, _] = self.scratch;
@@ -538,7 +597,6 @@ impl MuseGlimmerEngine {
             }
         }
         for (index, l) in self.layers.iter().enumerate() {
-            let [_, post, _, ff_post] = l.norms;
             self.fuse(
                 segments(&l.proj[..4], &[q, k, v, gate]),
                 H as i32,
@@ -547,7 +605,7 @@ impl MuseGlimmerEngine {
             )?;
             self.attend(l, [q, k, v, gate, attn], None, rows)?;
             self.linear(&l.proj[4], attn, tmp, rows)?;
-            mg.residual_norm(s, tmp, post, x, self.mlp_input(l), rows)?;
+            self.residual_norm(l, Branch::Attn, x, self.mlp_input(l), rows)?;
             self.mlp(l, rows)?;
             let tap = self.draft.as_ref().and_then(|d| {
                 let tap = TAPS.iter().position(|&i| i == index)?;
@@ -558,10 +616,9 @@ impl MuseGlimmerEngine {
                 Some(l) => (l.norms[0], 1.),
                 None => (self.norm, 0.),
             };
-            mg.residual_norm(
-                s,
-                tmp,
-                ff_post,
+            self.residual_norm(
+                l,
+                Branch::Mlp,
                 x,
                 pre(next, centered, tap.unwrap_or(0)),
                 rows,
