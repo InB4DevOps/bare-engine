@@ -1,6 +1,31 @@
 //! Tests of the Muse Glimmer routes. The ignored ones run the real 30B checkpoint.
 use super::*;
 
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(prefix: &str) -> Self {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        for i in 0..1024 {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}-{i}", std::process::id()));
+            match builder.create(&path) {
+                Ok(()) => return Self(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create {}: {e}", path.display()),
+            }
+        }
+        panic!("no free test directory for {prefix}")
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn muse_adapter_flags() {
     use crate::{chat_cli, is_local_engine_flag, run_bench, run_inference, run_inspect, run_serve};
@@ -18,8 +43,8 @@ fn muse_adapter_flags() {
     assert!(chat_cli::run(&args).unwrap_err().contains("standalone"));
     assert!(run_bench(&args).unwrap_err().contains("Live-server"));
 
-    let dir = std::env::temp_dir().join(format!("muse-flags-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let fixture = TestDir::new("muse-flags");
+    let dir = &fixture.0;
     let config = dir.join("config.json");
     let model = dir.to_str().unwrap();
     let missing = dir.join("missing.safetensors");
@@ -51,12 +76,18 @@ fn muse_adapter_flags() {
             "{err}"
         );
         std::fs::write(&config, r#"{"model_type":"muse_glimmer"}"#).unwrap();
-        let err = error(&[model, "--adapter", edit, "--lora", "unused"]);
-        assert!(err.contains("--lora"), "{err}");
+        for lora in [
+            &["--lora", "unused"][..],
+            &["--default-lora", "unused"],
+            &["--lora-scale", "1.5"],
+            &["--lora-merge"],
+        ] {
+            let err = error(&[&[model, "--adapter", edit][..], lora].concat());
+            assert_eq!(err, format!("Muse Glimmer does not support {}", lora[0]));
+        }
         let err = error(&["--adapter", edit, model]);
         assert!(err.contains(edit), "{err}");
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -223,10 +254,9 @@ fn muse_adapter_resume() {
     let adapter = PathBuf::from(std::env::var_os("MUSE_GLIMMER_ADAPTER").unwrap());
     cancel_prefill(Some(adapter.clone()));
 
-    let ssd = std::env::temp_dir().join(format!("muse-adapter-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&ssd);
+    let ssd = TestDir::new("muse-adapter");
     let options = |adapter| MuseOptions {
-        ssd_cache: Some(SsdCacheConfig::new(&ssd, 1 << 30)),
+        ssd_cache: Some(SsdCacheConfig::new(&ssd.0, 1 << 30)),
         ..resume_options(adapter)
     };
     let mut p = GenerateParams {
@@ -250,7 +280,6 @@ fn muse_adapter_resume() {
     assert!(restored.stats.ssd_restored);
     assert!(restored.stats.cached_tokens >= 257);
     assert_eq!(restored.ids, cold.ids);
-    std::fs::remove_dir_all(ssd).unwrap();
 }
 
 fn resume_options(adapter: Option<PathBuf>) -> MuseOptions {
@@ -473,11 +502,10 @@ fn muse_glimmer_e2e_images_with_dflash2() {
 #[test]
 #[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
 fn muse_glimmer_e2e_tools_json_and_ssd_restore() {
-    let ssd = std::env::temp_dir().join(format!("muse-e2e-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&ssd);
+    let ssd = TestDir::new("muse-e2e");
     for nvfp4_kv in [false, true] {
         let options = || MuseOptions {
-            ssd_cache: Some(SsdCacheConfig::new(&ssd, 4 << 30)),
+            ssd_cache: Some(SsdCacheConfig::new(&ssd.0, 4 << 30)),
             nvfp4_kv,
             ..Default::default()
         };
@@ -533,7 +561,12 @@ fn muse_glimmer_e2e_tools_json_and_ssd_restore() {
             "name":"wave","description":"Wave at the user","parameters":{"type":"object","properties":{}}}})]);
         p.tool_choice = Some(json!("required"));
         let forced = turn(&mut backend, &p);
-        assert_eq!((forced.calls[0].1.as_str(), forced.stats.finish_reason.as_str()), ("wave", "tool_calls"));
+        assert_eq!(
+            (
+                forced.calls[0].1.as_str(),
+                forced.stats.finish_reason.as_str()
+            ),
+            ("wave", "tool_calls")
+        );
     }
-    let _ = std::fs::remove_dir_all(&ssd);
 }
