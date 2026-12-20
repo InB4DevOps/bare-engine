@@ -140,6 +140,7 @@ impl fmt::Display for MemoryGuardError {
 
 impl std::error::Error for MemoryGuardError {}
 
+#[derive(Debug, Clone)]
 pub struct MemoryGuard {
     config: MemoryGuardConfig,
 }

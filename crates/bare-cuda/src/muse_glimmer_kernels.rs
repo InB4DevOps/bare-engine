@@ -8,8 +8,7 @@ pub struct MuseGlimmerKernels {
     dp: [*mut c_void; 8],
     projection16: *mut c_void,
     dp16: *mut c_void,
-    mma32: *mut c_void,
-    pack_mma32: *mut c_void,
+    prefill: prefill::Kernels,
     pack_int: *mut c_void,
     norm_fast: *mut c_void,
     tree_att: *mut c_void,
@@ -38,14 +37,20 @@ fn muse_glimmer_rejects_projection_index_overflow_before_launch() {
 }
 
 macro_rules! launch {
-    ($f:expr,$stream:expr,$x:expr,$y:expr,$threads:expr,$($arg:ident),+) => {{
+    ($f:expr,$stream:expr,$x:expr,$y:expr,$threads:expr,$($arg:ident),+) => {
+        launch!(smem 0; $f,$stream,$x,$y,$threads,$($arg),+)
+    };
+    (smem $smem:expr; $f:expr,$stream:expr,$x:expr,$y:expr,$threads:expr,$($arg:ident),+) => {{
         let mut params=[$(std::ptr::addr_of!($arg).cast_mut().cast::<c_void>()),+];
         // SAFETY: the driver copies these arguments during launch. Types and
         // order match the corresponding extern "C" kernel.
-        crate::check(unsafe {crate::ffi::cuLaunchKernel($f,$x,$y,1,$threads,1,1,0,
+        crate::check(unsafe {crate::ffi::cuLaunchKernel($f,$x,$y,1,$threads,1,1,$smem,
             $stream.raw(),params.as_mut_ptr(),std::ptr::null_mut())},stringify!($f))
     }};
 }
+mod prefill;
+pub use prefill::{Attention, FastProjection, KvFormat};
+
 impl MuseGlimmerKernels {
     pub fn load() -> Result<Self, CudaError> {
         let module = CudaModule::from_cubin(include_bytes!(concat!(
@@ -65,8 +70,7 @@ impl MuseGlimmerKernels {
             dp: specialized("dp")?,
             projection16: get("projection16")?,
             dp16: get("dp16")?,
-            mma32: get("mma32")?,
-            pack_mma32: get("pack_mma32")?,
+            prefill: prefill::Kernels::load(&module)?,
             pack_int: get("pack_int")?,
             norm_fast: get("norm_fast")?,
             tree_att: get("tree_att")?,
@@ -85,20 +89,21 @@ impl MuseGlimmerKernels {
     }
 
     fn check_projection(k: i32, n: i32, rows: u32, packed: bool) -> Result<(), CudaError> {
-        let group = if packed && rows == 32 { 512 } else { 16 };
-        if !matches!(rows, 1..=8 | 16 | 32) || k <= 0 || k % group != 0 || n <= 0 || n % 8 != 0 {
+        // Tiles of 32-row blocks use the staged kernels in muse_glimmer_prefill.cuh.
+        let wide = prefill::is_wide(rows);
+        let group = if wide { 512 } else { 16 };
+        let outputs = if wide { 16 << u32::from(packed) } else { 8 };
+        if !(wide || matches!(rows, 1..=8 | 16)) || k <= 0 || k % group != 0 || n <= 0 || n % outputs != 0 {
             return Err(CudaError {
                 code: -1,
                 name: "SHAPE".into(),
-                message: format!("expected 1..=8, 16 or 32 rows, k multiple of {group}, n multiple of 8 (rows={rows}, k={k}, n={n})"),
+                message: format!("expected 1..=8, 16 or a multiple of 32 rows, k multiple of {group}, n multiple of {outputs} (rows={rows}, k={k}, n={n})"),
                 op: "muse_glimmer_projection",
             });
         }
         // CUDA indexes input/output rows and packed weights with signed ints.
-        // MMA reads four FP4 values per word; other projections read sixteen.
-        let word = if packed && rows == 32 { 4 } else { 16 };
         if k.max(n).checked_mul(rows as i32).is_none()
-            || (k / word).checked_mul(n).is_none()
+            || (k / 16).checked_mul(n).is_none()
             || (n as u32).checked_mul(32).is_none()
         {
             return Err(CudaError {
@@ -112,6 +117,7 @@ impl MuseGlimmerKernels {
     }
 
     /// `packed` expects the layout produced by `pack_int` for the same row count.
+    /// Wide BF16 tiles expect the layout produced by `pack_wide`.
     pub fn projection(
         &self,
         s: &CudaStream,
@@ -126,32 +132,16 @@ impl MuseGlimmerKernels {
         packed: bool,
     ) -> Result<(), CudaError> {
         Self::check_projection(k, n, rows, packed)?;
+        if prefill::is_wide(rows) {
+            return self
+                .prefill
+                .project(s, x, w, sc, g, k, n, y, rows, packed);
+        }
         let blocks = n as u32 / 8;
         let f = match (packed, rows) {
-            (true, 32) => return launch!(self.mma32, s, blocks, 1, 128, x, w, sc, g, k, n, y),
             (true, 16) => self.dp16,
             (true, _) => self.dp[rows as usize - 1],
-            (false, 16 | 32) => {
-                for row in (0..rows).step_by(16) {
-                    let src = x + u64::from(row) * k as u64 * 2;
-                    let dst = y + u64::from(row) * n as u64 * 2;
-                    launch!(
-                        self.projection16,
-                        s,
-                        blocks,
-                        1,
-                        256,
-                        src,
-                        w,
-                        sc,
-                        g,
-                        k,
-                        n,
-                        dst
-                    )?;
-                }
-                return Ok(());
-            }
+            (false, 16) => self.projection16,
             (false, _) => self.projections[rows as usize - 1],
         };
         launch!(f, s, blocks, 1, 256, x, w, sc, g, k, n, y)
@@ -167,8 +157,9 @@ impl MuseGlimmerKernels {
         global: f32,
     ) -> Result<(), CudaError> {
         let n = k.checked_mul(rows).unwrap_or(0);
-        let group = if rows == 32 { 512 } else { 16 };
-        if !matches!(rows, 1..=8 | 16 | 32)
+        let wide = prefill::is_wide(rows);
+        let group = if wide { 512 } else { 16 };
+        if !(wide || matches!(rows, 1..=8 | 16))
             || !k.is_multiple_of(group)
             || !(1..=i32::MAX as u32).contains(&n)
             || !n.is_multiple_of(256)
@@ -180,12 +171,10 @@ impl MuseGlimmerKernels {
                 op: "muse_glimmer_pack_int",
             });
         }
-        let f = if rows == 32 {
-            self.pack_mma32
-        } else {
-            self.pack_int
-        };
-        launch!(f, s, n / 256, 1, 256, x, out, n, global)
+        if wide {
+            return self.prefill.pack_int(s, x, out, k, n, global);
+        }
+        launch!(self.pack_int, s, n / 256, 1, 256, x, out, n, global)
     }
 
     /// `branch` is the first logical row replaced by the alternative at `main`.

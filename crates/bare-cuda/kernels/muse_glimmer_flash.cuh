@@ -1,0 +1,403 @@
+// Causal attention over the two grouped KV heads, each shared by 16 queries.
+//
+// gqa_*: the arithmetic of att() in muse_glimmer_decode.cuh, bit for bit, but
+// each key and value is read once for all 16 query heads. EXACT uses these.
+// flash_*: Tensor Core attention for FAST prefill. It sums in another order.
+//
+// Both read BF16 KV, or the checkpoint's optional NVFP4 KV format: E2M1 values
+// with one E4M3 scale per 16 channels and no global scale.
+
+// [slot][KV head][128] BF16.
+struct BfKv {
+    __device__ __forceinline__ static void load(const void *p, int, int slot, int head, int lane,
+                                                float (&x)[4]) {
+        auto row = static_cast<const bf *>(p) + size_t(slot) * 256 + head * 128 + lane;
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+            x[i] = float(row[i * 32]);
+    }
+    // Eight consecutive channels as BF16.
+    __device__ __forceinline__ static uint4 load8(const void *p, int, int slot, int head,
+                                                  int chunk) {
+        return static_cast<const uint4 *>(p)[(size_t(slot) * 2 + head) * 16 + chunk];
+    }
+};
+
+// [slot][KV head][64 bytes of nibbles], then [slot][KV head][8 scales].
+struct FpKv {
+    __device__ __forceinline__ static void load(const void *p, int capacity, int slot, int head,
+                                                int lane, float (&x)[4]) {
+        auto nibbles = static_cast<const uint8_t *>(p) + (size_t(slot) * 2 + head) * 64;
+        auto scales = static_cast<const uint8_t *>(p) + size_t(capacity) * 128 +
+                      (size_t(slot) * 2 + head) * 8;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            unsigned v = nibbles[lane / 2 + i * 16] >> lane % 2 * 4;
+            // E2M1's fields read as an FP32 exponent and top mantissa bit.
+            float e2m1 = __uint_as_float((v & 7) << 22 | (v & 8) << 28) * 0x1p126f;
+            x[i] = e2m1 * scale_e4m3(scales[lane / 16 + i * 2]);
+        }
+    }
+    __device__ __forceinline__ static uint4 load8(const void *p, int capacity, int slot, int head,
+                                                  int chunk) {
+        size_t row = size_t(slot) * 2 + head;
+        unsigned v = reinterpret_cast<const unsigned *>(p)[row * 16 + chunk], a[4];
+        float scale = scale_e4m3(
+            static_cast<const uint8_t *>(p)[size_t(capacity) * 128 + row * 8 + chunk / 2]);
+        unpack_fp4(v, a[0], a[1]);
+        unpack_fp4(v >> 16, a[2], a[3]);
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            unsigned lo = __float_as_uint(__uint_as_float(a[i] << 16) * scale);
+            unsigned hi = __float_as_uint(__uint_as_float(a[i] & 0xffff0000) * scale);
+            a[i] = __byte_perm(lo, hi, 0x7632);
+        }
+        return make_uint4(a[0], a[1], a[2], a[3]);
+    }
+};
+
+// Quantize rows [rows][2][128] post-norm K or V into the ring at `pos`.
+extern "C" __global__ void pack_kv(const bf *x, uint8_t *out, int pos, int capacity, int rows) {
+    int i = blockIdx.x * 256 + threadIdx.x, row = i / 256, d = i % 256;
+    if (row >= rows)
+        return;
+    float a = float(x[i]), mx = fabsf(a);
+    for (int s = 8; s; s >>= 1)
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, s, 16));
+    size_t slot = (size_t(pos) + row) % capacity;
+    __nv_fp8_e4m3 code = __nv_fp8_e4m3(fmaxf(mx / 6.f, 1.f / 512.f));
+    unsigned bits = __nv_fp4_e2m1(a / float(code)).__x & 15;
+    bits |= __shfl_down_sync(0xffffffff, bits, 1) << 4;
+    if (!(d & 1))
+        out[slot * 128 + d / 2] = bits;
+    if (!(d & 15))
+        out[size_t(capacity) * 128 + slot * 16 + d / 16] = code.__x;
+}
+
+struct AttArgs {
+    const bf *q;
+    const void *keys, *values;
+    const bf *gate;
+    bf *out;
+    float *partials;
+    int pos, capacity, window;
+    int main_rows, branch; // Speculative tree rows, see att(). Unused: all rows, 0.
+};
+
+// One of att()'s eight interleaved key streams for HEADS query heads.
+// HEADS x U scores reduce together, then every lane replays the updates.
+template <class Kv, int HEADS, int U>
+__device__ __forceinline__ void gqa_stream(const AttArgs &p, int row, int kv, int first,
+                                           int stream, float &mx, float &den,
+                                           float (&acc)[HEADS][4]) {
+    static_assert(HEADS * U == 32);
+    int lane = threadIdx.x % 32, u0 = lane % U;
+    int skip = row >= p.main_rows ? p.main_rows - p.branch : 0;
+    int end = p.pos + row + 1 - skip, start = p.window ? max(0, end - p.window) : 0;
+    float query[HEADS][4];
+#pragma unroll
+    for (int h = 0; h < HEADS; h++)
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            query[h][i] = float(p.q[(row * 32 + kv * 16 + first + h) * 128 + lane + i * 32]);
+            acc[h][i] = 0;
+        }
+    mx = -INFINITY;
+    den = 0;
+    int base = (start + stream) % p.capacity;
+#pragma unroll 1
+    for (int t = start + stream; t < end; t += 8 * U) {
+        float score[32], v[U][4];
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            int slot = base + u * 8;
+            // Map the alternate history past the main path's rejected siblings.
+            if (skip && t + u * 8 >= p.pos + p.branch)
+                slot += skip;
+            if (slot >= p.capacity)
+                slot -= p.capacity;
+            if (t + u * 8 >= end)
+                slot = 0;
+            float k[4];
+            Kv::load(p.keys, p.capacity, slot, kv, lane, k);
+            Kv::load(p.values, p.capacity, slot, kv, lane, v[u]);
+#pragma unroll
+            for (int h = 0; h < HEADS; h++) {
+                float dot = query[h][0] * k[0];
+#pragma unroll
+                for (int i = 1; i < 4; i++)
+                    dot = __fmaf_rn(query[h][i], k[i], dot);
+                score[h * U + u] = dot;
+            }
+        }
+        // Lane h * U + u now owns one score. Its running maximum is a prefix.
+        float s = warp_sum32(score) * 0.08838834765f;
+        bool live = t + u0 * 8 < end;
+        float next = fmaxf(mx, live ? s : -INFINITY);
+#pragma unroll
+        for (int d = 1; d < U; d *= 2) {
+            float left = __shfl_sync(0xffffffff, next, (lane & ~(d - 1)) - 1);
+            if (u0 & d)
+                next = fmaxf(next, left);
+        }
+        float prev = __shfl_sync(0xffffffff, next, lane - 1);
+        if (!u0)
+            prev = mx;
+        float alpha = live ? expf(prev - next) : 1.f, beta = live ? expf(s - next) : 0.f;
+        mx = __shfl_sync(0xffffffff, next, lane | (U - 1));
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            float a = __shfl_sync(0xffffffff, alpha, lane / U * U + u);
+            float b = __shfl_sync(0xffffffff, beta, lane / U * U + u);
+            den = __fmaf_rn(den, a, b);
+        }
+#pragma unroll
+        for (int h = 0; h < HEADS; h++)
+#pragma unroll
+            for (int u = 0; u < U; u++) {
+                float a = __shfl_sync(0xffffffff, alpha, h * U + u);
+                float b = __shfl_sync(0xffffffff, beta, h * U + u);
+#pragma unroll
+                for (int i = 0; i < 4; i++)
+                    acc[h][i] = __fmaf_rn(a, acc[h][i], b * v[u][i]);
+            }
+        base += 8 * U;
+        if (base >= p.capacity)
+            base -= p.capacity;
+    }
+}
+
+// att()'s final reduction over streams, and the sigmoid gate.
+__device__ __forceinline__ bf gqa_merge(const float *maxima, const float *sums, const float *acc,
+                                        int stride, int count, float gate) {
+    float top = maxima[0], sum = 0, val = 0;
+#pragma unroll 1
+    for (int w = 1; w < count; w++)
+        top = fmaxf(top, maxima[w * stride]);
+#pragma unroll 1
+    for (int w = 0; w < count; w++) {
+        float factor = expf(maxima[w * stride] - top);
+        sum += factor * sums[w * stride];
+        val += factor * acc[w * stride];
+    }
+    return bf(val / sum) * bf(1.f / (1.f + expf(-gate)));
+}
+
+// One block per token and KV head: eight streams x two sets of eight queries.
+template <class Kv> __device__ __forceinline__ void gqa_prefill(const AttArgs &p) {
+    auto &partial = *reinterpret_cast<float(*)[8][16][130]>(storage);
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32, kv = blockIdx.x, row = blockIdx.y;
+    int stream = warp % 8, first = warp / 8 * 8;
+    float mx, den, acc[8][4];
+    gqa_stream<Kv, 8, 4>(p, row, kv, first, stream, mx, den, acc);
+    if (lane % 4 == 0) {
+        partial[stream][first + lane / 4][128] = mx;
+        partial[stream][first + lane / 4][129] = den;
+    }
+#pragma unroll
+    for (int h = 0; h < 8; h++)
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+            partial[stream][first + h][lane + i * 32] = acc[h][i];
+    __syncthreads();
+#pragma unroll 1
+    for (int i = threadIdx.x; i < 16 * 128; i += 512) {
+        const float *f = partial[0][i / 128];
+        int j = (row * 32 + kv * 16) * 128 + i;
+        p.out[j] = gqa_merge(f + 128, f + 129, f + i % 128, 16 * 130, 8, float(p.gate[j]));
+    }
+}
+
+// Split-K decode: one block per token, KV head and stream. Partials are
+// [row][KV head][query][stream][130].
+template <class Kv> __device__ __forceinline__ void gqa_split(const AttArgs &p) {
+    int lane = threadIdx.x % 32, first = threadIdx.x / 32 * 4;
+    int kv = blockIdx.x / 8, stream = blockIdx.x % 8, row = blockIdx.y;
+    float mx, den, acc[4][4];
+    gqa_stream<Kv, 4, 8>(p, row, kv, first, stream, mx, den, acc);
+    float *out = p.partials + (((row * 2 + kv) * 16 + first) * 8 + stream) * 130;
+    if (lane % 8 == 0) {
+        out[lane / 8 * 8 * 130 + 128] = mx;
+        out[lane / 8 * 8 * 130 + 129] = den;
+    }
+#pragma unroll
+    for (int h = 0; h < 4; h++)
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+            out[h * 8 * 130 + lane + i * 32] = acc[h][i];
+}
+
+extern "C" __global__ __launch_bounds__(512) void gqa_prefill_bf16(const __grid_constant__ AttArgs p) {
+    gqa_prefill<BfKv>(p);
+}
+extern "C" __global__ __launch_bounds__(512) void gqa_prefill_nvfp4(const __grid_constant__ AttArgs p) {
+    gqa_prefill<FpKv>(p);
+}
+extern "C" __global__ __launch_bounds__(128) void gqa_split_bf16(const __grid_constant__ AttArgs p) {
+    gqa_split<BfKv>(p);
+}
+extern "C" __global__ __launch_bounds__(128) void gqa_split_nvfp4(const __grid_constant__ AttArgs p) {
+    gqa_split<FpKv>(p);
+}
+
+// Combine [row][query][split][130] partials. One block per four queries.
+extern "C" __global__ void att_merge(const float *partials, const bf *gate, bf *out, int splits) {
+    size_t i = size_t(blockIdx.y) * 4096 + blockIdx.x * 512 + threadIdx.x;
+    const float *f = partials + i / 128 * splits * 130;
+    out[i] = gqa_merge(f + 128, f + 129, f + i % 128, 130, splits, float(gate[i]));
+}
+
+__device__ __forceinline__ uint32_t bf_pair(float a, float b) {
+    return __bfloat16_as_ushort(bf(a)) | uint32_t(__bfloat16_as_ushort(bf(b))) << 16;
+}
+__device__ __forceinline__ void load2_trans(uint32_t (&b)[2], const uint4 *p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                 : "=r"(b[0]), "=r"(b[1])
+                 : "r"(smem(p))
+                 : "memory");
+}
+
+// Eight tokens x 16 query heads of one KV head over a contiguous share of the
+// keys. Each warp owns one token, so its causal and sliding limits are uniform.
+// Scores and softmax are FP32. Probabilities enter the value MMA as two BF16
+// terms, which keeps 16 significant bits.
+template <class Kv> __device__ __forceinline__ void flash_prefill(const AttArgs &p, int rows,
+                                                                  int splits) {
+    using mg_fast::load2;
+    using mg_fast::mma_bf16;
+    __shared__ uint4 sk[2][32][16], sv[2][32][16];
+    const int t = threadIdx.x, lane = t % 32, warp = t / 32, group = lane / 4, sub = lane % 4;
+    const int kv = blockIdx.x % 2, split = blockIdx.x / 2, first = blockIdx.y * 8;
+    const int row = first + warp, last = min(first + 8, rows);
+    const bool active = row < rows;
+    auto begin = [&](int r) { return p.window ? max(0, p.pos + r + 1 - p.window) : 0; };
+    const int lo = begin(row), hi = p.pos + row + 1;
+    const int s0 = begin(first) / 32, s1 = (p.pos + last + 31) / 32;
+    const int from = s0 + int(int64_t(s1 - s0) * split / splits);
+    const int to = s0 + int(int64_t(s1 - s0) * (split + 1) / splits);
+    uint32_t q[8][4];
+#pragma unroll
+    for (int d = 0; d < 8; d++)
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            auto src = reinterpret_cast<const uint32_t *>(
+                p.q + ((active ? row : 0) * 32 + kv * 16 + group + r * 8) * 128 + d * 16);
+            q[d][r] = src[sub];
+            q[d][r + 2] = src[sub + 4];
+        }
+    float mx[2] = {-INFINITY, -INFINITY}, den[2] = {}, acc[16][4] = {};
+    uint4 nk[2], nv[2];
+    auto load = [&](int stripe) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            int key = stripe * 32 + t / 16 + i * 16, chunk = t % 16;
+            int slot = key < p.pos + rows ? key % p.capacity : 0;
+            nk[i] = Kv::load8(p.keys, p.capacity, slot, kv, chunk);
+            nv[i] = Kv::load8(p.values, p.capacity, slot, kv, chunk);
+        }
+    };
+    auto store = [&](int buf) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            int r = t / 16 + i * 16, chunk = t % 16 ^ r % 8;
+            sk[buf][r][chunk] = nk[i];
+            sv[buf][r][chunk] = nv[i];
+        }
+    };
+    if (from < to) {
+        load(from);
+        store(from % 2);
+    }
+#pragma unroll 1
+    for (int stripe = from; stripe < to; stripe++) {
+        const int buf = stripe % 2, key = stripe * 32;
+        if (stripe + 1 < to)
+            load(stripe + 1);
+        __syncthreads();
+        if (stripe + 1 < to)
+            store(buf ^ 1);
+        if (!active || key >= hi || key + 32 <= lo)
+            continue;
+        float s[4][4] = {};
+#pragma unroll
+        for (int d = 0; d < 8; d++)
+#pragma unroll
+            for (int n = 0; n < 4; n++) {
+                uint32_t b[2];
+                load2(b, &sk[buf][n * 8 + lane % 8][(2 * d + lane / 8 % 2) ^ (lane % 8)]);
+                mma_bf16(s[n], q[d], b[0], b[1]);
+            }
+        uint32_t high[4][2], low[4][2];
+        float old[2];
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            float m = mx[r];
+#pragma unroll
+            for (int n = 0; n < 4; n++)
+#pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    int at = key + n * 8 + sub * 2 + j;
+                    float &x = s[n][r * 2 + j];
+                    x = at >= lo && at < hi ? x * 0.08838834765f : -INFINITY;
+                    m = fmaxf(m, x);
+                }
+            m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 2));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 1));
+            old[r] = expf(mx[r] - m);
+            mx[r] = m;
+            float sum = 0;
+#pragma unroll
+            for (int n = 0; n < 4; n++) {
+                float a = expf(s[n][r * 2] - m), b = expf(s[n][r * 2 + 1] - m);
+                sum += a + b;
+                high[n][r] = bf_pair(a, b);
+                low[n][r] = bf_pair(a - float(bf(a)), b - float(bf(b)));
+            }
+            sum += __shfl_xor_sync(0xffffffff, sum, 2);
+            sum += __shfl_xor_sync(0xffffffff, sum, 1);
+            den[r] = den[r] * old[r] + sum;
+        }
+#pragma unroll
+        for (int c = 0; c < 16; c++) {
+            float tile[4] = {};
+#pragma unroll
+            for (int k = 0; k < 2; k++) {
+                uint32_t b[2];
+                load2_trans(b, &sv[buf][k * 16 + lane % 16][c ^ (lane % 8)]);
+                uint32_t h[4] = {high[2 * k][0], high[2 * k][1], high[2 * k + 1][0],
+                                 high[2 * k + 1][1]};
+                uint32_t l[4] = {low[2 * k][0], low[2 * k][1], low[2 * k + 1][0],
+                                 low[2 * k + 1][1]};
+                mma_bf16(tile, l, b[0], b[1]);
+                mma_bf16(tile, h, b[0], b[1]);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; j++)
+                acc[c][j] = acc[c][j] * old[j / 2] + tile[j];
+        }
+    }
+    if (!active)
+        return;
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+        size_t query = size_t(row) * 32 + kv * 16 + group + r * 8;
+        float *out = p.partials + (query * splits + split) * 130;
+        if (!sub) {
+            out[128] = mx[r];
+            out[129] = den[r];
+        }
+#pragma unroll
+        for (int c = 0; c < 16; c++) {
+            out[c * 8 + sub * 2] = acc[c][r * 2];
+            out[c * 8 + sub * 2 + 1] = acc[c][r * 2 + 1];
+        }
+    }
+}
+extern "C" __global__ __launch_bounds__(256) void flash_prefill_bf16(
+    const __grid_constant__ AttArgs p, int rows, int splits) {
+    flash_prefill<BfKv>(p, rows, splits);
+}
+extern "C" __global__ __launch_bounds__(256) void flash_prefill_nvfp4(
+    const __grid_constant__ AttArgs p, int rows, int splits) {
+    flash_prefill<FpKv>(p, rows, splits);
+}

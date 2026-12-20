@@ -28,6 +28,9 @@ pub const FAST_OPS: &[&str] = &[
     "hc_down_silu_prefill",
     "hc_up_mix_prefill",
     "deltanet_wy_prefill",
+    "muse_w4a16_mma_prefill",
+    "muse_nvfp4_mlp_mma_prefill",
+    "muse_flash_prefill",
 ];
 
 impl ExecMode {
@@ -99,7 +102,7 @@ mod tests {
             "mode=exact; dense=fp8; reordered-ops=none"
         );
         let fast = ExecMode::Fast.execution_label(false);
-        assert_eq!(fast, "mode=fast; dense=bf16; reordered-ops=hc_down_silu_prefill,hc_up_mix_prefill,deltanet_wy_prefill");
+        assert_eq!(fast, "mode=fast; dense=bf16; reordered-ops=hc_down_silu_prefill,hc_up_mix_prefill,deltanet_wy_prefill,muse_w4a16_mma_prefill,muse_nvfp4_mlp_mma_prefill,muse_flash_prefill");
         assert_eq!(ExecMode::Fast.reordered_ops(), FAST_OPS);
     }
 }

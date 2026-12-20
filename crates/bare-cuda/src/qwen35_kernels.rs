@@ -379,7 +379,7 @@ fn fp8_activation_map(
     tensor_map(scratch, u64::from(k), u64::from(rows), [64, 128], crate::ffi::CU_TENSOR_MAP_SWIZZLE_64B)
 }
 
-fn tensor_map(
+pub(crate) fn tensor_map(
     base: u64,
     width: u64,
     height: u64,

@@ -9,10 +9,13 @@ use bare_runtime::mem_guard::MemoryGuard;
 use std::collections::VecDeque;
 
 mod draft;
+#[path = "prefill.rs"]
+mod prefill;
 use draft::{Draft, TAPS};
+use prefill::{PrefillOptions, RING_ROWS};
 
 const B: usize = 8; // Maximum verification width. Only verification needs multiple logits.
-const PREFILL: usize = 32;
+const PREFILL: usize = prefill::TILE_ROWS;
 const SCRATCH: [usize; 12] = [
     PREFILL * H,
     PREFILL * H,
@@ -44,13 +47,13 @@ fn read_ids(ids: &mut [u32], ptr: u64, stream: &CudaStream) -> Result<(), CudaEr
     bare_cuda::copy_from_device_on_stream(bytes, ptr, stream)
 }
 
-// All rows of a prefill tile are written before attention. Leave enough
-// space for the last row not to evict a key the first row still needs.
+// Wide tiles write and attend to RING_ROWS rows at a time. Leave enough
+// space for the last of them not to evict a key the first one still needs.
 fn capacity(max_seq_len: usize, theta: f32) -> usize {
     if theta == 0. {
         max_seq_len
     } else {
-        max_seq_len.min(WINDOW + PREFILL - 1)
+        max_seq_len.min(WINDOW + RING_ROWS - 1)
     }
 }
 
@@ -154,6 +157,7 @@ pub struct MuseGlimmerEngine {
     logits: Vec<f32>,
     resident: Vec<u32>,
     max_seq_len: usize,
+    prefill: PrefillOptions,
     _arena: UnifiedArena,
     ctx: CudaContext,
 }
@@ -211,6 +215,8 @@ impl MuseGlimmerEngine {
         let binding = MuseGlimmerBinding::bind(&cfg, &st)?;
         let stream = CudaStream::new().map_err(|e| e.to_string())?;
         let mg = MuseGlimmerKernels::load().map_err(|e| e.to_string())?;
+        let mut prefill = PrefillOptions::allocate(guard, max_seq_len)?;
+        let bytes = bytes - prefill.global_kv_bytes();
         let mut upload = Upload {
             st: &st,
             arena: UnifiedArena::allocate_device(bytes, guard).map_err(|e| e.to_string())?,
@@ -230,12 +236,23 @@ impl MuseGlimmerEngine {
                 proj.push(upload.matrix(p, if i < 5 { 1. } else { names.inputs[i - 5] })?);
             }
             let cap = capacity(max_seq_len, theta);
+            let kv_arena = if theta == 0. {
+                &mut prefill.global_kv
+            } else {
+                &mut upload.arena
+            };
+            let mut plane = || {
+                kv_arena
+                    .alloc_aligned(cap * KV * 2, DEFAULT_ARENA_ALIGN)
+                    .map(|s| s.device_ptr)
+                    .map_err(|e| e.to_string())
+            };
             layers.push(Layer {
                 norms,
                 proj,
                 inputs: names.inputs,
-                keys: upload.alloc(cap * KV * 2)?,
-                values: upload.alloc(cap * KV * 2)?,
+                keys: plane()?,
+                values: plane()?,
                 capacity: cap as u32,
                 theta,
             });
@@ -271,12 +288,16 @@ impl MuseGlimmerEngine {
             logits: vec![0.; V],
             resident: Vec::new(),
             max_seq_len,
+            prefill,
             _arena: upload.arena,
             ctx,
         })
     }
 
     fn linear(&self, m: &Matrix, x: u64, y: u64, rows: u32) -> Result<(), CudaError> {
+        if prefill::is_wide(rows) {
+            return self.wide_linear(m, x, y, rows);
+        }
         self.mg.projection(
             &self.stream,
             x,
@@ -328,18 +349,7 @@ impl MuseGlimmerEngine {
             for (p, dst) in l.proj.iter().zip([q, k, v, gate]) {
                 self.linear(p, norm, dst, rows)?;
             }
-            let window = if l.theta == 0. { 0 } else { WINDOW as u32 };
-            if let Some((main, branch)) = tree {
-                mg.tree(
-                    s, q, k, v, l.keys, l.values, gate, attn, pos, l.capacity, l.theta, window,
-                    rows, main, branch,
-                )?;
-            } else {
-                mg.qkv(s, q, k, v, l.keys, l.values, pos, l.capacity, l.theta, rows)?;
-                mg.attention(
-                    s, q, l.keys, l.values, gate, attn, pos, l.capacity, window, rows,
-                )?;
-            }
+            self.attend(l, [q, k, v, gate, attn], pos, rows, tree)?;
             self.linear(&l.proj[4], attn, tmp, rows)?;
             mg.norm(s, tmp, post, x, H as u32, rows, 1e-8, true, true)?;
             mg.norm(s, x, ff_pre, norm, H as u32, rows, 1e-5, true, false)?;
@@ -388,26 +398,29 @@ impl MuseGlimmerEngine {
             .logits(&self.stream, head, self.device_logits, rows * V as u32)
     }
 
-    fn run(&mut self, tokens: &[u32]) -> Result<(), CudaError> {
+    fn run(&mut self, tokens: &[u32], logits: bool) -> Result<(), CudaError> {
         self.ctx.set_current()?;
         let mut offset = 0;
         while offset < tokens.len() {
             let pos = self.pos() + offset;
-            // Use exact widths: padding would commit extra target and assistant KV.
-            let width = match tokens.len() - offset {
-                PREFILL.. => PREFILL,
-                16.. => 16,
-                tail => tail.min(B),
-            };
+            let width = prefill::tile_rows(self.prefill.mode, tokens.len() - offset);
             let tile = &tokens[offset..offset + width];
-            self.forward(tile, pos as u32, None)?;
+            let last = logits && offset + width == tokens.len();
+            if prefill::is_wide(width as u32) {
+                self.forward_wide(tile, pos as u32, last)?;
+            } else {
+                self.forward(tile, pos as u32, None)?;
+            }
             if let Some(d) = &self.draft {
                 d.context(self, pos, width)?;
             }
             offset += width;
-            if offset == tokens.len() {
+            if last {
                 self.output(width - 1, 1)?;
             }
+        }
+        if !logits {
+            return Ok(());
         }
         // SAFETY: the initialized f32 storage is writable for exactly V * 4 bytes.
         let bytes =
@@ -415,18 +428,43 @@ impl MuseGlimmerEngine {
         bare_cuda::copy_from_device_on_stream(bytes, self.device_logits, &self.stream)
     }
 
+    fn advance(&mut self, tokens: &[u32], logits: bool) -> Result<(), String> {
+        if tokens.is_empty() || tokens.len() > self.max_seq_len - self.pos() {
+            return Err(format!(
+                "expected 1..={} Muse Glimmer input tokens",
+                self.max_seq_len - self.pos()
+            ));
+        }
+        if let Some(id) = tokens.iter().find(|&&id| id as usize >= V) {
+            return Err(format!("invalid Muse Glimmer token {id}"));
+        }
+        self.pending.clear();
+        if let Err(e) = self.run(tokens, logits) {
+            // A failed launch may have overwritten local ring entries.
+            self.reset_caches()?;
+            return Err(e.to_string());
+        }
+        self.resident.extend_from_slice(tokens);
+        Ok(())
+    }
+
     // Move an accepted alternate from its private slot onto the causal path.
     // Source and destination cannot alias: every ring holds at least this tile.
     fn relocate(&self, d: &Draft, src: usize, dst: usize) -> Result<(), CudaError> {
         for l in &self.layers {
-            let slot = |i: usize| (((self.pos() + i) % l.capacity as usize) * KV * 2) as u64;
+            let slot = |i: usize| (self.pos() + i) % l.capacity as usize;
+            let parts = |i| self.kv_format(l).slot_parts(slot(i), l.capacity as usize);
             for ptr in [l.keys, l.values] {
-                bare_cuda::copy_device_async(
-                    ptr + slot(dst),
-                    ptr + slot(src),
-                    KV * 2,
-                    &self.stream,
-                )?;
+                for ((to, n), (from, _)) in parts(dst).into_iter().zip(parts(src)) {
+                    if n > 0 {
+                        bare_cuda::copy_device_async(
+                            ptr + to as u64,
+                            ptr + from as u64,
+                            n,
+                            &self.stream,
+                        )?;
+                    }
+                }
             }
         }
         let bytes = TAPS.len() * H * 2;
@@ -550,22 +588,7 @@ impl BareModelEngine for MuseGlimmerEngine {
         compute_prefix_reuse_len(&self.resident, false, self.pos(), prompt, false)
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
-        if tokens.is_empty() || tokens.len() > self.max_seq_len - self.pos() {
-            return Err(format!(
-                "expected 1..={} Muse Glimmer input tokens",
-                self.max_seq_len - self.pos()
-            ));
-        }
-        if let Some(id) = tokens.iter().find(|&&id| id as usize >= V) {
-            return Err(format!("invalid Muse Glimmer token {id}"));
-        }
-        self.pending.clear();
-        if let Err(e) = self.run(tokens) {
-            // A failed launch may have overwritten local ring entries.
-            self.reset_caches()?;
-            return Err(e.to_string());
-        }
-        self.resident.extend_from_slice(tokens);
+        self.advance(tokens, true)?;
         Ok(argmax_f32(&self.logits) as u32)
     }
     fn decode_step(&mut self, token: u32) -> Result<u32, String> {

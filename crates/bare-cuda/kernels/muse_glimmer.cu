@@ -109,6 +109,8 @@ extern "C" __global__ void mg_qkv(bf *q, const bf *k, const bf *v, bf *keys, bf 
 #include "muse_glimmer_decode.cuh"
 #include "muse_glimmer_dp4a.cuh"
 #include "muse_glimmer_prefill.cuh"
+#include "muse_glimmer_fast.cuh"
+#include "muse_glimmer_flash.cuh"
 
 extern "C" __global__ void mg_logits(const bf *head, float *out, int n) {
     int j = blockIdx.x * 256 + threadIdx.x;
