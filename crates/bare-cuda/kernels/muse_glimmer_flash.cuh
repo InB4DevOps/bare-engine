@@ -170,13 +170,14 @@ __device__ __forceinline__ void gqa_stream(const AttArgs &p, int row, int kv, in
 }
 
 // att()'s final reduction over streams, and the sigmoid gate.
+template <int UNROLL = 1>
 __device__ __forceinline__ bf gqa_merge(const float *maxima, const float *sums, const float *acc,
                                         int stride, int count, float gate) {
     float top = maxima[0], sum = 0, val = 0;
-#pragma unroll 1
+#pragma unroll UNROLL
     for (int w = 1; w < count; w++)
         top = fmaxf(top, maxima[w * stride]);
-#pragma unroll 1
+#pragma unroll UNROLL
     for (int w = 0; w < count; w++) {
         float factor = expf(maxima[w * stride] - top);
         sum += factor * sums[w * stride];
@@ -211,19 +212,21 @@ template <class Kv> __device__ __forceinline__ void gqa_prefill(const AttArgs &p
 }
 
 // Split-K decode: one block per token, KV head and stream. Partials are
-// [row][KV head][query][stream][130].
-template <class Kv> __device__ __forceinline__ void gqa_split(const AttArgs &p) {
-    int lane = threadIdx.x % 32, first = threadIdx.x / 32 * 4;
+// [row][KV head][query][stream][130]. On full verification tiles, share KV
+// across twice as many queries per warp, keeping each stream's key order.
+template <class Kv, int HEADS> __device__ __forceinline__ void gqa_split(const AttArgs &p) {
+    constexpr int U = 32 / HEADS;
+    int lane = threadIdx.x % 32, first = threadIdx.x / 32 * HEADS;
     int kv = blockIdx.x / 8, stream = blockIdx.x % 8, row = blockIdx.y;
-    float mx, den, acc[4][4];
-    gqa_stream<Kv, 4, 8>(p, row, kv, first, stream, mx, den, acc);
+    float mx, den, acc[HEADS][4];
+    gqa_stream<Kv, HEADS, U>(p, row, kv, first, stream, mx, den, acc);
     float *out = p.partials + (((row * 2 + kv) * 16 + first) * 8 + stream) * 130;
-    if (lane % 8 == 0) {
-        out[lane / 8 * 8 * 130 + 128] = mx;
-        out[lane / 8 * 8 * 130 + 129] = den;
+    if (lane % U == 0) {
+        out[lane / U * 8 * 130 + 128] = mx;
+        out[lane / U * 8 * 130 + 129] = den;
     }
 #pragma unroll
-    for (int h = 0; h < 4; h++)
+    for (int h = 0; h < HEADS; h++)
 #pragma unroll
         for (int i = 0; i < 4; i++)
             out[h * 8 * 130 + lane + i * 32] = acc[h][i];
@@ -236,17 +239,26 @@ extern "C" __global__ __launch_bounds__(512) void gqa_prefill_nvfp4(const __grid
     gqa_prefill<FpKv>(p);
 }
 extern "C" __global__ __launch_bounds__(128) void gqa_split_bf16(const __grid_constant__ AttArgs p) {
-    gqa_split<BfKv>(p);
+    gqa_split<BfKv, 4>(p);
 }
 extern "C" __global__ __launch_bounds__(128) void gqa_split_nvfp4(const __grid_constant__ AttArgs p) {
-    gqa_split<FpKv>(p);
+    gqa_split<FpKv, 4>(p);
+}
+extern "C" __global__ __launch_bounds__(64) void gqa_split16_bf16(const __grid_constant__ AttArgs p) {
+    gqa_split<BfKv, 8>(p);
+}
+extern "C" __global__ __launch_bounds__(64) void gqa_split16_nvfp4(const __grid_constant__ AttArgs p) {
+    gqa_split<FpKv, 8>(p);
 }
 
 // Combine [row][query][split][130] partials. One block per four queries.
 extern "C" __global__ void att_merge(const float *partials, const bf *gate, bf *out, int splits) {
     size_t i = size_t(blockIdx.y) * 4096 + blockIdx.x * 512 + threadIdx.x;
     const float *f = partials + i / 128 * splits * 130;
-    out[i] = gqa_merge(f + 128, f + 129, f + i % 128, 130, splits, float(gate[i]));
+    if (splits == 8 && gridDim.y == 16)
+        out[i] = gqa_merge<8>(f + 128, f + 129, f + i % 128, 130, 8, float(gate[i]));
+    else
+        out[i] = gqa_merge(f + 128, f + 129, f + i % 128, 130, splits, float(gate[i]));
 }
 
 __device__ __forceinline__ uint32_t bf_pair(float a, float b) {

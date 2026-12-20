@@ -89,6 +89,7 @@ pub(super) struct Kernels {
     // Indexed by KvFormat.
     gqa_prefill: [*mut c_void; 2],
     gqa_split: [*mut c_void; 2],
+    gqa_split16: [*mut c_void; 2],
     flash_prefill: [*mut c_void; 2],
 }
 
@@ -119,6 +120,7 @@ impl Kernels {
                 shared("gqa_prefill_nvfp4", GQA_SMEM)?,
             ],
             gqa_split: [get("gqa_split_bf16")?, get("gqa_split_nvfp4")?],
+            gqa_split16: [get("gqa_split16_bf16")?, get("gqa_split16_nvfp4")?],
             flash_prefill: [get("flash_prefill_bf16")?, get("flash_prefill_nvfp4")?],
         })
     }
@@ -369,8 +371,8 @@ impl super::MuseGlimmerKernels {
         rows * 32 * splits * PARTIAL
     }
 
-    /// Bit-identical to `attention` and `step_attention`, reading each KV row once per 16
-    /// query heads. `split` spreads a few rows over 16 blocks each and needs
+    /// Bit-identical to `attention` and `step_attention`, sharing KV loads across query
+    /// heads. `split` spreads a few rows over 16 blocks each and needs
     /// `partial_bytes(rows, 8)`; otherwise each block reduces in shared memory.
     pub fn gqa_attention(
         &self,
@@ -386,8 +388,13 @@ impl super::MuseGlimmerKernels {
             return launch!(smem GQA_SMEM; self.prefill.gqa_prefill[kv as usize],
                 s, 2, rows, 512, args);
         }
-        let f = self.prefill.gqa_split[kv as usize];
-        launch!(f, s, 2 * STREAMS, rows, 128, args)?;
+        // Smaller grids need more warps per KV head to keep the SMs busy.
+        let (f, threads) = if rows == 16 {
+            (self.prefill.gqa_split16[kv as usize], 64)
+        } else {
+            (self.prefill.gqa_split[kv as usize], 128)
+        };
+        launch!(f, s, 2 * STREAMS, rows, threads, args)?;
         self.merge(s, a, rows, STREAMS)
     }
 

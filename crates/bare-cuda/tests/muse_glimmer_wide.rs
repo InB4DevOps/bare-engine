@@ -277,6 +277,7 @@ fn muse_glimmer_grouped_attention_matches_reference() {
         (1984, 2175, 2048, 128),
         (2047, 2175, 2048, 2),
         (2100, 2175, 2048, 64),
+        (2170, 2175, 2048, 16),
         (4301, 2175, 2048, 127),
         (6525, 2175, 2048, 1),
     ];
@@ -666,7 +667,10 @@ fn muse_glimmer_fast_steps_are_row_independent() {
             println!("step k={k} segment={i}: {err:.2e}");
             assert!(err < 1e-3, "k={k}: {err}");
         }
-        for (first, rows) in [(0usize, 1u32), (5, 1), (15, 1), (3, 7), (2, 9), (1, 15)] {
+        for (first, rows) in [(0, 1), (5, 1), (3, 7), (2, 9)]
+            .into_iter()
+            .chain((1..=16).map(|rows| (16 - rows as usize, rows)))
+        {
             let src = xp + (first * k * 2) as u64;
             mg.step_fused(&s, src, m, kk, rows).unwrap();
             s.synchronize().unwrap();
