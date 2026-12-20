@@ -1,7 +1,7 @@
 // Causal attention over the two grouped KV heads, each shared by 16 queries.
 //
-// gqa_*: the arithmetic of att() in muse_glimmer_decode.cuh, bit for bit, but
-// each key and value is read once for all 16 query heads. EXACT uses these.
+// gqa_*: EXACT matches att() in muse_glimmer_decode.cuh bit for bit. Each warp
+// shares KV loads across eight or four query heads.
 // flash_*: Tensor Core attention for FAST prefill. It sums in another order.
 //
 // Both read BF16 KV, or the checkpoint's optional NVFP4 KV format: E2M1 values
