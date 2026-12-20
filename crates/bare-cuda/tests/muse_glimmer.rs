@@ -1,4 +1,6 @@
-use bare_cuda::muse_glimmer_kernels::MuseGlimmerKernels;
+use bare_cuda::muse_glimmer_kernels::{
+    Begin, GateUp, MuseGlimmerKernels, NormOut, Ring, Segments, Step, STEP_ROWS,
+};
 use bare_cuda::{
     copy_from_device_sync, copy_to_device_sync, CudaContext, CudaDevice, CudaStream, DeviceBuffer,
 };
@@ -11,6 +13,49 @@ fn buffer(values: &[f32]) -> DeviceBuffer {
         .collect();
     copy_to_device_sync(b.as_device_ptr(), &bytes).unwrap();
     b
+}
+fn upload(bytes: &[u8]) -> DeviceBuffer {
+    let b = DeviceBuffer::alloc(bytes.len()).unwrap();
+    copy_to_device_sync(b.as_device_ptr(), bytes).unwrap();
+    b
+}
+fn bytes(b: &DeviceBuffer, len: usize) -> Vec<u8> {
+    let mut out = vec![0; len];
+    copy_from_device_sync(&mut out, b.as_device_ptr()).unwrap();
+    out
+}
+fn noise(len: usize, seed: usize) -> Vec<f32> {
+    (0..len)
+        .map(|i| ((i * 71 + i / 509 * 13 + seed * 37) % 509) as f32 / 32. - 8.)
+        .collect()
+}
+/// A tile whose row `r` follows row `parents[r]`; the anchor's parent is -1.
+fn tile(pos: i32, parents: &[i32]) -> Step {
+    let mut step = Step {
+        pos,
+        rows: parents.len() as i32,
+        ..Default::default()
+    };
+    for r in 0..STEP_ROWS {
+        step.anc[r] = [r as u8; STEP_ROWS];
+        let Some(&parent) = parents.get(r) else {
+            continue;
+        };
+        step.parent[r] = parent;
+        if parent >= 0 {
+            let depth = step.depth[parent as usize] as usize + 1;
+            step.depth[r] = depth as i32;
+            step.anc[r] = step.anc[parent as usize];
+            step.anc[r][depth..].fill(r as u8);
+        }
+    }
+    step
+}
+fn upload_step(step: &Step) -> DeviceBuffer {
+    // SAFETY: Step is padding-free plain data.
+    upload(unsafe {
+        std::slice::from_raw_parts(std::ptr::from_ref(step).cast(), std::mem::size_of::<Step>())
+    })
 }
 fn first(b: &DeviceBuffer) -> f32 {
     at(b, 0)
@@ -104,7 +149,8 @@ fn muse_glimmer_branch_skips_sibling_keys_across_ring_wrap() {
     let keys = buffer(&[0.; 16 * 256]);
     let values = buffer(&[0.; 16 * 256]);
     let out = buffer(&[0.; 6 * 4096]);
-    m.tree(
+    let step = upload_step(&tile(13, &[-1, 0, 1, 2, 0, 4]));
+    m.step_attention(
         &s,
         q.as_device_ptr(),
         k.as_device_ptr(),
@@ -113,13 +159,11 @@ fn muse_glimmer_branch_skips_sibling_keys_across_ring_wrap() {
         values.as_device_ptr(),
         q.as_device_ptr(),
         out.as_device_ptr(),
-        13,
+        step.as_device_ptr(),
         16,
         500000.,
         4,
         6,
-        4,
-        1,
     )
     .unwrap();
     s.synchronize().unwrap();
@@ -167,11 +211,6 @@ fn muse_glimmer_packed_projections_match_reference_at_every_tile_width() {
     let stream = CudaStream::new().unwrap();
     let mg = MuseGlimmerKernels::load().unwrap();
     let reference = bare_cuda::qwen_kernels::QwenKernels::load().unwrap();
-    let upload = |bytes: &[u8]| {
-        let b = DeviceBuffer::alloc(bytes.len()).unwrap();
-        copy_to_device_sync(b.as_device_ptr(), bytes).unwrap();
-        b
-    };
     for k in [6656usize, 19968] {
         let n = 64usize;
         let x = buffer(
@@ -197,7 +236,7 @@ fn muse_glimmer_packed_projections_match_reference_at_every_tile_width() {
         let w = weights.as_device_ptr();
         let sc = scales.as_device_ptr();
         let g = global.as_device_ptr();
-        for rows in (1..=8).chain([16, 32]) {
+        for rows in (1..=16).chain([32]) {
             let len = rows * k as u32;
             mg.quantize(&stream, x.as_device_ptr(), quant.as_device_ptr(), len, 0.5)
                 .unwrap();
@@ -214,6 +253,9 @@ fn muse_glimmer_packed_projections_match_reference_at_every_tile_width() {
                 (x.as_device_ptr(), x.as_device_ptr(), false),
                 (quant.as_device_ptr(), packed.as_device_ptr(), true),
             ] {
+                if !is_packed && matches!(rows, 9..=15) {
+                    continue;
+                }
                 for start in (0..rows).step_by(8) {
                     reference
                         .linear_nvfp4_batched(
@@ -222,7 +264,7 @@ fn muse_glimmer_packed_projections_match_reference_at_every_tile_width() {
                             w,
                             sc,
                             g,
-                            rows.min(8) as i32,
+                            (rows - start).min(8) as i32,
                             k as i32,
                             n as i32,
                             expected.as_device_ptr() + u64::from(start) * n as u64 * 2,
@@ -345,4 +387,404 @@ fn muse_glimmer_scaled_input_norm_and_logits() {
     let mut bytes = [0; 4];
     copy_from_device_sync(&mut bytes, logits.as_device_ptr()).unwrap();
     assert!((f32::from_le_bytes(bytes) - 20. * (3_f32 / 26_f32.sqrt() / 20.).tanh()).abs() < 1e-5);
+}
+
+#[test]
+fn muse_glimmer_fused_kernels_match_separate_launches_at_every_width() {
+    const K: usize = 6656;
+    const N: usize = 64;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let m = MuseGlimmerKernels::load().unwrap();
+    let alloc = |len: usize| DeviceBuffer::alloc(len).unwrap();
+    let x = buffer(&noise(16 * K, 1));
+    let w = upload(
+        &(0..K * N)
+            .map(|i| (i * 137 + i / 31) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let sc = upload(
+        &(0..K * N / 8)
+            .map(|i| (1 + i * 29 % 126) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let globals = [0.125f32, 0.375];
+    let g = upload(&globals.map(f32::to_le_bytes).concat());
+    let (xp, wp, scp) = (x.as_device_ptr(), w.as_device_ptr(), sc.as_device_ptr());
+    let wide = (K * N / 2) as u64;
+    let outs = [(); 6].map(|()| alloc(16 * N * 2));
+    let [a, b, want, fused_a, fused_b, got] = outs.each_ref().map(|o| o.as_device_ptr());
+    let quant = alloc(16 * K * 2);
+    let (k, n) = (K as i32, N as i32);
+    for rows in 1..=16u32 {
+        let len = rows as usize * N * 2;
+        // Siblings with their own global scales, against one row-by-row reference.
+        for row in 0..u64::from(rows) {
+            for (i, out) in [a, b].into_iter().enumerate() {
+                let i = i as u64;
+                let (src, dst) = (xp + row * 2 * K as u64, out + row * 2 * N as u64);
+                let (w, sc, g) = (wp + i * wide, scp + i * wide / 8, g.as_device_ptr() + i * 4);
+                m.projection(&s, src, w, sc, g, k, n, dst, 1, false)
+                    .unwrap();
+            }
+        }
+        let segments = Segments {
+            w: wp,
+            sc: scp,
+            out: [fused_a, fused_b, 0, 0],
+            g: [globals[0], globals[1], 0., 0.],
+            end: [n, 2 * n, 0, 0],
+            split: 2 * n,
+            gap: 0,
+        };
+        m.fused(&s, xp, segments, k, rows).unwrap();
+        s.synchronize().unwrap();
+        assert_eq!(bytes(&outs[3], len), bytes(&outs[0], len), "rows={rows}");
+        assert_eq!(bytes(&outs[4], len), bytes(&outs[1], len), "rows={rows}");
+        // A head that skips its middle 64 rows.
+        let skipping = Segments {
+            out: [got, 0, 0, 0],
+            end: [n, 0, 0, 0],
+            split: 24,
+            gap: n,
+            ..segments
+        };
+        m.fused(&s, xp, skipping, k, rows).unwrap();
+        s.synchronize().unwrap();
+        let g0 = g.as_device_ptr();
+        m.projection(&s, xp, wp, scp, g0, k, 24, fused_a, 1, false)
+            .unwrap();
+        let (skip_w, skip_sc) = (wp + wide + 24 * 3328, scp + wide / 8 + 24 * 416);
+        m.projection(&s, xp, skip_w, skip_sc, g0, k, 40, fused_b, 1, false)
+            .unwrap();
+        s.synchronize().unwrap();
+        let expected = [bytes(&outs[3], 48), bytes(&outs[4], 80)].concat();
+        assert_eq!(bytes(&outs[5], 128), expected, "rows={rows}");
+        // Gate, up and SwiGLU.
+        m.pack_int(&s, xp, quant.as_device_ptr(), K as u32, rows, 0.5)
+            .unwrap();
+        let quant = quant.as_device_ptr();
+        m.projection(&s, quant, wp, scp, g0, k, n, a, rows, true)
+            .unwrap();
+        let (up, up_sc) = (wp + wide, scp + wide / 8);
+        m.projection(&s, quant, up, up_sc, g0 + 4, k, n, b, rows, true)
+            .unwrap();
+        let swiglu = || {
+            s.synchronize().unwrap();
+            let values = |b: &DeviceBuffer| -> Vec<f32> {
+                bytes(b, len)
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16))
+                    .collect()
+            };
+            // Full 19968-column rows, as the engine's kernel expects.
+            let pad = |v: Vec<f32>| buffer(&[v, vec![0.; 19968 - rows as usize * N]].concat());
+            let (gate, up) = (pad(values(&outs[0])), pad(values(&outs[1])));
+            m.swiglu(&s, gate.as_device_ptr(), up.as_device_ptr(), 1)
+                .unwrap();
+            s.synchronize().unwrap();
+            bytes(&gate, len)
+        };
+        let gate_up = GateUp {
+            x: [quant; 2],
+            w: [wp, wp + wide],
+            sc: [scp, scp + wide / 8],
+            g: globals,
+            k,
+            n,
+            out: want,
+        };
+        m.gate_up(&s, gate_up, rows).unwrap();
+        assert_eq!(swiglu(), bytes(&outs[2], len), "rows={rows}");
+        if rows == 16 {
+            m.projection(&s, xp, wp, scp, g0, k, n, a, rows, false)
+                .unwrap();
+            m.projection(&s, xp, up, up_sc, g0 + 4, k, n, b, rows, false)
+                .unwrap();
+            m.draft_mlp(&s, xp, gate_up.w, gate_up.sc, globals, k, n, want)
+                .unwrap();
+            assert_eq!(swiglu(), bytes(&outs[2], len));
+        }
+    }
+}
+
+#[test]
+fn muse_glimmer_fused_norms_match_separate_launches_at_every_width() {
+    const H: usize = 6656;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let m = MuseGlimmerKernels::load().unwrap();
+    let alloc = |len: usize| DeviceBuffer::alloc(len).unwrap();
+    let branch = buffer(&noise(16 * H, 2));
+    let weight = |seed| buffer(&noise(H, seed).iter().map(|x| x / 64.).collect::<Vec<_>>());
+    let (post, next) = (weight(3), weight(4));
+    let start = noise(16 * H, 5);
+    let table = upload(
+        &(0..40 * H / 2)
+            .map(|i| (i * 151 + i / 29) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let scales = upload(
+        &(0..40 * H / 16)
+            .map(|i| (64 + i * 7 % 60) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let [norm, want_norm] = [(); 2].map(|()| alloc(16 * H * 2));
+    let packed = [(); 4].map(|()| alloc(16 * H * 2));
+    let taps = alloc(16 * 5 * H * 2);
+    let globals = [0.02f32, 0.005];
+    for rows in 1..=16u32 {
+        let len = rows as usize * H * 2;
+        let (x, want) = (buffer(&start), buffer(&start));
+        let (xp, np) = (x.as_device_ptr(), norm.as_device_ptr());
+        let (wantp, wnp) = (want.as_device_ptr(), want_norm.as_device_ptr());
+        let h = H as u32;
+        let check = |what: &str| {
+            for (i, global) in globals.into_iter().enumerate() {
+                let out = packed[2 + i].as_device_ptr();
+                m.pack_int(&s, wnp, out, h, rows, global).unwrap();
+            }
+            s.synchronize().unwrap();
+            assert_eq!(bytes(&x, len), bytes(&want, len), "{what} rows={rows}");
+            assert_eq!(
+                bytes(&norm, len),
+                bytes(&want_norm, len),
+                "{what} rows={rows}"
+            );
+            for i in 0..2 {
+                let size = len / 8 * 5; // Bytes plus one f32 per sixteen.
+                assert_eq!(bytes(&packed[i], size), bytes(&packed[2 + i], size));
+            }
+        };
+        let out = NormOut {
+            w: next.as_device_ptr(),
+            out: np,
+            tap: taps.as_device_ptr() + 2 * 2 * H as u64,
+            packed: [packed[0].as_device_ptr(), packed[1].as_device_ptr()],
+            global: globals,
+            centered: 1.,
+        };
+        let (b, p, w) = (
+            branch.as_device_ptr(),
+            post.as_device_ptr(),
+            next.as_device_ptr(),
+        );
+        m.residual_norm(&s, b, p, xp, out, rows).unwrap();
+        m.norm(&s, b, p, wantp, h, rows, 1e-8, true, true).unwrap();
+        m.norm(&s, wantp, w, wnp, h, rows, 1e-5, true, false)
+            .unwrap();
+        check("residual");
+        for row in 0..rows as usize {
+            let mut tap = vec![0; 2 * H];
+            let at = taps.as_device_ptr() + ((row * 5 + 2) * 2 * H) as u64;
+            copy_from_device_sync(&mut tap, at).unwrap();
+            assert_eq!(tap, bytes(&x, len)[row * 2 * H..][..2 * H]);
+        }
+        let mut ids = [0; 32];
+        for (i, id) in ids.iter_mut().enumerate() {
+            *id = (i * 7 % 40) as i32;
+        }
+        let (t, sc) = (table.as_device_ptr(), scales.as_device_ptr());
+        let host: Vec<f32> = {
+            let (t, sc) = (bytes(&table, 40 * H / 2), bytes(&scales, 40 * H / 16));
+            let e2m1 = [0f32, 0.5, 1., 1.5, 2., 3., 4., 6.];
+            ids[..rows as usize]
+                .iter()
+                .flat_map(|&id| (0..H).map(move |j| id as usize * H + j))
+                .map(|j| {
+                    let nibble = t[j / 2] >> (j % 2 * 4) & 15;
+                    let scale = sc[j / 16];
+                    let scale =
+                        (1. + f32::from(scale & 7) / 8.) * 2f32.powi(i32::from(scale >> 3) - 7);
+                    let sign = if nibble & 8 == 0 { 1. } else { -1. };
+                    sign * e2m1[usize::from(nibble & 7)] * scale
+                })
+                .collect()
+        };
+        // At most five significant bits, so BF16 holds every product exactly.
+        let raw = buffer(&host);
+        m.norm(
+            &s,
+            raw.as_device_ptr(),
+            0,
+            wantp,
+            h,
+            rows,
+            1e-5,
+            false,
+            false,
+        )
+        .unwrap();
+        m.norm(&s, wantp, w, wnp, h, rows, 1e-5, true, false)
+            .unwrap();
+        let tokens = upload(&ids.map(i32::to_le_bytes).concat());
+        for device in [0, tokens.as_device_ptr()] {
+            let ids = if device == 0 { ids } else { [0; 32] };
+            m.embed_norm(&s, device, ids, t, sc, 1., xp, out, rows)
+                .unwrap();
+            check("embed");
+        }
+    }
+}
+
+#[test]
+fn muse_glimmer_step_attention_matches_causal_tiles_and_sequential_branches() {
+    const CAP: usize = 512 + 47;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let m = MuseGlimmerKernels::load().unwrap();
+    let inputs = [(16 * 4096, 6), (16 * 256, 7), (16 * 256, 8), (16 * 4096, 9)];
+    let [q, k, v, gate] = inputs.map(|(len, seed)| noise(len, seed));
+    let history = [10, 11].map(|seed| {
+        noise(CAP * 256, seed)
+            .iter()
+            .map(|x| x / 8.)
+            .collect::<Vec<_>>()
+    });
+    let out = buffer(&[0.; 16 * 4096]);
+    let op = out.as_device_ptr();
+    let parents = [-1, 0, 0, 1, 2, 2, 4, 5, 6, 8, 8, 10, 11, 12, 12, 14];
+    // Short contexts, a wrap inside the tile, and rings that wrapped before.
+    for (pos, window) in [
+        (3, 0),
+        (500, 0),
+        (CAP - 5, 512),
+        (CAP - 1, 512),
+        (4 * CAP + 77, 512),
+    ] {
+        for rows in 1..=16usize {
+            let run = |step: Option<&Step>, pick: &[usize]| {
+                let select = |x: &[f32], n: usize| {
+                    buffer(
+                        &pick
+                            .iter()
+                            .flat_map(|r| &x[r * n..][..n])
+                            .copied()
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                let (q, gate) = (select(&q, 4096), select(&gate, 4096));
+                let (k, v) = (select(&k, 256), select(&v, 256));
+                let [keys, values] = history.each_ref().map(|h| buffer(h));
+                let [q, k, v, gate, keys, values] =
+                    [&q, &k, &v, &gate, &keys, &values].map(|b| b.as_device_ptr());
+                let (n, cap) = (pick.len() as u32, CAP as u32);
+                if let Some(step) = step {
+                    let step = upload_step(step);
+                    let sp = step.as_device_ptr();
+                    m.step_attention(&s, q, k, v, keys, values, gate, op, sp, cap, 1e4, window, n)
+                        .unwrap();
+                    s.synchronize().unwrap();
+                } else {
+                    m.qkv(&s, q, k, v, keys, values, pos as u32, cap, 1e4, n)
+                        .unwrap();
+                    m.attention(&s, q, keys, values, gate, op, pos as u32, cap, window, n)
+                        .unwrap();
+                    s.synchronize().unwrap();
+                }
+                bytes(&out, n as usize * 8192)
+            };
+            let all: Vec<_> = (0..rows).collect();
+            let chain: Vec<_> = (0..rows as i32).map(|r| r - 1).collect();
+            let got = run(Some(&tile(pos as i32, &chain)), &all);
+            assert!(got == run(None, &all), "chain pos={pos}, rows={rows}");
+            if rows != 16 {
+                continue;
+            }
+            let tree = tile(pos as i32, &parents);
+            let got = run(Some(&tree), &all);
+            for leaf in 0..16 {
+                let path: Vec<_> = (0..=tree.depth[leaf] as usize)
+                    .map(|d| tree.anc[leaf][d].into())
+                    .collect();
+                let want = run(None, &path);
+                let last = &want[(path.len() - 1) * 8192..];
+                assert!(
+                    &got[leaf * 8192..][..8192] == last,
+                    "leaf={leaf}, pos={pos}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn muse_glimmer_commit_relocates_alternates_across_ring_wraps() {
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let m = MuseGlimmerKernels::load().unwrap();
+    const CAPS: [usize; 2] = [40, 64];
+    const TAP: usize = 5 * 6656;
+    // Every row holds its slot and column, exactly representable in BF16 separately.
+    let ring = |cap: usize, sign: f32| -> Vec<f32> {
+        (0..cap * 256)
+            .map(|i| sign * (i / 256 + i % 2 * 100) as f32)
+            .collect()
+    };
+    for path in [
+        vec![0, 2, 5, 7, 9, 15],
+        vec![0, 1, 2, 4],
+        (0..16).collect(),
+        vec![0, 15],
+        vec![0],
+    ] {
+        for base in [3usize, 33, 60, 119] {
+            let hosts: Vec<_> = CAPS.map(|c| [ring(c, 1.), ring(c, -1.)]).concat();
+            let rings: Vec<_> = hosts.iter().map(|h| buffer(h)).collect();
+            let table = [0, 1].map(|i| Ring {
+                kv: [
+                    rings[2 * i].as_device_ptr(),
+                    rings[2 * i + 1].as_device_ptr(),
+                ],
+                capacity: CAPS[i] as i64,
+            });
+            let table = upload(
+                &table
+                    .iter()
+                    .flat_map(|r| [r.kv[0], r.kv[1], r.capacity as u64])
+                    .flat_map(u64::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            );
+            let tap_host: Vec<_> = (0..16 * TAP)
+                .map(|i| (i / TAP + i % 7 * 16) as f32)
+                .collect();
+            let taps = buffer(&tap_host);
+            let step = upload_step(&Step::default());
+            let mut begin = Begin {
+                base: base as i32,
+                keep: path.len() as i32,
+                ..Default::default()
+            };
+            for (dst, &row) in begin.path.iter_mut().zip(&path) {
+                *dst = row;
+            }
+            let sp = step.as_device_ptr();
+            m.begin(&s, sp, begin).unwrap();
+            m.commit(&s, sp, table.as_device_ptr(), 2, taps.as_device_ptr())
+                .unwrap();
+            s.synchronize().unwrap();
+            let moved = |host: &[f32], width: usize, base: usize, cap: usize| {
+                let mut want = host.to_vec();
+                for (dst, &src) in path.iter().enumerate() {
+                    let [src, dst] = [src as usize, dst].map(|r| (base + r) % cap * width);
+                    want[dst..dst + width].copy_from_slice(&host[src..src + width]);
+                }
+                bytes(&buffer(&want), want.len() * 2)
+            };
+            for (i, host) in hosts.iter().enumerate() {
+                let want = moved(host, 256, base, CAPS[i / 2]);
+                assert!(
+                    bytes(&rings[i], want.len()) == want,
+                    "ring {i}, base {base}, {path:?}"
+                );
+            }
+            let want = moved(&tap_host, TAP, 0, 16);
+            assert!(
+                bytes(&taps, want.len()) == want,
+                "taps, base {base}, {path:?}"
+            );
+        }
+    }
 }

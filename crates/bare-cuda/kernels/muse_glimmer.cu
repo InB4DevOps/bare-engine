@@ -27,16 +27,6 @@ __device__ float rms(const bf *x, int width, float eps) {
     return rsqrtf(total / width + eps);
 }
 
-extern "C" __global__ void mg_embed(const uint8_t *w, const __nv_fp8_e4m3 *sc,
-                                    const float *global, bf *out) {
-    int i = blockIdx.x * 256 + threadIdx.x;
-    if (i >= 6656 / 2) return;
-    float2 pair = __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2(w[i], __NV_E2M1)));
-    float scale = float(sc[i / 8]) * *global;
-    out[2*i] = bf(pair.x * scale);
-    out[2*i+1] = bf(pair.y * scale);
-}
-
 extern "C" __global__ void mg_norm(const bf *x, const bf *w, bf *out, int width,
                                    float eps, int centered, int residual) {
     x += blockIdx.x * width;
@@ -68,13 +58,11 @@ extern "C" __global__ void mg_swiglu(bf *gate, const bf *up) {
 }
 
 // One warp per head. Q alone is rescaled. NeoX rotates halves on local layers.
-extern "C" __global__ void mg_qkv(bf *q, const bf *k, const bf *v, bf *keys, bf *values,
-                                  int pos, int capacity, float theta, int main_rows, int skip) {
+__device__ __forceinline__ void qkv(bf *q, const bf *k, const bf *v, bf *keys, bf *values, int pos,
+                                    int capacity, float theta, int depth) {
     int h = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
     int src = row * 256 + (h - 32) * 128;
     int dst = ((pos + row) % capacity) * 256 + (h - 32) * 128;
-    // Alternate rows have separate physical slots but share the main path's positions.
-    if (row >= main_rows) pos -= skip;
     const bf *x = h < 32 ? q + row * 4096 + h * 128 : k + src;
     bf *y = h < 32 ? q + row * 4096 + h * 128 : keys + dst;
     float a[4], sum = 0;
@@ -97,7 +85,7 @@ extern "C" __global__ void mg_qkv(bf *q, const bf *k, const bf *v, bf *keys, bf 
         bf lo = z[i], hi = z[i+2];
         if (theta > 0) {
             float s, c;
-            sincosf((pos + row) / powf(theta, j / 64.f), &s, &c);
+            sincosf((pos + depth) / powf(theta, j / 64.f), &s, &c);
             lo = __hsub(__hmul_rn(z[i], bf(c)), __hmul_rn(z[i+2], bf(s)));
             hi = __hadd(__hmul_rn(z[i+2], bf(c)), __hmul_rn(z[i], bf(s)));
         }
@@ -105,12 +93,21 @@ extern "C" __global__ void mg_qkv(bf *q, const bf *k, const bf *v, bf *keys, bf 
         y[j + 64] = hi;
     }
 }
+extern "C" __global__ void mg_qkv(bf *q, const bf *k, const bf *v, bf *keys, bf *values, int pos,
+                                  int capacity, float theta) {
+    qkv(q, k, v, keys, values, pos, capacity, theta, blockIdx.y);
+}
 
 #include "muse_glimmer_decode.cuh"
+// Siblings have separate physical slots but share a logical position.
+extern "C" __global__ void step_qkv(bf *q, const bf *k, const bf *v, bf *keys, bf *values,
+                                    const Step *st, int capacity, float theta) {
+    qkv(q, k, v, keys, values, st->pos, capacity, theta, st->depth[blockIdx.y]);
+}
 #include "muse_glimmer_dp4a.cuh"
 #include "muse_glimmer_prefill.cuh"
 
 extern "C" __global__ void mg_logits(const bf *head, float *out, int n) {
     int j = blockIdx.x * 256 + threadIdx.x;
-    if (j < n) out[j] = 20.f * tanhf(float(head[j]) * (0.19611613513818404f / 20.f));
+    if (j < n) out[j] = soft_cap(head[j]);
 }
