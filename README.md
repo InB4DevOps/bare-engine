@@ -279,6 +279,11 @@ client-side wall-clock time:
 | `--port <port>` | `8080` | `serve` | TCP port for HTTP server |
 | `--api-key <key>` | `BARE_API_KEY` | `serve` | Require `Authorization: Bearer <key>` or `x-api-key: <key>` on `/v1/*`, `/metrics`, and `/telemetry/v1` (`/health` stays open) |
 | `--cors-origin <origin>` | `BARE_CORS_ORIGIN`, else off | `serve` | Send CORS headers for this origin (`'*'` or e.g. `http://localhost:3000`); off: no CORS headers and `OPTIONS` returns `405` |
+| `--default-temperature <0..=2>` | `BARE_DEFAULT_TEMPERATURE`, else unset | `serve` | Server-side `temperature` for requests that omit it (built-in: `0.0` OpenAI, `1.0` Anthropic). `/v1/messages` caps a default above `1.0` at `1.0`; explicit client values always win |
+| `--default-top-p <0..=1>` | `BARE_DEFAULT_TOP_P`, else unset | `serve` | Server-side `top_p` for requests that omit it (built-in `1.0`) |
+| `--default-top-k <N\|-1>` | `BARE_DEFAULT_TOP_K`, else unset | `serve` | Server-side `top_k` for requests that omit it (`0` or `-1` disables; built-in off). A client `top_k: 0` or `-1` still disables it |
+| `--default-presence-penalty <-2..=2>` | `BARE_DEFAULT_PRESENCE_PENALTY`, else unset | `serve` | Server-side `presence_penalty` for requests that omit it (built-in `0.0`) |
+| `--default-repetition-penalty <(0,4]>` | `BARE_DEFAULT_REPETITION_PENALTY`, else unset | `serve` | Server-side `repetition_penalty` for requests that omit it (built-in `1.0`). Configured defaults appear as `default_sampling` on `GET /v1/models`; invalid values fail at startup before loading weights |
 | `--max-queue <N>` | `32` | `serve` | Max queued HTTP requests before returning `429 Too Many Requests` |
 | `--max-connections <N>` | `256` | `serve` | Max live HTTP connections. At capacity, the server returns `503 Service Unavailable` where possible. |
 | `--max-connections-per-ip <N>` | `32` | `serve` | Max live HTTP connections per non-loopback peer IP. At capacity, the server returns `503 Service Unavailable` where possible. |
@@ -320,6 +325,11 @@ client-side wall-clock time:
 | `BARE_SERVICE` | `bare-qwen4.service` | systemd user unit managed by `bare service` |
 | `BARE_API_KEY` | unset | Default bearer / `x-api-key` secret for `bare serve`, and the key used by `bare monitor` and `bare chat` |
 | `BARE_CORS_ORIGIN` | unset | Default `--cors-origin`; unset sends no CORS headers |
+| `BARE_DEFAULT_TEMPERATURE` | unset | Default `--default-temperature`; empty is unset |
+| `BARE_DEFAULT_TOP_P` | unset | Default `--default-top-p`; empty is unset |
+| `BARE_DEFAULT_TOP_K` | unset | Default `--default-top-k` (`-1` disables); empty is unset |
+| `BARE_DEFAULT_PRESENCE_PENALTY` | unset | Default `--default-presence-penalty`; empty is unset |
+| `BARE_DEFAULT_REPETITION_PENALTY` | unset | Default `--default-repetition-penalty`; empty is unset |
 | `BARE_SSD_CACHE_DIR` | unset | Default NVMe SSD prefix-cache directory |
 | `BARE_SSD_CACHE_GB` | `32.0` | Default NVMe SSD cache capacity in GiB |
 | `BARE_NO_LOOKUP` | `0` | Set `1` to disable CPU prompt/history suffix lookup |
