@@ -107,9 +107,11 @@ sums reported in `FAST_OPS` / the bench `execution` object and HTTP
 - EXACT prefill uses tiles of up to 512 rows with TMA/NVFP4 staging, 128-row KV writes
   and exact FP4 Tensor Core single-block products accumulated in FP32 reference
   order. Rows that need no prediction stop at the last layer's K and V.
-- FAST prefill uses native `m16n8k64` `mxf4nvf4` MLPs, BF16 MMA projections and
-  causal Flash attention, and reaches about 5x EXACT prefill throughput (measured
-  4.95x at 2K, 5.00x at 8K and 5.30x at 32K).
+- FAST prefill uses 1,024-row tiles (retaining 512-row EXACT dispatch) with
+  native `m16n8k64` `mxf4nvf4` MLPs, packed BF16 pair scaling, vectorized
+  4-wide `pack_nvfp4`, BF16 MMA projections and causal Flash attention, reaching
+  over 5x EXACT prefill throughput (measured up to 2,839 tok/s at 2K, 2,611 at 8K
+  and 2,165 at 32K in `v0.9.4`).
 - `bare run`, `chat` and `serve` process 128 tokens per chunk in EXACT and
   1024 in FAST. Only the final chunk runs the output norm, LM head and logits
   copy. Intermediate chunks wait for target and assistant KV writes before
@@ -335,6 +337,32 @@ kernel dependencies and all 13 embedded modules against independent
 including FAST with NVFP4 KV, benchmark JSON and HTTP model/header checks.
 Checkpoint tests covered cancellation and resume at 257 and 2,048 prompt
 tokens with and without DFlash-2, plus SSD restore and base/edit isolation.
+
+### v0.9.4 FAST optimization & EXACT decode gains (GB10)
+
+PR #52 (`17123dc`, interleaved `A/B/B/A` vs `f017472`, 1 pair at 32K) raised
+`FAST` cold prefill via 1,024-row tiles (`+~91 MiB` target scratch, `+~108 MiB`
+with assistant; 512-row `EXACT` unchanged), `mul.rn.bf16x2` packed weight
+scaling, 4-wide vectorized `pack_nvfp4`, a fused assistant `gate+up` launch,
+and a short-stripe prefetch bounds guard (`if (s < k / 256)`):
+
+| `FAST` cold prefill | `f017472` | `17123dc` | Gain | TTFT |
+| :--- | ---: | ---: | ---: | ---: |
+| 2K | 2,610 tok/s | 2,839 tok/s | +8.8% | 0.785 → 0.721 s |
+| 8K | 2,418 tok/s | 2,611 tok/s | +8.0% | 3.387 → 3.137 s |
+| 32K | 2,051 tok/s | 2,165 tok/s | +5.6% | 15.978 → 15.134 s |
+
+| `FAST` decode (256 tok) | `f017472` | `17123dc` | Gain | Power (W) / tok/J (`nvidia-smi` 100 ms) |
+| :--- | ---: | ---: | ---: | ---: |
+| DFlash-2 prose | 52.14 tok/s | 52.47 tok/s | +0.63% | 46.31 W / 1.133 |
+| DFlash-2 Rust | 57.58 tok/s | 57.89 tok/s | +0.54% | 46.95 W / 1.233 |
+| DFlash-2 copy/edit | 70.02 tok/s | 70.36 tok/s | +0.48% | 46.82 W / 1.503 |
+| Plain `M=1` | 13.27 tok/s | 13.31 tok/s | +0.30% | 42.74 W / 0.312 |
+| Sampled `T=1.0` prose | 43.31 tok/s | 43.54 tok/s | +0.53% | 47.58 W / 0.915 |
+| Sampled `T=1.0` Rust | 46.25 tok/s | 46.41 tok/s | +0.36% | 47.43 W / 0.979 |
+
+- `EXACT` prefill showed no regression (`533.87 → 534.96` 2K, `480.56 → 480.87` 8K, `379.94 → 380.23` 32K); all 12 full teacher-forced logit hashes (`EXACT` and `FAST`) matched `f017472` bit-for-bit.
+- PR #50 (`9fb9c68`) paired warp reductions for 16-row decode, raising sustained `EXACT` visible prose decode from `25.97 → 26.99 tok/s` (`+3.94%`, verification step `103.62 → 99.70 ms`, all 3,626 token IDs identical; `FAST` `+0.32%`).
 
 ## Earlier GB10 benchmarks (v0.9.3 integration)
 
