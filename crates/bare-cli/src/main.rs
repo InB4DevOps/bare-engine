@@ -69,6 +69,7 @@ Model and speed
     --draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)
     Qwen3.8 SoloSpec: use temperature 0 for greedy drafts. Press m to see counts.
     Muse Glimmer: --drafter <assistant_dir> uses DFlash-2 for greedy requests.
+    Muse Glimmer: --adapter <local-file> loads one projection edit at startup.
     -mtp <1..=3>  (qwen3_5; --mtp defaults to 1)
     --fp8-dense  --shortlist-len <N>  --no-shortlist  --exact-prefill
     --max-seq-len <N|512K|1M>  --batch-lanes <1..=16>  --prefix-slots <auto|N>
@@ -157,7 +158,7 @@ fn parse_u64_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<u64, S
 }
 
 /// Parses `--draft-steps <auto|1..=15>`; `auto` maps to `DRAFT_STEPS_AUTO`. Only Muse
-/// Glimmer verifies more than seven proposals, see [`check_draft_steps`].
+/// Glimmer verifies more than seven proposals, see [`check_model_flags`].
 fn parse_draft_steps_flag(args: &[String], idx: &mut usize) -> Result<usize, String> {
     let next = args
         .get(*idx + 1)
@@ -172,7 +173,10 @@ fn parse_draft_steps_flag(args: &[String], idx: &mut usize) -> Result<usize, Str
     }
 }
 
-pub(crate) fn check_draft_steps(kind: ModelKind, steps: usize) -> Result<(), String> {
+fn check_model_flags(kind: ModelKind, steps: usize, adapter: Option<&Path>) -> Result<(), String> {
+    if kind != ModelKind::MuseGlimmer && adapter.is_some() {
+        return Err("--adapter requires Muse Glimmer".into());
+    }
     if kind != ModelKind::MuseGlimmer && steps != DRAFT_STEPS_AUTO && steps > 7 {
         return Err(format!("--draft-steps must be auto or 1..=7, got {steps}"));
     }
@@ -460,8 +464,27 @@ pub(crate) fn execution_json(mode: ExecMode, fp8_dense: bool, qwen4: bool) -> se
     })
 }
 
-/// Collect the flags shared by `run`, `bench`, `chat` and `serve` into the one
-/// adapter struct owned by `muse_glimmer_cli`. `--mode` is parsed through
+fn parse_adapter(
+    path: &mut Option<PathBuf>,
+    args: &[String],
+    i: &mut usize,
+) -> Result<bool, String> {
+    if args[*i] != "--adapter" {
+        return Ok(false);
+    }
+    if path.is_some() {
+        return Err("--adapter may be specified only once".into());
+    }
+    let value = parse_str_flag(args, i, "--adapter")?;
+    if value.trim().is_empty() || value.starts_with('-') {
+        return Err("--adapter requires a local file path".into());
+    }
+    *path = Some(value.into());
+    Ok(true)
+}
+
+/// Collect the `run` and `bench` flags into the settings shared with
+/// `chat` and `serve`. `--mode` is parsed through
 /// `ExecMode::parse`, so an invalid value fails before model resolution.
 #[allow(clippy::too_many_arguments)]
 fn muse_options(
@@ -474,8 +497,10 @@ fn muse_options(
     nvfp4_kv: bool,
     show_thinking: bool,
     prefill_chunk: Option<usize>,
+    adapter: Option<PathBuf>,
 ) -> muse_glimmer_cli::MuseOptions {
     muse_glimmer_cli::MuseOptions {
+        adapter,
         context,
         mem_cfg,
         exec_mode,
@@ -639,6 +664,7 @@ fn run_diag(args: &[String]) -> Result<(), String> {
 }
 
 fn run_inspect(args: &[String]) -> Result<(), String> {
+    let mut adapter = None;
     let mut target_flags = qwen35_cli::TargetOnlyFlags::default();
     let mut mtp = 0;
     let mut model_dir: Option<PathBuf> = None;
@@ -652,7 +678,7 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         target_flags.observe(&args[i]);
-        if lora_flags.parse_flag(args, &mut i)? {
+        if parse_adapter(&mut adapter, args, &mut i)? || lora_flags.parse_flag(args, &mut i)? {
             i += 1;
             continue;
         }
@@ -669,7 +695,7 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
             "--fp8-dense" => fp8_dense = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare inspect <model_dir> [--max-seq-len <N> (qwen3_5)] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--drafter <dflash2|dflash2_dir> (Muse Glimmer auto-discovers its assistant)] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--mode <exact|fast>] [--fp8-dense] [--max-mem-gb <N>] [--lora <[name=]path>] [--default-lora <name>] [--lora-scale <f32>] [--lora-merge]"
+                    "USAGE: bare inspect <model_dir> [--max-seq-len <N> (qwen3_5)] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--drafter <dflash2|dflash2_dir> (Muse Glimmer auto-discovers its assistant)] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--mode <exact|fast>] [--fp8-dense] [--max-mem-gb <N>] [--adapter <local-file> (Muse Glimmer projection)] [--lora <[name=]path>] [--default-lora <name>] [--lora-scale <f32>] [--lora-merge]"
                 );
                 return Ok(());
             }
@@ -684,7 +710,7 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare inspect <model_dir_or_hf_repo>"))?;
     let dir = resolve_model_dir(&model_spec.to_string_lossy(), true, mtp != 0)?;
     let kind = ModelKind::detect(&dir)?;
-    check_draft_steps(kind, draft_steps)?;
+    check_model_flags(kind, draft_steps, adapter.as_deref())?;
     if kind == ModelKind::Qwen35 {
         return qwen35_cli::inspect(&dir, context, mem_cfg, mtp);
     }
@@ -693,7 +719,15 @@ fn run_inspect(args: &[String]) -> Result<(), String> {
     }
     if kind == ModelKind::MuseGlimmer {
         muse_glimmer_cli::check_flags(args, !matches!(drafter, DrafterChoice::Auto))?;
-        return muse_glimmer_cli::inspect(&dir, context, mem_cfg, &drafter, draft_steps, exec_mode);
+        return muse_glimmer_cli::inspect(
+            &dir,
+            context,
+            mem_cfg,
+            &drafter,
+            draft_steps,
+            exec_mode,
+            adapter.as_deref(),
+        );
     }
     let drafter_path = match &drafter {
         DrafterChoice::Dflash2(Some(path)) => Some(path.as_path()),
@@ -1101,6 +1135,7 @@ fn build_multimodal_prompt(
 }
 
 fn run_inference(args: &[String]) -> Result<(), String> {
+    let mut adapter = None;
     let mut model_dir: Option<PathBuf> = None;
     let mut prompt = String::from("What is the capital of France? Answer in one word.");
     let mut images: Vec<String> = Vec::new();
@@ -1132,7 +1167,10 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         qwen35_flags.observe(&args[i]);
-        if shortlist.parse_flag(args, &mut i)? || lora_flags.parse_flag(args, &mut i)? {
+        if parse_adapter(&mut adapter, args, &mut i)?
+            || shortlist.parse_flag(args, &mut i)?
+            || lora_flags.parse_flag(args, &mut i)?
+        {
             i += 1;
             continue;
         }
@@ -1212,7 +1250,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N>] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--nvfp4-kv] [--show-thinking]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N>] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--nvfp4-kv] [--show-thinking] [--adapter <local-file> (Muse Glimmer projection)]"
                 );
                 return Ok(());
             }
@@ -1226,7 +1264,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
 
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
     let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
-    check_draft_steps(kind, draft_steps)?;
+    check_model_flags(kind, draft_steps, adapter.as_deref())?;
     if kind == ModelKind::MuseGlimmer {
         muse_glimmer_cli::check_flags(args, use_spec)?;
         if raw_prompt
@@ -1261,6 +1299,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             nvfp4_kv,
             show_thinking,
             prefill_chunk,
+            adapter,
         );
         options.validate()?;
         return muse_glimmer_cli::run(&dir, options, draft, request, &sampling);
@@ -1555,6 +1594,7 @@ USAGE
                [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>]
                [--shortlist-len <N>] [--no-shortlist] [--verify-baseline (Inkling)]
                [--prefix-slots <auto|N>] [--nvfp4-kv] [--show-thinking] (Muse Glimmer)
+               [--adapter <local-file> (Muse Glimmer projection)]
                [--json-schema <spec>] [--lora [name=]path] [--default-lora <name>]
                [--lora-scale <f32>] [--lora-merge] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>]
                [--max-mem-gb <N>] [--os-reserve-gb <N>] [--json] [--no-color]
@@ -1604,6 +1644,7 @@ fn is_local_engine_flag(flag: &str) -> bool {
             | "--max-mem-gb"
             | "--os-reserve-gb"
             | "--verify-baseline"
+            | "--adapter"
             | "--lora"
             | "--default-lora"
             | "--lora-scale"
@@ -1631,6 +1672,7 @@ fn run_bench(args: &[String]) -> Result<(), String> {
 }
 
 fn bench_output(args: &[String]) -> Result<String, String> {
+    let mut adapter = None;
     let mut mtp = 0;
     let mut model_dir: Option<PathBuf> = None;
     let mut tokens: usize = 64;
@@ -1677,7 +1719,10 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         if is_local_engine_flag(args[i].as_str()) && local_only.is_none() {
             local_only = Some(args[i].clone());
         }
-        if shortlist.parse_flag(args, &mut i)? || lora_flags.parse_flag(args, &mut i)? {
+        if parse_adapter(&mut adapter, args, &mut i)?
+            || shortlist.parse_flag(args, &mut i)?
+            || lora_flags.parse_flag(args, &mut i)?
+        {
             i += 1;
             continue;
         }
@@ -1869,7 +1914,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         .unwrap_or(0.9);
     let model_spec = model_dir.expect("model path is set");
     let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
-    check_draft_steps(kind, draft_steps)?;
+    check_model_flags(kind, draft_steps, adapter.as_deref())?;
     if kind == ModelKind::MuseGlimmer {
         muse_glimmer_cli::check_flags(args, use_spec)?;
         if reasoning_raw.is_some() {
@@ -1888,6 +1933,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             nvfp4_kv,
             show_thinking,
             prefill_chunk,
+            adapter,
         );
         options.validate()?;
         return muse_glimmer_cli::bench(&dir, options, draft, request, qwen35_cli::BenchOptions {
@@ -3746,7 +3792,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         engine_options.use_spec,
         mtp,
     )?;
-    check_draft_steps(kind, engine_options.draft_steps)?;
+    check_model_flags(
+        kind,
+        engine_options.draft_steps,
+        engine_options.muse.adapter.as_deref(),
+    )?;
     let qwen4 = is_qwen4_dir(&dir);
     if !qwen4 {
         if batch_lanes > MAX_LANES {
