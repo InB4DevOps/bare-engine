@@ -81,23 +81,6 @@ __device__ __forceinline__ float scale_e4m3(unsigned bits) {
     return __uint_as_float(bits << 20) * 0x1p120f;
 }
 
-// warp_sum for 32 values at once. Lane p ends up with the sum of value p.
-// Each level adds the same pairs as warp_sum, but only one lane of a pair
-// keeps each result, so this takes 31 shuffles rather than 160.
-__device__ __forceinline__ float warp_sum32(float (&x)[32]) {
-    int lane = threadIdx.x & 31;
-#pragma unroll
-    for (int d = 16; d; d >>= 1) {
-        bool high = lane & d;
-#pragma unroll
-        for (int i = 0; i < d; i++) {
-            float keep = high ? x[i + d] : x[i], send = high ? x[i] : x[i + d];
-            x[i] = keep + __shfl_xor_sync(0xffffffff, send, d);
-        }
-    }
-    return x[0];
-}
-
 // FP4 E2M1 nibble to FP32 bits: the value's BF16 high and low bytes come
 // from two eight-entry byte tables. Exact, like the conversion it replaces.
 __device__ __forceinline__ void unpack_fp4(unsigned w, unsigned &lo, unsigned &hi) {

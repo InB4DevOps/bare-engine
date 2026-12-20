@@ -12,6 +12,23 @@ __device__ float warp_sum(float x) {
     return x;
 }
 
+// warp_sum for 32 values at once. Lane p ends up with the sum of value p.
+// Each level adds the same pairs as warp_sum, but only one lane of a pair
+// keeps each result, so this takes 31 shuffles rather than 160.
+__device__ __forceinline__ float warp_sum32(float (&x)[32]) {
+    int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int d = 16; d; d >>= 1) {
+        bool high = lane & d;
+#pragma unroll
+        for (int i = 0; i < d; i++) {
+            float keep = high ? x[i + d] : x[i], send = high ? x[i] : x[i + d];
+            x[i] = keep + __shfl_xor_sync(0xffffffff, send, d);
+        }
+    }
+    return x[0];
+}
+
 // 256 threads per row.
 __device__ float rms(const bf *x, int width, float eps) {
     __shared__ float sums[8];

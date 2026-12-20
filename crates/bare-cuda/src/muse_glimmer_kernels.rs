@@ -576,7 +576,7 @@ impl MuseGlimmerKernels {
             s,
             n as u32 / 2,
             1,
-            64,
+            32,
             x,
             wg,
             wu,

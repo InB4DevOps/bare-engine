@@ -64,11 +64,6 @@ __device__ __forceinline__ void dot4(const void *const (&x)[2], const uint2 *con
             }
         }
     }
-#pragma unroll
-    for (int r = 0; r < R; r++)
-#pragma unroll
-        for (int t = 0; t < M; t++)
-            acc[r][t] = warp_sum(acc[r][t]);
 }
 // Eight output channels per block, as in `proj`.
 template <int M>
@@ -87,6 +82,7 @@ __device__ __forceinline__ void intdot(const bf *__restrict__ x, const uint2 *__
     }
     float acc[R][M];
     dot4<M, R, M == 1 ? 4 : 1>(xx, ww, ss, k, acc);
+    reduce_dot(acc);
     if (threadIdx.x & 31)
         return;
 #pragma unroll
@@ -126,16 +122,21 @@ __device__ __forceinline__ void gate_up(const GateUp &m) {
     }
     float acc[R][M];
     dot4<M, R, M == 1 ? 4 : 1>(m.x, ww, ss, m.k, acc);
-    if (threadIdx.x & 31)
-        return;
+    if constexpr (M == 16) {
+        swiglu16(acc, m.g[0], m.g[1], m.n, m.out + c);
+    } else {
+        reduce_dot(acc);
+        if (threadIdx.x & 31)
+            return;
 #pragma unroll
-    for (int r = 0; r < R / 2; r++)
+        for (int r = 0; r < R / 2; r++)
 #pragma unroll
-        for (int t = 0; t < M; t++) {
-            float a = float(bf(acc[r][t] * m.g[0]));
-            m.out[t * m.n + c + r] =
-                bf(a / (1.f + expf(-a))) * bf(acc[R / 2 + r][t] * m.g[1]);
-        }
+            for (int t = 0; t < M; t++) {
+                float a = float(bf(acc[r][t] * m.g[0]));
+                m.out[t * m.n + c + r] =
+                    bf(a / (1.f + expf(-a))) * bf(acc[R / 2 + r][t] * m.g[1]);
+            }
+    }
 }
 #define GATE_UP(M)                                                                                 \
     extern "C" __global__ void gate_up##M(GateUp m) {                                              \
