@@ -2,21 +2,132 @@
 use crate::{CudaError, CudaModule, CudaStream};
 use std::ffi::c_void;
 
+/// Rows in the widest decode tile.
+pub const STEP_ROWS: usize = 16;
+
+/// A decode tile. Row `r` uses KV slot `pos + r` and RoPE position `pos + depth[r]`;
+/// `anc[r][d]` is the row holding its ancestor at depth `d`. Layout of `Step` in
+/// `muse_glimmer_decode.cuh`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Step {
+    pub pos: i32,
+    pub rows: i32,
+    pub base: i32,
+    pub keep: i32,
+    pub ids: [i32; STEP_ROWS],
+    pub parent: [i32; STEP_ROWS],
+    pub depth: [i32; STEP_ROWS],
+    pub path: [i32; STEP_ROWS],
+    pub preds: [i32; STEP_ROWS],
+    pub prob: [f32; STEP_ROWS],
+    pub anc: [[u8; STEP_ROWS]; STEP_ROWS],
+}
+impl Step {
+    pub const IDS: u64 = std::mem::offset_of!(Step, ids) as u64;
+    pub const PREDS: u64 = std::mem::offset_of!(Step, preds) as u64;
+    pub const BASE: u64 = std::mem::offset_of!(Step, base) as u64;
+
+    /// Waits for `stream`.
+    pub fn read(ptr: u64, stream: &CudaStream) -> Result<Self, CudaError> {
+        let mut step = Self::default();
+        // SAFETY: Step is padding-free plain data and the copy completes before return.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                std::ptr::from_mut(&mut step).cast(),
+                std::mem::size_of::<Self>(),
+            )
+        };
+        crate::copy_from_device_on_stream(bytes, ptr, stream)?;
+        Ok(step)
+    }
+}
+
+/// Host inputs of one tile: the kept path of the previous tile at `base`, and a chain of
+/// `rows` tokens at `pos`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Begin {
+    pub pos: i32,
+    pub rows: i32,
+    pub base: i32,
+    pub keep: i32,
+    pub ids: [i32; STEP_ROWS],
+    pub path: [i32; STEP_ROWS],
+}
+
+/// Up to four matrices with consecutive rows in memory; `end` is cumulative.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Segments {
+    pub w: u64,
+    pub sc: u64,
+    pub out: [u64; 4],
+    pub g: [f32; 4],
+    pub end: [i32; 4],
+    /// Outputs from `split` on use rows `gap` further down.
+    pub split: i32,
+    pub gap: i32,
+}
+
+/// Destinations of a normalized residual row. Null pointers are skipped.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NormOut {
+    pub w: u64,
+    pub out: u64,
+    pub tap: u64,
+    pub packed: [u64; 2],
+    pub global: [f32; 2],
+    pub centered: f32,
+}
+
+/// Packed inputs, weights and scales of `[gate, up]`, writing BF16 `down` inputs.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GateUp {
+    pub x: [u64; 2],
+    pub w: [u64; 2],
+    pub sc: [u64; 2],
+    pub g: [f32; 2],
+    pub k: i32,
+    pub n: i32,
+    pub out: u64,
+}
+
+/// One KV ring in the table read by `commit`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Ring {
+    pub kv: [u64; 2],
+    pub capacity: i64,
+}
+
 pub struct MuseGlimmerKernels {
     _module: CudaModule,
     projections: [*mut c_void; 8],
-    dp: [*mut c_void; 8],
+    dp: [*mut c_void; 16],
+    fused: [*mut c_void; 16],
+    gate_up: [*mut c_void; 16],
     projection16: *mut c_void,
-    dp16: *mut c_void,
+    embed_norm: *mut c_void,
+    residual_norm: *mut c_void,
+    step_qkv: *mut c_void,
+    step_att: *mut c_void,
+    step_att1: *mut c_void,
+    begin_step: *mut c_void,
+    commit_step: *mut c_void,
+    draft_heads: *mut c_void,
+    draft_mlp: *mut c_void,
+    draft_tree: *mut c_void,
+    draft_embed: *mut c_void,
     mma32: *mut c_void,
     pack_mma32: *mut c_void,
     pack_int: *mut c_void,
     norm_fast: *mut c_void,
-    tree_att: *mut c_void,
     draft_att: *mut c_void,
     draft_logits: *mut c_void,
     winners: *mut c_void,
-    embed: *mut c_void,
     norm: *mut c_void,
     quantize: *mut c_void,
     swiglu: *mut c_void,
@@ -37,6 +148,15 @@ fn muse_glimmer_rejects_projection_index_overflow_before_launch() {
     assert!(MuseGlimmerKernels::check_projection(1 << 27, 8, 32, true).is_err());
 }
 
+/// Output channels per warp; `channels` in `muse_glimmer_decode.cuh`.
+fn channels(rows: u32) -> u32 {
+    match rows {
+        1 => 1,
+        2..=6 => 2,
+        _ => 4,
+    }
+}
+
 macro_rules! launch {
     ($f:expr,$stream:expr,$x:expr,$y:expr,$threads:expr,$($arg:ident),+) => {{
         let mut params=[$(std::ptr::addr_of!($arg).cast_mut().cast::<c_void>()),+];
@@ -53,27 +173,40 @@ impl MuseGlimmerKernels {
             "/muse_glimmer.cubin"
         )))?;
         let get = |name: &str| module.function(name).map(|f| f.raw());
-        let specialized = |prefix: &str| -> Result<_, CudaError> {
-            let mut funcs = [std::ptr::null_mut(); 8];
+        fn widths<const N: usize>(
+            get: impl Fn(&str) -> Result<*mut c_void, CudaError>,
+            prefix: &str,
+        ) -> Result<[*mut c_void; N], CudaError> {
+            let mut funcs = [std::ptr::null_mut(); N];
             for (i, dst) in funcs.iter_mut().enumerate() {
                 *dst = get(&format!("{prefix}{}", i + 1))?;
             }
             Ok(funcs)
-        };
+        }
         Ok(Self {
-            projections: specialized("projection")?,
-            dp: specialized("dp")?,
+            projections: widths(get, "projection")?,
+            dp: widths(get, "dp")?,
+            fused: widths(get, "fused")?,
+            gate_up: widths(get, "gate_up")?,
             projection16: get("projection16")?,
-            dp16: get("dp16")?,
+            embed_norm: get("embed_norm")?,
+            residual_norm: get("residual_norm")?,
+            step_qkv: get("step_qkv")?,
+            step_att: get("step_att")?,
+            step_att1: get("step_att1")?,
+            begin_step: get("begin_step")?,
+            commit_step: get("commit_step")?,
+            draft_heads: get("draft_heads")?,
+            draft_mlp: get("draft_mlp16")?,
+            draft_tree: get("draft_tree")?,
+            draft_embed: get("draft_embed")?,
             mma32: get("mma32")?,
             pack_mma32: get("pack_mma32")?,
             pack_int: get("pack_int")?,
             norm_fast: get("norm_fast")?,
-            tree_att: get("tree_att")?,
             draft_att: get("draft_att")?,
             draft_logits: get("draft_logits")?,
             winners: get("winners")?,
-            embed: get("mg_embed")?,
             norm: get("mg_norm")?,
             quantize: get("mg_quantize")?,
             swiglu: get("mg_swiglu")?,
@@ -86,7 +219,12 @@ impl MuseGlimmerKernels {
 
     fn check_projection(k: i32, n: i32, rows: u32, packed: bool) -> Result<(), CudaError> {
         let group = if packed && rows == 32 { 512 } else { 16 };
-        if !matches!(rows, 1..=8 | 16 | 32) || k <= 0 || k % group != 0 || n <= 0 || n % 8 != 0 {
+        if !(matches!(rows, 1..=8 | 16 | 32) || packed && matches!(rows, 9..=15))
+            || k <= 0
+            || k % group != 0
+            || n <= 0
+            || n % 8 != 0
+        {
             return Err(CudaError {
                 code: -1,
                 name: "SHAPE".into(),
@@ -127,9 +265,9 @@ impl MuseGlimmerKernels {
     ) -> Result<(), CudaError> {
         Self::check_projection(k, n, rows, packed)?;
         let blocks = n as u32 / 8;
+        let threads = 256 / channels(rows);
         let f = match (packed, rows) {
             (true, 32) => return launch!(self.mma32, s, blocks, 1, 128, x, w, sc, g, k, n, y),
-            (true, 16) => self.dp16,
             (true, _) => self.dp[rows as usize - 1],
             (false, 16 | 32) => {
                 for row in (0..rows).step_by(16) {
@@ -140,7 +278,7 @@ impl MuseGlimmerKernels {
                         s,
                         blocks,
                         1,
-                        256,
+                        256 / channels(16),
                         src,
                         w,
                         sc,
@@ -154,7 +292,7 @@ impl MuseGlimmerKernels {
             }
             (false, _) => self.projections[rows as usize - 1],
         };
-        launch!(f, s, blocks, 1, 256, x, w, sc, g, k, n, y)
+        launch!(f, s, blocks, 1, threads, x, w, sc, g, k, n, y)
     }
 
     pub fn pack_int(
@@ -168,7 +306,7 @@ impl MuseGlimmerKernels {
     ) -> Result<(), CudaError> {
         let n = k.checked_mul(rows).unwrap_or(0);
         let group = if rows == 32 { 512 } else { 16 };
-        if !matches!(rows, 1..=8 | 16 | 32)
+        if !matches!(rows, 1..=16 | 32)
             || !k.is_multiple_of(group)
             || !(1..=i32::MAX as u32).contains(&n)
             || !n.is_multiple_of(256)
@@ -188,8 +326,105 @@ impl MuseGlimmerKernels {
         launch!(f, s, n / 256, 1, 256, x, out, n, global)
     }
 
-    /// `branch` is the first logical row replaced by the alternative at `main`.
-    pub fn tree(
+    /// Sibling matrices sharing `x`, at any width up to 16 rows. Output `i` holds
+    /// `[rows, end[i] - end[i - 1]]` values, bit-identical to separate `projection` calls.
+    pub fn fused(
+        &self,
+        s: &CudaStream,
+        x: u64,
+        m: Segments,
+        k: i32,
+        rows: u32,
+    ) -> Result<(), CudaError> {
+        let n = m.end.iter().copied().max().unwrap_or(0);
+        assert!((1..=16).contains(&rows) && k > 0 && k % 16 == 0 && n > 0);
+        assert!(m.end.iter().all(|end| end % 8 == 0));
+        let last = if n > m.split { n + m.gap } else { n };
+        assert!((k / 16).checked_mul(last).is_some() && k.max(n).checked_mul(16).is_some());
+        let f = self.fused[rows as usize - 1];
+        let threads = 256 / channels(rows);
+        launch!(f, s, n as u32 / 8, 1, threads, x, m, k)
+    }
+
+    /// `[gate, up] + SwiGLU`, bit-identical to the separate launches.
+    pub fn gate_up(&self, s: &CudaStream, m: GateUp, rows: u32) -> Result<(), CudaError> {
+        assert!((1..=16).contains(&rows) && m.k > 0 && m.k % 16 == 0 && m.n > 0 && m.n % 16 == 0);
+        let f = self.gate_up[rows as usize - 1];
+        let channels = if rows <= 12 { 4 } else { 8 };
+        launch!(f, s, m.n as u32 / channels, 1, 128, m)
+    }
+
+    /// Embed IDs from a device array, or `tokens` when `device` is zero.
+    pub fn embed_norm(
+        &self,
+        s: &CudaStream,
+        device: u64,
+        tokens: [i32; 32],
+        w: u64,
+        sc: u64,
+        global: f32,
+        x: u64,
+        out: NormOut,
+        rows: u32,
+    ) -> Result<(), CudaError> {
+        launch!(
+            self.embed_norm,
+            s,
+            rows,
+            1,
+            832,
+            device,
+            tokens,
+            w,
+            sc,
+            global,
+            x,
+            out
+        )
+    }
+
+    /// Post-norm `branch`, add it to the residual `x`, then pre-norm the sum into `out`.
+    pub fn residual_norm(
+        &self,
+        s: &CudaStream,
+        branch: u64,
+        post: u64,
+        x: u64,
+        out: NormOut,
+        rows: u32,
+    ) -> Result<(), CudaError> {
+        launch!(self.residual_norm, s, rows, 1, 832, branch, post, x, out)
+    }
+
+    pub fn begin(&self, s: &CudaStream, step: u64, begin: Begin) -> Result<(), CudaError> {
+        launch!(self.begin_step, s, 1, 1, 16, step, begin)
+    }
+
+    /// Move the kept path of a tile in every ring and in its `[16, 5, 6656]` taps.
+    pub fn commit(
+        &self,
+        s: &CudaStream,
+        step: u64,
+        rings: u64,
+        layers: i32,
+        taps: u64,
+    ) -> Result<(), CudaError> {
+        let blocks = 2 * layers as u32 + if taps == 0 { 0 } else { 5 * 6656 / 256 };
+        launch!(
+            self.commit_step,
+            s,
+            blocks,
+            1,
+            256,
+            step,
+            rings,
+            layers,
+            taps
+        )
+    }
+
+    /// QKV normalization and gated attention for the rows of a [`Step`].
+    pub fn step_attention(
         &self,
         s: &CudaStream,
         q: u64,
@@ -199,32 +434,65 @@ impl MuseGlimmerKernels {
         values: u64,
         gate: u64,
         out: u64,
-        pos: u32,
+        step: u64,
         cap: u32,
         theta: f32,
         window: u32,
         rows: u32,
-        main: u32,
-        branch: u32,
     ) -> Result<(), CudaError> {
-        let skip = main - branch;
-        launch!(self.qkv, s, 34, rows, 32, q, k, v, keys, values, pos, cap, theta, main, skip)?;
         launch!(
-            self.tree_att,
+            self.step_qkv,
             s,
-            32,
+            34,
             rows,
-            256,
+            32,
             q,
+            k,
+            v,
             keys,
             values,
-            gate,
-            out,
-            pos,
+            step,
             cap,
-            window,
-            main,
-            branch
+            theta
+        )?;
+        let (f, blocks) = if rows == 1 {
+            (self.step_att1, 16)
+        } else {
+            (self.step_att, 8)
+        };
+        launch!(f, s, blocks, rows, 256, q, keys, values, gate, out, step, cap, window)
+    }
+
+    /// Normalize and rotate `heads` draft heads per row: queries in place, or keys and
+    /// values into their rings. `base` optionally points at a device position.
+    pub fn draft_heads(
+        &self,
+        s: &CudaStream,
+        x: u64,
+        w: u64,
+        v: u64,
+        keys: u64,
+        values: u64,
+        cap: i32,
+        base: u64,
+        pos: i32,
+        heads: u32,
+        rows: u32,
+    ) -> Result<(), CudaError> {
+        launch!(
+            self.draft_heads,
+            s,
+            heads,
+            rows,
+            32,
+            x,
+            w,
+            v,
+            keys,
+            values,
+            cap,
+            base,
+            pos
         )
     }
     pub fn draft_att(
@@ -234,31 +502,120 @@ impl MuseGlimmerKernels {
         k: u64,
         v: u64,
         out: u64,
-        pos: i32,
+        step: u64,
         cap: i32,
         window: i32,
         rows: u32,
     ) -> Result<(), CudaError> {
-        let gate = 0u64;
         launch!(
             self.draft_att,
             s,
-            32,
+            8,
             rows,
             256,
             q,
             k,
             v,
-            gate,
             out,
-            pos,
+            step,
             cap,
             window
+        )
+    }
+    /// W4A16 gate, up and SwiGLU for sixteen rows.
+    pub fn draft_mlp(
+        &self,
+        s: &CudaStream,
+        x: u64,
+        w: [u64; 2],
+        sc: [u64; 2],
+        g: [f32; 2],
+        k: i32,
+        n: i32,
+        out: u64,
+    ) -> Result<(), CudaError> {
+        let ([wg, wu], [sg, su], [gg, gu]) = (w, sc, g);
+        launch!(
+            self.draft_mlp,
+            s,
+            n as u32 / 2,
+            1,
+            64,
+            x,
+            wg,
+            wu,
+            sg,
+            su,
+            gg,
+            gu,
+            k,
+            n,
+            out
+        )
+    }
+    /// Grow a tile from its anchor. `chain` limits it to one greedy chain; zero builds a tree.
+    pub fn draft_tree(
+        &self,
+        s: &CudaStream,
+        step: u64,
+        top_ids: u64,
+        top_vals: u64,
+        hidden: u64,
+        pred: u64,
+        succ: u64,
+        vocab: i32,
+        split: i32,
+        gap: i32,
+        chain: i32,
+    ) -> Result<(), CudaError> {
+        launch!(
+            self.draft_tree,
+            s,
+            1,
+            1,
+            256,
+            step,
+            top_ids,
+            top_vals,
+            hidden,
+            pred,
+            succ,
+            vocab,
+            split,
+            gap,
+            chain
+        )
+    }
+    /// Embed the anchor of `step` followed by `rows - 1` mask tokens.
+    pub fn draft_embed(
+        &self,
+        s: &CudaStream,
+        step: u64,
+        mask: i32,
+        w: u64,
+        sc: u64,
+        global: f32,
+        out: u64,
+        rows: u32,
+    ) -> Result<(), CudaError> {
+        launch!(
+            self.draft_embed,
+            s,
+            13,
+            rows,
+            256,
+            step,
+            mask,
+            w,
+            sc,
+            global,
+            out
         )
     }
     pub fn draft_logits(&self, s: &CudaStream, x: u64, out: u64, n: u32) -> Result<(), CudaError> {
         launch!(self.draft_logits, s, n.div_ceil(256), 1, 256, x, out, n)
     }
+    /// Target argmax per row of raw BF16 head outputs.
     pub fn winners(
         &self,
         s: &CudaStream,
@@ -270,16 +627,6 @@ impl MuseGlimmerKernels {
         launch!(self.winners, s, rows, 1, 1024, x, out, n)
     }
 
-    pub fn embed(
-        &self,
-        s: &CudaStream,
-        w: u64,
-        sc: u64,
-        global: u64,
-        out: u64,
-    ) -> Result<(), CudaError> {
-        launch!(self.embed, s, 13, 1, 256, w, sc, global, out)
-    }
     pub fn norm(
         &self,
         s: &CudaStream,
@@ -327,8 +674,7 @@ impl MuseGlimmerKernels {
         theta: f32,
         rows: u32,
     ) -> Result<(), CudaError> {
-        let skip = 0u32;
-        launch!(self.qkv, s, 34, rows, 32, q, k, v, keys, values, pos, capacity, theta, rows, skip)
+        launch!(self.qkv, s, 34, rows, 32, q, k, v, keys, values, pos, capacity, theta)
     }
     pub fn attention(
         &self,
@@ -346,7 +692,7 @@ impl MuseGlimmerKernels {
         launch!(
             self.attention,
             s,
-            32,
+            8,
             rows,
             256,
             q,

@@ -1,18 +1,21 @@
 use super::*;
 use crate::engine::{argmax_f32, compute_prefix_reuse_len};
-use crate::qwen3_moe::{run_copy_tasks, upload_f32, CopyTask};
+use crate::lookup::SuffixLookup;
+use crate::qwen3_moe::{run_copy_tasks, upload_bytes, upload_f32, CopyTask};
 use crate::BareModelEngine;
-use bare_cuda::muse_glimmer_kernels::MuseGlimmerKernels;
-use bare_cuda::{CudaContext, CudaError, CudaStream};
+use bare_cuda::muse_glimmer_kernels::{
+    Begin, GateUp, MuseGlimmerKernels, NormOut, Segments, Step, STEP_ROWS,
+};
+use bare_cuda::{CudaContext, CudaError, CudaGraphExec, CudaStream};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::mem_guard::MemoryGuard;
-use std::collections::VecDeque;
 
 mod draft;
 use draft::{Draft, TAPS};
 
-const B: usize = 8; // Maximum verification width. Only verification needs multiple logits.
+const B: usize = STEP_ROWS; // Verification width. Only verification needs multiple logits.
 const PREFILL: usize = 32;
+const _: () = assert!(PREFILL >= B);
 const SCRATCH: [usize; 12] = [
     PREFILL * H,
     PREFILL * H,
@@ -36,21 +39,15 @@ fn matrix_bytes(n: usize, k: usize) -> usize {
     aligned(n * k / 2) + aligned(n * k / 16) + aligned(4)
 }
 
-fn read_ids(ids: &mut [u32], ptr: u64, stream: &CudaStream) -> Result<(), CudaError> {
-    // SAFETY: u32 accepts all bit patterns, and the stream copy synchronizes before return.
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut(ids.as_mut_ptr().cast(), std::mem::size_of_val(ids))
-    };
-    bare_cuda::copy_from_device_on_stream(bytes, ptr, stream)
-}
-
-// All rows of a prefill tile are written before attention. Leave enough
-// space for the last row not to evict a key the first row still needs.
+// All rows of a tile are written before attention. Leave enough space for the
+// last row not to evict a key the first row still needs, and for a full
+// verification tile at the last position.
 fn capacity(max_seq_len: usize, theta: f32) -> usize {
+    let len = max_seq_len + B - 1;
     if theta == 0. {
-        max_seq_len
+        len
     } else {
-        max_seq_len.min(WINDOW + PREFILL - 1)
+        len.min(WINDOW + PREFILL - 1)
     }
 }
 
@@ -66,7 +63,8 @@ impl MuseGlimmerConfig {
             + L * (4 * aligned(H * 2) + 3 * matrix(Q, H) + 2 * matrix(KV, H) + 3 * matrix(I, H));
         let scratch = SCRATCH.iter().map(|n| aligned(2 * n)).sum::<usize>()
             + aligned(4 * B * V)
-            + aligned(4 * B);
+            + aligned(std::mem::size_of::<Step>())
+            + aligned(24 * L);
         self.theta
             .iter()
             .try_fold(weights + scratch, |total, &theta| {
@@ -81,11 +79,33 @@ struct Matrix {
     w: u64,
     sc: u64,
     global: u64,
+    g: f32,
     k: i32,
     n: i32,
 }
+/// Adjacent rows of matrices with equal input width, launched as one projection.
+fn segments(group: &[Matrix], out: &[u64]) -> Segments {
+    let mut m = Segments {
+        w: group[0].w,
+        sc: group[0].sc,
+        out: [0; 4],
+        g: [0.; 4],
+        end: [0; 4],
+        split: i32::MAX,
+        gap: 0,
+    };
+    let mut end = 0;
+    for (i, (p, &out)) in group.iter().zip(out).enumerate() {
+        let row = end as u64 * p.k as u64;
+        assert!(p.w == m.w + row / 2 && p.sc == m.sc + row / 16);
+        end += p.n;
+        (m.out[i], m.g[i], m.end[i]) = (out, p.g, end);
+    }
+    m
+}
 struct Layer {
     norms: [u64; 4],
+    /// Q, K, V and the attention gate are contiguous.
     proj: Vec<Matrix>,
     inputs: [f32; 3],
     keys: u64,
@@ -123,28 +143,75 @@ impl Upload<'_> {
         self.tensor(name)
     }
     fn matrix(&mut self, names: &Nvfp4Names, input_scale: f32) -> Result<Matrix, String> {
-        let scale = scalar(self.st, &names.weight_scale_2)? * input_scale;
-        Ok(Matrix {
-            w: self.tensor(&names.weight)?,
-            sc: self.tensor(&names.weight_scale)?,
-            global: upload_f32(&mut self.arena, &[scale])?,
-            k: names.in_features as i32,
-            n: names.out_features as i32,
-        })
+        Ok(self
+            .siblings(std::slice::from_ref(names), input_scale)?
+            .remove(0))
+    }
+    /// Place all weights, then all block scales, so `segments` can span the group.
+    fn siblings(&mut self, names: &[Nvfp4Names], input_scale: f32) -> Result<Vec<Matrix>, String> {
+        let w = names.iter().map(|n| self.tensor(&n.weight));
+        let w = w.collect::<Result<Vec<_>, _>>()?;
+        let sc = names.iter().map(|n| self.tensor(&n.weight_scale));
+        let sc = sc.collect::<Result<Vec<_>, _>>()?;
+        let mut group = Vec::new();
+        for ((names, w), sc) in names.iter().zip(w).zip(sc) {
+            let g = scalar(self.st, &names.weight_scale_2)? * input_scale;
+            group.push(Matrix {
+                w,
+                sc,
+                global: upload_f32(&mut self.arena, &[g])?,
+                g,
+                k: names.in_features as i32,
+                n: names.out_features as i32,
+            });
+        }
+        Ok(group)
     }
 }
 
+/// A verified tile whose rows are still in their physical slots.
+struct Tile {
+    step: Step,
+    /// Rows whose inputs the caller has consumed, from the anchor down.
+    path: Vec<usize>,
+    lookup: bool,
+}
+impl Tile {
+    fn pred(&self) -> u32 {
+        self.step.preds[self.path[self.path.len() - 1]] as u32
+    }
+    /// Follow `token` if it was proposed after the consumed path.
+    fn advance(&mut self, token: u32) -> bool {
+        let last = self.path[self.path.len() - 1] as i32;
+        let next = (1..self.step.rows as usize)
+            .find(|&r| self.step.parent[r] == last && self.step.ids[r] as u32 == token);
+        self.path.extend(next);
+        next.is_some()
+    }
+}
+
+/// Captured work. Tile contents live on the device, so every launch replays unchanged.
+#[derive(Default)]
+struct Graphs {
+    settle: Option<CudaGraphExec>,
+    draft: Option<CudaGraphExec>,
+    verify: [Option<CudaGraphExec>; 2],
+}
+
 pub struct MuseGlimmerEngine {
+    graphs: Graphs,
     stream: CudaStream,
     mg: MuseGlimmerKernels,
     draft: Option<Draft>,
-    // Verified (input, prediction) pairs. The public cursor advances only when
-    // the caller actually consumes each input, even on a stop or cancellation.
-    pending: VecDeque<(u32, u32)>,
+    // The public cursor advances only when the caller actually consumes an input,
+    // even on a stop or cancellation. The next forward pass settles the path.
+    tile: Option<Tile>,
+    lookup: Option<SuffixLookup>,
     proposed: usize,
     accepted: usize,
     draft_rounds: usize,
-    picked: u64,
+    step: u64,
+    rings: u64,
     embed: Matrix,
     head: Matrix,
     norm: u64,
@@ -168,7 +235,8 @@ impl MuseGlimmerEngine {
         Self::load_inner(dir, ctx, guard, max_seq_len, None)
     }
 
-    /// Zero steps selects the adaptive tree; 1..=7 selects a linear proposal.
+    /// Zero steps grows an adaptive tree of up to 15 proposals and copies long repeats from
+    /// the context. `1..=15` selects a linear proposal.
     pub fn load_with_dflash2(
         dir: &Path,
         ctx: CudaContext,
@@ -225,9 +293,10 @@ impl MuseGlimmerEngine {
             for (dst, name) in norms.iter_mut().zip(&names.norms) {
                 *dst = upload.tensor(name)?;
             }
-            let mut proj = Vec::with_capacity(8);
-            for (i, p) in names.projections.iter().enumerate() {
-                proj.push(upload.matrix(p, if i < 5 { 1. } else { names.inputs[i - 5] })?);
+            let mut proj = upload.siblings(&names.projections[..4], 1.)?;
+            proj.push(upload.matrix(&names.projections[4], 1.)?);
+            for (p, input) in names.projections[5..].iter().zip(names.inputs) {
+                proj.push(upload.matrix(p, input)?);
             }
             let cap = capacity(max_seq_len, theta);
             layers.push(Layer {
@@ -245,7 +314,13 @@ impl MuseGlimmerEngine {
             *p = upload.alloc(n * 2)?;
         }
         let device_logits = upload.alloc(4 * B * V)?;
-        let picked = upload.alloc(4 * B)?;
+        let step = upload.alloc(std::mem::size_of::<Step>())?;
+        let rings: Vec<u8> = layers
+            .iter()
+            .flat_map(|l| [l.keys, l.values, u64::from(l.capacity)])
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        let rings = upload_bytes(&mut upload.arena, &rings)?;
         run_copy_tasks(&st, &upload.tasks)?;
         let draft = assistant
             .map(|(path, steps)| {
@@ -253,15 +328,19 @@ impl MuseGlimmerEngine {
                 Draft::load(path, steps, guard)
             })
             .transpose()?;
-        Ok(Self {
+        let adaptive = draft.as_ref().is_some_and(|d| d.steps == 0);
+        let mut engine = Self {
+            graphs: Graphs::default(),
             stream,
             mg,
             draft,
-            pending: VecDeque::with_capacity(B),
+            tile: None,
+            lookup: None,
             proposed: 0,
             accepted: 0,
             draft_rounds: 0,
-            picked,
+            step,
+            rings,
             embed,
             head,
             norm,
@@ -273,22 +352,64 @@ impl MuseGlimmerEngine {
             max_seq_len,
             _arena: upload.arena,
             ctx,
-        })
+        };
+        engine.configure_lookup(adaptive);
+        let tokenizer = dir.join("tokenizer.json");
+        if engine.draft.is_some() && tokenizer.is_file() {
+            engine.configure_shortlist(&tokenizer, Some(DEFAULT_SHORTLIST))?;
+        }
+        Ok(engine)
+    }
+
+    /// Restrict draft proposals to `rows` vocabulary entries: every control token, then the
+    /// byte pieces and earliest BPE merges of `tokenizer` (a `tokenizer.json`). `None` uses
+    /// the full head. Verification always scores all rows, so outputs do not change.
+    pub fn configure_shortlist(
+        &mut self,
+        tokenizer: &Path,
+        rows: Option<usize>,
+    ) -> Result<(), String> {
+        let Some(draft) = &mut self.draft else {
+            return Err("Muse Glimmer draft shortlists require a DFlash-2 assistant".into());
+        };
+        draft.columns = match rows {
+            Some(rows) => shortlist_rows(&read_json(tokenizer)?, rows)?,
+            None => V,
+        };
+        self.graphs.draft = None;
+        Ok(())
+    }
+
+    /// Propose verbatim repeats of the context in place of drafting. On by default with the
+    /// adaptive DFlash-2 tree, and usable without an assistant.
+    pub fn configure_lookup(&mut self, enabled: bool) {
+        self.lookup = enabled.then(|| SuffixLookup::new(&self.resident).with_max_verify_width(B));
+    }
+
+    /// BF16 projection of sibling matrices into `[rows, n]` outputs, at most 16 rows a launch.
+    fn fuse(&self, mut m: Segments, k: i32, x: u64, rows: u32) -> Result<(), CudaError> {
+        let mut first = 0;
+        while first < rows {
+            let count = (rows - first).min(B as u32);
+            self.mg.fused(
+                &self.stream,
+                x + u64::from(first) * k as u64 * 2,
+                m,
+                k,
+                count,
+            )?;
+            let mut start = 0;
+            for (out, end) in m.out.iter_mut().zip(m.end) {
+                *out += u64::from(count) * (end - start).max(0) as u64 * 2;
+                start = end;
+            }
+            first += count;
+        }
+        Ok(())
     }
 
     fn linear(&self, m: &Matrix, x: u64, y: u64, rows: u32) -> Result<(), CudaError> {
-        self.mg.projection(
-            &self.stream,
-            x,
-            m.w,
-            m.sc,
-            m.global,
-            m.k,
-            m.n,
-            y,
-            rows,
-            false,
-        )
+        self.fuse(segments(std::slice::from_ref(m), &[y]), m.k, x, rows)
     }
 
     fn packed_linear(&self, m: &Matrix, x: u64, y: u64, rows: u32) -> Result<(), CudaError> {
@@ -306,86 +427,177 @@ impl MuseGlimmerEngine {
         )
     }
 
-    fn forward(&self, tokens: &[u32], pos: u32, tree: Option<(u32, u32)>) -> Result<(), CudaError> {
+    /// MLP of `norm` (32 rows) or of the activations packed by `residual_norm`.
+    fn mlp(&self, l: &Layer, rows: u32) -> Result<(), CudaError> {
         let s = &self.stream;
         let mg = &self.mg;
-        let rows = tokens.len() as u32;
-        let [x, norm, tmp, q, k, v, gate, attn, ff, up, quant, _] = self.scratch;
-        for (i, &id) in tokens.iter().enumerate() {
-            let offset = id as u64 * H as u64;
-            mg.embed(
+        let [_, norm, tmp, .., ff, up, quant, _] = self.scratch;
+        let [gate, up_proj, down] = &l.proj[5..] else {
+            unreachable!()
+        };
+        if rows as usize <= B {
+            mg.gate_up(
                 s,
-                self.embed.w + offset / 2,
-                self.embed.sc + offset / 16,
-                self.embed.global,
-                x + (2 * i * H) as u64,
+                GateUp {
+                    x: packed_inputs(l, quant, up).map(|(x, _)| x),
+                    w: [gate.w, up_proj.w],
+                    sc: [gate.sc, up_proj.sc],
+                    g: [gate.g, up_proj.g],
+                    k: H as i32,
+                    n: I as i32,
+                    out: ff,
+                },
+                rows,
             )?;
+            mg.pack_int(s, ff, quant, I as u32, rows, l.inputs[2])?;
+            return self.packed_linear(down, quant, tmp, rows);
         }
-        mg.norm(s, x, 0, x, H as u32, rows, 1e-5, false, false)?;
-        for (index, l) in self.layers.iter().enumerate() {
-            let [pre, post, ff_pre, ff_post] = l.norms;
-            mg.norm(s, x, pre, norm, H as u32, rows, 1e-5, true, false)?;
-            for (p, dst) in l.proj.iter().zip([q, k, v, gate]) {
-                self.linear(p, norm, dst, rows)?;
-            }
-            let window = if l.theta == 0. { 0 } else { WINDOW as u32 };
-            if let Some((main, branch)) = tree {
-                mg.tree(
-                    s, q, k, v, l.keys, l.values, gate, attn, pos, l.capacity, l.theta, window,
-                    rows, main, branch,
-                )?;
+        mg.pack_int(s, norm, quant, H as u32, rows, l.inputs[0])?;
+        self.packed_linear(gate, quant, ff, rows)?;
+        if l.inputs[1] != l.inputs[0] {
+            mg.pack_int(s, norm, quant, H as u32, rows, l.inputs[1])?;
+        }
+        self.packed_linear(up_proj, quant, up, rows)?;
+        mg.swiglu(s, ff, up, rows)?;
+        mg.pack_int(s, ff, quant, I as u32, rows, l.inputs[2])?;
+        self.packed_linear(down, quant, tmp, rows)
+    }
+
+    /// Run `rows` tokens of the device tile, or a prefill slice at `pos`, leaving the final
+    /// norm of every row in `scratch[1]`.
+    fn forward(&self, prefill: Option<(&[u32], u32)>, rows: u32) -> Result<(), CudaError> {
+        let s = &self.stream;
+        let mg = &self.mg;
+        let [x, norm, tmp, q, k, v, gate, attn, _, up, quant, _] = self.scratch;
+        let mut ids = [0; PREFILL];
+        for (dst, &id) in ids.iter_mut().zip(prefill.map_or(&[][..], |p| p.0)) {
+            *dst = id as i32;
+        }
+        let pre = |w: u64, centered: f32, tap: u64| NormOut {
+            w,
+            out: norm,
+            tap,
+            centered,
+            ..Default::default()
+        };
+        mg.embed_norm(
+            s,
+            if prefill.is_some() {
+                0
             } else {
+                self.step + Step::IDS
+            },
+            ids,
+            self.embed.w,
+            self.embed.sc,
+            self.embed.g,
+            x,
+            pre(self.layers[0].norms[0], 1., 0),
+            rows,
+        )?;
+        for (index, l) in self.layers.iter().enumerate() {
+            let [_, post, ff_pre, ff_post] = l.norms;
+            self.fuse(
+                segments(&l.proj[..4], &[q, k, v, gate]),
+                H as i32,
+                norm,
+                rows,
+            )?;
+            let window = if l.theta == 0. { 0 } else { WINDOW as u32 };
+            if let Some((_, pos)) = prefill {
                 mg.qkv(s, q, k, v, l.keys, l.values, pos, l.capacity, l.theta, rows)?;
                 mg.attention(
                     s, q, l.keys, l.values, gate, attn, pos, l.capacity, window, rows,
                 )?;
+            } else {
+                mg.step_attention(
+                    s, q, k, v, l.keys, l.values, gate, attn, self.step, l.capacity, l.theta,
+                    window, rows,
+                )?;
             }
             self.linear(&l.proj[4], attn, tmp, rows)?;
-            mg.norm(s, tmp, post, x, H as u32, rows, 1e-8, true, true)?;
-            mg.norm(s, x, ff_pre, norm, H as u32, rows, 1e-5, true, false)?;
-            mg.pack_int(s, norm, quant, H as u32, rows, l.inputs[0])?;
-            self.packed_linear(&l.proj[5], quant, ff, rows)?;
-            if l.inputs[1] != l.inputs[0] {
-                mg.pack_int(s, norm, quant, H as u32, rows, l.inputs[1])?;
+            let mut out = pre(ff_pre, 1., 0);
+            if rows as usize <= B {
+                let [a, b] = packed_inputs(l, quant, up);
+                out.out = 0;
+                out.packed = [a.0, if b.0 == a.0 { 0 } else { b.0 }];
+                out.global = [a.1, b.1];
             }
-            self.packed_linear(&l.proj[6], quant, up, rows)?;
-            mg.swiglu(s, ff, up, rows)?;
-            mg.pack_int(s, ff, quant, I as u32, rows, l.inputs[2])?;
-            self.packed_linear(&l.proj[7], quant, tmp, rows)?;
-            mg.norm(s, tmp, ff_post, x, H as u32, rows, 1e-8, true, true)?;
-            if let Some(d) = &self.draft {
-                if let Some(tap) = TAPS.iter().position(|&i| i == index) {
-                    for i in 0..tokens.len() {
-                        bare_cuda::copy_device_async(
-                            d.taps + ((i * TAPS.len() + tap) * H * 2) as u64,
-                            x + (i * H * 2) as u64,
-                            H * 2,
-                            s,
-                        )?;
-                    }
-                }
-            }
+            mg.residual_norm(s, tmp, post, x, out, rows)?;
+            self.mlp(l, rows)?;
+            let tap = self.draft.as_ref().and_then(|d| {
+                let tap = TAPS.iter().position(|&i| i == index)?;
+                Some(d.taps + (tap * H * 2) as u64)
+            });
+            // The last layer flows into the uncentered output norm.
+            let (next, centered) = match self.layers.get(index + 1) {
+                Some(l) => (l.norms[0], 1.),
+                None => (self.norm, 0.),
+            };
+            mg.residual_norm(
+                s,
+                tmp,
+                ff_post,
+                x,
+                pre(next, centered, tap.unwrap_or(0)),
+                rows,
+            )?;
         }
         Ok(())
     }
 
+    /// Raw head outputs for `rows` rows from `first`.
     fn output(&self, first: usize, rows: u32) -> Result<(), CudaError> {
-        let [x, norm, .., head] = self.scratch;
-        let row = x + (first * H * 2) as u64;
-        self.mg.norm(
-            &self.stream,
-            row,
-            self.norm,
-            norm,
-            H as u32,
-            rows,
-            1e-5,
-            false,
-            false,
-        )?;
-        self.linear(&self.head, norm, head, rows)?;
+        let [_, norm, .., head] = self.scratch;
+        self.linear(&self.head, norm + (first * H * 2) as u64, head, rows)
+    }
+
+    fn read_logits(&mut self, row: usize) -> Result<(), CudaError> {
+        let head = self.scratch[11] + (row * V * 2) as u64;
         self.mg
-            .logits(&self.stream, head, self.device_logits, rows * V as u32)
+            .logits(&self.stream, head, self.device_logits, V as u32)?;
+        // SAFETY: the initialized f32 storage is writable for exactly V * 4 bytes.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(self.logits.as_mut_ptr().cast(), V * 4) };
+        bare_cuda::copy_from_device_on_stream(bytes, self.device_logits, &self.stream)
+    }
+
+    /// Move the consumed path of the last tile onto consecutive slots and feed its target
+    /// features to the assistant. Rows past the path only touch slots that the next tile
+    /// rewrites before any query can reach them.
+    fn settle(&self) -> Result<(), CudaError> {
+        let taps = self.draft.as_ref().map_or(0, |d| d.taps);
+        self.mg
+            .commit(&self.stream, self.step, self.rings, L as i32, taps)?;
+        match &self.draft {
+            Some(d) => d.context(self, None, B),
+            None => Ok(()),
+        }
+    }
+
+    /// Start a tile at the cursor and hand the previous path to `settle`.
+    fn begin(&mut self, pos: usize, ids: &[u32]) -> Result<bool, CudaError> {
+        let mut begin = Begin {
+            pos: pos as i32,
+            rows: ids.len() as i32,
+            ..Default::default()
+        };
+        for (dst, &id) in begin.ids.iter_mut().zip(ids) {
+            *dst = id as i32;
+        }
+        let tile = self.tile.take();
+        if let Some(tile) = &tile {
+            begin.base = tile.step.pos;
+            begin.keep = tile.path.len() as i32;
+            for (dst, &row) in begin.path.iter_mut().zip(&tile.path) {
+                *dst = row as i32;
+            }
+            if let (true, Some(lookup)) = (tile.lookup, &mut self.lookup) {
+                lookup.observe(tile.path.len() - 1, tile.step.rows as usize - 1);
+            }
+        }
+        self.mg.begin(&self.stream, self.step, begin)?;
+        Ok(tile.is_some())
     }
 
     fn run(&mut self, tokens: &[u32]) -> Result<(), CudaError> {
@@ -396,127 +608,162 @@ impl MuseGlimmerEngine {
             // Use exact widths: padding would commit extra target and assistant KV.
             let width = match tokens.len() - offset {
                 PREFILL.. => PREFILL,
-                16.. => 16,
                 tail => tail.min(B),
             };
-            let tile = &tokens[offset..offset + width];
-            self.forward(tile, pos as u32, None)?;
+            let ids = &tokens[offset..offset + width];
+            let settle = self.begin(pos, if width > B { &[] } else { ids })?;
+            if settle {
+                self.settle()?;
+            }
+            self.forward((width > B).then_some((ids, pos as u32)), width as u32)?;
             if let Some(d) = &self.draft {
-                d.context(self, pos, width)?;
+                d.context(self, Some(pos), width)?;
             }
             offset += width;
             if offset == tokens.len() {
                 self.output(width - 1, 1)?;
             }
         }
-        // SAFETY: the initialized f32 storage is writable for exactly V * 4 bytes.
-        let bytes =
-            unsafe { std::slice::from_raw_parts_mut(self.logits.as_mut_ptr().cast(), V * 4) };
-        bare_cuda::copy_from_device_on_stream(bytes, self.device_logits, &self.stream)
+        self.read_logits(0)
     }
 
-    // Move an accepted alternate from its private slot onto the causal path.
-    // Source and destination cannot alias: every ring holds at least this tile.
-    fn relocate(&self, d: &Draft, src: usize, dst: usize) -> Result<(), CudaError> {
-        for l in &self.layers {
-            let slot = |i: usize| (((self.pos() + i) % l.capacity as usize) * KV * 2) as u64;
-            for ptr in [l.keys, l.values] {
-                bare_cuda::copy_device_async(
-                    ptr + slot(dst),
-                    ptr + slot(src),
-                    KV * 2,
-                    &self.stream,
-                )?;
+    /// Consume `token` and return the target's next token. `cap` bounds useful proposals.
+    fn advance(&mut self, token: u32, cap: usize) -> Result<u32, String> {
+        self.resident.push(token);
+        if let Some(lookup) = &mut self.lookup {
+            lookup.push_tokens(&[token]);
+        }
+        if let Some(tile) = &mut self.tile {
+            if tile.advance(token) {
+                self.accepted += 1;
+                return Ok(tile.pred());
             }
         }
-        let bytes = TAPS.len() * H * 2;
-        let tap = |i: usize| d.taps + (i * bytes) as u64;
-        bare_cuda::copy_device_async(tap(dst), tap(src), bytes, &self.stream)
+        self.verify(token, cap).map_err(|e| e.to_string())
     }
 
-    fn verify(&mut self, token: u32, cap: usize) -> Result<u32, String> {
-        self.ctx.set_current().map_err(|e| e.to_string())?;
-        let pos = self.pos();
-        let mut ids = [0; B];
-        ids[0] = token;
-        let mut rows = 1;
-        let mut tree = None;
-        if let Some(d) = &self.draft {
-            let main = cap.min(if d.steps == 0 { 4 } else { 1 + d.steps });
-            rows = main;
-            if main > 1 {
-                let mut alt = [0; 24];
-                d.propose(self, pos, &mut ids[..main], &mut alt)
-                    .map_err(|e| e.to_string())?;
-                if d.steps == 0 && main < cap {
-                    // Selector layout: runner-up IDs, their successors, then score margins.
-                    let margin = |i: usize| f32::from_bits(alt[16 + i]);
-                    let i = (0..main - 1)
-                        .min_by(|&a, &b| margin(a).total_cmp(&margin(b)))
-                        .unwrap();
-                    if margin(i) <= 2. {
-                        tree = Some((main as u32, (i + 1) as u32));
-                        ids[rows] = alt[i];
-                        rows += 1;
-                        if rows < cap && i + 2 < main {
-                            ids[rows] = alt[8 + i];
-                            rows += 1;
-                        }
-                    }
-                }
+    /// Verify a tile starting with the last resident token.
+    fn verify(&mut self, token: u32, cap: usize) -> Result<u32, CudaError> {
+        self.ctx.set_current()?;
+        let copy = self.lookup.as_ref().and_then(|l| {
+            let limit = (B - 1).min(cap - 1);
+            l.propose_skip_drafter(limit).map(<[u32]>::to_vec)
+        });
+        let lookup = copy.is_some();
+        let mut ids = vec![token];
+        ids.extend(copy.unwrap_or_default());
+        self.verify_tile(&ids, cap > 1 && !lookup, lookup)
+    }
+
+    fn verify_tile(&mut self, ids: &[u32], draft: bool, lookup: bool) -> Result<u32, CudaError> {
+        let draft = draft && self.draft.is_some();
+        let wide = draft || ids.len() > 1;
+        let settle = self.begin(self.resident.len() - 1, ids)?;
+        self.score(settle, draft, wide, lookup)
+    }
+
+    /// Verify the device tile, after settling the previous one and drafting if requested.
+    fn score(
+        &mut self,
+        settle: bool,
+        draft: bool,
+        wide: bool,
+        lookup: bool,
+    ) -> Result<u32, CudaError> {
+        // Capture on first use. Nothing in a graph depends on host state.
+        let mut graphs = std::mem::take(&mut self.graphs);
+        let stream = &self.stream;
+        let replay = |graph: &mut Option<CudaGraphExec>,
+                      work: &dyn Fn() -> Result<(), CudaError>| {
+            if graph.is_none() {
+                *graph = Some(CudaGraphExec::capture(stream, work)?);
             }
-        }
-        if ids[0] != token || ids[..rows].iter().any(|&id| id as usize >= V) {
-            return Err("invalid Muse Glimmer draft tokens".into());
-        }
-        self.verify_rows(&ids[..rows], tree)
-    }
-
-    fn verify_rows(&mut self, ids: &[u32], tree: Option<(u32, u32)>) -> Result<u32, String> {
-        let pos = self.pos();
-        let rows = ids.len();
-        let main = tree.map_or(rows, |(main, _)| main as usize);
-        let mut preds = [0; B];
-        self.forward(ids, pos as u32, tree)
-            .and_then(|_| self.output(0, rows as u32))
-            .and_then(|_| {
+            graph.as_ref().unwrap().launch(stream)
+        };
+        let result = (|| {
+            if settle {
+                replay(&mut graphs.settle, &|| self.settle())?;
+            }
+            if draft {
+                replay(&mut graphs.draft, &|| {
+                    self.draft.as_ref().unwrap().propose(self)
+                })?;
+            }
+            let rows = if wide { B as u32 } else { 1 };
+            replay(&mut graphs.verify[usize::from(wide)], &|| {
+                self.forward(None, rows)?;
+                self.output(0, rows)?;
                 self.mg.winners(
-                    &self.stream,
-                    self.device_logits,
-                    self.picked,
+                    stream,
+                    self.scratch[11],
+                    self.step + Step::PREDS,
                     V as u32,
-                    rows as u32,
+                    rows,
                 )
-            })
-            .and_then(|_| read_ids(&mut preds[..rows], self.picked, &self.stream))
-            .map_err(|e| e.to_string())?;
-
-        // A row's prediction verifies the next input. Keep the final prediction
-        // even on mismatch; it is the target's correction, never a draft token.
-        let mut keep = 1 + preds
-            .iter()
-            .zip(&ids[1..main])
-            .take_while(|(a, b)| a == b)
-            .count();
-        if let Some(d) = &self.draft {
-            if tree.is_some_and(|(_, branch)| branch as usize == keep) {
-                for src in main..rows {
-                    if preds[keep - 1] != ids[src] {
-                        break;
-                    }
-                    self.relocate(d, src, keep).map_err(|e| e.to_string())?;
-                    preds[keep] = preds[src];
-                    keep += 1;
-                }
-            }
-            d.context(self, pos, keep).map_err(|e| e.to_string())?;
-        }
-        self.proposed += rows - 1;
-        self.draft_rounds += usize::from(rows > 1);
-        self.pending
-            .extend(preds[..keep].windows(2).map(|p| (p[0], p[1])));
-        Ok(preds[0])
+            })?;
+            Step::read(self.step, stream)
+        })();
+        self.graphs = graphs;
+        let step = result?;
+        self.proposed += step.rows as usize - 1;
+        self.draft_rounds += usize::from(step.rows > 1);
+        let tile = Tile {
+            step,
+            path: vec![0],
+            lookup,
+        };
+        let pred = tile.pred();
+        self.tile = Some(tile);
+        Ok(pred)
     }
+}
+
+/// Packed gate and up inputs. A second copy exists only when their input scales differ.
+fn packed_inputs(l: &Layer, quant: u64, up: u64) -> [(u64, f32); 2] {
+    let [gate, up_scale, _] = l.inputs;
+    let second = if gate == up_scale { quant } else { up };
+    [(quant, gate), (second, up_scale)]
+}
+
+const DEFAULT_SHORTLIST: usize = 131_072;
+const CONTROL: usize = 200_000;
+
+/// Validate that token IDs follow merge order, as `rows` keeps a prefix of them, and return
+/// the number of head columns including every control token.
+fn shortlist_rows(tokenizer: &Value, rows: usize) -> Result<usize, String> {
+    if !(V - CONTROL + 256..=V).contains(&rows) || !rows.is_multiple_of(8) {
+        return Err(format!(
+            "Muse Glimmer shortlist must be a multiple of 8 in {}..={V}",
+            V - CONTROL + 256
+        ));
+    }
+    let model = &tokenizer["model"];
+    let vocab = model["vocab"].as_object().ok_or("missing model.vocab")?;
+    let merges = model["merges"].as_array().ok_or("missing model.merges")?;
+    if model["type"] != "BPE" || vocab.len() != CONTROL {
+        return Err("expected the Muse Glimmer BPE tokenizer".into());
+    }
+    let bytes = vocab
+        .iter()
+        .filter(|(piece, id)| piece.chars().count() == 1 && id.as_u64().is_some_and(|id| id < 256));
+    let mut last = 255;
+    for merge in merges {
+        let piece = match merge {
+            Value::Array(pair) => pair.iter().filter_map(Value::as_str).collect(),
+            Value::String(pair) => pair.replacen(' ', "", 1),
+            _ => String::new(),
+        };
+        let id = vocab.get(&piece).and_then(Value::as_u64);
+        // Several merges can spell one piece.
+        match id {
+            Some(id) if id == last || id == last + 1 => last = id,
+            _ => return Err("Muse Glimmer token IDs do not follow BPE merge order".into()),
+        }
+    }
+    if bytes.count() != 256 || last as usize != CONTROL - 1 {
+        return Err("Muse Glimmer tokenizer lacks byte pieces or merges".into());
+    }
+    Ok(rows)
 }
 
 impl BareModelEngine for MuseGlimmerEngine {
@@ -540,7 +787,10 @@ impl BareModelEngine for MuseGlimmerEngine {
     }
     fn reset_caches(&mut self) -> Result<(), String> {
         self.resident.clear();
-        self.pending.clear();
+        self.tile = None;
+        if self.lookup.is_some() {
+            self.configure_lookup(true);
+        }
         self.proposed = 0;
         self.accepted = 0;
         self.draft_rounds = 0;
@@ -559,41 +809,45 @@ impl BareModelEngine for MuseGlimmerEngine {
         if let Some(id) = tokens.iter().find(|&&id| id as usize >= V) {
             return Err(format!("invalid Muse Glimmer token {id}"));
         }
-        self.pending.clear();
         if let Err(e) = self.run(tokens) {
             // A failed launch may have overwritten local ring entries.
             self.reset_caches()?;
             return Err(e.to_string());
         }
         self.resident.extend_from_slice(tokens);
+        if let Some(lookup) = &mut self.lookup {
+            lookup.push_tokens(tokens);
+        }
         Ok(argmax_f32(&self.logits) as u32)
     }
+    /// Speculative with an assistant. Whatever the caller picks from `logits`, the next call
+    /// either follows a verified proposal or starts a new tile, so a seeded sampler draws
+    /// exactly the tokens it would draw from the target alone.
     fn decode_step(&mut self, token: u32) -> Result<u32, String> {
-        self.prefill(&[token])
+        let cap = self.max_seq_len - self.pos();
+        if cap == 0 || token as usize >= V {
+            return Err("invalid Muse Glimmer token or exhausted capacity".into());
+        }
+        let result = self.advance(token, cap).and_then(|pred| {
+            let row = self.tile.as_ref().map_or(0, |t| t.path[t.path.len() - 1]);
+            self.read_logits(row).map_err(|e| e.to_string())?;
+            Ok(pred)
+        });
+        if result.is_err() {
+            self.reset_caches()?;
+        }
+        result
     }
     fn greedy_step(&mut self, token: u32, remaining: usize) -> Result<u32, String> {
-        let cap = B.min(remaining).min(self.max_seq_len - self.pos());
+        let cap = remaining.min(self.max_seq_len - self.pos());
         if cap == 0 || token as usize >= V {
             return Err("invalid Muse Glimmer greedy token or exhausted capacity".into());
         }
-        if let Some((expected, pred)) = self.pending.pop_front() {
-            if expected == token {
-                self.resident.push(token);
-                self.accepted += 1;
-                return Ok(pred);
-            }
-            self.pending.clear();
+        let result = self.advance(token, cap);
+        if result.is_err() {
+            self.reset_caches()?;
         }
-        match self.verify(token, cap) {
-            Ok(pred) => {
-                self.resident.push(token);
-                Ok(pred)
-            }
-            Err(e) => {
-                self.reset_caches()?;
-                Err(e)
-            }
-        }
+        result
     }
     fn logits(&self) -> &[f32] {
         &self.logits
@@ -636,8 +890,34 @@ impl MuseGlimmerEngine {
 }
 
 #[test]
+fn muse_glimmer_shortlist_requires_merge_ordered_ids() {
+    let alphabet: Vec<char> = (0..256).filter_map(|i| char::from_u32(256 + i)).collect();
+    let mut vocab = serde_json::Map::new();
+    let mut merges = Vec::new();
+    for (i, c) in alphabet.iter().enumerate() {
+        vocab.insert(c.to_string(), i.into());
+    }
+    let mut pieces: Vec<String> = alphabet.iter().map(char::to_string).collect();
+    for id in 256..CONTROL {
+        // Append one character to an earlier piece; every result is new.
+        let (left, right) = (&pieces[id / 256 - 1], alphabet[id % 256]);
+        let piece = format!("{left}{right}");
+        merges.push(serde_json::json!([left, right.to_string()]));
+        vocab.insert(piece.clone(), id.into());
+        pieces.push(piece);
+    }
+    let mut tok = serde_json::json!({"model":{"type":"BPE","vocab":vocab,"merges":merges}});
+    assert_eq!(shortlist_rows(&tok, DEFAULT_SHORTLIST).unwrap(), 131_072);
+    for rows in [0, 2048, 131_073, V + 8] {
+        assert!(shortlist_rows(&tok, rows).is_err());
+    }
+    tok["model"]["merges"].as_array_mut().unwrap().swap(5, 900);
+    assert!(shortlist_rows(&tok, DEFAULT_SHORTLIST).is_err());
+}
+
+#[test]
 #[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
-fn muse_glimmer_relocates_verified_alternate() {
+fn muse_glimmer_settles_verified_branches() {
     let dir = std::env::var_os("MUSE_GLIMMER_DIR").unwrap();
     let draft = std::env::var_os("MUSE_GLIMMER_ASSISTANT").unwrap();
     let ctx = CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
@@ -646,37 +926,91 @@ fn muse_glimmer_relocates_verified_alternate() {
         Path::new(&dir),
         ctx,
         &guard,
-        64,
+        2176,
         Path::new(&draft),
         0,
     )
     .unwrap();
-    let prompt = [954, 7963, 323, 11698, 373];
-    let anchor = engine.prefill(&prompt).unwrap();
-    let alt = engine.decode_step(anchor).unwrap();
-    let successor = engine.decode_step(alt).unwrap();
-    let correction = engine.decode_step(successor).unwrap();
-    engine.decode_step(correction).unwrap();
-    let expected = engine.logits().to_vec();
-    engine.reset_caches().unwrap();
-    engine.prefill(&prompt).unwrap();
-    // Force a wrong first guess on the main path and two correct alternates.
-    let ids = [anchor, (alt + 1) % V as u32, 42, 123, alt, successor];
-    assert_eq!(engine.verify_rows(&ids, Some((4, 1))).unwrap(), alt);
-    engine.resident.push(anchor);
-    assert_eq!(engine.pending.len(), 2);
-    assert_eq!(engine.greedy_step(alt, 8).unwrap(), successor);
-    assert_eq!(engine.greedy_step(successor, 7).unwrap(), correction);
-    engine.decode_step(correction).unwrap();
-    assert_eq!(engine.logits(), expected);
-    engine.reset_caches().unwrap();
-    engine.prefill(&prompt).unwrap();
-    engine.verify_rows(&ids, Some((4, 1))).unwrap();
-    engine.resident.push(anchor);
-    assert_eq!(engine.pending.len(), 2);
-    let other = engine.greedy_step(ids[1], 1).unwrap();
-    assert!(engine.pending.is_empty());
-    engine.reset_caches().unwrap();
-    engine.prefill(&prompt).unwrap();
-    assert_eq!(engine.prefill(&ids[..2]).unwrap(), other);
+    // The second prompt crosses the local ring's wrap inside the verified tile.
+    let long: Vec<u32> = (0..WINDOW as u32 + 24)
+        .map(|i| (i * 131 + 43) % 190_111)
+        .collect();
+    for prompt in [&[954, 7963, 323, 11698, 373][..], &long] {
+        engine.reset_caches().unwrap();
+        // Sequential reference for anchor, alt, successor, correction.
+        let mut ids = vec![engine.prefill(prompt).unwrap()];
+        let mut logits = Vec::new();
+        for i in 0..6 {
+            ids.push(engine.prefill(&ids[i..=i]).unwrap());
+            logits.push(engine.logits().to_vec());
+        }
+        let [anchor, a, b, c, ..] = ids[..] else {
+            unreachable!()
+        };
+        // Wrong guesses first, then the correct chain on alternating rows.
+        let rows = [
+            (anchor, -1),
+            ((a + 1) % V as u32, 0),
+            (a, 0),
+            (42, 1),
+            ((b + 1) % V as u32, 2),
+            (b, 2),
+            (123, 4),
+            (c, 5),
+        ];
+        let mut step = Step {
+            pos: prompt.len() as i32,
+            rows: rows.len() as i32,
+            ..Default::default()
+        };
+        for r in 0..B {
+            step.parent[r] = -1;
+            step.anc[r] = [r as u8; B];
+            let Some(&(id, parent)) = rows.get(r) else {
+                continue;
+            };
+            (step.ids[r], step.parent[r]) = (id as i32, parent);
+            if parent >= 0 {
+                let depth = step.depth[parent as usize] as usize + 1;
+                step.anc[r] = step.anc[parent as usize];
+                step.anc[r][depth..].fill(r as u8);
+                step.depth[r] = depth as i32;
+            }
+        }
+        let start = |engine: &mut MuseGlimmerEngine| {
+            engine.reset_caches().unwrap();
+            engine.prefill(prompt).unwrap();
+            engine.resident.push(anchor);
+            let settle = engine.begin(prompt.len(), &[anchor]).unwrap();
+            assert!(!settle);
+            // SAFETY: Step is padding-free plain data.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    std::ptr::from_ref(&step).cast(),
+                    std::mem::size_of::<Step>(),
+                )
+            };
+            engine.stream.synchronize().unwrap();
+            bare_cuda::copy_to_device_sync(engine.step, bytes).unwrap();
+            assert_eq!(engine.score(false, false, true, false).unwrap(), a);
+        };
+        start(&mut engine);
+        for i in 1..4 {
+            assert_eq!(engine.decode_step(ids[i]).unwrap(), ids[i + 1]);
+            assert!(engine.logits() == logits[i], "logits differ at {i}");
+        }
+        assert_eq!(engine.tile.as_ref().unwrap().path, [0, 2, 5, 7]);
+        assert_eq!(engine.dflash2_rounds(), 1);
+        // The next tile runs on the settled rings.
+        assert_eq!(engine.decode_step(ids[4]).unwrap(), ids[5]);
+        assert!(engine.logits() == logits[4]);
+        assert_eq!(engine.dflash2_rounds(), 2);
+        // Abandon the path after one accepted token.
+        start(&mut engine);
+        assert_eq!(engine.greedy_step(a, 8).unwrap(), b);
+        let other = engine.greedy_step(42, 1).unwrap();
+        engine.reset_caches().unwrap();
+        let prefix = [prompt, &[anchor, a, 42]].concat();
+        assert_eq!(engine.prefill(&prefix).unwrap(), other);
+    }
 }

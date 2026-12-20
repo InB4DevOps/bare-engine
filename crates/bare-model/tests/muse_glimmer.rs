@@ -1,6 +1,6 @@
 use bare_model::{
-    render_muse_glimmer_chat, BareModelEngine, MuseGlimmerChatOptions, MuseGlimmerConfig,
-    MuseGlimmerEngine,
+    generate_stream, render_muse_glimmer_chat, BareModelEngine, MuseGlimmerChatOptions,
+    MuseGlimmerConfig, MuseGlimmerEngine, SamplingParams,
 };
 use serde_json::json;
 
@@ -118,7 +118,7 @@ fn muse_glimmer_dflash_matches_target_through_reset_and_capacity() {
     let next = target.prefill(&extended).unwrap();
     let after = target.decode_step(next).unwrap();
     drop(target);
-    for steps in [0, 4] {
+    for steps in [0, 4, 15] {
         let mut engine =
             MuseGlimmerEngine::load_with_dflash2(&dir, context(), &guard, 36, &assistant, steps)
                 .unwrap();
@@ -232,4 +232,65 @@ fn muse_glimmer_wide_prefill_matches_short_tiles_across_window_and_reset() {
     let (stop, next, logits) = &expected[7];
     assert_eq!(model.prefill(&prompt[..*stop]).unwrap(), *next);
     assert!(model.logits() == logits);
+}
+
+#[test]
+#[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+fn muse_glimmer_proposers_never_change_greedy_or_sampled_tokens() {
+    let dir = std::path::PathBuf::from(std::env::var_os("MUSE_GLIMMER_DIR").unwrap());
+    let assistant = std::path::PathBuf::from(std::env::var_os("MUSE_GLIMMER_ASSISTANT").unwrap());
+    let guard = bare_runtime::mem_guard::MemoryGuard::new(Default::default());
+    let context =
+        || bare_cuda::CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
+    // A raw prompt, and a repeated list that the n-gram lookup can copy.
+    let list: Vec<u32> = (0..40).map(|i| 1000 + i * 37).collect();
+    let prompts = [
+        vec![954, 7963, 323, 11698, 373],
+        [&list[..], &list, &list[..8]].concat(),
+    ];
+    let sampled = |temperature, top_p, seed| SamplingParams {
+        temperature,
+        top_p,
+        seed: Some(seed),
+        ..Default::default()
+    };
+    let modes = [
+        SamplingParams::default(),
+        sampled(1., 1., 7),
+        sampled(0.8, 0.95, 11),
+    ];
+    let run = |engine: &mut MuseGlimmerEngine| -> Vec<Vec<u32>> {
+        let mut outputs = vec![];
+        for prompt in &prompts {
+            for mode in &modes {
+                engine.reset_caches().unwrap();
+                let out = generate_stream(engine, prompt, 96, mode, &mut |_| true).unwrap();
+                eprintln!(
+                    "{:.1} tok/s, {:?}",
+                    out.decode_tok_s,
+                    engine.dflash2_counts()
+                );
+                outputs.push(out.token_ids);
+            }
+        }
+        outputs
+    };
+    let mut target = MuseGlimmerEngine::load(&dir, context(), &guard, 256).unwrap();
+    let expected = run(&mut target);
+    drop(target);
+    let mut engine =
+        MuseGlimmerEngine::load_with_dflash2(&dir, context(), &guard, 256, &assistant, 0).unwrap();
+    let tokenizer = dir.join("tokenizer.json");
+    for rows in [Some(131_072), Some(8_192), None] {
+        engine.configure_shortlist(&tokenizer, rows).unwrap();
+        for lookup in [false, true] {
+            engine.configure_lookup(lookup);
+            assert!(
+                run(&mut engine) == expected,
+                "rows {rows:?}, lookup {lookup}"
+            );
+            let (proposed, accepted) = engine.dflash2_counts();
+            assert!(accepted > 0 && accepted <= proposed);
+        }
+    }
 }

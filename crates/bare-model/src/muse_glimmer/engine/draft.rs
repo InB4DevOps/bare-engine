@@ -1,10 +1,10 @@
 //! The assistant shares the target's raw embeddings, LM head and tile workspace.
-//! Its non-causal proposal KV is overwritten by causal target features on commit.
+//! Its non-causal proposal KV is overwritten by causal target features on settle.
 use super::*;
 
 pub(super) const TAPS: [usize; 5] = [1, 13, 25, 37, 49];
 const MASK: u32 = 201818;
-const DC: usize = WINDOW + B - 1;
+const DC: usize = WINDOW + PREFILL - 1;
 const DH: usize = 8 * 128;
 const PROJECTIONS: [(usize, usize, usize); 7] = [
     (0, Q, H),
@@ -36,6 +36,8 @@ pub(super) struct Draft {
     pub(super) taps: u64,
     temp: [u64; 10],
     pub(super) steps: usize,
+    /// Head columns scored by a proposal: the control tokens and the lowest IDs.
+    pub(super) columns: usize,
     _arena: UnifiedArena,
 }
 impl Draft {
@@ -82,6 +84,7 @@ impl Draft {
             || cfg["sliding_window"] != WINDOW
             || cfg["rope_parameters"]["rope_theta"].as_f64() != Some(500000.)
             || cfg["rms_norm_eps"].as_f64() != Some(1e-5)
+            || d["block_size"] != B
             || d["mask_token_id"] != MASK
             || d["target_layer_ids"] != serde_json::json!(TAPS)
             || d["conv_kernel_size"] != 2
@@ -92,7 +95,7 @@ impl Draft {
             || quant["group_size"] != 16
         {
             return Err(
-                "expected Muse Glimmer 1.5 NVFP4 DFlash-2 assistant and auto or 1..=7 draft steps"
+                "expected Muse Glimmer 1.5 NVFP4 DFlash-2 assistant and auto or 1..=15 draft steps"
                     .into(),
             );
         }
@@ -105,12 +108,13 @@ impl Draft {
         };
         let mut layers = Vec::new();
         for i in 0..5 {
-            let mut proj = Vec::new();
-            for (p, n, k) in PROJECTIONS {
-                proj.push(u.matrix(
-                    &bind_nvfp4(&st, &format!("layers.{i}.{}", PROJS[p]), n, k)?,
-                    1.,
-                )?);
+            let names = PROJECTIONS
+                .iter()
+                .map(|&(p, n, k)| bind_nvfp4(&st, &format!("layers.{i}.{}", PROJS[p]), n, k))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut proj = u.siblings(&names[..3], 1.)?;
+            for names in &names[3..] {
+                proj.push(u.matrix(names, 1.)?);
             }
             let mut t =
                 |suffix: &str, shape: &[usize]| u.bf16(&format!("layers.{i}.{suffix}"), shape);
@@ -163,81 +167,61 @@ impl Draft {
             taps,
             temp,
             steps,
+            columns: V,
             _arena: u.arena,
         })
     }
 
-    fn rope(
-        &self,
-        s: &CudaStream,
-        x: u64,
-        w: u64,
-        n: u32,
-        heads: u32,
-        pos: usize,
-    ) -> Result<(), CudaError> {
-        self.dk.reference_rms(s, n * heads, x, w, 128, 1e-5, x)?;
-        self.dk
-            .reference_rope(s, x, (0, pos as i32), n as i32, heads as i32, 128, 500000.)
-    }
+    /// Cache K and V at `pos`, or at the base of the settled tile.
     fn store(
         &self,
-        s: &CudaStream,
+        e: &MuseGlimmerEngine,
         l: &DraftLayer,
         k: u64,
         v: u64,
-        pos: usize,
+        (base, pos): (u64, usize),
         n: u32,
     ) -> Result<(), CudaError> {
-        self.rope(s, k, l.norms[3], n, 8, pos)?;
-        self.dk.write_context_kv(
-            s, k, v, l.k, l.v, pos as i32, n as i32, DH as i32, DC as i32,
-        )
+        let (norm, cap) = (l.norms[3], DC as i32);
+        e.mg.draft_heads(&e.stream, k, norm, v, l.k, l.v, cap, base, pos as i32, 8, n)
     }
+    /// Append target features for `count` tapped rows.
     pub(super) fn context(
         &self,
         e: &MuseGlimmerEngine,
-        pos: usize,
+        pos: Option<usize>,
         count: usize,
     ) -> Result<(), CudaError> {
         let s = &e.stream;
         let [x, k, v, ..] = self.temp;
         let n = count as u32;
+        let at = pos.map_or((e.step + Step::BASE, 0), |pos| (0, pos));
         e.linear(&self.fc, self.taps, x, n)?;
         self.dk
             .reference_rms(s, n, x, self.hidden_norm, H as i32, 1e-5, x)?;
         for l in &self.layers {
-            e.linear(&l.proj[1], x, k, n)?;
-            e.linear(&l.proj[2], x, v, n)?;
-            self.store(s, l, k, v, pos, n)?;
+            e.fuse(segments(&l.proj[1..3], &[k, v]), H as i32, x, n)?;
+            self.store(e, l, k, v, at, n)?;
         }
         Ok(())
     }
-    pub(super) fn propose(
-        &self,
-        e: &MuseGlimmerEngine,
-        pos: usize,
-        ids: &mut [u32],
-        alt: &mut [u32; 24],
-    ) -> Result<(), CudaError> {
+    /// Replace the anchor-only device tile with a proposal.
+    pub(super) fn propose(&self, e: &MuseGlimmerEngine) -> Result<(), CudaError> {
         let s = &e.stream;
-        let n = ids.len() as u32;
-        let h = H as i32;
-        let m = n as i32;
-        let [x, norm, tmp, q, _, _, _, attn, ff, up, _, head] = e.scratch;
-        let [k, v, conv, delta, hproj, topval, topid, sv, si, toks, ..] = self.temp;
-        let anchor = ids[0];
-        bare_cuda::copy_to_device_sync(toks, &anchor.to_le_bytes())?;
-        for j in 0..n {
-            let offset = u64::from(if j == 0 { anchor } else { MASK }) * H as u64;
-            e.mg.embed(
-                s,
-                e.embed.w + offset / 2,
-                e.embed.sc + offset / 16,
-                e.embed.global,
-                x + u64::from(j) * (2 * H) as u64,
-            )?;
-        }
+        let (n, m, h) = (B as u32, B as i32, H as i32);
+        let [x, norm, tmp, q, _, _, _, attn, ff, _, _, head] = e.scratch;
+        let [k, v, conv, delta, hproj, topval, topid, sv, si, _] = self.temp;
+        let tile = (e.step, 0);
+        e.mg.draft_embed(
+            s,
+            e.step,
+            MASK as i32,
+            e.embed.w,
+            e.embed.sc,
+            e.embed.g,
+            x,
+            n,
+        )?;
         for l in &self.layers {
             for a in 0..2 {
                 let (base, proj) = l.conv[a];
@@ -247,27 +231,17 @@ impl Draft {
                 self.dk
                     .dyn_conv(s, conv, norm, base, delta, m, h, h / 16, 16, 0)?;
                 if a == 0 {
-                    e.linear(&l.proj[0], conv, q, n)?;
-                    e.linear(&l.proj[1], conv, k, n)?;
-                    e.linear(&l.proj[2], conv, v, n)?;
-                    self.rope(s, q, l.norms[2], n, 32, pos)?;
-                    self.store(s, l, k, v, pos, n)?;
-                    e.mg.draft_att(
-                        s,
-                        q,
-                        l.k,
-                        l.v,
-                        attn,
-                        pos as i32,
-                        DC as i32,
-                        WINDOW as i32,
-                        n,
-                    )?;
+                    e.fuse(segments(&l.proj[..3], &[q, k, v]), h, conv, n)?;
+                    let (norm, cap) = (l.norms[2], DC as i32);
+                    e.mg.draft_heads(s, q, norm, 0, 0, 0, cap, e.step, 0, 32, n)?;
+                    self.store(e, l, k, v, tile, n)?;
+                    e.mg.draft_att(s, q, l.k, l.v, attn, e.step, cap, WINDOW as i32, n)?;
                     e.linear(&l.proj[3], attn, tmp, n)?;
                 } else {
-                    e.linear(&l.proj[4], conv, ff, n)?;
-                    e.linear(&l.proj[5], conv, up, n)?;
-                    e.mg.swiglu(s, ff, up, n)?;
+                    let (gate, up) = (&l.proj[4], &l.proj[5]);
+                    let w = [gate.w, up.w];
+                    let sc = [gate.sc, up.sc];
+                    e.mg.draft_mlp(s, conv, w, sc, [gate.g, up.g], h, I as i32, ff)?;
                     e.linear(&l.proj[6], ff, tmp, n)?;
                 }
                 self.dk
@@ -278,9 +252,15 @@ impl Draft {
         self.dk
             .reference_rms(s, n, x, self.final_norm, h, 1e-5, norm)?;
         let src = norm + (2 * H) as u64;
-        e.linear(&e.head, src, head, n - 1)?;
+        let columns = self.columns as i32;
+        let split = columns - (V - CONTROL) as i32;
+        let gap = V as i32 - columns;
+        let mut columns_of_head = segments(std::slice::from_ref(&e.head), &[head]);
+        columns_of_head.end[0] = columns;
+        (columns_of_head.split, columns_of_head.gap) = (split, gap);
+        e.fuse(columns_of_head, h, src, n - 1)?;
         // The selector uses unscaled logits, not the target's soft-capped logits.
-        e.mg.draft_logits(s, head, e.device_logits, (n - 1) * V as u32)?;
+        e.mg.draft_logits(s, head, e.device_logits, (n - 1) * columns as u32)?;
         self.ik
             .linear_bf16_batched(s, src, self.selector, m - 1, h, 256, hproj)?;
         self.dk.topk16(
@@ -291,41 +271,22 @@ impl Draft {
             si,
             e.device_logits,
             m - 1,
-            V as i32,
+            columns,
             128,
         )?;
-        if self.steps == 0 {
-            self.dk.select_step_tree(
-                s,
-                toks,
-                0,
-                toks + 32,
-                topid,
-                topval,
-                hproj,
-                self.pred,
-                self.succ,
-                0.,
-                m - 1,
-                V as i32,
-            )?;
-            read_ids(alt, toks + 32, s)?;
-        } else {
-            self.dk.select_step(
-                s,
-                toks,
-                0,
-                topid,
-                topval,
-                hproj,
-                self.pred,
-                self.succ,
-                0.,
-                m - 1,
-                V as i32,
-            )?;
-        }
-        read_ids(ids, toks, s)
+        e.mg.draft_tree(
+            s,
+            e.step,
+            topid,
+            topval,
+            hproj,
+            self.pred,
+            self.succ,
+            V as i32,
+            split,
+            gap,
+            self.steps as i32,
+        )
     }
 }
 
@@ -350,8 +311,11 @@ fn muse_glimmer_wide_taps_match_short_tiles_across_assistant_ring_wrap() {
     let capture = |width| {
         for (i, tokens) in prompt.chunks(width).enumerate() {
             let pos = i * width;
-            engine.forward(tokens, pos as u32, None).unwrap();
-            draft.context(&engine, DC - 16 + pos, width).unwrap();
+            // Any prefill slice may use by-value positions.
+            engine
+                .forward(Some((tokens, pos as u32)), width as u32)
+                .unwrap();
+            draft.context(&engine, Some(DC - 16 + pos), width).unwrap();
         }
         let mut result = Vec::new();
         for layer in &draft.layers {

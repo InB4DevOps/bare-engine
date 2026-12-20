@@ -1,44 +1,153 @@
-// Keep one lane per 16-scalar block; specialize the number of input rows.
-template <int M, int U>
-__device__ __forceinline__ void proj(const bf *__restrict__ x, const uint2 *__restrict__ w,
-                                     const __nv_fp8_e4m3 *__restrict__ sc, const float *g, int k,
-                                     int n, bf *out) {
-    int r = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
-    int stride = k / 16;
-    w += r * stride;
-    sc += r * stride;
-    float acc[M] = {};
-#pragma unroll U
-    for (int i = lane; i < stride; i += 32) {
-        uint2 wv = __ldcs(w + i);
-        float scale = float(sc[i]);
-        float a[16];
+// Verification tile shared by the drafter, the target and the host. Row r owns physical KV
+// slot pos + r; anc[r][d] is the row holding its ancestor at depth d (anc[r][depth] = r).
+struct Step {
+    int pos, rows, base, keep;
+    int ids[16], parent[16], depth[16], path[16], preds[16];
+    float prob[16];
+    unsigned char anc[16][16];
+};
+// Output channels per warp. Wide tiles share each activation load between channels.
+template <int M>
+constexpr int channels = M == 1 ? 1 : M <= 6 ? 2 : 4;
+// One lane per 16-scalar block. The order within a block, across blocks and in the
+// warp reduction is the same for every M, R and U, so all widths agree bit for bit.
+template <int M, int R, int U>
+__device__ __forceinline__ void dot(const bf *__restrict__ x, const uint2 *const (&w)[R],
+                                    const __nv_fp8_e4m3 *const (&sc)[R], int k,
+                                    float (&acc)[R][M]) {
+    int lane = threadIdx.x & 31;
 #pragma unroll
-        for (int j = 0; j < 8; j++) {
-            float2 pair =
-                __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2(((uint8_t *)&wv)[j], __NV_E2M1)));
-            a[2 * j] = pair.x * scale;
-            a[2 * j + 1] = pair.y * scale;
+    for (int r = 0; r < R; r++)
+#pragma unroll
+        for (int t = 0; t < M; t++)
+            acc[r][t] = 0;
+#pragma unroll U
+    for (int i = lane; i < k / 16; i += 32) {
+        uint2 wv[R];
+        float scale[R], a[R][16];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            wv[r] = __ldcs(w[r] + i);
+            scale[r] = float(sc[r][i]);
         }
+#pragma unroll
+        for (int r = 0; r < R; r++)
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                float2 pair = __half22float2(
+                    __half2(__nv_cvt_fp4x2_to_halfraw2(((uint8_t *)&wv[r])[j], __NV_E2M1)));
+                a[r][2 * j] = pair.x * scale[r];
+                a[r][2 * j + 1] = pair.y * scale[r];
+            }
 #pragma unroll
         for (int t = 0; t < M; t++) {
             auto p = (const uint4 *)(x + t * k + i * 16);
             uint4 b[2] = {p[0], p[1]};
-            float s = 0;
+            float s[R];
 #pragma unroll
             for (int j = 0; j < 4; j++) {
                 float2 f = __bfloat1622float2(((const __nv_bfloat162 *)b)[j]);
                 float2 h = __bfloat1622float2(((const __nv_bfloat162 *)b)[4 + j]);
-                s += f.x * a[2 * j] + f.y * a[2 * j + 1] + h.x * a[8 + 2 * j] + h.y * a[9 + 2 * j];
+#pragma unroll
+                for (int r = 0; r < R; r++) {
+                    float q = f.x * a[r][2 * j] + f.y * a[r][2 * j + 1] + h.x * a[r][8 + 2 * j] +
+                              h.y * a[r][9 + 2 * j];
+                    s[r] = j ? s[r] + q : q;
+                }
             }
-            acc[t] += s;
+#pragma unroll
+            for (int r = 0; r < R; r++)
+                acc[r][t] += s[r];
         }
     }
 #pragma unroll
-    for (int t = 0; t < M; t++) {
-        float s = warp_sum(acc[t]);
-        if (lane == 0)
-            out[t * n + r] = bf(s * g[0]);
+    for (int r = 0; r < R; r++)
+#pragma unroll
+        for (int t = 0; t < M; t++)
+            acc[r][t] = warp_sum(acc[r][t]);
+}
+// Eight output channels per block: launch with 256 / channels(M) threads.
+template <int M, int U>
+__device__ __forceinline__ void proj(const bf *__restrict__ x, const uint2 *__restrict__ w,
+                                     const __nv_fp8_e4m3 *__restrict__ sc, const float *g, int k,
+                                     int n, bf *out) {
+    constexpr int R = channels<M>;
+    int c = blockIdx.x * 8 + threadIdx.x / 32 * R;
+    const uint2 *ww[R];
+    const __nv_fp8_e4m3 *ss[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+        ww[r] = w + (c + r) * (k / 16);
+        ss[r] = sc + (c + r) * (k / 16);
+    }
+    float acc[R][M];
+    dot<M, R, M == 1 ? 7 : U>(x, ww, ss, k, acc);
+    if (threadIdx.x & 31)
+        return;
+#pragma unroll
+    for (int r = 0; r < R; r++)
+#pragma unroll
+        for (int t = 0; t < M; t++)
+            out[t * n + c + r] = bf(acc[r][t] * g[0]);
+}
+// Sibling matrices with consecutive rows in memory. Channel c belongs to the first
+// segment whose `end` exceeds it, and keeps that matrix's own global scale. Channels from
+// `split` on read rows `gap` further down, which skips the middle of the draft head.
+struct Segments {
+    const uint2 *w;
+    const __nv_fp8_e4m3 *sc;
+    bf *out[4];
+    float g[4];
+    int end[4], split, gap;
+};
+template <int M>
+__device__ __forceinline__ void fused(const bf *x, const Segments &m, int k) {
+    constexpr int R = channels<M>;
+    int c = blockIdx.x * 8 + threadIdx.x / 32 * R;
+    int row = c < m.split ? c : c + m.gap;
+    const uint2 *ww[R];
+    const __nv_fp8_e4m3 *ss[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+        ww[r] = m.w + (row + r) * (k / 16);
+        ss[r] = m.sc + (row + r) * (k / 16);
+    }
+    float acc[R][M];
+    dot<M, R, M == 1 ? 7 : 1>(x, ww, ss, k, acc);
+    if (threadIdx.x & 31)
+        return;
+    int seg = 0, first = 0;
+    while (c >= m.end[seg])
+        first = m.end[seg++];
+    int n = m.end[seg] - first;
+#pragma unroll
+    for (int r = 0; r < R; r++)
+#pragma unroll
+        for (int t = 0; t < M; t++)
+            m.out[seg][t * n + c + r - first] = bf(acc[r][t] * m.g[seg]);
+}
+#define FUSED(M)                                                                                   \
+    extern "C" __global__ void fused##M(const bf *x, Segments m, int k) {                          \
+        fused<M>(x, m, k);                                                                         \
+    }
+FUSED(1) FUSED(2) FUSED(3) FUSED(4) FUSED(5) FUSED(6) FUSED(7) FUSED(8)
+FUSED(9) FUSED(10) FUSED(11) FUSED(12) FUSED(13) FUSED(14) FUSED(15) FUSED(16)
+
+// W4A16 gate, up and SwiGLU for the sixteen-row draft block, one channel per warp.
+extern "C" __global__ void draft_mlp16(const bf *x, const uint2 *wg, const uint2 *wu,
+                                       const __nv_fp8_e4m3 *sg, const __nv_fp8_e4m3 *su, float gg,
+                                       float gu, int k, int n, bf *out) {
+    int c = blockIdx.x * 2 + threadIdx.x / 32, row = c * (k / 16);
+    const uint2 *w[2] = {wg + row, wu + row};
+    const __nv_fp8_e4m3 *sc[2] = {sg + row, su + row};
+    float acc[2][16];
+    dot<16, 2, 1>(x, w, sc, k, acc);
+    if (threadIdx.x & 31)
+        return;
+#pragma unroll
+    for (int t = 0; t < 16; t++) {
+        float a = float(bf(acc[0][t] * gg));
+        out[t * n + c] = bf(a / (1.f + expf(-a))) * bf(acc[1][t] * gu);
     }
 }
 #define PROJ(M, U)                                                                                 \
@@ -54,6 +163,144 @@ PROJ(5, 1)
 PROJ(6, 1)
 PROJ(7, 1)
 PROJ(8, 1)
+
+// Rows of 6656 values are spread over 832 threads to overlap all loads in eight batches.
+constexpr int NORM_THREADS = 832;
+// Inverse RMS in the order of `rms`: 256 interleaved columns, then their warps.
+__device__ __forceinline__ float row_rms(const float (&a)[8], float *row, float *sums, float eps) {
+    int i = threadIdx.x;
+#pragma unroll
+    for (int t = 0; t < 8; t++)
+        row[i + t * NORM_THREADS] = a[t];
+    __syncthreads();
+    if (i < 256) {
+        float sum = 0;
+        for (int j = i; j < 6656; j += 256)
+            sum += row[j] * row[j];
+        sum = warp_sum(sum);
+        if (!(i & 31))
+            sums[i >> 5] = sum;
+    }
+    __syncthreads();
+    float total = warp_sum((i & 31) < 8 ? sums[i & 31] : 0.f);
+    __syncthreads();
+    return rsqrtf(total / 6656.f + eps);
+}
+// Normalize the residual row into `out` (BF16) or into pack_int's layout for one or two
+// input scales, and optionally tap it for the drafter.
+struct NormOut {
+    const bf *w;
+    bf *out, *tap;
+    signed char *packed[2];
+    float global[2];
+    float centered;
+};
+__device__ __forceinline__ void norm_row(const bf (&x)[8], const bf (&w)[8], float *row,
+                                         float *sums, const NormOut &o) {
+    int i = threadIdx.x, r = blockIdx.x, rows = gridDim.x;
+    float a[8];
+#pragma unroll
+    for (int t = 0; t < 8; t++)
+        a[t] = float(x[t]);
+    if (o.tap)
+#pragma unroll
+        for (int t = 0; t < 8; t++)
+            o.tap[r * 5 * 6656 + i + t * NORM_THREADS] = x[t];
+    float inv = row_rms(a, row, sums, 1e-5f);
+#pragma unroll
+    for (int t = 0; t < 8; t++)
+        a[t] = float(bf(a[t] * inv * (float(w[t]) + o.centered)));
+    if (o.out)
+#pragma unroll
+        for (int t = 0; t < 8; t++)
+            o.out[r * 6656 + i + t * NORM_THREADS] = bf(a[t]);
+#pragma unroll 1
+    for (int p = 0; p < 2; p++) {
+        if (!o.packed[p])
+            continue;
+        signed char *q = o.packed[p] + r * 6656;
+        float *sc = (float *)(o.packed[p] + rows * 6656) + r * 416;
+#pragma unroll
+        for (int t = 0; t < 8; t++) {
+            int j = i + t * NORM_THREADS;
+            float mx = fabsf(a[t]);
+#pragma unroll
+            for (int d = 8; d; d >>= 1)
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, d));
+            float s = float(__nv_fp8_e4m3(fmaxf(mx / (6.f * o.global[p]), 1.f / 512.f)));
+            q[j] = int(float(__nv_fp4_e2m1(a[t] / (s * o.global[p]))) * 2.f);
+            if (!(j & 15))
+                sc[j / 16] = s * .25f;
+        }
+    }
+}
+struct Tokens {
+    int ids[32];
+};
+// Token embedding, its unweighted RMS norm, then the first layer's input norm.
+// Token IDs come from a device tile, or by value when `device` is null.
+extern "C" __global__ void embed_norm(const int *device, Tokens tokens, const uint8_t *w,
+                                      const __nv_fp8_e4m3 *sc, float global, bf *x, NormOut o) {
+    __shared__ float row[6656], sums[8];
+    int i = threadIdx.x;
+    size_t token = (device ? device : tokens.ids)[blockIdx.x];
+    w += token * 3328;
+    sc += token * 416;
+    float a[8];
+    bf y[8], next[8];
+#pragma unroll
+    for (int t = 0; t < 8; t++) {
+        int j = i + t * NORM_THREADS;
+        next[t] = o.w[j];
+        float2 pair = __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2(w[j / 2], __NV_E2M1)));
+        a[t] = float(bf((j & 1 ? pair.y : pair.x) * (float(sc[j / 16]) * global)));
+    }
+    float inv = row_rms(a, row, sums, 1e-5f);
+#pragma unroll
+    for (int t = 0; t < 8; t++) {
+        y[t] = bf(a[t] * inv * 1.f);
+        x[blockIdx.x * 6656 + i + t * NORM_THREADS] = y[t];
+    }
+    norm_row(y, next, row, sums, o);
+}
+// Post norm of a branch, residual add and the next pre norm.
+extern "C" __global__ void residual_norm(const bf *branch, const bf *post, bf *x, NormOut o) {
+    __shared__ float row[6656], sums[8];
+    int i = threadIdx.x;
+    branch += blockIdx.x * 6656;
+    x += blockIdx.x * 6656;
+    float a[8];
+    bf y[8], w[8], next[8];
+#pragma unroll
+    for (int t = 0; t < 8; t++) {
+        int j = i + t * NORM_THREADS;
+        a[t] = float(branch[j]);
+        y[t] = x[j];
+        w[t] = post[j];
+        next[t] = o.w[j];
+    }
+    float inv = row_rms(a, row, sums, 1e-8f);
+#pragma unroll
+    for (int t = 0; t < 8; t++) {
+        y[t] = y[t] + bf(a[t] * inv * (float(w[t]) + 1));
+        x[i + t * NORM_THREADS] = y[t];
+    }
+    norm_row(y, next, row, sums, o);
+}
+// The anchor, then mask tokens.
+extern "C" __global__ void draft_embed(const Step *st, int mask, const uint8_t *w,
+                                       const __nv_fp8_e4m3 *sc, float global, bf *out) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    size_t token = blockIdx.y ? mask : st->ids[0];
+    if (i >= 3328)
+        return;
+    float2 pair =
+        __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2(w[token * 3328 + i], __NV_E2M1)));
+    float scale = float(sc[token * 416 + i / 8]) * global;
+    out += blockIdx.y * 6656 + 2 * i;
+    out[0] = bf(pair.x * scale);
+    out[1] = bf(pair.y * scale);
+}
 extern "C" __global__ void norm_fast(const bf *x, const bf *w, bf *out, int width, float eps,
                                      int centered, int residual) {
     x += blockIdx.x * 6656;
@@ -80,109 +327,187 @@ extern "C" __global__ void norm_fast(const bf *x, const bf *w, bf *out, int widt
         out[j] = residual ? out[j] + y : y;
     }
 }
-// Pipeline U keys per warp, keeping the original online softmax reduction order.
+// Online softmax over eight interleaved key partitions, one per warp. A warp serves Q heads
+// of one row and scores Q * U = 32 (head, key) pairs at a time. The butterfly below adds
+// lanes at distances 16, 8, 4, 2, 1 like `warp_sum`, but halves the number of live scores
+// at each step, leaving pair i in lane i. Running maxima are associative, so every head
+// sees the same sequence of rounded updates as a key-by-key loop.
 // Draft queries can see the entire proposal block, target queries are causal.
-template <int U, bool DRAFT>
+template <int Q, bool DRAFT>
 __device__ __forceinline__ void att(const bf *__restrict__ q, const bf *__restrict__ keys,
                                     const bf *__restrict__ values, const bf *gate, bf *out, int pos,
-                                    int capacity, int window, int main_rows = 0, int branch = 0) {
+                                    int capacity, int window, const Step *st = nullptr) {
+    constexpr int U = 32 / Q, GROUP = DRAFT ? 4 : 16;
+    constexpr size_t STRIDE = DRAFT ? 1024 : 256;
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    int h = blockIdx.x, row = blockIdx.y;
-    int skip = row >= main_rows ? main_rows - branch : 0;
-    int end = pos + (DRAFT ? gridDim.y : row + 1 - skip);
-    int start = window ? max(0, pos + row + 1 - skip - window) : 0;
-    int qi = (row * 32 + h) * 128 + lane;
-    float mx = -INFINITY, den = 0, acc[4] = {}, query[4];
+    int h = blockIdx.x * Q, row = blockIdx.y;
+    int depth = st ? st->depth[row] : row;
+    int end = pos + (DRAFT ? gridDim.y : depth + 1);
+    int start = window ? max(0, pos + depth + 1 - window) : 0;
+    const bf *qq = q + (row * 32 + h) * 128 + lane;
+    float mx[Q], den[Q], acc[Q][4], query[Q][4];
 #pragma unroll
-    for (int i = 0; i < 4; i++)
-        query[i] = float(q[qi + i * 32]);
-    int base = start + warp;
-    if (base >= capacity)
-        base %= capacity;
-    int head = (h / (DRAFT ? 4 : 16)) * 128 + lane;
+    for (int j = 0; j < Q; j++) {
+        mx[j] = -INFINITY;
+        den[j] = 0;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            acc[j][i] = 0;
+            query[j][i] = float(qq[j * 128 + i * 32]);
+        }
+    }
+    int base = (start + warp) % capacity;
+    int head = h / GROUP * 128 + lane;
     for (int t = start + warp; t < end; t += 8 * U) {
-        float score[U];
-        bf v[U][4];
+        bf k[U][4], v[U][4];
 #pragma unroll
         for (int u = 0; u < U; u++) {
-            int idx = base + u * 8;
-            // Map the alternate history past the main path's rejected siblings.
-            if (skip && t + u * 8 >= pos + branch)
-                idx += skip;
+            int idx = base + u * 8, key = t + u * 8;
             if (idx >= capacity)
                 idx -= capacity;
-            if (t + u * 8 >= end)
-                idx = 0;
-            int off = idx * (DRAFT ? 1024 : 256) + head;
-            float dot = 0;
+            if (key >= end)
+                idx = base;
+            else if (st && key >= pos)
+                idx = (pos + st->anc[row][key - pos]) % capacity;
+            size_t off = idx * STRIDE + head;
 #pragma unroll
             for (int i = 0; i < 4; i++) {
-                dot += query[i] * float(keys[off + i * 32]);
+                k[u][i] = keys[off + i * 32];
                 v[u][i] = values[off + i * 32];
             }
-            score[u] = warp_sum(dot) * 0.08838834765f;
         }
+        float score[32];
 #pragma unroll
         for (int u = 0; u < U; u++) {
-            if (t + u * 8 >= end)
-                break;
-            float next = fmaxf(mx, score[u]), alpha = expf(mx - next), beta = expf(score[u] - next);
-            den = den * alpha + beta;
+            float kk[4];
 #pragma unroll
             for (int i = 0; i < 4; i++)
-                acc[i] = acc[i] * alpha + beta * float(v[u][i]);
-            mx = next;
+                kk[i] = float(k[u][i]);
+#pragma unroll
+            for (int j = 0; j < Q; j++) {
+                float dot = query[j][0] * kk[0];
+#pragma unroll
+                for (int i = 1; i < 4; i++)
+                    dot += query[j][i] * kk[i];
+                score[j * U + u] = dot;
+            }
         }
+#pragma unroll
+        for (int d = 16; d; d >>= 1) {
+            bool high = lane & d;
+#pragma unroll
+            for (int i = 0; i < d; i++) {
+                float give = high ? score[i] : score[i + d];
+                float own = high ? score[i + d] : score[i];
+                score[i] = own + __shfl_xor_sync(0xffffffff, give, d);
+            }
+        }
+        int u = lane % U;
+        bool valid = t + u * 8 < end;
+        float mine = valid ? score[0] * 0.08838834765f : -INFINITY;
+        float prev = mx[0], top = mine;
+#pragma unroll
+        for (int j = 1; j < Q; j++)
+            if (lane / U == j)
+                prev = mx[j];
+#pragma unroll
+        for (int d = 1; d < U; d <<= 1) {
+            float left = __shfl_up_sync(0xffffffff, top, d);
+            if (u >= d)
+                top = fmaxf(top, left);
+        }
+        float left = __shfl_up_sync(0xffffffff, top, 1);
+        float next = fmaxf(prev, top);
+        if (u)
+            prev = fmaxf(prev, left);
+        float alpha = valid ? expf(prev - next) : 1.f, beta = valid ? expf(mine - next) : 0.f;
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            float vv[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+                vv[i] = float(v[u][i]);
+#pragma unroll
+            for (int j = 0; j < Q; j++) {
+                float a = __shfl_sync(0xffffffff, alpha, j * U + u);
+                float b = __shfl_sync(0xffffffff, beta, j * U + u);
+                den[j] = den[j] * a + b;
+#pragma unroll
+                for (int i = 0; i < 4; i++)
+                    acc[j][i] = acc[j][i] * a + b * vv[i];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < Q; j++)
+            mx[j] = __shfl_sync(0xffffffff, next, j * U + U - 1);
         base += 8 * U;
         if (base >= capacity)
             base -= capacity;
     }
-    __shared__ float maxima[8], sums[8], partial[8][128];
-    if (!lane) {
-        maxima[warp] = mx;
-        sums[warp] = den;
+    __shared__ float maxima[8][Q], sums[8][Q], partial[8][Q][128];
+#pragma unroll
+    for (int j = 0; j < Q; j++) {
+        if (!lane) {
+            maxima[warp][j] = mx[j];
+            sums[warp][j] = den[j];
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+            partial[warp][j][lane + i * 32] = acc[j][i];
     }
-    for (int i = 0; i < 4; i++)
-        partial[warp][lane + i * 32] = acc[i];
     __syncthreads();
-    int d = threadIdx.x;
-    if (d >= 128)
-        return;
-    float top = maxima[0], sum = 0, val = 0;
-    for (int w = 1; w < 8; w++)
-        top = fmaxf(top, maxima[w]);
-    for (int w = 0; w < 8; w++) {
-        float factor = expf(maxima[w] - top);
-        sum += factor * sums[w];
-        val += factor * partial[w][d];
+    for (int n = threadIdx.x; n < Q * 128; n += 256) {
+        int j = n / 128, d = n % 128;
+        float top = maxima[0][j], sum = 0, val = 0;
+        for (int w = 1; w < 8; w++)
+            top = fmaxf(top, maxima[w][j]);
+        for (int w = 0; w < 8; w++) {
+            float factor = expf(maxima[w][j] - top);
+            sum += factor * sums[w][j];
+            val += factor * partial[w][j][d];
+        }
+        int o = (row * 32 + h + j) * 128 + d;
+        out[o] = DRAFT ? bf(val / sum)
+                       : bf(val / sum) * bf(1.f / (1.f + expf(-float(gate[o]))));
     }
-    int j = (row * 32 + h) * 128 + d;
-    out[j] = DRAFT ? bf(val / sum) : bf(val / sum) * bf(1.f / (1.f + expf(-float(gate[j]))));
 }
-#define ATT(N, U, D)                                                                               \
-    extern "C" __global__ void N(const bf *q, const bf *k, const bf *v, const bf *g, bf *y, int p, \
-                                 int c, int w) {                                                   \
-        att<U, D>(q, k, v, g, y, p, c, w);                                                         \
-    }
-ATT(fast_att, 8, false)
-ATT(draft_att, 4, true)
-extern "C" __global__ void tree_att(const bf *q, const bf *k, const bf *v, const bf *g, bf *y,
-                                    int p, int c, int w, int main_rows, int branch) {
-    att<8, false>(q, k, v, g, y, p, c, w, main_rows, branch);
+// Launch on a 32 / Q by rows grid.
+extern "C" __global__ void fast_att(const bf *q, const bf *k, const bf *v, const bf *g, bf *y,
+                                    int p, int c, int w) {
+    att<4, false>(q, k, v, g, y, p, c, w);
+}
+extern "C" __global__ void draft_att(const bf *q, const bf *k, const bf *v, bf *y, const Step *st,
+                                     int c, int w) {
+    att<4, true>(q, k, v, nullptr, y, st->pos, c, w);
+}
+extern "C" __global__ void step_att(const bf *q, const bf *k, const bf *v, const bf *g, bf *y,
+                                    const Step *st, int c, int w) {
+    att<4, false>(q, k, v, g, y, st->pos, c, w, st);
+}
+// A single row has few heads to share loads, so spread them over more warps.
+extern "C" __global__ void step_att1(const bf *q, const bf *k, const bf *v, const bf *g, bf *y,
+                                     const Step *st, int c, int w) {
+    att<2, false>(q, k, v, g, y, st->pos, c, w, st);
 }
 
-extern "C" __global__ void winners(const float *logits, int *out, int n) {
+__device__ __forceinline__ float soft_cap(bf head) {
+    return 20.f * tanhf(float(head) * (0.19611613513818404f / 20.f));
+}
+// First index of the largest logit in each row.
+extern "C" __global__ void winners(const bf *head, int *out, int n) {
     int j = threadIdx.x;
     __shared__ float vals[1024];
     __shared__ int ids[1024];
-    logits += blockIdx.x * n;
+    head += blockIdx.x * n;
     float best = -INFINITY;
     int id = 0;
-    for (int i = j; i < n; i += 1024)
-        if (logits[i] > best) {
-            best = logits[i];
+    for (int i = j; i < n; i += 1024) {
+        float value = soft_cap(head[i]);
+        if (value > best) {
+            best = value;
             id = i;
         }
+    }
     vals[j] = best;
     ids[j] = id;
     for (int d = 512; d; d /= 2) {
@@ -201,5 +526,181 @@ extern "C" __global__ void draft_logits(const bf *head, float *out, int n) {
         // Make non-finite rows visible to the selector's top-16 validation.
         float value = float(head[j]);
         out[j] = isfinite(value) ? value : INFINITY;
+    }
+}
+
+// Host arguments of one step. `path` settles the previous tile before `ids` starts a new chain.
+struct Begin {
+    int pos, rows, base, keep;
+    int ids[16], path[16];
+};
+extern "C" __global__ void begin_step(Step *st, Begin b) {
+    int r = threadIdx.x;
+    if (!r) {
+        st->pos = b.pos;
+        st->rows = b.rows;
+        st->base = b.base;
+        st->keep = b.keep;
+    }
+    // Rows past the chain are valid inputs that no path can reach.
+    bool used = r < b.rows;
+    st->ids[r] = used ? b.ids[r] : 0;
+    st->parent[r] = used ? r - 1 : -1;
+    st->depth[r] = used ? r : 0;
+    st->path[r] = b.path[r];
+    for (int d = 0; d < 16; d++)
+        st->anc[r][d] = used ? d : r;
+}
+
+struct Ring {
+    bf *kv[2];
+    long capacity;
+};
+// Move the kept path of a verified tile onto consecutive slots. A path visits rows in
+// increasing order, so each column is read completely before it is written.
+extern "C" __global__ void commit_step(const Step *st, const Ring *rings, int layers, bf *taps) {
+    int block = blockIdx.x, i = threadIdx.x, keep = st->keep;
+    bf col[16];
+    auto move = [&](bf *data, size_t width, int base, int capacity) {
+#pragma unroll
+        for (int r = 0; r < 16; r++)
+            if (r < keep && st->path[r] != r)
+                col[r] = data[(base + st->path[r]) % capacity * width + i];
+#pragma unroll
+        for (int r = 0; r < 16; r++)
+            if (r < keep && st->path[r] != r)
+                data[(base + r) % capacity * width + i] = col[r];
+    };
+    if (block < 2 * layers) {
+        const Ring &l = rings[block / 2];
+        move(l.kv[block % 2], 256, st->base, l.capacity);
+    } else {
+        move(taps + (block - 2 * layers) * 256, 5 * 6656, 0, 16);
+    }
+}
+
+// Draft Q or K: weighted RMS norm, then RoPE with BF16 sine and cosine. K and V go to the ring.
+extern "C" __global__ void draft_heads(bf *x, const bf *w, const bf *v, bf *keys, bf *values,
+                                       int capacity, const int *base, int pos) {
+    int lane = threadIdx.x, heads = gridDim.x, h = blockIdx.x, row = blockIdx.y;
+    if (base)
+        pos = *base;
+    int src = (row * heads + h) * 128, dst = (pos + row) % capacity * heads * 128 + h * 128;
+    float a[4], sum = 0;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        a[i] = float(x[src + lane + i * 32]);
+        sum += a[i] * a[i];
+    }
+    float inv = rsqrtf(warp_sum(sum) / 128.f + 1e-5f);
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+        a[i] = float(bf(float(bf(a[i] * inv)) * float(w[lane + i * 32])));
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        int j = lane + i * 32;
+        float s, c;
+        sincosf((pos + row) * powf(500000.f, -j / 64.f), &s, &c);
+        s = float(bf(s));
+        c = float(bf(c));
+        bf *y = keys ? keys + dst : x + src;
+        y[j] = bf(a[i] * c - a[i + 2] * s);
+        y[j + 64] = bf(a[i + 2] * c + a[i] * s);
+        if (keys) {
+            values[dst + j] = v[src + j];
+            values[dst + j + 64] = v[src + j + 64];
+        }
+    }
+}
+
+// Grow the proposal tree best first by the selector's path probability: confident contexts
+// become long chains, uncertain ones keep alternatives. `chain` > 0 limits it to a single
+// greedy chain of that many tokens. The selector is overconfident: flattening its scores by
+// `SHARPNESS` keeps more alternatives, which only affects acceptance. Candidate scores
+// condition on the parent token.
+constexpr float SHARPNESS = .7f;
+extern "C" __global__ void draft_tree(Step *st, const int *top_ids, const float *top_vals,
+                                      const bf *hidden, const bf *pred, const bf *succ, int vocab,
+                                      int split, int gap, int chain) {
+    auto token = [&](int column) { return column < split ? column : column + gap; };
+    int i = threadIdx.x, warp = i / 32, lane = i % 32;
+    __shared__ float query[256], score[16], best[8];
+    __shared__ int where[8];
+    float mine = 0; // Candidate i % 16 below row i / 16.
+    int limit = chain ? chain : 15;
+    if (!i)
+        st->prob[0] = 1;
+    __syncthreads();
+    for (int row = 0; row < limit; row++) {
+        int d = st->depth[row], prev = st->ids[row];
+        if (d < 15) {
+            query[i] = float(pred[size_t(prev) * 256 + i]) * float(hidden[d * 256 + i]);
+            __syncthreads();
+#pragma unroll
+            for (int c = warp; c < 16; c += 8) {
+                int id = token(top_ids[d * 16 + c]);
+                float dot = -INFINITY;
+                if (id >= 0 && id < vocab) {
+                    dot = 0;
+#pragma unroll
+                    for (int j = lane; j < 256; j += 32)
+                        dot += query[j] * float(succ[size_t(id) * 256 + j]);
+                    dot = top_vals[d * 16 + c] + warp_sum(dot);
+                }
+                if (!lane)
+                    score[c] = isfinite(dot) ? dot : -INFINITY;
+            }
+            __syncthreads();
+            if (i / 16 == row) {
+                float top = -INFINITY, sum = 0;
+                for (int c = 0; c < 16; c++)
+                    top = fmaxf(top, score[c]);
+                for (int c = 0; c < 16; c++)
+                    sum += expf(SHARPNESS * (score[c] - top));
+                mine = top > -INFINITY
+                           ? st->prob[row] * expf(SHARPNESS * (score[i % 16] - top)) / sum
+                           : 0;
+            }
+        }
+        float p = chain && i / 16 != row ? 0 : mine;
+        int id = i;
+#pragma unroll
+        for (int s = 16; s; s >>= 1) {
+            float q = __shfl_xor_sync(0xffffffff, p, s);
+            int j = __shfl_xor_sync(0xffffffff, id, s);
+            if (q > p || (q == p && j < id)) {
+                p = q;
+                id = j;
+            }
+        }
+        if (!lane) {
+            best[warp] = p;
+            where[warp] = id;
+        }
+        __syncthreads();
+        p = best[0];
+        id = where[0];
+        for (int s = 1; s < 8; s++)
+            if (best[s] > p) {
+                p = best[s];
+                id = where[s];
+            }
+        __syncthreads();
+        if (!(p > 0))
+            break;
+        int parent = id / 16, next = row + 1;
+        if (i == id)
+            mine = 0;
+        if (!i) {
+            int depth = st->depth[parent] + 1;
+            st->ids[next] = token(top_ids[(depth - 1) * 16 + id % 16]);
+            st->parent[next] = parent;
+            st->depth[next] = depth;
+            st->prob[next] = p;
+            for (int j = 0; j < 16; j++)
+                st->anc[next][j] = j < depth ? st->anc[parent][j] : next;
+            st->rows = next + 1;
+        }
+        __syncthreads();
     }
 }
