@@ -29,7 +29,7 @@
 ## Why BARE
 
 - **Built for one chip.** Every kernel is written for GB10's Blackwell `sm_121a`: block-scaled NVFP4 and MXFP8 Tensor-Core math, with no cuBLAS and no generic fallbacks.
-- **Fast without cutting corners.** On Qwen4-35B-A3B (`v0.9.1`), BARE prefills cold prompts at 3,115 tok/s (2K tokens) and 2,540 tok/s at 128K, and decodes at 138 tok/s on code and 224 tok/s on copy-and-edit. On Muse Glimmer 1.5 30B NVFP4 (`v0.9.3`), opt-in `FAST` mode reaches 2,536 tok/s (2K) and 2,011 tok/s (32K) cold prefill and 51.5–69.2 tok/s `B=16` DFlash-2 decode at ~51 W, while `EXACT` matches the baseline bit-for-bit. Speculative decoding is checked token by token, so the output is the same as without it.
+- **Fast without cutting corners.** On Qwen4-35B-A3B (measured on `v0.9.1`), BARE prefills cold prompts at 3,115 tok/s (2K tokens) and 2,540 tok/s at 128K, and decodes at 138 tok/s on code and 224 tok/s on copy-and-edit. On Muse Glimmer 1.5 30B NVFP4 (`v0.9.3`), opt-in `FAST` mode reaches 2,536 tok/s (2K) and 2,011 tok/s (32K) cold prefill and 51.5–69.2 tok/s `B=16` DFlash-2 decode at ~51 W, while `EXACT` matches the baseline bit-for-bit. Speculative decoding is checked token by token, so the output is the same as without it.
 - **Small and simple.** One ~23 MB binary (7.4 MB tarball), installed with one command. Keep it running in the background with `bare service`.
 - **Fits your tools.** OpenAI and Anthropic APIs, so Claude Code runs on it fully local, plus hot-swappable LoRA adapters, 262K context and an NVMe prefix cache.
 
@@ -163,7 +163,7 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
   <img src="benchmarks/bare-qwen4-prefill-benchmark.png" alt="BARE v0.9 Qwen4-35B-A3B prefill benchmark: 3,115 tok/s at 2K, 2,987 at 8K, 2,837 at 32K, 2,540 at 128K" width="49%">
 </p>
 
-<sub>Measured on v0.9.1 on one DGX Spark, median of 3 runs. The prompts, raw reports and the script are in [benchmarks/v0.9-qwen4](benchmarks/v0.9-qwen4/README.md). The older Inkling-2-Mini charts (v0.7) and the version history are in [benchmarks/README.md](benchmarks/README.md).</sub>
+<sub>Qwen4-35B-A3B charts above were measured on v0.9.1 on one DGX Spark, median of 3 runs. The prompts, raw reports and the script are in [benchmarks/v0.9-qwen4](benchmarks/v0.9-qwen4/README.md). Earlier Inkling-2-Mini charts (v0.7) and the version history are in [benchmarks/README.md](benchmarks/README.md).</sub>
 
 <p align="center">
   <img src="benchmarks/bare-muse-glimmer-1.5-benchmark.png" alt="BARE v0.9.3 Muse Glimmer 1.5 30B NVFP4 benchmark: 69.2 tok/s copy/edit, 56.7 Rust, 51.5 prose, 2,536 tok/s 2K cold prefill, 2,011 tok/s 32K cold prefill" width="78%">
