@@ -274,7 +274,6 @@ impl MuseGlimmerEngine {
         let first = self.layers[0].norms[0];
         mg.norm(s, x, first, norm, H as u32, rows, 1e-5, true, false)?;
         for (index, l) in self.layers.iter().enumerate() {
-            let [_, post, ff_pre, ff_post] = l.norms;
             let tail = index + 1 == L;
             let p = &l.proj;
             if tail {
@@ -303,12 +302,12 @@ impl MuseGlimmerEngine {
             }
             self.wide_linear(&p[4], attn, tmp, rows)?;
             let mut out = NormOut {
-                w: ff_pre,
+                w: l.norms[2],
                 out: norm,
                 centered: 1.,
                 ..Default::default()
             };
-            mg.residual_norm(s, tmp, post, x, out, rows)?;
+            self.residual_norm(l, Branch::Attn, x, out, rows)?;
             if self.prefill.mode == ExecMode::Fast {
                 self.fast_mlp(l, [norm, quant, ff, up, tmp], rows)?;
             } else {
@@ -326,7 +325,7 @@ impl MuseGlimmerEngine {
             if let (Some(d), Some(tap)) = (&self.draft, TAPS.iter().position(|&i| i == index)) {
                 out.tap = d.taps + (tap * H * 2) as u64;
             }
-            mg.residual_norm(s, tmp, ff_post, x, out, rows)?;
+            self.residual_norm(l, Branch::Mlp, x, out, rows)?;
         }
         if predict {
             self.last_layer_row(pos, rows - 1)?;
@@ -337,24 +336,22 @@ impl MuseGlimmerEngine {
     /// Finish the last layer and the output norm for one row whose K and V are
     /// already cached.
     fn last_layer_row(&self, pos: u32, index: u32) -> Result<(), CudaError> {
-        let (s, mg) = (&self.stream, &self.mg);
         let [x, norm, tmp, q, k, v, gate, attn, ..] = self.scratch;
         let l = &self.layers[L - 1];
-        let [_, post, _, ff_post] = l.norms;
         let at = u64::from(index) * 2 * H as u64;
         let heads = segments(&l.proj[..4], &[q, k, v, gate]);
         self.fuse(heads, H as i32, norm + at, 1)?;
         // Rewrites this row's K and V, with the same values in EXACT mode.
         self.attend(l, [q, k, v, gate, attn], Some(pos + index), 1)?;
         self.linear(&l.proj[4], attn, tmp, 1)?;
-        mg.residual_norm(s, tmp, post, x + at, self.mlp_input(l), 1)?;
+        self.residual_norm(l, Branch::Attn, x + at, self.mlp_input(l), 1)?;
         self.mlp(l, 1)?;
         let out = NormOut {
             w: self.norm,
             out: norm + at,
             ..Default::default()
         };
-        mg.residual_norm(s, tmp, ff_post, x + at, out, 1)
+        self.residual_norm(l, Branch::Mlp, x + at, out, 1)
     }
 
     /// `io` is `[norm, quant, ff, up, out]`.

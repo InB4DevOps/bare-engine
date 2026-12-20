@@ -264,8 +264,11 @@ extern "C" __global__ void embed_norm(const int *device, Tokens tokens, const ui
     norm_row(y, next, row, sums, o);
 }
 // Post norm of a branch, residual add and the next pre norm.
-extern "C" __global__ void residual_norm(const bf *branch, const bf *post, bf *x, NormOut o) {
-    __shared__ float row[6656], sums[8];
+template <bool Edited>
+__device__ __forceinline__ void residual_norm_impl(const bf *branch, const bf *post, bf *x,
+                                                   NormOut o, const float *pair) {
+    constexpr int warps = NORM_THREADS / 32;
+    __shared__ float row[6656], sums[Edited ? warps : 8];
     int i = threadIdx.x;
     branch += blockIdx.x * 6656;
     x += blockIdx.x * 6656;
@@ -279,6 +282,28 @@ extern "C" __global__ void residual_norm(const bf *branch, const bf *post, bf *x
         w[t] = post[j];
         next[t] = o.w[j];
     }
+    if constexpr (Edited) {
+        // Pairs have a 6657-float stride, so only scalar alignment is guaranteed.
+        float v[8], sum = 0.f;
+#pragma unroll
+        for (int t = 0; t < 8; t++) {
+            v[t] = pair[i + t * NORM_THREADS];
+            sum += v[t] * a[t];
+        }
+        sum = warp_sum(sum);
+        int lane = i & 31;
+        if (!lane)
+            sums[i >> 5] = sum;
+        __syncthreads();
+        float strength = pair[6656];
+        float scale = strength * warp_sum(lane < warps ? sums[lane] : 0.f);
+        __syncthreads(); // All warps have read their partials before row_rms reuses sums.
+        // Even subtracting -0 can change a -0 branch value to +0.
+        if (strength != 0.f)
+#pragma unroll
+            for (int t = 0; t < 8; t++)
+                a[t] -= v[t] * scale;
+    }
     float inv = row_rms(a, row, sums, 1e-8f);
 #pragma unroll
     for (int t = 0; t < 8; t++) {
@@ -286,6 +311,13 @@ extern "C" __global__ void residual_norm(const bf *branch, const bf *post, bf *x
         x[i + t * NORM_THREADS] = y[t];
     }
     norm_row(y, next, row, sums, o);
+}
+extern "C" __global__ void residual_norm(const bf *branch, const bf *post, bf *x, NormOut o) {
+    residual_norm_impl<false>(branch, post, x, o, nullptr);
+}
+extern "C" __global__ __launch_bounds__(NORM_THREADS) void edited_residual_norm(
+    const bf *branch, const bf *post, bf *x, NormOut o, const float *pair) {
+    residual_norm_impl<true>(branch, post, x, o, pair);
 }
 // The anchor, then mask tokens.
 extern "C" __global__ void draft_embed(const Step *st, int mask, const uint8_t *w,

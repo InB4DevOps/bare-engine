@@ -16,7 +16,7 @@ use bare_model::{
             declared_tool_names, render_chat_json, MuseStreamEvent, MuseStreamParser, MuseToolChoice, START_ID,
         },
         vision::{data_uri, expand_images, MuseGlimmerImageProcessor, MuseGlimmerVisionEncoder, Patches},
-        VisualRows, DEFAULT_SHORTLIST,
+        MuseAdapter, VisualRows, DEFAULT_SHORTLIST,
     },
     prefix_cache::ssd_cache::SsdCacheConfig,
     startup::{self, Event, Step},
@@ -79,6 +79,7 @@ pub(super) fn assistant(
 /// Settings of the Muse Glimmer engine and its prefix cache, shared by every command.
 #[derive(Clone, Debug)]
 pub(super) struct MuseOptions {
+    pub(super) adapter: Option<PathBuf>,
     pub(super) context: Option<usize>,
     pub(super) mem_cfg: MemoryGuardConfig,
     pub(super) exec_mode: ExecMode,
@@ -94,6 +95,7 @@ pub(super) struct MuseOptions {
 impl Default for MuseOptions {
     fn default() -> Self {
         Self {
+            adapter: None,
             context: None,
             mem_cfg: MemoryGuardConfig::default(),
             exec_mode: ExecMode::Exact,
@@ -115,7 +117,7 @@ impl MuseOptions {
         match args[*i].as_str() {
             "--nvfp4-kv" => self.nvfp4_kv = true,
             "--show-thinking" => self.show_thinking = true,
-            _ => return Ok(false),
+            _ => return super::parse_adapter(&mut self.adapter, args, i),
         }
         Ok(true)
     }
@@ -134,10 +136,21 @@ impl MuseOptions {
     }
 
     /// Value of the `X-Bare-Execution` HTTP header / bench `execution` object.
-    pub(super) fn execution_label(&self) -> String {
+    fn execution_label(&self, adapter_id: Option<[u8; 32]>) -> String {
         let ops = reordered_ops(self.exec_mode);
         let ops = if ops.is_empty() { "none".to_owned() } else { ops.join(",") };
-        format!("mode={}; dense=nvfp4; reordered-ops={ops}", self.exec_mode.as_str())
+        let mut label = format!(
+            "mode={}; dense=nvfp4; reordered-ops={ops}",
+            self.exec_mode.as_str()
+        );
+        if let Some(id) = adapter_id {
+            use std::fmt::Write;
+            label.push_str("; adapter=");
+            for byte in &id[..6] {
+                write!(label, "{byte:02x}").unwrap();
+            }
+        }
+        label
     }
 }
 
@@ -246,6 +259,13 @@ fn assistant_bytes(dir: &Path) -> Result<u64, String> {
     Ok(total)
 }
 
+fn adapter_summary(adapter: &MuseAdapter) -> startup::Projection {
+    startup::Projection {
+        short_id: adapter.short_id(),
+        device_bytes: adapter.arena_bytes(),
+    }
+}
+
 pub(super) fn inspect(
     dir: &Path,
     context: Option<usize>,
@@ -253,10 +273,15 @@ pub(super) fn inspect(
     choice: &super::DrafterChoice,
     steps: usize,
     mode: ExecMode,
+    adapter: Option<&Path>,
 ) -> Result<(), String> {
+    let adapter = adapter.map(MuseAdapter::open).transpose()?;
     let cfg = MuseGlimmerConfig::from_dir(dir)?;
     let context = context.unwrap_or(DEFAULT_CONTEXT);
-    let bytes = cfg.arena_bytes(context)? as u64;
+    let bytes = cfg
+        .arena_bytes(context)?
+        .checked_add(adapter.as_ref().map_or(0, MuseAdapter::arena_bytes))
+        .ok_or("Muse Glimmer arena overflow")? as u64;
     let st = cfg.open_weights(dir)?;
     let binding = MuseGlimmerBinding::bind(&cfg, &st)?;
     tokenizer(dir)?;
@@ -271,6 +296,9 @@ pub(super) fn inspect(
         .map_err(|e| e.to_string())?;
     println!("Muse Glimmer 1.5 30B (muse_glimmer)\nLayers: {} · Text shards: {}\nAttention: W4A16_NVFP4 · MLP: NVFP4 · KV: BF16\nContext: {context} (model limit {})\nArena: {:.3} GiB · Memory ceiling: {:.3} GiB · Mode: {}",
         binding.layers.len(),MuseGlimmerConfig::text_shards(dir)?.len(),cfg.max_position_embeddings,bytes as f64/GIB as f64,budget.hard_ceiling_bytes as f64/GIB as f64,mode.as_str());
+    if let Some(adapter) = &adapter {
+        println!("{}", adapter_summary(adapter));
+    }
     if let Some((path, steps)) = &draft {
         println!("DFlash-2 assistant : {} ({:.3} GiB, K={})", path.display(), weights as f64 / GIB as f64, if *steps == 0 { "adaptive" } else { "linear" });
         println!("Total weights      : {:.3} GiB (target arena + assistant)", (bytes + weights) as f64 / GIB as f64);
@@ -591,6 +619,14 @@ impl Backend {
     ) -> Result<Self, String> {
         options.validate()?;
         startup::step(Step::Plan);
+        let adapter = options
+            .adapter
+            .as_deref()
+            .map(MuseAdapter::open)
+            .transpose()?;
+        if let Some(adapter) = &adapter {
+            startup::report(Event::Projection(adapter_summary(adapter)));
+        }
         let tok = Arc::new(tokenizer(dir)?);
         let cap = options.context.unwrap_or(DEFAULT_CONTEXT);
         startup::report(Event::Context(cap));
@@ -599,11 +635,15 @@ impl Backend {
         let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
         startup::step(Step::Weights);
         let guard = MemoryGuard::new(options.mem_cfg.clone());
-        let mut engine = match &draft {
-            Some((path, steps)) => {
-                MuseGlimmerEngine::load_with_dflash2(dir, ctx, &guard, cap, path, *steps)?
+        let assistant = draft.as_ref().map(|(path, steps)| (path.as_path(), *steps));
+        let mut engine = match (adapter, assistant) {
+            (Some(edit), _) => {
+                MuseGlimmerEngine::load_with_adapter(dir, ctx, &guard, cap, assistant, &edit)?
             }
-            None => MuseGlimmerEngine::load(dir, ctx, &guard, cap)?,
+            (None, Some((path, steps))) => {
+                MuseGlimmerEngine::load_with_dflash2(dir, ctx, &guard, cap, path, steps)?
+            }
+            (None, None) => MuseGlimmerEngine::load(dir, ctx, &guard, cap)?,
         };
         engine.set_exec_mode(options.exec_mode)?;
         engine.set_nvfp4_kv(options.nvfp4_kv)?;
@@ -614,7 +654,7 @@ impl Backend {
             engine.configure_shortlist(&dir.join("tokenizer.json"), rows)?;
         }
         startup::step(Step::Cache);
-        let drafter = draft.as_ref().map(|(path, _)| path.as_path());
+        let drafter = assistant.map(|(path, _)| path);
         let identity =
             MuseCacheIdentity::from_engine(dir, &engine, options.exec_mode, options.nvfp4_kv, drafter)?;
         let slots = options.prefix_slots.unwrap_or(1);
@@ -637,7 +677,7 @@ impl Backend {
         self.engine.max_seq_len()
     }
     pub(super) fn execution_label(&self) -> String {
-        self.options.execution_label()
+        self.options.execution_label(self.engine.adapter_id())
     }
     pub(super) fn for_chat(
         dir: &Path,
@@ -939,7 +979,6 @@ pub(super) fn bench(
     opts: BenchOptions<'_>,
 ) -> Result<String, String> {
     let start = Instant::now();
-    let execution = options.execution_label();
     let label = draft.as_ref().map(|(_, steps)| {
         if *steps == 0 {
             "DFlash2 tree"
@@ -966,6 +1005,7 @@ pub(super) fn bench(
     // `bench_engine` is shared with Qwen3.5, so add the Muse-specific
     // execution provenance here instead of changing the shared reporter.
     let mode = backend.options.exec_mode;
+    let execution = backend.execution_label();
     let report = with_execution(report, &execution, mode);
     if let Some(path) = json_out {
         let text = std::fs::read_to_string(&path)

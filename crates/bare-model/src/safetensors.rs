@@ -357,6 +357,10 @@ impl SafetensorsArchive {
         self.mmap.len()
     }
 
+    pub(crate) fn payload_len(&self) -> usize {
+        self.mmap.len() - self.data_start
+    }
+
     pub fn raw_file_slice(&self) -> &[u8] {
         self.mmap.as_slice()
     }

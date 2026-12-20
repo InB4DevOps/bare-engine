@@ -25,6 +25,16 @@ use crate::prefix_cache::{PrefixLru, PrefixPick, PrefixStore};
 use crate::qwen4_cache::checkpoint_fingerprint;
 use crate::BareModelEngine;
 
+/// Keep the legacy checkpoint identity verbatim for unedited targets.
+pub(super) fn target_checkpoint(checkpoint: [u8; 16], adapter_id: Option<[u8; 32]>) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let Some(id) = adapter_id else {
+        return checkpoint;
+    };
+    let hash = Sha256::new().chain_update(checkpoint).chain_update(id);
+    hash.finalize()[..16].try_into().unwrap()
+}
+
 /// Geometry + checkpoint identity folded into every `.bssd` header.
 #[derive(Debug, Clone)]
 pub struct MuseCacheIdentity {
@@ -55,7 +65,7 @@ impl MuseCacheIdentity {
             None => None,
         };
         Ok(Self {
-            checkpoint: checkpoint_fingerprint(dir)?,
+            checkpoint: target_checkpoint(checkpoint_fingerprint(dir)?, engine.adapter_id()),
             max_seq_len: engine.max_seq_len(),
             local_capacity,
             exec_mode,

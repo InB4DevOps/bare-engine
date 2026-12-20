@@ -497,6 +497,128 @@ fn muse_glimmer_fused_norms_match_separate_launches_at_every_width() {
 }
 
 #[test]
+fn muse_adapter_residual_norm() {
+    const H: usize = 6656;
+    // Round finite test values to nearest BF16, ties to even.
+    fn bf(x: f32) -> f32 {
+        let bits = x.to_bits();
+        f32::from_bits((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000)
+    }
+    fn inv_rms(row: &[f32], eps: f32) -> f32 {
+        let sum: f64 = row.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        ((sum / H as f64) as f32 + eps).sqrt().recip()
+    }
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let m = MuseGlimmerKernels::load().unwrap();
+    // Cycle through -6..=6 exactly 512 times, shifting each thread's successive loads.
+    // The branch, residual and weights are exactly representable in BF16; v is not.
+    fn columns(f: impl Fn(usize) -> f32) -> Vec<f32> {
+        (0..H).map(|j| f((j + j / 832) % 13)).collect()
+    }
+    let v = columns(|j| (j as f32 - 6.) / (512. * 182_f32).sqrt());
+    let post = columns(|j| (j as f32 - 6.) / 16.);
+    let next = columns(|j| ((3 * j % 13) as f32 - 5.) / 8.);
+    let (p, w) = (buffer(&post), buffer(&next));
+    for rows in [1, 16, 33, 512] {
+        let mut branch = Vec::new();
+        let mut start = Vec::new();
+        for r in 0..rows {
+            branch.extend(columns(|j| (((5 * j + r) % 13) as f32 - 5.) / 4.));
+            start.extend(columns(|j| (((j + 3 * r) % 13) as f32 - 6.) / 16.));
+        }
+        // A zero-strength edit must preserve even the sign of a zero residual.
+        branch[1] = -0.;
+        start[1] = -0.;
+        let b = buffer(&branch);
+        let len = rows * H * 2;
+        let alloc = |size| DeviceBuffer::alloc(size).unwrap();
+        let norm = alloc(len);
+        let taps = alloc(5 * len);
+        let packed = [alloc(len), alloc(len)];
+        for strength in [0_f32, 0.375, 1.] {
+            // Deliberately only float-aligned, like the second unpadded pair.
+            let mut data = vec![0; 4];
+            data.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+            data.extend(strength.to_le_bytes());
+            let pair = upload(&data);
+            for centered in [0., 1.] {
+                let out = NormOut {
+                    w: w.as_device_ptr(),
+                    out: norm.as_device_ptr(),
+                    tap: taps.as_device_ptr() + (2 * H) as u64,
+                    packed: packed.each_ref().map(DeviceBuffer::as_device_ptr),
+                    global: [0.02, 0.005],
+                    centered,
+                };
+                let run = |first: usize, edit: bool| {
+                    let x = buffer(&start[first * H..]);
+                    let bp = b.as_device_ptr() + (first * H * 2) as u64;
+                    let (pp, xp) = (p.as_device_ptr(), x.as_device_ptr());
+                    let n = (rows - first) as u32;
+                    if edit {
+                        m.edited_residual_norm(&s, bp, pp, xp, out, n, pair.as_device_ptr() + 4)
+                            .unwrap();
+                    } else {
+                        m.residual_norm(&s, bp, pp, xp, out, n).unwrap();
+                    }
+                    s.synchronize().unwrap();
+                    let size = n as usize * H * 2;
+                    (bytes(&x, size), bytes(&norm, size))
+                };
+                let (residual, normalized) = run(0, true);
+                let tap = bytes(&taps, 5 * len);
+                for r in 0..rows {
+                    let offset = 2 * r * H;
+                    let residual_row = &residual[offset..][..2 * H];
+                    let tap_row = &tap[5 * offset + 2 * H..][..2 * H];
+                    assert_eq!(tap_row, residual_row);
+
+                    // Independent scalar reference: accumulate in f64, round only at
+                    // the original post-norm, residual add and next-norm boundaries.
+                    let a = &branch[r * H..][..H];
+                    let dot: f64 = a.iter().zip(&v).map(|(x, y)| f64::from(x * y)).sum();
+                    let scale = strength * dot as f32;
+                    let mut row: Vec<_> = a.iter().zip(&v).map(|(x, y)| x - y * scale).collect();
+                    let inv = inv_rms(&row, 1e-8);
+                    for j in 0..H {
+                        row[j] = bf(start[r * H + j] + bf(row[j] * inv * (1. + post[j])));
+                    }
+                    let inv = inv_rms(&row, 1e-5);
+                    for j in 0..H {
+                        let at = offset + 2 * j;
+                        let read = |data: &[u8]| f32::from_le_bytes([0, 0, data[at], data[at + 1]]);
+                        let expected = bf(row[j] * inv * (next[j] + centered));
+                        assert_eq!(read(&residual), row[j], "row={r} j={j} s={strength}");
+                        assert_eq!(read(&normalized), expected, "row={r} j={j} s={strength}");
+                    }
+                }
+                if rows <= 16 {
+                    let want = alloc(len);
+                    for (dst, global) in packed.iter().zip(out.global) {
+                        let dst_ptr = want.as_device_ptr();
+                        m.pack_int(&s, out.out, dst_ptr, H as u32, rows as u32, global)
+                            .unwrap();
+                        s.synchronize().unwrap();
+                        assert_eq!(bytes(dst, len * 5 / 8), bytes(&want, len * 5 / 8));
+                    }
+                }
+                if rows > 1 {
+                    let (x, y) = run(rows - 1, true);
+                    assert_eq!(x, residual[len - 2 * H..]);
+                    assert_eq!(y, normalized[len - 2 * H..]);
+                }
+                if strength == 0. {
+                    let (x, y) = run(0, false);
+                    assert_eq!(&residual[2..4], &x[2..4]);
+                    assert_eq!((residual, normalized), (x, y));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn muse_glimmer_step_attention_matches_causal_tiles_and_sequential_branches() {
     const CAP: usize = 512 + 47;
     let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();

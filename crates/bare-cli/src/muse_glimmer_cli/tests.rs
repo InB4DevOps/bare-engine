@@ -1,6 +1,116 @@
 //! Tests of the Muse Glimmer routes. The ignored ones run the real 30B checkpoint.
 use super::*;
 
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(prefix: &str) -> Self {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        for i in 0..1024 {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}-{i}", std::process::id()));
+            match builder.create(&path) {
+                Ok(()) => return Self(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create {}: {e}", path.display()),
+            }
+        }
+        panic!("no free test directory for {prefix}")
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn muse_adapter_flags() {
+    use crate::{chat_cli, is_local_engine_flag, run_bench, run_inference, run_inspect, run_serve};
+
+    assert!(is_local_engine_flag("--adapter"));
+    let mut engine = crate::EngineOptions::default();
+    let args = ["--adapter".into(), "my edit.safetensors".into()];
+    let mut i = 0;
+    assert!(engine.parse_flag(&args, &mut i).unwrap());
+    assert_eq!(i, 1);
+    assert_eq!(
+        engine.muse.adapter.as_deref(),
+        Some(Path::new("my edit.safetensors"))
+    );
+    assert!(chat_cli::run(&args).unwrap_err().contains("standalone"));
+    assert!(run_bench(&args).unwrap_err().contains("Live-server"));
+
+    let fixture = TestDir::new("muse-flags");
+    let dir = &fixture.0;
+    let config = dir.join("config.json");
+    let model = dir.to_str().unwrap();
+    let missing = dir.join("missing.safetensors");
+    let edit = missing.to_str().unwrap();
+    let routes = [
+        run_inspect,
+        run_inference,
+        run_bench,
+        chat_cli::run,
+        run_serve,
+    ];
+    for route in routes {
+        let error = |args: &[&str]| {
+            route(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap_err()
+        };
+        for invalid in [
+            &["--adapter"][..],
+            &["--adapter", ""],
+            &["--adapter", "--mode", "fast"],
+            &["--adapter", "-h"],
+            &["--adapter", edit, "--adapter", edit],
+        ] {
+            assert!(error(invalid).contains("--adapter"));
+        }
+        std::fs::write(&config, r#"{"model_type":"qwen3_5"}"#).unwrap();
+        let err = error(&[model, "--adapter", edit]);
+        assert!(
+            err.contains("--adapter") && err.contains("Muse Glimmer"),
+            "{err}"
+        );
+        std::fs::write(&config, r#"{"model_type":"muse_glimmer"}"#).unwrap();
+        for lora in [
+            &["--lora", "unused"][..],
+            &["--default-lora", "unused"],
+            &["--lora-scale", "1.5"],
+            &["--lora-merge"],
+        ] {
+            let err = error(&[&[model, "--adapter", edit][..], lora].concat());
+            assert_eq!(err, format!("Muse Glimmer does not support {}", lora[0]));
+        }
+        let err = error(&["--adapter", edit, model]);
+        assert!(err.contains(edit), "{err}");
+    }
+}
+
+#[test]
+fn muse_adapter_execution() {
+    let options = MuseOptions {
+        adapter: Some("private/edit.safetensors".into()),
+        ..Default::default()
+    };
+    let mut id = [0; 32];
+    id[..6].copy_from_slice(&[0xd7, 0xda, 0x0a, 0xb5, 0xa3, 0xbc]);
+    let label = options.execution_label(Some(id));
+    assert!(label.contains("adapter=d7da0ab5a3bc"));
+    assert!(!label.contains("safetensors"));
+    assert_eq!(
+        options.execution_label(None),
+        "mode=exact; dense=nvfp4; reordered-ops=none"
+    );
+    let report = with_execution("BARE_BENCH_JSON {}\n".into(), &label, ExecMode::Exact);
+    let value: Value =
+        serde_json::from_str(report.strip_prefix("BARE_BENCH_JSON ").unwrap()).unwrap();
+    assert_eq!(value["execution"]["label"], label);
+}
+
 #[test]
 #[ignore = "requires MUSE_GLIMMER_DIR tokenizer"]
 fn muse_glimmer_default_chat_request() {
@@ -59,7 +169,7 @@ fn muse_glimmer_prefill_chunk_env_is_clamped() {
         exec_mode: ExecMode::Fast,
         ..Default::default()
     };
-    assert_eq!(fast.execution_label(), "mode=fast; dense=nvfp4; reordered-ops=muse_w4a16_mma,muse_nvfp4_mlp_mma,muse_flash_prefill");
+    assert_eq!(fast.execution_label(None), "mode=fast; dense=nvfp4; reordered-ops=muse_w4a16_mma,muse_nvfp4_mlp_mma,muse_flash_prefill");
 }
 
 #[test]
@@ -135,6 +245,56 @@ fn muse_glimmer_serving_reports_drafts_per_request() {
 #[test]
 #[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
 fn muse_glimmer_cancel_prefill() {
+    cancel_prefill(None);
+}
+
+#[test]
+#[ignore = "requires GB10, MUSE_GLIMMER_DIR, MUSE_GLIMMER_ASSISTANT and MUSE_GLIMMER_ADAPTER"]
+fn muse_adapter_resume() {
+    let adapter = PathBuf::from(std::env::var_os("MUSE_GLIMMER_ADAPTER").unwrap());
+    cancel_prefill(Some(adapter.clone()));
+
+    let ssd = TestDir::new("muse-adapter");
+    let options = |adapter| MuseOptions {
+        ssd_cache: Some(SsdCacheConfig::new(&ssd.0, 1 << 30)),
+        ..resume_options(adapter)
+    };
+    let mut p = GenerateParams {
+        prompt_ids: Some((0..257).map(|i| 43 + 131 * i).collect()),
+        max_tokens: 8,
+        ..Default::default()
+    };
+    let mut backend = load(true, options(Some(adapter.clone())));
+    assert!(backend.execution_label().contains("adapter=d7da0ab5a3bc"));
+    let first = turn(&mut backend, &p);
+    assert!(backend.after_turn());
+    drop(backend);
+    let prompt = p.prompt_ids.as_mut().unwrap();
+    prompt.extend(first.ids);
+    prompt.push(42);
+    let base = turn(&mut load(true, options(None)), &p);
+    assert!(!base.stats.ssd_restored);
+    assert_eq!(base.stats.cached_tokens, 0);
+    let cold = turn(&mut load(false, resume_options(Some(adapter.clone()))), &p);
+    let restored = turn(&mut load(true, options(Some(adapter))), &p);
+    assert!(restored.stats.ssd_restored);
+    assert!(restored.stats.cached_tokens >= 257);
+    assert_eq!(restored.ids, cold.ids);
+}
+
+fn resume_options(adapter: Option<PathBuf>) -> MuseOptions {
+    MuseOptions {
+        adapter,
+        prefill_chunk: DEFAULT_PREFILL_CHUNK,
+        mem_cfg: MemoryGuardConfig {
+            max_mem_bytes: Some(64 * GIB),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn cancel_prefill(adapter: Option<PathBuf>) {
     use bare_cuda::ffi::{CUresult, CUstream, CUDA_SUCCESS};
     unsafe extern "C" {
         fn cuStreamQuery(stream: CUstream) -> CUresult;
@@ -153,7 +313,7 @@ fn muse_glimmer_cancel_prefill() {
         let sampling = super::super::sampling_params(&p);
         // Bypass the backend chunk loop for the target-only reference.
         let reference = bare_model::generate_stream(
-            &mut load(false, MuseOptions::default()).engine,
+            &mut load(false, resume_options(adapter.clone())).engine,
             &prompt,
             p.max_tokens,
             &sampling,
@@ -161,13 +321,7 @@ fn muse_glimmer_cancel_prefill() {
         )
         .unwrap();
         for draft in [false, true] {
-            let mut backend = load(
-                draft,
-                MuseOptions {
-                    prefill_chunk: chunk,
-                    ..Default::default()
-                },
-            );
+            let mut backend = load(draft, resume_options(adapter.clone()));
             let stream = backend.engine.stream().raw();
             let mut progress = 0;
             let cancelled = std::cell::Cell::new(false);
@@ -348,11 +502,10 @@ fn muse_glimmer_e2e_images_with_dflash2() {
 #[test]
 #[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
 fn muse_glimmer_e2e_tools_json_and_ssd_restore() {
-    let ssd = std::env::temp_dir().join(format!("muse-e2e-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&ssd);
+    let ssd = TestDir::new("muse-e2e");
     for nvfp4_kv in [false, true] {
         let options = || MuseOptions {
-            ssd_cache: Some(SsdCacheConfig::new(&ssd, 4 << 30)),
+            ssd_cache: Some(SsdCacheConfig::new(&ssd.0, 4 << 30)),
             nvfp4_kv,
             ..Default::default()
         };
@@ -408,7 +561,12 @@ fn muse_glimmer_e2e_tools_json_and_ssd_restore() {
             "name":"wave","description":"Wave at the user","parameters":{"type":"object","properties":{}}}})]);
         p.tool_choice = Some(json!("required"));
         let forced = turn(&mut backend, &p);
-        assert_eq!((forced.calls[0].1.as_str(), forced.stats.finish_reason.as_str()), ("wave", "tool_calls"));
+        assert_eq!(
+            (
+                forced.calls[0].1.as_str(),
+                forced.stats.finish_reason.as_str()
+            ),
+            ("wave", "tool_calls")
+        );
     }
-    let _ = std::fs::remove_dir_all(&ssd);
 }

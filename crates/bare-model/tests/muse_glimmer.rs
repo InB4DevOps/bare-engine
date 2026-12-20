@@ -189,6 +189,116 @@ fn muse_glimmer_invalid_prompt_preserves_position() {
 }
 
 #[test]
+#[ignore = "requires GB10, MUSE_GLIMMER_DIR, MUSE_GLIMMER_ASSISTANT and MUSE_GLIMMER_ADAPTER"]
+fn muse_adapter_target_parity() {
+    use bare_model::muse_glimmer::{cache::MuseCacheIdentity, MuseAdapter};
+    use bare_model::ExecMode;
+    use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB};
+    use std::path::PathBuf;
+
+    let dir = PathBuf::from(std::env::var_os("MUSE_GLIMMER_DIR").unwrap());
+    let assistant = PathBuf::from(std::env::var_os("MUSE_GLIMMER_ASSISTANT").unwrap());
+    let path = PathBuf::from(std::env::var_os("MUSE_GLIMMER_ADAPTER").unwrap());
+    let adapter = MuseAdapter::open(&path).unwrap();
+    let context =
+        || bare_cuda::CudaContext::primary(&bare_cuda::CudaDevice::get(0).unwrap()).unwrap();
+    let guard = |limit| {
+        MemoryGuard::new(MemoryGuardConfig {
+            max_mem_bytes: Some(limit),
+            ..Default::default()
+        })
+    };
+    const CAP: usize = 544;
+    const LENGTHS: [usize; 5] = [16, 32, 33, 128, 513];
+    let prompt: Vec<u32> = (0..513).map(|i| (i * 131 + 43) % 190111).collect();
+    // One byte short after alignment and the 8 GiB OS reserve.
+    let cfg = MuseGlimmerConfig::from_dir(&dir).unwrap();
+    let bytes = cfg.arena_bytes(CAP).unwrap() + adapter.arena_bytes();
+    let tight = guard(bytes as u64 + 8 * GIB - 1);
+    let denied = MuseGlimmerEngine::load_with_adapter(&dir, context(), &tight, CAP, None, &adapter);
+    assert!(matches!(denied, Err(e) if e.contains("hard ceiling")));
+
+    let guard = guard(64 * GIB);
+    let identity = |engine: &MuseGlimmerEngine| {
+        MuseCacheIdentity::from_engine(&dir, engine, ExecMode::Exact, false, None).unwrap()
+    };
+    let mut base = MuseGlimmerEngine::load(&dir, context(), &guard, CAP).unwrap();
+    assert_eq!(base.adapter_id(), None);
+    let base_identity = identity(&base);
+    assert_eq!(
+        base_identity.checkpoint,
+        bare_model::checkpoint_fingerprint(&dir).unwrap()
+    );
+    base.prefill(&prompt).unwrap();
+    let base_logits = base.logits().to_vec();
+    drop(base);
+
+    let mut target =
+        MuseGlimmerEngine::load_with_adapter(&dir, context(), &guard, CAP, None, &adapter).unwrap();
+    assert_eq!(target.adapter_id(), Some(adapter.id()));
+    assert_ne!(base_identity.fingerprint(), identity(&target).fingerprint());
+    target.prefill(&prompt).unwrap();
+    let edited_logits = target.logits().to_vec();
+    assert_ne!(base_logits, edited_logits);
+    let expected = [false, true].map(|nvfp4| {
+        target.reset_caches().unwrap();
+        target.set_nvfp4_kv(nvfp4).unwrap();
+        let mut next = 0;
+        let logits = LENGTHS.map(|stop| {
+            for &id in &prompt[target.pos()..stop] {
+                next = target.decode_step(id).unwrap();
+            }
+            target.logits().to_vec()
+        });
+        if !nvfp4 {
+            assert_eq!(edited_logits, target.logits());
+        }
+        let mut ids = vec![next];
+        for i in 0..31 {
+            ids.push(target.decode_step(ids[i]).unwrap());
+        }
+        (nvfp4, logits, ids)
+    });
+    drop(target);
+
+    let mut drafted = MuseGlimmerEngine::load_with_adapter(
+        &dir,
+        context(),
+        &guard,
+        CAP,
+        Some((&assistant, 0)),
+        &adapter,
+    )
+    .unwrap();
+    assert_eq!(drafted.adapter_id(), Some(adapter.id()));
+    drop(adapter);
+    for (nvfp4, logits, edited_target_ids) in expected {
+        drafted.set_exec_mode(ExecMode::Exact).unwrap();
+        drafted.set_nvfp4_kv(nvfp4).unwrap();
+        for (stop, sequential_logits) in LENGTHS.into_iter().zip(logits) {
+            drafted.reset_caches().unwrap();
+            drafted.prefill(&prompt[..stop]).unwrap();
+            let wide_logits = drafted.logits();
+            assert_eq!(wide_logits, sequential_logits);
+        }
+        for _ in 0..2 {
+            drafted.reset_caches().unwrap();
+            assert_eq!(drafted.prefix_reuse_len(&prompt), 0);
+            let mut drafted_ids = vec![drafted.prefill(&prompt).unwrap()];
+            for i in 0..31 {
+                drafted_ids.push(drafted.greedy_step(drafted_ids[i], 31 - i).unwrap());
+            }
+            assert_eq!(drafted_ids, edited_target_ids);
+            assert!(drafted.dflash2_rounds() > 0);
+        }
+        drafted.set_exec_mode(ExecMode::Fast).unwrap();
+        let next = drafted.prefill(&prompt).unwrap();
+        drafted.decode_step(next).unwrap();
+        assert!(drafted.logits().iter().all(|l| l.abs() <= 20.));
+    }
+}
+
+#[test]
 #[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
 fn muse_glimmer_wide_prefill_matches_short_tiles_across_window_and_reset() {
     let dir = std::path::PathBuf::from(std::env::var_os("MUSE_GLIMMER_DIR").unwrap());
