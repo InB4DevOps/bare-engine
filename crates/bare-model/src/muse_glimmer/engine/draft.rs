@@ -113,8 +113,8 @@ impl Draft {
                 .map(|&(p, n, k)| bind_nvfp4(&st, &format!("layers.{i}.{}", PROJS[p]), n, k))
                 .collect::<Result<Vec<_>, _>>()?;
             let mut proj = u.siblings(&names[..3], 1.)?;
-            for names in &names[3..] {
-                proj.push(u.matrix(names, 1.)?);
+            for group in [&names[3..4], &names[4..6], &names[6..]] {
+                proj.extend(u.siblings(group, 1.)?);
             }
             let mut t =
                 |suffix: &str, shape: &[usize]| u.bf16(&format!("layers.{i}.{suffix}"), shape);
@@ -246,8 +246,7 @@ impl Draft {
                 } else {
                     let (gate, up) = (&l.proj[4], &l.proj[5]);
                     if e.prefill.mode == ExecMode::Fast {
-                        e.linear(gate, conv, ff, n)?;
-                        e.linear(up, conv, up_out, n)?;
+                        e.fuse(segments(&l.proj[4..6], &[ff, up_out]), h, conv, n)?;
                         e.mg.swiglu(s, ff, up_out, n)?;
                     } else {
                         let w = [gate.w, up.w];

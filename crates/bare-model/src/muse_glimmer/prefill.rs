@@ -4,7 +4,7 @@ use bare_cuda::muse_glimmer_kernels::{Attention, FastProjection};
 
 /// Rows per prefill tile. Every tile reads all packed weights from DRAM once
 /// (14 GB), so this bounds the bandwidth cost per token.
-pub(super) const TILE_ROWS: usize = 512;
+pub(super) const TILE_ROWS: usize = 1024;
 /// Rows written to the KV rings at once. Wide tiles attend in these steps, so
 /// the local rings hold only `WINDOW + RING_ROWS - 1` tokens.
 pub(super) const RING_ROWS: usize = 128;
@@ -17,7 +17,8 @@ pub(super) fn is_wide(rows: u32) -> bool {
 /// Rows of the next tile. Never pads: that would commit extra KV rows.
 pub(super) fn tile_rows(mode: ExecMode, left: usize) -> usize {
     match (mode, left) {
-        (_, TILE_ROWS..) => TILE_ROWS,
+        (ExecMode::Exact, 512..) => 512,
+        (ExecMode::Fast, TILE_ROWS..) => TILE_ROWS,
         // Tensor Core tiles mask their unused rows.
         (ExecMode::Fast, 17..) => left,
         // Exact kernels run whole 32-row blocks, then short tails.

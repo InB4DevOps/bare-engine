@@ -225,7 +225,7 @@ impl super::MuseGlimmerKernels {
             s,
             n / 256,
             1,
-            256,
+            64,
             x,
             out,
             n,
