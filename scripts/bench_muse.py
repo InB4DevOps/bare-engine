@@ -78,6 +78,9 @@ SEED_PARAGRAPH = (
     "The quick brown fox jumps over the lazy dog while the measured signal "
     "moves through a narrow channel. "
 )
+# 32K tokens of SEED_PARAGRAPH decode to ~176 KB, above Linux's 128 KiB
+# MAX_ARG_STRLEN cap for `bare bench --prompt`; this denser text stays under it.
+COMPACT_SEED_PARAGRAPH = "a cat sat on a mat. "
 
 
 def log(msg: str) -> None:
@@ -160,18 +163,47 @@ def parse_bench(output: str) -> dict:
     return {}
 
 
+TOKENIZE_FILE_HELPER = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import muse_oracle as oracle
+tokens = int(sys.argv[4])
+tokenizer = oracle.load_tokenizer(sys.argv[2])
+ids = tokenizer(open(sys.argv[3]).read(), add_special_tokens=False)["input_ids"][:tokens]
+text = tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+with open(sys.argv[5], "w") as out:
+    json.dump({"token_ids": ids, "token_count": len(ids), "text": text,
+               "fnv1a": oracle.fnv1a_tokens(ids)}, out, ensure_ascii=False)
+    out.write("\n")
+"""
+
+
 def exact_prompt(tokens: int, args: argparse.Namespace, out_dir: Path) -> str:
     """Deterministic prompt tokenised to exactly `tokens` IDs by the oracle."""
     dst = out_dir / f"prompt-{tokens}.json"
+    seed = COMPACT_SEED_PARAGRAPH if tokens >= 32768 else SEED_PARAGRAPH
     reps = tokens // 12 + 32
     for _ in range(6):
-        long_text = SEED_PARAGRAPH * reps
-        cmd = [
-            args.oracle_python, args.oracle, "tokenize",
-            "--model-dir", args.model, "--text", long_text,
-            "--tokens", str(tokens), "--out", str(dst),
-        ]
+        long_text = seed * reps
+        if len(long_text) > 100_000:
+            # Linux caps a single argv string near 128 KiB; 32K-token prompts
+            # exceed it, so hand the long text to the oracle helper via a file.
+            text_file = out_dir / f"oracle-text-{tokens}.txt"
+            text_file.write_text(long_text)
+            cmd = [
+                args.oracle_python, "-c", TOKENIZE_FILE_HELPER,
+                str(Path(args.oracle).resolve().parent), args.model,
+                str(text_file), str(tokens), str(dst),
+            ]
+        else:
+            cmd = [
+                args.oracle_python, args.oracle, "tokenize",
+                "--model-dir", args.model, "--text", long_text,
+                "--tokens", str(tokens), "--out", str(dst),
+            ]
         proc = subprocess.run(cmd, text=True, capture_output=True)
+        if len(long_text) > 100_000:
+            (out_dir / f"oracle-text-{tokens}.txt").unlink(missing_ok=True)
         if proc.returncode != 0:
             raise SystemExit(f"oracle tokenize failed: {proc.stderr[-1000:]}")
         data = json.loads(dst.read_text())

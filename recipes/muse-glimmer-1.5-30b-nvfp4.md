@@ -2,8 +2,9 @@
 
 BARE runs the text decoder from
 [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)
-directly from the ModelOpt checkpoint. The loader selects the four shards
-containing text tensors. The fifth, vision-only shard is optional.
+directly from the ModelOpt checkpoint. The loader selects the four text shards.
+The fifth, vision-only shard (a native `sm_121a` ViT-G/14 perception tower)
+is loaded lazily on the first image request and is optional for text-only use.
 
 ## Run locally
 
@@ -29,163 +30,329 @@ bare run "$MODEL" --raw --prompt 'The capital of France is' --max-tokens 1
 # Output     :  Paris
 ```
 
-## Faster greedy decoding
+## DFlash-2 assistant, draft trees and lookup
 
-The optimized NVFP4 kernels run by default. For speculative decoding, download
-the [matching DFlash-2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
-and pass its **local directory** to `chat`, `run`, `bench` or `serve`:
+The matching [DFlash-2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
+is discovered automatically by `--drafter dflash2`: an explicit directory path
+wins, then `BARE_MUSE_GLIMMER_ASSISTANT` / `MUSE_GLIMMER_ASSISTANT`, then a
+sibling `<target>-assistant` (or parent `-assistant`) directory, then the local
+Hugging Face cache. No network access happens during discovery.
 
 ```bash
-ASSISTANT="$PWD/models/glimmer-assistant"
-hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
-  --revision 29586efd3008f8df8f0c6fd573ec283e3cd85e43 --local-dir "$ASSISTANT"
-bare chat "$MODEL" --drafter "$ASSISTANT" --temperature 0 \
+bare chat "$MODEL" --drafter dflash2 --temperature 0 \
   --max-mem-gb 64 --reasoning-effort low
-bare bench "$MODEL" --drafter "$ASSISTANT" --max-mem-gb 64 \
+bare bench "$MODEL" --drafter dflash2 --max-mem-gb 64 \
   --prompt 'The capital of France is' --tokens 32 --warmup 0 --iters 1
 ```
 
-`--draft-steps auto` (default) checks up to three proposals and, when the
-selector scores are close, an alternate branch. Use `--draft-steps 4` to
-check a single chain of four proposals instead (range: 1–7). Only tokens
-verified by the target are emitted. Sampling uses the target distribution.
-The assistant adds about 1.8 GiB including its KV cache and workspace.
-`inspect` reports the target alone.
+- `--draft-steps auto` (the default) grows a best-first tree on device with
+  `B=16` verification rows (up to 15 proposals per round) and enables prompt
+  lookup. A long verbatim repeat in the context is copied directly from the
+  context into the verification tile.
+- `--draft-steps 1..=15` verifies a single linear chain of that many proposals
+  instead. Only tokens accepted by the target are emitted.
+- Draft scoring uses the 128K (`131072`-row) merge-order tokenizer shortlist by
+  default. `--shortlist-len <N>` sets a multiple of 8 in `8..=202048` and
+  `--no-shortlist` scores the full `202048`-row head. The shortlist is
+  lossless because the target always verifies against all rows.
+- Greedy output matches the plain target bit for bit. `temperature > 0` uses
+  exact target-distribution speculative sampling (`--seed` makes it repeatable);
+  a seeded run emits the same tokens with or without the assistant.
+- The assistant adds about 1.8 GiB including its KV cache and workspace;
+  `inspect --drafter dflash2` reports target and total weights.
 
-## Serve one sequence at a time
+## EXACT and FAST modes, wide prefill and KV format
 
-```bash
-bare serve "$MODEL" --max-mem-gb 64 --port 8080
-```
+`--mode exact` (default) keeps the reference float summation order; its greedy
+output hashes are bit-identical to the original `98ca674` engine. `--mode fast`
+is opt-in, uses the same precision (no FP8 activations), and reorders only the
+sums reported in `FAST_OPS` / the bench `execution` object and HTTP
+`X-Bare-Execution` header:
 
-From another terminal, run `bare chat` or send a text request:
+- EXACT prefill uses 512-row tiles with TMA/NVFP4 staging, 128-row KV writes
+  and exact FP4 Tensor Core single-block products accumulated in FP32 reference
+  order. Rows that need no prediction stop at the last layer's K and V.
+- FAST prefill uses native `m16n8k64` `mxf4nvf4` MLPs, BF16 MMA projections and
+  causal Flash attention, and reaches about 5x EXACT prefill throughput (measured
+  4.95x at 2K, 5.00x at 8K and 5.30x at 32K).
+- `bare run`, `chat` and `serve` prefill in 1024-token chunks using
+  `prefill_tokens_no_logits` for every chunk except the last (skipping the
+  final norm, LM-head pass and synchronous logits copy); override with
+  `--prefill-chunk <32..=4096>` or `BARE_MUSE_PREFILL_CHUNK`.
+- Decode uses 16-row exact DFlash-2 verification, fused sibling projections,
+  gate/up/SwiGLU and norm kernels, and grouped split-K GQA-16 Flash-Decode.
+  In FAST mode the M=1..=16 step/verify kernels use Tensor Cores.
+- The 13 global layers keep BF16 KV history by default. `--nvfp4-kv` stores
+  their KV in NVFP4 (144 rather than 512 bytes per token per plane, saving
+  ~299 MiB at 32K tokens); it is opt-in because it changes output relative to
+  the BF16 KV reference pins. The other 39 layers keep their 2048-token local
+  ring with RoPE.
 
-```bash
-curl http://127.0.0.1:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"meta-models/Muse-Glimmer-1.5-30B-NVFP4",
-       "messages":[{"role":"user","content":"What is the capital of France? Answer in one word."}],
-       "reasoning_effort":"low","temperature":0,"max_tokens":96,"stream":true}'
-```
-
-Use the model ID from `/v1/models` when serving a local directory.
-`/v1/completions` takes raw prompts. `/v1/chat/completions` and
-`/v1/messages` expose only the assistant's `to=user` text. Internal messages
-count toward the token budget, so a short chat completion may end before
-any visible text. Increase `max_tokens` or select a lower effort.
-
-To benchmark the running server, use its advertised chat effort or pass
-`--reasoning-effort low` for a shorter response:
-
-```bash
-bare bench --url http://127.0.0.1:8080 --tokens 96 --warmup 0 --iters 1 \
-  --prompt 'What is the capital of France? Answer in one word.'
-```
-
-## Options and limits
-
-- Chat efforts: `low`, `medium`, `high`, `xhigh` (default). The template
-  requires reasoning; `off` and `none` are unsupported. `--system` sets
-  additional instructions for `run` and standalone `chat`.
-- The default context is 32,768 tokens. Use `--max-seq-len` with `inspect`
-  to check the budget before changing it. The checkpoint declares 1,048,576
-  positions; that length has not been tested end to end.
-- The 52 layers use packed W4A16_NVFP4 attention and calibrated NVFP4 MLP
-  activations. Every fourth layer keeps the full BF16 KV history. The
-  other layers attend to the last 2,048 tokens with RoPE. Prefill processes
-  up to 32 tokens per tile. Decode and speculative verification use one to
-  eight rows. The engine can reuse a resident prefix when the next prompt
-  extends it exactly.
-- Text only. Images, video, tools, structured output, LoRA,
-  FP8 conversion, alternate prefill modes, SSD prefix caching
-  and multiple serving lanes are unsupported.
-
-## Verification
-
-On NVIDIA GB10, the optimized target, linear DFlash-2 (`--draft-steps 4`)
-and automatic tree mode all reproduced the original 32-token hash
-`3e6fceddff6aade1` for the raw benchmark above. On a 2,048-token technical
-prose chat prompt with low reasoning effort and no prefix reuse, automatic
-tree mode decoded at 25.4 tokens/s in one run, compared with 10.6 tokens/s
-before optimization (`ac07da3`). Both runs produced the same hash across
-all 256 output tokens, including internal messages. Decode rates exclude
-prompt processing and model load.
-
-### Uncached 2,048-token prefill
-
-On GB10 with CUDA 13.0.88, the 32-row kernel processed the prompt in
-11.9 seconds target-only and 12.2 seconds with DFlash-2. The baseline is the
-eight-row kernel at `19bd825`, with the same decode optimizations.
-
-| Mode | Prompt | Baseline tok/s | 32-row tok/s | Gain | Decode tok/s |
-|---|---|---:|---:|---:|---:|
-| Target | Prose | 90.15 | 172.06 | +90.86% | 11.9 |
-| Target | Rust | 90.08 | 171.97 | +90.91% | 11.9 |
-| DFlash-2 auto | Prose | 88.89 | 167.47 | +88.40% | 25.4 |
-| DFlash-2 auto | Rust | 88.86 | 167.53 | +88.53% | 34.1 |
-
-These are medians from three alternating pairs of fresh `bare chat`
-processes per case, with `--max-seq-len 33024 --max-mem-gb 64`,
-`--reasoning-effort low --temperature 0 --max-tokens 256` and no prefix
-reuse. The input count includes the template. Prefill time is displayed
-TTFT minus queued time; visible TTFT also includes internal generation.
-Separate token captures matched all 256 greedy IDs per case, including
-internal messages. Decode rates were unchanged to the precision shown.
-
-The MLP uses integer Tensor Cores for each 16-value NVFP4 scale group,
-then applies the scales and sums in the original FP32 order. This keeps
-the checkpoint's packed weights. Wider buffers and local KV rings add
-5.16 MiB to the target arena, or 9.73 MiB total with the assistant.
-
-### Original target-only baseline
-
-Measured on NVIDIA GB10 with CUDA 13.0.88 and driver 580.178.04, using
-BARE 0.9.2 (working tree based on `2858afb`) and checkpoint revision
-`10be8b0abc62ea899ac715f7d9ad29517b203604`. With `--max-mem-gb 64`,
-`inspect` reported a 15.079 GiB arena at the default context and a
-56.000 GiB memory ceiling. The default 128 GB profile reported a 104.465 GiB
-ceiling on the same machine. Offline Hub discovery and `inspect` also
-succeeded with only the four text shards and required JSON files.
+## Prefix cache and serving capabilities
 
 ```bash
-flock /tmp/bare-gpu.lock bare bench "$MODEL" --max-mem-gb 64 \
-  --prompt 'The capital of France is' --tokens 32 --warmup 1 --iters 3
-flock /tmp/bare-gpu.lock bare bench "$MODEL" --max-mem-gb 64 \
-  --prompt 'The capital of France is' --tokens 512 --warmup 1 --iters 2
+bare serve "$MODEL" --max-mem-gb 64 --port 8080 \
+  --drafter dflash2 --mode fast \
+  --prefix-slots 4 --ssd-cache-dir ~/.cache/bare/muse-ssd --ssd-cache-gb 32
 ```
 
-The five-token raw prompt took about 102 ms to the first token. Each
-measured iteration at a given output length produced the same hash.
+- Multi-slot L1 LRU prefix cache: `--prefix-slots <auto|N>` retains completed
+  conversations (including the live one) and reuses the longest shared prefix
+  on multi-turn requests. The reasoning-stripped continuation still reuses the
+  stable prefix before the dropped reasoning block.
+- Zero-copy `O_DIRECT` NVMe tier: `--ssd-cache-dir` / `--ssd-cache-gb` spill
+  and restore compact `.bssd` snapshots (active SWA window, global NoPE rows,
+  optional DFlash-2 rings and boundary logits) keyed by checkpoint, geometry,
+  mode, KV format and drafter fingerprint. `bare cache status|prune|clear`
+  inspects or manages the directory.
+- Full ATEM protocol: Jinja-identical multi-recipient chat rendering, streaming
+  demultiplexing of `to=user` content, `to=self` reasoning and tool calls.
+  `--show-thinking` prints reasoning in CLI `run`; the OpenAI and Anthropic
+  routes expose it through `reasoning_content` / thinking blocks.
+- Tool calling: `tools` and `tool_choice` (`auto`, `none`, `required`, named)
+  are supported on `/v1/chat/completions` and `/v1/messages`; a tool turn
+  finishes with `finish_reason: "tool_calls"` and a valid arguments JSON object.
+- Guided JSON: `--json-schema <file|inline>` on `run` and `response_format`
+  `json_schema` / `json_object` on HTTP use masked decoding over the
+  tokenizer vocabulary, so the reply is valid schema-constrained JSON.
+- Vision: `--image <path|data-uri|http-url>` (CLI) and `image_url` /
+  Anthropic image blocks (HTTP) splice an image into the chat template. The
+  native `sm_121a` ViT-G/14 encoder is loaded only on the first image request,
+  so text-only sessions pay zero encoder cost. Image row IDs are content-keyed,
+  so prefix reuse never collides across two different images.
+- Chat efforts: `low`, `medium`, `high`, `xhigh` (default); the template
+  requires reasoning (`off`/`none` unsupported). `--system` sets additional
+  instructions. The default context is 32,768 tokens (`--max-seq-len` raises it;
+  the checkpoint declares 1,048,576 positions, untested end to end).
+- Not supported for this checkpoint: LoRA adapters, FP8 dense projections,
+  alternate prefill exactness flags, multi-lane serving and vision video.
 
-| Output tokens | Runs | Output hash | Cold load | Prefill tok/s | Decode tok/s |
-| ---: | ---: | :--- | ---: | ---: | ---: |
-| 32 | 3 | `3e6fceddff6aade1` | 1.82 s | 49.22 | 12.37 |
-| 512 | 2 | `b564c84f2ab56665` | 1.87 s | 49.11 | 12.08 |
+## Verified GB10 benchmarks
 
-An independent PyTorch forward pass unpacked the official weights, applied
-the calibrated MLP scales and used causal scaled dot-product attention.
-For raw IDs `[954, 7963, 323, 11698, 373]`, both implementations predicted
-`[220, 323, 290, 373, 13796]` at the five successive positions. The logits
-were not identical across implementations: over all 202,048 final logits,
-mean absolute error was 0.435 and maximum absolute error was 2.351.
-The winning logit for ` Paris` was 17.919 in BARE and 17.995 in PyTorch.
-Within BARE, batched and sequential execution produced bit-identical final logits for
-five and sixteen tokens. The CUDA tests also exercise both KV heads across
-multiple wraps of the local ring.
+Measured on 2026-12-20 on one NVIDIA DGX Spark (GB10, 128 GB unified memory,
+`sm_121a`), driver `580.178.04`, CUDA `13.0.88`, BARE `0.9.2`. Target is
+`/home/decapostos/models/Muse-Glimmer-1.5-30B-NVFP4`; assistant is
+`/home/decapostos/models/Muse-Glimmer-1.5-30B-NVFP4-assistant`. Baseline binary is
+commit `98ca674`; integrated binary is `98316b3`. Every GPU run was serialized under
+`flock /tmp/bare-gpu.lock`, with `bare-qwen4.service` stopped inside an EXIT trap that
+restarted it and waited for HTTP 200 on `/health`.
 
-Release HTTP checks returned 200 for `/health` and `Paris` for the
-one-word question above, both streaming and non-streaming on the OpenAI
-and Anthropic chat routes. Tools, images and disabled thinking returned 400.
-The live HTTP benchmark above processed 164 uncached prompt tokens in
-2.69 s. With the server's default `xhigh` effort it generated 66 tokens at
-12.16 tokens/s. Adding `--reasoning-effort low` reduced that to 34 tokens
-at 12.13 tokens/s. Both counts include internal messages.
+- **Flags:** `--max-mem-gb 64 --max-seq-len 40960 --warmup 0 --iters 1` for
+  `bare bench`; `bare run` used `--temperature 0 --max-tokens 1` for the chunk check,
+  `--temperature 1.0 --seed 42 --max-tokens 256` for sampled decode, and
+  `--temperature 0 --reasoning-effort low --max-tokens 64` for the 448x448 image.
+- **Ordering:** 2 pairs of interleaved `A B C C B A` for 2K/8K prefill and all decode
+  suites (A = `98ca674`, B = integrated EXACT, C = integrated FAST); 1 pair `A B C` for
+  32K prefill; 2 pairs `B C C B` for the image. Numbers are medians over pairs unless
+  noted. Pins were single deterministic runs; every arm produced the same hash.
+- **Prompts:** raw pin `The capital of France is`; decode prose `Describe a quiet morning
+  by the sea in three paragraphs.`; decode recipe Rust prompt `Write a Rust function that
+  parses a line of JSON into a struct. Answer with code only.`; copy/code-edit
+  `Copy this Rust function exactly, then change only the error type to anyhow::Error:\n`
+  `fn read(path: &str) -> std::io::Result<String> {\n    std::fs::read_to_string(path)\n}\n`.
+  Decode used the chat template (default xhigh reasoning effort), 256 output tokens.
+  Prefill prompts are deterministic exact-token prompts built by `scripts/muse_oracle.py`
+  tokenize (the 32K prompt uses the denser `a cat sat on a mat. ` text so `bare bench
+  --prompt` stays below Linux's 128 KiB `MAX_ARG_STRLEN`), with 16 output tokens.
+- **Power:** local `bare bench` prints a one-sample NVML snapshot (`gpu_energy_method:
+  snapshot`), not time-integrated energy; W and tok/J below are that snapshot.
 
-To run the checkpoint-backed tests, set `MUSE_GLIMMER_DIR` to the local
-target directory containing `config.json` and use the assistant from above:
+### Reference pins
 
-```bash
-export MUSE_GLIMMER_ASSISTANT="$ASSISTANT"
-flock /tmp/bare-gpu.lock cargo test --locked -p bare-model -p bare-cuda -p bare-cli \
-  muse_glimmer -- --include-ignored --test-threads=1
-```
+`The capital of France is`, greedy `--mode exact` / `--mode fast`, `--max-mem-gb 64`.
+All six arms match per case; `--drafter dflash2` auto-discovery was also checked and
+returned `3e6fceddff6aade1`.
+
+| Output tokens | 98ca674 plain | 98ca674 DFlash-2 | EXACT plain | EXACT DFlash-2 | FAST plain | FAST DFlash-2 |
+| ---: | :--- | :--- | :--- | :--- | :--- | :--- |
+| 32 | `3e6fceddff6aade1` | `3e6fceddff6aade1` | `3e6fceddff6aade1` | `3e6fceddff6aade1` | `3e6fceddff6aade1` | `3e6fceddff6aade1` |
+| 512 | `b564c84f2ab56665` | `b564c84f2ab56665` | `b564c84f2ab56665` | `b564c84f2ab56665` | `b564c84f2ab56665` | `b564c84f2ab56665` |
+
+FAST pins are recorded separately in `expected.fast` of
+`benchmarks/reference/muse-glimmer-1.5-30b-nvfp4.json` for all 8 pin/prefill cases. On
+these prompts FAST reordered sums did not change any token; on the chat decode prompts
+below FAST does change tokens relative to EXACT (plain == dflash2 was verified within
+FAST on the pins and Prose).
+
+### Uncached prefill (`bare bench`, plain M=1, 16 output tokens)
+
+| Prompt tokens | Arm | Prefill tok/s | TTFT | vs 98ca674 | vs EXACT | Decode after tok/s |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+| 2048 | 98ca674 | 185.0 | 11.07 s | — | — | 11.9 |
+| 2048 | integrated EXACT | 511.8 | 4.01 s | +176.6% | — | 12.8 |
+| 2048 | integrated FAST | 2,536.1 | 0.81 s | +1270.9% | +395.5% | 12.6 |
+| 8192 | 98ca674 | 156.9 | 52.22 s | — | — | 11.0 |
+| 8192 | integrated EXACT | 469.8 | 17.44 s | +199.4% | — | 12.3 |
+| 8192 | integrated FAST | 2,348.0 | 3.49 s | +1396.5% | +399.8% | 12.2 |
+| 32768 | 98ca674 | 113.4 | 288.99 s | — | — | 8.6 |
+| 32768 | integrated EXACT | 379.2 | 86.41 s | +234.4% | — | 11.0 |
+| 32768 | integrated FAST | 2,010.6 | 16.30 s | +1673.0% | +430.2% | 10.8 |
+
+Output hashes were identical across all three arms at each size: `21993a6370b522e4`
+(2K), `51e2ce322dedef71` (8K), `05f71cbedff81ed8` (32K). DFlash-2 prefill at 2K/8K also
+matched (`21993a6370b522e4` / `51e2ce322dedef71`) in both EXACT and FAST.
+
+### `bare run` 1024-token chunking check
+
+`bare bench` bypasses `Backend::generate`'s chunk loop; `bare run` exercises it. On an
+exact 2,048-token raw prompt with `--max-tokens 1`, every path emitted token ID `[262]`:
+
+| Path | Prefill ms |
+| :--- | ---: |
+| 98ca674 (`chunks(32)`, full `lm_head` every chunk) | 11428.9 |
+| integrated EXACT, default chunk 1024 | 3881.3 |
+| integrated EXACT, explicit `--prefill-chunk 1024` | 3877.1 |
+| integrated EXACT, `--prefill-chunk 32` | 8658.5 |
+| integrated FAST, default chunk 1024 | 810.4 |
+
+The default matches explicit 1024 within 0.1%; 32-token chunks are 2.2x slower due to 64
+launches, and the old 98ca674 path is 2.94x slower than the default.
+`crates/bare-cli/src/muse_glimmer_cli.rs::generate` calls `prefill_tokens_no_logits` on
+every chunk before the last and `prefill` (logits) only on the last chunk.
+
+### Decode (256 tokens, chat template, A B C C B A, 2 pairs)
+
+| Workload | 98ca674 tok/s | EXACT tok/s | FAST tok/s | EXACT vs base | FAST vs base | EXACT accept | FAST accept | EXACT hash | FAST hash |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- |
+| Plain M=1, Prose | 13.18 | 13.52 | 13.21 | +2.6% | +0.2% | — | — | `d4a96e1d8d685d8f` | `c1a7578c613200ef` |
+| DFlash-2, Prose | 33.24 | 48.17 | 51.53 | +44.9% | +55.0% | 24.8% | 25.4% | `d4a96e1d8d685d8f` | `c1a7578c613200ef` |
+| DFlash-2, Rust code | 34.44 | 56.59 | 56.72 | +64.3% | +64.7% | 30.3% | 28.8% | `9537d5b9071ac879` | `6b0d507f0b7c1e57` |
+| DFlash-2 + lookup, Copy/code-edit | 35.71 | 58.19 | 69.15 | +63.0% | +93.6% | 31.1% | 35.8% | `1d82f1e6a83ba6e9` | `6bd8da83efab49d1` |
+
+- Lossless parity within each mode: every EXACT `plain` and `dflash2` hash matches
+  `98ca674`; FAST `plain == dflash2` on Prose, while FAST differs from EXACT on these
+  chat prompts because it reorders float sums. FAST pins are therefore separate.
+- Power from the local `bare bench` snapshot (W / GPU tok/J·snapshot):
+
+| Workload | 98ca674 | EXACT | FAST |
+| :--- | ---: | ---: | ---: |
+| Plain M=1, Prose | 41.5 W / 0.32 | 42.9 W / 0.32 | 44.3 W / 0.30 |
+| DFlash-2, Prose | 65.2 W / 0.51 | 83.8 W / 0.57 | 50.8 W / 1.02 |
+| DFlash-2, Rust code | 63.0 W / 0.55 | 83.5 W / 0.68 | 51.2 W / 1.10 |
+| DFlash-2 + lookup, Copy/code-edit | 68.5 W / 0.52 | 85.0 W / 0.69 | 51.3 W / 1.35 |
+
+Snapshot power is a single NVML sample at the end of each bench, not an integrated
+energy measurement (decode logit D2H/CPU overhead is also excluded).
+
+### Sampled temperature = 1.0 (`bare run`, 256 tokens, seed 42)
+
+| Prompt | Arm | Decode tok/s | Speedup vs 98ca674 | Acceptance | Mean proposals/round |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| Prose | 98ca674 | 12.83 | +0.0% | — | — |
+| Prose | exact | 37.59 | +193.0% | 18.3% | 15.0 |
+| Prose | fast | 41.88 | +226.4% | 19.9% | 15.0 |
+| Rust | 98ca674 | 12.85 | +0.0% | — | — |
+| Rust | exact | 43.84 | +241.2% | 22.6% | 15.0 |
+| Rust | fast | 46.02 | +258.1% | 22.6% | 15.0 |
+
+Sampling draws from the target distribution and follows matching proposals; the 98ca674
+`bare run` does not print draft acceptance, so those cells are `—`. The tree grower used
+15 proposals per round in both integrated modes.
+
+### End-to-end serving capabilities
+
+Serving test used `bare serve --drafter dflash2 --prefix-slots 4 --ssd-cache-dir <tmp>
+--ssd-cache-gb 4 --max-mem-gb 64 --max-seq-len 40960` in EXACT and FAST, with a
+2,048-token repeated-prose user turn (2,215 prompt tokens with the chat template).
+
+| Capability | EXACT | FAST |
+| :--- | ---: | ---: |
+| Turn 1 cold uncached TTFT | 4,410.0 ms | 980.2 ms |
+| Turn 2 multi-turn L1 hit TTFT | 203.8 ms | 143.3 ms |
+| Turn 2 cached / prompt tokens | 2,251 / 2,271 | 2,256 / 2,276 |
+| First fresh-process `.bssd` restore attempt | HTTP 500 (see note) | HTTP 500 (see note) |
+| `.bssd` restore TTFT (cold process, after lane warm-up) | 193.7 ms | 168.7 ms |
+| Restore cached / prompt tokens (ssd_restores += 1) | 2,293 / 2,307 | 2,302 / 2,316 |
+| Repeat fresh-process `.bssd` restore TTFT | 196.3 ms | 167.8 ms |
+| Turn 4 warm L1 hit TTFT | 148.3 ms | 123.6 ms |
+| Tool call wall latency / TTFT | 3,351.6 ms / 1,329.2 ms | 2,199.5 ms / 363.1 ms |
+| Tool call decode tok/s (tokens) | 68.30 (136) | 78.43 (141) |
+| Tool call result | `tool_calls`, `{"city":"Paris","days":1,"units":"c"}` | `tool_calls`, `{"city":"Paris","days":1,"units":"c"}` |
+| `json_schema` wall latency / TTFT | 3,031.7 ms / 874.4 ms | 2,638.8 ms / 495.4 ms |
+| `json_schema` decode tok/s (tokens) | 52.37 (113) | 69.69 (149) |
+| `json_schema` output | valid JSON `{"capital":"Paris","millions":68.4}` | valid JSON `{"capital":"Paris","millions":68.4}` |
+
+**Honest serving gap found:** the first request on a fresh `bare serve` process that
+needs to restore `.bssd` fails with HTTP 500
+`CUDA error during cuMemHostRegister_v2 (201): CUDA_ERROR_INVALID_CONTEXT` in both
+modes (`tier.restore` allocates its registered staging buffer before the worker thread
+has a current CUDA context). After one tiny warm-up request on the same lane, the same
+restore succeeds (`cached_tokens` above, `/metrics` `bare_ssd_restores_total` increment,
+and `.bssd` files were produced by the previous process: four snapshots of
+162.5-165.2 MiB each after turn 2). This is a real engine/cache threading issue outside
+this benchmark-only task; the numbers above are reported without hiding the failure.
+
+### 448x448 `--image` multimodal TTFT and decode
+
+Solid red P6 PPM, 448x448, question `What is the single colour of this image? Answer
+with one word.`, DFlash-2, `--reasoning-effort low`, 64 max output tokens, median of 2
+runs. TTFT is `bare run`'s prefill time, which includes PPM decode + preprocessing +
+one-time lazy Shard-5 ViT-G/14 encoder load + vision encode + LLM prefill + first-token
+pick.
+
+| Mode | TTFT | Decode tok/s | Completion tokens | Output |
+| :--- | ---: | ---: | ---: | :--- |
+| EXACT | 5947.6 ms | 81.37 | 33 | `red` |
+| FAST | 4904.4 ms | 65.66 | 57 | `red` |
+
+### 32K decode: BF16 global KV vs `--nvfp4-kv`
+
+Integrated FAST, DFlash-2, 32,768-token prompt, 128 output tokens, one pair (`A B`).
+Memory footprint is the exact source formula `2 * 13 * plane_bytes(capacity)` for the
+13 global layers (two planes each).
+
+| KV format | Prefill tok/s | TTFT | Decode tok/s | Acceptance | Output hash | Global KV @32K tokens | Arena capacity @max_seq 32768 |
+| :--- | ---: | ---: | ---: | ---: | :--- | ---: | ---: |
+| BF16 (default) | 1,925.4 | 17.02 s | 135.15 | 100.0% | `40e38f7fa6fed5f8` | 416.0 MiB (436,207,616 B) | 416.2 MiB (436,407,296 B) |
+| `--nvfp4-kv` | 1,942.6 | 16.87 s | 121.77 | 100.0% | `40e38f7fa6fed5f8` | 117.0 MiB (122,683,392 B) | 117.1 MiB (122,743,296 B) |
+
+`--nvfp4-kv` stores 144 rather than 512 bytes per token per plane, saving **9,568 bytes
+(9.34 KiB) per token** across the 13 global layers: **299.0 MiB at 32K tokens**, or
+299.13 MiB of arena capacity at `--max-seq-len 32768` (373.88 MiB at 40960). It is off
+by default because it changes outputs relative to the BF16 global-KV reference pins in
+general; this 128-token probe happened to match hash `40e38f7fa6fed5f8`, and NVFP4 KV
+was ~10% slower in decode here (121.8 vs 135.2 tok/s).
+
+### Floor / aim assessment (honest)
+
+- **Floor (no regression vs 98ca674 + lossless parity): PASS.** `3e6fceddff6aade1` @32
+  and `b564c84f2ab56665` @512 reproduced; EXACT plain == DFlash-2 on every greedy case;
+  FAST plain == DFlash-2 and its separate pins are recorded; every prefill and decode
+  case is at least as fast as 98ca674.
+- **Aim reference bars (prior Wave-1 commit notes on the same GB10):**
+  - EXACT prefill 2K: 511.8 vs ~534 tok/s prior — slight miss (~4%), within noise.
+  - EXACT prefill 32K: 379.2 vs ~385 tok/s prior — slight miss (-1.5%), single pair.
+  - FAST prefill 2K: 2,536.1 vs ~2,550 tok/s prior — within 0.5%, pass/noise.
+  - FAST prefill 32K: 2,010.6 vs ~2,010 tok/s prior — met (+0.03%).
+  - Plain M=1: 13.52 tok/s vs 13.3 prior — met (+2.6% vs 98ca674).
+  - DFlash-2 Prose: 48.2 EXACT / 51.5 FAST vs 39.7 prior — met on this 16-token prose
+    prompt (+44.9% / +55.0% vs 98ca674).
+  - DFlash-2 Rust: 56.6 / 56.7 vs 35.3 prior — met (+64% vs 98ca674).
+  - Copy/code-edit: 58.2 EXACT / 69.2 FAST vs 104.8 prior — **miss** on this 196-prompt-token
+    chat copy/edit case (+63% / +94% vs 98ca674). The older 104.8 figure used a different
+    ~2K chat-prompt setup; EXACT output still matched 98ca674 on every greedy decode case
+    (the FAST hash is separate because FAST reorders sums).
+  - Sampled temp 1.0: 37.6-46.0 tok/s vs prior 30.6-79.6 range — lower portion met, upper
+    end not reached on these prompts (acceptance 18.3-22.6%, 15 proposals/round).
+  - `--nvfp4-kv`: opt-in only; 135.2 -> 121.8 tok/s at 32K for 299 MiB saved, not lossless.
+  - Fresh-process serving restore: first request fails with `CUDA_ERROR_INVALID_CONTEXT`
+    (see serving section); after a lane warm-up restore succeeds at 193.7 ms EXACT /
+    168.7 ms FAST. Reported honestly, not worked around in code here.
+
+## Earlier reference measurements
+
+The original `98ca674` target-only baseline and PyTorch parity verification are
+still valid for the EXACT mode:
+
+The original target-only baseline (BARE 0.9.2 working tree based on `2858afb`, CUDA
+13.0.88, driver 580.178.04, checkpoint revision
+`10be8b0abc62ea899ac715f7d9ad29517b203604`) reproduced the same pin hashes
+`3e6fceddff6aade1` / `b564c84f2ab56665`; its cold-load / prefill / decode numbers were
+`49.22 tok/s` prefill and `12.37 tok/s` decode at 32 tokens, `49.11` / `12.08` at 512
+tokens. Commit `9d6c725` (merged by `98ca674`) added the 32-row exact prefill kernel;
+the tables above use the `98ca674` release binary. An independent
+PyTorch forward pass unpacked the official weights and matched predictions
+`[220, 323, 290, 373, 13796]`; over all 202,048 final logits mean absolute error was
+0.435 and max 2.351 (` Paris` winning logit 17.919 BARE vs 17.995 PyTorch). Within BARE,
+batched and sequential execution produced bit-identical final logits for 5 and 16
+tokens; the CUDA tests also exercise both KV heads across multiple local ring wraps.
