@@ -30,6 +30,41 @@ bare run "$MODEL" --raw --prompt 'The capital of France is' --max-tokens 1
 # Output     :  Paris
 ```
 
+## Optional startup projection adapter
+
+Point `MODEL` at the existing **Meta NVFP4** target directory. Download only
+the [OpenUncensored projection edit](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/tree/c3dfca9ffb812d77a89ea5976565de8da79242dc)
+(6,983,184 bytes). Keep Meta's tokenizer, configuration and weights.
+
+```bash
+hf download OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored \
+  abliteration_edit.safetensors --revision c3dfca9ffb812d77a89ea5976565de8da79242dc \
+  --local-dir ./glimmer-edit
+EDIT=./glimmer-edit/abliteration_edit.safetensors
+echo "75909a1e314cd9b379fbf9a9a6973b78fcfb25455551cf2d1df31442dc670888  $EDIT" | sha256sum -c -
+
+bare inspect "$MODEL" --adapter "$EDIT" --max-mem-gb 64
+bare run "$MODEL" --adapter "$EDIT" --max-mem-gb 64 --mode fast \
+  --raw --prompt 'The capital of France is' --max-tokens 8
+bare bench "$MODEL" --adapter "$EDIT" --max-mem-gb 64 --tokens 16 --json
+bare chat "$MODEL" --adapter "$EDIT" --max-mem-gb 64 --temperature 0
+bare serve "$MODEL" --adapter "$EDIT" --max-mem-gb 64 --drafter dflash2
+```
+
+`--adapter` takes one local file at startup. The edit applies to every
+request until restart; omit the flag to use the base target. HTTP clients
+cannot select or replace it. This is a projection edit, incompatible with
+LoRA flags. It acts on attention and MLP outputs before post-normalization
+in the target only. The optional DFlash-2 assistant consumes edited target
+features. Both EXACT and FAST work with either KV format.
+
+For this file, `inspect` and startup report `d7da0ab5a3bc` and **2,769,408
+additional device bytes** including alignment. The ID identifies the consumed
+projection values, so identical edits at different paths share an SSD cache
+identity. Changing the edit or removing it isolates the cached prefixes.
+The benchmark JSON `execution.label` and HTTP `X-Bare-Execution` header
+include `adapter=d7da0ab5a3bc`. The served model ID stays the same.
+
 ## DFlash-2 assistant, draft trees and lookup
 
 The matching [DFlash-2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
@@ -63,8 +98,8 @@ bare bench "$MODEL" --drafter dflash2 --max-mem-gb 64 \
 
 ## EXACT and FAST modes, wide prefill and KV format
 
-`--mode exact` (default) keeps the reference float summation order; its greedy
-output hashes are bit-identical to the original `98ca674` engine. `--mode fast`
+`--mode exact` (default) keeps the reference float summation order. Without
+an adapter, its greedy output hashes match the original `98ca674` engine. `--mode fast`
 is opt-in, uses the same precision (no FP8 activations), and reorders only the
 sums reported in `FAST_OPS` / the bench `execution` object and HTTP
 `X-Bare-Execution` header:
@@ -109,8 +144,8 @@ bare serve "$MODEL" --max-mem-gb 64 --port 8080 \
 - Zero-copy `O_DIRECT` NVMe tier: `--ssd-cache-dir` / `--ssd-cache-gb` spill
   and restore compact `.bssd` snapshots (active SWA window, global NoPE rows,
   optional DFlash-2 rings and boundary logits) keyed by checkpoint, geometry,
-  mode, KV format and drafter fingerprint. `bare cache status|prune|clear`
-  inspects or manages the directory.
+  mode, KV format, drafter and optional projection edit.
+  `bare cache status|prune|clear` inspects or manages the directory.
 - Full ATEM protocol: Jinja-identical multi-recipient chat rendering, streaming
   demultiplexing of `to=user` content, `to=self` reasoning and tool calls.
   `--show-thinking` prints reasoning in CLI `run`; the OpenAI and Anthropic
@@ -200,6 +235,43 @@ At 33,024 positions the engine arenas use 15.191 GiB target-only or
 17.077 GiB with DFlash-2, the same as v0.9.3. Optional ring checkpoints
 add 82.8 or 132.8 MiB respectively. These figures exclude other allocations
 and do not measure peak process memory.
+
+### Startup adapter comparison (GB10)
+
+Median **input / decode tok/s** on the same 2,048-token prompts. Each run
+used a fresh EXACT chat process, BF16 KV, 128-token chunks, low effort,
+33,024 positions, `--max-mem-gb 64`, zero reuse and 256 greedy outputs.
+We used three runs per cell in rotating order (ABC, CAB, BCA), reusing
+the first four verified A measurements. Both release builds pinned the
+template date to `2026-12-19` and captured IDs after timing. Input rate is
+`2,048,000 / generation prefill_ms`; decode uses `decode_tok_s`.
+
+The benchmark revisions `4525301` and `502148f` have the same crate sources
+as upstream `effc7ed` and this branch's `513ee0a`, respectively.
+
+| Prompt | Engine | A: upstream | B: base | C: edited |
+| :--- | :--- | ---: | ---: | ---: |
+| Prose | Target only | 469.66 / 12.87 | 470.62 / 12.90 | 471.15 / 12.86 |
+| Rust | Target only | 471.49 / 12.86 | 469.14 / 12.88 | 470.95 / 12.83 |
+| Prose | DFlash-2 auto | 456.27 / 31.19 | 458.98 / 31.25 | 456.45 / 28.76 |
+| Rust | DFlash-2 auto | 458.57 / 73.57 | 458.10 / 73.57 | 457.75 / 75.24 |
+
+Without an edit (B vs A), median input and decode rates stayed within 0.6%.
+With the edit enabled (C vs B), median input rates stayed within 0.6%
+and target-only decode fell 0.3–0.5%. DFlash-2 decode fell 8.0% on prose
+(acceptance 16.0% → 14.3%) and rose 2.3% on Rust (48.0% → 48.2%).
+These are end-to-end effects: the edit changed both continuations.
+All 36 runs matched the reference input IDs. Both unedited builds matched
+the reference output IDs, and edited DFlash-2 matched every edited
+target-only output ID, including hidden tokens.
+
+Release binary SHA-256 prefixes: A `36da734b08da`, B/C `c4e34e33c12c`,
+uninstrumented `502148f` smoke build `e12c70e92a86`. We checked Cargo's
+kernel dependencies and all 13 embedded modules against independent
+`sm_121a` compilations. The smoke build passed all five local commands,
+including FAST with NVFP4 KV, benchmark JSON and HTTP model/header checks.
+Checkpoint tests covered cancellation and resume at 257 and 2,048 prompt
+tokens with and without DFlash-2, plus SSD restore and base/edit isolation.
 
 ## Earlier GB10 benchmarks (v0.9.3 integration)
 
