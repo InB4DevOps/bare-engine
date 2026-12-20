@@ -259,12 +259,11 @@ fn assistant_bytes(dir: &Path) -> Result<u64, String> {
     Ok(total)
 }
 
-fn adapter_summary(adapter: &MuseAdapter) -> String {
-    format!(
-        "Muse Glimmer projection adapter: {} (+{} device bytes)",
-        adapter.short_id(),
-        adapter.arena_bytes()
-    )
+fn adapter_summary(adapter: &MuseAdapter) -> startup::Projection {
+    startup::Projection {
+        short_id: adapter.short_id(),
+        device_bytes: adapter.arena_bytes(),
+    }
 }
 
 pub(super) fn inspect(
@@ -626,7 +625,7 @@ impl Backend {
             .map(MuseAdapter::open)
             .transpose()?;
         if let Some(adapter) = &adapter {
-            eprintln!("{}", adapter_summary(adapter));
+            startup::report(Event::Projection(adapter_summary(adapter)));
         }
         let tok = Arc::new(tokenizer(dir)?);
         let cap = options.context.unwrap_or(DEFAULT_CONTEXT);

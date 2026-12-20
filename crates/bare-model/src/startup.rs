@@ -16,6 +16,21 @@ pub enum Step {
     Cache,
 }
 
+pub struct Projection {
+    pub short_id: String,
+    pub device_bytes: usize,
+}
+
+impl std::fmt::Display for Projection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Muse Glimmer projection adapter: {} (+{} device bytes)",
+            self.short_id, self.device_bytes
+        )
+    }
+}
+
 pub enum Event {
     Step(Step),
     Shards(usize, usize),
@@ -25,6 +40,7 @@ pub enum Event {
     Prefill(usize),
     CacheBytes(u64),
     Shortlist(usize),
+    Projection(Projection),
     Diagnostic(String),
 }
 
@@ -65,6 +81,8 @@ pub fn report(event: Event) {
     CURRENT.with_borrow(|observer| {
         if let Some(observer) = observer {
             (observer.report)(event);
+        } else if let Event::Projection(edit) = event {
+            eprintln!("{edit}");
         }
     });
 }

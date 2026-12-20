@@ -66,6 +66,7 @@ struct Screen {
     draft_steps: String,
     adapters: Vec<(String, bool)>,
     merged: bool,
+    projection: Option<startup::Projection>,
     warning: Option<String>,
     diagnostics: Vec<String>,
     steps: Vec<Step>,
@@ -123,6 +124,7 @@ impl Screen {
             draft_steps: crate::format_draft_steps(opts.draft_steps),
             adapters,
             merged: flags.merge,
+            projection: None,
             warning,
             diagnostics: Vec::new(),
             steps: vec![Step::Plan],
@@ -175,6 +177,7 @@ impl Screen {
             Event::Prefill(n) => self.prefill = Some(n),
             Event::CacheBytes(n) => self.cache = Some(n),
             Event::Shortlist(n) => self.shortlist = Some(n),
+            Event::Projection(edit) => self.projection = Some(edit),
             Event::Diagnostic(message) => {
                 let message = clean(&message);
                 if !self.diagnostics.contains(&message) {
@@ -424,6 +427,13 @@ impl Screen {
             }
             rows.push(row);
         }
+        if let Some(edit) = &self.projection {
+            rows.push(
+                Row::new()
+                    .at(LEFT)
+                    .text(clip(&edit.to_string(), end.saturating_sub(LEFT)), MUTED),
+            );
+        }
         rows
     }
 
@@ -478,7 +488,14 @@ impl Screen {
         }
 
         let mut right = vec![Row::new().text("ADAPTERS", MUTED)];
-        if self.adapters.is_empty() {
+        if let Some(edit) = &self.projection {
+            right.push(
+                Row::new()
+                    .text("● ", ACCENT)
+                    .text(format!("projection {}", edit.short_id), STRONG)
+                    .text("   fixed", MUTED),
+            );
+        } else if self.adapters.is_empty() {
             right.push(
                 Row::new()
                     .text("● ", ACCENT)
@@ -710,6 +727,7 @@ impl Display {
                         screen.update(Event::Step(step), at);
                         println!("{}", stamp(at, &plain_step(&screen, step)));
                     }
+                    Event::Projection(edit) => println!("{}", stamp(at, &edit.to_string())),
                     Event::Diagnostic(message) => println!("{}", stamp(at, &message)),
                     event => screen.update(event, at),
                 }
@@ -1319,6 +1337,61 @@ mod tests {
         );
         screen.steps = vec![Step::Plan, Step::Weights, Step::Graphs, Step::Cache];
         screen
+    }
+
+    #[test]
+    #[ignore = "requires the pinned MUSE_GLIMMER_ADAPTER"]
+    fn muse_adapter_observed_dashboard() {
+        let mut opts = EngineOptions::default();
+        let edit = std::env::var_os("MUSE_GLIMMER_ADAPTER").unwrap();
+        opts.muse.adapter = Some(edit.clone().into());
+        let (tx, rx) = mpsc::channel();
+        let subscription = startup::observe(false, theme::bytes, move |event| {
+            tx.send(event).unwrap();
+        });
+        // A file in place of the model directory stops loading at the tokenizer,
+        // after adapter validation and before CUDA.
+        assert!(
+            crate::muse_glimmer_cli::Backend::for_chat(Path::new(&edit), String::new(), &opts)
+                .is_err()
+        );
+        drop(subscription);
+        let mut screen = fixture();
+        for event in rx {
+            screen.update(event, Duration::ZERO);
+        }
+        let summary = "projection adapter: d7da0ab5a3bc (+2769408 device bytes)";
+        let loading = screen.loading(108, Duration::ZERO, "⠋");
+        assert_eq!(
+            loading
+                .iter()
+                .filter(|r| r.plain().contains(summary))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn muse_adapter_dashboard_shows_only_the_fixed_projection() {
+        let mut screen = fixture();
+        let render = |s: &Screen| {
+            s.details(108, "", true)
+                .iter()
+                .map(Row::plain)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(render(&screen).contains("● base   default"));
+        screen.update(
+            Event::Projection(startup::Projection {
+                short_id: "d7da0ab5a3bc".into(),
+                device_bytes: 2_769_408,
+            }),
+            Duration::ZERO,
+        );
+        let ready = render(&screen);
+        assert!(ready.contains("● projection d7da0ab5a3bc   fixed"));
+        assert!(!ready.contains("base"));
     }
 
     #[test]
