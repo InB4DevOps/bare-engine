@@ -6,8 +6,10 @@ use serde_json::Value;
 use std::path::Path;
 
 mod engine;
+pub mod cache;
+pub mod protocol;
 pub mod vision;
-pub use engine::MuseGlimmerEngine;
+pub use engine::{DraftLayout, MuseGlimmerEngine};
 
 const H: usize = 6656;
 const I: usize = 19968;

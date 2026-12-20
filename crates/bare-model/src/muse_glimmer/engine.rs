@@ -600,6 +600,41 @@ impl BareModelEngine for MuseGlimmerEngine {
     }
 }
 
+/// DFlash-2 KV rings, tap buffer, and ring geometry for prefix snapshots.
+pub struct DraftLayout {
+    pub rings: Vec<(u64, u64)>,
+    pub rows: usize,
+    pub row_bytes: usize,
+    pub taps: u64,
+}
+
+impl MuseGlimmerEngine {
+    pub fn ctx(&self) -> &CudaContext { &self.ctx }
+    pub fn stream(&self) -> &CudaStream { &self.stream }
+    pub fn resident(&self) -> &[u32] { &self.resident }
+    pub fn set_resident(&mut self, tokens: Vec<u32>) { self.pending.clear(); self.resident = tokens; }
+    pub fn logits_mut(&mut self) -> &mut [f32] { &mut self.logits }
+    pub fn device_logits_ptr(&self) -> u64 { self.device_logits }
+    pub fn kv_layout(&self) -> Vec<(u64, u64, usize, bool)> {
+        self.layers.iter().map(|l| (l.keys, l.values, l.capacity as usize, l.theta == 0.)).collect()
+    }
+    pub fn draft_layout(&self) -> Option<DraftLayout> {
+        self.draft.as_ref().map(|d| DraftLayout {
+            rings: d.kv_rings().collect(),
+            rows: Draft::ring_rows(),
+            row_bytes: Draft::row_bytes(),
+            taps: d.taps,
+        })
+    }
+    pub fn restore_host_logits(&mut self, logits: &[f32]) -> Result<(), String> {
+        if logits.len() != V { return Err("Muse Glimmer logits length mismatch".into()); }
+        self.logits.copy_from_slice(logits);
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        let bytes = unsafe { std::slice::from_raw_parts(logits.as_ptr().cast(), V * 4) };
+        bare_cuda::copy_to_device_sync(self.device_logits, bytes).map_err(|e| e.to_string())
+    }
+}
+
 #[test]
 #[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
 fn muse_glimmer_relocates_verified_alternate() {

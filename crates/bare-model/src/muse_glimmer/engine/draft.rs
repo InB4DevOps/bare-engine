@@ -39,6 +39,15 @@ pub(super) struct Draft {
     _arena: UnifiedArena,
 }
 impl Draft {
+    pub(super) fn kv_rings(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.layers.iter().map(|l| (l.k, l.v))
+    }
+    pub(super) const fn ring_rows() -> usize {
+        DC
+    }
+    pub(super) const fn row_bytes() -> usize {
+        DH * 2
+    }
     pub(super) fn arena_bytes() -> usize {
         let projections: usize = PROJECTIONS
             .iter()
