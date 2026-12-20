@@ -23,7 +23,19 @@ impl MuseAdapter {
     pub fn open(path: &Path) -> Result<Self, String> {
         // Strict inventory: reject duplicate names before a map can hide them.
         let archive = SafetensorsArchive::open_selected(path, &|_| Ok(true))?;
-        let mut remaining: HashSet<_> = archive.names().filter(|n| n.starts_with("V.")).collect();
+        // All ranges are in bounds and disjoint, so their total (including
+        // auxiliary tensors) covers the payload iff there are no holes or tail.
+        let mut indexed = 0;
+        let mut remaining = HashSet::new();
+        for name in archive.names() {
+            indexed += archive.get(name)?.data.len();
+            if name.starts_with("V.") {
+                remaining.insert(name);
+            }
+        }
+        if indexed != archive.payload_len() {
+            return Err("unindexed bytes in projection adapter payload".into());
+        }
         let mut payload = Vec::with_capacity(L * 2 * PAIR_BYTES);
         for layer in 0..L {
             for branch in ["attn", "mlp"] {
@@ -196,6 +208,22 @@ mod tests {
             error.contains("duplicate tensor V.layers.0.attn.s"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn muse_adapter_rejects_unindexed_payload() {
+        let path = std::env::temp_dir().join(format!("bare-muse-unindexed-{}", std::process::id()));
+        // Relocate a valid strength, leaving its original bytes in the middle.
+        let gap = load(&path, false, |header, data| {
+            let end = data.len();
+            data.extend_from_within(FIRST_STRENGTH..FIRST_STRENGTH + 4);
+            header["V.layers.0.attn.s"]["data_offsets"] = json!([end, end + 4]);
+        });
+        let trailing = load(&path, false, |_, data| data.push(0));
+        for (case, result) in [("gap", gap), ("trailing byte", trailing)] {
+            let error = result.err().unwrap_or_else(|| panic!("accepted {case}"));
+            assert!(error.contains("unindexed"), "{error}");
+        }
     }
 
     #[test]
