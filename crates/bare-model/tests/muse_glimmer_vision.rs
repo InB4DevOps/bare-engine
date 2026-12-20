@@ -169,6 +169,7 @@ fn kernel_reference() {
             0,
             ptr(&scatter),
             4,
+            0,
         )
         .unwrap();
         s.synchronize().unwrap();
@@ -184,7 +185,18 @@ fn kernel_reference() {
         head[..48].fill(bits(1.));
         let q = device(&head);
         let k = device(&head);
-        f.rotate(&s, ptr(&q), ptr(&k), ptr(&idx), 4, 1).unwrap();
+        let joined = device(&head.repeat(3));
+        f.split_rotate(
+            &s,
+            ptr(&joined),
+            ptr(&q),
+            ptr(&k),
+            ptr(&result),
+            ptr(&idx),
+            4,
+            1,
+        )
+        .unwrap();
         s.synchronize().unwrap();
         let result = read(&q, 96);
         for i in 0..48 {
@@ -217,29 +229,88 @@ norm=MuseGlimmerRMSNorm(eps=cfg.text_config.rms_norm_eps,with_scale=False)
 sd=load_file(root+'/model-00005-of-00005.safetensors',device='cuda:0')
 lut=torch.tensor([0,.5,1,1.5,2,3,4,6],device='cuda')
 lut=torch.cat((lut,-lut))
+assert vc.hidden_act==cfg.projector_hidden_act=='gelu'
+torch.backends.cuda.matmul.allow_tf32=False
 def unpack(key):
  w=sd[key]
  if w.dtype==torch.uint8:
   codes=torch.stack((w&15,w>>4),dim=-1).flatten(1).long()
-  return (lut[codes]*sd[key+'_scale'].float().repeat_interleave(16,1)*sd[key+'_scale_2']).bfloat16()
+  return lut[codes]*sd[key+'_scale'].float().repeat_interleave(16,1)*sd[key+'_scale_2']
  if w.dtype==torch.float8_e4m3fn:
-  return (w.float()*torch.exp2(sd[key+'_scale_inv'].float()-127).repeat_interleave(32,1)).bfloat16()
- return w
-for mod,name in [(tower,'tower'),(adapter,'adapter'),(projection,'projection')]:
+  return w.float()*torch.exp2(sd[key+'_scale_inv'].float()-127).repeat_interleave(32,1)
+ return w.float()
+modules=[(tower,'tower'),(adapter,'adapter'),(projection,'projection')]
+for mod,name in modules:
  mod.load_state_dict({k:unpack('model.vision_'+name+'.'+k) for k in mod.state_dict()},assign=True)
- mod.eval()
-processor=MuseGlimmerImageProcessor()
-for w,h in [(448,448),(896,504),(103,71)]:
+ mod.float().eval()
+del sd
+def image(w,h):
  y,x=np.indices((h,w))
  img=Image.fromarray(np.stack([x*255//w,y*255//h,(x//32+y//32)%2*200],axis=-1).astype('uint8'))
- inp=processor(images=[img],return_tensors='pt')
- if w==103:
-  out=inp.pixel_values.bfloat16()
- else:
-  z=tower(inp.pixel_values.cuda(),inp.image_grid_thw.cuda()).last_hidden_state
-  out=norm(projection(adapter(z)))
- sys.stdout.buffer.write(out.contiguous().view(torch.int16).cpu().numpy().tobytes())
+ inp=MuseGlimmerImageProcessor()(images=[img],return_tensors='pt')
+ return inp.pixel_values.cuda(),inp.image_grid_thw.cuda()
+def run(pair,backend):
+ vc._attn_implementation=backend
+ z=tower(*pair).last_hidden_state
+ return z,norm(projection(adapter(z)))
+def emit(x):
+ x=x.contiguous().cpu()
+ if x.dtype==torch.bfloat16: x=x.view(torch.int16)
+ sys.stdout.buffer.write(x.numpy().tobytes())
+images=[image(448,448),image(896,504)]
+truth=[run(pair,'eager')[1] for pair in images]
+# Cast parameters only. The axial frequency buffer must remain FP32.
+for mod,_ in modules:
+ for param in mod.parameters(): param.data=param.data.bfloat16()
+for pair,fp32 in zip(images,truth):
+ eager=run(pair,'eager')[1]
+ inputs={}
+ outputs={}
+ def save(i):
+  def hook(module,args,out):
+   inputs[i]=args[0]
+   outputs[i]=out
+  return hook
+ handles=[tower.layers[i].register_forward_hook(save(i)) for i in [0,3,49]]
+ merged,sdpa=run(pair,'sdpa')
+ for handle in handles:handle.remove()
+ for x in [fp32,sdpa,eager,pair[0].bfloat16(),inputs[0],outputs[0],inputs[3],outputs[3],inputs[49],merged]:
+  emit(x)
+emit(image(103,71)[0].bfloat16())
 "#;
+
+fn take_bf16(src: &mut &[u8], count: usize) -> Vec<u16> {
+    let (data, rest) = src.split_at(count * 2);
+    *src = rest;
+    data.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes(*b))
+        .collect()
+}
+
+fn metrics(
+    label: &str,
+    actual: &[u16],
+    expected: impl ExactSizeIterator<Item = f32>,
+) -> (f64, f64, f64) {
+    assert_eq!(actual.len(), expected.len());
+    let (mut xx, mut xy, mut yy, mut ae, mut max) = (0., 0., 0., 0., 0f64);
+    for (&a, b) in actual.iter().zip(expected) {
+        let x = float(a) as f64;
+        let y = b as f64;
+        xx += x * x;
+        xy += x * y;
+        yy += y * y;
+        ae += (x - y).abs();
+        max = max.max((x - y).abs());
+    }
+    let cos = xy / (xx * yy).sqrt();
+    let mae = ae / actual.len() as f64;
+    assert!(cos.is_finite() && mae.is_finite(), "non-finite {label}");
+    eprintln!("{label} cosine={cos:.9} MAE={mae:.8} max={max:.7}");
+    (cos, mae, max)
+}
 
 #[test]
 #[ignore = "requires GB10 and MUSE_GLIMMER_DIR"]
@@ -255,41 +326,260 @@ fn checkpoint() {
     let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
     let guard = MemoryGuard::new(Default::default());
     let model = MuseGlimmerVisionEncoder::load(dir, &guard).unwrap();
-    let mut expected = reference.stdout.as_slice();
-    let mut ok = true;
-    for (w, h) in [(448, 448), (896, 504), (103, 71)] {
+    let mut src = reference.stdout.as_slice();
+    let mut failures = Vec::new();
+    for (w, h) in [(448, 448), (896, 504)] {
         let bytes = rgb(w, h);
         let start = std::time::Instant::now();
-        let actual = if w == 103 {
-            MuseGlimmerImageProcessor::process(&bytes).unwrap().values
-        } else {
-            model.encode_image(&bytes, &guard).unwrap()
+        let patches = MuseGlimmerImageProcessor::process(&bytes).unwrap();
+        let cpu = start.elapsed().as_secs_f64() * 1000.;
+        let grid_thw = patches.grid_thw;
+        let rows = (w * h / 196) as usize;
+        let count = rows / 4 * EMBEDDING_WIDTH;
+        let (truth, rest) = src.split_at(count * 4);
+        src = rest;
+        let fp32 = || {
+            truth
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| f32::from_le_bytes(*v))
         };
-        let ms = start.elapsed().as_secs_f64() * 1000.;
-        if w != 103 {
-            assert_eq!(actual.len(), (w * h / 784) as usize * 6656);
-        }
-        let (data, rest) = expected.split_at(actual.len() * 2);
-        expected = rest;
-        let (mut xx, mut xy, mut yy, mut ae, mut max) = (0., 0., 0., 0., 0f64);
-        for (&a, b) in actual.iter().zip(data.as_chunks::<2>().0.iter()) {
-            let x = float(a) as f64;
-            let y = float(u16::from_le_bytes([b[0], b[1]])) as f64;
-            xx += x * x;
-            xy += x * y;
-            yy += y * y;
-            ae += (x - y).abs();
-            max = max.max((x - y).abs());
-        }
-        let cos = xy / (xx * yy).sqrt();
-        let mae = ae / actual.len() as f64;
-        eprintln!("{w}x{h} {ms:.2} ms cosine={cos:.9} MAE={mae:.7} max={max:.7}");
-        ok &= cos > 0.9995
-            && if w == 103 {
-                mae < 0.005 && max < 0.025
+        let sdpa = take_bf16(&mut src, count);
+        let eager = take_bf16(&mut src, count);
+        let mut input = take_bf16(&mut src, rows * 1176);
+        assert!(patches.values == input, "processor mismatch");
+        eprintln!("{w}x{h}");
+        for stage in [
+            VisionStage::Patch,
+            VisionStage::Block(0),
+            VisionStage::Block(3),
+            VisionStage::Block(49),
+            VisionStage::Adapter,
+        ] {
+            if matches!(stage, VisionStage::Block(3 | 49)) {
+                input = take_bf16(&mut src, rows * 1536);
+            }
+            let (actual, ms) = model
+                .run_stage(
+                    &Patches {
+                        grid_thw,
+                        values: input,
+                    },
+                    stage,
+                )
+                .unwrap();
+            input = if stage == VisionStage::Adapter {
+                sdpa.clone()
             } else {
-                mae < 0.02 && max < 0.5
+                take_bf16(&mut src, rows * 1536)
             };
+            let (cos, mae, _) = metrics(
+                &format!("{stage:?} {ms:.3}ms"),
+                &actual,
+                input.iter().copied().map(float),
+            );
+            if !(cos > 0.9999 && mae < 0.002) {
+                failures.push(format!("{w} {stage:?}"));
+            }
+        }
+        let actual = model.encode(&patches, &guard).unwrap();
+        let mut times = [0f32; 5];
+        for ms in &mut times {
+            let (again, elapsed) = model.run_stage(&patches, VisionStage::Image).unwrap();
+            assert!(again == actual, "non-deterministic encode");
+            *ms = elapsed;
+        }
+        times.sort_by(f32::total_cmp);
+        eprintln!(
+            "cpu_preprocess_ms={cpu:.3} gpu_encode_ms={:.3} samples={times:?}",
+            times[2]
+        );
+        let (s, sm, _) = metrics("SDPA vs FP32", &sdpa, fp32());
+        let (e, em, _) = metrics("eager vs FP32", &eager, fp32());
+        let (b, bm, _) = metrics("BARE vs FP32", &actual, fp32());
+        metrics("BARE vs SDPA", &actual, sdpa.iter().copied().map(float));
+        if !(b >= 0.985 && b >= s.min(e) && bm <= sm.max(em) * 1.05) {
+            failures.push(format!("{w} FP32"));
+        }
     }
-    assert!(expected.is_empty() && ok);
+    let actual = MuseGlimmerImageProcessor::process(&rgb(103, 71)).unwrap();
+    let expected = take_bf16(&mut src, actual.values.len());
+    let (cos, mae, max) = metrics("Lanczos", &actual.values, expected.into_iter().map(float));
+    assert!(src.is_empty() && cos > 0.9995 && mae < 0.005 && max < 0.025);
+    assert!(failures.is_empty(), "failed stages: {failures:?}");
+}
+
+#[test]
+fn partial_tiles() {
+    const M: usize = 17;
+    const N: usize = 19;
+    const K: usize = 64;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let f = VisionKernels::load().unwrap();
+    let s = CudaStream::new().unwrap();
+    let ptr = DeviceBuffer::as_device_ptr;
+    let x: Vec<_> = (0..M * K)
+        .map(|p| {
+            if p / K == 8 {
+                0.
+            } else {
+                ((p * 13 + p / K * 7) % 29) as f32 / 16. - 0.75
+            }
+        })
+        .collect();
+    let a = device(&x.iter().map(|&v| bits(v)).collect::<Vec<_>>());
+    let mx = device(&vec![0u8; M * K / 32 * 66]);
+    let out = device(&vec![0u16; M * N + 1]);
+    let bias = device(&[bits(0.125); N]);
+    let scales: Vec<u8> = (0..N * K / 32).map(|p| 124 + (p % 4) as u8).collect();
+    let scale = device(&scales);
+    let global = device(&[0.5f32]);
+    let local = device(
+        &(0..N * K / 16)
+            .map(|i| if i % 2 == 0 { 56u8 } else { 48 })
+            .collect::<Vec<_>>(),
+    );
+    let code = |i: usize| (i * 3 + i / K * 5) % 4;
+    let fp8 = device(
+        &(0..N * K)
+            .map(|i| [0x38u8, 0xb0, 0x40, 0xbc][code(i)])
+            .collect::<Vec<_>>(),
+    );
+    let fp4 = device(
+        &(0..N * K / 2)
+            .map(|i| {
+                let nib = |p| [2u8, 9, 4, 11][code(p)];
+                nib(i * 2) | (nib(i * 2 + 1) << 4)
+            })
+            .collect::<Vec<_>>(),
+    );
+    let base = |i| [1f32, -0.5, 2., -1.5][code(i)];
+    let bf = device(&(0..N * K).map(|i| bits(base(i))).collect::<Vec<_>>());
+    unsafe {
+        f.split_activation(&s, ptr(&a), ptr(&mx), (M * K) as u32)
+            .unwrap();
+        for kind in 0..4 {
+            if kind == 0 {
+                f.mx_linear(
+                    &s,
+                    ptr(&mx),
+                    ptr(&fp8),
+                    ptr(&scale),
+                    ptr(&bias),
+                    ptr(&out),
+                    17,
+                    19,
+                    64,
+                    0,
+                )
+                .unwrap();
+            } else if kind == 3 {
+                f.dense(
+                    &s,
+                    ptr(&a),
+                    ptr(&bf),
+                    ptr(&bias),
+                    ptr(&out),
+                    17,
+                    19,
+                    64,
+                    0,
+                    0,
+                )
+                .unwrap();
+            } else {
+                let (w, l, g) = if kind == 1 {
+                    (ptr(&fp4), ptr(&local), ptr(&global))
+                } else {
+                    (ptr(&bf), 0, 0)
+                };
+                f.linear(
+                    &s,
+                    ptr(&a),
+                    w,
+                    l,
+                    g,
+                    ptr(&bias),
+                    ptr(&out),
+                    17,
+                    19,
+                    64,
+                    0,
+                    0,
+                )
+                .unwrap();
+            }
+            s.synchronize().unwrap();
+            let got = read(&out, M * N + 1);
+            assert_eq!(got[M * N], 0.);
+            for i in 0..M {
+                for j in 0..N {
+                    let sum = (0..K)
+                        .map(|l| {
+                            let p = j * K + l;
+                            let factor = match kind {
+                                0 => 2f32.powi(i32::from(scales[p / 32]) - 127),
+                                1 => {
+                                    if l % 32 < 16 {
+                                        0.5
+                                    } else {
+                                        0.25
+                                    }
+                                }
+                                _ => 1.,
+                            };
+                            x[i * K + l] * base(p) * factor
+                        })
+                        .sum::<f32>();
+                    assert_eq!(
+                        got[i * N + j],
+                        float(bits(sum + 0.125)),
+                        "kind={kind} row={i} col={j}"
+                    );
+                }
+            }
+        }
+        // The head pitch is fixed at 96. Exercise a 17 x 19 score rectangle
+        // with 64 nonzero features, zero-padding the remaining dimensions.
+        let mut queries = vec![0u16; N * 1536];
+        let mut keys = queries.clone();
+        let mut values = queries.clone();
+        for i in 0..N {
+            for d in 0..K {
+                queries[i * 1536 + d] = bits(if i < M { (i + 1) as f32 / 32. } else { 0. });
+                keys[i * 1536 + d] = bits(i as f32 / 32.);
+            }
+            for d in 0..96 {
+                values[i * 1536 + d] = bits(((i + d) % 11 + 1) as f32);
+            }
+        }
+        let (q, k, v, dst) = (
+            device(&queries),
+            device(&keys),
+            device(&values),
+            device(&queries),
+        );
+        f.flash(&s, ptr(&q), ptr(&k), ptr(&v), ptr(&dst), 0, N as u32)
+            .unwrap();
+        s.synchronize().unwrap();
+        let got = read(&dst, 1536 * N);
+        for i in 0..M {
+            let probs: Vec<_> = (0..N)
+                .map(|j| ((i + 1) as f32 * (j as f32 - 18.) / 16. / 96f32.sqrt()).exp())
+                .collect();
+            for d in 0..96 {
+                let sum = probs
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &p)| float(bits(p)) * float(values[j * 1536 + d]))
+                    .sum::<f32>();
+                let expected = bits(sum / probs.iter().sum::<f32>());
+                assert!(
+                    bits(got[i * 1536 + d]).abs_diff(expected) <= 1,
+                    "flash row={i} dim={d}"
+                );
+            }
+        }
+    }
 }
