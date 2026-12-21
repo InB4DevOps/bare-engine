@@ -72,6 +72,98 @@ pub struct ServeConfig {
     /// `X-Bare-Execution` value sent on every response (execution mode, dense-weight
     /// precision, reordered ops); `None` sends no such header.
     pub execution: Option<String>,
+    /// Operator sampling defaults applied only where a request omits the field.
+    pub sampling_defaults: SamplingDefaults,
+}
+
+/// Server-side sampling defaults (`bare serve --default-*`). Each `Some` field
+/// replaces the built-in default for requests that omit that field; explicit
+/// client values always win.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SamplingDefaults {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    /// `0` disables top-k.
+    pub top_k: Option<usize>,
+    pub presence_penalty: Option<f32>,
+    pub repetition_penalty: Option<f32>,
+}
+
+impl SamplingDefaults {
+    /// Checks every configured field against the OpenAI request ranges.
+    pub fn validate(&self) -> Result<(), String> {
+        fn check(name: &str, value: Option<f32>, ok: impl Fn(f32) -> bool, range: &str) -> Result<(), String> {
+            match value {
+                Some(v) if !v.is_finite() || !ok(v) => {
+                    Err(format!("default {name} must be a finite number in {range}, got {v}"))
+                }
+                _ => Ok(()),
+            }
+        }
+        check("temperature", self.temperature, |v| (0.0..=2.0).contains(&v), "0.0..=2.0")?;
+        check("top_p", self.top_p, |v| (0.0..=1.0).contains(&v), "0.0..=1.0")?;
+        check("presence_penalty", self.presence_penalty, |v| (-2.0..=2.0).contains(&v), "-2.0..=2.0")?;
+        check("repetition_penalty", self.repetition_penalty, |v| v > 0.0 && v <= 4.0, "(0.0, 4.0]")
+    }
+
+    /// True when no default is configured (built-in sampling behavior).
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The configured fields only, as advertised on `GET /v1/models`.
+    pub fn to_json(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        if let Some(t) = self.temperature {
+            map.insert("temperature".into(), json!(t));
+        }
+        if let Some(p) = self.top_p {
+            map.insert("top_p".into(), json!(p));
+        }
+        if let Some(k) = self.top_k {
+            map.insert("top_k".into(), json!(k));
+        }
+        if let Some(p) = self.presence_penalty {
+            map.insert("presence_penalty".into(), json!(p));
+        }
+        if let Some(r) = self.repetition_penalty {
+            map.insert("repetition_penalty".into(), json!(r));
+        }
+        Value::Object(map)
+    }
+}
+
+/// Resolved OpenAI sampling: explicit request values, then server defaults,
+/// then the built-in `0.0 / 1.0 / 0 / 0.0 / 1.0`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ResolvedSampling {
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    presence_penalty: f32,
+    repetition_penalty: f32,
+}
+
+/// Validates the explicit OpenAI sampling fields and resolves omitted ones
+/// against `defaults`. `top_k` `-1` or `0` explicitly disables top-k, overriding
+/// any server default.
+fn resolve_openai_sampling(
+    defaults: &SamplingDefaults,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<i64>,
+    presence_penalty: Option<f32>,
+    repetition_penalty: Option<f32>,
+) -> Result<ResolvedSampling, String> {
+    validate_sampling(temperature, top_p)?;
+    let top_k = validate_penalties(top_k, presence_penalty, repetition_penalty)?;
+    Ok(ResolvedSampling {
+        temperature: temperature.or(defaults.temperature).unwrap_or(0.0),
+        top_p: top_p.or(defaults.top_p).unwrap_or(1.0),
+        top_k: top_k.or(defaults.top_k).unwrap_or(0),
+        presence_penalty: presence_penalty.or(defaults.presence_penalty).unwrap_or(0.0),
+        repetition_penalty: repetition_penalty.or(defaults.repetition_penalty).unwrap_or(1.0),
+    })
 }
 
 impl Default for ServeConfig {
@@ -92,6 +184,7 @@ impl Default for ServeConfig {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             cors_origin: None,
             execution: None,
+            sampling_defaults: SamplingDefaults::default(),
         }
     }
 }
@@ -967,12 +1060,21 @@ fn parse_token_limit(value: Option<&Value>, field: &str, default: usize) -> Resu
     }
 }
 
-fn parse_completion_request(body: &[u8]) -> Result<(CompletionReq, usize), String> {
+fn parse_completion_request(
+    body: &[u8],
+    defaults: &SamplingDefaults,
+) -> Result<(CompletionReq, usize, ResolvedSampling), String> {
     let parsed: CompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     let max_tokens = parse_token_limit(parsed.max_tokens.as_ref(), "max_tokens", default_max_tokens())?;
-    validate_sampling(parsed.temperature, parsed.top_p)?;
-    validate_penalties(parsed.top_k, parsed.presence_penalty, parsed.repetition_penalty)?;
-    Ok((parsed, max_tokens))
+    let sampling = resolve_openai_sampling(
+        defaults,
+        parsed.temperature,
+        parsed.top_p,
+        parsed.top_k,
+        parsed.presence_penalty,
+        parsed.repetition_penalty,
+    )?;
+    Ok((parsed, max_tokens, sampling))
 }
 
 /// OpenAI's ranges: temperature 0..=2 (0 is greedy) and top_p 0..=1.
@@ -986,27 +1088,28 @@ fn validate_sampling(temperature: Option<f32>, top_p: Option<f32>) -> Result<(),
     Ok(())
 }
 
-/// Validated `(top_k, presence_penalty, repetition_penalty)` with defaults applied.
-/// `top_k` 0 or -1 (vLLM's spelling) disables it; `presence_penalty` is OpenAI's
-/// `-2..=2`; `repetition_penalty` must be finite in `(0, 4]`.
+/// Validates explicit `top_k`, `presence_penalty` and `repetition_penalty` and
+/// returns the explicit `top_k` (`-1`, vLLM's spelling, becomes `0`; both disable
+/// it). `presence_penalty` is OpenAI's `-2..=2`; `repetition_penalty` must be
+/// finite in `(0, 4]`.
 fn validate_penalties(
     top_k: Option<i64>,
     presence_penalty: Option<f32>,
     repetition_penalty: Option<f32>,
-) -> Result<(usize, f32, f32), String> {
-    let top_k = match top_k.unwrap_or(0) {
-        -1 => 0,
-        k => usize::try_from(k).map_err(|_| String::from("top_k must be a non-negative integer or -1"))?,
-    };
-    let presence = presence_penalty.unwrap_or(0.0);
-    if !presence.is_finite() || !(-2.0..=2.0).contains(&presence) {
+) -> Result<Option<usize>, String> {
+    let top_k = top_k
+        .map(|k| match k {
+            -1 => Ok(0),
+            k => usize::try_from(k).map_err(|_| String::from("top_k must be a non-negative integer or -1")),
+        })
+        .transpose()?;
+    if presence_penalty.is_some_and(|p| !p.is_finite() || !(-2.0..=2.0).contains(&p)) {
         return Err("presence_penalty must be between -2 and 2".into());
     }
-    let repetition = repetition_penalty.unwrap_or(1.0);
-    if !repetition.is_finite() || repetition <= 0.0 || repetition > 4.0 {
+    if repetition_penalty.is_some_and(|r| !r.is_finite() || r <= 0.0 || r > 4.0) {
         return Err("repetition_penalty must be greater than 0 and at most 4".into());
     }
-    Ok((top_k, presence, repetition))
+    Ok(top_k)
 }
 
 /// Reject what would otherwise generate from an empty or partial prompt.
@@ -1029,7 +1132,15 @@ fn validate_chat_messages(messages: &[Value]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(GenerateParams, Streaming), String> {
+    parse_chat_request_with_defaults::<B>(body, &SamplingDefaults::default())
+}
+
+fn parse_chat_request_with_defaults<B: BatchInferenceBackend>(
+    body: &[u8],
+    defaults: &SamplingDefaults,
+) -> Result<(GenerateParams, Streaming), String> {
     let mut parsed: ChatCompletionReq = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     let max_completion_tokens = parsed
         .max_completion_tokens
@@ -1049,10 +1160,16 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
         max_completion_tokens.or(legacy_max_tokens).unwrap_or_else(default_chat_max_tokens)
     };
     validate_chat_messages(&parsed.messages)?;
-    validate_sampling(parsed.temperature, parsed.top_p)?;
-    let (top_k, presence_penalty, repetition_penalty) =
-        validate_penalties(parsed.top_k, parsed.presence_penalty, parsed.repetition_penalty)?;
-    validate_choices(parsed.n, parsed.stream, parsed.temperature.unwrap_or(0.0))?;
+    let sampling = resolve_openai_sampling(
+        defaults,
+        parsed.temperature,
+        parsed.top_p,
+        parsed.top_k,
+        parsed.presence_penalty,
+        parsed.repetition_penalty,
+    )?;
+    // The resolved temperature, so `n > 1` works with a positive server default.
+    validate_choices(parsed.n, parsed.stream, sampling.temperature)?;
     let thinking = if B::strict_text_api() {
         let kwargs = parsed.chat_template_kwargs.map(serde_json::from_value::<TemplateKwargs>)
             .transpose().map_err(|e| format!("invalid chat_template_kwargs: {e}"))?.unwrap_or_default();
@@ -1099,11 +1216,11 @@ fn parse_chat_request<B: BatchInferenceBackend>(body: &[u8]) -> Result<(Generate
             tool_choice: parsed.tool_choice,
             is_chat: true,
             max_tokens,
-            temperature: parsed.temperature.unwrap_or(0.0),
-            top_p: parsed.top_p.unwrap_or(1.0),
-            top_k,
-            presence_penalty,
-            repetition_penalty,
+            temperature: sampling.temperature,
+            top_p: sampling.top_p,
+            top_k: sampling.top_k,
+            presence_penalty: sampling.presence_penalty,
+            repetition_penalty: sampling.repetition_penalty,
             seed: parsed.seed,
             stop,
             reasoning_effort,
@@ -1731,6 +1848,7 @@ pub fn serve_http_with_config<B: BatchInferenceBackend + Send + 'static>(
     backend: B,
     config: ServeConfig,
 ) -> Result<(), String> {
+    config.sampling_defaults.validate()?;
     let listener =
         TcpListener::bind(bind_addr).map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
     serve_connections(listener.incoming(), backend, config)
@@ -1813,6 +1931,7 @@ pub fn serve_connections<B: BatchInferenceBackend + Send + 'static>(
     if let Some(origin) = config.cors_origin.as_deref() {
         validate_cors_origin(origin)?;
     }
+    config.sampling_defaults.validate()?;
     if let Some(execution) = config.execution.as_deref() {
         validate_execution(execution)?;
     }
@@ -2042,6 +2161,9 @@ fn handle_connection<B: BatchInferenceBackend>(
                     if let Some(effort) = B::default_reasoning_effort() {
                         models["default_reasoning_effort"] = json!(effort);
                     }
+                    if !config.sampling_defaults.is_empty() {
+                        models["default_sampling"] = config.sampling_defaults.to_json();
+                    }
                     write_json_response(&mut stream, "200 OK", &models.to_string());
                 }
                 _ => write_json_response(&mut stream, "404 Not Found", r#"{"error":"not found"}"#),
@@ -2088,14 +2210,14 @@ fn handle_connection<B: BatchInferenceBackend>(
     };
     match route {
         PostRoute::Completions => {
-            let (mut parsed, max_tokens) = match parse_completion_request(&body) {
+            let (mut parsed, max_tokens, sampling) = match parse_completion_request(&body, &config.sampling_defaults) {
                 Ok(v) => v,
                 Err(e) => {
                     write_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &e);
                     return;
                 }
             };
-            if let Err(e) = validate_choices(parsed.n, parsed.stream, parsed.temperature.unwrap_or(0.0)) {
+            if let Err(e) = validate_choices(parsed.n, parsed.stream, sampling.temperature) {
                 write_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &e);
                 return;
             }
@@ -2130,12 +2252,11 @@ fn handle_connection<B: BatchInferenceBackend>(
                 tool_choice: None,
                 is_chat: false,
                 max_tokens,
-                temperature: parsed.temperature.unwrap_or(0.0),
-                top_p: parsed.top_p.unwrap_or(1.0),
-                // Validated by parse_completion_request.
-                top_k: parsed.top_k.map_or(0, |k| usize::try_from(k).unwrap_or(0)),
-                presence_penalty: parsed.presence_penalty.unwrap_or(0.0),
-                repetition_penalty: parsed.repetition_penalty.unwrap_or(1.0),
+                temperature: sampling.temperature,
+                top_p: sampling.top_p,
+                top_k: sampling.top_k,
+                presence_penalty: sampling.presence_penalty,
+                repetition_penalty: sampling.repetition_penalty,
                 seed: parsed.seed,
                 stop,
                 reasoning_effort: 0.0,
@@ -2167,7 +2288,7 @@ fn handle_connection<B: BatchInferenceBackend>(
         }
         PostRoute::Chat => {
             let parsed = reject_visual_request(&body, policy.multimodal_rejection)
-                .and_then(|()| parse_chat_request::<B>(&body))
+                .and_then(|()| parse_chat_request_with_defaults::<B>(&body, &config.sampling_defaults))
                 .and_then(|(params, streaming)| {
                     let wire = policy.ordered_chat
                         .then(|| WireChat::openai(&body, &params))
@@ -2208,6 +2329,7 @@ fn handle_connection<B: BatchInferenceBackend>(
             let parsed = match reject_visual_request(&body, policy.multimodal_rejection)
                 .and_then(|()| anthropic::parse_with_effort(
                     &body, count_only, B::strict_text_api(), B::default_reasoning_effort().unwrap_or(0.0),
+                    &config.sampling_defaults,
                 ))
                 .and_then(|parsed| {
                     B::validate_response_format(&parsed.params.response_format)?;
@@ -3566,11 +3688,11 @@ mod tests {
         let body = json!({"messages":user,"top_k":-1,"repetition_penalty":1e-3});
         let (params, _) = parse_chat_request::<PanicFixture>(body.to_string().as_bytes()).unwrap();
         assert_eq!((params.top_k, params.repetition_penalty), (0, 1e-3));
-        assert_eq!(validate_penalties(None, None, None), Ok((0, 0.0, 1.0)));
+        assert_eq!(validate_penalties(None, None, None), Ok(None));
         assert!(validate_penalties(None, Some(f32::NAN), None).is_err());
         assert!(validate_penalties(None, None, Some(f32::INFINITY)).is_err());
-        let (parsed, _) =
-            parse_completion_request(json!({"prompt":"hi","top_k":7,"presence_penalty":0.5,"repetition_penalty":1.2}).to_string().as_bytes()).unwrap();
+        let (parsed, _, _) =
+            parse_completion_request(json!({"prompt":"hi","top_k":7,"presence_penalty":0.5,"repetition_penalty":1.2}).to_string().as_bytes(), &SamplingDefaults::default()).unwrap();
         assert_eq!((parsed.top_k, parsed.presence_penalty, parsed.repetition_penalty), (Some(7), Some(0.5), Some(1.2)));
         let defaults = GenerateParams::default();
         assert_eq!((defaults.top_k, defaults.presence_penalty, defaults.repetition_penalty), (0, 0.0, 1.0));
@@ -4319,7 +4441,7 @@ mod routing_tests {
     #[test]
     fn completion_accepts_null_token_limit_as_the_default() {
         let body = r#"{"prompt":"Hello","max_tokens":null}"#;
-        let (_, max_tokens) = parse_completion_request(body.as_bytes()).unwrap();
+        let (_, max_tokens, _) = parse_completion_request(body.as_bytes(), &SamplingDefaults::default()).unwrap();
         assert_eq!(max_tokens, 512);
         let (status, response) = exchange(Single, "POST", "/v1/completions", body);
         assert_eq!(status, "HTTP/1.1 200 OK", "{response}");
@@ -4408,5 +4530,247 @@ mod routing_tests {
         let (status, resp) = exchange(StrictSingle, "POST", "/v1/chat/completions", &body);
         assert_eq!(status, "HTTP/1.1 200 OK");
         assert_eq!(serde_json::from_str::<Value>(&resp).unwrap()["model"], "only");
+    }
+}
+
+#[cfg(test)]
+mod sampling_defaults_tests {
+    use super::*;
+
+    type Sampled = (f32, f32, usize, f32, f32);
+    type Seen = Arc<Mutex<Vec<Sampled>>>;
+    type Reply = (String, String, Vec<Sampled>);
+
+    /// Records the resolved sampling of every generation it runs.
+    struct Recorder(Seen);
+
+    impl InferenceBackend for Recorder {
+        fn model_id(&self) -> &str {
+            "fixture"
+        }
+        fn generate_stream(
+            &mut self,
+            p: &GenerateParams,
+            on_event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            self.0.lock().unwrap().push((p.temperature, p.top_p, p.top_k, p.presence_penalty, p.repetition_penalty));
+            on_event(StreamEvent::Start { prompt_tokens: 1, cached_tokens: 0 });
+            on_event(StreamEvent::Content("ok".into()));
+            Ok(GenerateStats { prompt_tokens: 1, completion_tokens: 1, finish_reason: "stop".into(), ..Default::default() })
+        }
+    }
+
+    /// One request against a `Recorder` server: (status line, body, sampling seen).
+    fn exchange(
+        defaults: SamplingDefaults,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> Reply {
+        let seen = Seen::default();
+        let backend = Recorder(seen.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = ServeConfig { sampling_defaults: defaults, ..Default::default() };
+        let server = std::thread::spawn(move || {
+            serve_connections(listener.incoming().take(1), backend, config).unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(client, "{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        server.join().unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let seen = seen.lock().unwrap().clone();
+        (head.lines().next().unwrap().to_owned(), body.to_owned(), seen)
+    }
+
+    fn post(defaults: SamplingDefaults, path: &str, body: Value) -> Reply {
+        exchange(defaults, "POST", path, &body.to_string())
+    }
+
+    fn chat(extra: Value) -> Value {
+        let mut body = json!({"messages":[{"role":"user","content":"hi"}],"max_tokens":4});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body
+    }
+
+    fn completion(extra: Value) -> Value {
+        let mut body = json!({"prompt":"hi","max_tokens":4});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body
+    }
+
+    fn message(extra: Value) -> Value {
+        let mut body = json!({"model":"fixture","max_tokens":4,"messages":[{"role":"user","content":"hi"}]});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        body
+    }
+
+    const CONFIGURED: SamplingDefaults = SamplingDefaults {
+        temperature: Some(0.4),
+        top_p: Some(0.85),
+        top_k: Some(12),
+        presence_penalty: Some(0.3),
+        repetition_penalty: Some(1.05),
+    };
+
+    #[test]
+    fn unset_defaults_keep_builtin_sampling_and_models_body() {
+        let none = SamplingDefaults::default();
+        assert!(none.is_empty());
+        for (path, body) in [("/v1/chat/completions", chat(json!({}))), ("/v1/completions", completion(json!({})))] {
+            let (status, _, seen) = post(none, path, body);
+            assert_eq!(status, "HTTP/1.1 200 OK", "{path}");
+            assert_eq!(seen, [(0.0, 1.0, 0, 0.0, 1.0)], "{path}");
+        }
+        let (status, _, seen) = post(none, "/v1/messages", message(json!({})));
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(seen, [(1.0, 1.0, 0, 0.0, 1.0)]);
+        let (status, body, _) = exchange(none, "GET", "/v1/models", "");
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(body, json!({"object":"list","data":[{"id":"fixture","object":"model","owned_by":"bare"}]}).to_string());
+    }
+
+    #[test]
+    fn configured_defaults_fill_omitted_fields_and_are_advertised() {
+        let expected = (0.4, 0.85, 12, 0.3, 1.05);
+        for (path, body) in [("/v1/chat/completions", chat(json!({}))), ("/v1/completions", completion(json!({})))] {
+            let (status, _, seen) = post(CONFIGURED, path, body);
+            assert_eq!(status, "HTTP/1.1 200 OK", "{path}");
+            assert_eq!(seen, [expected], "{path}");
+        }
+        let (status, _, seen) = post(CONFIGURED, "/v1/messages", message(json!({})));
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(seen, [expected]);
+
+        let (_, body, _) = exchange(CONFIGURED, "GET", "/v1/models", "");
+        let models: Value = serde_json::from_str(&body).unwrap();
+        let advertised = &models["default_sampling"];
+        assert_eq!(advertised["top_k"], 12);
+        assert_eq!(advertised.as_object().unwrap().len(), 5);
+        assert!((advertised["temperature"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+
+        let partial = SamplingDefaults { top_k: Some(8), repetition_penalty: Some(1.0), ..Default::default() };
+        let (_, body, _) = exchange(partial, "GET", "/v1/models", "");
+        let models: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(models["default_sampling"], json!({"top_k":8,"repetition_penalty":1.0}));
+        let (_, _, seen) = post(partial, "/v1/chat/completions", chat(json!({})));
+        assert_eq!(seen, [(0.0, 1.0, 8, 0.0, 1.0)]);
+    }
+
+    #[test]
+    fn explicit_client_values_always_win() {
+        let explicit = json!({"temperature":0.0,"top_p":1.0,"top_k":-1,"presence_penalty":0.0,"repetition_penalty":1.0});
+        for (path, body) in [
+            ("/v1/chat/completions", chat(explicit.clone())),
+            ("/v1/completions", completion(explicit.clone())),
+        ] {
+            let (status, _, seen) = post(CONFIGURED, path, body);
+            assert_eq!(status, "HTTP/1.1 200 OK", "{path}");
+            assert_eq!(seen, [(0.0, 1.0, 0, 0.0, 1.0)], "{path}");
+        }
+        let (_, _, seen) = post(CONFIGURED, "/v1/chat/completions", chat(json!({"top_k":0})));
+        assert_eq!(seen, [(0.4, 0.85, 0, 0.3, 1.05)]);
+        let (_, _, seen) = post(CONFIGURED, "/v1/completions", completion(json!({"top_k":3,"temperature":1.5})));
+        assert_eq!(seen, [(1.5, 0.85, 3, 0.3, 1.05)]);
+        // Invalid explicit values are still rejected even with defaults configured.
+        let (status, _, seen) = post(CONFIGURED, "/v1/chat/completions", chat(json!({"top_k":-2})));
+        assert_eq!(status, "HTTP/1.1 400 Bad Request");
+        assert!(seen.is_empty());
+
+        let (_, _, seen) = post(CONFIGURED, "/v1/messages", message(json!({"temperature":0.0,"top_p":1.0})));
+        assert_eq!(seen, [(0.0, 1.0, 12, 0.3, 1.05)]);
+    }
+
+    #[test]
+    fn n_above_one_uses_the_resolved_temperature() {
+        let warm = SamplingDefaults { temperature: Some(0.7), ..Default::default() };
+        for (path, body) in [
+            ("/v1/chat/completions", chat(json!({"n":2}))),
+            ("/v1/completions", completion(json!({"n":2}))),
+        ] {
+            let (status, resp, seen) = post(warm, path, body.clone());
+            assert_eq!(status, "HTTP/1.1 200 OK", "{path}: {resp}");
+            assert_eq!(serde_json::from_str::<Value>(&resp).unwrap()["choices"].as_array().unwrap().len(), 2);
+            assert!(seen.iter().all(|s| s.0 == 0.7), "{seen:?}");
+            // Greedy by default (or explicitly) still rejects n > 1.
+            let (status, _, _) = post(SamplingDefaults::default(), path, body.clone());
+            assert_eq!(status, "HTTP/1.1 400 Bad Request", "{path}");
+            let mut greedy = body;
+            greedy["temperature"] = json!(0.0);
+            let (status, _, _) = post(warm, path, greedy);
+            assert_eq!(status, "HTTP/1.1 400 Bad Request", "{path}");
+        }
+    }
+
+    #[test]
+    fn anthropic_clamps_server_temperature_but_rejects_client_temperature() {
+        let hot = SamplingDefaults { temperature: Some(1.5), ..Default::default() };
+        let (status, _, seen) = post(hot, "/v1/messages", message(json!({})));
+        assert_eq!(status, "HTTP/1.1 200 OK");
+        assert_eq!(seen, [(1.0, 1.0, 0, 0.0, 1.0)]);
+        let (status, body, seen) = post(hot, "/v1/messages", message(json!({"temperature":1.5})));
+        assert_eq!(status, "HTTP/1.1 400 Bad Request");
+        assert!(body.contains("temperature and top_p must be between 0 and 1"), "{body}");
+        assert!(seen.is_empty());
+        // OpenAI routes accept the same default unclamped.
+        let (_, _, seen) = post(hot, "/v1/chat/completions", chat(json!({})));
+        assert_eq!(seen, [(1.5, 1.0, 0, 0.0, 1.0)]);
+    }
+
+    #[test]
+    fn anthropic_extra_sampling_fields_suppress_server_defaults() {
+        let params = anthropic::parse_with_effort(
+            message(json!({"top_k":5,"presence_penalty":0.0})).to_string().as_bytes(),
+            false,
+            false,
+            0.0,
+            &CONFIGURED,
+        )
+        .unwrap()
+        .params;
+        assert_eq!((params.top_k, params.presence_penalty, params.repetition_penalty), (0, 0.0, 1.05));
+        assert_eq!(params.unsupported_options, ["presence_penalty", "top_k"]);
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_and_non_finite_defaults() {
+        assert!(SamplingDefaults::default().validate().is_ok());
+        assert!(CONFIGURED.validate().is_ok());
+        let edges = SamplingDefaults {
+            temperature: Some(2.0),
+            top_p: Some(0.0),
+            top_k: Some(0),
+            presence_penalty: Some(-2.0),
+            repetition_penalty: Some(4.0),
+        };
+        assert!(edges.validate().is_ok());
+        for bad in [
+            SamplingDefaults { temperature: Some(-0.1), ..Default::default() },
+            SamplingDefaults { temperature: Some(2.01), ..Default::default() },
+            SamplingDefaults { temperature: Some(f32::NAN), ..Default::default() },
+            SamplingDefaults { temperature: Some(f32::INFINITY), ..Default::default() },
+            SamplingDefaults { top_p: Some(1.1), ..Default::default() },
+            SamplingDefaults { top_p: Some(f32::NAN), ..Default::default() },
+            SamplingDefaults { presence_penalty: Some(2.5), ..Default::default() },
+            SamplingDefaults { presence_penalty: Some(f32::NEG_INFINITY), ..Default::default() },
+            SamplingDefaults { repetition_penalty: Some(0.0), ..Default::default() },
+            SamplingDefaults { repetition_penalty: Some(4.5), ..Default::default() },
+            SamplingDefaults { repetition_penalty: Some(f32::INFINITY), ..Default::default() },
+        ] {
+            let err = bad.validate().unwrap_err();
+            assert!(err.starts_with("default "), "{err}");
+        }
+        let err = SamplingDefaults { top_p: Some(1.5), ..Default::default() }.validate().unwrap_err();
+        assert!(err.contains("top_p") && err.contains("0.0..=1.0"), "{err}");
+        // Invalid defaults fail before serving any connection.
+        let config = ServeConfig {
+            sampling_defaults: SamplingDefaults { temperature: Some(3.0), ..Default::default() },
+            ..Default::default()
+        };
+        let err = serve_connections(std::iter::empty(), Recorder(Seen::default()), config).unwrap_err();
+        assert!(err.contains("temperature"), "{err}");
     }
 }

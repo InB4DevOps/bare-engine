@@ -7,7 +7,7 @@ use crate::theme::{
 use crate::{monitor_cli, qwen4_cli, DrafterChoice, EngineOptions, VERSION};
 use bare_model::startup::{self, Event, Step};
 use bare_server::monitor::{LiveMonitor, MonitorSnapshot, UnifiedMemory};
-use bare_server::ServeConfig;
+use bare_server::{SamplingDefaults, ServeConfig};
 use crossterm::event::{self, Event as Input, KeyCode, KeyEventKind, KeyModifiers};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use std::io::{self, IsTerminal, Write};
@@ -44,6 +44,44 @@ fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 
+/// `(sampling, penalties)` dashboard rows for the configured `--default-*` values;
+/// empty when none is set, so the default dashboard is unchanged.
+fn sampling_rows(d: &SamplingDefaults) -> Vec<(&'static str, String)> {
+    let join = |parts: Vec<String>| (!parts.is_empty()).then(|| parts.join(" · "));
+    let sampling = join(
+        [
+            d.temperature.map(|t| format!("T {t}")),
+            d.top_p.map(|p| format!("top-p {p}")),
+            d.top_k.map(|k| format!("top-k {}", if k == 0 { "off".into() } else { k.to_string() })),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+    );
+    let penalties = join(
+        [
+            d.presence_penalty.map(|p| format!("presence {p}")),
+            d.repetition_penalty.map(|r| format!("repetition {r}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+    );
+    [("sampling", sampling), ("penalties", penalties)]
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|v| (key, v)))
+        .collect()
+}
+
+/// Plain-mode startup line for configured sampling defaults, if any.
+fn sampling_line(d: &SamplingDefaults) -> Option<String> {
+    let rows = sampling_rows(d);
+    (!rows.is_empty()).then(|| {
+        let parts: Vec<String> = rows.into_iter().map(|(_, v)| v).collect();
+        format!("  default sampling · {}", parts.join(" · "))
+    })
+}
+
 #[derive(Default)]
 struct Live {
     active: usize,
@@ -60,6 +98,8 @@ struct Screen {
     bind: String,
     auth: bool,
     lanes: usize,
+    /// Operator `--default-*` sampling; shown only when configured.
+    sampling: SamplingDefaults,
     /// `EXACT` or `FAST`, first on the engine line.
     mode: &'static str,
     quant: String,
@@ -111,6 +151,7 @@ impl Screen {
             bind: clean(bind),
             auth,
             lanes,
+            sampling: SamplingDefaults::default(),
             mode: match opts.exec_mode {
                 bare_model::ExecMode::Exact => "EXACT",
                 bare_model::ExecMode::Fast => "FAST",
@@ -479,6 +520,9 @@ impl Screen {
                 (false, false) => "off · open to the network".into(),
             },
         ));
+        for (key, value) in sampling_rows(&self.sampling) {
+            left.push(kv(key, value));
+        }
         if self.lanes > 1 {
             let mut lanes = format!("{}", self.lanes);
             if let Some(n) = self.cache {
@@ -682,6 +726,7 @@ impl Display {
             config.on_listening = Some(ready);
             let mut screen =
                 Screen::new(model, bind, opts, lanes, config.api_key.is_some(), warning);
+            screen.sampling = config.sampling_defaults;
             if preview {
                 screen.quant = "NVFP4 + FP8".into();
                 if screen.adapters.is_empty() {
@@ -700,6 +745,7 @@ impl Display {
             }
             let mut screen =
                 Screen::new(model, bind, opts, lanes, config.api_key.is_some(), warning);
+            screen.sampling = config.sampling_defaults;
             if preview {
                 screen.quant = "NVFP4 + FP8".into();
             }
@@ -711,6 +757,9 @@ impl Display {
                 header.push_str(" · preview, no listener");
             }
             println!("{header}");
+            if let Some(line) = sampling_line(&screen.sampling) {
+                println!("{line}");
+            }
             println!("{}", stamp(Duration::ZERO, &plain_step(&screen, Step::Plan)));
             plain = Some(std::cell::RefCell::new(screen));
             (None, None)
@@ -1536,6 +1585,40 @@ mod tests {
         assert!(idle.iter().any(|r| r.plain().contains("m monitor")));
         assert!(idle.last().unwrap().plain().starts_with("   ● listening    0 active"));
         assert!(idle.iter().all(|r| r.width() <= 60));
+    }
+
+    #[test]
+    fn sampling_defaults_show_only_when_configured() {
+        let mut s = fixture();
+        let plain = |s: &Screen, width| {
+            s.details(width, "⠋", false).iter().map(Row::plain).collect::<Vec<_>>().join("\n")
+        };
+        let unset = plain(&s, 93);
+        assert!(!unset.contains("sampling") && !unset.contains("penalties"));
+        assert_eq!(sampling_line(&s.sampling), None);
+
+        s.sampling = SamplingDefaults {
+            temperature: Some(0.2),
+            top_p: Some(0.8),
+            top_k: Some(8),
+            presence_penalty: Some(0.0),
+            repetition_penalty: Some(1.05),
+        };
+        let text = plain(&s, 93);
+        assert!(text.contains("   sampling   T 0.2 · top-p 0.8 · top-k 8"), "{text}");
+        assert!(text.contains("   penalties  presence 0 · repetition 1.05"), "{text}");
+        for width in [60, 84, 93] {
+            assert!(s.details(width, "⠋", false).iter().all(|r| r.width() <= width));
+        }
+        assert_eq!(
+            sampling_line(&s.sampling).unwrap(),
+            "  default sampling · T 0.2 · top-p 0.8 · top-k 8 · presence 0 · repetition 1.05"
+        );
+
+        s.sampling = SamplingDefaults { top_k: Some(0), ..Default::default() };
+        let text = plain(&s, 93);
+        assert!(text.contains("   sampling   top-k off"), "{text}");
+        assert!(!text.contains("penalties"));
     }
 
     #[test]

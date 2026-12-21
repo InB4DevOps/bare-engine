@@ -191,11 +191,15 @@ fn translate_message(msg: &Value, messages: &mut Vec<Value>, strict_text: bool) 
 
 #[cfg(test)]
 pub(crate) fn parse(body: &[u8], count_only: bool, strict_text: bool) -> Result<Parsed, String> {
-    parse_with_effort(body, count_only, strict_text, 0.0)
+    parse_with_effort(body, count_only, strict_text, 0.0, &crate::SamplingDefaults::default())
 }
 
 pub(crate) fn parse_with_effort(
-    body: &[u8], count_only: bool, strict_text: bool, default_effort: f32,
+    body: &[u8],
+    count_only: bool,
+    strict_text: bool,
+    default_effort: f32,
+    defaults: &crate::SamplingDefaults,
 ) -> Result<Parsed, String> {
     let req: Request = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     if req.model.trim().is_empty() || req.messages.is_empty() {
@@ -206,11 +210,22 @@ pub(crate) fn parse_with_effort(
         None if count_only => 1,
         _ => return Err("max_tokens must be a positive integer".into()),
     };
-    let temperature = req.temperature.unwrap_or(1.0);
-    let top_p = req.top_p.unwrap_or(1.0);
-    if !(0.0..=1.0).contains(&temperature) || !(0.0..=1.0).contains(&top_p) {
+    if [req.temperature, req.top_p].into_iter().flatten().any(|v| !(0.0..=1.0).contains(&v)) {
         return Err("temperature and top_p must be between 0 and 1".into());
     }
+    // Server defaults fill omitted fields only. A server default temperature above
+    // Anthropic's 1.0 ceiling is clamped rather than rejected.
+    let temperature = req.temperature.or(defaults.temperature.map(|t| t.min(1.0))).unwrap_or(1.0);
+    let top_p = req.top_p.or(defaults.top_p).unwrap_or(1.0);
+    // `top_k` and the penalties are not Messages API fields here: a client that sends
+    // them keeps the unsupported-option contract (they stay in `unsupported_options`)
+    // and the server default is not applied over the explicit value.
+    let unset = |key: &str| !req.extra.contains_key(key);
+    let top_k = defaults.top_k.filter(|_| unset("top_k")).unwrap_or(0);
+    let presence_penalty =
+        defaults.presence_penalty.filter(|_| unset("presence_penalty")).unwrap_or(0.0);
+    let repetition_penalty =
+        defaults.repetition_penalty.filter(|_| unset("repetition_penalty")).unwrap_or(1.0);
     if req
         .metadata
         .as_ref()
@@ -344,9 +359,9 @@ pub(crate) fn parse_with_effort(
             max_tokens,
             temperature,
             top_p,
-            top_k: 0,
-            presence_penalty: 0.0,
-            repetition_penalty: 1.0,
+            top_k,
+            presence_penalty,
+            repetition_penalty,
             seed: None,
             stop,
             reasoning_effort,

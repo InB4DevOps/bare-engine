@@ -170,6 +170,52 @@ bare serve "$MODEL" --max-mem-gb 64 --port 8080 \
 - Not supported for this checkpoint: LoRA adapters, FP8 dense projections,
   alternate prefill exactness flags, multi-lane serving and vision video.
 
+## Server sampling defaults
+
+`bare serve` can supply sampling for clients that omit it. Each `--default-*`
+flag (or its `BARE_DEFAULT_*` env var; the flag wins, empty values count as unset)
+fills only the fields a request leaves out. Explicit client values always win,
+including `temperature: 0`, `top_k: 0` / `-1`, `presence_penalty: 0` and
+`repetition_penalty: 1`. Invalid values stop `bare serve` before it loads weights.
+`GET /v1/models` lists the configured values under `default_sampling`.
+`/v1/messages` caps a default temperature above `1.0` at `1.0`.
+
+Recommended for DFlash-2 speculative serving on GB10:
+
+```bash
+bare serve meta-models/Muse-Glimmer-1.5-30B-NVFP4 --drafter dflash2 --mode fast \
+  --default-temperature 0.2 --default-top-p 0.8 --default-top-k 8 \
+  --default-presence-penalty 0.0 --default-repetition-penalty 1.0
+```
+
+| Flag | Env fallback | Range |
+| :--- | :--- | :--- |
+| `--default-temperature` | `BARE_DEFAULT_TEMPERATURE` | `0.0..=2.0` |
+| `--default-top-p` | `BARE_DEFAULT_TOP_P` | `0.0..=1.0` |
+| `--default-top-k` | `BARE_DEFAULT_TOP_K` | `N >= 0`, or `-1` (disabled, same as `0`) |
+| `--default-presence-penalty` | `BARE_DEFAULT_PRESENCE_PENALTY` | `-2.0..=2.0` |
+| `--default-repetition-penalty` | `BARE_DEFAULT_REPETITION_PENALTY` | `(0.0, 4.0]` |
+
+### Sampling sweep (GB10, DFlash-2, FAST)
+
+The baseline was the common agent preset `temperature 0.7 / top_p 0.95 / top_k 20 /
+presence_penalty 0.5 / repetition_penalty 1.05`. The recommended defaults above
+were compared with it:
+
+| Workload | Baseline | Recommended | Change |
+| :--- | ---: | ---: | ---: |
+| Code (decode tok/s) | 57.6 | 69.9 | **+21.3%** |
+| Prose (decode tok/s) | 38.7 | 43.9 | **+13.4%** |
+| Stage 2 `high` reasoning mean (decode tok/s) | 52.4 | 58.6 | **+11.8%** (100.5% of greedy) |
+| DFlash-2 acceptance | 28.1% | 32.1% | +4.0 pts |
+
+- In the paired `T=0.2` Stage 1 ablation, `presence_penalty` and
+  `repetition_penalty` reduced DFlash-2 throughput by up to 9.1 tok/s and acceptance
+  by up to 6.2 points. They are therefore off in the recommended defaults.
+- If long sessions ever start looping, use the balanced fallback
+  `--default-temperature 0.6 --default-top-p 0.8 --default-top-k 10
+  --default-presence-penalty 0.3 --default-repetition-penalty 1.03`.
+
 ## Agent & systemd setup
 
 Turnkey scripts (`start.sh` / `status.sh` / `stop.sh` / `logs.sh`), `.env.example`,

@@ -32,7 +32,7 @@ use bare_runtime::diag::run_system_diag;
 use bare_runtime::mem_guard::{MemoryGuard, MemoryGuardConfig, GIB, MIB};
 use bare_server::{
     serve_http_with_config, BatchInferenceBackend, BatchRequest, GenerateParams, GenerateStats,
-    InferenceBackend, ResponseFormat, ServeConfig, StreamEvent,
+    InferenceBackend, ResponseFormat, SamplingDefaults, ServeConfig, StreamEvent,
 };
 
 mod bench_cli;
@@ -87,6 +87,14 @@ Prefix cache
     --ssd-cache-dir <path>  --ssd-cache-gb <float> (default 32.0)
     --prefix-cache-ram-percent <0..=95> (default 95% of the RAM left after loading,
     minus the OS reserve)
+
+Sampling defaults (only for requests that omit the field; explicit values always win)
+    --default-temperature <0..=2> (default: BARE_DEFAULT_TEMPERATURE)
+    --default-top-p <0..=1> (default: BARE_DEFAULT_TOP_P)
+    --default-top-k <N|-1> (default: BARE_DEFAULT_TOP_K; 0 or -1 disables)
+    --default-presence-penalty <-2..=2> (default: BARE_DEFAULT_PRESENCE_PENALTY)
+    --default-repetition-penalty <(0,4]> (default: BARE_DEFAULT_REPETITION_PENALTY)
+    Unset keeps the built-in defaults. /v1/messages caps the temperature at 1.0.
 
 Network and limits
     --host <addr> (default: BARE_HOST, else 127.0.0.1)  --port <N> (default: 8080)
@@ -3692,11 +3700,19 @@ fn run_serve(args: &[String]) -> Result<(), String> {
 
     let mut engine_options = EngineOptions::default();
     let mut mtp = 0;
+    let mut cli_sampling = SamplingDefaults::default();
     let mut qwen35_flags = qwen35_cli::TargetOnlyFlags::default();
     let mut i = 0;
     while i < args.len() {
         qwen35_flags.observe(&args[i]);
         if engine_options.parse_flag(args, &mut i)? {
+            i += 1;
+            continue;
+        }
+        if let Some(slot) = sampling_default_slot(&args[i]) {
+            let flag = SAMPLING_DEFAULT_FLAGS[slot].0;
+            let raw = parse_str_flag(args, &mut i, flag)?;
+            set_sampling_default(&mut cli_sampling, slot, &raw, &format!("{flag} {raw}"))?;
             i += 1;
             continue;
         }
@@ -3764,6 +3780,8 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    // Fail fast on invalid sampling defaults, before any model resolution or GPU load.
+    serve_config.sampling_defaults = resolve_sampling_defaults(cli_sampling, |var| env::var(var).ok())?;
     engine_options.muse.prefix_slots = prefix_slots;
     let port = u16::try_from(port).map_err(|_| format!("--port must be 0..=65535, got {port}"))?;
     let bind_addr = bare_server::bind_address(&host, port);
@@ -3971,6 +3989,88 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     } else {
         serve_http_with_config(&bind_addr, backend, serve_config)
     }
+}
+
+/// `bare serve` sampling-default flags and their environment fallbacks, in
+/// `SamplingDefaults` field order.
+const SAMPLING_DEFAULT_FLAGS: [(&str, &str); 5] = [
+    ("--default-temperature", "BARE_DEFAULT_TEMPERATURE"),
+    ("--default-top-p", "BARE_DEFAULT_TOP_P"),
+    ("--default-top-k", "BARE_DEFAULT_TOP_K"),
+    ("--default-presence-penalty", "BARE_DEFAULT_PRESENCE_PENALTY"),
+    ("--default-repetition-penalty", "BARE_DEFAULT_REPETITION_PENALTY"),
+];
+
+fn sampling_default_slot(flag: &str) -> Option<usize> {
+    SAMPLING_DEFAULT_FLAGS.iter().position(|(name, _)| *name == flag)
+}
+
+fn sampling_default_is_set(defaults: &SamplingDefaults, slot: usize) -> bool {
+    match slot {
+        0 => defaults.temperature.is_some(),
+        1 => defaults.top_p.is_some(),
+        2 => defaults.top_k.is_some(),
+        3 => defaults.presence_penalty.is_some(),
+        _ => defaults.repetition_penalty.is_some(),
+    }
+}
+
+/// Parses and range-checks one sampling default from `source` (a flag or env var)
+/// into `defaults`. `top_k` takes a non-negative integer or `-1` (disabled, as `0`).
+fn set_sampling_default(
+    defaults: &mut SamplingDefaults,
+    slot: usize,
+    raw: &str,
+    source: &str,
+) -> Result<(), String> {
+    let raw = raw.trim();
+    let float = || {
+        raw.parse::<f32>()
+            .map_err(|_| format!("invalid {source}: expected a number, got {raw:?}"))
+    };
+    let mut one = SamplingDefaults::default();
+    match slot {
+        0 => one.temperature = Some(float()?),
+        1 => one.top_p = Some(float()?),
+        2 => {
+            one.top_k = Some(match raw.parse::<i64>() {
+                Ok(-1) => Some(0),
+                Ok(k) => usize::try_from(k).ok(),
+                Err(_) => None,
+            }
+            .ok_or_else(|| {
+                format!("invalid {source}: expected a non-negative integer or -1, got {raw:?}")
+            })?)
+        }
+        3 => one.presence_penalty = Some(float()?),
+        _ => one.repetition_penalty = Some(float()?),
+    }
+    one.validate().map_err(|e| format!("invalid {source}: {e}"))?;
+    defaults.temperature = one.temperature.or(defaults.temperature);
+    defaults.top_p = one.top_p.or(defaults.top_p);
+    defaults.top_k = one.top_k.or(defaults.top_k);
+    defaults.presence_penalty = one.presence_penalty.or(defaults.presence_penalty);
+    defaults.repetition_penalty = one.repetition_penalty.or(defaults.repetition_penalty);
+    Ok(())
+}
+
+/// CLI `--default-*` values, else non-empty `BARE_DEFAULT_*` env vars, else unset.
+/// An env var is only read (and validated) when its flag was not given.
+fn resolve_sampling_defaults(
+    cli: SamplingDefaults,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<SamplingDefaults, String> {
+    let mut defaults = cli;
+    for (slot, (_, var)) in SAMPLING_DEFAULT_FLAGS.iter().enumerate() {
+        if sampling_default_is_set(&cli, slot) {
+            continue;
+        }
+        if let Some(raw) = env(var).filter(|s| !s.trim().is_empty()) {
+            set_sampling_default(&mut defaults, slot, &raw, &format!("{var}={raw}"))?;
+        }
+    }
+    defaults.validate()?;
+    Ok(defaults)
 }
 
 fn parse_nonzero_usize_flag(args: &[String], i: &mut usize, flag: &str) -> Result<NonZeroUsize, String> {
@@ -4676,6 +4776,10 @@ mod inkling_cli_tests {
             "--port", "--api-key", "--cors-origin", "--max-queue", "--max-connections",
             "--max-connections-per-ip", "--first-byte-timeout-ms", "--body-grace-ms",
             "--body-min-bytes-per-sec", "--verbose", "--no-color", "--theme",
+            "--default-temperature", "--default-top-p", "--default-top-k",
+            "--default-presence-penalty", "--default-repetition-penalty",
+            "BARE_DEFAULT_TEMPERATURE", "BARE_DEFAULT_TOP_P", "BARE_DEFAULT_TOP_K",
+            "BARE_DEFAULT_PRESENCE_PENALTY", "BARE_DEFAULT_REPETITION_PENALTY",
         ] {
             assert!(SERVE_HELP.contains(flag), "{flag}");
         }
@@ -5512,5 +5616,140 @@ mod bench_http_tests {
             3
         );
         std::fs::remove_file(&path3).ok();
+    }
+}
+
+#[cfg(test)]
+mod sampling_default_cli_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> =
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        move |key| map.get(key).cloned()
+    }
+
+    fn cli(flags: &[&str]) -> Result<SamplingDefaults, String> {
+        let args: Vec<String> = flags.iter().map(|s| (*s).to_owned()).collect();
+        let mut defaults = SamplingDefaults::default();
+        let mut i = 0;
+        while i < args.len() {
+            let slot = sampling_default_slot(&args[i]).expect("sampling flag");
+            let flag = SAMPLING_DEFAULT_FLAGS[slot].0;
+            let raw = parse_str_flag(&args, &mut i, flag)?;
+            set_sampling_default(&mut defaults, slot, &raw, &format!("{flag} {raw}"))?;
+            i += 1;
+        }
+        Ok(defaults)
+    }
+
+    const ENV: [(&str, &str); 5] = [
+        ("BARE_DEFAULT_TEMPERATURE", "0.2"),
+        ("BARE_DEFAULT_TOP_P", "0.8"),
+        ("BARE_DEFAULT_TOP_K", "8"),
+        ("BARE_DEFAULT_PRESENCE_PENALTY", "0.0"),
+        ("BARE_DEFAULT_REPETITION_PENALTY", "1.0"),
+    ];
+
+    #[test]
+    fn env_vars_populate_sampling_defaults() {
+        let resolved = resolve_sampling_defaults(SamplingDefaults::default(), env_of(&ENV)).unwrap();
+        assert_eq!(
+            resolved,
+            SamplingDefaults {
+                temperature: Some(0.2),
+                top_p: Some(0.8),
+                top_k: Some(8),
+                presence_penalty: Some(0.0),
+                repetition_penalty: Some(1.0),
+            }
+        );
+        let none = resolve_sampling_defaults(SamplingDefaults::default(), env_of(&[])).unwrap();
+        assert!(none.is_empty());
+        // Empty (or blank) env values count as unset.
+        let blank = [("BARE_DEFAULT_TEMPERATURE", ""), ("BARE_DEFAULT_TOP_K", "  ")];
+        assert!(resolve_sampling_defaults(SamplingDefaults::default(), env_of(&blank)).unwrap().is_empty());
+        let disabled = resolve_sampling_defaults(SamplingDefaults::default(), env_of(&[("BARE_DEFAULT_TOP_K", "-1")]));
+        assert_eq!(disabled.unwrap().top_k, Some(0));
+    }
+
+    #[test]
+    fn cli_flags_override_env_vars() {
+        let flags = cli(&["--default-temperature", "0.4", "--default-top-k", "-1"]).unwrap();
+        let resolved = resolve_sampling_defaults(flags, env_of(&ENV)).unwrap();
+        assert_eq!(resolved.temperature, Some(0.4));
+        assert_eq!(resolved.top_k, Some(0));
+        assert_eq!((resolved.top_p, resolved.presence_penalty, resolved.repetition_penalty), (Some(0.8), Some(0.0), Some(1.0)));
+        let flags = cli(&["--default-top-k", "0"]).unwrap();
+        assert_eq!(resolve_sampling_defaults(flags, env_of(&ENV)).unwrap().top_k, Some(0));
+        // A flag shadows its env var entirely, so an invalid shadowed value is ignored.
+        let flags = cli(&["--default-top-p", "0.9"]).unwrap();
+        let resolved = resolve_sampling_defaults(flags, env_of(&[("BARE_DEFAULT_TOP_P", "nope")])).unwrap();
+        assert_eq!(resolved.top_p, Some(0.9));
+        let flags = cli(&["--default-repetition-penalty", "1.05", "--default-presence-penalty", "-0.5"]).unwrap();
+        assert_eq!((flags.repetition_penalty, flags.presence_penalty), (Some(1.05), Some(-0.5)));
+    }
+
+    #[test]
+    fn invalid_values_fail_with_descriptive_errors() {
+        for (flags, needle) in [
+            (&["--default-temperature", "2.5"][..], "--default-temperature 2.5"),
+            (&["--default-temperature", "NaN"][..], "--default-temperature NaN"),
+            (&["--default-top-p", "inf"][..], "--default-top-p inf"),
+            (&["--default-top-p", "warm"][..], "expected a number"),
+            (&["--default-top-k", "-2"][..], "non-negative integer or -1"),
+            (&["--default-top-k", "1.5"][..], "non-negative integer or -1"),
+            (&["--default-presence-penalty", "3"][..], "presence_penalty"),
+            (&["--default-repetition-penalty", "0"][..], "repetition_penalty"),
+            (&["--default-repetition-penalty"][..], "missing value for --default-repetition-penalty"),
+        ] {
+            let err = cli(flags).unwrap_err();
+            assert!(err.contains(needle), "{flags:?}: {err}");
+        }
+        for (var, value) in [
+            ("BARE_DEFAULT_TEMPERATURE", "-1"),
+            ("BARE_DEFAULT_TOP_P", "1.01"),
+            ("BARE_DEFAULT_TOP_K", "many"),
+            ("BARE_DEFAULT_PRESENCE_PENALTY", "inf"),
+            ("BARE_DEFAULT_REPETITION_PENALTY", "4.5"),
+        ] {
+            let err = resolve_sampling_defaults(SamplingDefaults::default(), env_of(&[(var, value)])).unwrap_err();
+            assert!(err.starts_with(&format!("invalid {var}={value}")), "{err}");
+        }
+    }
+
+    #[test]
+    fn serve_rejects_invalid_defaults_before_resolving_the_model() {
+        // The model path does not exist: the sampling error must come first.
+        for args in [
+            ["/nonexistent/bare-model", "--default-temperature", "9"],
+            ["/nonexistent/bare-model", "--default-top-k", "-7"],
+        ] {
+            let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            let err = run_serve(&args).unwrap_err();
+            assert!(err.contains("--default-"), "{err}");
+        }
+    }
+
+    #[test]
+    fn every_backend_flag_check_accepts_the_sampling_flags() {
+        let args: Vec<String> = [
+            "model", "--default-temperature", "0.2", "--default-top-p", "0.8", "--default-top-k", "-1",
+            "--default-presence-penalty", "0.0", "--default-repetition-penalty", "1.0",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        muse_glimmer_cli::check_flags(&args, false).unwrap();
+        muse_glimmer_cli::check_flags(&args, true).unwrap();
+        let mut flags = qwen35_cli::TargetOnlyFlags::default();
+        for arg in &args {
+            flags.observe(arg);
+        }
+        flags.check().unwrap();
+        for (flag, _) in SAMPLING_DEFAULT_FLAGS {
+            assert!(args.iter().any(|a| a == flag), "{flag}");
+        }
     }
 }

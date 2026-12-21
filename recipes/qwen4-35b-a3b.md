@@ -269,9 +269,46 @@ Structured output accepts `response_format` with `json_schema`.
 `top_p` (default `1.0`), `top_k` (`0`/`-1` = disabled), `presence_penalty` (`-2.0..=2.0`,
 default `0.0`), and `repetition_penalty` (`(0.0..=4.0]`, default `1.0`). Defaults
 (`temperature=0, top_k=0, presence_penalty=0, repetition_penalty=1`) preserve the
-bit-exact `EXACT` greedy path; for interactive/agent harnesses (such as Hermes),
-`temperature=0.7, top_p=0.95, top_k=20, presence_penalty=0.5` is recommended to
-prevent greedy reasoning and tool-calling loops.
+bit-exact `EXACT` greedy path. Agent harnesses such as Hermes should not run greedy,
+because greedy decoding can loop in reasoning and tool calls.
+
+**Server sampling defaults:** use the `--default-*` flags (or the `BARE_DEFAULT_*`
+env vars; the flag wins, empty values count as unset) to set sampling on the server.
+Then every client gets the same tuned sampling without editing its own config.
+The defaults fill only the fields a request leaves out. Explicit client values always
+win, including `temperature: 0`, `top_k: 0` / `-1`, `presence_penalty: 0` and
+`repetition_penalty: 1`. Invalid values stop `bare serve` before it loads weights.
+`GET /v1/models` lists the configured values under `default_sampling`.
+`/v1/messages` caps a default temperature above `1.0` at `1.0`.
+
+| Flag | Env fallback | Range |
+| :--- | :--- | :--- |
+| `--default-temperature` | `BARE_DEFAULT_TEMPERATURE` | `0.0..=2.0` |
+| `--default-top-p` | `BARE_DEFAULT_TOP_P` | `0.0..=1.0` |
+| `--default-top-k` | `BARE_DEFAULT_TOP_K` | `N >= 0`, or `-1` (disabled, same as `0`) |
+| `--default-presence-penalty` | `BARE_DEFAULT_PRESENCE_PENALTY` | `-2.0..=2.0` |
+| `--default-repetition-penalty` | `BARE_DEFAULT_REPETITION_PENALTY` | `(0.0, 4.0]` |
+
+Recommended for speculative agent serving on GB10:
+
+```bash
+target/release/bare serve ~/Qwen4-35B-A3B --fp8-dense --spec --max-seq-len 262144 \
+  --default-temperature 0.4 --default-top-p 0.85 --default-top-k 12 \
+  --default-presence-penalty 0.0 --default-repetition-penalty 1.0
+```
+
+The GB10 sampling sweep (DFlash2) compared these defaults with the earlier
+`0.7 / 0.95 / 20 / presence 0.5 / repetition 1.05` agent preset:
+
+| Workload | Baseline | Recommended | Change |
+| :--- | ---: | ---: | ---: |
+| Code (decode tok/s) | 126.0 | 145.1 | **+15.1%** (+30.8% vs upstream `T=1.0`) |
+| Prose (decode tok/s) | 79.2 | 85.1 | **+7.5%** |
+| Stage 2 `high` reasoning mean (decode tok/s) | 79.8 | 88.1 | **+10.4%** (93.4% of greedy) |
+| DFlash2 acceptance | 60.9% | 67.6% | +6.7 pts |
+
+If long multi-turn agent sessions ever start repeating, an easy fallback is to add
+`--default-presence-penalty 0.2` (or up to `0.3`).
 
 Claude Code:
 
