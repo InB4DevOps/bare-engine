@@ -1,0 +1,450 @@
+[
+ {
+  "mode": "exact",
+  "workload": "Prose",
+  "cap": 128,
+  "dflash2": {
+   "/tmp/bare-f017472-target/release/bare": [
+    {
+     "decode_tok_s": 62.147379226300416,
+     "accept": 31.818181818181817,
+     "mean_k": 0.0,
+     "hash": "814f99741601f72f",
+     "ttft_ms": 379.748111,
+     "tokens": 128,
+     "prefill_tok_s": 429.23189155771735
+    },
+    {
+     "decode_tok_s": 61.89838902580125,
+     "accept": 31.818181818181817,
+     "mean_k": 0.0,
+     "hash": "814f99741601f72f",
+     "ttft_ms": 380.719665,
+     "tokens": 128,
+     "prefill_tok_s": 428.13653978183663
+    }
+   ],
+   "/home/decapostos/bare-engine/target/release/bare": [
+    {
+     "decode_tok_s": 62.038361075696486,
+     "accept": 31.818181818181817,
+     "mean_k": 0.0,
+     "hash": "814f99741601f72f",
+     "ttft_ms": 379.805624,
+     "tokens": 128,
+     "prefill_tok_s": 429.1668940636856
+    },
+    {
+     "decode_tok_s": 62.04263976559557,
+     "accept": 31.818181818181817,
+     "mean_k": 0.0,
+     "hash": "814f99741601f72f",
+     "ttft_ms": 381.6204489999999,
+     "tokens": 128,
+     "prefill_tok_s": 427.1259583366824
+    }
+   ]
+  },
+  "plain": {
+   "decode_tok_s": 13.684035235922677,
+   "accept": 0.0,
+   "mean_k": 0.0,
+   "hash": "814f99741601f72f",
+   "ttft_ms": 373.782331,
+   "tokens": 128,
+   "prefill_tok_s": 436.0826782901089
+  }
+ },
+ {
+  "mode": "exact",
+  "workload": "Rust code",
+  "cap": 128,
+  "dflash2": {
+   "/tmp/bare-f017472-target/release/bare": [
+    {
+     "decode_tok_s": 45.42109788802771,
+     "accept": 21.555555555555557,
+     "mean_k": 0.0,
+     "hash": "a446aecc558d01a9",
+     "ttft_ms": 384.518347,
+     "tokens": 128,
+     "prefill_tok_s": 444.71219990967035
+    },
+    {
+     "decode_tok_s": 45.25371676427939,
+     "accept": 21.555555555555557,
+     "mean_k": 0.0,
+     "hash": "a446aecc558d01a9",
+     "ttft_ms": 384.29712,
+     "tokens": 128,
+     "prefill_tok_s": 444.968205850723
+    }
+   ],
+   "/home/decapostos/bare-engine/target/release/bare": [
+    {
+     "decode_tok_s": 45.497634238196696,
+     "accept": 21.555555555555557,
+     "mean_k": 0.0,
+     "hash": "a446aecc558d01a9",
+     "ttft_ms": 385.67779,
+     "tokens": 128,
+     "prefill_tok_s": 443.3752848459331
+    },
+    {
+     "decode_tok_s": 45.28526616355461,
+     "accept": 21.555555555555557,
+     "mean_k": 0.0,
+     "hash": "a446aecc558d01a9",
+     "ttft_ms": 387.827576,
+     "tokens": 128,
+     "prefill_tok_s": 440.9175896249316
+    }
+   ]
+  },
+  "plain": {
+   "decode_tok_s": 13.71454828077811,
+   "accept": 0.0,
+   "mean_k": 0.0,
+   "hash": "a446aecc558d01a9",
+   "ttft_ms": 375.621905,
+   "tokens": 128,
+   "prefill_tok_s": 455.24501559620177
+  }
+ },
+ {
+  "mode": "exact",
+  "workload": "Math reasoning",
+  "cap": 256,
+  "dflash2": {
+   "/tmp/bare-f017472-target/release/bare": [
+    {
+     "decode_tok_s": 80.51984854542357,
+     "accept": 43.333333333333336,
+     "mean_k": 0.0,
+     "hash": "5b0da49b02bb00f6",
+     "ttft_ms": 395.577751,
+     "tokens": 256,
+     "prefill_tok_s": 437.3350107852755
+    },
+    {
+     "decode_tok_s": 80.60567091006601,
+     "accept": 43.333333333333336,
+     "mean_k": 0.0,
+     "hash": "5b0da49b02bb00f6",
+     "ttft_ms": 392.970501,
+     "tokens": 256,
+     "prefill_tok_s": 440.236606971168
+    }
+   ],
+   "/home/decapostos/bare-engine/target/release/bare": [
+    {
+     "decode_tok_s": 80.51681140707066,
+     "accept": 43.333333333333336,
+     "mean_k": 0.0,
+     "hash": "5b0da49b02bb00f6",
+     "ttft_ms": 392.836471,
+     "tokens": 256,
+     "prefill_tok_s": 440.386809197255
+    },
+    {
+     "decode_tok_s": 80.57212276296347,
+     "accept": 43.333333333333336,
+     "mean_k": 0.0,
+     "hash": "5b0da49b02bb00f6",
+     "ttft_ms": 395.286029,
+     "tokens": 256,
+     "prefill_tok_s": 437.6577650306989
+    }
+   ]
+  },
+  "plain": {
+   "decode_tok_s": 13.662220805872234,
+   "accept": 0.0,
+   "mean_k": 0.0,
+   "hash": "5b0da49b02bb00f6",
+   "ttft_ms": 382.606049,
+   "tokens": 256,
+   "prefill_tok_s": 452.1622186898567
+  }
+ },
+ {
+  "mode": "exact",
+  "workload": "Code copy/edit",
+  "cap": 256,
+  "dflash2": {
+   "/tmp/bare-f017472-target/release/bare": [
+    {
+     "decode_tok_s": 63.88447493514647,
+     "accept": 32.86821705426357,
+     "mean_k": 0.0,
+     "hash": "1ebfa1dee3b8cc31",
+     "ttft_ms": 415.589048,
+     "tokens": 256,
+     "prefill_tok_s": 471.6197429726301
+    },
+    {
+     "decode_tok_s": 63.790824501014626,
+     "accept": 32.86821705426357,
+     "mean_k": 0.0,
+     "hash": "1ebfa1dee3b8cc31",
+     "ttft_ms": 416.568446,
+     "tokens": 256,
+     "prefill_tok_s": 470.5109133493995
+    }
+   ],
+   "/home/decapostos/bare-engine/target/release/bare": [
+    {
+     "decode_tok_s": 63.80074290005367,
+     "accept": 32.86821705426357,
+     "mean_k": 0.0,
+     "hash": "1ebfa1dee3b8cc31",
+     "ttft_ms": 415.853476,
+     "tokens": 256,
+     "prefill_tok_s": 471.31985497699674
+    },
+    {
+     "decode_tok_s": 63.8592295518084,
+     "accept": 32.86821705426357,
+     "mean_k": 0.0,
+     "hash": "1ebfa1dee3b8cc31",
+     "ttft_ms": 416.099438,
+     "tokens": 256,
+     "prefill_tok_s": 471.0412514424016
+    }
+   ]
+  },
+  "plain": {
+   "decode_tok_s": 13.628381415388066,
+   "accept": 0.0,
+   "mean_k": 0.0,
+   "hash": "1ebfa1dee3b8cc31",
+   "ttft_ms": 406.37543,
+   "tokens": 256,
+   "prefill_tok_s": 482.3126240678478
+  }
+ },
+ {
+  "mode": "fast",
+  "workload": "Prose",
+  "cap": 128,
+  "dflash2": {
+   "/tmp/bare-f017472-target/release/bare": [
+    {
+     "decode_tok_s": 72.62681045700032,
+     "accept": 37.89473684210526,
+     "mean_k": 0.0,
+     "hash": "5e8e935280b08188",
+     "ttft_ms": 122.488538,
+     "tokens": 128,
+     "prefill_tok_s": 1330.7367584059173
+    },
+    {
+     "decode_tok_s": 72.74872903015451,
+     "accept": 37.89473684210526,
+     "mean_k": 0.0,
+     "hash": "5e8e935280b08188",
+     "ttft_ms": 124.28841,
+     "tokens": 128,
+     "prefill_tok_s": 1311.4658076324254
+    }
+   ],
+   "/home/decapostos/bare-engine/target/release/bare": [
+    {
+     "decode_tok_s": 73.25090864623151,
+     "accept": 37.89473684210526,
+     "mean_k": 0.0,
+     "hash": "5e8e935280b08188",
+     "ttft_ms": 122.901326,
+     "tokens": 128,
+     "prefill_tok_s": 1326.267220257656
+    },
+    {
+     "decode_tok_s": 73.39806797883548,
+     "accept": 37.89473684210526,
+     "mean_k": 0.0,
+     "hash": "5e8e935280b08188",
+     "ttft_ms": 123.982179,
+     "tokens": 128,
+     "prefill_tok_s": 1314.7050754770166
+    }
+   ]
+  },
+  "plain": {
+   "decode_tok_s": 13.376538178183845,
+   "accept": 0.0,
+   "mean_k": 0.0,
+   "hash": "5e8e935280b08188",
+   "ttft_ms": 117.079302,
+   "tokens": 128,
+   "prefill_tok_s": 1392.2187544302235
+  }
+ },
+ {
+  "mode": "fast",
+  "workload": "Rust code",
+  "cap": 128,
+  "dflash2": {
+   "/tmp/bare-f017472-target/release/bare": [
+    {
+     "decode_tok_s": 60.473275203576904,
+     "accept": 31.515151515151516,
+     "mean_k": 0.0,
+     "hash": "71ae22b2d9009cae",
+     "ttft_ms": 124.116057,
+     "tokens": 128,
+     "prefill_tok_s": 1377.7427686088995
+    },
+    {
+     "decode_tok_s": 60.47782787018161,
+     "accept": 31.515151515151516,
+     "mean_k": 0.0,
+     "hash": "71ae22b2d9009cae",
+     "ttft_ms": 125.089107,
+     "tokens": 128,
+     "prefill_tok_s": 1367.025507664708
+    }
+   ],
+   "/home/decapostos/bare-engine/target/release/bare": [
+    {
+     "decode_tok_s": 61.04460971412133,
+     "accept": 31.515151515151516,
+     "mean_k": 0.0,
+     "hash": "71ae22b2d9009cae",
+     "ttft_ms": 123.936097,
+     "tokens": 128,
+     "prefill_tok_s": 1379.7433043256156
+    },
+    {
+     "decode_tok_s": 60.970720974512375,
+     "accept": 31.515151515151516,
+     "mean_k": 0.0,
+     "hash": "71ae22b2d9009cae",
+     "ttft_ms": 122.037395,
+     "tokens": 128,
+     "prefill_tok_s": 1401.209850472472
+    }
+   ]
+  },
+  "plain": {
+   "decode_tok_s": 13.375352694003787,
+   "accept": 0.0,
+   "mean_k": 0.0,
+   "hash": "71ae22b2d9009cae",
+   "ttft_ms": 117.658651,
+   "tokens": 128,
+   "prefill_tok_s": 1453.3567956681738
+  }
+ },
+ {
+  "mode": "fast",
+  "workload": "Math reasoning",
+  "cap": 256,
+  "dflash2": {
+   "/tmp/bare-f017472-target/release/bare": [
+    {
+     "decode_tok_s": 75.13856616801054,
+     "accept": 39.27927927927928,
+     "mean_k": 0.0,
+     "hash": "1a19ed90621b39e8",
+     "ttft_ms": 123.043294,
+     "tokens": 256,
+     "prefill_tok_s": 1406.009172673807
+    },
+    {
+     "decode_tok_s": 75.08201561893189,
+     "accept": 39.27927927927928,
+     "mean_k": 0.0,
+     "hash": "1a19ed90621b39e8",
+     "ttft_ms": 123.666086,
+     "tokens": 256,
+     "prefill_tok_s": 1398.9284014373998
+    }
+   ],
+   "/home/decapostos/bare-engine/target/release/bare": [
+    {
+     "decode_tok_s": 75.51451689488462,
+     "accept": 39.27927927927928,
+     "mean_k": 0.0,
+     "hash": "1a19ed90621b39e8",
+     "ttft_ms": 123.527754,
+     "tokens": 256,
+     "prefill_tok_s": 1400.4949851188908
+    },
+    {
+     "decode_tok_s": 75.69053371059621,
+     "accept": 39.27927927927928,
+     "mean_k": 0.0,
+     "hash": "1a19ed90621b39e8",
+     "ttft_ms": 123.356311,
+     "tokens": 256,
+     "prefill_tok_s": 1402.4414202853393
+    }
+   ]
+  },
+  "plain": {
+   "decode_tok_s": 13.356371982749154,
+   "accept": 0.0,
+   "mean_k": 0.0,
+   "hash": "1a19ed90621b39e8",
+   "ttft_ms": 117.733438,
+   "tokens": 256,
+   "prefill_tok_s": 1469.421117219052
+  }
+ },
+ {
+  "mode": "fast",
+  "workload": "Code copy/edit",
+  "cap": 256,
+  "dflash2": {
+   "/tmp/bare-f017472-target/release/bare": [
+    {
+     "decode_tok_s": 66.50315238412449,
+     "accept": 33.80952380952381,
+     "mean_k": 0.0,
+     "hash": "25bf0bbcbd4a60d2",
+     "ttft_ms": 127.06372,
+     "tokens": 256,
+     "prefill_tok_s": 1542.5331479355398
+    },
+    {
+     "decode_tok_s": 66.74428431905497,
+     "accept": 33.80952380952381,
+     "mean_k": 0.0,
+     "hash": "25bf0bbcbd4a60d2",
+     "ttft_ms": 127.920604,
+     "tokens": 256,
+     "prefill_tok_s": 1532.2003951763704
+    }
+   ],
+   "/home/decapostos/bare-engine/target/release/bare": [
+    {
+     "decode_tok_s": 66.43262814761616,
+     "accept": 33.80952380952381,
+     "mean_k": 0.0,
+     "hash": "25bf0bbcbd4a60d2",
+     "ttft_ms": 126.276913,
+     "tokens": 256,
+     "prefill_tok_s": 1552.144373374094
+    },
+    {
+     "decode_tok_s": 67.09300899057976,
+     "accept": 33.80952380952381,
+     "mean_k": 0.0,
+     "hash": "25bf0bbcbd4a60d2",
+     "ttft_ms": 124.062126,
+     "tokens": 256,
+     "prefill_tok_s": 1579.853629140613
+    }
+   ]
+  },
+  "plain": {
+   "decode_tok_s": 13.331201367878371,
+   "accept": 0.0,
+   "mean_k": 0.0,
+   "hash": "25bf0bbcbd4a60d2",
+   "ttft_ms": 119.640952,
+   "tokens": 256,
+   "prefill_tok_s": 1638.2350417940506
+  }
+ }
+]

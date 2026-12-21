@@ -1,0 +1,55 @@
+{
+  "rows": [
+    {
+      "workload": "Code Generation",
+      "ttft_ms": 80.75726599999999,
+      "decode_tok_s": 111.61218323559103,
+      "mean_k": 3.4133333333333336,
+      "elapsed_s": 2.402,
+      "output_hash": "f333d6fae07ba00b"
+    },
+    {
+      "workload": "JSON Schema / Tool Calling",
+      "ttft_ms": 60.845591999999996,
+      "decode_tok_s": 107.57891099169476,
+      "mean_k": 3.324675324675325,
+      "elapsed_s": 3.165,
+      "output_hash": "dadf4f8c27ad1984"
+    },
+    {
+      "workload": "Math & Reasoning [high]",
+      "ttft_ms": 65.235651,
+      "decode_tok_s": 164.79387890856984,
+      "mean_k": 5.019607843137255,
+      "elapsed_s": 2.328,
+      "output_hash": "b4fe0965d8f38692"
+    },
+    {
+      "workload": "Long-Form Prose [off]",
+      "ttft_ms": 61.992049,
+      "decode_tok_s": 73.00599016067466,
+      "mean_k": 1.7902097902097902,
+      "elapsed_s": 4.262,
+      "output_hash": "125692661f63e587"
+    },
+    {
+      "workload": "Multi-Turn .bssd Prefix-Cache Hit",
+      "ttft_ms": 60.028940000000006,
+      "decode_tok_s": 126.88729696934148,
+      "mean_k": 3.9411764705882355,
+      "elapsed_s": 1.676,
+      "output_hash": "6419f41604ab3628"
+    },
+    {
+      "workload": "Multi-Turn .bssd Prefix-Cache Hit (warm)",
+      "ttft_ms": 78.615477,
+      "decode_tok_s": 128.31887808423696,
+      "elapsed_s": 2.548,
+      "output_hash": "7459e24ab089cf1e"
+    }
+  ],
+  "gates": {
+    "bssd_warm_equals_cold": true
+  },
+  "generated_at": "2026-12-21T14:47:53"
+}

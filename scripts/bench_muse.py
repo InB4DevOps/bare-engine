@@ -428,7 +428,7 @@ def run_ab(args: argparse.Namespace, ab: list[dict]) -> None:
     for label, prefill, tokens, use_chat, mode in cases:
         prompt = exact_prompt(prefill, args, out_dir) if prefill else (
             "The capital of France is" if label.startswith("pins/") else
-            next(p for l, p, _, _ in WORKLOADS if label.endswith(l))
+            next(p for l, p, _, _ in WORKLOADS if label.split("/")[1] == l)
         )
         engine_ab = label.startswith("prefill/")
         deltas = {"prefill_ms": []} if engine_ab else {

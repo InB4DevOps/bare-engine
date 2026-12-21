@@ -29,7 +29,7 @@
 ## Why BARE
 
 - **Built for one chip.** Every kernel is written for GB10's Blackwell `sm_121a`: block-scaled NVFP4 and MXFP8 Tensor-Core math, with no cuBLAS and no generic fallbacks.
-- **Fast without cutting corners.** On Qwen4-35B-A3B (measured on `v0.9.1`), BARE prefills cold prompts at 3,115 tok/s (2K tokens) and 2,540 tok/s at 128K, and decodes at 138 tok/s on code and 224 tok/s on copy-and-edit. On Muse Glimmer 1.5 30B NVFP4 (`v0.9.4`), opt-in `FAST` mode reaches 2,839 tok/s (2K) and 2,165 tok/s (32K) cold prefill and 52.5–70.4 tok/s `B=16` DFlash-2 decode at ~46–47 W, while `EXACT` matches the baseline bit-for-bit. Speculative decoding is checked token by token, so the output is the same as without it.
+- **Fast without cutting corners.** On Qwen4-35B-A3B (`v0.9.5`, `--fp8-dense` + DFlash2, `temperature: 0`), BARE decodes at 164.8 tok/s on reasoning, 111.6 tok/s on code and 107.6 tok/s on guided JSON, and prefills cold prompts at 3,115 tok/s (2K) and 2,540 tok/s (128K). On Muse Glimmer 1.5 30B NVFP4 (`v0.9.5`), opt-in `FAST` mode decodes at 60.5-75.1 tok/s `B=16` DFlash-2 and prefills at 2,839 tok/s (2K) and 2,165 tok/s (32K), while `EXACT` matches the baseline bit-for-bit. Speculative decoding is checked token by token, so the output is the same as without it. Per-prompt tables: [Qwen4](benchmarks/v0.9.5-qwen4/README.md) and [Muse Glimmer](benchmarks/v0.9.5-muse-glimmer/README.md).
 - **Small and simple.** One ~23 MB binary (7.4 MB tarball), installed with one command. Keep it running in the background with `bare service`.
 - **Fits your tools.** OpenAI and Anthropic APIs, so Claude Code runs on it fully local, plus hot-swappable LoRA adapters, 262K context and an NVMe prefix cache.
 
@@ -163,13 +163,13 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
   <img src="benchmarks/bare-qwen4-prefill-benchmark.png" alt="BARE v0.9 Qwen4-35B-A3B prefill benchmark: 3,115 tok/s at 2K, 2,987 at 8K, 2,837 at 32K, 2,540 at 128K" width="49%">
 </p>
 
-<sub>Qwen4-35B-A3B charts above were measured on v0.9.1 on one DGX Spark, median of 3 runs. The prompts, raw reports and the script are in [benchmarks/v0.9-qwen4](benchmarks/v0.9-qwen4/README.md). Earlier Inkling-2-Mini charts (v0.7) and the version history are in [benchmarks/README.md](benchmarks/README.md).</sub>
+<sub>Qwen4-35B-A3B charts above were measured on v0.9.1 on one DGX Spark, median of 3 runs. The prompts, raw reports and the script are in [benchmarks/v0.9-qwen4](benchmarks/v0.9-qwen4/README.md). Earlier Inkling-2-Mini charts (v0.7) and the version history are in [benchmarks/README.md](benchmarks/README.md). The same decode suite re-measured on `v0.9.5` (code 111.6, guided JSON 107.6, reasoning 164.8, prose 73.0 tok/s) is in [benchmarks/v0.9.5-qwen4](benchmarks/v0.9.5-qwen4/README.md).</sub>
 
 <p align="center">
   <img src="benchmarks/bare-muse-glimmer-1.5-benchmark.png" alt="BARE v0.9.3 Muse Glimmer 1.5 30B NVFP4 benchmark: 69.2 tok/s copy/edit, 56.7 Rust, 51.5 prose, 2,536 tok/s 2K cold prefill, 2,011 tok/s 32K cold prefill" width="78%">
 </p>
 
-<sub>Measured on v0.9.3 on one DGX Spark, interleaved A B C C B A (median of 2 pairs; 1 pair at 32K prefill); `v0.9.4` FAST cold prefill reaches 2,839 tok/s at 2K and 2,165 tok/s at 32K. Summary, chart script, reference JSON, and recipe: [benchmarks/v0.9.3-muse-glimmer](benchmarks/v0.9.3-muse-glimmer/README.md), [muse-glimmer-1.5-30b-nvfp4.json](benchmarks/reference/muse-glimmer-1.5-30b-nvfp4.json), and [recipes/muse-glimmer-1.5-30b-nvfp4.md](recipes/muse-glimmer-1.5-30b-nvfp4.md).</sub>
+<sub>Measured on v0.9.3 on one DGX Spark, interleaved A B C C B A (median of 2 pairs; 1 pair at 32K prefill); `v0.9.4` FAST cold prefill reaches 2,839 tok/s at 2K and 2,165 tok/s at 32K. Summary, chart script, reference JSON, and recipe: [benchmarks/v0.9.3-muse-glimmer](benchmarks/v0.9.3-muse-glimmer/README.md), [muse-glimmer-1.5-30b-nvfp4.json](benchmarks/reference/muse-glimmer-1.5-30b-nvfp4.json), and [recipes/muse-glimmer-1.5-30b-nvfp4.md](recipes/muse-glimmer-1.5-30b-nvfp4.md). `v0.9.5` per-prompt decode (both `EXACT` and `FAST`, with acceptance and output hashes) is in [benchmarks/v0.9.5-muse-glimmer](benchmarks/v0.9.5-muse-glimmer/README.md).</sub>
 
 ---
 
