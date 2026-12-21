@@ -115,11 +115,11 @@ extern "C" __global__ __launch_bounds__(160) void step_down(
 // BF16 activations x NVFP4 weights, as `fused` but on Tensor Cores: 16 rows x 16 channels per
 // warp. The order of the inputs is free, so a lane's four inputs of each MMA come from one
 // 16-input block, and its four blocks of a 256-input stripe are adjacent. Weights then go from
-// DRAM to registers with vector loads, two stripes ahead of the activations.
+// DRAM to registers with vector loads. Prefetch just one stripe to limit register pressure.
 extern "C" __global__ __launch_bounds__(128) void step_fused(const bf *__restrict__ x,
                                                              const __grid_constant__ Segments m,
                                                              int k, int rows, int n) {
-    constexpr int S = 2, C = 2; // Stripes in flight, 8-channel tiles
+    constexpr int C = 2; // 8-channel tiles
     const int lane = threadIdx.x % 32, sub = lane % 4, r = lane / 4;
     const int first = blockIdx.x * 64 + threadIdx.x / 32 * 8 * C;
     const uint4 *w[C];
@@ -138,32 +138,30 @@ extern "C" __global__ __launch_bounds__(128) void step_fused(const bf *__restric
     auto a1 = reinterpret_cast<const uint4 *>(x + (r + 8) * k) + sub * 8;
     const bool has0 = r < rows, has1 = r + 8 < rows;
     float acc[C][4] = {};
-    uint4 wv[S][C][2];
-    unsigned scales[S][C];
-    auto fetch = [&](int i, int s) {
+    uint4 wv[C][2];
+    unsigned scales[C];
+    auto fetch = [&](int i) {
 #pragma unroll
         for (int t = 0; t < C; t++) {
-            wv[s][t][0] = __ldcs(w[t] + i * 8);
-            wv[s][t][1] = __ldcs(w[t] + i * 8 + 1);
-            scales[s][t] = __ldcs(sc[t] + i * 4);
+            wv[t][0] = __ldcs(w[t] + i * 8);
+            wv[t][1] = __ldcs(w[t] + i * 8 + 1);
+            scales[t] = __ldcs(sc[t] + i * 4);
         }
     };
-#pragma unroll
-    for (int s = 0; s < S; s++)
-        if (s < k / 256)
-            fetch(s, s);
-#pragma unroll S
+    if (k >= 256)
+        fetch(0);
+#pragma unroll 1
     for (int i = 0; i < k / 256; i++) {
         uint4 v[C][2];
         unsigned sv[C];
 #pragma unroll
         for (int t = 0; t < C; t++) {
-            v[t][0] = wv[i % S][t][0];
-            v[t][1] = wv[i % S][t][1];
-            sv[t] = scales[i % S][t];
+            v[t][0] = wv[t][0];
+            v[t][1] = wv[t][1];
+            sv[t] = scales[t];
         }
-        if (i + S < k / 256)
-            fetch(i + S, i % S);
+        if (i + 1 < k / 256)
+            fetch(i + 1);
 #pragma unroll
         for (int u = 0; u < 4; u++) {
             uint4 lo[2], hi[2];

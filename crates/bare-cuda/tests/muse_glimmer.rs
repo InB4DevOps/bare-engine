@@ -257,6 +257,24 @@ fn muse_glimmer_scaled_input_norm_and_logits() {
 }
 
 #[test]
+fn muse_glimmer_winners_breaks_capped_ties() {
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let m = MuseGlimmerKernels::load().unwrap();
+    let mut logits = vec![0.; 2048];
+    // Both cap to 20, but the larger raw value is in the lower-numbered lane.
+    logits[1025] = 4096.;
+    logits[3] = 2048.;
+    let head = buffer(&logits);
+    let out = DeviceBuffer::alloc(4).unwrap();
+    m.winners(&s, head.as_device_ptr(), out.as_device_ptr(), 2048, 1)
+        .unwrap();
+    s.synchronize().unwrap();
+    let winner = i32::from_le_bytes(bytes(&out, 4).try_into().unwrap());
+    assert_eq!(winner, 3);
+}
+
+#[test]
 fn muse_glimmer_fused_kernels_match_separate_launches_at_every_width() {
     const K: usize = 6656;
     const N: usize = 64;
@@ -284,6 +302,7 @@ fn muse_glimmer_fused_kernels_match_separate_launches_at_every_width() {
     let outs = [(); 6].map(|()| alloc(16 * N * 2));
     let [a, b, want, fused_a, fused_b, got] = outs.each_ref().map(|o| o.as_device_ptr());
     let quant = alloc(16 * K * 2);
+    let other = alloc(16 * K * 2);
     let (k, n) = (K as i32, N as i32);
     for rows in 1..=16u32 {
         let len = rows as usize * N * 2;
@@ -362,8 +381,6 @@ fn muse_glimmer_fused_kernels_match_separate_launches_at_every_width() {
         m.projection(&s, quant, wp, scp, g0, k, n, a, rows, true)
             .unwrap();
         let (up, up_sc) = (wp + wide, scp + wide / 8);
-        m.projection(&s, quant, up, up_sc, g0 + 4, k, n, b, rows, true)
-            .unwrap();
         let swiglu = || {
             s.synchronize().unwrap();
             let values = |b: &DeviceBuffer| -> Vec<f32> {
@@ -391,22 +408,23 @@ fn muse_glimmer_fused_kernels_match_separate_launches_at_every_width() {
             n,
             out: want,
         };
-        m.gate_up(&s, gate_up, rows).unwrap();
-        assert_eq!(swiglu(), bytes(&outs[2], len), "rows={rows}");
-        if rows == 16 {
-            // Different input scales require separate packed rows for gate and up.
-            let other = alloc(16 * K * 2);
-            let second = other.as_device_ptr();
-            m.pack_int(&s, xp, second, K as u32, rows, 0.3).unwrap();
+        // Different input scales require separate packed rows for gate and up.
+        m.pack_int(&s, xp, other.as_device_ptr(), K as u32, rows, 0.3)
+            .unwrap();
+        for shared in [true, false] {
+            let second = if shared { quant } else { other.as_device_ptr() };
             m.projection(&s, second, up, up_sc, g0 + 4, k, n, b, rows, true)
                 .unwrap();
-            let separate = GateUp {
+            let inputs = GateUp {
                 x: [quant, second],
                 ..gate_up
             };
-            m.gate_up(&s, separate, rows).unwrap();
-            assert_eq!(swiglu(), bytes(&outs[2], len), "separate gate/up inputs");
-
+            m.gate_up(&s, inputs, rows).unwrap();
+            let reference_bytes = swiglu();
+            let got_bytes = bytes(&outs[2], len);
+            assert_eq!(got_bytes, reference_bytes, "rows={rows}, shared={shared}");
+        }
+        if rows == 16 {
             m.projection(&s, xp, wp, scp, g0, k, n, a, rows, false)
                 .unwrap();
             m.projection(&s, xp, up, up_sc, g0 + 4, k, n, b, rows, false)
