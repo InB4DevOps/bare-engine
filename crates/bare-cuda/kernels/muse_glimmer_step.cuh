@@ -148,7 +148,8 @@ extern "C" __global__ __launch_bounds__(128) void step_fused(const bf *__restric
             scales[t] = __ldcs(sc[t] + i * 4);
         }
     };
-    fetch(0);
+    if (k >= 256)
+        fetch(0);
 #pragma unroll 1
     for (int i = 0; i < k / 256; i++) {
         uint4 v[C][2];
@@ -181,11 +182,8 @@ extern "C" __global__ __launch_bounds__(128) void step_fused(const bf *__restric
                     unpack_fp4(mg_fast::word(v[t][u / 2], u % 2 * 2 + j / 2) >> j % 2 * 16, p[0],
                                p[1]);
 #pragma unroll
-                    for (int h = 0; h < 2; h++) {
-                        unsigned l = __float_as_uint(__uint_as_float(p[h] << 16) * scale);
-                        unsigned g = __float_as_uint(__uint_as_float(p[h] & 0xffff0000) * scale);
-                        p[h] = __byte_perm(l, g, 0x7632);
-                    }
+                    for (int h = 0; h < 2; h++)
+                        p[h] = mg_fast::scale_pair(p[h], scale);
                     const uint4 v0 = lo[j / 2], v1 = hi[j / 2];
                     const int at = j % 2 * 2;
                     const uint32_t a[4] = {mg_fast::word(v0, at), mg_fast::word(v1, at),

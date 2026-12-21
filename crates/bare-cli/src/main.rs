@@ -5392,7 +5392,7 @@ mod bench_http_tests {
         assert!(text.contains("ctx-live"), "{text}");
         assert!(text.contains("unknown   ·   DFlash2"), "{text}");
         assert!(text.contains("DFlash2 / spec on"), "{text}");
-        assert!(text.contains("bare v0.9.3"), "{text}");
+        assert!(text.contains("bare v0.9.4"), "{text}");
         assert!(!text.contains("BARE_BENCH_JSON"));
 
         let report: serde_json::Value =
@@ -5400,7 +5400,7 @@ mod bench_http_tests {
         assert_eq!(report["model"], serde_json::json!("ctx-live"));
         assert_eq!(report["quant"], serde_json::json!("unknown"));
         assert_eq!(report["spec"], serde_json::json!(true));
-        assert_eq!(report["bare_version"], serde_json::json!("0.9.3"));
+        assert_eq!(report["bare_version"], serde_json::json!("0.9.4"));
         assert_eq!(report["date"].as_str().unwrap().len(), 10);
         assert_eq!(report["max_ctx"], serde_json::json!(200));
         assert_eq!(report["iters"], serde_json::json!(3));
