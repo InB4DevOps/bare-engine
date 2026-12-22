@@ -91,6 +91,9 @@ pub(super) struct Kernels {
     gqa_split: [*mut c_void; 2],
     gqa_tree: [*mut c_void; 2],
     gqa_split16: [*mut c_void; 2],
+    flash_tree_merge: *mut c_void,
+    flash_tree4: [*mut c_void; 2],
+    flash_tree: [*mut c_void; 2],
     flash_prefill: [*mut c_void; 2],
 }
 
@@ -123,6 +126,9 @@ impl Kernels {
             gqa_split: [get("gqa_split_bf16")?, get("gqa_split_nvfp4")?],
             gqa_tree: [get("gqa_tree_bf16")?, get("gqa_tree_nvfp4")?],
             gqa_split16: [get("gqa_split16_bf16")?, get("gqa_split16_nvfp4")?],
+            flash_tree_merge: get("flash_tree_merge")?,
+            flash_tree4: [get("flash_tree4_bf16")?, get("flash_tree4_nvfp4")?],
+            flash_tree: [get("flash_tree_bf16")?, get("flash_tree_nvfp4")?],
             flash_prefill: [get("flash_prefill_bf16")?, get("flash_prefill_nvfp4")?],
         })
     }
@@ -425,6 +431,52 @@ impl super::MuseGlimmerKernels {
             rows
         )?;
         self.merge(s, a, rows, STREAMS)
+    }
+
+    /// FAST decode uses the same stripe partition even for one row.
+    /// Requires partial_bytes(rows, 6) scratch.
+    pub fn flash_tree(
+        &self,
+        s: &CudaStream,
+        a: &Attention,
+        kv: KvFormat,
+        rows: u32,
+    ) -> Result<(), CudaError> {
+        check_attention(a, rows)?;
+        shape(
+            rows <= 64 && (a.step == 0 || rows <= super::STEP_ROWS as u32),
+            "flash_tree",
+            || format!("invalid flash tree width {rows}"),
+        )?;
+        let args = *a;
+        let splits = 6u32;
+        // 2 KV heads x 6 splits x 4 row groups fill 48 SMs at M=16 and 32.
+        let (f, warps) = if rows <= 16 {
+            (self.prefill.flash_tree4[kv as usize], 4)
+        } else {
+            (self.prefill.flash_tree[kv as usize], 8)
+        };
+        launch!(
+            f,
+            s,
+            2 * splits,
+            rows.div_ceil(warps),
+            32 * warps,
+            args,
+            rows,
+            splits
+        )?;
+        let (partials, gate, out) = (a.partials, a.gate, a.out);
+        launch!(
+            self.prefill.flash_tree_merge,
+            s,
+            16,
+            rows,
+            256,
+            partials,
+            gate,
+            out
+        )
     }
 
     /// FAST causal attention with Tensor Core scores and values. Needs

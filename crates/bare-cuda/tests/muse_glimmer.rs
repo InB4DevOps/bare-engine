@@ -1071,27 +1071,40 @@ fn muse_glimmer_fast_rows_match_at_every_width() {
 
 #[test]
 fn muse_glimmer_tree_parity() {
-    tree_cases(false);
+    tree_cases(false, false);
 }
 
 #[test]
 #[ignore = "CUDA event sweep of split and shared attention including merge"]
 fn muse_glimmer_tree_benchmark() {
-    tree_cases(true);
+    tree_cases(true, false);
 }
 
-fn tree_cases(bench: bool) {
+#[test]
+fn muse_glimmer_flash_tree_parity() {
+    tree_cases(false, true);
+}
+
+#[test]
+#[ignore = "CUDA event sweep including merge"]
+fn muse_glimmer_flash_tree_benchmark() {
+    tree_cases(true, true);
+}
+
+fn tree_cases(bench: bool, flash: bool) {
     use bare_cuda::CudaEvent;
     let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
     let s = CudaStream::new().unwrap();
     let m = MuseGlimmerKernels::load().unwrap();
     let [q, gate] = [41, 52].map(|seed| buffer(&noise(64 * 4096, seed)));
     let out = DeviceBuffer::alloc(64 * 8192).unwrap();
-    let partials = DeviceBuffer::alloc(MuseGlimmerKernels::partial_bytes(64, 8)).unwrap();
+    let partials = DeviceBuffer::alloc(MuseGlimmerKernels::partial_bytes(64, 12)).unwrap();
     let positions: &[i32] = if bench {
         &[64, 128, 256, 512, 2048, 8192, 32768]
     } else {
-        &[0, 128, 2040, 2048, 2113, 2170, 4096, 8192]
+        &[
+            0, 1, 7, 17, 31, 32, 64, 128, 2040, 2048, 2113, 2170, 4096, 8192,
+        ]
     };
     let parents = [-1, 0, 0, 1, 2, 2, 4, 5, 6, 8, 8, 10, 11, 12, 12, 14];
     let chain: Vec<_> = (-1..15).collect();
@@ -1130,6 +1143,8 @@ fn tree_cases(bench: bool) {
                 .unwrap_or(&history)
                 .each_ref()
                 .map(|d| d.as_device_ptr());
+            let reference =
+                [(); 2].map(|_| DeviceBuffer::alloc(format.plane_bytes(cap as usize)).unwrap());
             for &pos in positions {
                 for n in (1usize..=16).chain([32, 48, 64]) {
                     for kind in if n > 16 {
@@ -1139,7 +1154,7 @@ fn tree_cases(bench: bool) {
                     } else {
                         0..3
                     } {
-                        let device = (kind != 0).then(|| {
+                        let path = (kind != 0).then(|| {
                             let mut step = tile(
                                 pos,
                                 if kind == 1 {
@@ -1155,8 +1170,9 @@ fn tree_cases(bench: bool) {
                                     }
                                 }
                             }
-                            upload_step(&step)
+                            step
                         });
+                        let device = path.as_ref().map(upload_step);
                         let a = Attention {
                             q: q.as_device_ptr(),
                             keys,
@@ -1170,7 +1186,11 @@ fn tree_cases(bench: bool) {
                             window,
                         };
                         let run = |tree: bool| {
-                            if tree {
+                            if tree && flash {
+                                m.flash_tree(&s, &a, format, n as u32).unwrap()
+                            } else if tree
+                                || (flash && format == KvFormat::Nvfp4 && (10..=16).contains(&n))
+                            {
                                 m.gqa_tree(&s, &a, format, n as u32).unwrap()
                             } else {
                                 m.gqa_attention(&s, &a, format, n as u32, true).unwrap()
@@ -1181,27 +1201,105 @@ fn tree_cases(bench: bool) {
                             s.synchronize().unwrap();
                             bytes(&out, n * 8192)
                         };
-                        let want = read(false);
-                        copy_to_device_sync(a.out, &vec![0xff; n * 8192]).unwrap();
-                        let got = read(true);
-                        if let Some(i) = want.iter().zip(&got).position(|(a, b)| a != b) {
-                            panic!(
-                                "{format:?} {window} {pos} {n} {kind} byte {i}: {} vs {}",
-                                want[i], got[i]
-                            );
-                        }
-                        if !bench && kind == 1 && n == 16 && pos == 128 {
-                            let graph = bare_cuda::CudaGraphExec::capture(&s, || {
-                                m.gqa_tree(&s, &a, format, 16)
-                            })
-                            .unwrap();
-                            for step in [tile(2170, &chain), tile(4096, &parents)] {
-                                copy_to_device_sync(a.step, step_bytes(&step)).unwrap();
-                                let expected = read(false);
-                                copy_to_device_sync(a.out, &vec![0xff; n * 8192]).unwrap();
-                                graph.launch(&s).unwrap();
-                                s.synchronize().unwrap();
-                                assert!(expected == bytes(&out, n * 8192));
+                        // Independently linearize each branch in physical KV, including
+                        // both NVFP4 planes. M=1 sees no Step or sibling slots.
+                        let single = |step: Option<&Step>| {
+                            if step.is_some() {
+                                for (dst, src) in reference.iter().zip([keys, values]) {
+                                    bare_cuda::copy_device_async(
+                                        dst.as_device_ptr(),
+                                        src,
+                                        format.plane_bytes(cap as usize),
+                                        &s,
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                            for row in 0..n {
+                                let mut one = Attention {
+                                    q: a.q + row as u64 * 8192,
+                                    gate: a.gate + row as u64 * 8192,
+                                    out: a.out + row as u64 * 8192,
+                                    step: 0,
+                                    pos: pos + row as i32,
+                                    ..a
+                                };
+                                if let Some(st) = step {
+                                    one.pos = st.pos + st.depth[row];
+                                    [one.keys, one.values] =
+                                        reference.each_ref().map(|d| d.as_device_ptr());
+                                    for d in 0..=st.depth[row] as usize {
+                                        let src = ((st.pos + st.anc[row][d] as i32) % cap) as u64;
+                                        let dst = ((st.pos + d as i32) % cap) as u64;
+                                        for (to, from) in [(one.keys, keys), (one.values, values)] {
+                                            let copy = |base: u64, len: u64| {
+                                                bare_cuda::copy_device_async(
+                                                    to + base + dst * len,
+                                                    from + base + src * len,
+                                                    len as usize,
+                                                    &s,
+                                                )
+                                                .unwrap()
+                                            };
+                                            if format == KvFormat::Nvfp4 {
+                                                copy(0, 128);
+                                                copy(cap as u64 * 128, 16);
+                                            } else {
+                                                copy(0, 512);
+                                            }
+                                        }
+                                    }
+                                }
+                                m.flash_tree(&s, &one, format, 1).unwrap();
+                            }
+                            s.synchronize().unwrap();
+                            bytes(&out, n * 8192)
+                        };
+                        if flash && bench {
+                            read(false);
+                            read(true);
+                        } else {
+                            let want = if flash {
+                                single(path.as_ref())
+                            } else {
+                                read(false)
+                            };
+                            copy_to_device_sync(a.out, &vec![0xff; n * 8192]).unwrap();
+                            let got = read(true);
+                            if flash {
+                                assert!(got
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .all(|x| u16::from_le_bytes(*x) & 0x7f80 != 0x7f80));
+                            }
+                            if let Some(i) = want.iter().zip(&got).position(|(a, b)| a != b) {
+                                panic!(
+                                    "{format:?} {window} {pos} {n} {kind} byte {i}: {} vs {}",
+                                    want[i], got[i]
+                                );
+                            }
+                            if !bench && kind == 1 && n == 16 && pos == 128 {
+                                let graph = bare_cuda::CudaGraphExec::capture(&s, || {
+                                    if flash {
+                                        m.flash_tree(&s, &a, format, 16)
+                                    } else {
+                                        m.gqa_tree(&s, &a, format, 16)
+                                    }
+                                })
+                                .unwrap();
+                                for step in [tile(2170, &chain), tile(4096, &parents)] {
+                                    copy_to_device_sync(a.step, step_bytes(&step)).unwrap();
+                                    let expected = if flash {
+                                        single(Some(&step))
+                                    } else {
+                                        read(false)
+                                    };
+                                    copy_to_device_sync(a.out, &vec![0xff; n * 8192]).unwrap();
+                                    graph.launch(&s).unwrap();
+                                    s.synchronize().unwrap();
+                                    assert!(expected == bytes(&out, n * 8192));
+                                }
                             }
                         }
                         if bench {
