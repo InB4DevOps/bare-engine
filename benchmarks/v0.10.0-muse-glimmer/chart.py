@@ -270,10 +270,10 @@ def render(out_path):
         },
         {
             "label": "PROSE",
-            "desc": "Technical prose · M=32 · NVFP4 KV · greedy",
-            "value": "53.5",
+            "desc": "Frozen Prose (128 tok) · M=64 wide-tree · BF16 KV · greedy",
+            "value": "71.3",
             "unit": "tok/s",
-            "frac": 53.5 / 272.0,
+            "frac": 71.3 / 272.0,
         },
     ]
     bottom = table_card(

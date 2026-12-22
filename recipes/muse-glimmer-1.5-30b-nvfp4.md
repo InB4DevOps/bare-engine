@@ -433,10 +433,13 @@ NVFP4, opt-in co-drafter), a 39.7× parallel workspace suffix index
 binding (`0 / 808,192` differing bytes on request #1). Peak default `FAST`
 measurements: **272.0 tok/s** copy/edit (`M=64` BF16), **184.1 tok/s** JSON
 schema (`M=64` BF16), **91.2 tok/s** agentic Rust debug (`M=32` NVFP4; `77.8`
-greedy 768-tok Rust edit), and **53.5 tok/s** prose (`M=32` NVFP4), with
-**0 differing tokens/logits** across `M=1, 16, 32, 48, 64` and unchanged
-`EXACT` hashes (`3e6fceddff6aade1` / `b564c84f2ab56665`). Full tables and the
-24,576-prediction held-out quality report:
+greedy 768-tok Rust edit), and **71.3 tok/s** frozen prose (`+6.6%` vs paired
+`v0.9.5`; harder `tech_prose` `53.5 tok/s` `M=32` NVFP4, 32K Prose `50.8 tok/s`
+`+32.4%`), with **0 differing tokens/logits** across `M=1, 16, 32, 48, 64` and
+unchanged `EXACT` hashes (`3e6fceddff6aade1` / `b564c84f2ab56665`). Full tables
+(including the frozen `v0.9.5` vs `v0.10.0` A/B where pooled decode rose
+`65.52 → 68.74 tok/s`, `+4.9%`, with `Math reasoning` `-11.8%` on a divergent
+`FAST` trajectory) and the 24,576-prediction held-out quality report:
 [`../benchmarks/v0.10.0-muse-glimmer/README.md`](../benchmarks/v0.10.0-muse-glimmer/README.md).
 
 ## Earlier GB10 benchmarks (v0.9.3 integration)

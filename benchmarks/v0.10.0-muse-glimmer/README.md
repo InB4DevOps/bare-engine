@@ -14,8 +14,28 @@ in this release landed across PRs `#57–#63` since `v0.9.5` (`12ba603`).
 | Decode (copy/edit) | **272.0 tok/s** | `M=64` wide-tree, BF16 KV, 384-token reply |
 | Structured JSON schema | **184.1 tok/s** | `M=64` wide-tree, BF16 KV, 768-token reply, sampled `0.2/0.8/8` (`180.8` greedy) |
 | Code (Rust) | **91.2 tok/s** | Multi-turn agentic Rust debug, `M=32`, NVFP4 KV, sampled `0.2/0.8/8` (`77.8` greedy on 768-token `rust_edit_3turn`) |
-| Prose | **53.5 tok/s** | Technical prose, `M=32`, NVFP4 KV, greedy (`50.8` at 32K NVFP4 greedy) |
+| Prose | **71.3 tok/s** | Frozen `scripts/bench_muse.py` `Prose` (128 tok, `M=64`, BF16 KV, greedy, `+6.6%` vs paired `v0.9.5`); harder `tech_prose` peaked at `53.5` (`M=32` NVFP4) and 32K Prose at `50.8` (`+32.4%`) |
 | Cold prefill (2K / 8K / 32K) | **2,839 / 2,611 / 2,165 tok/s** | Uncached 1,024-row TMA/NVFP4 + Flash (unchanged from `v0.9.4`; `0.721 s` TTFT at 2K) |
+
+## Apples-to-apples decode (`v0.9.5` vs `v0.10.0`, frozen `scripts/bench_muse.py` prompts)
+
+Measured on `2026-12-22` (chat template embeds today's date, vs `2026-12-21` in
+`v0.9.5`'s README), interleaved `A B B A` (`2` runs/arm/workload) with
+`--warmup 0 --iters 1 --max-mem-gb 40 --max-seq-len 40960 --mode fast --chat`
+comparing `v0.9.5` (`12ba603`, `B=16`) against `v0.10.0` (`2885f48`, default
+`M=64`, co-drafter off). Raw data: [`muse-decode-v0.10.0-ab.json`](muse-decode-v0.10.0-ab.json).
+
+| Workload | Cap | `v0.9.5` (`B=16`) | `v0.10.0` (`M=64`) | Change | Accept A/B | Plain `M=1` | Output hash (`v0.9.5` / `v0.10.0`) | `plain==dflash2` |
+| :--- | ---: | ---: | ---: | ---: | :---: | ---: | :--- | :---: |
+| Prose | 128 | 66.91 | **71.34** | **+6.63%** (`1.066×`) | 35.3% / 9.6% | 13.45 | `7889dabd0b2ad912` / `f1c24db19a29368f` | PASS |
+| Rust code | 128 | 53.53 | **61.65** | **+15.16%** (`1.152×`) | 25.9% / 8.4% | 13.43 | `21dbba85d7786e0d` / `31b7499d6bc86169` | PASS |
+| Math reasoning | 256 | 79.71 | 70.35 | -11.75% (`0.883×`) | 41.9% / 9.9% | 13.41 | `9f280dfd437e85ae` / `0bcab0fbb7b3ac6e` | PASS |
+| Code copy/edit | 256 | 60.87 | **69.89** | **+14.81%** (`1.148×`) | 30.6% / 9.7% | 13.39 | `6d0ff571b0c54f6f` / `311246949c9c327e` | PASS |
+
+- **Pooled (`Σ tokens / Σ seconds`):** `65.52 → 68.74 tok/s` (**+4.91%**, `1.049×`).
+- **Acceptance denominator note:** `accept_rate_pct` divides accepted tokens by `rounds × (M − 1)` (`15` for `B=16`, `63` for `M=64`), so `9.6%` at `M=64` corresponds to `~6.05` accepted tokens/round vs `~5.30` at `B=16` (`35.3%`).
+- **Output hashes:** `v0.10.0` `plain == dflash2` matched **4/4** (`PASS`). Hashes differ between `v0.9.5` and `v0.10.0` because `FAST` `flash_tree` reorders floating-point sums; on `Math reasoning`, the divergent trajectory happened to emit less repetitive phrasing (`~6.26` vs `~6.29` accepted/round at `M=64`'s slightly longer round time).
+- **Separate `--verify-width 32` spot check (not in default table):** `Prose` `68.47 tok/s`, `Rust code` `62.47 tok/s` (same `v0.10.0` hashes).
 
 ## `flash_tree` Tensor Core attention (`FAST` only, PR #60)
 
@@ -99,6 +119,7 @@ Bit-exact 6-row historical KV sharing for `EXACT` NVFP4 KV verification
 ## Files
 
 - `chart.py`: renders [`../bare-v0.10.0-muse-glimmer-benchmark.png`](../bare-v0.10.0-muse-glimmer-benchmark.png).
+- `muse-decode-v0.10.0-ab.json`: raw A/B/B/A JSON for the frozen `scripts/bench_muse.py` table above.
 - [`../../scripts/bench_muse.py`](../../scripts/bench_muse.py): multi-context A/B harness (`--suite v010`, PR #62).
 - [`../../recipes/muse-glimmer-1.5-30b-nvfp4.md`](../../recipes/muse-glimmer-1.5-30b-nvfp4.md): full setup guide and CLI reference.
 - Previous Muse Glimmer records: [`../v0.9.5-muse-glimmer/README.md`](../v0.9.5-muse-glimmer/README.md) and [`../v0.9.3-muse-glimmer/README.md`](../v0.9.3-muse-glimmer/README.md).
