@@ -2,14 +2,14 @@
 use crate::{CudaError, CudaModule, CudaStream};
 use std::ffi::c_void;
 
-/// Rows in the widest decode tile.
-pub const STEP_ROWS: usize = 16;
+/// Rows in the widest verification tile.
+pub const STEP_ROWS: usize = 64;
 
 /// A decode tile. Row `r` uses KV slot `pos + r` and RoPE position `pos + depth[r]`;
 /// `anc[r][d]` is the row holding its ancestor at depth `d`. Layout of `Step` in
 /// `muse_glimmer_decode.cuh`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Step {
     pub pos: i32,
     pub rows: i32,
@@ -22,6 +22,24 @@ pub struct Step {
     pub preds: [i32; STEP_ROWS],
     pub prob: [f32; STEP_ROWS],
     pub anc: [[u8; STEP_ROWS]; STEP_ROWS],
+}
+impl Default for Step {
+    fn default() -> Self {
+        let zero = [0; STEP_ROWS];
+        Self {
+            pos: 0,
+            rows: 0,
+            base: 0,
+            keep: 0,
+            ids: zero,
+            parent: zero,
+            depth: zero,
+            path: zero,
+            preds: zero,
+            prob: [0.; STEP_ROWS],
+            anc: [[0; STEP_ROWS]; STEP_ROWS],
+        }
+    }
 }
 impl Step {
     pub const IDS: u64 = std::mem::offset_of!(Step, ids) as u64;
@@ -41,12 +59,21 @@ impl Step {
         crate::copy_from_device_on_stream(bytes, ptr, stream)?;
         Ok(step)
     }
+
+    /// Replace the device tile. No queued work may still use it.
+    pub fn write(&self, ptr: u64) -> Result<(), CudaError> {
+        // SAFETY: Step is padding-free plain data.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(std::ptr::from_ref(self).cast(), std::mem::size_of::<Self>())
+        };
+        crate::copy_to_device_sync(ptr, bytes)
+    }
 }
 
 /// Host inputs of one tile: the kept path of the previous tile at `base`, and a chain of
 /// `rows` tokens at `pos`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Begin {
     pub pos: i32,
     pub rows: i32,
@@ -54,6 +81,19 @@ pub struct Begin {
     pub keep: i32,
     pub ids: [i32; STEP_ROWS],
     pub path: [i32; STEP_ROWS],
+}
+
+impl Default for Begin {
+    fn default() -> Self {
+        Self {
+            pos: 0,
+            rows: 0,
+            base: 0,
+            keep: 0,
+            ids: [0; STEP_ROWS],
+            path: [0; STEP_ROWS],
+        }
+    }
 }
 
 /// Up to four matrices with consecutive rows in memory; `end` is cumulative.
@@ -444,10 +484,11 @@ impl MuseGlimmerKernels {
     }
 
     pub fn begin(&self, s: &CudaStream, step: u64, begin: Begin) -> Result<(), CudaError> {
-        launch!(self.begin_step, s, 1, 1, 16, step, begin)
+        launch!(self.begin_step, s, 1, 1, STEP_ROWS as u32, step, begin)
     }
 
-    /// Move the kept path of a tile in every ring and in its `[16, 5, 6656]` taps.
+    /// Move the kept path of a tile in every ring and in its
+    /// `[STEP_ROWS, 5, 6656]` taps.
     pub fn commit(
         &self,
         s: &CudaStream,
@@ -603,7 +644,8 @@ impl MuseGlimmerKernels {
             out
         )
     }
-    /// Grow a tile from its anchor. `chain` limits it to one greedy chain; zero builds a tree.
+    /// Grow a tile from its anchor. `chain` limits it to one greedy chain; zero builds a tree
+    /// of up to `budget` rows, in order of falling probability.
     pub fn draft_tree(
         &self,
         s: &CudaStream,
@@ -617,7 +659,10 @@ impl MuseGlimmerKernels {
         split: i32,
         gap: i32,
         chain: i32,
+        budget: i32,
     ) -> Result<(), CudaError> {
+        assert!((0..STEP_ROWS as i32).contains(&chain));
+        assert!((2..=STEP_ROWS as i32).contains(&budget));
         launch!(
             self.draft_tree,
             s,
@@ -633,7 +678,8 @@ impl MuseGlimmerKernels {
             vocab,
             split,
             gap,
-            chain
+            chain,
+            budget
         )
     }
     /// Embed the anchor of `step` followed by `rows - 1` mask tokens.

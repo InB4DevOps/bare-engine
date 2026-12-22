@@ -1,6 +1,10 @@
 //! The assistant shares the target's raw embeddings, LM head and tile workspace.
 //! Its non-causal proposal KV is overwritten by causal target features on settle.
 use super::*;
+use crate::codrafter::{
+    CalibCandidate, MultiSourceSuffix, SessionCalibrator, SessionSuffixIndex, SuffixCandidate,
+    SuffixQueryScratch, SuffixSource,
+};
 
 pub(super) const TAPS: [usize; 5] = [1, 13, 25, 37, 49];
 const MASK: u32 = 201818;
@@ -70,7 +74,7 @@ impl Draft {
         let cfg = read_json(&dir.join("config.json"))?;
         let d = &cfg["dflash_config"];
         let quant = &cfg["quantization_config"];
-        if steps >= B
+        if steps >= DRAFT_B
             || cfg["architectures"] != serde_json::json!(["DFlash2DraftModel"])
             || cfg["hidden_size"] != H
             || cfg["intermediate_size"] != I
@@ -84,7 +88,7 @@ impl Draft {
             || cfg["sliding_window"] != WINDOW
             || cfg["rope_parameters"]["rope_theta"].as_f64() != Some(500000.)
             || cfg["rms_norm_eps"].as_f64() != Some(1e-5)
-            || d["block_size"] != B
+            || d["block_size"] != DRAFT_B
             || d["mask_token_id"] != MASK
             || d["target_layer_ids"] != serde_json::json!(TAPS)
             || d["conv_kernel_size"] != 2
@@ -211,10 +215,11 @@ impl Draft {
         }
         Ok(())
     }
-    /// Replace the anchor-only device tile with a proposal.
-    pub(super) fn propose(&self, e: &MuseGlimmerEngine) -> Result<(), CudaError> {
+    /// Replace the anchor-only device tile with a proposal of up to `rows` rows. The assistant
+    /// always scores one block of `DRAFT_B` rows; wider trees keep more of its candidates.
+    pub(super) fn propose(&self, e: &MuseGlimmerEngine, rows: usize) -> Result<(), CudaError> {
         let s = &e.stream;
-        let (n, m, h) = (B as u32, B as i32, H as i32);
+        let (n, m, h) = (DRAFT_B as u32, DRAFT_B as i32, H as i32);
         let [x, norm, tmp, q, _, _, _, attn, ff, up_out, _, head] = e.scratch;
         let [k, v, conv, delta, hproj, topval, topid, sv, si, _] = self.temp;
         let tile = (e.step, 0);
@@ -297,7 +302,564 @@ impl Draft {
             split,
             gap,
             self.steps as i32,
+            rows as i32,
         )
+    }
+}
+
+/// A success rate that starts at a prior and follows recent rounds.
+#[derive(Clone, Copy)]
+struct Rate {
+    hits: f32,
+    tries: f32,
+}
+impl Rate {
+    fn prior(p: f32) -> Self {
+        Self {
+            hits: 4. * p,
+            tries: 4.,
+        }
+    }
+    fn observe(&mut self, hits: usize, tries: usize) {
+        const DECAY: f32 = 0.95;
+        if tries > 0 {
+            self.hits = self.hits * DECAY + hits as f32;
+            self.tries = self.tries * DECAY + tries as f32;
+        }
+    }
+    fn get(self) -> f32 {
+        self.hits / self.tries
+    }
+}
+
+/// A continuation of the current context found by the suffix indexes.
+struct Quote {
+    tokens: Vec<u32>,
+    /// Index into `Codrafter::trust`.
+    class: usize,
+    matched: usize,
+}
+
+/// CPU proposals from the conversation, the turns it dropped and the workspace. They only
+/// change which rows a tile verifies, never its output.
+pub(super) struct Codrafter {
+    suffix: MultiSourceSuffix,
+    calib: Option<SessionCalibrator>,
+    scratch: SuffixQueryScratch,
+    found: Vec<SuffixCandidate>,
+    quotes: Vec<Quote>,
+    /// How often the first and each later token of a quote is right, by source and match length.
+    trust: [[Rate; 2]; 2 * MATCHES.len()],
+    /// How often each rank of calibrator candidate is right where the assistant was not.
+    calib_trust: [Rate; 3],
+    /// Tokens up to the end of the last prompt.
+    prompt_end: usize,
+}
+
+/// Shortest match of each class, with prior rates.
+const MATCHES: [(usize, [f32; 2]); 6] = [
+    (2, [0.2, 0.7]),
+    (3, [0.3, 0.75]),
+    (4, [0.45, 0.8]),
+    (6, [0.6, 0.85]),
+    (10, [0.8, 0.93]),
+    (16, [0.9, 0.96]),
+];
+const LONGEST: usize = MATCHES[MATCHES.len() - 1].0;
+const QUOTES: usize = 4;
+/// The indexes stop at this many branches, newest first. Too few would miss the longest match.
+const BRANCHES: usize = 64;
+/// Matches from here on may replace the assistant's draft, if they should yield `MIN_COPY`
+/// tokens. A round with the assistant accepts about five.
+const COPY_MATCH: usize = 10;
+const MIN_COPY: f32 = 6.;
+const CALIB_PER_ROW: usize = 2;
+/// Dropped turns to keep, in tokens.
+const DROPPED: usize = 1 << 16;
+/// Tokens of the generation header that a client may render differently.
+const TURN_MARGIN: usize = 8;
+
+impl Codrafter {
+    pub(super) fn new(
+        resident: &[u32],
+        workspace: Option<Arc<WorkspaceSuffixIndex>>,
+        calib: bool,
+    ) -> Self {
+        let mut suffix = MultiSourceSuffix::new();
+        suffix.set_workspace(workspace);
+        suffix.push_session_tokens(resident);
+        Self {
+            suffix,
+            calib: calib.then(SessionCalibrator::new),
+            scratch: SuffixQueryScratch::new(),
+            found: Vec::new(),
+            quotes: Vec::new(),
+            trust: std::array::from_fn(|i| MATCHES[i % MATCHES.len()].1.map(Rate::prior)),
+            calib_trust: [0.3, 0.2, 0.05].map(Rate::prior),
+            prompt_end: resident.len(),
+        }
+    }
+
+    pub(super) fn set_workspace(&mut self, workspace: Option<Arc<WorkspaceSuffixIndex>>) {
+        self.suffix.set_workspace(workspace);
+    }
+
+    pub(super) fn push(&mut self, token: u32) {
+        self.suffix.push_session_tokens(&[token]);
+    }
+
+    pub(super) fn push_prompt(&mut self, tokens: &[u32]) {
+        self.suffix.push_session_tokens(tokens);
+        self.prompt_end = self.suffix.session().len();
+        if let Some(calib) = &mut self.calib {
+            // Only the context of the reply's first tokens.
+            calib.observe_round(&tokens[tokens.len().saturating_sub(2)..], None);
+        }
+    }
+
+    /// The context becomes `new`. Cutting off at most the last reply continues the
+    /// conversation: keep what it taught and the text it dropped. Otherwise start over.
+    pub(super) fn rebase(&mut self, old: &[u32], new: &[u32]) {
+        let continues =
+            !new.is_empty() && old.starts_with(new) && new.len() + TURN_MARGIN >= self.prompt_end;
+        if !continues {
+            let workspace = self.suffix.workspace().cloned();
+            *self = Self::new(new, workspace, self.calib.is_some());
+            return;
+        }
+        self.quotes.clear();
+        let dropped = &old[new.len()..];
+        if self.suffix.online().len() + dropped.len() > DROPPED {
+            *self.suffix.online_mut() = SessionSuffixIndex::new();
+        }
+        self.suffix.push_online_tokens(dropped);
+        *self.suffix.session_mut() = SessionSuffixIndex::new();
+        self.suffix.push_session_tokens(new);
+        self.prompt_end = self.prompt_end.min(new.len());
+    }
+
+    /// Look up continuations of `context`. Returns the best one, up to `limit` tokens, if it
+    /// should beat the assistant's draft.
+    pub(super) fn propose(&mut self, context: &[u32], limit: usize) -> Option<Vec<u32>> {
+        self.quotes.clear();
+        if limit == 0 {
+            return None;
+        }
+        let mut tail = context[context.len().saturating_sub(LONGEST)..].to_vec();
+        let start = tail.len();
+        let mut found = std::mem::take(&mut self.found);
+        self.query(&tail, limit, &mut found);
+        for first in found.iter().take(QUOTES) {
+            let matched = usize::from(first.matched_len);
+            let class = MATCHES.iter().rposition(|m| matched >= m.0).unwrap_or(0);
+            let workspace = first.source == SuffixSource::Workspace;
+            tail.truncate(start);
+            tail.extend(text(first.tokens()));
+            self.quotes.push(Quote {
+                tokens: tail[start..].to_vec(),
+                class: class + usize::from(workspace) * MATCHES.len(),
+                matched,
+            });
+        }
+        // A candidate holds few tokens. Follow the long matches from their own end.
+        for i in 0..self.quotes.len() {
+            if self.quotes[i].matched < COPY_MATCH {
+                continue;
+            }
+            tail.truncate(start);
+            tail.extend(&self.quotes[i].tokens);
+            while tail.len() - start < limit {
+                let left = limit - (tail.len() - start);
+                self.query(&tail, left, &mut found);
+                let full = |c: &&SuffixCandidate| usize::from(c.matched_len) == LONGEST;
+                let Some(next) = found.first().filter(full) else {
+                    break;
+                };
+                let before = tail.len();
+                tail.extend(text(next.tokens()));
+                if tail.len() == before {
+                    break;
+                }
+            }
+            self.quotes[i].tokens = tail[start..].to_vec();
+        }
+        self.found = found;
+        self.quotes.retain(|q| !q.tokens.is_empty());
+        let gain = |q: &Quote| {
+            let [first, next] = self.trust[q.class].map(Rate::get);
+            // Expected accepted tokens.
+            let mut p = first;
+            let mut sum = 0.;
+            for _ in &q.tokens {
+                sum += p;
+                p *= next;
+            }
+            sum
+        };
+        let best = self
+            .quotes
+            .iter()
+            .filter(|q| q.matched >= COPY_MATCH)
+            .max_by(|a, b| gain(a).total_cmp(&gain(b)))?;
+        (gain(best) >= MIN_COPY).then(|| best.tokens.clone())
+    }
+
+    /// Continuations of `tail`, longest match first.
+    fn query(&mut self, tail: &[u32], depth: usize, out: &mut Vec<SuffixCandidate>) {
+        self.suffix
+            .query_into(tail, BRANCHES, depth, &mut self.scratch, out);
+    }
+
+    /// Whether `graft` may change a tree.
+    pub(super) fn grafts(&self) -> bool {
+        self.calib.is_some() || !self.quotes.is_empty()
+    }
+
+    /// Exchange the least probable rows of the assistant's tree for better CPU proposals.
+    /// Returns the new tile and a mask of its added rows.
+    pub(super) fn graft(&self, tile: &Step, budget: usize, context: &[u32]) -> Option<(Step, u64)> {
+        let mut tree = Graft::new(tile);
+        for q in &self.quotes {
+            let [first, next] = self.trust[q.class].map(Rate::get);
+            tree.insert_path(&q.tokens, first, next);
+        }
+        if let Some(calib) = &self.calib {
+            let mut found = Vec::new();
+            for row in 0..tile.rows as usize {
+                let last = context.len().checked_sub(2).map_or(0, |i| context[i]);
+                for (token, rank) in calib_candidates(calib, tile, row, last, !0, &mut found) {
+                    let p = tree.nodes[row].prob * self.calib_trust[rank].get();
+                    tree.insert(row, token as i32, p);
+                }
+            }
+        }
+        tree.finish(tile, budget)
+    }
+
+    /// Learn from the tokens that followed `tile` in `resident`.
+    pub(super) fn observe(&mut self, tile: &Tile, resident: &[u32]) {
+        let next = &resident[(tile.step.pos as usize + 1).min(resident.len())..];
+        for q in self.quotes.drain(..) {
+            let hits = q.tokens.iter().zip(next).take_while(|(a, b)| a == b).count();
+            let tries = q.tokens.len().min(next.len()).min(hits + 1);
+            let [first, later] = &mut self.trust[q.class];
+            first.observe(hits.min(1), tries.min(1));
+            if hits > 0 {
+                later.observe(hits - 1, tries - 1);
+            }
+        }
+        let Some(calib) = &mut self.calib else {
+            return;
+        };
+        let last = (tile.step.pos as usize).checked_sub(1).map_or(0, |i| resident[i]);
+        let mut found = Vec::new();
+        for (&row, &token) in tile.path.iter().zip(next) {
+            let own = !tile.grafts;
+            for (id, rank) in calib_candidates(calib, &tile.step, row, last, own, &mut found) {
+                self.calib_trust[rank].observe(usize::from(id == token), 1);
+            }
+        }
+        let end = tile.path[tile.path.len() - 1];
+        let rejected = next.get(tile.path.len() - 1).and_then(|&token| {
+            let drafted = first_child(&tile.step, end)?;
+            Some((tile.step.ids[end] as u32, drafted, token))
+        });
+        calib.observe_round(next, rejected);
+    }
+}
+
+/// Image rows have no token to propose.
+fn text(tokens: &[u32]) -> impl Iterator<Item = u32> + '_ {
+    tokens.iter().copied().take_while(|&id| (id as usize) < V)
+}
+
+/// The most probable proposal after `row`.
+fn first_child(step: &Step, row: usize) -> Option<u32> {
+    let rows = 1..step.rows as usize;
+    rows.into_iter()
+        .find(|&r| step.parent[r] == row as i32)
+        .map(|r| step.ids[r] as u32)
+}
+
+/// Calibrator successors of `row` that no row of `mask` already proposes, with their ranks.
+/// `last` is the token before the anchor.
+fn calib_candidates(
+    calib: &SessionCalibrator,
+    step: &Step,
+    row: usize,
+    last: u32,
+    mask: u64,
+    found: &mut Vec<CalibCandidate>,
+) -> Vec<(u32, usize)> {
+    let before = match step.parent[row] {
+        parent if parent >= 0 => step.ids[parent as usize] as u32,
+        _ => last,
+    };
+    let drafted = first_child(step, row).unwrap_or(u32::MAX);
+    calib.lookup_node(before, step.ids[row] as u32, drafted, found);
+    let mut out: Vec<(u32, usize)> = Vec::new();
+    for c in found.iter().filter(|c| (c.token as usize) < V) {
+        let proposed = (1..step.rows as usize).any(|r| {
+            mask >> r & 1 == 1 && step.parent[r] == row as i32 && step.ids[r] as u32 == c.token
+        });
+        if !proposed && out.iter().all(|&(id, _)| id != c.token) {
+            out.push((c.token, usize::from(c.rank)));
+        }
+    }
+    out.truncate(CALIB_PER_ROW);
+    out
+}
+
+struct Node {
+    parent: usize,
+    id: i32,
+    prob: f32,
+}
+/// A proposal tree under construction. Parents precede their children and are at least as
+/// probable, so the most probable nodes always form a tree.
+struct Graft {
+    nodes: Vec<Node>,
+    drafted: usize,
+}
+impl Graft {
+    fn new(tile: &Step) -> Self {
+        let nodes: Vec<_> = (0..tile.rows as usize)
+            .map(|r| Node {
+                parent: tile.parent[r].max(0) as usize,
+                id: tile.ids[r],
+                prob: tile.prob[r],
+            })
+            .collect();
+        Self {
+            drafted: nodes.len(),
+            nodes,
+        }
+    }
+
+    /// The child of `parent` that holds `id`, added if missing. Sources that agree keep the
+    /// higher probability.
+    fn insert(&mut self, parent: usize, id: i32, prob: f32) -> usize {
+        let same = |(r, n): (usize, &Node)| r > 0 && n.parent == parent && n.id == id;
+        let row = self.nodes.iter().enumerate().position(same);
+        let row = row.unwrap_or_else(|| {
+            self.nodes.push(Node { parent, id, prob });
+            self.nodes.len() - 1
+        });
+        self.nodes[row].prob = self.nodes[row].prob.max(prob);
+        row
+    }
+
+    fn insert_path(&mut self, tokens: &[u32], first: f32, next: f32) {
+        let mut row = 0;
+        for (i, &token) in tokens.iter().enumerate() {
+            let p = self.nodes[row].prob * if i == 0 { first } else { next };
+            row = self.insert(row, token as i32, p);
+        }
+    }
+
+    /// Keep the `budget` most probable nodes. `None` if none of them is new.
+    fn finish(self, tile: &Step, budget: usize) -> Option<(Step, u64)> {
+        let nodes = &self.nodes;
+        let mut order: Vec<usize> = (0..nodes.len()).collect();
+        // Stable, so equally probable parents stay ahead of their children.
+        order[1..].sort_by(|&a, &b| nodes[b].prob.total_cmp(&nodes[a].prob));
+        order.truncate(budget);
+        if order.iter().all(|&n| n < self.drafted) {
+            return None;
+        }
+        let mut step = *tile;
+        let mut added = 0;
+        let mut rows = vec![0; nodes.len()];
+        step.rows = order.len() as i32;
+        for (r, &n) in order.iter().enumerate().skip(1) {
+            rows[n] = r;
+            added |= u64::from(n >= self.drafted) << r;
+            let parent = rows[nodes[n].parent];
+            let depth = step.depth[parent] as usize + 1;
+            step.ids[r] = nodes[n].id;
+            step.prob[r] = nodes[n].prob;
+            step.parent[r] = parent as i32;
+            step.depth[r] = depth as i32;
+            step.anc[r] = step.anc[parent];
+            step.anc[r][depth..].fill(r as u8);
+        }
+        Some((step, added))
+    }
+}
+
+#[cfg(test)]
+mod codrafter_tests {
+    use super::*;
+
+    /// `(parent, token, probability)` rows after the anchor, most probable first.
+    fn tile(rows: &[(i32, i32, f32)]) -> Step {
+        let mut step = Step {
+            pos: 5,
+            rows: rows.len() as i32 + 1,
+            ..Default::default()
+        };
+        for r in 0..STEP_ROWS {
+            (step.parent[r], step.anc[r]) = (-1, [r as u8; STEP_ROWS]);
+        }
+        (step.ids[0], step.prob[0]) = (7, 1.);
+        for (i, &(parent, id, prob)) in rows.iter().enumerate() {
+            let (r, p) = (i + 1, parent as usize);
+            let depth = step.depth[p] as usize + 1;
+            (step.parent[r], step.ids[r], step.prob[r]) = (parent, id, prob);
+            step.depth[r] = depth as i32;
+            step.anc[r] = step.anc[p];
+            step.anc[r][depth..].fill(r as u8);
+        }
+        step
+    }
+
+    fn check(step: &Step) {
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!((step.parent[0], step.depth[0]), (-1, 0));
+        for r in 1..step.rows as usize {
+            let (p, d) = (step.parent[r] as usize, step.depth[r] as usize);
+            assert!(p < r && d == step.depth[p] as usize + 1);
+            assert_eq!(step.anc[r][..d], step.anc[p][..d]);
+            assert!(step.anc[r][d..].iter().all(|&a| usize::from(a) == r));
+            assert!(seen.insert((p, step.ids[r])), "duplicate child at {r}");
+        }
+        for r in step.rows as usize..STEP_ROWS {
+            assert_eq!((step.parent[r], step.depth[r]), (-1, 0));
+            assert!(step.anc[r].iter().all(|&a| usize::from(a) == r));
+        }
+    }
+
+    #[test]
+    fn grafts_merge_shared_prefixes_and_replace_the_least_probable_rows() {
+        let draft = tile(&[(0, 10, 0.9), (1, 11, 0.6), (0, 20, 0.05), (3, 21, 0.04)]);
+        // Shares row 1, then branches off. The budget evicts both improbable rows.
+        let mut tree = Graft::new(&draft);
+        tree.insert_path(&[10, 30, 31], 0.5, 0.5);
+        let (step, added) = tree.finish(&draft, 5).unwrap();
+        check(&step);
+        assert_eq!(step.ids[..5], [7, 10, 11, 30, 31]);
+        assert_eq!((step.parent[3], step.parent[4], added), (1, 3, 0b11000));
+        // Nothing new, or nothing probable enough: keep the device's tile.
+        let mut same = Graft::new(&draft);
+        same.insert_path(&[10, 11], 0.5, 0.5);
+        assert!(same.finish(&draft, 5).is_none());
+        let mut weak = Graft::new(&draft);
+        weak.insert_path(&[40], 0.01, 0.5);
+        assert!(weak.finish(&draft, 5).is_none());
+    }
+
+    #[test]
+    fn grafts_keep_every_tile_invariant() {
+        let mut x = 9u64;
+        let mut next = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for round in 0..300 {
+            let budget = [16, 32, 48, 64][round % 4];
+            let mut rows: Vec<(i32, i32, f32)> = Vec::new();
+            for r in 0..next(budget as u64) as usize {
+                let parent = next(r as u64 + 1) as i32;
+                let above = if r == 0 { 1. } else { rows[r - 1].2 };
+                rows.push((parent, 100 + r as i32, above * (0.5 + next(500) as f32 / 1000.)));
+            }
+            let draft = tile(&rows);
+            check(&draft);
+            let mut tree = Graft::new(&draft);
+            for _ in 0..next(5) {
+                let path: Vec<u32> = (0..next(63) + 1).map(|_| 100 + next(6) as u32).collect();
+                tree.insert_path(&path, next(1001) as f32 / 1000., 0.9 + next(101) as f32 / 1000.);
+            }
+            if let Some((step, added)) = tree.finish(&draft, budget) {
+                check(&step);
+                assert!(step.rows as usize <= budget && added != 0 && added & 1 == 0);
+                assert_eq!((step.pos, step.ids[0]), (5, 7));
+            }
+        }
+    }
+
+    #[test]
+    fn long_repeats_are_copied_across_turns_and_from_the_workspace() {
+        let text: Vec<u32> = (0..100).map(|i| 1000 + i * 7).collect();
+        let prompt = [&text[..], &[1, 2, 3], &text[..20]].concat();
+        let mut c = Codrafter::new(&[], None, false);
+        c.push_prompt(&prompt);
+        assert_eq!(c.propose(&prompt, 63).unwrap(), &text[20..83]);
+        assert_eq!(c.propose(&prompt, 15).unwrap(), &text[20..35]);
+        assert!(c.propose(&prompt, 0).is_none());
+        // Newer, shorter matches don't hide the longest one.
+        let decoys: Vec<u32> = (0..9).flat_map(|i| [text[18], text[19], 300 + i]).collect();
+        let noisy = [&text[..], &decoys, &text[..20]].concat();
+        let mut c = Codrafter::new(&[], None, false);
+        c.push_prompt(&noisy);
+        assert_eq!(c.propose(&noisy, 63).unwrap(), &text[20..83]);
+        // A two-token match only joins the assistant's tree.
+        let short = [&prompt[..103], &[5], &text[50..52]].concat();
+        let mut c = Codrafter::new(&[], None, false);
+        c.push_prompt(&short);
+        assert!(c.propose(&short, 31).is_none() && c.grafts());
+        assert_eq!(c.quotes[0].tokens[..3], text[52..55]);
+
+        // The next prompt drops the reply but can still quote it.
+        let reply: Vec<u32> = (0..80).map(|i| 5000 + i * 3).collect();
+        let mut c = Codrafter::new(&[], None, true);
+        c.push_prompt(&[1, 2, 3]);
+        reply.iter().for_each(|&id| c.push(id));
+        let old = [&[1, 2, 3], &reply[..]].concat();
+        c.rebase(&old, &[1, 2, 3]);
+        let quote = [&[1, 2, 3, 4], &reply[..12]].concat();
+        c.push_prompt(&quote[3..]);
+        assert_eq!(c.propose(&quote, 63).unwrap(), &reply[12..75]);
+        // Another conversation can't.
+        c.rebase(&quote, &[9, 9]);
+        c.push_prompt(&quote);
+        assert!(c.propose(&quote, 63).is_none());
+        assert!(c.suffix.online().is_empty() && c.calib.is_some());
+
+        let index = Arc::new(WorkspaceSuffixIndex::build(&[text.clone(), reply.clone()]));
+        let mut c = Codrafter::new(&[], Some(index), false);
+        c.push_prompt(&text[30..46]);
+        assert_eq!(c.propose(&text[30..46], 47).unwrap(), &text[46..93]);
+        c.rebase(&[], &[]);
+        c.push_prompt(&reply[..16]);
+        assert_eq!(c.propose(&reply[..16], 31).unwrap(), &reply[16..47]);
+    }
+
+    #[test]
+    fn wrong_quotes_and_corrections_change_the_trust() {
+        let text: Vec<u32> = (0..60).map(|i| 1000 + i * 7).collect();
+        let mut context = [&text[..], &text[..20]].concat();
+        let mut c = Codrafter::new(&[], None, true);
+        c.push_prompt(&context);
+        let mut copies = 0;
+        for i in 0..12 {
+            copies += usize::from(c.propose(&context, 31).is_some());
+            let mut step = tile(&[(0, 5, 0.5)]);
+            step.pos = context.len() as i32 - 1;
+            step.ids[0] = context[context.len() - 1] as i32;
+            // The assistant drafts 5, the quote is stale and the target says something new.
+            context.push(800 + i);
+            let round = Tile {
+                step,
+                path: vec![0],
+                lookup: false,
+                grafts: 0,
+            };
+            c.observe(&round, &context);
+            context.extend(&text[..20]);
+            c.push_prompt(&context[context.len() - 21..]);
+        }
+        assert!((1..6).contains(&copies), "{copies}");
+        // The same rejection now yields corrections under the anchor.
+        let mut step = tile(&[(0, 5, 0.5)]);
+        step.ids[0] = context[context.len() - 1] as i32;
+        c.quotes.clear();
+        let (tree, added) = c.graft(&step, 16, &context).unwrap();
+        check(&tree);
+        let row = added.trailing_zeros() as usize;
+        assert!((800..812).contains(&tree.ids[row]) && tree.parent[row] == 0);
     }
 }
 
@@ -323,7 +885,7 @@ fn muse_glimmer_wide_taps_match_short_tiles_across_assistant_ring_wrap() {
     let mut capture = |width| {
         for (i, tokens) in prompt.chunks(width).enumerate() {
             let pos = i * width;
-            if width > B {
+            if width > DRAFT_B {
                 engine.forward_wide(tokens, pos as u32, false).unwrap();
             } else {
                 engine.begin(pos, tokens).unwrap();

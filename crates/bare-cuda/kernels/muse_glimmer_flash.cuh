@@ -359,15 +359,22 @@ __device__ __forceinline__ int flash_ancestor(const Step *st, int row, int depth
     return st->anc[row][depth];
 }
 
+// Two key stripes, then the speculative rows of a tree.
+template <int TreeRows> struct FlashStage {
+    uint4 sk[2][32][16], sv[2][32][16], tk[TreeRows][16], tv[TreeRows][16];
+};
+
 // Each CTA covers one KV head. Prefill takes contiguous stripes and FAST
 // verification interleaves them. Each warp owns one token, so its causal and sliding limits are uniform.
 // Scores and softmax are FP32. Probabilities enter the value MMA as two BF16
 // terms, which keeps 16 significant bits.
-template <class Kv, bool Tree = false, int Warps = 8>
-__device__ __forceinline__ void flash_prefill(const AttArgs &p, int rows, int splits) {
+template <class Kv, bool Tree = false, int Warps = 8, int TreeRows = 1>
+__device__ __forceinline__ void flash_prefill(const AttArgs &p, int rows, int splits,
+                                              FlashStage<TreeRows> &stage) {
     using mg_fast::load2;
     using mg_fast::mma_bf16;
-    __shared__ uint4 sk[2][32][16], sv[2][32][16];
+    auto &sk = stage.sk, &sv = stage.sv;
+    auto &tk = stage.tk, &tv = stage.tv;
     const int t = threadIdx.x, lane = t % 32, warp = t / 32, group = lane / 4, sub = lane % 4;
     const int kv = blockIdx.x % 2, split = blockIdx.x / 2, first = blockIdx.y * Warps;
     const int row = first + warp, last = min(first + Warps, rows);
@@ -386,7 +393,6 @@ __device__ __forceinline__ void flash_prefill(const AttArgs &p, int rows, int sp
     const int to = Tree ? s1 : s0 + int(int64_t(s1 - s0) * (split + 1) / splits);
     // Only boundary CTAs need the speculative slots. Each warp gathers its
     // own path via the ldmatrix row addresses, preserving logical columns.
-    __shared__ uint4 tk[16][16], tv[16][16];
     const int final_stripe = to - 1 - (to - 1 - from) % stride;
     if (st && from < to && final_stripe >= pos / 32) {
         int c = t % 16;
@@ -536,28 +542,36 @@ __device__ __forceinline__ void flash_prefill(const AttArgs &p, int rows, int sp
 }
 extern "C" __global__ __launch_bounds__(256) void flash_prefill_bf16(
     const __grid_constant__ AttArgs p, int rows, int splits) {
-    flash_prefill<BfKv>(p, rows, splits);
+    __shared__ FlashStage<1> stage;
+    flash_prefill<BfKv>(p, rows, splits, stage);
 }
 extern "C" __global__ __launch_bounds__(256) void flash_prefill_nvfp4(
     const __grid_constant__ AttArgs p, int rows, int splits) {
-    flash_prefill<FpKv>(p, rows, splits);
+    __shared__ FlashStage<1> stage;
+    flash_prefill<FpKv>(p, rows, splits, stage);
 }
 
-extern "C" __global__ __launch_bounds__(256) void flash_tree_bf16(
-    const __grid_constant__ AttArgs p, int rows, int splits) {
-    flash_prefill<BfKv, true>(p, rows, splits);
-}
+// Up to 16 rows. The small stage keeps several blocks on each SM.
 extern "C" __global__ __launch_bounds__(128) void flash_tree4_bf16(
     const __grid_constant__ AttArgs p, int rows, int splits) {
-    flash_prefill<BfKv, true, 4>(p, rows, splits);
-}
-extern "C" __global__ __launch_bounds__(256) void flash_tree_nvfp4(
-    const __grid_constant__ AttArgs p, int rows, int splits) {
-    flash_prefill<FpKv, true>(p, rows, splits);
+    __shared__ FlashStage<16> stage;
+    flash_prefill<BfKv, true, 4>(p, rows, splits, stage);
 }
 extern "C" __global__ __launch_bounds__(128) void flash_tree4_nvfp4(
     const __grid_constant__ AttArgs p, int rows, int splits) {
-    flash_prefill<FpKv, true, 4>(p, rows, splits);
+    __shared__ FlashStage<16> stage;
+    flash_prefill<FpKv, true, 4>(p, rows, splits, stage);
+}
+// Up to STEP_ROWS rows, whose stage exceeds the static shared memory limit.
+extern "C" __global__ __launch_bounds__(256) void flash_tree_bf16(
+    const __grid_constant__ AttArgs p, int rows, int splits) {
+    flash_prefill<BfKv, true>(p, rows, splits,
+                              *reinterpret_cast<FlashStage<STEP_ROWS> *>(storage));
+}
+extern "C" __global__ __launch_bounds__(256) void flash_tree_nvfp4(
+    const __grid_constant__ AttArgs p, int rows, int splits) {
+    flash_prefill<FpKv, true>(p, rows, splits,
+                              *reinterpret_cast<FlashStage<STEP_ROWS> *>(storage));
 }
 
 // Unroll the fixed FAST split reduction at every width, including one row.
