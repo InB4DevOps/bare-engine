@@ -220,6 +220,14 @@ impl MuseGlimmerEngine {
             let splits = if history > 4096 { 4 } else { 2 };
             return mg.flash_attention(s, &a, format, rows, splits);
         }
+        // NVFP4 dequantization amortizes across rows. The specialized BF16
+        // split16 remains faster on local rings. Graphs must never select
+        // a kernel using the capture-time position.
+        if format == KvFormat::Nvfp4 && (10..=16).contains(&rows)
+            && (a.step != 0 || a.pos > 512)
+        {
+            return mg.gqa_tree(s, &a, format, rows);
+        }
         mg.gqa_attention(s, &a, format, rows, !is_wide(rows))
     }
 

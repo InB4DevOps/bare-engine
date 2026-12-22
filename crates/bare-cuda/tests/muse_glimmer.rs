@@ -53,10 +53,13 @@ fn tile(pos: i32, parents: &[i32]) -> Step {
     step
 }
 fn upload_step(step: &Step) -> DeviceBuffer {
+    upload(step_bytes(step))
+}
+fn step_bytes(step: &Step) -> &[u8] {
     // SAFETY: Step is padding-free plain data.
-    upload(unsafe {
+    unsafe {
         std::slice::from_raw_parts(std::ptr::from_ref(step).cast(), std::mem::size_of::<Step>())
-    })
+    }
 }
 fn first(b: &DeviceBuffer) -> f32 {
     at(b, 0)
@@ -1061,6 +1064,166 @@ fn muse_glimmer_fast_rows_match_at_every_width() {
                     assert!(got == reference[..got.len()], "op={op} k={k} rows={rows}");
                 }
                 copy_to_device_sync(out.as_device_ptr(), &vec![0; 16 * N * 2]).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn muse_glimmer_tree_parity() {
+    tree_cases(false);
+}
+
+#[test]
+#[ignore = "CUDA event sweep of split and shared attention including merge"]
+fn muse_glimmer_tree_benchmark() {
+    tree_cases(true);
+}
+
+fn tree_cases(bench: bool) {
+    use bare_cuda::CudaEvent;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let m = MuseGlimmerKernels::load().unwrap();
+    let [q, gate] = [41, 52].map(|seed| buffer(&noise(64 * 4096, seed)));
+    let out = DeviceBuffer::alloc(64 * 8192).unwrap();
+    let partials = DeviceBuffer::alloc(MuseGlimmerKernels::partial_bytes(64, 8)).unwrap();
+    let positions: &[i32] = if bench {
+        &[64, 128, 256, 512, 2048, 8192, 32768]
+    } else {
+        &[0, 128, 2040, 2048, 2113, 2170, 4096, 8192]
+    };
+    let parents = [-1, 0, 0, 1, 2, 2, 4, 5, 6, 8, 8, 10, 11, 12, 12, 14];
+    let chain: Vec<_> = (-1..15).collect();
+    for window in [0, 2048] {
+        let cap = if window == 0 {
+            positions.last().unwrap() + 64
+        } else {
+            2175
+        };
+        let history = [33, 44].map(|seed| {
+            let mut x = noise(cap as usize * 256, seed);
+            for v in &mut x {
+                *v /= 8.;
+            }
+            buffer(&x)
+        });
+        for format in [KvFormat::Bf16, KvFormat::Nvfp4] {
+            let packed = (format == KvFormat::Nvfp4).then(|| {
+                history.each_ref().map(|b| {
+                    let d = DeviceBuffer::alloc(format.plane_bytes(cap as usize)).unwrap();
+                    m.pack_kv(
+                        &s,
+                        b.as_device_ptr(),
+                        d.as_device_ptr(),
+                        0,
+                        0,
+                        cap as u32,
+                        cap as u32,
+                    )
+                    .unwrap();
+                    d
+                })
+            });
+            let [keys, values] = packed
+                .as_ref()
+                .unwrap_or(&history)
+                .each_ref()
+                .map(|d| d.as_device_ptr());
+            for &pos in positions {
+                for n in (1usize..=16).chain([32, 48, 64]) {
+                    for kind in if n > 16 {
+                        0..1
+                    } else if bench {
+                        1..2
+                    } else {
+                        0..3
+                    } {
+                        let device = (kind != 0).then(|| {
+                            let mut step = tile(
+                                pos,
+                                if kind == 1 {
+                                    &parents[..n]
+                                } else {
+                                    &chain[..n]
+                                },
+                            );
+                            if kind == 1 {
+                                for path in &mut step.anc[..n] {
+                                    for slot in path {
+                                        *slot = (n - 1 - *slot as usize) as u8;
+                                    }
+                                }
+                            }
+                            upload_step(&step)
+                        });
+                        let a = Attention {
+                            q: q.as_device_ptr(),
+                            keys,
+                            values,
+                            gate: gate.as_device_ptr(),
+                            out: out.as_device_ptr(),
+                            partials: partials.as_device_ptr(),
+                            step: device.as_ref().map_or(0, |d| d.as_device_ptr()),
+                            pos: if kind == 0 { pos } else { 0 },
+                            capacity: cap,
+                            window,
+                        };
+                        let run = |tree: bool| {
+                            if tree {
+                                m.gqa_tree(&s, &a, format, n as u32).unwrap()
+                            } else {
+                                m.gqa_attention(&s, &a, format, n as u32, true).unwrap()
+                            }
+                        };
+                        let read = |tree| {
+                            run(tree);
+                            s.synchronize().unwrap();
+                            bytes(&out, n * 8192)
+                        };
+                        let want = read(false);
+                        copy_to_device_sync(a.out, &vec![0xff; n * 8192]).unwrap();
+                        let got = read(true);
+                        if let Some(i) = want.iter().zip(&got).position(|(a, b)| a != b) {
+                            panic!(
+                                "{format:?} {window} {pos} {n} {kind} byte {i}: {} vs {}",
+                                want[i], got[i]
+                            );
+                        }
+                        if !bench && kind == 1 && n == 16 && pos == 128 {
+                            let graph = bare_cuda::CudaGraphExec::capture(&s, || {
+                                m.gqa_tree(&s, &a, format, 16)
+                            })
+                            .unwrap();
+                            for step in [tile(2170, &chain), tile(4096, &parents)] {
+                                copy_to_device_sync(a.step, step_bytes(&step)).unwrap();
+                                let expected = read(false);
+                                copy_to_device_sync(a.out, &vec![0xff; n * 8192]).unwrap();
+                                graph.launch(&s).unwrap();
+                                s.synchronize().unwrap();
+                                assert!(expected == bytes(&out, n * 8192));
+                            }
+                        }
+                        if bench {
+                            let time = |tree| {
+                                let [start, end] = [(); 2].map(|_| CudaEvent::new().unwrap());
+                                start.record(&s).unwrap();
+                                for _ in 0..10 {
+                                    run(tree);
+                                }
+                                end.record(&s).unwrap();
+                                s.synchronize().unwrap();
+                                end.elapsed_ms(&start).unwrap() * 100.
+                            };
+                            let [a, b, c, d] = [false, true, true, false].map(time);
+                            println!(
+                                "GQA {format:?} {window} {pos} {n} {:.3} {:.3}",
+                                (a + d) / 2.,
+                                (b + c) / 2.
+                            );
+                        }
+                    }
+                }
             }
         }
     }
