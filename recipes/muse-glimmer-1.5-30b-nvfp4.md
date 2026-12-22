@@ -93,10 +93,15 @@ bare bench "$MODEL" --drafter dflash2 --max-mem-gb 64 \
   `BARE_WORKSPACE_INDEX` and rejects the sibling co-drafter flags.
 - `--draft-steps 1..=15` verifies a single linear chain of that many proposals
   instead. Only tokens accepted by the target are emitted.
-- Draft scoring uses the 128K (`131072`-row) merge-order tokenizer shortlist by
-  default. `--shortlist-len <N>` sets a multiple of 8 in `8..=202048` and
-  `--no-shortlist` scores the full `202048`-row head. The shortlist is
-  lossless because the target always verifies against all rows.
+- Draft scoring uses the full `202048`-row head by default. Against the earlier
+  128K (`131072`-row) default, decode geomeans on `v0.10.1` were `+9.5%` in
+  `FAST` with BF16 KV (14 cells), `+3.2%` in `FAST` with `--nvfp4-kv` (9 cells)
+  and `+2.2%` in `EXACT` (9 cells), with no output token changes. Results vary
+  by prompt: the worst cells were `-2.5%`, `-3.4%` and `-6.4%`.
+- `--shortlist-len <N>` opts in to a merge-order tokenizer shortlist, with `N` a
+  multiple of 8 in `2304..=202048`. It is lossless because the target always
+  verifies against all rows. `--no-shortlist` keeps the full head and overrides
+  `--shortlist-len`.
 - Greedy output matches the plain target bit for bit. `temperature > 0` uses
   exact target-distribution speculative sampling (`--seed` makes it repeatable);
   a seeded run emits the same tokens with or without the assistant.

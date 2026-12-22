@@ -56,6 +56,7 @@ Standalone engine options
     Muse Glimmer: --drafter <assistant_dir> --temperature 0 enables DFlash-2.
     --mtp <1..=3> (qwen3_5, mutually exclusive with --drafter)
     --fp8-dense  --shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling)  --no-shortlist
+    Muse Glimmer drafts from the full 202048-row head; --shortlist-len <N> opts in.
     --max-seq-len <N>  --exact-prefill  --max-mem-gb <N>  --mode <exact|fast>
     --ssd-cache-dir <path>  --ssd-cache-gb <float>
     Muse Glimmer: --drafter dflash2 auto-discovers the sibling assistant;
