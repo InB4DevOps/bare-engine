@@ -537,8 +537,8 @@ mod step_tests {
     use super::super::{Begin, MuseGlimmerKernels, Ring, Step, STEP_ROWS};
     use super::{Attention, KvFormat};
     use crate::{
-        copy_device_async, copy_from_device_sync, copy_to_device_sync, CudaContext, CudaDevice,
-        CudaStream, DeviceBuffer,
+        copy_device_async, copy_from_device_sync, copy_to_device_sync, CudaContext, CudaStream,
+        DeviceBuffer,
     };
 
     fn upload(bytes: &[u8]) -> DeviceBuffer {
@@ -590,7 +590,10 @@ mod step_tests {
     /// Every row of a tree must equal the same row alone on a causal copy of its path.
     #[test]
     fn muse_glimmer_flash_tree_matches_single_rows_up_to_64() {
-        let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+        let Some(device) = crate::test_device() else {
+            return;
+        };
+        let _ctx = CudaContext::primary(&device).unwrap();
         let s = CudaStream::new().unwrap();
         let m = MuseGlimmerKernels::load().unwrap();
         let q = upload(&noise(64 * 4096, 1, 8.));
@@ -693,7 +696,10 @@ mod step_tests {
 
     #[test]
     fn muse_glimmer_commit_moves_paths_of_up_to_64_rows() {
-        let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+        let Some(device) = crate::test_device() else {
+            return;
+        };
+        let _ctx = CudaContext::primary(&device).unwrap();
         let s = CudaStream::new().unwrap();
         let m = MuseGlimmerKernels::load().unwrap();
         const TAP: usize = 5 * 6656 * 2;
@@ -770,7 +776,10 @@ mod step_tests {
     fn muse_glimmer_draft_tree_grows_to_64_rows() {
         const V: usize = 512;
         const SHARPNESS: f64 = 0.7;
-        let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+        let Some(device) = crate::test_device() else {
+            return;
+        };
+        let _ctx = CudaContext::primary(&device).unwrap();
         let s = CudaStream::new().unwrap();
         let m = MuseGlimmerKernels::load().unwrap();
         let mut next = random(5);
