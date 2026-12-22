@@ -1190,6 +1190,32 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_logs_accepted_per_round_only_for_single_speculative_requests() {
+        let metrics = Arc::new(ServerMetrics::new());
+        // Newest first in the snapshot, so finish in reverse.
+        let cases = [
+            (1, Some(2.394), Some(2.394)),
+            (1, Some(0.0), Some(0.0)),
+            (1, None, None),
+            (1, Some(f64::NAN), None),
+            (1, Some(-1.0), None),
+            (2, Some(2.394), None),
+        ];
+        for (choices, accepted_per_round, _) in cases.into_iter().rev() {
+            let (job, _response) =
+                BatchRequest::channel(GenerateParams::default(), choices, false, metrics.clone());
+            for choice in 0..choices {
+                assert!(job.finish(choice, Ok(GenerateStats { accepted_per_round, ..Default::default() })));
+            }
+        }
+        let snapshot = serde_json::json!(metrics.monitor.snapshot("fixture"));
+        for (i, (.., logged)) in cases.into_iter().enumerate() {
+            let row = snapshot["recent_requests"][i].as_object().unwrap();
+            assert_eq!(row.get("accepted_per_round").map(|v| v.as_f64().unwrap()), logged, "{i}");
+        }
+    }
+
+    #[test]
     fn telemetry_can_finish_before_sending_the_response() {
         let metrics = Arc::new(ServerMetrics::new());
         let (job, response) =
@@ -1370,6 +1396,7 @@ mod tests {
                 decode_tok_s: Some(124.),
                 accept_rate_pct: Some(75.),
                 mean_k: Some(4.),
+                accepted_per_round: Some(3.),
                 ..Default::default()
             })
         }
@@ -1417,6 +1444,7 @@ mod tests {
                 if stream {
                     assert!(response.contains(r#""accept_rate_pct":75.0"#));
                     assert!(response.contains(r#""mean_k":4.0"#));
+                    assert!(response.contains(r#""accepted_per_round":3.0"#));
                 }
                 let (received, wire) = captured.recv_timeout(Duration::from_secs(1)).unwrap();
                 assert_eq!(received, effort);

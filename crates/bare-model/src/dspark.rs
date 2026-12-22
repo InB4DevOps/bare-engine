@@ -46,12 +46,21 @@ pub struct SpecGenOutput {
     pub k_switches: usize,
     pub mean_accept_len: f64,
     pub accept_rate_pct: f64,
+    /// Accepted draft tokens over all `steps`.
+    pub accepted: usize,
     pub mean_tpot_ms: f64,
     pub median_tpot_ms: f64,
     pub mean_unique_experts_per_layer: f64,
     pub draft_ms: f64,
     pub verify_ms: f64,
     pub commit_ms: f64,
+}
+
+impl SpecGenOutput {
+    /// Mean accepted draft tokens per verify step, `None` when no step ran.
+    pub fn accepted_per_round(&self) -> Option<f64> {
+        (self.steps > 0).then(|| self.accepted as f64 / self.steps as f64)
+    }
 }
 
 /// `draft_steps` sentinel selecting adaptive K (`--draft-steps auto`).
@@ -1209,6 +1218,7 @@ pub fn generate_speculative_with_lookup_history(
             k_switches: 0,
             mean_accept_len: 1.0,
             accept_rate_pct: 0.0,
+            accepted: 0,
             mean_tpot_ms: 0.0,
             median_tpot_ms: 0.0,
             mean_unique_experts_per_layer: 0.0,
@@ -1478,6 +1488,7 @@ pub fn generate_speculative_with_lookup_history(
         k_switches: kctl.switches(),
         mean_accept_len,
         accept_rate_pct,
+        accepted: total_accepted_draft,
         mean_tpot_ms,
         median_tpot_ms,
         mean_unique_experts_per_layer,
@@ -1543,6 +1554,7 @@ pub fn generate_speculative_sampled_stream(
             k_switches: 0,
             mean_accept_len: 1.0,
             accept_rate_pct: 0.0,
+            accepted: 0,
             mean_tpot_ms: 0.0,
             median_tpot_ms: 0.0,
             mean_unique_experts_per_layer: 0.0,
@@ -1711,6 +1723,7 @@ pub fn generate_speculative_sampled_stream(
         k_switches: kctl.switches(),
         mean_accept_len,
         accept_rate_pct,
+        accepted: total_accepted_draft,
         mean_tpot_ms,
         median_tpot_ms,
         mean_unique_experts_per_layer,

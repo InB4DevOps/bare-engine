@@ -572,6 +572,9 @@ pub struct GenerateStats {
     pub accept_rate_pct: Option<f64>,
     /// Mean speculative draft length K, speculative backends only.
     pub mean_k: Option<f64>,
+    /// Mean accepted draft tokens per speculative round. Unlike `accept_rate_pct`, it does
+    /// not fall as a draft tree gets wider. Speculative backends only.
+    pub accepted_per_round: Option<f64>,
     /// Whether a cached KV prefix was reused, when the backend has a prefix cache.
     pub prefix_cache_hit: Option<bool>,
     /// Exact generated tokens spent reasoning, when the backend can attribute
@@ -784,6 +787,7 @@ pub(crate) fn add_generation_metrics(
         ("decode_tok_s", stats.decode_tok_s),
         ("accept_rate_pct", stats.accept_rate_pct),
         ("mean_k", stats.mean_k),
+        ("accepted_per_round", stats.accepted_per_round),
     ] {
         if let Some(value) = value.filter(|value| value.is_finite()) {
             usage[name] = json!(value);
@@ -3120,6 +3124,22 @@ mod tests {
                 assert_eq!(last["choices"][0]["finish_reason"], "stop");
                 assert_eq!(last["usage"]["completion_tokens"], 1);
             }
+        }
+    }
+
+    #[test]
+    fn usage_reports_accepted_per_round_only_when_finite() {
+        for (value, reported) in [(Some(2.394), true), (Some(0.0), true), (Some(f64::NAN), false), (None, false)] {
+            let stats = GenerateStats {
+                accept_rate_pct: Some(3.8),
+                mean_k: Some(63.0),
+                accepted_per_round: value,
+                ..Default::default()
+            };
+            let mut usage = json!({});
+            add_generation_metrics(&mut usage, &stats, None);
+            assert_eq!(usage.get("accepted_per_round").and_then(Value::as_f64), value.filter(|_| reported));
+            assert_eq!((&usage["accept_rate_pct"], &usage["mean_k"]), (&json!(3.8), &json!(63.0)));
         }
     }
 

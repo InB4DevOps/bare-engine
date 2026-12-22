@@ -825,7 +825,8 @@ pub(super) fn bench(
             Accelerator::Dflash2(_) => engine.dflash2_counts(),
             _ => (0, 0),
         };
-        (p, a, solospec_stats(engine, sampling))
+        // The chain drafters keep no round count.
+        (p, a, 0, solospec_stats(engine, sampling))
     })
 }
 
@@ -836,7 +837,8 @@ pub(super) fn bench_engine<E: BareModelEngine>(
     cold_load_ms: f64,
     opts: BenchOptions<'_>,
     linear: Option<&'static str>,
-    stats: impl Fn(&E, &SamplingParams) -> (usize, usize, Option<SoloSpecStats>),
+    // Proposed and accepted tokens, speculative rounds (0 if not counted), SoloSpec counts.
+    stats: impl Fn(&E, &SamplingParams) -> (usize, usize, usize, Option<SoloSpecStats>),
 ) -> Result<String, String> {
     use crate::bench_cli;
     let sampling = SamplingParams::default();
@@ -847,13 +849,15 @@ pub(super) fn bench_engine<E: BareModelEngine>(
     let mut iterations = Vec::new();
     let mut hashes = Vec::new();
     let (mut proposed, mut accepted) = (0, 0);
+    let mut accepted_per_round = Vec::new();
     for _ in 0..opts.iters {
         engine.reset_caches()?;
         let gen = generate_stream(engine, ids, opts.tokens, &sampling, &mut |_| true)?;
         hashes.push(format!("{:016x}", super::fnv1a_tokens(&gen.token_ids)));
-        let (p, a, solospec) = stats(engine, &sampling);
+        let (p, a, rounds, solospec) = stats(engine, &sampling);
         proposed += p;
         accepted += a;
+        accepted_per_round.extend((rounds > 0).then(|| a as f64 / rounds as f64));
         iterations.push(bench_cli::IterStat {
             solospec,
             prompt_tokens: ids.len(),
@@ -876,6 +880,7 @@ pub(super) fn bench_engine<E: BareModelEngine>(
     provenance.model = bench_cli::path_label(opts.model);
     provenance.max_ctx = Some(engine.max_seq_len());
     let mut json = bench_cli::single_json(&iterations, opts.warmup, &mut provenance);
+    bench_cli::set_accepted_per_round(&mut json, &accepted_per_round);
     json["cold_load_ms"] = json!(cold_load_ms);
     json["output_hashes"] = json!(hashes);
     let hash = if hashes.iter().all(|h| h == &hashes[0]) {

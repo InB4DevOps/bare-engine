@@ -84,6 +84,13 @@ pub struct DflashOutput {
     pub drafter_positions: PositionAcceptance,
 }
 
+impl DflashOutput {
+    /// Mean accepted draft tokens per verify step, `None` when no step ran.
+    pub fn accepted_per_round(&self) -> Option<f64> {
+        (self.steps > 0).then(|| self.accepted as f64 / self.steps as f64)
+    }
+}
+
 pub fn generate_dflash2_greedy(
     target: &mut dyn SpecTargetEngine,
     drafter: &mut DFlash2Engine,

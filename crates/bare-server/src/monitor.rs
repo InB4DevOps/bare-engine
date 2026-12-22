@@ -66,6 +66,9 @@ pub struct RecentRequest {
     pub cached_tokens: Option<usize>,
     pub output_tokens: Option<usize>,
     pub decode_tok_s: Option<f64>,
+    /// Mean accepted draft tokens per speculative round of a single-choice request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepted_per_round: Option<f64>,
     /// Time from enqueue to the first observed output across all choices.
     pub ttft_ms: Option<f64>,
     pub duration_ms: u64,
@@ -214,6 +217,7 @@ impl Monitor {
                 cached: None,
                 output: None,
                 rate: None,
+                accepted_per_round: None,
                 solospec: None,
                 first_output_ms: None,
             }),
@@ -244,6 +248,7 @@ struct RequestState {
     cached: Option<usize>,
     output: Option<usize>,
     rate: Option<f64>,
+    accepted_per_round: Option<f64>,
     solospec: Option<SoloSpecStats>,
     first_output_ms: Option<f64>,
 }
@@ -369,6 +374,8 @@ impl MonitoredRequest {
                     state.rate = stats.decode_tok_s.filter(|v| {
                         stats.completion_tokens > 1 && v.is_finite() && *v > 0.0
                     });
+                    state.accepted_per_round =
+                        stats.accepted_per_round.filter(|v| v.is_finite() && *v >= 0.0);
                 }
                 if stats.finish_reason == "cancelled" {
                     state.cancelled = true;
@@ -422,6 +429,7 @@ impl MonitoredRequest {
             cached_tokens: state.cached,
             output_tokens: state.output,
             decode_tok_s: state.rate,
+            accepted_per_round: state.accepted_per_round,
             solospec: state.solospec,
             ttft_ms: state.first_output_ms,
             duration_ms: self.started.elapsed().as_millis() as u64,

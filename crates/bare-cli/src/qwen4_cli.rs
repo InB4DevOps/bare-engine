@@ -788,7 +788,8 @@ fn print_text_event(event: Qwen4StreamEvent, first: &mut Option<Instant>) {
     }
 }
 
-fn spec_stats(out: &DflashOutput) -> (Option<f64>, Option<f64>) {
+/// Acceptance (%), `mean_k` and accepted tokens per round.
+fn spec_stats(out: &DflashOutput) -> (Option<f64>, Option<f64>, Option<f64>) {
     let accept = if out.examined > 0 {
         Some(out.accepted as f64 / out.examined as f64 * 100.0)
     } else {
@@ -796,13 +797,14 @@ fn spec_stats(out: &DflashOutput) -> (Option<f64>, Option<f64>) {
     };
     let steps = out.steps.max(1) as f64;
     let mean_k = Some(out.generation.token_ids.len() as f64 / steps);
-    (accept, mean_k)
+    (accept, mean_k, out.accepted_per_round())
 }
 
 struct GenerationResult {
     gen: GenOutput,
     accept: Option<f64>,
     mean_k: Option<f64>,
+    accepted_per_round: Option<f64>,
     ttft_ms: Option<f64>,
 }
 
@@ -995,9 +997,9 @@ fn generate_with_text(
                 },
             )?;
             output.extend_from_slice(&out.generation.token_ids);
-            let (accept, mean_k) = spec_stats(&out);
+            let (accept, mean_k, accepted_per_round) = spec_stats(&out);
             return Ok(GenerationResult {
-                gen: out.generation, accept, mean_k,
+                gen: out.generation, accept, mean_k, accepted_per_round,
                 ttft_ms: first.map(|t| t.duration_since(t_start).as_secs_f64() * 1000.0),
             });
         }
@@ -1013,9 +1015,9 @@ fn generate_with_text(
             generate_dflash2_sampled_with_lookup(engine, draft, prompt, spec_opts, sampling, &mut lookup, &mut on_toks)?
         };
         flush_hold(&mut hold, text, parser, on_event);
-        let (accept, mean_k) = spec_stats(&out);
+        let (accept, mean_k, accepted_per_round) = spec_stats(&out);
         return Ok(GenerationResult {
-            gen: out.generation, accept, mean_k,
+            gen: out.generation, accept, mean_k, accepted_per_round,
             ttft_ms: first.map(|t| t.duration_since(t_start).as_secs_f64() * 1000.0),
         });
     }
@@ -1058,7 +1060,7 @@ fn generate_with_text(
             token_ids: tokens, prefill_ms, decode_ms, decode_tok_s,
         };
         return Ok(GenerationResult {
-            gen, accept: None, mean_k: None,
+            gen, accept: None, mean_k: None, accepted_per_round: None,
             ttft_ms: first.map(|t| t.duration_since(t_start).as_secs_f64() * 1000.0),
         });
     }
@@ -1074,7 +1076,7 @@ fn generate_with_text(
     )?;
     flush_hold(&mut hold, text, parser, on_event);
     Ok(GenerationResult {
-        gen, accept: None, mean_k: None,
+        gen, accept: None, mean_k: None, accepted_per_round: None,
         ttft_ms: first.map(|t| t.duration_since(t_start).as_secs_f64() * 1000.0),
     })
 }
@@ -1117,6 +1119,7 @@ pub fn bench_qwen4(
     let mut prefill = 0.0;
     let mut accept = 0.0;
     let mut mean_k = 0.0;
+    let mut accepted_per_round = Vec::new();
     let mut tokens = 0usize;
     let bench_iters = opts.iters.max(1);
     let mut samples = Vec::with_capacity(bench_iters);
@@ -1140,6 +1143,7 @@ pub fn bench_qwen4(
         prefill += prefill_tok_s;
         accept += accept_rate;
         mean_k += mean_k_i;
+        accepted_per_round.extend(result.accepted_per_round);
         tokens += output_tokens;
         samples.push(crate::bench_cli::IterStat {
             solospec: None,
@@ -1170,7 +1174,7 @@ pub fn bench_qwen4(
     .into();
     execution["lm_head"] = if opts.fp8_dense { "fp8" } else { "bf16" }.into();
     execution["native_fp8_projections"] = rt.cfg.native_fp8_projections.into();
-    let json = serde_json::json!({
+    let mut json = serde_json::json!({
         "model": model_dir.to_string_lossy(),
         "spec": opts.use_spec,
         "fp8_dense": opts.fp8_dense,
@@ -1190,6 +1194,7 @@ pub fn bench_qwen4(
         "lora_merge": rt.lora.merge,
         "lora_scale": rt.lora.scale,
     });
+    crate::bench_cli::set_accepted_per_round(&mut json, &accepted_per_round);
     let mut tags = vec![opts.exec_mode.as_str()];
     let mut provenance = crate::bench_cli::local_provenance(model_dir, opts.use_spec);
     if rt.cfg.native_fp8_projections > 0 {
@@ -1663,6 +1668,7 @@ impl Qwen4ServeBackend {
                     out_ids.extend_from_slice(&out.generation.token_ids);
                     stats.accept_rate_pct = Some(out.accepted as f64 / out.examined.max(1) as f64 * 100.0);
                     stats.mean_k = Some(out.generation.token_ids.len() as f64 / out.steps.max(1) as f64);
+                    stats.accepted_per_round = out.accepted_per_round();
                     out.generation
                 } else {
                     let mut out = if sampling.is_greedy() {
@@ -1682,6 +1688,7 @@ impl Qwen4ServeBackend {
                     }
                     stats.accept_rate_pct = Some(out.accepted as f64 / out.examined.max(1) as f64 * 100.0);
                     stats.mean_k = Some(out.generation.token_ids.len() as f64 / out.steps.max(1) as f64);
+                    stats.accepted_per_round = out.accepted_per_round();
                     out.generation
                 }
             } else if let (Some(schema), Some(vocab)) = (schema.as_ref(), vocabulary.as_ref()) {
@@ -2035,6 +2042,7 @@ fn qwen4_stats(stats: Qwen4ServingStats) -> GenerateStats {
         decode_tok_s: stats.decode_tok_s,
         accept_rate_pct: stats.accept_rate_pct,
         mean_k: stats.mean_k,
+        accepted_per_round: stats.accepted_per_round,
         prefix_cache_hit: Some(stats.cached_tokens > 0),
         reasoning_tokens: stats.reasoning_tokens,
         solospec: None,

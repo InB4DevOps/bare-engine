@@ -2528,6 +2528,7 @@ pub fn generate_speculative_tree_greedy(
                 k_switches: 0,
                 mean_accept_len: 1.0,
                 accept_rate_pct: 0.0,
+                accepted: 0,
                 mean_tpot_ms: 0.0,
                 median_tpot_ms: 0.0,
                 mean_unique_experts_per_layer: 0.0,
@@ -2692,6 +2693,7 @@ pub fn generate_speculative_tree_greedy(
         mean_draft_steps: if steps > 0 { sum_k as f64 / steps as f64 } else { 0.0 },
         k_switches: kctl.switches(),
         mean_accept_len: if steps > 0 { decode_toks as f64 / steps as f64 } else { 0.0 },
+        accepted: total_accepted_draft,
         accept_rate_pct: if total_drafted > 0 {
             total_accepted_draft as f64 * 100.0 / total_drafted as f64
         } else {
