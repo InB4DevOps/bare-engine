@@ -1,6 +1,6 @@
 //! Wide prefill tiles, grouped attention and FAST kernels of Muse Glimmer.
 use bare_cuda::muse_glimmer_kernels::{
-    Attention, FastProjection, GateUp, KvFormat, MuseGlimmerKernels, Segments,
+    Attention, FastProjection, GateUp, KvFormat, MlpLayout, MuseGlimmerKernels, Segments,
 };
 use bare_cuda::{
     copy_from_device_sync, copy_to_device_sync, CudaContext, CudaDevice, CudaStream, DeviceBuffer,
@@ -1024,5 +1024,189 @@ fn muse_glimmer_verify_mlp_matches_step_at_every_width() {
             |f, r| run(f, r, false),
             |f, r| run(f, r, true),
         );
+    }
+}
+
+#[test]
+fn muse_glimmer_striped_mlp_matches_canonical_bytes() {
+    use MlpLayout::*;
+    const H: usize = 512;
+    // Exercise repeated pipeline wraps and the final partial wide K tile.
+    const I: usize = 6656;
+    const SIZE: usize = H * I;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    let w = buffer_u8(&random_bytes(3 * SIZE / 2, 15));
+    let g = buffer_u8(&0.003f32.to_le_bytes());
+    let x = buffer(&noise(129 * I, 42, 3.));
+    let quant = DeviceBuffer::alloc(129 * I * 2).unwrap();
+    let tmp = DeviceBuffer::alloc(SIZE / 4).unwrap();
+    let out = DeviceBuffer::alloc(129 * I * 2).unwrap();
+    let pp = quant.as_device_ptr();
+    let y = out.as_device_ptr();
+    for (exception, expected) in [
+        (None, [Six, Six]),
+        (Some(63), [Striped, Six]),
+        (Some(0), [Six, Striped]),
+        (Some(0xb8), [Canonical; 2]),
+        (Some(127), [Canonical; 2]),
+    ] {
+        let mut scales: Vec<_> = random_bytes(3 * SIZE / 16, 33)
+            .iter()
+            .map(|b| 64 + b % 63)
+            .collect();
+        if let Some(code) = exception {
+            let last = if code == 63 { 2 } else { 3 };
+            scales[last * SIZE / 16 - 1] = code;
+        }
+        let sc = buffer_u8(&scales);
+        let packed_w = buffer_u8(&read(&w, 3 * SIZE / 2));
+        let packed_sc = buffer_u8(&scales);
+        let matrices = |w: &DeviceBuffer, sc: &DeviceBuffer| {
+            std::array::from_fn::<_, 3, _>(|i| FastProjection {
+                weights: w.as_device_ptr() + (i * SIZE / 2) as u64,
+                scales: sc.as_device_ptr() + (i * SIZE / 16) as u64,
+                global: g.as_device_ptr(),
+                out: y,
+            })
+        };
+        let plain = matrices(&w, &sc);
+        let packed = matrices(&packed_w, &packed_sc);
+        let prepare = |bytes| {
+            mg.prepare_mlp(&s, packed, H as u32, I as u32, tmp.as_device_ptr(), bytes)
+                .unwrap()
+        };
+        assert_eq!(prepare(SIZE / 4 - 1), [Canonical; 2]);
+        assert_eq!(
+            mg.prepare_mlp(&s, packed, 256, I as u32, tmp.as_device_ptr(), SIZE / 4)
+                .unwrap(),
+            [Canonical; 2]
+        );
+        assert_eq!(
+            mg.prepare_mlp(
+                &s,
+                packed,
+                H as u32,
+                I as u32,
+                tmp.as_device_ptr() + 1,
+                SIZE / 4
+            )
+            .unwrap(),
+            [Canonical; 2]
+        );
+        assert_eq!(prepare(SIZE / 4), expected);
+        s.synchronize().unwrap();
+        // Check the physical bytes independently of either CUDA reader.
+        let encoded = read(&packed_sc, scales.len());
+        if expected == [Canonical; 2] {
+            assert!(encoded == scales);
+            assert!(read(&packed_w, 3 * SIZE / 2) == read(&w, 3 * SIZE / 2));
+            continue;
+        }
+        for m in 0..3 {
+            let (group, stripes) = if m == 2 {
+                (128, I / 256)
+            } else {
+                (64, H / 256)
+            };
+            let start = m * SIZE / 16;
+            for (j, &want) in scales[start..start + SIZE / 16].iter().enumerate() {
+                let row = j / 16 / stripes;
+                let stripe = j / 16 % stripes;
+                let base = (row / group * stripes + stripe) * group;
+                let got = if expected[m / 2] == Six {
+                    let plane = |p: usize| {
+                        encoded[start + base * 12 + (p * group + row % group) * 4 + j % 4]
+                    };
+                    64 + if j % 16 < 12 {
+                        plane(j % 16 / 4) & 63
+                    } else {
+                        (plane(0) >> 6) | ((plane(1) >> 6) << 2) | ((plane(2) >> 6) << 4)
+                    }
+                } else {
+                    encoded[start + (base + row % group) * 16 + j % 16]
+                };
+                assert_eq!(got, want, "matrix={m} scale={j}");
+            }
+        }
+        for (index, k, n) in [(0, H as u32, I as u32), (2, I as u32, H as u32)] {
+            let layout = expected[index / 2];
+            let fused = index == 0;
+            let result = |rows: u32| {
+                s.synchronize().unwrap();
+                let bytes = read(&out, (rows * n * 2) as usize);
+                copy_to_device_sync(y, &vec![0xaa; bytes.len()]).unwrap();
+                bytes
+            };
+            for rows in [1, 15, 16, 17, 32, 33, 48, 49, 64, 65, 129] {
+                mg.pack_nvfp4(&s, x.as_device_ptr(), pp, k, rows, 0.5)
+                    .unwrap();
+                mg.fast_mlp(&s, pp, plain[index], fused.then_some(plain[1]), k, n, rows)
+                    .unwrap();
+                let want = result(rows);
+                mg.striped_mlp(
+                    &s,
+                    pp,
+                    packed[index],
+                    fused.then_some(packed[1]),
+                    k,
+                    n,
+                    rows,
+                    layout,
+                    false,
+                )
+                .unwrap();
+                assert!(result(rows) == want, "FAST {layout:?} {k} {rows}");
+                if rows > 16 && rows != 32 && rows != 64 {
+                    continue;
+                }
+                mg.pack_int(&s, x.as_device_ptr(), pp, k, rows, 0.5)
+                    .unwrap();
+                let m = plain[index];
+                if rows <= 16 && fused {
+                    mg.gate_up(
+                        &s,
+                        GateUp {
+                            x: [pp; 2],
+                            w: [m.weights, plain[1].weights],
+                            sc: [m.scales, plain[1].scales],
+                            g: [0.003; 2],
+                            k: k as i32,
+                            n: n as i32,
+                            out: y,
+                        },
+                        rows,
+                    )
+                    .unwrap();
+                } else {
+                    mg.projection(
+                        &s, pp, m.weights, m.scales, m.global, k as i32, n as i32, y, rows, true,
+                    )
+                    .unwrap();
+                }
+                let want = result(rows);
+                if rows <= 16 {
+                    mg.pack_nvfp4(&s, x.as_device_ptr(), pp, k, rows, 0.5)
+                        .unwrap();
+                    mg.striped_mlp(
+                        &s,
+                        pp,
+                        packed[index],
+                        fused.then_some(packed[1]),
+                        k,
+                        n,
+                        rows,
+                        layout,
+                        true,
+                    )
+                    .unwrap();
+                } else {
+                    mg.striped_wide(&s, pp, packed[index], k, n, rows, layout, fused)
+                        .unwrap();
+                }
+                assert!(result(rows) == want, "EXACT {layout:?} {k} {rows}");
+            }
+        }
     }
 }

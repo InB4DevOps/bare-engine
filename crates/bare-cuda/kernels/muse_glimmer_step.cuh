@@ -19,7 +19,7 @@ struct Stage {
 
 // 128 channels, or 64 each of gate and up. Four warps multiply 16 T tokens x 4 channel tiles
 // and the fifth feeds them with TMA.
-template <bool Fused, int T>
+template <bool Fused, int T, bool Striped = false, bool Six = false>
 __device__ __forceinline__ void mlp(const mg_fast::Maps *maps, const float *g, const float *ug,
                                     bf *out, int k, int n, int rows) {
     using namespace mg_fast;
@@ -46,15 +46,10 @@ __device__ __forceinline__ void mlp(const mg_fast::Maps *maps, const float *g, c
             uint64_t *bar = &ready[z];
             if (i >= 2)
                 bar_wait(&empty[z], i / 2 - 1 & 1);
-            bar_expect(bar, sizeof(mg_step::Stage<T>) / 2);
+            bar_expect(bar, sizeof(mg_step::Stage<T>) / 2 - (Six ? scale_padding : 0));
             tile_load(s.a[z], &maps->x, i * 128, 0, bar);
             tile_load(s.sa[z], &maps->xs, i * 16, 0, bar);
-            tile_load(s.b[z], &maps->w, i * 128, col, bar);
-            tile_load(s.sb[z], &maps->ws, i * 16, col, bar);
-            if constexpr (Fused) {
-                tile_load(s.b[z] + channels, &maps->up, i * 128, col, bar);
-                tile_load(s.sb[z] + channels, &maps->us, i * 16, col, bar);
-            }
+            load_weights<Fused, Striped, Six>(s.b[z], s.sb[z], maps, i, col, stripes, bar);
         }
         return;
     }
@@ -70,7 +65,7 @@ __device__ __forceinline__ void mlp(const mg_fast::Maps *maps, const float *g, c
         for (int c = 0; c < 4; c++) {
             // Fused tiles alternate gate and up.
             int base = channel + (Fused ? c / 2 * 8 + c % 2 * channels : c * 8);
-            sb[c] = s.sb[z][base + lane / 4];
+            sb[c] = tile_scales<Six, channels>(s.sb[z], base + lane / 4);
 #pragma unroll
             for (int j = 0; j < 4; j++)
                 load2(b[c][j], &s.b[z][base + lane % 8][(2 * j + lane / 8 % 2) ^ (lane % 8)]);

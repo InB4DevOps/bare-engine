@@ -123,9 +123,11 @@ extern "C" __global__ void step_qkv(bf *q, const bf *k, const bf *v, bf *keys, b
     qkv(q, k, v, keys, values, st->pos, capacity, theta, st->depth[blockIdx.y]);
 }
 #include "muse_glimmer_dp4a.cuh"
+#include "muse_glimmer_stripes.cuh"
 #include "muse_glimmer_prefill.cuh"
 #include "muse_glimmer_fast.cuh"
 #include "muse_glimmer_step.cuh"
+#include "muse_glimmer_masked.cuh"
 #include "muse_glimmer_flash.cuh"
 
 extern "C" __global__ void mg_logits(const bf *head, float *out, int n) {

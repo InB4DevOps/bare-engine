@@ -5,7 +5,8 @@ use crate::lookup::SuffixLookup;
 use crate::qwen3_moe::{run_copy_tasks, upload_bytes, upload_f32, CopyTask};
 use crate::{BareModelEngine, ExecMode};
 use bare_cuda::muse_glimmer_kernels::{
-    Begin, GateUp, KvFormat, MuseGlimmerKernels, NormOut, Ring, Segments, Step, STEP_ROWS,
+    Begin, GateUp, KvFormat, MlpLayout, MuseGlimmerKernels, NormOut, Ring, Segments, Step,
+    STEP_ROWS,
 };
 use bare_cuda::{CudaContext, CudaError, CudaGraphExec, CudaStream, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
@@ -121,6 +122,8 @@ struct Layer {
     /// Q, K, V and the attention gate are contiguous.
     proj: Vec<Matrix>,
     inputs: [f32; 3],
+    /// Physical layouts of [gate/up, down], independent of execution mode.
+    mlp_layout: [MlpLayout; 2],
     keys: u64,
     values: u64,
     capacity: u32,
@@ -417,6 +420,7 @@ impl MuseGlimmerEngine {
                 pairs: edit.map(|base| adapter::layer_pairs(base, index)),
                 proj,
                 inputs: names.inputs,
+                mlp_layout: [MlpLayout::Canonical; 2],
                 keys: plane()?,
                 values: plane()?,
                 capacity: cap as u32,
@@ -431,6 +435,25 @@ impl MuseGlimmerEngine {
         let step = upload.alloc(std::mem::size_of::<Step>())?;
         let rings = upload_bytes(&mut upload.arena, &ring_table(&layers, KvFormat::Bf16))?;
         run_copy_tasks(&st, &upload.tasks)?;
+        // The target matrices are resident and scratch is still unused.
+        // A shared quantized input is required for the fused striped gate/up.
+        for l in &mut layers {
+            if l.inputs[0] != l.inputs[1] {
+                continue;
+            }
+            let matrices = [5, 6, 7].map(|index| Self::fast(&l.proj[index], 0));
+            l.mlp_layout = mg
+                .prepare_mlp(
+                    &stream,
+                    matrices,
+                    H as u32,
+                    I as u32,
+                    scratch[10],
+                    2 * SCRATCH[10],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        stream.synchronize().map_err(|e| e.to_string())?;
         let draft = assistant
             .map(|(path, steps)| {
                 crate::startup::step(crate::startup::Step::Dflash);
@@ -613,7 +636,7 @@ impl MuseGlimmerEngine {
         }
     }
 
-    /// The pre-MLP norm of a decode tile: BF16 in FAST mode, else already packed.
+    /// Only canonical EXACT folds integer packing into the pre-MLP norm.
     fn mlp_input(&self, l: &Layer) -> NormOut {
         let [_, norm, .., up, quant, _] = self.scratch;
         let mut out = NormOut {
@@ -621,7 +644,7 @@ impl MuseGlimmerEngine {
             centered: 1.,
             ..Default::default()
         };
-        if self.prefill.mode == ExecMode::Fast {
+        if self.prefill.mode == ExecMode::Fast || l.mlp_layout[0] != MlpLayout::Canonical {
             out.out = norm;
         } else {
             let [a, b] = packed_inputs(l, quant, up);
@@ -635,8 +658,8 @@ impl MuseGlimmerEngine {
     fn mlp(&self, l: &Layer, rows: u32) -> Result<(), CudaError> {
         let (s, mg) = (&self.stream, &self.mg);
         let [_, norm, tmp, .., ff, up, quant, _] = self.scratch;
-        if self.prefill.mode == ExecMode::Fast {
-            return self.fast_mlp(l, [norm, quant, ff, up, tmp], rows);
+        if self.prefill.mode == ExecMode::Fast || l.mlp_layout[0] != MlpLayout::Canonical {
+            return self.nvfp4_mlp(l, [norm, quant, ff, up, tmp], rows);
         }
         let [gate, up_proj, down] = &l.proj[5..] else {
             unreachable!()

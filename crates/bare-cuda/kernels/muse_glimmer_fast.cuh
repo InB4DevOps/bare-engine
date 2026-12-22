@@ -26,6 +26,11 @@ struct Stage {
     uint4 sb[128];
     uint4 sa[128];
 };
+// With six-bit scales the final 512 bytes of sb are padding. Keep the
+// stride a multiple of the 1 KiB TMA swizzle period, but only count
+// transferred bytes at the barrier.
+constexpr int scale_padding = 128 * 4;
+static_assert(sizeof(Stage) == 36864 && sizeof(Stage) - scale_padding == 36352);
 
 __device__ __forceinline__ void tile_load(void *dst, const CUtensorMap *map, int x, int y,
                                           uint64_t *bar) {
@@ -58,9 +63,24 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], 
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+template <bool Fused, bool Striped, bool Six>
+__device__ __forceinline__ void load_weights(uint4 (*b)[8], uint4 *sb, const Maps *maps, int i,
+                                              int col, int stripes, uint64_t *bar) {
+    constexpr int C = Fused ? 64 : 128;
+    const int p = col * stripes + i * C;
+    const int wx = Striped ? 0 : i * 128, wy = Striped ? p : col;
+    const int sx = Striped ? 0 : i * 16, sy = Striped ? (Six ? p * 3 / 32 : p / 8) : col;
+    tile_load(b, &maps->w, wx, wy, bar);
+    tile_load(sb, &maps->ws, sx, sy, bar);
+    if constexpr (Fused) {
+        tile_load(b + C, &maps->up, wx, wy, bar);
+        tile_load(sb + (Six ? C * 3 / 4 : C), &maps->us, sx, sy, bar);
+    }
+}
+
 // 128 tokens x 128 channels, or 64 channels each of gate and up. One warp
 // feeds two stages with TMA; eight warps multiply 64 tokens x 4 channel tiles.
-template <bool Fused>
+template <bool Fused, bool Striped = false, bool Six = false>
 __device__ __forceinline__ void mlp(const Maps *maps, const float *g, const float *ug, bf *out,
                                     int k, int n, int rows) {
     constexpr int channels = Fused ? 64 : 128;
@@ -86,15 +106,10 @@ __device__ __forceinline__ void mlp(const Maps *maps, const float *g, const floa
             uint64_t *bar = &ready[i % 2];
             if (i >= 2)
                 bar_wait(&empty[i % 2], i / 2 - 1 & 1);
-            bar_expect(bar, sizeof(Stage));
+            bar_expect(bar, sizeof(Stage) - (Six ? scale_padding : 0));
             tile_load(s.a, &maps->x, i * 128, first, bar);
             tile_load(s.sa, &maps->xs, i * 16, first, bar);
-            tile_load(s.b, &maps->w, i * 128, col, bar);
-            tile_load(s.sb, &maps->ws, i * 16, col, bar);
-            if constexpr (Fused) {
-                tile_load(s.b + channels, &maps->up, i * 128, col, bar);
-                tile_load(s.sb + channels, &maps->us, i * 16, col, bar);
-            }
+            load_weights<Fused, Striped, Six>(s.b, s.sb, maps, i, col, stripes, bar);
         }
         return;
     }
@@ -113,7 +128,7 @@ __device__ __forceinline__ void mlp(const Maps *maps, const float *g, const floa
 #pragma unroll
             for (int j = 0; j < 4; j++)
                 load2(b[c][j], &s.b[base + lane % 8][(2 * j + lane / 8 % 2) ^ (lane % 8)]);
-            sb[c] = s.sb[base + lane / 4];
+            sb[c] = tile_scales<Six, channels>(s.sb, base + lane / 4);
         }
 #pragma unroll
         for (int r = 0; r < 4; r++) {
