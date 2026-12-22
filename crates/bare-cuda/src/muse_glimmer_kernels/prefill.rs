@@ -89,6 +89,7 @@ pub(super) struct Kernels {
     // Indexed by KvFormat.
     gqa_prefill: [*mut c_void; 2],
     gqa_split: [*mut c_void; 2],
+    gqa_tree: [*mut c_void; 2],
     gqa_split16: [*mut c_void; 2],
     flash_prefill: [*mut c_void; 2],
 }
@@ -120,6 +121,7 @@ impl Kernels {
                 shared("gqa_prefill_nvfp4", GQA_SMEM)?,
             ],
             gqa_split: [get("gqa_split_bf16")?, get("gqa_split_nvfp4")?],
+            gqa_tree: [get("gqa_tree_bf16")?, get("gqa_tree_nvfp4")?],
             gqa_split16: [get("gqa_split16_bf16")?, get("gqa_split16_nvfp4")?],
             flash_prefill: [get("flash_prefill_bf16")?, get("flash_prefill_nvfp4")?],
         })
@@ -395,6 +397,33 @@ impl super::MuseGlimmerKernels {
             (self.prefill.gqa_split[kv as usize], 128)
         };
         launch!(f, s, 2 * STREAMS, rows, threads, args)?;
+        self.merge(s, a, rows, STREAMS)
+    }
+
+    /// Share history across six rows with the same eight partials as split GQA.
+    pub fn gqa_tree(
+        &self,
+        s: &CudaStream,
+        a: &Attention,
+        kv: KvFormat,
+        rows: u32,
+    ) -> Result<(), CudaError> {
+        check_attention(a, rows)?;
+        shape(
+            a.step == 0 || rows <= super::STEP_ROWS as u32,
+            "gqa_tree",
+            || format!("invalid Step width {rows}"),
+        )?;
+        let args = *a;
+        launch!(
+            self.prefill.gqa_tree[kv as usize],
+            s,
+            2 * STREAMS,
+            rows.div_ceil(6),
+            384,
+            args,
+            rows
+        )?;
         self.merge(s, a, rows, STREAMS)
     }
 

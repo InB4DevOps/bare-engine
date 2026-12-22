@@ -88,10 +88,10 @@ struct AttArgs {
 
 // One of att()'s eight interleaved key streams for HEADS query heads.
 // HEADS x U scores reduce together, then every lane replays the updates.
-template <class Kv, int HEADS, int U>
+template <class Kv, int HEADS, int U, bool Tree = false>
 __device__ __forceinline__ void gqa_stream(const AttArgs &p, int row, int kv, int first,
                                            int stream, float &mx, float &den,
-                                           float (&acc)[HEADS][4]) {
+                                           float (&acc)[HEADS][4], int rows = 0) {
     static_assert(HEADS * U == 32);
     int lane = threadIdx.x % 32, u0 = lane % U;
     const Step *st = p.step;
@@ -107,22 +107,76 @@ __device__ __forceinline__ void gqa_stream(const AttArgs &p, int row, int kv, in
         }
     mx = -INFINITY;
     den = 0;
-    int base = (start + stream) % p.capacity;
+    // A tree CTA walks one physical residue class across six rows. Rotate
+    // partial indices on output, so each row still merges relative to start.
+    int begin = start, limit = end;
+    if constexpr (Tree) {
+        begin = p.window ? max(0, pos + 1 - p.window) : 0;
+        limit = pos + rows;
+    }
+    int base = (begin + stream) % p.capacity;
+    // Ping-pong the history so the next load can overlap this tile's math.
+    __shared__ float history[2][2][U][4][32];
+    int index = threadIdx.x / 32;
+    auto stage = [&](int bank, int t, int slot) {
+        if (index >= U)
+            return;
+        slot += index * 8;
+        if (slot >= p.capacity)
+            slot -= p.capacity;
+#pragma unroll
+        for (int plane = 0; plane < 2; plane++) {
+            float x[4] = {};
+            if (t + index * 8 < (st ? pos : limit))
+                Kv::load(plane ? p.values : p.keys, p.capacity, slot, kv, lane, x);
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+                history[bank][plane][index][i][lane] = x[i];
+        }
+    };
+    int bank = 0;
+    if constexpr (Tree)
+        stage(bank, begin + stream, base);
 #pragma unroll 1
-    for (int t = start + stream; t < end; t += 8 * U) {
+    for (int t = begin + stream; t < limit; t += 8 * U) {
         float score[32], v[U][4];
+        auto &tile = history[bank];
+        if constexpr (Tree) {
+            __syncthreads();
+            bank ^= 1;
+            int next = base + 8 * U;
+            if (next >= p.capacity)
+                next -= p.capacity;
+            stage(bank, t + 8 * U, next);
+        }
 #pragma unroll
         for (int u = 0; u < U; u++) {
-            int slot = base + u * 8, key = t + u * 8;
-            if (slot >= p.capacity)
-                slot -= p.capacity;
-            if (key >= end)
-                slot = 0;
-            else if (st && key >= pos)
-                slot = (pos + st->anc[row][key - pos]) % p.capacity;
             float k[4];
-            Kv::load(p.keys, p.capacity, slot, kv, lane, k);
-            Kv::load(p.values, p.capacity, slot, kv, lane, v[u]);
+            if constexpr (Tree) {
+                int key = t + u * 8;
+                if (st && key >= pos && key < end) {
+                    // Only the speculative suffix has row-specific slots.
+                    int slot = (pos + st->anc[row][key - pos]) % p.capacity;
+                    Kv::load(p.keys, p.capacity, slot, kv, lane, k);
+                    Kv::load(p.values, p.capacity, slot, kv, lane, v[u]);
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        k[i] = tile[0][u][i][lane];
+                        v[u][i] = tile[1][u][i][lane];
+                    }
+                }
+            } else {
+                int slot = base + u * 8, key = t + u * 8;
+                if (slot >= p.capacity)
+                    slot -= p.capacity;
+                if (key >= end)
+                    slot = 0;
+                else if (st && key >= pos)
+                    slot = (pos + st->anc[row][key - pos]) % p.capacity;
+                Kv::load(p.keys, p.capacity, slot, kv, lane, k);
+                Kv::load(p.values, p.capacity, slot, kv, lane, v[u]);
+            }
 #pragma unroll
             for (int h = 0; h < HEADS; h++) {
                 float dot = query[h][0] * k[0];
@@ -134,7 +188,7 @@ __device__ __forceinline__ void gqa_stream(const AttArgs &p, int row, int kv, in
         }
         // Lane h * U + u now owns one score. Its running maximum is a prefix.
         float s = warp_sum32(score) * 0.08838834765f;
-        bool live = t + u0 * 8 < end;
+        bool live = (!Tree || t + u0 * 8 >= start) && t + u0 * 8 < end;
         float next = fmaxf(mx, live ? s : -INFINITY);
 #pragma unroll
         for (int d = 1; d < U; d *= 2) {
@@ -214,12 +268,33 @@ template <class Kv> __device__ __forceinline__ void gqa_prefill(const AttArgs &p
 // Split-K decode: one block per token, KV head and stream. Partials are
 // [row][KV head][query][stream][130]. On full verification tiles, share KV
 // across twice as many queries per warp, keeping each stream's key order.
-template <class Kv, int HEADS> __device__ __forceinline__ void gqa_split(const AttArgs &p) {
+template <class Kv, int HEADS, bool Tree = false> __device__ __forceinline__ void gqa_split(const AttArgs &p, int rows = 0) {
     constexpr int U = 32 / HEADS;
-    int lane = threadIdx.x % 32, first = threadIdx.x / 32 * HEADS;
+    int lane = threadIdx.x % 32, first = threadIdx.x / 32 % (16 / HEADS) * HEADS;
     int kv = blockIdx.x / 8, stream = blockIdx.x % 8, row = blockIdx.y;
+    bool valid = true;
+    if constexpr (Tree) {
+        row = blockIdx.y * 6 + threadIdx.x / 64;
+        valid = row < rows;
+        row = min(row, rows - 1); // Tail warps must participate in both barriers.
+    }
     float mx, den, acc[HEADS][4];
-    gqa_stream<Kv, HEADS, U>(p, row, kv, first, stream, mx, den, acc);
+    // Tiny histories cost less to read directly. Select on device because a
+    // captured graph crosses this boundary without a new launch configuration.
+    bool share = Tree && (p.step ? p.step->pos : p.pos) > 160;
+    if (share)
+        gqa_stream<Kv, HEADS, U, Tree>(p, row, kv, first, stream, mx, den, acc, rows);
+    else
+        gqa_stream<Kv, HEADS, U>(p, row, kv, first, stream, mx, den, acc);
+    if (!valid)
+        return;
+    if (share) {
+        int pos = p.step ? p.step->pos : p.pos;
+        int depth = p.step ? p.step->depth[row] : row;
+        int begin = p.window ? max(0, pos + 1 - p.window) : 0;
+        int start = p.window ? max(0, pos + depth + 1 - p.window) : 0;
+        stream = (stream + begin - start) & 7;
+    }
     float *out = p.partials + (((row * 2 + kv) * 16 + first) * 8 + stream) * 130;
     if (lane % U == 0) {
         out[lane / U * 8 * 130 + 128] = mx;
@@ -232,6 +307,14 @@ template <class Kv, int HEADS> __device__ __forceinline__ void gqa_split(const A
             out[h * 8 * 130 + lane + i * 32] = acc[h][i];
 }
 
+extern "C" __global__ __launch_bounds__(384) void gqa_tree_bf16(const __grid_constant__ AttArgs p,
+                                                                int rows) {
+    gqa_split<BfKv, 8, true>(p, rows);
+}
+extern "C" __global__ __launch_bounds__(384) void gqa_tree_nvfp4(const __grid_constant__ AttArgs p,
+                                                                 int rows) {
+    gqa_split<FpKv, 8, true>(p, rows);
+}
 extern "C" __global__ __launch_bounds__(512) void gqa_prefill_bf16(const __grid_constant__ AttArgs p) {
     gqa_prefill<BfKv>(p);
 }
