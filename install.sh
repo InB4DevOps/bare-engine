@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${BARE_VERSION:-v0.10.0}"
+VERSION="${BARE_VERSION:-v0.10.1}"
 DEFAULT_URL="https://github.com/thefullctx/bare-engine/releases/download/${VERSION}/bare-${VERSION}-linux-aarch64-gb10.tar.gz"
 LOCAL_TARBALL=""
 PREFIX=""
@@ -117,6 +117,17 @@ if [[ -z "$BIN_SRC" ]]; then
 fi
 
 mkdir -p "$PREFIX"
+# Keep the release notices with the installed binary, including on offline installs.
+DOC_DIR="${PREFIX}/bare-licenses"
+for doc in LICENSE LICENSE-APACHE NOTICE THIRD_PARTY_NOTICES.md; do
+  src="$(dirname "$BIN_SRC")/$doc"
+  if [[ -f "$src" ]]; then
+    install -Dm 0644 "$src" "$DOC_DIR/$doc"
+  fi
+done
+if [[ -f "$(dirname "$BIN_SRC")/LICENSE" ]]; then
+  echo "License and notices installed in $DOC_DIR"
+fi
 install -m 0755 "$BIN_SRC" "${PREFIX}/bare"
 echo "Installed bare to ${PREFIX}/bare"
 if [[ ":${PATH}:" != *":${PREFIX}:"* ]]; then

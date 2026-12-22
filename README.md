@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/thefullctx/bare-engine/releases/latest"><img src="https://img.shields.io/github/v/release/thefullctx/bare-engine?label=release&color=22d3ee" alt="Latest release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/thefullctx/bare-engine?color=22d3ee" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-BARE%20Community%201.0-22d3ee" alt="BARE Community License 1.0"></a>
   <a href="https://github.com/thefullctx/bare-engine/actions/workflows/ci.yml"><img src="https://github.com/thefullctx/bare-engine/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/NVIDIA-GB10%20%C2%B7%20DGX%20Spark-76B900?logo=nvidia&logoColor=white" alt="NVIDIA GB10 / DGX Spark">
 </p>
@@ -32,6 +32,10 @@
 - **Fast without cutting corners.** On Qwen4-35B-A3B (`v0.9.5`, `--fp8-dense` + DFlash2, `temperature: 0`), BARE decodes at 164.8 tok/s on reasoning, 111.6 tok/s on code and 107.6 tok/s on guided JSON, and prefills cold prompts at 3,115 tok/s (2K) and 2,540 tok/s (128K). On Muse Glimmer 1.5 30B NVFP4 (`v0.10.0`), opt-in `FAST` mode with `flash_tree` Tensor Core attention and wide-tree `M=64`/`M=32` DFlash-2 verification peaks at 272.0 tok/s copy/edit, 184.1 tok/s JSON schema, 91.2 tok/s agentic Rust debug (`--nvfp4-kv`, `M=32`; 77.8 tok/s Rust edit on BF16 KV), 71.3 tok/s frozen prose (`+6.6%` vs paired `v0.9.5`), and 2,839 tok/s (2K) / 2,165 tok/s (32K) cold prefill, while `EXACT` matches the baseline bit-for-bit. Speculative decoding is checked token by token, so the output is the same as without it. Per-prompt tables: [Qwen4](benchmarks/v0.9.5-qwen4/README.md) and [Muse Glimmer](benchmarks/v0.10.0-muse-glimmer/README.md).
 - **Small and simple.** One ~24.1 MB binary (7.6 MB tarball), installed with one command. Keep it running in the background with `bare service`.
 - **Fits your tools.** OpenAI and Anthropic APIs, so Claude Code runs on it fully local, plus hot-swappable LoRA adapters, 262K context and an NVMe prefix cache.
+
+> **License change in v0.10.1** — BARE is now source-available for noncommercial
+> use. Selling BARE or a fork, even under another name, requires prior written
+> permission from The Full Context. [Read the terms](LICENSE) before installing.
 
 ## Quickstart
 
@@ -406,4 +410,15 @@ Kernels are compiled only for `sm_121a` (CUDA 12.9+, 13.0 recommended; 12.8 has 
 Benchmark harness and historical progression (`v0.1` → `v0.10.0`): [benchmarks/README.md](benchmarks/README.md) and [benchmarks/v0.1-dgx-spark.md](benchmarks/v0.1-dgx-spark.md).
 
 ## License
-BARE is licensed under Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and [SECURITY.md](SECURITY.md). Model weights have their own licenses.
+The [BARE Community License 1.0](LICENSE) incorporates
+[PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0)
+and adds a restriction on sales. You can use, modify, fork and share BARE
+for noncommercial purposes under these terms. Include the complete license
+and notices when sharing copies. Paid distribution of BARE or a fork,
+including renamed versions and hardware bundles, requires prior written
+permission from The Full Context. Commercial use, including ordinary internal
+business use, generally requires a separate license.
+
+Versions through v0.10.0 remain available under [Apache 2.0](LICENSE-APACHE).
+See [NOTICE](NOTICE), [third-party notices](THIRD_PARTY_NOTICES.md) and
+[security guidance](SECURITY.md). Model weights have their own licenses.

@@ -17,6 +17,15 @@ BARE is a single-target engine: Rust + the CUDA Driver API on NVIDIA GB10
 - `crates/bare-server` stays free of CUDA and `bare-model` (serde + serde_json only).
 - Run GPU work under `flock /tmp/bare-gpu.lock <cmd>` on shared machines.
 
+## Licensing
+
+Read the [BARE Community License 1.0](LICENSE) before contributing. It
+incorporates PolyForm Noncommercial 1.0.0 and adds a restriction on sales,
+including sales of renamed forks. Only submit work you have permission to
+share under these terms. Identify any third-party code and its license in
+your pull request. A separate agreement may be needed for commercial
+licensing of your contribution.
+
 ## Path A: A recipe for an existing architecture
 
 Use this when a checkpoint or fine-tune already loads with a supported
