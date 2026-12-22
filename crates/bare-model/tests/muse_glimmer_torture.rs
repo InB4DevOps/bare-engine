@@ -14,8 +14,8 @@ use bare_model::muse_glimmer::{VisualRows, DEFAULT_SHORTLIST};
 use bare_model::prefix_cache::ssd_cache::SsdCacheConfig;
 use bare_model::structured::TokenVocabulary;
 use bare_model::{
-    generate_stream, logits_to_probs, sample_from_probs, BareModelEngine, BareTokenizer, ExecMode,
-    MuseGlimmerEngine, Rng, SamplingParams, TokenGuide,
+    generate_guided_stream, generate_stream, logits_to_probs, sample_from_probs, BareModelEngine,
+    BareTokenizer, ExecMode, MuseGlimmerEngine, Rng, SamplingParams, TokenGuide,
 };
 use bare_runtime::mem_guard::MemoryGuard;
 use serde_json::json;
@@ -670,6 +670,500 @@ fn sampled(seed: u64) -> SamplingParams {
     }
 }
 
+fn production_sampled(seed: u64) -> SamplingParams {
+    SamplingParams {
+        temperature: 0.2,
+        top_p: 0.8,
+        top_k: 8,
+        presence_penalty: 0.0,
+        repetition_penalty: 1.0,
+        seed: Some(seed),
+        stop: Vec::new(),
+    }
+}
+
+fn logits_bytes_finite(engine: &mut MuseGlimmerEngine, label: &str) -> Vec<u8> {
+    let bytes = logits_bytes(engine);
+    assert!(
+        engine.logits().iter().all(|v| v.is_finite()),
+        "{label}: non-finite logits"
+    );
+    bytes
+}
+
+struct GreedyTrace {
+    prefill_logits: Vec<u8>,
+    first: u32,
+    steps: Vec<(u32, Vec<u8>)>,
+}
+
+fn plain_greedy_trace(
+    engine: &mut MuseGlimmerEngine,
+    prompt: &[u32],
+    start: usize,
+    steps: usize,
+    mode: ExecMode,
+    nvfp4: bool,
+) -> GreedyTrace {
+    apply_mode(engine, mode, nvfp4);
+    engine.configure_lookup(false);
+    engine.reset_caches().unwrap();
+    let mut token = engine.prefill(&prompt[..start]).unwrap();
+    let first = token;
+    let prefill_logits = logits_bytes_finite(engine, "plain prefill");
+    let mut trace = Vec::with_capacity(steps);
+    for step in 0..steps {
+        let next = engine.greedy_step(token, 1).unwrap();
+        let bytes = logits_bytes_finite(
+            engine,
+            &format!("plain mode={mode:?} nvfp4={nvfp4} step={step}"),
+        );
+        trace.push((next, bytes));
+        token = next;
+    }
+    GreedyTrace {
+        prefill_logits,
+        first,
+        steps: trace,
+    }
+}
+
+fn dflash_greedy_trace(
+    engine: &mut MuseGlimmerEngine,
+    prompt: &[u32],
+    start: usize,
+    steps: usize,
+    mode: ExecMode,
+    nvfp4: bool,
+) -> GreedyTrace {
+    apply_mode(engine, mode, nvfp4);
+    engine.configure_lookup(false);
+    engine.reset_caches().unwrap();
+    let mut token = engine.prefill(&prompt[..start]).unwrap();
+    let first = token;
+    let prefill_logits = logits_bytes_finite(engine, "dflash prefill");
+    let mut trace = Vec::with_capacity(steps);
+    for step in 0..steps {
+        // Keep the draft enabled even on the last step so every consumed token
+        // exercises the width-invariant tree path.
+        let remaining = steps - step + 1;
+        let next = engine.greedy_step(token, remaining).unwrap();
+        let bytes = logits_bytes_finite(
+            engine,
+            &format!("dflash mode={mode:?} nvfp4={nvfp4} step={step}"),
+        );
+        trace.push((next, bytes));
+        token = next;
+    }
+    GreedyTrace {
+        prefill_logits,
+        first,
+        steps: trace,
+    }
+}
+
+fn greedy_parity_range(
+    engine: &mut MuseGlimmerEngine,
+    prompt: &[u32],
+    start: usize,
+    steps: usize,
+    mode: ExecMode,
+    nvfp4: bool,
+    label: &str,
+) -> usize {
+    let plain = plain_greedy_trace(engine, prompt, start, steps, mode, nvfp4);
+    let dflash = dflash_greedy_trace(engine, prompt, start, steps, mode, nvfp4);
+    assert_eq!(
+        plain.first, dflash.first,
+        "{label}: first greedy token diverged mode={mode:?} nvfp4={nvfp4}"
+    );
+    let mut max_diff = differing_bytes(&plain.prefill_logits, &dflash.prefill_logits);
+    assert_eq!(
+        max_diff, 0,
+        "{label}: prefill logits differ mode={mode:?} nvfp4={nvfp4}"
+    );
+    assert_eq!(plain.steps.len(), dflash.steps.len());
+    for (index, ((want_tok, want_logits), (got_tok, got_logits))) in
+        plain.steps.iter().zip(&dflash.steps).enumerate()
+    {
+        let diff = differing_bytes(want_logits, got_logits);
+        assert_eq!(
+            *want_tok, *got_tok,
+            "{label}: token diverged at step {index} mode={mode:?} nvfp4={nvfp4}"
+        );
+        assert_eq!(
+            diff, 0,
+            "{label}: logit bytes differ at step {index} mode={mode:?} nvfp4={nvfp4}"
+        );
+        max_diff = max_diff.max(diff);
+    }
+    max_diff
+}
+
+fn run_flash_wrap_parity(engine: &mut MuseGlimmerEngine) -> usize {
+    let mut max_diff = 0usize;
+    for (mode, nvfp4) in MODES {
+        for wrap in [WRAP_A, WRAP_B] {
+            let prompt = prompt_ids(wrap.1);
+            let label = format!("wrap={wrap:?}");
+            let diff = greedy_parity_range(
+                engine,
+                &prompt,
+                wrap.0,
+                wrap.1 - wrap.0,
+                mode,
+                nvfp4,
+                &label,
+            );
+            max_diff = max_diff.max(diff);
+            eprintln!(
+                "flash wrap parity {label} {mode:?} nvfp4={nvfp4} steps={} max_logit_diff={diff}",
+                wrap.1 - wrap.0
+            );
+        }
+    }
+    max_diff
+}
+
+fn run_flash_short_context_parity(engine: &mut MuseGlimmerEngine) -> usize {
+    let mut max_diff = 0usize;
+    for nvfp4 in [false, true] {
+        apply_mode(engine, ExecMode::Fast, nvfp4);
+        for pos in [1usize, 7, 16, 31, 32, 64, 128, 256, 512] {
+            let prompt = prompt_ids(pos);
+            let label = format!("short pos={pos}");
+            let diff = greedy_parity_range(
+                engine,
+                &prompt,
+                pos,
+                4,
+                ExecMode::Fast,
+                nvfp4,
+                &label,
+            );
+            assert_eq!(
+                diff, 0,
+                "{label}: FAST plain != FAST DFlash-2 nvfp4={nvfp4}"
+            );
+            max_diff = max_diff.max(diff);
+        }
+        eprintln!("flash short-context parity nvfp4={nvfp4} positions=1,7,16,31,32,64,128,256,512");
+    }
+    max_diff
+}
+
+fn plain_sampled(
+    engine: &mut MuseGlimmerEngine,
+    prompt: &[u32],
+    steps: usize,
+    params: &SamplingParams,
+) -> Vec<u32> {
+    engine.reset_caches().unwrap();
+    engine.configure_lookup(false);
+    engine.prefill(prompt).unwrap();
+    let vocab = engine.vocab_size();
+    let mut history = params.history(prompt);
+    let mut rng = Rng::from_seed(params.seed);
+    let mut next = params.sample(engine.logits(), vocab, &history, &mut rng);
+    let mut out = Vec::with_capacity(steps);
+    for _ in 0..steps {
+        out.push(next);
+        history.push(next);
+        if engine.is_stop_token(next) || out.len() == steps {
+            break;
+        }
+        engine.prefill(&[next]).unwrap();
+        next = params.sample(engine.logits(), vocab, &history, &mut rng);
+    }
+    out
+}
+
+fn dflash_sampled(
+    engine: &mut MuseGlimmerEngine,
+    prompt: &[u32],
+    steps: usize,
+    params: &SamplingParams,
+) -> Vec<u32> {
+    engine.reset_caches().unwrap();
+    engine.configure_lookup(true);
+    generate_stream(engine, prompt, steps, params, &mut |_| true)
+        .unwrap()
+        .token_ids
+}
+
+fn run_flash_sampled_parity(engine: &mut MuseGlimmerEngine) {
+    let prompt = prompt_ids(24);
+    let seeds = [7u64, 11, 42];
+    let dir = PathBuf::from(std::env::var("MUSE_GLIMMER_DIR").unwrap());
+    let tokenizer = dir.join("tokenizer.json");
+    for nvfp4 in [false, true] {
+        apply_mode(engine, ExecMode::Fast, nvfp4);
+        for shortlist in [Some(DEFAULT_SHORTLIST), None] {
+            engine.configure_shortlist(&tokenizer, shortlist).unwrap();
+            for production in [true, false] {
+                for seed in seeds {
+                    let params = if production {
+                        production_sampled(seed)
+                    } else {
+                        sampled(seed)
+                    };
+                    let spec = dflash_sampled(engine, &prompt, 32, &params);
+                    let plain = plain_sampled(engine, &prompt, 32, &params);
+                    assert_eq!(
+                        spec, plain,
+                        "FAST sampled parity nvfp4={nvfp4} shortlist={shortlist:?} production={production} seed={seed}"
+                    );
+                }
+            }
+        }
+        eprintln!("flash sampled parity nvfp4={nvfp4} seeds={seeds:?} shortlist=on/off prod+t1.0");
+    }
+    engine
+        .configure_shortlist(&tokenizer, Some(DEFAULT_SHORTLIST))
+        .unwrap();
+    engine.configure_lookup(true);
+}
+
+fn run_flash_sampled_bssd(engine: &mut MuseGlimmerEngine) -> usize {
+    apply_mode(engine, ExecMode::Fast, false);
+    let tokenizer = PathBuf::from(std::env::var("MUSE_GLIMMER_DIR").unwrap())
+        .join("tokenizer.json");
+    engine
+        .configure_shortlist(&tokenizer, Some(DEFAULT_SHORTLIST))
+        .unwrap();
+    let params = production_sampled(42);
+    let prompt = prompt_ids(64);
+    let steps = 16;
+    let plain = plain_sampled(engine, &prompt, steps, &params);
+    let cold_spec = dflash_sampled(engine, &prompt, steps, &params);
+    assert_eq!(plain, cold_spec, "cold sampled plain != DFlash-2");
+
+    let guard = MemoryGuard::new(Default::default());
+    let ssd_dir = std::env::temp_dir().join(format!(
+        "muse-torture-flash-bssd-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&ssd_dir);
+    let mut cache = MusePrefixCache::new(
+        2,
+        engine,
+        &guard,
+        identity(engine, false),
+        Some(SsdCacheConfig::new(&ssd_dir, 4 << 30)),
+    )
+    .unwrap();
+    engine.configure_lookup(true);
+    engine.reset_caches().unwrap();
+    engine.prefill(&prompt).unwrap();
+    let cold_logits = logits_bytes_finite(engine, "sampled bssd cold");
+    assert!(cache.spill_live(engine).unwrap());
+    let direct = cache
+        .ssd_tier()
+        .map(|t| t.stats().direct_io)
+        .unwrap_or(false);
+    assert!(direct, "expected O_DIRECT .bssd spill/restore");
+    engine.reset_caches().unwrap();
+    engine.prefill(&prompt[..16]).unwrap();
+    let mut query = prompt.clone();
+    query.push(1);
+    let reuse = cache.restore_ssd(engine, &query).unwrap();
+    assert_eq!(reuse, prompt.len());
+    assert_eq!(engine.resident(), prompt.as_slice());
+    let diff = differing_bytes(&cold_logits, &logits_bytes_finite(engine, "sampled bssd restore"));
+    assert_eq!(diff, 0, "sampled .bssd restore logits differ");
+    let first = argmax(engine.logits());
+    let restored = generate_guided_stream(
+        engine,
+        params.history(&prompt),
+        first,
+        steps,
+        &params,
+        None,
+        &mut |_| true,
+        Instant::now(),
+    )
+    .unwrap()
+    .token_ids;
+    assert_eq!(
+        restored, plain,
+        "sampled tokens diverged after .bssd O_DIRECT restore"
+    );
+    let _ = std::fs::remove_dir_all(&ssd_dir);
+    eprintln!("flash sampled bssd restore diff={diff} direct={direct} tokens={steps}");
+    diff
+}
+
+fn run_flash_sampled_l1(engine: &mut MuseGlimmerEngine) -> usize {
+    apply_mode(engine, ExecMode::Fast, false);
+    let tokenizer = PathBuf::from(std::env::var("MUSE_GLIMMER_DIR").unwrap())
+        .join("tokenizer.json");
+    engine
+        .configure_shortlist(&tokenizer, Some(DEFAULT_SHORTLIST))
+        .unwrap();
+    let params = production_sampled(11);
+    let prompt = prompt_ids(80);
+    let mut other = prompt_ids(80);
+    for id in &mut other {
+        *id = (*id + 99) % 190_111;
+    }
+    let steps = 16;
+    let plain = plain_sampled(engine, &prompt, steps, &params);
+    let cold_spec = dflash_sampled(engine, &prompt, steps, &params);
+    assert_eq!(plain, cold_spec, "cold L1 sampled plain != DFlash-2");
+
+    let guard = MemoryGuard::new(Default::default());
+    let mut cache =
+        MusePrefixCache::new(3, engine, &guard, identity(engine, false), None).unwrap();
+    assert!(cache.stored_slots() >= 2);
+    engine.configure_lookup(true);
+    engine.reset_caches().unwrap();
+    engine.prefill(&prompt).unwrap();
+    let cold_logits = logits_bytes_finite(engine, "sampled l1 cold");
+    let before_ptrs: Vec<u64> = engine
+        .kv_layout()
+        .iter()
+        .flat_map(|l| [l.keys, l.values])
+        .collect();
+    let mut query_other = other[..40].to_vec();
+    query_other.push(3);
+    let pick = cache.prepare(engine, &query_other).unwrap();
+    assert_eq!(pick.reuse, 0);
+    let reuse = engine.prefix_reuse_len(&query_other);
+    engine.prefill(&query_other[reuse..]).unwrap();
+    let mut query_prompt = prompt.clone();
+    query_prompt.push(7);
+    let pick_back = cache.prepare(engine, &query_prompt).unwrap();
+    assert_eq!(pick_back.reuse, prompt.len());
+    assert_eq!(engine.resident(), prompt.as_slice());
+    let diff = differing_bytes(&cold_logits, &logits_bytes_finite(engine, "sampled l1 restore"));
+    assert_eq!(diff, 0, "L1 sampled restore logits differ");
+    let after_ptrs: Vec<u64> = engine
+        .kv_layout()
+        .iter()
+        .flat_map(|l| [l.keys, l.values])
+        .collect();
+    assert_eq!(before_ptrs, after_ptrs, "L1 swap moved live KV base pointers");
+    let first = argmax(engine.logits());
+    let swapped = generate_guided_stream(
+        engine,
+        params.history(&prompt),
+        first,
+        steps,
+        &params,
+        None,
+        &mut |_| true,
+        Instant::now(),
+    )
+    .unwrap()
+    .token_ids;
+    assert_eq!(
+        swapped, plain,
+        "sampled tokens diverged after L1 slot swap"
+    );
+    let live_ext = engine.resident().to_vec();
+    let mut query_ext = live_ext.clone();
+    query_ext.push(9);
+    let mut query_other2 = other.clone();
+    query_other2.push(5);
+    cache.prepare(engine, &query_other2).unwrap();
+    let reuse_other = engine.prefix_reuse_len(&query_other2);
+    engine.prefill(&query_other2[reuse_other..]).unwrap();
+    let pick_again = cache.prepare(engine, &query_ext).unwrap();
+    assert_eq!(pick_again.reuse, live_ext.len());
+    assert_eq!(engine.resident(), live_ext.as_slice());
+    let first2 = argmax(engine.logits());
+    let resumed = generate_guided_stream(
+        engine,
+        params.history(&live_ext),
+        first2,
+        steps,
+        &params,
+        None,
+        &mut |_| true,
+        Instant::now(),
+    )
+    .unwrap()
+    .token_ids;
+    let ext_plain = plain_sampled(engine, &live_ext, steps, &params);
+    assert_eq!(
+        resumed, ext_plain,
+        "post-decode L1 swap sampled tokens diverged"
+    );
+    eprintln!("flash sampled l1 swap diff={diff} tokens={steps}");
+    diff
+}
+
+fn run_flash_sampled_cancel(engine: &mut MuseGlimmerEngine) -> usize {
+    apply_mode(engine, ExecMode::Fast, false);
+    let tokenizer = PathBuf::from(std::env::var("MUSE_GLIMMER_DIR").unwrap())
+        .join("tokenizer.json");
+    engine
+        .configure_shortlist(&tokenizer, Some(DEFAULT_SHORTLIST))
+        .unwrap();
+    let params = production_sampled(7);
+    let prompt = prompt_ids(48);
+    let mut next = prompt_ids(40);
+    for id in &mut next {
+        *id = (*id + 17) % 190_111;
+    }
+    let steps = 16;
+    let plain = plain_sampled(engine, &next, steps, &params);
+    let cold_spec = dflash_sampled(engine, &next, steps, &params);
+    assert_eq!(plain, cold_spec, "cold cancel sampled plain != DFlash-2");
+    engine.reset_caches().unwrap();
+    engine.configure_lookup(true);
+    engine.prefill(&next).unwrap();
+    let cold_logits = logits_bytes_finite(engine, "sampled cancel cold");
+
+    let guard = MemoryGuard::new(Default::default());
+    let mut cache =
+        MusePrefixCache::new(2, engine, &guard, identity(engine, false), None).unwrap();
+    engine.reset_caches().unwrap();
+    engine.configure_lookup(true);
+    let first = engine.prefill(&prompt).unwrap();
+    let mut emitted = Vec::new();
+    generate_guided_stream(
+        engine,
+        params.history(&prompt),
+        first,
+        32,
+        &params,
+        None,
+        &mut |tokens| {
+            emitted.extend_from_slice(tokens);
+            emitted.len() < 4
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(emitted.len(), 4, "expected mid-decode cancellation after 4 tokens");
+    let pick = cache.prepare(engine, &next).unwrap();
+    engine.set_visual_rows(Vec::new()).unwrap();
+    engine.prefill(&next[pick.reuse..]).unwrap();
+    let after_logits = logits_bytes_finite(engine, "sampled cancel next");
+    let diff = differing_bytes(&cold_logits, &after_logits);
+    assert_eq!(diff, 0, "mid-decode cancellation corrupted the next request");
+    let after_first = argmax(engine.logits());
+    let after_tokens = generate_guided_stream(
+        engine,
+        params.history(&next),
+        after_first,
+        steps,
+        &params,
+        None,
+        &mut |_| true,
+        Instant::now(),
+    )
+    .unwrap()
+    .token_ids;
+    assert_eq!(
+        after_tokens, plain,
+        "sampled tokens diverged after mid-decode cancellation"
+    );
+    eprintln!("flash sampled cancel diff={diff} cancelled_after=4 tokens={steps}");
+    diff
+}
+
 fn run_sampling(engine: &mut MuseGlimmerEngine) {
     let prompt = prompt_ids(24);
     let seeds = [7u64, 11, 42];
@@ -901,6 +1395,36 @@ fn muse_glimmer_torture_gpu() {
     run_distribution(&mut engine);
     eprintln!(
         "muse torture gpu done max_logit_diff={max_diff} elapsed_s={:.1}",
+        t0.elapsed().as_secs_f64()
+    );
+    assert_eq!(max_diff, 0);
+}
+
+#[test]
+#[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+fn muse_glimmer_torture_flash_tree_gpu() {
+    let t0 = Instant::now();
+    let mut engine = load_engine(MAX_SEQ);
+    let mut max_diff = run_flash_wrap_parity(&mut engine);
+    max_diff = max_diff.max(run_flash_short_context_parity(&mut engine));
+    eprintln!(
+        "muse flash_tree torture done max_logit_diff={max_diff} elapsed_s={:.1}",
+        t0.elapsed().as_secs_f64()
+    );
+    assert_eq!(max_diff, 0);
+}
+
+#[test]
+#[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+fn muse_glimmer_torture_flash_sampling_gpu() {
+    let t0 = Instant::now();
+    let mut engine = load_engine(MAX_SEQ);
+    run_flash_sampled_parity(&mut engine);
+    let mut max_diff = run_flash_sampled_bssd(&mut engine);
+    max_diff = max_diff.max(run_flash_sampled_l1(&mut engine));
+    max_diff = max_diff.max(run_flash_sampled_cancel(&mut engine));
+    eprintln!(
+        "muse flash sampling torture done max_logit_diff={max_diff} elapsed_s={:.1}",
         t0.elapsed().as_secs_f64()
     );
     assert_eq!(max_diff, 0);
