@@ -92,7 +92,7 @@ def header(img, d, title, subtitle_parts, tags, status):
         d,
         M + wm.width + 20,
         116,
-        "sm_121a · ~23.5 MB Rust",
+        "sm_121a · 24.1 MB Rust",
         mono_s,
         CYAN,
         (14, 34, 42),
