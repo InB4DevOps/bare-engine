@@ -83,6 +83,8 @@ pub(super) fn assistant(
 pub(super) struct MuseOptions {
     pub(super) adapter: Option<PathBuf>,
     pub(super) codrafter: CodrafterFlags,
+    /// Rows per FAST verification tile. `None` selects the fastest.
+    pub(super) verify_width: Option<usize>,
     pub(super) context: Option<usize>,
     pub(super) mem_cfg: MemoryGuardConfig,
     pub(super) exec_mode: ExecMode,
@@ -100,6 +102,7 @@ impl Default for MuseOptions {
         Self {
             adapter: None,
             codrafter: CodrafterFlags::default(),
+            verify_width: None,
             context: None,
             mem_cfg: MemoryGuardConfig::default(),
             exec_mode: ExecMode::Exact,
@@ -123,6 +126,7 @@ impl MuseOptions {
             "--show-thinking" => self.show_thinking = true,
             _ => {
                 return Ok(self.codrafter.parse_flag(args, i)?
+                    || parse_verify_width(&mut self.verify_width, args, i)?
                     || super::parse_adapter(&mut self.adapter, args, i)?)
             }
         }
@@ -165,6 +169,46 @@ fn reordered_ops(mode: ExecMode) -> &'static [&'static str] {
     match mode {
         ExecMode::Exact => &[],
         ExecMode::Fast => MUSE_FAST_OPS,
+    }
+}
+
+const VERIFY_WIDTH_ENV: &str = "BARE_MUSE_VERIFY_WIDTH";
+
+fn verify_width(value: &str, source: &str) -> Result<usize, String> {
+    match value.trim().parse() {
+        Ok(width @ (16 | 32 | 48 | 64)) => Ok(width),
+        _ => Err(format!("{source} must be 16, 32, 48 or 64, got {value:?}")),
+    }
+}
+
+/// Parse `--verify-width`.
+pub(super) fn parse_verify_width(
+    width: &mut Option<usize>,
+    args: &[String],
+    i: &mut usize,
+) -> Result<bool, String> {
+    const FLAG: &str = "--verify-width";
+    if args[*i] != FLAG {
+        return Ok(false);
+    }
+    *i += 1;
+    *width = Some(verify_width(args.get(*i).map_or("", String::as_str), FLAG)?);
+    Ok(true)
+}
+
+/// Reject `--verify-width` for models that have no such tile.
+pub(super) fn check_verify_width(width: Option<usize>, kind: super::ModelKind) -> Result<(), String> {
+    if width.is_some() && kind != super::ModelKind::MuseGlimmer {
+        return Err("--verify-width requires Muse Glimmer".into());
+    }
+    Ok(())
+}
+
+/// The flag, else the environment.
+fn resolve_verify_width(flag: Option<usize>, env: Option<&str>) -> Result<Option<usize>, String> {
+    match (flag, env.filter(|v| !v.trim().is_empty())) {
+        (None, Some(value)) => verify_width(value, VERIFY_WIDTH_ENV).map(Some),
+        _ => Ok(flag),
     }
 }
 
@@ -535,7 +579,7 @@ fn index_workspace(
     startup::diagnostic(
         || {
             format!(
-                "Workspace index: {} files, {} tokens, {} entries in {:.0} ms (not used for drafting yet)",
+                "Workspace index: {} files, {} tokens, {} entries in {:.0} ms",
                 stats.files, stats.tokens, stats.entries, stats.build_ms
             )
         },
@@ -562,9 +606,6 @@ pub(super) struct Backend {
     /// Loaded for the first constrained reply.
     vocabulary: Option<Arc<TokenVocabulary>>,
     decoded: DecodedImages,
-    /// Drafts from the user's files.
-    #[expect(dead_code, reason = "the engine can't use a co-drafter yet")]
-    workspace: Option<Arc<WorkspaceSuffixIndex>>,
     /// The last turn is not on SSD yet. True if it contains reasoning.
     unsaved: Option<bool>,
 }
@@ -655,6 +696,8 @@ impl Backend {
         draft: Option<(PathBuf, usize)>,
     ) -> Result<Self, String> {
         options.validate()?;
+        let env = std::env::var(VERIFY_WIDTH_ENV).ok();
+        let width = resolve_verify_width(options.verify_width, env.as_deref())?;
         startup::step(Step::Plan);
         let adapter = options
             .adapter
@@ -665,7 +708,16 @@ impl Backend {
             startup::report(Event::Projection(adapter_summary(adapter)));
         }
         let tok = Arc::new(tokenizer(dir)?);
-        let workspace = index_workspace(&options.codrafter, &tok)?;
+        let workspace = match &draft {
+            // Only adaptive trees take co-drafter proposals.
+            Some((_, 0)) if options.exec_mode == ExecMode::Fast => index_workspace(&options.codrafter, &tok)?,
+            _ if options.codrafter.workspace.is_empty() => None,
+            _ => {
+                let note = "Workspace index: unused without --mode fast and an adaptive DFlash-2 drafter";
+                startup::diagnostic(|| note.into(), |_| "workspace_index=unused".into());
+                None
+            }
+        };
         let cap = options.context.unwrap_or(DEFAULT_CONTEXT);
         startup::report(Event::Context(cap));
         startup::report(Event::Dense("nvfp4"));
@@ -685,6 +737,10 @@ impl Backend {
         };
         engine.set_exec_mode(options.exec_mode)?;
         engine.set_nvfp4_kv(options.nvfp4_kv)?;
+        engine.set_verify_width(width)?;
+        engine.set_workspace_index(workspace);
+        let adaptive = draft.as_ref().is_some_and(|&(_, steps)| steps == 0);
+        engine.configure_codrafter(adaptive && !options.codrafter.disabled, options.codrafter.calib);
         // The engine starts with `DEFAULT_SHORTLIST`.
         let rows = options.shortlist_len.unwrap_or(DEFAULT_SHORTLIST);
         if draft.is_some() && (options.no_shortlist || rows != DEFAULT_SHORTLIST) {
@@ -708,7 +764,6 @@ impl Backend {
             vision: None,
             vocabulary: None,
             decoded: DecodedImages::default(),
-            workspace,
             unsaved: None,
         })
     }
@@ -1089,3 +1144,52 @@ fn with_execution(report: String, label: &str, mode: ExecMode) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod verify_width_tests {
+    use super::*;
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn verify_width_takes_four_values_and_overrides_the_environment() {
+        for width in [16, 32, 48, 64] {
+            let mut options = MuseOptions::default();
+            let mut i = 0;
+            let args = strings(&["--verify-width", &width.to_string(), "next"]);
+            assert!(options.parse_flag(&args, &mut i).unwrap());
+            assert_eq!((options.verify_width, i), (Some(width), 1));
+        }
+        for bad in [&["--verify-width"][..], &["--verify-width", "24"], &["--verify-width", "x"]] {
+            let error = MuseOptions::default().parse_flag(&strings(bad), &mut 0).unwrap_err();
+            assert!(error.contains("--verify-width must be 16, 32, 48 or 64"), "{error}");
+        }
+        assert_eq!(resolve_verify_width(Some(16), Some("64")), Ok(Some(16)));
+        assert_eq!(resolve_verify_width(None, Some("64")), Ok(Some(64)));
+        assert_eq!(resolve_verify_width(None, Some(" ")), Ok(None));
+        assert_eq!(resolve_verify_width(None, None), Ok(None));
+        assert!(resolve_verify_width(None, Some("7")).unwrap_err().contains(VERIFY_WIDTH_ENV));
+    }
+
+    #[test]
+    fn other_models_reject_muse_drafting_flags_on_every_route() {
+        let dir = std::env::temp_dir().join(format!("bare-verify-width-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen3_5"}"#).unwrap();
+        let routes = [
+            crate::run_inference as fn(&[String]) -> Result<(), String>,
+            crate::run_bench,
+            crate::run_serve,
+            crate::chat_cli::run,
+        ];
+        for route in routes {
+            for flags in [&["--verify-width", "32"][..], &["--no-codrafter"], &["--codrafter-calib"]] {
+                let args = strings(&[&[dir.to_str().unwrap()], flags].concat());
+                assert_eq!(route(&args).unwrap_err(), format!("{} requires Muse Glimmer", flags[0]));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

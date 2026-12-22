@@ -9,9 +9,9 @@ pub(super) const TILE_ROWS: usize = 1024;
 /// the local rings hold only `WINDOW + RING_ROWS - 1` tokens.
 pub(super) const RING_ROWS: usize = 128;
 
-/// Tiles above the decode and verification widths.
+/// Prefill tiles above the narrow decode width.
 pub(super) fn is_wide(rows: u32) -> bool {
-    rows as usize > B
+    rows as usize > DRAFT_B
 }
 
 /// Rows of the next tile. Never pads: that would commit extra KV rows.
@@ -23,7 +23,7 @@ pub(super) fn tile_rows(mode: ExecMode, left: usize) -> usize {
         (ExecMode::Fast, 17..) => left,
         // Exact kernels run whole 32-row blocks, then short tails.
         (_, 32..) => left / 32 * 32,
-        (_, _) => left.min(B),
+        (_, _) => left.min(DRAFT_B),
     }
 }
 
@@ -211,7 +211,7 @@ impl MuseGlimmerEngine {
             window: if l.theta == 0. { 0 } else { WINDOW as i32 },
         };
         if self.prefill.mode == ExecMode::Fast {
-            if !is_wide(rows) {
+            if a.step != 0 || !is_wide(rows) {
                 return mg.flash_tree(s, &a, format, rows);
             }
             // Short histories do not pay for the extra partials.

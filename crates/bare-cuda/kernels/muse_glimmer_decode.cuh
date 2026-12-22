@@ -1,10 +1,12 @@
+// Rows in the widest verification tile.
+constexpr int STEP_ROWS = 64;
 // Verification tile shared by the drafter, the target and the host. Row r owns physical KV
 // slot pos + r; anc[r][d] is the row holding its ancestor at depth d (anc[r][depth] = r).
 struct Step {
     int pos, rows, base, keep;
-    int ids[16], parent[16], depth[16], path[16], preds[16];
-    float prob[16];
-    unsigned char anc[16][16];
+    int ids[STEP_ROWS], parent[STEP_ROWS], depth[STEP_ROWS], path[STEP_ROWS], preds[STEP_ROWS];
+    float prob[STEP_ROWS];
+    unsigned char anc[STEP_ROWS][STEP_ROWS];
 };
 // Output channels per warp. Wide tiles share each activation load between channels.
 template <int M>
@@ -605,8 +607,9 @@ extern "C" __global__ void draft_logits(const bf *head, float *out, int n) {
 // Host arguments of one step. `path` settles the previous tile before `ids` starts a new chain.
 struct Begin {
     int pos, rows, base, keep;
-    int ids[16], path[16];
+    int ids[STEP_ROWS], path[STEP_ROWS];
 };
+// Launch with STEP_ROWS threads.
 extern "C" __global__ void begin_step(Step *st, Begin b) {
     int r = threadIdx.x;
     if (!r) {
@@ -621,7 +624,7 @@ extern "C" __global__ void begin_step(Step *st, Begin b) {
     st->parent[r] = used ? r - 1 : -1;
     st->depth[r] = used ? r : 0;
     st->path[r] = b.path[r];
-    for (int d = 0; d < 16; d++)
+    for (int d = 0; d < STEP_ROWS; d++)
         st->anc[r][d] = used ? d : r;
 }
 
@@ -630,20 +633,28 @@ struct Ring {
     int capacity;
     int nvfp4; // KvFormat: BF16 rows, or nibble rows followed by scale rows.
 };
-// Move the kept path of a verified tile onto consecutive slots. A path visits rows in
-// increasing order, so each column is read completely before it is written.
+// Move the kept path of a verified tile onto consecutive slots, sixteen rows at a time. A path
+// visits rows in increasing order, so path[r] >= r and no chunk overwrites a row that it or a
+// later chunk still has to read.
 extern "C" __global__ void commit_step(const Step *st, const Ring *rings, int layers, bf *taps) {
     int block = blockIdx.x, i = threadIdx.x, keep = st->keep;
     auto move = [&](auto *data, size_t width, int i, int base, int capacity) {
         std::remove_reference_t<decltype(*data)> col[16];
+#pragma unroll 1
+        for (int first = 0; first < keep; first += 16) {
 #pragma unroll
-        for (int r = 0; r < 16; r++)
-            if (r < keep && st->path[r] != r)
-                col[r] = data[(base + st->path[r]) % capacity * width + i];
+            for (int j = 0; j < 16; j++) {
+                int r = first + j;
+                if (r < keep && st->path[r] != r)
+                    col[j] = data[(base + st->path[r]) % capacity * width + i];
+            }
 #pragma unroll
-        for (int r = 0; r < 16; r++)
-            if (r < keep && st->path[r] != r)
-                data[(base + r) % capacity * width + i] = col[r];
+            for (int j = 0; j < 16; j++) {
+                int r = first + j;
+                if (r < keep && st->path[r] != r)
+                    data[(base + r) % capacity * width + i] = col[j];
+            }
+        }
     };
     if (block < 2 * layers) {
         const Ring &l = rings[block / 2];
@@ -655,7 +666,7 @@ extern "C" __global__ void commit_step(const Step *st, const Ring *rings, int la
         else if (i < 36)
             move((unsigned *)(kv + size_t(l.capacity) * 128), 4, i - 32, st->base, l.capacity);
     } else {
-        move(taps + (block - 2 * layers) * 256, 5 * 6656, i, 0, 16);
+        move(taps + (block - 2 * layers) * 256, 5 * 6656, i, 0, STEP_ROWS);
     }
 }
 
@@ -693,21 +704,24 @@ extern "C" __global__ void draft_heads(bf *x, const bf *w, const bf *v, bf *keys
     }
 }
 
-// Grow the proposal tree best first by the selector's path probability: confident contexts
-// become long chains, uncertain ones keep alternatives. `chain` > 0 limits it to a single
-// greedy chain of that many tokens. The selector is overconfident: flattening its scores by
+// Grow the proposal tree best first by the selector's path probability, up to `budget` rows
+// with the anchor: confident contexts become long chains, uncertain ones keep alternatives.
+// Rows are in order of falling probability, so a smaller tree is a prefix of a larger one.
+// `chain` > 0 limits it to a single greedy chain of that many tokens. The selector is overconfident: flattening its scores by
 // `SHARPNESS` keeps more alternatives, which only affects acceptance. Candidate scores
 // condition on the parent token.
 constexpr float SHARPNESS = .7f;
 extern "C" __global__ void draft_tree(Step *st, const int *top_ids, const float *top_vals,
                                       const bf *hidden, const bf *pred, const bf *succ, int vocab,
-                                      int split, int gap, int chain) {
+                                      int split, int gap, int chain, int budget) {
     auto token = [&](int column) { return column < split ? column : column + gap; };
     int i = threadIdx.x, warp = i / 32, lane = i % 32;
     __shared__ float query[256], score[16], best[8];
     __shared__ int where[8];
-    float mine = 0; // Candidate i % 16 below row i / 16.
-    int limit = chain ? chain : 15;
+    // Slot t holds candidate c % 16 below row c / 16, for c = i + 256 * t.
+    constexpr int SLOTS = STEP_ROWS * 16 / 256;
+    float mine[SLOTS] = {};
+    int limit = chain ? chain : budget - 1;
     if (!i)
         st->prob[0] = 1;
     __syncthreads();
@@ -731,19 +745,32 @@ extern "C" __global__ void draft_tree(Step *st, const int *top_ids, const float 
                     score[c] = isfinite(dot) ? dot : -INFINITY;
             }
             __syncthreads();
-            if (i / 16 == row) {
+            if (i / 16 == row % 16) {
                 float top = -INFINITY, sum = 0;
                 for (int c = 0; c < 16; c++)
                     top = fmaxf(top, score[c]);
                 for (int c = 0; c < 16; c++)
                     sum += expf(SHARPNESS * (score[c] - top));
-                mine = top > -INFINITY
-                           ? st->prob[row] * expf(SHARPNESS * (score[i % 16] - top)) / sum
-                           : 0;
+                float p = top > -INFINITY
+                              ? st->prob[row] * expf(SHARPNESS * (score[i % 16] - top)) / sum
+                              : 0;
+#pragma unroll
+                for (int t = 0; t < SLOTS; t++)
+                    if (t == row / 16)
+                        mine[t] = p;
             }
         }
-        float p = chain && i / 16 != row ? 0 : mine;
+        // The lowest candidate wins ties.
+        float p = -1;
         int id = i;
+#pragma unroll
+        for (int t = 0; t < SLOTS; t++) {
+            float q = chain && i / 16 + 16 * t != row ? 0 : mine[t];
+            if (q > p) {
+                p = q;
+                id = i + 256 * t;
+            }
+        }
 #pragma unroll
         for (int s = 16; s; s >>= 1) {
             float q = __shfl_xor_sync(0xffffffff, p, s);
@@ -761,24 +788,25 @@ extern "C" __global__ void draft_tree(Step *st, const int *top_ids, const float 
         p = best[0];
         id = where[0];
         for (int s = 1; s < 8; s++)
-            if (best[s] > p) {
+            if (best[s] > p || (best[s] == p && where[s] < id)) {
                 p = best[s];
                 id = where[s];
             }
         __syncthreads();
         if (!(p > 0))
             break;
-        int parent = id / 16, next = row + 1;
-        if (i == id)
-            mine = 0;
+        int parent = id / 16, next = row + 1, depth = st->depth[parent] + 1;
+#pragma unroll
+        for (int t = 0; t < SLOTS; t++)
+            if (i + 256 * t == id)
+                mine[t] = 0;
+        if (i < STEP_ROWS)
+            st->anc[next][i] = i < depth ? st->anc[parent][i] : next;
         if (!i) {
-            int depth = st->depth[parent] + 1;
             st->ids[next] = token(top_ids[(depth - 1) * 16 + id % 16]);
             st->parent[next] = parent;
             st->depth[next] = depth;
             st->prob[next] = p;
-            for (int j = 0; j < 16; j++)
-                st->anc[next][j] = j < depth ? st->anc[parent][j] : next;
             st->rows = next + 1;
         }
         __syncthreads();

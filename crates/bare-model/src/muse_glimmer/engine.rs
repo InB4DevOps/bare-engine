@@ -1,4 +1,5 @@
 use super::*;
+use crate::codrafter::WorkspaceSuffixIndex;
 use crate::engine::{argmax_f32, compute_prefix_reuse_len};
 use crate::lookup::SuffixLookup;
 use crate::qwen3_moe::{run_copy_tasks, upload_bytes, upload_f32, CopyTask};
@@ -14,12 +15,18 @@ use std::sync::Arc;
 mod draft;
 #[path = "prefill.rs"]
 mod prefill;
-use draft::{Draft, TAPS};
+use draft::{Codrafter, Draft, TAPS};
 use prefill::{PrefillOptions, RING_ROWS};
 
-const B: usize = STEP_ROWS; // Verification width. Only verification needs multiple logits.
+/// Rows of the DFlash-2 block, and of the widest EXACT decode tile.
+const DRAFT_B: usize = 16;
+/// Rows of the widest verification tile. Only verification needs multiple logits.
+const VERIFY_B: usize = STEP_ROWS;
+/// The fastest FAST verification width on GB10 with BF16 KV. Repetitive and structured output
+/// gains most; 32 rows are slightly faster on other text, and with NVFP4 KV.
+const FAST_WIDTH: usize = 64;
 const PREFILL: usize = prefill::TILE_ROWS;
-const _: () = assert!(RING_ROWS >= B);
+const _: () = assert!(RING_ROWS >= VERIFY_B);
 const SCRATCH: [usize; 12] = [
     PREFILL * H,
     PREFILL * H,
@@ -32,7 +39,7 @@ const SCRATCH: [usize; 12] = [
     PREFILL * I,
     PREFILL * I,
     PREFILL * I,
-    B * V,
+    VERIFY_B * V,
 ];
 
 fn aligned(n: usize) -> usize {
@@ -47,7 +54,7 @@ fn matrix_bytes(n: usize, k: usize) -> usize {
 // for the last of them not to evict a key the first one still needs, and for a
 // full verification tile at the last position.
 fn capacity(max_seq_len: usize, theta: f32) -> usize {
-    let len = max_seq_len + B - 1;
+    let len = max_seq_len + VERIFY_B - 1;
     if theta == 0. {
         len
     } else {
@@ -66,7 +73,7 @@ impl MuseGlimmerConfig {
             + aligned(H * 2)
             + L * (4 * aligned(H * 2) + 3 * matrix(Q, H) + 2 * matrix(KV, H) + 3 * matrix(I, H));
         let scratch = SCRATCH.iter().map(|n| aligned(2 * n)).sum::<usize>()
-            + aligned(4 * B * V)
+            + aligned(4 * DRAFT_B * V)
             + aligned(std::mem::size_of::<Step>())
             + aligned(std::mem::size_of::<Ring>() * L);
         self.theta
@@ -200,7 +207,10 @@ struct Tile {
     step: Step,
     /// Rows whose inputs the caller has consumed, from the anchor down.
     path: Vec<usize>,
+    /// The rows after the anchor were copied by `SuffixLookup`.
     lookup: bool,
+    /// Rows proposed by the co-drafter, as a bit mask.
+    grafts: u64,
 }
 impl Tile {
     fn pred(&self) -> u32 {
@@ -217,11 +227,34 @@ impl Tile {
 }
 
 /// Captured work. Tile contents live on the device, so every launch replays unchanged.
+/// Indexed by the number of 16-row blocks; `verify[0]` is a single row.
 #[derive(Default)]
 struct Graphs {
-    settle: Option<CudaGraphExec>,
-    draft: Option<CudaGraphExec>,
-    verify: [Option<CudaGraphExec>; 2],
+    settle: [Option<CudaGraphExec>; WIDTHS],
+    draft: [Option<CudaGraphExec>; WIDTHS],
+    verify: [Option<CudaGraphExec>; WIDTHS],
+}
+const WIDTHS: usize = VERIFY_B / DRAFT_B + 1;
+
+/// `rows` rounded up to a width with its own graphs.
+fn graph_width(rows: usize) -> usize {
+    match rows {
+        0..=1 => 1,
+        _ => rows.next_multiple_of(DRAFT_B),
+    }
+}
+
+/// What the CPU co-drafter contributed since the last reset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodrafterCounts {
+    /// Rounds that verified a long repeat without running the assistant.
+    pub copies: usize,
+    /// Accepted tokens of those rounds.
+    pub copied: usize,
+    /// Rows added to the assistant's trees.
+    pub grafted: usize,
+    /// Accepted tokens from those rows.
+    pub graft_accepted: usize,
 }
 
 pub struct MuseGlimmerEngine {
@@ -233,6 +266,11 @@ pub struct MuseGlimmerEngine {
     // even on a stop or cancellation. The next forward pass settles the path.
     tile: Option<Tile>,
     lookup: Option<SuffixLookup>,
+    /// Replaces `lookup` in FAST mode.
+    codrafter: Option<Codrafter>,
+    workspace: Option<Arc<WorkspaceSuffixIndex>>,
+    codrafted: CodrafterCounts,
+    width: Option<usize>,
     proposed: usize,
     accepted: usize,
     draft_rounds: usize,
@@ -264,8 +302,8 @@ impl MuseGlimmerEngine {
         Self::load_inner(dir, ctx, guard, max_seq_len, None, None)
     }
 
-    /// Zero steps grows an adaptive tree of up to 15 proposals and copies long repeats from
-    /// the context. `1..=15` selects a linear proposal.
+    /// Zero steps grows an adaptive tree and copies long repeats from the context.
+    /// `1..=15` selects a linear proposal.
     pub fn load_with_dflash2(
         dir: &Path,
         ctx: CudaContext,
@@ -383,7 +421,7 @@ impl MuseGlimmerEngine {
         for (p, n) in scratch.iter_mut().zip(SCRATCH) {
             *p = upload.alloc(n * 2)?;
         }
-        let device_logits = upload.alloc(4 * B * V)?;
+        let device_logits = upload.alloc(4 * DRAFT_B * V)?;
         let step = upload.alloc(std::mem::size_of::<Step>())?;
         let rings = upload_bytes(&mut upload.arena, &ring_table(&layers, KvFormat::Bf16))?;
         run_copy_tasks(&st, &upload.tasks)?;
@@ -401,6 +439,10 @@ impl MuseGlimmerEngine {
             draft,
             tile: None,
             lookup: None,
+            codrafter: None,
+            workspace: None,
+            codrafted: CodrafterCounts::default(),
+            width: None,
             proposed: 0,
             accepted: 0,
             draft_rounds: 0,
@@ -422,6 +464,7 @@ impl MuseGlimmerEngine {
             ctx,
         };
         engine.configure_lookup(adaptive);
+        engine.configure_codrafter(adaptive, false);
         let tokenizer = dir.join("tokenizer.json");
         if engine.draft.is_some() && tokenizer.is_file() {
             engine.configure_shortlist(&tokenizer, Some(DEFAULT_SHORTLIST))?;
@@ -444,25 +487,72 @@ impl MuseGlimmerEngine {
             Some(rows) => shortlist_rows(&read_json(tokenizer)?, rows)?,
             None => V,
         };
-        self.graphs.draft = None;
+        self.graphs.draft = Default::default();
         Ok(())
     }
 
     /// Propose verbatim repeats of the context in place of drafting. On by default with the
     /// adaptive DFlash-2 tree, and usable without an assistant.
     pub fn configure_lookup(&mut self, enabled: bool) {
-        self.lookup = enabled.then(|| SuffixLookup::new(&self.resident).with_max_verify_width(B));
+        self.lookup =
+            enabled.then(|| SuffixLookup::new(&self.resident).with_max_verify_width(DRAFT_B));
     }
 
-    /// BF16 projection of sibling matrices into `[rows, n]` outputs, at most 16 rows a launch.
+    /// Rows per FAST verification tile: 16, 32, 48 or 64. `None` selects the fastest width.
+    /// EXACT and linear proposals always verify 16 rows. The output is the same at any width.
+    pub fn set_verify_width(&mut self, width: Option<usize>) -> Result<(), String> {
+        if width.is_some_and(|w| !matches!(w, 16 | 32 | 48 | 64)) {
+            return Err("Muse Glimmer verify width must be 16, 32, 48 or 64".into());
+        }
+        self.width = width;
+        Ok(())
+    }
+
+    /// Rows of a full verification tile in the current mode.
+    pub fn verify_width(&self) -> usize {
+        let adaptive = self.draft.as_ref().is_none_or(|d| d.steps == 0);
+        if self.prefill.mode == ExecMode::Fast && adaptive {
+            self.width.unwrap_or(FAST_WIDTH)
+        } else {
+            DRAFT_B
+        }
+    }
+
+    /// Draft from the conversation, its dropped turns and the workspace index on the CPU, next
+    /// to the assistant: long repeats replace its draft, other matches join its tree. FAST
+    /// only. `calib` also learns token successors from the session. On by default, without
+    /// `calib`, with the adaptive DFlash-2 tree.
+    pub fn configure_codrafter(&mut self, enabled: bool, calib: bool) {
+        self.codrafter =
+            enabled.then(|| Codrafter::new(&self.resident, self.workspace.clone(), calib));
+    }
+
+    /// Files that the co-drafter may quote.
+    pub fn set_workspace_index(&mut self, index: Option<Arc<WorkspaceSuffixIndex>>) {
+        if let Some(c) = &mut self.codrafter {
+            c.set_workspace(index.clone());
+        }
+        self.workspace = index;
+    }
+
+    pub fn codrafter_counts(&self) -> CodrafterCounts {
+        self.codrafted
+    }
+
+    /// BF16 projection of sibling matrices into `[rows, n]` outputs, at most one verification
+    /// tile per launch.
     fn fuse(&self, mut m: Segments, k: i32, x: u64, rows: u32) -> Result<(), CudaError> {
+        let step = match self.prefill.mode {
+            ExecMode::Exact => DRAFT_B,
+            ExecMode::Fast => VERIFY_B,
+        } as u32;
         let mut first = 0;
         while first < rows {
-            let count = (rows - first).min(B as u32);
+            let count = (rows - first).min(step);
             let x = x + u64::from(first) * k as u64 * 2;
             match self.prefill.mode {
                 ExecMode::Exact => self.mg.fused(&self.stream, x, m, k, count)?,
-                ExecMode::Fast => self.mg.step_fused(&self.stream, x, m, k, count)?,
+                ExecMode::Fast => self.mg.wide_step_fused(&self.stream, x, m, k, count)?,
             }
             let mut start = 0;
             for (out, end) in m.out.iter_mut().zip(m.end) {
@@ -475,7 +565,8 @@ impl MuseGlimmerEngine {
     }
 
     fn linear(&self, m: &Matrix, x: u64, y: u64, rows: u32) -> Result<(), CudaError> {
-        if prefill::is_wide(rows) {
+        let tile = self.prefill.mode == ExecMode::Fast && rows as usize <= VERIFY_B;
+        if prefill::is_wide(rows) && !tile {
             return self.wide_linear(m, x, y, rows);
         }
         self.fuse(segments(std::slice::from_ref(m), &[y]), m.k, x, rows)
@@ -520,7 +611,7 @@ impl MuseGlimmerEngine {
         }
     }
 
-    /// The pre-MLP norm of up to 16 rows: BF16 in FAST mode, else already packed.
+    /// The pre-MLP norm of a decode tile: BF16 in FAST mode, else already packed.
     fn mlp_input(&self, l: &Layer) -> NormOut {
         let [_, norm, .., up, quant, _] = self.scratch;
         let mut out = NormOut {
@@ -538,7 +629,7 @@ impl MuseGlimmerEngine {
         out
     }
 
-    /// MLP of up to 16 rows of `mlp_input` into `scratch[2]`.
+    /// MLP of one decode tile of `mlp_input` into `scratch[2]`.
     fn mlp(&self, l: &Layer, rows: u32) -> Result<(), CudaError> {
         let (s, mg) = (&self.stream, &self.mg);
         let [_, norm, tmp, .., ff, up, quant, _] = self.scratch;
@@ -645,19 +736,27 @@ impl MuseGlimmerEngine {
 
     /// Move the consumed path of the last tile onto consecutive slots and feed its target
     /// features to the assistant. Rows past the path only touch slots that the next tile
-    /// rewrites before any query can reach them.
-    fn settle(&self) -> Result<(), CudaError> {
+    /// rewrites before any query can reach them. `rows` covers the path.
+    fn settle(&self, rows: usize) -> Result<(), CudaError> {
         let taps = self.draft.as_ref().map_or(0, |d| d.taps);
         self.mg
             .commit(&self.stream, self.step, self.rings, L as i32, taps)?;
         match &self.draft {
-            Some(d) => d.context(self, None, B),
+            Some(d) => d.context(self, None, rows),
             None => Ok(()),
         }
     }
 
-    /// Start a tile at the cursor and hand the previous path to `settle`.
-    fn begin(&mut self, pos: usize, ids: &[u32]) -> Result<bool, CudaError> {
+    /// Teach the co-drafter what followed the last tile, before it proposes the next one.
+    fn learn(&mut self) {
+        if let (Some(c), Some(tile)) = (&mut self.codrafter, &self.tile) {
+            c.observe(tile, &self.resident);
+        }
+    }
+
+    /// Start a tile at the cursor and hand the previous path to `settle`. Returns the rows to
+    /// settle, or zero.
+    fn begin(&mut self, pos: usize, ids: &[u32]) -> Result<usize, CudaError> {
         let mut begin = Begin {
             pos: pos as i32,
             rows: ids.len() as i32,
@@ -678,19 +777,21 @@ impl MuseGlimmerEngine {
             }
         }
         self.mg.begin(&self.stream, self.step, begin)?;
-        Ok(tile.is_some())
+        Ok(tile.map_or(0, |t| t.path.len().next_multiple_of(DRAFT_B)))
     }
 
     fn run(&mut self, tokens: &[u32], logits: bool) -> Result<(), CudaError> {
         self.ctx.set_current()?;
+        self.learn();
         let mut offset = 0;
         while offset < tokens.len() {
             let pos = self.pos() + offset;
             let width = prefill::tile_rows(self.prefill.mode, tokens.len() - offset);
             let ids = &tokens[offset..offset + width];
             let wide = prefill::is_wide(width as u32);
-            if self.begin(pos, if wide { &[] } else { ids })? {
-                self.settle()?;
+            let settle = self.begin(pos, if wide { &[] } else { ids })?;
+            if settle > 0 {
+                self.settle(settle)?;
             }
             let last = logits && offset + width == tokens.len();
             if wide {
@@ -719,8 +820,9 @@ impl MuseGlimmerEngine {
             return Ok(());
         }
         self.ctx.set_current().map_err(|e| e.to_string())?;
+        self.learn();
         let pos = self.pos();
-        let result = self.begin(pos, &[]).and_then(|_| self.settle());
+        let result = self.begin(pos, &[]).and_then(|rows| self.settle(rows));
         if let Err(e) = result {
             self.reset_caches()?;
             return Err(e.to_string());
@@ -749,6 +851,9 @@ impl MuseGlimmerEngine {
         if let Some(lookup) = &mut self.lookup {
             lookup.push_tokens(tokens);
         }
+        if let Some(c) = &mut self.codrafter {
+            c.push_prompt(tokens);
+        }
         Ok(())
     }
 
@@ -758,9 +863,15 @@ impl MuseGlimmerEngine {
         if let Some(lookup) = &mut self.lookup {
             lookup.push_tokens(&[token]);
         }
+        if let Some(c) = &mut self.codrafter {
+            c.push(token);
+        }
         if let Some(tile) = &mut self.tile {
             if tile.advance(token) {
                 self.accepted += 1;
+                let row = tile.path[tile.path.len() - 1];
+                self.codrafted.copied += usize::from(tile.grafts & 1 == 1);
+                self.codrafted.graft_accepted += usize::from(tile.grafts >> row & 1 == 1);
                 return Ok(tile.pred());
             }
         }
@@ -770,8 +881,16 @@ impl MuseGlimmerEngine {
     /// Verify a tile starting with the last resident token.
     fn verify(&mut self, token: u32, cap: usize) -> Result<u32, CudaError> {
         self.ctx.set_current()?;
+        self.learn();
+        let width = self.verify_width();
+        let limit = width.min(cap) - 1;
+        let fast = self.prefill.mode == ExecMode::Fast;
+        if let Some(c) = self.codrafter.as_mut().filter(|_| fast) {
+            let mut ids = vec![token];
+            ids.extend(c.propose(&self.resident, limit).unwrap_or_default());
+            return self.verify_tile(&ids, cap > 1 && ids.len() == 1, false);
+        }
         let copy = self.lookup.as_ref().and_then(|l| {
-            let limit = (B - 1).min(cap - 1);
             let copy = l.propose_skip_drafter(limit)?;
             // Image rows have no token to propose.
             let text = copy.iter().take_while(|&&id| (id as usize) < V);
@@ -785,20 +904,25 @@ impl MuseGlimmerEngine {
 
     fn verify_tile(&mut self, ids: &[u32], draft: bool, lookup: bool) -> Result<u32, CudaError> {
         let draft = draft && self.draft.is_some();
-        let wide = draft || ids.len() > 1;
+        let rows = if draft {
+            self.verify_width()
+        } else {
+            graph_width(ids.len())
+        };
         let settle = self.begin(self.resident.len() - 1, ids)?;
-        self.score(settle, draft, wide, lookup)
+        self.score(settle, draft, rows, lookup)
     }
 
-    /// Verify the device tile, after settling the previous one and drafting if requested.
+    /// Verify `rows` rows of the device tile, after settling the previous one and drafting if
+    /// requested.
     fn score(
         &mut self,
-        settle: bool,
+        settle: usize,
         draft: bool,
-        wide: bool,
+        rows: usize,
         lookup: bool,
     ) -> Result<u32, CudaError> {
-        // Capture on first use. Nothing in a graph depends on host state.
+        // Capture on first use. Nothing in a graph depends on host state but its width.
         let mut graphs = std::mem::take(&mut self.graphs);
         let stream = &self.stream;
         let replay = |graph: &mut Option<CudaGraphExec>,
@@ -808,17 +932,28 @@ impl MuseGlimmerEngine {
             }
             graph.as_ref().unwrap().launch(stream)
         };
+        let mut grafts = 0;
         let result = (|| {
-            if settle {
-                replay(&mut graphs.settle, &|| self.settle())?;
-            }
-            if draft {
-                replay(&mut graphs.draft, &|| {
-                    self.draft.as_ref().unwrap().propose(self)
+            if settle > 0 {
+                replay(&mut graphs.settle[settle / DRAFT_B], &|| {
+                    self.settle(settle)
                 })?;
             }
-            let rows = if wide { B as u32 } else { 1 };
-            replay(&mut graphs.verify[usize::from(wide)], &|| {
+            if draft {
+                replay(&mut graphs.draft[rows / DRAFT_B], &|| {
+                    self.draft.as_ref().unwrap().propose(self, rows)
+                })?;
+                let fast = self.prefill.mode == ExecMode::Fast;
+                if let Some(c) = self.codrafter.as_ref().filter(|c| fast && c.grafts()) {
+                    let tree = Step::read(self.step, stream)?;
+                    if let Some((tree, added)) = c.graft(&tree, rows, &self.resident) {
+                        tree.write(self.step)?;
+                        grafts = added;
+                    }
+                }
+            }
+            replay(&mut graphs.verify[rows / DRAFT_B], &|| {
+                let rows = rows as u32;
                 self.forward(None, rows)?;
                 self.output(0, rows)?;
                 self.mg.winners(
@@ -835,10 +970,16 @@ impl MuseGlimmerEngine {
         let step = result?;
         self.proposed += step.rows as usize - 1;
         self.draft_rounds += usize::from(step.rows > 1);
+        let copied = !draft && !lookup && step.rows > 1;
+        self.codrafted.copies += usize::from(copied);
+        self.codrafted.grafted += grafts.count_ones() as usize;
+        // The anchor's bit marks a copy.
+        grafts |= u64::from(copied);
         let tile = Tile {
             step,
             path: vec![0],
             lookup,
+            grafts,
         };
         let pred = tile.pred();
         self.tile = Some(tile);
@@ -975,6 +1116,10 @@ impl BareModelEngine for MuseGlimmerEngine {
         if self.lookup.is_some() {
             self.configure_lookup(true);
         }
+        if let Some(c) = &mut self.codrafter {
+            c.rebase(&[], &[]);
+        }
+        self.codrafted = CodrafterCounts::default();
         self.proposed = 0;
         self.accepted = 0;
         self.draft_rounds = 0;
@@ -1076,6 +1221,9 @@ impl MuseGlimmerEngine {
     /// replacing or shortening them.
     pub fn set_resident(&mut self, tokens: Vec<u32>) {
         self.tile = None;
+        if let Some(c) = &mut self.codrafter {
+            c.rebase(&self.resident, &tokens);
+        }
         self.resident = tokens;
         if self.lookup.is_some() {
             self.configure_lookup(true);
@@ -1105,10 +1253,10 @@ impl MuseGlimmerEngine {
     }
     /// First position that local rings written up to `pos` can be cut back to: later tokens
     /// have overwritten part of the window of earlier ones. The last tile may have written
-    /// `B` rows from its start.
+    /// `VERIFY_B` rows from its start.
     pub fn first_rewind(&self, pos: usize) -> usize {
         let local = capacity(self.max_seq_len, 1.);
-        match (pos + B).saturating_sub(local) {
+        match (pos + VERIFY_B).saturating_sub(local) {
             0 => 0,
             lost => lost + WINDOW,
         }
@@ -1196,9 +1344,9 @@ fn muse_glimmer_settles_verified_branches() {
             rows: rows.len() as i32,
             ..Default::default()
         };
-        for r in 0..B {
+        for r in 0..STEP_ROWS {
             step.parent[r] = -1;
-            step.anc[r] = [r as u8; B];
+            step.anc[r] = [r as u8; STEP_ROWS];
             let Some(&(id, parent)) = rows.get(r) else {
                 continue;
             };
@@ -1215,17 +1363,10 @@ fn muse_glimmer_settles_verified_branches() {
             engine.prefill(prompt).unwrap();
             engine.resident.push(anchor);
             let settle = engine.begin(prompt.len(), &[anchor]).unwrap();
-            assert!(!settle);
-            // SAFETY: Step is padding-free plain data.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    std::ptr::from_ref(&step).cast(),
-                    std::mem::size_of::<Step>(),
-                )
-            };
+            assert_eq!(settle, 0);
             engine.stream.synchronize().unwrap();
-            bare_cuda::copy_to_device_sync(engine.step, bytes).unwrap();
-            assert_eq!(engine.score(false, false, true, false).unwrap(), a);
+            step.write(engine.step).unwrap();
+            assert_eq!(engine.score(0, false, DRAFT_B, false).unwrap(), a);
         };
         start(&mut engine);
         for i in 1..4 {

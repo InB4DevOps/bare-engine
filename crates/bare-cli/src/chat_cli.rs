@@ -245,6 +245,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             Path::new(model), &engine.drafter_choice, engine.use_spec, options.mtp,
         )?;
         crate::check_model_flags(kind, engine.draft_steps, engine.muse.adapter.as_deref())?;
+        engine.muse.codrafter.check_model(kind)?;
+        crate::muse_glimmer_cli::check_verify_width(engine.muse.verify_width, kind)?;
         let ssd = engine.ssd_config()?;
         let (backend, max_seq_len): (Box<dyn InferenceBackend>, _) = match kind {
             ModelKind::MuseGlimmer => {
