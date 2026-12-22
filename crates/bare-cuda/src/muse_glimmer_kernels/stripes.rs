@@ -212,7 +212,9 @@ impl MuseGlimmerKernels {
             )
         };
         for (pair, m) in maps[2..]
-            .chunks_exact_mut(2)
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
             .zip(std::iter::once(matrix).chain(up))
         {
             pair[0] = tensor_map(
