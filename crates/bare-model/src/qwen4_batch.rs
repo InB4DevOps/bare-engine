@@ -856,6 +856,8 @@ pub struct Qwen4ServingStats {
     pub decode_tok_s: Option<f64>,
     pub accept_rate_pct: Option<f64>,
     pub mean_k: Option<f64>,
+    /// Mean accepted tokens per neural draft round, counted like `mean_k`.
+    pub accepted_per_round: Option<f64>,
     /// Per-position acceptance over every verified proposal, lookup included.
     pub positions: crate::qwen4_spec::PositionAcceptance,
     /// Per-position acceptance over the rows the neural drafter proposed.
@@ -1685,6 +1687,7 @@ fn run_active_lane(
     }
     if spec_steps > 0 {
         stats.mean_k = Some(proposed as f64 / spec_steps as f64);
+        stats.accepted_per_round = Some(accepted as f64 / spec_steps as f64);
     }
     Ok(stats)
 }
@@ -2391,6 +2394,8 @@ mod tests {
         // 6 accepted of 8 examined, the existing aggregate.
         assert_eq!(stats.positions.accepted(), 6);
         assert_eq!(stats.accept_rate_pct, Some(75.0));
+        // The same 6 tokens over 3 rounds.
+        assert_eq!(stats.accepted_per_round, Some(2.0));
         assert_eq!(stats.positions.rate(1), Some(1.0));
         assert_eq!(stats.positions.rate(2), Some(0.0));
     }

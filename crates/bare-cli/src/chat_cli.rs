@@ -2367,7 +2367,13 @@ fn render_turn_stats(
         "{} tok · TTFT {ttft} · {} reused",
         stats.completion_tokens, stats.cached_tokens
     );
-    if let Some(accept) = stats.accept_rate_pct.filter(|v| v.is_finite() && *v > 0.0) {
+    // The percentage divides one accepted path by every tree node, so it understates wide
+    // trees. It is only for servers that do not report the per-round mean.
+    if let Some(acc) = stats.accepted_per_round {
+        if acc.is_finite() && acc >= 0.0 {
+            rest.push_str(&format!(" · {acc:.1} acc/round"));
+        }
+    } else if let Some(accept) = stats.accept_rate_pct.filter(|v| v.is_finite() && *v > 0.0) {
         rest.push_str(&format!(" · {accept:.1}% accept"));
     }
     rest.push_str(&format!(" · {elapsed_secs:.2}s"));
@@ -3474,6 +3480,9 @@ fn apply_sse_payload(
     if let Some(mean_k) = usage["mean_k"].as_f64() {
         stats.mean_k = Some(mean_k);
     }
+    if let Some(acc) = usage["accepted_per_round"].as_f64() {
+        stats.accepted_per_round = Some(acc);
+    }
     if let Some(count) = usage["completion_tokens_details"]["reasoning_tokens"].as_u64() {
         stats.reasoning_tokens = Some(count as usize);
     }
@@ -4120,6 +4129,24 @@ mod tests {
             let line = stats_line(&turn, &stats);
             assert!(line.contains("61.1 tok/s    12 tok"), "{line}");
         }
+    }
+
+    #[test]
+    fn turn_stats_prefer_accepted_per_round_over_the_tree_percentage() {
+        let line = |usage: Value| {
+            let mut stats = GenerateStats::default();
+            assert!(apply_sse_payload(&json!({"choices":[], "usage":usage}), &mut stats, &mut |_| true));
+            stats_line(&TurnOutput::new("Muse", false, Display::default()), &stats)
+        };
+        let wide = line(json!({"accept_rate_pct":3.8, "mean_k":63.0, "accepted_per_round":2.394}));
+        assert!(wide.contains(" · 2.4 acc/round · ") && !wide.contains("accept"), "{wide}");
+        let none = line(json!({"accept_rate_pct":0.0, "accepted_per_round":0.0}));
+        assert!(none.contains(" · 0.0 acc/round · "), "{none}");
+        // Servers before `accepted_per_round`.
+        let old = line(json!({"accept_rate_pct":88.5, "mean_k":4.0}));
+        assert!(old.contains(" · 88.5% accept · ") && !old.contains("acc/round"), "{old}");
+        let plain = line(json!({"completion_tokens":3}));
+        assert!(!plain.contains("acc"), "{plain}");
     }
 
     /// Feeds OpenAI SSE payloads through the same path `bare chat` uses.

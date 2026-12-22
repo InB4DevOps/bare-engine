@@ -431,6 +431,7 @@ impl InferenceBackend for QwenBackend {
             decode_tok_s: Some(gen.decode_tok_s),
             accept_rate_pct: None,
             mean_k: None,
+            accepted_per_round: None,
             prefix_cache_hit: Some(reuse > 0),
             reasoning_tokens: None,
             solospec: None,

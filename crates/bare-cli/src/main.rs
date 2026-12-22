@@ -2143,6 +2143,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let mut ttft_sum = 0.0f64;
     let mut mean_k_sum = 0.0f64;
     let mut accept_sum = 0.0f64;
+    let mut accepted_per_round = Vec::new();
     let mut generated = 0usize;
     let mut hashes: Vec<u64> = Vec::with_capacity(bench_iters);
     let mut samples = Vec::with_capacity(bench_iters);
@@ -2182,6 +2183,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             ttft_sum += gen.prefill_ms;
             mean_k_sum += gen.mean_draft_steps;
             accept_sum += gen.accept_rate_pct;
+            accepted_per_round.extend(gen.accepted_per_round());
             generated += gen.token_ids.len();
             hashes.push(fnv1a_tokens(&gen.token_ids));
             samples.push(bench_cli::IterStat {
@@ -2248,7 +2250,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let n = bench_iters as f64;
     let output_hash = format!("{:016x}", hashes.last().copied().unwrap_or_default());
     let deterministic = hashes.windows(2).all(|pair| pair[0] == pair[1]);
-    let json = serde_json::json!({
+    let mut json = serde_json::json!({
         "model": dir.to_string_lossy(),
         "spec": use_spec,
         "verify_baseline": verify_baseline && !use_spec,
@@ -2275,6 +2277,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         "lora_merge": lora_cfg.merge,
         "lora_scale": lora_cfg.scale,
     });
+    bench_cli::set_accepted_per_round(&mut json, &accepted_per_round);
     let mut tags = vec![exec_mode.as_str()];
     if fp8_dense {
         tags.push("fp8-dense");
@@ -3055,6 +3058,8 @@ impl InferenceBackend for BareBackend {
                         .then(|| 100.0 * generated.accepted as f64 / generated.examined as f64),
                     mean_k: (generated.steps > 0)
                         .then(|| generated.drafted as f64 / generated.steps as f64),
+                    accepted_per_round: (generated.steps > 0)
+                        .then(|| generated.accepted as f64 / generated.steps as f64),
                     prefix_cache_hit: Some(reuse > 0),
                     reasoning_tokens: None,
                     solospec: None,
@@ -3161,7 +3166,7 @@ impl InferenceBackend for BareBackend {
             true
         };
 
-        let (completion_tokens, decode_tok_s, accept_rate_pct, mean_k) =
+        let (completion_tokens, decode_tok_s, accept_rate_pct, mean_k, accepted_per_round) =
             if let Some(dspark) = self.dspark.as_mut() {
                 let gen = if sampling.is_greedy() {
                     generate_speculative_with_lookup_history(
@@ -3193,6 +3198,7 @@ impl InferenceBackend for BareBackend {
                     gen.decode_tok_s,
                     spec.then_some(gen.accept_rate_pct),
                     spec.then_some(gen.mean_draft_steps),
+                    gen.accepted_per_round(),
                 )
             } else {
                 let gen = self.engine.generate_sampled_multimodal_stream(
@@ -3203,7 +3209,7 @@ impl InferenceBackend for BareBackend {
                     &sampling,
                     &mut handle_toks,
                 )?;
-                (gen.token_ids.len(), gen.decode_tok_s, None, None)
+                (gen.token_ids.len(), gen.decode_tok_s, None, None, None)
             };
 
         let finish_reason = if parser.saw_tool_call {
@@ -3226,6 +3232,7 @@ impl InferenceBackend for BareBackend {
             decode_tok_s: Some(decode_tok_s),
             accept_rate_pct,
             mean_k,
+            accepted_per_round,
             prefix_cache_hit: Some(reuse > 0),
             reasoning_tokens: None,
             solospec: None,

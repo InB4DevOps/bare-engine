@@ -27,6 +27,21 @@ impl Drop for TestDir {
 }
 
 #[test]
+fn wide_trees_report_accepted_tokens_per_round() {
+    let mut stats = draft_stats(63 * 10, 24, 10);
+    assert_eq!((stats.mean_k, stats.accepted_per_round), (Some(63.), Some(2.4)));
+    let line = draft_line(&stats).unwrap();
+    assert_eq!(line, "DFlash-2   : 3.8% of drafts accepted, 63.0 per round, 2.40 accepted/round");
+    stats.accepted_per_round = None;
+    assert_eq!(draft_line(&stats).unwrap(), "DFlash-2   : 3.8% of drafts accepted, 63.0 per round");
+    // Every proposal rejected is zero; no round at all is unknown.
+    assert_eq!(draft_stats(63, 0, 1).accepted_per_round, Some(0.));
+    let none = draft_stats(0, 0, 0);
+    assert_eq!((none.accept_rate_pct, none.mean_k, none.accepted_per_round), (None, None, None));
+    assert!(draft_line(&none).is_none());
+}
+
+#[test]
 fn muse_adapter_flags() {
     use crate::{chat_cli, is_local_engine_flag, run_bench, run_inference, run_inspect, run_serve};
 
@@ -228,6 +243,8 @@ fn muse_glimmer_serving_reports_drafts_per_request() {
         Some(100. * accepted as f64 / proposed as f64)
     );
     assert!(matches!(stats.mean_k, Some(k) if k > 0. && k <= 4.));
+    let rounds = backend.engine.dflash2_rounds();
+    assert_eq!(stats.accepted_per_round, Some(accepted as f64 / rounds as f64));
     assert_eq!(
         *steps.borrow(),
         [Step::Plan, Step::Weights, Step::Dflash, Step::Cache]
@@ -239,7 +256,7 @@ fn muse_glimmer_serving_reports_drafts_per_request() {
         .generate(&p, None, &SamplingParams::default(), &|| false, &mut |_| true)
         .unwrap();
     assert!(next.cached_tokens > 0);
-    assert_eq!((next.accept_rate_pct, next.mean_k), (None, None));
+    assert_eq!((next.accept_rate_pct, next.mean_k, next.accepted_per_round), (None, None, None));
 }
 
 #[test]

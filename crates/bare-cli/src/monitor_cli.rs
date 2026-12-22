@@ -911,6 +911,7 @@ mod tests {
                 cached_tokens: Some(3840),
                 output_tokens: Some(512),
                 decode_tok_s: Some(98.4),
+                accepted_per_round: None,
                 ttft_ms: Some(180.0),
                 duration_ms: 5400,
             }],

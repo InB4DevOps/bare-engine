@@ -472,6 +472,7 @@ mod tests {
             decode_tok_s: Some(73.74),
             accept_rate_pct: Some(86.1),
             mean_k: Some(6.91),
+            accepted_per_round: Some(5.95),
             prefix_cache_hit: Some(false),
             reasoning_tokens: Some(37),
             solospec: None,

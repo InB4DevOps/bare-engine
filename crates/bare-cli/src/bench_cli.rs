@@ -1996,6 +1996,13 @@ fn new_prompt_prefill(prompt: usize, cached: usize, ttft_ms: f64) -> f64 {
     }
 }
 
+/// Adds the mean `accepted_per_round` of a local run. Runs without rounds leave no key.
+pub(crate) fn set_accepted_per_round(json: &mut Value, runs: &[f64]) {
+    if let Some(mean) = mean_opt(runs) {
+        json["accepted_per_round"] = json!(mean);
+    }
+}
+
 /// Mean of the present values, or `None` when the server never reported the field.
 fn mean_opt(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
@@ -2417,6 +2424,15 @@ mod tests {
         assert!(!is_context_length_error("token ID outside 1..=4096"));
     }
     use crate::theme::ThemeName;
+
+    #[test]
+    fn local_json_adds_accepted_per_round_only_with_rounds() {
+        let mut json = json!({"mean_k": 63.0, "accept_rate_pct": 3.8});
+        set_accepted_per_round(&mut json, &[]);
+        assert!(json.get("accepted_per_round").is_none());
+        set_accepted_per_round(&mut json, &[2.0, 3.0]);
+        assert_eq!(json, json!({"mean_k": 63.0, "accept_rate_pct": 3.8, "accepted_per_round": 2.5}));
+    }
 
     fn sample(decode: f64, mean_k: f64, accept: f64, cached: usize) -> IterStat {
         IterStat {

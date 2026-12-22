@@ -973,8 +973,6 @@ impl Backend {
             completion_tokens: gen.token_ids.len(),
             ttft_ms: Some(gen.prefill_ms),
             decode_tok_s: Some(gen.decode_tok_s),
-            accept_rate_pct: (proposed > 0).then(|| 100. * accepted as f64 / proposed as f64),
-            mean_k: (rounds > 0).then(|| proposed as f64 / rounds as f64),
             finish_reason: if !complete && reply.matched.is_none() {
                 "length"
             } else if reply.tool_calls > 0 {
@@ -985,7 +983,7 @@ impl Backend {
             .into(),
             stop_sequence: reply.matched.map(str::to_owned),
             reasoning_tokens: (reply.reasoning_tokens > 0).then_some(reply.reasoning_tokens),
-            ..Default::default()
+            ..draft_stats(proposed, accepted, rounds)
         };
         Ok((gen, stats))
     }
@@ -1080,8 +1078,8 @@ pub(super) fn run(
     })?;
     backend.save_turn();
     println!("=== BARE Inference (muse_glimmer) ===\nCold Load  : {load:.1} ms\nPrompt Toks: {} ({} cached)\nPrefill    : {:.1} ms\nDecode     : {} tokens in {:.1} ms ({:.2} tok/s)",stats.prompt_tokens,stats.cached_tokens,gen.prefill_ms,gen.token_ids.len(),gen.decode_ms,gen.decode_tok_s);
-    if let (Some(rate), Some(k)) = (stats.accept_rate_pct, stats.mean_k) {
-        println!("DFlash-2   : {rate:.1}% of drafts accepted, {k:.1} per round");
+    if let Some(line) = draft_line(&stats) {
+        println!("{line}");
     }
     if !p.is_chat {
         println!("Token IDs  : {:?}", gen.token_ids);
@@ -1091,6 +1089,27 @@ pub(super) fn run(
     }
     println!("Output     : {output}");
     Ok(())
+}
+
+/// Draft statistics of `rounds` verified tiles with proposals. A tree of `M` rows proposes
+/// `M - 1` tokens but can accept only one path, so the percentage falls as trees widen.
+fn draft_stats(proposed: usize, accepted: usize, rounds: usize) -> GenerateStats {
+    GenerateStats {
+        accept_rate_pct: (proposed > 0).then(|| 100. * accepted as f64 / proposed as f64),
+        mean_k: (rounds > 0).then(|| proposed as f64 / rounds as f64),
+        accepted_per_round: (rounds > 0).then(|| accepted as f64 / rounds as f64),
+        ..Default::default()
+    }
+}
+
+/// The draft summary of `bare run`. `scripts/bench_muse.py` parses it up to `per round`.
+fn draft_line(stats: &GenerateStats) -> Option<String> {
+    let (rate, k) = (stats.accept_rate_pct?, stats.mean_k?);
+    let mut line = format!("DFlash-2   : {rate:.1}% of drafts accepted, {k:.1} per round");
+    if let Some(acc) = stats.accepted_per_round {
+        line.push_str(&format!(", {acc:.2} accepted/round"));
+    }
+    Some(line)
 }
 
 pub(super) fn bench(
@@ -1121,7 +1140,7 @@ pub(super) fn bench(
         label,
         |engine, _| {
             let (proposed, accepted) = engine.dflash2_counts();
-            (proposed, accepted, None)
+            (proposed, accepted, engine.dflash2_rounds(), None)
         },
     )?;
     // `bench_engine` is shared with Qwen3.5, so add the Muse-specific
