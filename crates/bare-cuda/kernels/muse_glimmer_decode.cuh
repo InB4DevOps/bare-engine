@@ -48,8 +48,12 @@ __device__ __forceinline__ void dot(const bf *__restrict__ x, const uint2 *const
             float s[R];
 #pragma unroll
             for (int j = 0; j < 4; j++) {
-                float2 f = __bfloat1622float2(((const __nv_bfloat162 *)b)[j]);
-                float2 h = __bfloat1622float2(((const __nv_bfloat162 *)b)[4 + j]);
+                // BF16 is the high half of the corresponding FP32 word.
+                auto unpack = [](unsigned w) {
+                    return make_float2(__uint_as_float(w << 16), __uint_as_float(w & 0xffff0000u));
+                };
+                float2 f = unpack(reinterpret_cast<const unsigned *>(b)[j]);
+                float2 h = unpack(reinterpret_cast<const unsigned *>(b)[4 + j]);
 #pragma unroll
                 for (int r = 0; r < R; r++) {
                     float q = f.x * a[r][2 * j] + f.y * a[r][2 * j + 1] + h.x * a[r][8 + 2 * j] +

@@ -7,7 +7,7 @@ use std::ffi::c_void;
 
 // Dynamic shared memory, matching the stage structs in the kernels.
 const WIDE_PROJ_SMEM: u32 = 3 * 16384 + 2 * 16384 + 3 * 16 * 288;
-const WIDE_MMA_SMEM: u32 = 4 * 4 * (128 * 16 + 64 * 4 + 64 * 16 + 32 * 4);
+pub(super) const WIDE_MMA_SMEM: u32 = 4 * 4 * (128 * 16 + 64 * 4 + 64 * 16 + 3 * 32 * 4);
 const FAST_MLP_SMEM: u32 = 2 * (2 * 128 * 128 + 2 * 128 * 16);
 const STEP_MLP_SMEM: u32 = 2 * ((16 + 128) * 128 + (16 + 128) * 16);
 const FAST_PROJ_SMEM: u32 = 2 * (128 * 128 + 64 * 128);
@@ -78,7 +78,7 @@ pub(super) struct Kernels {
     pack_wide: *mut c_void,
     pack_mma32: *mut c_void,
     wide_proj: *mut c_void,
-    wide_mma: *mut c_void,
+    pub(super) wide_mma: *mut c_void,
     pack_nvfp4: *mut c_void,
     fast_gate_up: *mut c_void,
     fast_down: *mut c_void,
@@ -164,8 +164,9 @@ impl Kernels {
         packed: bool,
     ) -> Result<(), CudaError> {
         if packed {
+            let canonical = 0i32;
             return launch!(smem WIDE_MMA_SMEM; self.wide_mma, s, rows.div_ceil(64), n as u32 / 32,
-                512, x, w, sc, g, k, n, y, rows);
+                512, x, w, sc, g, k, n, y, rows, canonical, canonical);
         }
         launch!(smem WIDE_PROJ_SMEM; self.wide_proj, s, rows / 32, n as u32 / 16, 256,
             x, w, sc, g, k, n, y)
@@ -219,7 +220,7 @@ impl super::MuseGlimmerKernels {
         launch!(self.prefill.pack_wide, s, blocks, 1, 256, x, out, k, rows)
     }
 
-    /// Quantize rows to packed NVFP4: nibbles, then E4M3 scales. FAST only.
+    /// Quantize rows to packed NVFP4: nibbles, then E4M3 scales.
     pub fn pack_nvfp4(
         &self,
         s: &CudaStream,

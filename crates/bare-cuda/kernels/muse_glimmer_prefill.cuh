@@ -252,7 +252,7 @@ struct MmaStage {
     uint4 x[2][groups][2][32]; // [32-row block][group][16-row slice][lane]
     unsigned xs[2][groups][32];
     uint4 w[groups][32][2];
-    unsigned sc[groups][32];
+    unsigned sc[3][groups][32];
 };
 __device__ __forceinline__ void block_product(float (&d)[4], uint4 a, uint32_t b0, uint32_t b1,
                                               uint32_t sa, uint32_t sb) {
@@ -268,7 +268,7 @@ __device__ __forceinline__ void block_product(float (&d)[4], uint4 a, uint32_t b
 }
 extern "C" __global__ __launch_bounds__(512) void wide_mma(
     const uint4 *__restrict__ x, const uint4 *__restrict__ w, const uint8_t *__restrict__ sc,
-    const float *g, int k, int n, bf *y, int rows) {
+    const float *g, int k, int n, bf *y, int rows, int group, int six) {
     constexpr int G = MmaStage::groups, S = MmaStage::count;
     auto *stage = reinterpret_cast<MmaStage *>(storage);
     __shared__ uint64_t ready[S];
@@ -278,8 +278,8 @@ extern "C" __global__ __launch_bounds__(512) void wide_mma(
     const int blocks = min(2, (rows - token) / 32), chain = k / 512;
     const int units = (chain + G - 1) / G;
     x += size_t(token) * (k / 8);
-    w += size_t(channel) * (k / 32);
-    sc += size_t(channel) * (k / 16);
+    // A group of zero selects the canonical row-major projection.
+    const int start = group ? channel / group * group * (k / 256) + channel % group : 0;
     auto fetch = [&](int unit) {
         if (unit < 8 * units) {
             MmaStage &s = stage[unit % S];
@@ -297,14 +297,25 @@ extern "C" __global__ __launch_bounds__(512) void wide_mma(
                 }
             }
             int b = tid / 64, e = tid % 64;
-            if (b < count)
-                stage16(&s.w[b][e / 2][e % 2],
-                        w + e / 2 * (k / 32) + (b0 + b) * 16 + z * 2 + e % 2);
-            if (tid < G * 32 && warp < count)
+            if (b < count) {
+                int idx = start + (2 * (b0 + b) + z / 4) * group + e / 2;
+                size_t at = group ? idx * 8 + (z % 4) * 2
+                                  : size_t(channel + e / 2) * (k / 32) + (b0 + b) * 16 + z * 2;
+                stage16(&s.w[b][e / 2][e % 2], w + at + e % 2);
+            }
+            // Prefetch all three scale planes alongside the weights.
+            const int plane = warp / G, stripe = warp % G;
+            if (plane < (six ? 3 : 1) && stripe < count) {
+                int idx = start + (2 * (b0 + stripe) + z / 4) * group + lane;
+                size_t at = group ? idx * 4 + z % 4
+                                  : size_t(channel + lane) * (k / 64) + (b0 + stripe) * 8 + z;
+                if (six)
+                    at = (idx & -group) * 3 + plane * group + (idx & (group - 1));
                 asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(
-                                 smem(&s.sc[warp][lane])),
-                             "l"(sc + lane * (k / 16) + (b0 + warp) * 32 + z * 4)
+                                 smem(&s.sc[plane][stripe][lane])),
+                             "l"(reinterpret_cast<const unsigned *>(sc) + at)
                              : "memory");
+            }
         }
         stage_commit();
     };
@@ -339,7 +350,11 @@ extern "C" __global__ __launch_bounds__(512) void wide_mma(
                 uint4 a = s.x[slice / 2][b][slice % 2][lane];
                 uint32_t sa = s.xs[slice / 2][b][slice % 2 * 16 + i + lane % 2 * 8];
                 auto weight = reinterpret_cast<const uint32_t *>(s.w[b][first + i]);
-                uint32_t w0 = weight[j], w1 = weight[j + 4], sw = s.sc[b][first + i];
+                uint32_t w0 = weight[j], w1 = weight[j + 4], sw = s.sc[0][b][first + i];
+                if (six) {
+                    uint4 v = expand_scales(sw, s.sc[1][b][first + i], s.sc[2][b][first + i]);
+                    sw = u < 4 ? (u & 2 ? v.z : v.x) : (u & 2 ? v.w : v.y);
+                }
 #pragma unroll
                 for (int q = 0; q < 4; q++) {
                     float d[4];

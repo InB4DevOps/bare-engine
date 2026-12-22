@@ -133,7 +133,7 @@ impl MuseGlimmerEngine {
         }
     }
 
-    fn fast(m: &Matrix, out: u64) -> FastProjection {
+    pub(super) fn fast(m: &Matrix, out: u64) -> FastProjection {
         FastProjection {
             weights: m.w,
             scales: m.sc,
@@ -321,17 +321,34 @@ impl MuseGlimmerEngine {
             };
             self.residual_norm(l, Branch::Attn, x, out, rows)?;
             if self.prefill.mode == ExecMode::Fast {
-                self.fast_mlp(l, [norm, quant, ff, up, tmp], rows)?;
+                self.nvfp4_mlp(l, [norm, quant, ff, up, tmp], rows)?;
             } else {
+                let project = |index: usize, out| {
+                    let m = &p[index];
+                    let layout = l.mlp_layout[usize::from(index == 7)];
+                    if layout == MlpLayout::Canonical {
+                        return self.packed_linear(m, quant, out, rows);
+                    }
+                    mg.striped_wide(
+                        s,
+                        quant,
+                        Self::fast(m, out),
+                        m.k as u32,
+                        m.n as u32,
+                        rows,
+                        layout,
+                        index != 7,
+                    )
+                };
                 mg.pack_int(s, norm, quant, H as u32, rows, l.inputs[0])?;
-                self.packed_linear(&p[5], quant, ff, rows)?;
+                project(5, ff)?;
                 if l.inputs[1] != l.inputs[0] {
                     mg.pack_int(s, norm, quant, H as u32, rows, l.inputs[1])?;
                 }
-                self.packed_linear(&p[6], quant, up, rows)?;
+                project(6, up)?;
                 mg.swiglu(s, ff, up, rows)?;
                 mg.pack_int(s, ff, quant, I as u32, rows, l.inputs[2])?;
-                self.packed_linear(&p[7], quant, tmp, rows)?;
+                project(7, tmp)?;
             }
             out.w = self.layers[index + 1].norms[0];
             if let (Some(d), Some(tap)) = (&self.draft, TAPS.iter().position(|&i| i == index)) {
@@ -367,15 +384,31 @@ impl MuseGlimmerEngine {
     }
 
     /// `io` is `[norm, quant, ff, up, out]`.
-    pub(super) fn fast_mlp(&self, l: &Layer, io: [u64; 5], rows: u32) -> Result<(), CudaError> {
+    pub(super) fn nvfp4_mlp(&self, l: &Layer, io: [u64; 5], rows: u32) -> Result<(), CudaError> {
         let [norm, quant, ff, up, out] = io;
         let (s, mg) = (&self.stream, &self.mg);
         let p = &l.proj;
         let (h, i) = (H as u32, I as u32);
+        let project = |m, up, k, n, layout| {
+            if layout == MlpLayout::Canonical {
+                return mg.fast_mlp(s, quant, m, up, k, n, rows);
+            }
+            mg.striped_mlp(
+                s,
+                quant,
+                m,
+                up,
+                k,
+                n,
+                rows,
+                layout,
+                self.prefill.mode == ExecMode::Exact,
+            )
+        };
         mg.pack_nvfp4(s, norm, quant, h, rows, l.inputs[0])?;
         if l.inputs[1] == l.inputs[0] {
             let gate = Self::fast(&p[5], ff);
-            mg.fast_mlp(s, quant, gate, Some(Self::fast(&p[6], 0)), h, i, rows)?;
+            project(gate, Some(Self::fast(&p[6], 0)), h, i, l.mlp_layout[0])?;
         } else {
             mg.fast_mlp(s, quant, Self::fast(&p[5], ff), None, h, i, rows)?;
             mg.pack_nvfp4(s, norm, quant, h, rows, l.inputs[1])?;
@@ -383,7 +416,7 @@ impl MuseGlimmerEngine {
             mg.swiglu(s, ff, up, rows)?;
         }
         mg.pack_nvfp4(s, ff, quant, i, rows, l.inputs[2])?;
-        mg.fast_mlp(s, quant, Self::fast(&p[7], out), None, i, h, rows)
+        project(Self::fast(&p[7], out), None, i, h, l.mlp_layout[1])
     }
 }
 
@@ -478,6 +511,28 @@ mod tests {
         }
         assert!(e.prefill_tokens_no_logits(&[]).is_err());
         assert!(e.prefill_tokens_no_logits(&[V as u32]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+    fn muse_glimmer_switches_modes_on_one_packed_model() {
+        let mut e = load(256, true);
+        let ids = prompt(97);
+        let mut run = |mode| {
+            e.set_exec_mode(mode).unwrap();
+            e.reset_caches().unwrap();
+            let mut token = e.prefill(&ids).unwrap();
+            let mut tokens = vec![token];
+            for _ in 0..24 {
+                token = e.greedy_step(token, 64).unwrap();
+                tokens.push(token);
+            }
+            tokens
+        };
+        let exact = run(ExecMode::Exact);
+        let fast = run(ExecMode::Fast);
+        assert_eq!(fast, run(ExecMode::Fast));
+        assert_eq!(exact, run(ExecMode::Exact));
     }
 
     #[test]

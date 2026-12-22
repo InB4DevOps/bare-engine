@@ -166,6 +166,7 @@ pub struct MuseGlimmerKernels {
     draft_embed: *mut c_void,
     prefill: prefill::Kernels,
     wide_verify: wide_verify::Kernels,
+    stripes: stripes::Kernels,
     pack_int: *mut c_void,
     norm_fast: *mut c_void,
     draft_att: *mut c_void,
@@ -243,8 +244,10 @@ macro_rules! launch {
     }};
 }
 mod prefill;
+mod stripes;
 mod wide_verify;
 pub use prefill::{Attention, FastProjection, KvFormat};
+pub use stripes::MlpLayout;
 pub use wide_verify::WIDE_STEP_ROWS;
 
 impl MuseGlimmerKernels {
@@ -284,6 +287,7 @@ impl MuseGlimmerKernels {
             draft_embed: get("draft_embed")?,
             prefill: prefill::Kernels::load(&module)?,
             wide_verify: wide_verify::Kernels::load(&module)?,
+            stripes: stripes::Kernels::load(&module)?,
             pack_int: get("pack_int")?,
             norm_fast: get("norm_fast")?,
             draft_att: get("draft_att")?,
