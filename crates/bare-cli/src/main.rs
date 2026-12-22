@@ -81,6 +81,8 @@ Model and speed
     else 64, or 32 with --nvfp4-kv). Affects speed only, in --mode fast.
     -mtp <1..=3>  (qwen3_5; --mtp defaults to 1)
     --fp8-dense  --shortlist-len <N>  --no-shortlist  --exact-prefill
+    Draft shortlist default: 65536 Qwen4, 131072 Inkling. Muse Glimmer drafts from
+    the full 202048-row head; --shortlist-len <N> opts in to a shortlist.
     --max-seq-len <N|512K|1M>  --batch-lanes <1..=16>  --prefix-slots <auto|N>
 
 Execution
@@ -259,6 +261,7 @@ const DEFAULT_INKLING_SHORTLIST_LEN: usize = 131_072;
 /// Shortlist flags shared by `run`, `bench`, `chat` and `serve`.
 /// When `--shortlist-len` is omitted, Qwen4 defaults to 65,536 and Inkling defaults
 /// to 131,072 (stripping ~69K rare-ideograph/unused rows with 0% acceptance loss).
+/// Muse Glimmer defaults to its full 202,048-row head.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ShortlistFlags {
     len: Option<usize>,
@@ -1279,7 +1282,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N>] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--nvfp4-kv] [--show-thinking] [--adapter <local-file> (Muse Glimmer projection)] [--workspace-index <path[,path]>] [--codrafter] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--nvfp4-kv] [--show-thinking] [--adapter <local-file> (Muse Glimmer projection)] [--workspace-index <path[,path]>] [--codrafter] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>]"
                 );
                 return Ok(());
             }
@@ -1627,7 +1630,8 @@ USAGE
                [--prefill-chunk <1..=4096>] [--exact-prefill] [--prompt <text>]
                [--chat [--reasoning-effort <level>]] [--mtp <1..=3> (qwen3_5)]
                [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>]
-               [--shortlist-len <N>] [--no-shortlist] [--verify-baseline (Inkling)]
+               [--shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)]
+               [--no-shortlist] [--verify-baseline (Inkling)]
                [--prefix-slots <auto|N>] [--nvfp4-kv] [--show-thinking] (Muse Glimmer)
                [--adapter <local-file> (Muse Glimmer projection)]
                [--workspace-index <path[,path]>] [--codrafter] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>] (Muse Glimmer)

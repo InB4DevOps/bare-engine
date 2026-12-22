@@ -470,16 +470,12 @@ impl MuseGlimmerEngine {
             ctx,
         };
         engine.configure_lookup(adaptive);
-        let tokenizer = dir.join("tokenizer.json");
-        if engine.draft.is_some() && tokenizer.is_file() {
-            engine.configure_shortlist(&tokenizer, Some(DEFAULT_SHORTLIST))?;
-        }
         Ok(engine)
     }
 
     /// Restrict draft proposals to `rows` vocabulary entries: every control token, then the
-    /// byte pieces and earliest BPE merges of `tokenizer` (a `tokenizer.json`). `None` uses
-    /// the full head. Verification always scores all rows, so outputs do not change.
+    /// byte pieces and earliest BPE merges of `tokenizer` (a `tokenizer.json`). `None`, the
+    /// default, uses the full head. Verification always scores all rows, so outputs do not change.
     pub fn configure_shortlist(
         &mut self,
         tokenizer: &Path,
@@ -1052,6 +1048,8 @@ impl MuseGlimmerEngine {
     }
 }
 
+/// The opt-in 128K shortlist, and the default before the full head replaced it. Engines load
+/// with every row; pass this to [`MuseGlimmerEngine::configure_shortlist`] to restrict them.
 pub const DEFAULT_SHORTLIST: usize = 131_072;
 const CONTROL: usize = 200_000;
 

@@ -18,7 +18,7 @@ use bare_model::{
             declared_tool_names, render_chat_json, MuseStreamEvent, MuseStreamParser, MuseToolChoice, START_ID,
         },
         vision::{data_uri, expand_images, MuseGlimmerImageProcessor, MuseGlimmerVisionEncoder, Patches},
-        MuseAdapter, VisualRows, DEFAULT_SHORTLIST,
+        MuseAdapter, VisualRows,
     },
     prefix_cache::ssd_cache::SsdCacheConfig,
     startup::{self, Event, Step},
@@ -121,6 +121,11 @@ impl Default for MuseOptions {
 }
 
 impl MuseOptions {
+    /// Draft head rows to restrict proposals to. `None`, the default, scores the full head.
+    fn shortlist_rows(&self) -> Option<usize> {
+        self.shortlist_len.filter(|_| !self.no_shortlist)
+    }
+
     /// Flags routed only through `EngineOptions` (chat/serve); `run`/`bench`
     /// parse the same flags in `main.rs` and build this struct explicitly.
     pub(super) fn parse_flag(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
@@ -769,11 +774,9 @@ impl Backend {
         let codrafts = adaptive && options.codrafts(workspace.is_some());
         engine.set_workspace_index(workspace);
         engine.configure_codrafter(codrafts, options.codrafter.calib);
-        // The engine starts with `DEFAULT_SHORTLIST`.
-        let rows = options.shortlist_len.unwrap_or(DEFAULT_SHORTLIST);
-        if draft.is_some() && (options.no_shortlist || rows != DEFAULT_SHORTLIST) {
-            let rows = (!options.no_shortlist).then_some(rows);
-            engine.configure_shortlist(&dir.join("tokenizer.json"), rows)?;
+        // The engine starts with the full head.
+        if let (Some(_), Some(rows)) = (&draft, options.shortlist_rows()) {
+            engine.configure_shortlist(&dir.join("tokenizer.json"), Some(rows))?;
         }
         startup::step(Step::Cache);
         let drafter = assistant.map(|(path, _)| path);
@@ -1247,6 +1250,33 @@ mod verify_width_tests {
         for flags in [&["--codrafter"][..], &["--codrafter-calib"], &["--workspace-index", "/"]] {
             let error = parse(&[&["--no-codrafter"], flags].concat()).validate().unwrap_err();
             assert_eq!(error, format!("--no-codrafter cannot be combined with {}", flags[0]));
+        }
+    }
+
+    #[test]
+    fn the_draft_head_is_full_unless_a_shortlist_is_requested() {
+        for (args, rows) in [
+            (&[][..], None),
+            (&["--shortlist-len", "131072"], Some(131_072)),
+            (&["--no-shortlist"], None),
+            (&["--shortlist-len", "131072", "--no-shortlist"], None),
+        ] {
+            let args = strings(args);
+            // `run` and `bench` parse `ShortlistFlags`; `chat` and `serve` parse `EngineOptions`.
+            let mut flags = crate::ShortlistFlags::default();
+            let mut engine = crate::EngineOptions::default();
+            let (mut i, mut j) = (0, 0);
+            while i < args.len() {
+                assert!(flags.parse_flag(&args, &mut i).unwrap());
+                assert!(engine.parse_flag(&args, &mut j).unwrap());
+                (i, j) = (i + 1, j + 1);
+            }
+            for (shortlist_len, no_shortlist) in
+                [(flags.len, flags.disabled), (engine.shortlist_len, engine.no_shortlist)]
+            {
+                let options = MuseOptions { shortlist_len, no_shortlist, ..MuseOptions::default() };
+                assert_eq!(options.shortlist_rows(), rows, "{args:?}");
+            }
         }
     }
 
