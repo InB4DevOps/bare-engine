@@ -73,10 +73,12 @@ Model and speed
     Muse Glimmer: --drafter <assistant_dir> uses DFlash-2 for greedy requests.
     Muse Glimmer: --adapter <local-file> loads one projection edit at startup.
     Muse Glimmer: --workspace-index <path[,path]> (repeat for more; default:
-    BARE_WORKSPACE_INDEX)  --codrafter-calib  --no-codrafter
-    Drafts from your files and earlier turns. Needs --mode fast and DFlash-2.
+    BARE_WORKSPACE_INDEX)  --codrafter  --codrafter-calib  --no-codrafter
+    CPU co-drafter: drafts from your files and earlier turns. Off unless one of
+    these selects it. --no-codrafter ignores BARE_WORKSPACE_INDEX and cannot be
+    combined with the other flags. Needs --mode fast and DFlash-2.
     Muse Glimmer: --verify-width <16|32|48|64> (default: BARE_MUSE_VERIFY_WIDTH,
-    else 64; try 32 with --nvfp4-kv). Affects speed only, in --mode fast.
+    else 64, or 32 with --nvfp4-kv). Affects speed only, in --mode fast.
     -mtp <1..=3>  (qwen3_5; --mtp defaults to 1)
     --fp8-dense  --shortlist-len <N>  --no-shortlist  --exact-prefill
     --max-seq-len <N|512K|1M>  --batch-lanes <1..=16>  --prefix-slots <auto|N>
@@ -514,11 +516,13 @@ fn muse_options(
     prefill_chunk: Option<usize>,
     adapter: Option<PathBuf>,
     codrafter: CodrafterFlags,
+    use_codrafter: bool,
     verify_width: Option<usize>,
 ) -> muse_glimmer_cli::MuseOptions {
     muse_glimmer_cli::MuseOptions {
         adapter,
         codrafter,
+        use_codrafter,
         verify_width,
         context,
         mem_cfg,
@@ -1174,6 +1178,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut shortlist = ShortlistFlags::default();
     let mut lora_flags = qwen4_cli::LoraFlags::default();
     let mut codrafter = CodrafterFlags::default();
+    let mut use_codrafter = false;
     let mut verify_width = None;
     let mut system: Option<String> = None;
     let mut json_schema: Option<String> = None;
@@ -1192,6 +1197,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             || shortlist.parse_flag(args, &mut i)?
             || lora_flags.parse_flag(args, &mut i)?
             || codrafter.parse_flag(args, &mut i)?
+            || muse_glimmer_cli::parse_codrafter(&mut use_codrafter, &args[i])
             || muse_glimmer_cli::parse_verify_width(&mut verify_width, args, &mut i)?
         {
             i += 1;
@@ -1273,7 +1279,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N>] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--nvfp4-kv] [--show-thinking] [--adapter <local-file> (Muse Glimmer projection)] [--workspace-index <path[,path]>] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N>] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--nvfp4-kv] [--show-thinking] [--adapter <local-file> (Muse Glimmer projection)] [--workspace-index <path[,path]>] [--codrafter] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>]"
                 );
                 return Ok(());
             }
@@ -1289,6 +1295,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
     check_model_flags(kind, draft_steps, adapter.as_deref())?;
     codrafter.check_model(kind)?;
+    muse_glimmer_cli::check_codrafter(use_codrafter, kind)?;
     muse_glimmer_cli::check_verify_width(verify_width, kind)?;
     if kind == ModelKind::MuseGlimmer {
         muse_glimmer_cli::check_flags(args, use_spec)?;
@@ -1326,6 +1333,7 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             prefill_chunk,
             adapter,
             codrafter,
+            use_codrafter,
             verify_width,
         );
         options.validate()?;
@@ -1622,7 +1630,7 @@ USAGE
                [--shortlist-len <N>] [--no-shortlist] [--verify-baseline (Inkling)]
                [--prefix-slots <auto|N>] [--nvfp4-kv] [--show-thinking] (Muse Glimmer)
                [--adapter <local-file> (Muse Glimmer projection)]
-               [--workspace-index <path[,path]>] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>] (Muse Glimmer)
+               [--workspace-index <path[,path]>] [--codrafter] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>] (Muse Glimmer)
                [--json-schema <spec>] [--lora [name=]path] [--default-lora <name>]
                [--lora-scale <f32>] [--lora-merge] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>]
                [--max-mem-gb <N>] [--os-reserve-gb <N>] [--json] [--no-color]
@@ -1674,6 +1682,7 @@ fn is_local_engine_flag(flag: &str) -> bool {
             | "--verify-baseline"
             | "--adapter"
             | "--workspace-index"
+            | "--codrafter"
             | "--codrafter-calib"
             | "--no-codrafter"
             | "--verify-width"
@@ -1731,6 +1740,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let mut shortlist = ShortlistFlags::default();
     let mut lora_flags = qwen4_cli::LoraFlags::default();
     let mut codrafter = CodrafterFlags::default();
+    let mut use_codrafter = false;
     let mut verify_width = None;
     let mut json_schema: Option<String> = None;
     let mut ssd_dir: Option<PathBuf> = None;
@@ -1757,6 +1767,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             || shortlist.parse_flag(args, &mut i)?
             || lora_flags.parse_flag(args, &mut i)?
             || codrafter.parse_flag(args, &mut i)?
+            || muse_glimmer_cli::parse_codrafter(&mut use_codrafter, &args[i])
             || muse_glimmer_cli::parse_verify_width(&mut verify_width, args, &mut i)?
         {
             i += 1;
@@ -1952,6 +1963,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
     let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
     check_model_flags(kind, draft_steps, adapter.as_deref())?;
     codrafter.check_model(kind)?;
+    muse_glimmer_cli::check_codrafter(use_codrafter, kind)?;
     muse_glimmer_cli::check_verify_width(verify_width, kind)?;
     if kind == ModelKind::MuseGlimmer {
         muse_glimmer_cli::check_flags(args, use_spec)?;
@@ -1973,6 +1985,7 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             prefill_chunk,
             adapter,
             codrafter,
+            use_codrafter,
             verify_width,
         );
         options.validate()?;
@@ -3848,6 +3861,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         engine_options.muse.adapter.as_deref(),
     )?;
     engine_options.muse.codrafter.check_model(kind)?;
+    muse_glimmer_cli::check_codrafter(engine_options.muse.use_codrafter, kind)?;
     muse_glimmer_cli::check_verify_width(engine_options.muse.verify_width, kind)?;
     let qwen4 = is_qwen4_dir(&dir);
     if !qwen4 {

@@ -205,6 +205,39 @@ fn exact_keeps_its_reference_hashes_and_sixteen_rows() {
     }
 }
 
+#[test]
+#[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+fn defaults_follow_the_kv_format_without_the_codrafter() {
+    let tok = BareTokenizer::from_dir(model_dir()).unwrap();
+    let prompt = cases(&tok).pop().unwrap().prompt;
+    let mut e = load(2048, true);
+    let run = |e: &mut MuseGlimmerEngine| {
+        e.reset_caches().unwrap();
+        let out = generate_stream(e, &prompt, 96, &SamplingParams::default(), &mut |_| true);
+        (out.unwrap().token_ids, e.dflash2_counts(), e.dflash2_rounds())
+    };
+    assert_eq!(e.verify_width(), 16);
+    e.set_exec_mode(ExecMode::Fast).unwrap();
+    // Back to BF16 at the end: every switch must replace the captured graphs.
+    for (nvfp4, width) in [(false, 64), (true, 32), (false, 64)] {
+        e.set_nvfp4_kv(nvfp4).unwrap();
+        assert_eq!(e.verify_width(), width);
+        let auto = run(&mut e);
+        // The prompt repeats itself, which a co-drafter would copy.
+        assert_eq!(e.codrafter_counts(), Default::default());
+        for explicit in WIDTHS {
+            e.set_verify_width(Some(explicit)).unwrap();
+            assert_eq!(e.verify_width(), explicit);
+            let got = run(&mut e);
+            assert_eq!(got.0, auto.0);
+            if explicit == width {
+                assert_eq!(got, auto);
+            }
+        }
+        e.set_verify_width(None).unwrap();
+    }
+}
+
 /// Interleaved comparison of verify widths and proposal sources on recorded conversations.
 ///
 /// `MUSE_TRACES` is `stage0_traces.json`, `MUSE_BENCH_OUT` the JSON result. `MUSE_BENCH_ARMS`

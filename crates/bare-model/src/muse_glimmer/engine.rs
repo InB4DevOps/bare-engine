@@ -22,9 +22,6 @@ use prefill::{PrefillOptions, RING_ROWS};
 const DRAFT_B: usize = 16;
 /// Rows of the widest verification tile. Only verification needs multiple logits.
 const VERIFY_B: usize = STEP_ROWS;
-/// The fastest FAST verification width on GB10 with BF16 KV. Repetitive and structured output
-/// gains most; 32 rows are slightly faster on other text, and with NVFP4 KV.
-const FAST_WIDTH: usize = 64;
 const PREFILL: usize = prefill::TILE_ROWS;
 const _: () = assert!(RING_ROWS >= VERIFY_B);
 const SCRATCH: [usize; 12] = [
@@ -235,6 +232,15 @@ struct Graphs {
     verify: [Option<CudaGraphExec>; WIDTHS],
 }
 const WIDTHS: usize = VERIFY_B / DRAFT_B + 1;
+
+/// Rows of a full verification tile. `width` overrides the fastest average width on GB10 for
+/// the KV format. Only adaptive FAST tiles are wider than the DFlash-2 block.
+fn full_width(mode: ExecMode, adaptive: bool, nvfp4_kv: bool, width: Option<usize>) -> usize {
+    match mode {
+        ExecMode::Fast if adaptive => width.unwrap_or(if nvfp4_kv { 32 } else { 64 }),
+        _ => DRAFT_B,
+    }
+}
 
 /// `rows` rounded up to a width with its own graphs.
 fn graph_width(rows: usize) -> usize {
@@ -464,7 +470,6 @@ impl MuseGlimmerEngine {
             ctx,
         };
         engine.configure_lookup(adaptive);
-        engine.configure_codrafter(adaptive, false);
         let tokenizer = dir.join("tokenizer.json");
         if engine.draft.is_some() && tokenizer.is_file() {
             engine.configure_shortlist(&tokenizer, Some(DEFAULT_SHORTLIST))?;
@@ -498,7 +503,8 @@ impl MuseGlimmerEngine {
             enabled.then(|| SuffixLookup::new(&self.resident).with_max_verify_width(DRAFT_B));
     }
 
-    /// Rows per FAST verification tile: 16, 32, 48 or 64. `None` selects the fastest width.
+    /// Rows per FAST verification tile: 16, 32, 48 or 64. `None` follows the KV format: 64
+    /// with BF16, 32 with NVFP4.
     /// EXACT and linear proposals always verify 16 rows. The output is the same at any width.
     pub fn set_verify_width(&mut self, width: Option<usize>) -> Result<(), String> {
         if width.is_some_and(|w| !matches!(w, 16 | 32 | 48 | 64)) {
@@ -511,17 +517,13 @@ impl MuseGlimmerEngine {
     /// Rows of a full verification tile in the current mode.
     pub fn verify_width(&self) -> usize {
         let adaptive = self.draft.as_ref().is_none_or(|d| d.steps == 0);
-        if self.prefill.mode == ExecMode::Fast && adaptive {
-            self.width.unwrap_or(FAST_WIDTH)
-        } else {
-            DRAFT_B
-        }
+        full_width(self.prefill.mode, adaptive, self.nvfp4_kv(), self.width)
     }
 
     /// Draft from the conversation, its dropped turns and the workspace index on the CPU, next
     /// to the assistant: long repeats replace its draft, other matches join its tree. FAST
-    /// only. `calib` also learns token successors from the session. On by default, without
-    /// `calib`, with the adaptive DFlash-2 tree.
+    /// only, in place of `configure_lookup`. `calib` also learns token successors from the
+    /// session. Off by default: it is no faster on average.
     pub fn configure_codrafter(&mut self, enabled: bool, calib: bool) {
         self.codrafter =
             enabled.then(|| Codrafter::new(&self.resident, self.workspace.clone(), calib));
@@ -1267,6 +1269,22 @@ impl MuseGlimmerEngine {
         }
         self.logits.copy_from_slice(logits);
         Ok(())
+    }
+}
+
+#[test]
+fn verify_width_follows_the_kv_format_unless_set() {
+    use ExecMode::{Exact, Fast};
+    assert_eq!(full_width(Fast, true, false, None), 64);
+    assert_eq!(full_width(Fast, true, true, None), 32);
+    for nvfp4_kv in [false, true] {
+        for width in [16, 32, 48, 64] {
+            assert_eq!(full_width(Fast, true, nvfp4_kv, Some(width)), width);
+        }
+        for width in [None, Some(64)] {
+            assert_eq!(full_width(Exact, true, nvfp4_kv, width), 16);
+            assert_eq!(full_width(Fast, false, nvfp4_kv, width), 16);
+        }
     }
 }
 

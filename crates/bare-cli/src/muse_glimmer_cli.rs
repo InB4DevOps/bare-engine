@@ -83,7 +83,9 @@ pub(super) fn assistant(
 pub(super) struct MuseOptions {
     pub(super) adapter: Option<PathBuf>,
     pub(super) codrafter: CodrafterFlags,
-    /// Rows per FAST verification tile. `None` selects the fastest.
+    /// `--codrafter`. The other co-drafter flags also turn it on.
+    pub(super) use_codrafter: bool,
+    /// Rows per FAST verification tile. `None` follows the KV format.
     pub(super) verify_width: Option<usize>,
     pub(super) context: Option<usize>,
     pub(super) mem_cfg: MemoryGuardConfig,
@@ -102,6 +104,7 @@ impl Default for MuseOptions {
         Self {
             adapter: None,
             codrafter: CodrafterFlags::default(),
+            use_codrafter: false,
             verify_width: None,
             context: None,
             mem_cfg: MemoryGuardConfig::default(),
@@ -126,6 +129,7 @@ impl MuseOptions {
             "--show-thinking" => self.show_thinking = true,
             _ => {
                 return Ok(self.codrafter.parse_flag(args, i)?
+                    || parse_codrafter(&mut self.use_codrafter, &args[*i])
                     || parse_verify_width(&mut self.verify_width, args, i)?
                     || super::parse_adapter(&mut self.adapter, args, i)?)
             }
@@ -143,7 +147,15 @@ impl MuseOptions {
                 "Muse Glimmer prefill chunk must be {MIN_PREFILL_CHUNK}..={MAX_PREFILL_CHUNK}"
             ));
         }
+        if self.codrafter.disabled && self.use_codrafter {
+            return Err("--no-codrafter cannot be combined with --codrafter".into());
+        }
         self.codrafter.validate()
+    }
+
+    /// Whether to draft on the CPU, given whether there are files to quote. Off by default.
+    fn codrafts(&self, workspace: bool) -> bool {
+        !self.codrafter.disabled && (self.use_codrafter || self.codrafter.calib || workspace)
     }
 
     /// Value of the `X-Bare-Execution` HTTP header / bench `execution` object.
@@ -170,6 +182,21 @@ fn reordered_ops(mode: ExecMode) -> &'static [&'static str] {
         ExecMode::Exact => &[],
         ExecMode::Fast => MUSE_FAST_OPS,
     }
+}
+
+/// Parse `--codrafter`.
+pub(super) fn parse_codrafter(on: &mut bool, arg: &str) -> bool {
+    let found = arg == "--codrafter";
+    *on |= found;
+    found
+}
+
+/// Reject `--codrafter` for models without a co-drafter.
+pub(super) fn check_codrafter(on: bool, kind: super::ModelKind) -> Result<(), String> {
+    if on && kind != super::ModelKind::MuseGlimmer {
+        return Err("--codrafter requires Muse Glimmer".into());
+    }
+    Ok(())
 }
 
 const VERIFY_WIDTH_ENV: &str = "BARE_MUSE_VERIFY_WIDTH";
@@ -711,10 +738,10 @@ impl Backend {
         let workspace = match &draft {
             // Only adaptive trees take co-drafter proposals.
             Some((_, 0)) if options.exec_mode == ExecMode::Fast => index_workspace(&options.codrafter, &tok)?,
-            _ if options.codrafter.workspace.is_empty() => None,
+            _ if !options.codrafts(!options.codrafter.workspace.is_empty()) => None,
             _ => {
-                let note = "Workspace index: unused without --mode fast and an adaptive DFlash-2 drafter";
-                startup::diagnostic(|| note.into(), |_| "workspace_index=unused".into());
+                let note = "CPU co-drafter: unused without --mode fast and an adaptive DFlash-2 drafter";
+                startup::diagnostic(|| note.into(), |_| "codrafter=unused".into());
                 None
             }
         };
@@ -738,9 +765,10 @@ impl Backend {
         engine.set_exec_mode(options.exec_mode)?;
         engine.set_nvfp4_kv(options.nvfp4_kv)?;
         engine.set_verify_width(width)?;
-        engine.set_workspace_index(workspace);
         let adaptive = draft.as_ref().is_some_and(|&(_, steps)| steps == 0);
-        engine.configure_codrafter(adaptive && !options.codrafter.disabled, options.codrafter.calib);
+        let codrafts = adaptive && options.codrafts(workspace.is_some());
+        engine.set_workspace_index(workspace);
+        engine.configure_codrafter(codrafts, options.codrafter.calib);
         // The engine starts with `DEFAULT_SHORTLIST`.
         let rows = options.shortlist_len.unwrap_or(DEFAULT_SHORTLIST);
         if draft.is_some() && (options.no_shortlist || rows != DEFAULT_SHORTLIST) {
@@ -1174,6 +1202,36 @@ mod verify_width_tests {
     }
 
     #[test]
+    fn the_codrafter_is_off_unless_a_flag_or_the_environment_selects_it() {
+        let parse = |args: &[&str]| {
+            let (args, mut options, mut i) = (strings(args), MuseOptions::default(), 0);
+            while i < args.len() {
+                assert!(options.parse_flag(&args, &mut i).unwrap());
+                i += 1;
+            }
+            options
+        };
+        // The second answer is with files from `BARE_WORKSPACE_INDEX`.
+        for (args, on) in [
+            (&[][..], [false, true]),
+            (&["--codrafter"], [true, true]),
+            (&["--codrafter-calib"], [true, true]),
+            (&["--codrafter", "--codrafter-calib", "--workspace-index", "/"], [true, true]),
+            (&["--no-codrafter"], [false, false]),
+        ] {
+            let options = parse(args);
+            options.validate().unwrap();
+            assert_eq!([false, true].map(|files| options.codrafts(files)), on, "{args:?}");
+        }
+        let options = parse(&["--workspace-index", "/"]);
+        assert!(options.codrafts(!options.codrafter.roots().unwrap().is_empty()));
+        for flags in [&["--codrafter"][..], &["--codrafter-calib"], &["--workspace-index", "/"]] {
+            let error = parse(&[&["--no-codrafter"], flags].concat()).validate().unwrap_err();
+            assert_eq!(error, format!("--no-codrafter cannot be combined with {}", flags[0]));
+        }
+    }
+
+    #[test]
     fn other_models_reject_muse_drafting_flags_on_every_route() {
         let dir = std::env::temp_dir().join(format!("bare-verify-width-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1185,7 +1243,7 @@ mod verify_width_tests {
             crate::chat_cli::run,
         ];
         for route in routes {
-            for flags in [&["--verify-width", "32"][..], &["--no-codrafter"], &["--codrafter-calib"]] {
+            for flags in [&["--verify-width", "32"][..], &["--codrafter"], &["--no-codrafter"], &["--codrafter-calib"]] {
                 let args = strings(&[&[dir.to_str().unwrap()], flags].concat());
                 assert_eq!(route(&args).unwrap_err(), format!("{} requires Muse Glimmer", flags[0]));
             }
