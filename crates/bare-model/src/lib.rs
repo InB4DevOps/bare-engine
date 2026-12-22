@@ -1,3 +1,4 @@
+pub mod codrafter;
 pub mod config;
 pub mod dflash2;
 pub mod dspark;
