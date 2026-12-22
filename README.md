@@ -29,7 +29,7 @@
 ## Why BARE
 
 - **Built for one chip.** Every kernel is written for GB10's Blackwell `sm_121a`: block-scaled NVFP4 and MXFP8 Tensor-Core math, with no cuBLAS and no generic fallbacks.
-- **Fast without cutting corners.** On Qwen4-35B-A3B (`v0.9.5`, `--fp8-dense` + DFlash2, `temperature: 0`), BARE decodes at 164.8 tok/s on reasoning, 111.6 tok/s on code and 107.6 tok/s on guided JSON, and prefills cold prompts at 3,115 tok/s (2K) and 2,540 tok/s (128K). On Muse Glimmer 1.5 30B NVFP4 (`v0.9.5`), opt-in `FAST` mode decodes at 60.5-75.1 tok/s `B=16` DFlash-2 and prefills at 2,839 tok/s (2K) and 2,165 tok/s (32K), while `EXACT` matches the baseline bit-for-bit. Speculative decoding is checked token by token, so the output is the same as without it. Per-prompt tables: [Qwen4](benchmarks/v0.9.5-qwen4/README.md) and [Muse Glimmer](benchmarks/v0.9.5-muse-glimmer/README.md).
+- **Fast without cutting corners.** On Qwen4-35B-A3B (`v0.9.5`, `--fp8-dense` + DFlash2, `temperature: 0`), BARE decodes at 164.8 tok/s on reasoning, 111.6 tok/s on code and 107.6 tok/s on guided JSON, and prefills cold prompts at 3,115 tok/s (2K) and 2,540 tok/s (128K). On Muse Glimmer 1.5 30B NVFP4 (`v0.10.0`), opt-in `FAST` mode with `flash_tree` Tensor Core attention and wide-tree `M=64`/`M=32` DFlash-2 verification peaks at 272.0 tok/s copy/edit, 184.1 tok/s JSON schema, 91.2 tok/s agentic Rust debug (77.8 tok/s Rust edit), 71.3 tok/s frozen prose (`+6.6%` vs paired `v0.9.5`), and 2,839 tok/s (2K) / 2,165 tok/s (32K) cold prefill, while `EXACT` matches the baseline bit-for-bit. Speculative decoding is checked token by token, so the output is the same as without it. Per-prompt tables: [Qwen4](benchmarks/v0.9.5-qwen4/README.md) and [Muse Glimmer](benchmarks/v0.10.0-muse-glimmer/README.md).
 - **Small and simple.** One ~23 MB binary (7.4 MB tarball), installed with one command. Keep it running in the background with `bare service`.
 - **Fits your tools.** OpenAI and Anthropic APIs, so Claude Code runs on it fully local, plus hot-swappable LoRA adapters, 262K context and an NVMe prefix cache.
 
@@ -109,7 +109,7 @@ claude --model RadixArk/Qwen4-35B-A3B-NVFP4
 | **`inkling2_loop`** | `thinkingmachines/Inkling-2-Mini` *(+ compatible fine-tunes, text + ViT vision)* | NVFP4 (L0–19) + MXFP8 (L20–23) MoE, BF16 or `--fp8-dense` trunk | `DFlash2` (`--drafter dflash2`, 128K NVFP4 shortlist), `DSpark` (`--drafter dspark`), Tree + Suffix Lookup | [recipes/inkling-2-mini.md](recipes/inkling-2-mini.md) |
 | **`qwen3_moe`** | `nvidia/Qwen3-30B-A3B-NVFP4` *(+ compatible ModelOpt NVFP4 Qwen3-MoE checkpoints)* | ModelOpt NVFP4 linears & MoE, BF16 or `--fp8-dense` LM head | Plain greedy / sampled (no drafter required) | [recipes/qwen3-30b-a3b.md](recipes/qwen3-30b-a3b.md) |
 | **`qwen3_5`** | `unsloth/Qwen3.8-27B-NVFP4` (dense hybrid text decoder) | Compressed-tensors NVFP4 + FP8, FP8 KV, FP32 recurrent state | Target-only greedy / sampled; single sequence | [recipes/qwen3.8-27b-nvfp4.md](recipes/qwen3.8-27b-nvfp4.md) |
-| **`muse_glimmer`** | `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (dense, text + lazy ViT-G/14 vision) | ModelOpt W4A16_NVFP4 attention, NVFP4 MLP, BF16 or opt-in `--nvfp4-kv`, MXFP8+NVFP4 vision, optional startup `--adapter` projection edit | DFlash-2 `B=16` tree / linear (`--drafter dflash2`), 128K shortlist, lookup, lossless sampled spec; L1/`.bssd` cache, ATEM tools & guided JSON | [Muse Glimmer 1.5 recipe](recipes/muse-glimmer-1.5-30b-nvfp4.md) |
+| **`muse_glimmer`** | `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (dense, text + lazy ViT-G/14 vision) | ModelOpt W4A16_NVFP4 attention, NVFP4 MLP, BF16 or opt-in `--nvfp4-kv`, MXFP8+NVFP4 vision, optional startup `--adapter` projection edit | DFlash-2 `M=16` EXACT / wide `M=64` (BF16) or `M=32` (NVFP4) FAST tree (`--drafter dflash2`, `--verify-width`), 128K shortlist, lookup, opt-in CPU co-drafter (`--codrafter`, `--workspace-index`, `--codrafter-calib`), lossless sampled spec; L1/`.bssd` cache, ATEM tools & guided JSON | [Muse Glimmer 1.5 recipe](recipes/muse-glimmer-1.5-30b-nvfp4.md) |
 
 > GGUF (`llama.cpp`) and MLX (Apple Silicon) weight files are unsupported. BARE rejects unregistered Hugging Face `model_type` families such as `llama`, `gemma3`, `mistral`, and `deepseek` at startup. See [CONTRIBUTING.md](CONTRIBUTING.md) for wiring an architecture into `BareModelEngine`.
 
@@ -166,10 +166,10 @@ See turnkey model playbooks in [recipes/qwen4-35b-a3b.md](recipes/qwen4-35b-a3b.
 <sub>Qwen4-35B-A3B charts above were measured on v0.9.1 on one DGX Spark, median of 3 runs. The prompts, raw reports and the script are in [benchmarks/v0.9-qwen4](benchmarks/v0.9-qwen4/README.md). Earlier Inkling-2-Mini charts (v0.7) and the version history are in [benchmarks/README.md](benchmarks/README.md). The same decode suite re-measured on `v0.9.5` (code 111.6, guided JSON 107.6, reasoning 164.8, prose 73.0 tok/s) is in [benchmarks/v0.9.5-qwen4](benchmarks/v0.9.5-qwen4/README.md).</sub>
 
 <p align="center">
-  <img src="benchmarks/bare-muse-glimmer-1.5-benchmark.png" alt="BARE v0.9.3 Muse Glimmer 1.5 30B NVFP4 benchmark: 69.2 tok/s copy/edit, 56.7 Rust, 51.5 prose, 2,536 tok/s 2K cold prefill, 2,011 tok/s 32K cold prefill" width="78%">
+  <img src="benchmarks/bare-v0.10.0-muse-glimmer-benchmark.png" alt="BARE v0.10.0 Muse Glimmer 1.5 30B NVFP4 peak benchmark: 272.0 tok/s decode (copy/edit), 91.2 tok/s code (agentic Rust debug), 71.3 tok/s prose, 2,839 tok/s 2K cold prefill" width="78%">
 </p>
 
-<sub>Measured on v0.9.3 on one DGX Spark, interleaved A B C C B A (median of 2 pairs; 1 pair at 32K prefill); `v0.9.4` FAST cold prefill reaches 2,839 tok/s at 2K and 2,165 tok/s at 32K. Summary, chart script, reference JSON, and recipe: [benchmarks/v0.9.3-muse-glimmer](benchmarks/v0.9.3-muse-glimmer/README.md), [muse-glimmer-1.5-30b-nvfp4.json](benchmarks/reference/muse-glimmer-1.5-30b-nvfp4.json), and [recipes/muse-glimmer-1.5-30b-nvfp4.md](recipes/muse-glimmer-1.5-30b-nvfp4.md). `v0.9.5` per-prompt decode (both `EXACT` and `FAST`, with acceptance and output hashes) is in [benchmarks/v0.9.5-muse-glimmer](benchmarks/v0.9.5-muse-glimmer/README.md).</sub>
+<sub>Peak measured `FAST` throughput on `v0.10.0` (one DGX Spark, GB10, `sm_121a`, default co-drafter off, 0 token drift across `M=1..64`; cold prefill unchanged from `v0.9.4`). Full `v0.10.0` breakdown including `flash_tree`, wide-tree `M=64`/`M=32` tables, held-out quality, and parallel suffix index: [benchmarks/v0.10.0-muse-glimmer](benchmarks/v0.10.0-muse-glimmer/README.md). Earlier suites, reference JSON, and recipe: [v0.9.5](benchmarks/v0.9.5-muse-glimmer/README.md), [v0.9.3](benchmarks/v0.9.3-muse-glimmer/README.md), [muse-glimmer-1.5-30b-nvfp4.json](benchmarks/reference/muse-glimmer-1.5-30b-nvfp4.json), and [recipes/muse-glimmer-1.5-30b-nvfp4.md](recipes/muse-glimmer-1.5-30b-nvfp4.md).</sub>
 
 ---
 
@@ -302,6 +302,10 @@ client-side wall-clock time:
 | `--shortlist-len <N>` / `--no-shortlist` | `65536` (Qwen4) / `131072` (Inkling, Muse Glimmer) | Qwen4, Inkling, Muse Glimmer | Lossless `DFlash2` draft-head vocabulary shortlist cap (or disable shortlist) |
 | `--mode <exact\|fast>` | `exact` | Qwen4, Muse Glimmer | `EXACT` (default): bit-identical output; `FAST`: opt-in same-precision kernels with reordered sums |
 | `--nvfp4-kv` | off | Muse Glimmer | Opt-in NVFP4 global KV history (`-299 MiB` at 32K; not lossless vs BF16 KV reference pins) |
+| `--verify-width <16\|32\|48\|64>` | `auto` (`64` BF16 / `32` NVFP4) | Muse Glimmer | Override `FAST` DFlash-2 verification tile width (`BARE_MUSE_VERIFY_WIDTH`); `EXACT` stays at `16` |
+| `--codrafter` / `--no-codrafter` | off | Muse Glimmer | Opt in to the Grace-CPU co-drafter (`--no-codrafter` ignores `BARE_WORKSPACE_INDEX` and rejects sibling co-drafter flags) |
+| `--codrafter-calib` | off | Muse Glimmer | Enable session calibrator for the opt-in co-drafter (also turns on `--codrafter`) |
+| `--workspace-index <path[,path]>` | `BARE_WORKSPACE_INDEX` | Muse Glimmer | Index local source files with the parallel suffix index for the opt-in co-drafter (repeatable; turns on `--codrafter`) |
 | `--fp8-dense` | off | All (except Muse Glimmer) | Quantize dense trunk projections & LM head to E4M3 FP8 at load |
 | `--batch-lanes <N>` | `1` | `serve` | Qwen4 supports 1–16 lanes, Inkling 1–8. Qwen4 shares immutable DFlash2 weights and reserves the full BF16 KV capacity for each lane. |
 | `--max-seq-len <N>` | `auto` | Both | Qwen4 defaults to 262,144 tokens. Request 524,288 or 1,048,576 with `--max-seq-len 512K` or `--max-seq-len 1M`. Model and memory limits apply. |
@@ -339,6 +343,8 @@ client-side wall-clock time:
 | `BARE_QWEN4_EXP_PREFILL_ROWS` | `4096` | Cap Qwen4 CUDA prefill capacity at `512`, `1024`, `2048`, or `4096` rows. All lanes share the largest tier that fits the context and startup memory budget. |
 | `BARE_QWEN4_EXP_LOG_PASSES` | `0` | Set `1` to log requested capacity, active capacity and actual pass widths for each Qwen4 CUDA prefill chunk. |
 | `BARE_ATTN_V1` | `0` | Set `1` to use legacy Split-K verify attention kernel |
+| `BARE_MUSE_VERIFY_WIDTH` | unset (`auto`) | Default Muse Glimmer `FAST` `--verify-width` (`16`, `32`, `48`, or `64`; `auto` chooses `64` BF16 / `32` NVFP4) |
+| `BARE_WORKSPACE_INDEX` | unset | Default Muse Glimmer `--workspace-index` paths (comma-separated; enables the opt-in CPU co-drafter unless `--no-codrafter` is set) |
 
 ### Per-Request HTTP API Parameters
 
@@ -397,7 +403,7 @@ cargo build --release --locked
 
 Kernels are compiled only for `sm_121a` (CUDA 12.9+, 13.0 recommended; 12.8 has no `sm_121`); the build fails loudly on toolkits without it. On a machine without the NVIDIA driver (CI), set `BARE_CUDA_STUBS=1` to link against the toolkit's `libcuda.so` stub. See [CONTRIBUTING.md](CONTRIBUTING.md) for adding recipes ([template](recipes/TEMPLATE.md)) or new architectures.
 
-Benchmark harness and historical progression (`v0.1` → `v0.9.5`): [benchmarks/README.md](benchmarks/README.md) and [benchmarks/v0.1-dgx-spark.md](benchmarks/v0.1-dgx-spark.md).
+Benchmark harness and historical progression (`v0.1` → `v0.10.0`): [benchmarks/README.md](benchmarks/README.md) and [benchmarks/v0.1-dgx-spark.md](benchmarks/v0.1-dgx-spark.md).
 
 ## License
 BARE is licensed under Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and [SECURITY.md](SECURITY.md). Model weights have their own licenses.
