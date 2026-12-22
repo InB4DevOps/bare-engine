@@ -274,8 +274,15 @@ fn muse_l1_pointer_preserving_swap_round_trip() {
 #[test]
 #[ignore = "requires GB10 and MUSE_GLIMMER_DIR"]
 fn muse_bssd_restore_succeeds_on_fresh_worker_thread_without_warmup() {
+    for mode in [bare_model::ExecMode::Exact, bare_model::ExecMode::Fast] {
+        fresh_worker_restore(mode);
+    }
+}
+
+fn fresh_worker_restore(mode: bare_model::ExecMode) {
     let dir = std::env::var("MUSE_GLIMMER_DIR").expect("MUSE_GLIMMER_DIR");
-    let ssd_dir = std::env::temp_dir().join(format!("muse-bssd-fresh-thread-{}", std::process::id()));
+    let ssd_dir =
+        std::env::temp_dir().join(format!("muse-bssd-fresh-thread-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&ssd_dir);
     let prompt: Vec<u32> = (0..128).map(|i| 100 + i).collect();
     let mut query = prompt.clone();
@@ -283,15 +290,10 @@ fn muse_bssd_restore_succeeds_on_fresh_worker_thread_without_warmup() {
 
     let cold = {
         let mut engine = load_engine(256, false).expect("load engine for spill");
+        engine.set_exec_mode(mode).unwrap();
         let guard = MemoryGuard::new(Default::default());
-        let identity = MuseCacheIdentity::from_engine(
-            Path::new(&dir),
-            &engine,
-            bare_model::ExecMode::Exact,
-            false,
-            None,
-        )
-        .unwrap();
+        let identity =
+            MuseCacheIdentity::from_engine(Path::new(&dir), &engine, mode, false, None).unwrap();
         let mut cache = MusePrefixCache::new(
             1,
             &engine,
@@ -307,15 +309,10 @@ fn muse_bssd_restore_succeeds_on_fresh_worker_thread_without_warmup() {
     };
 
     let mut engine = load_engine(256, false).expect("load fresh engine");
+    engine.set_exec_mode(mode).unwrap();
     let guard = MemoryGuard::new(Default::default());
-    let identity = MuseCacheIdentity::from_engine(
-        Path::new(&dir),
-        &engine,
-        bare_model::ExecMode::Exact,
-        false,
-        None,
-    )
-    .unwrap();
+    let identity =
+        MuseCacheIdentity::from_engine(Path::new(&dir), &engine, mode, false, None).unwrap();
     let mut cache = MusePrefixCache::new(
         1,
         &engine,
@@ -327,7 +324,15 @@ fn muse_bssd_restore_succeeds_on_fresh_worker_thread_without_warmup() {
 
     // Simulate `bare serve` moving the backend to a worker thread whose CUDA context starts NULL.
     let (reuse, ssd_restored, restored_logits) = std::thread::spawn(move || {
+        assert!(bare_cuda::current_context_raw().unwrap().is_null());
+        assert_eq!(cache.ssd_tier().unwrap().stats().restores, 0);
         let pick = cache.prepare(&mut engine, &query).unwrap();
+        assert_eq!(
+            bare_cuda::current_context_raw().unwrap(),
+            engine.ctx().raw()
+        );
+        assert_eq!(cache.ssd_tier().unwrap().stats().restores, 1);
+        assert_eq!(engine.resident(), &query[..query.len() - 1]);
         let logits = logits_bytes(&engine);
         drop(cache);
         drop(engine);
@@ -337,7 +342,16 @@ fn muse_bssd_restore_succeeds_on_fresh_worker_thread_without_warmup() {
     .expect("worker thread panicked");
 
     let _ = std::fs::remove_dir_all(&ssd_dir);
-    assert!(ssd_restored, "expected .bssd restore on fresh worker thread");
+    assert!(
+        ssd_restored,
+        "expected .bssd restore on fresh worker thread"
+    );
     assert_eq!(reuse, prompt.len());
-    assert_eq!(differing_bytes(&cold, &restored_logits), 0);
+    assert!(!cold.is_empty());
+    let diff = differing_bytes(&cold, &restored_logits);
+    eprintln!(
+        "{mode:?} cold request=1 restored={reuse} logits_bytes={} diff={diff}",
+        cold.len()
+    );
+    assert_eq!(diff, 0);
 }

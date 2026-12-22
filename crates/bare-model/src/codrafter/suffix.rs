@@ -162,52 +162,121 @@ fn push_candidate(out: &mut Vec<SuffixCandidate>, cand: SuffixCandidate) -> bool
     true
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct TierSlot {
     key: u64,
     offset: u32,
     count: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Occurrence {
     start: u32,
-    /// First continuation token after the matched suffix.
     first: u32,
 }
 
-/// One immutable length tier: an open-addressed hash table from suffix hash to a
-/// contiguous slice of occurrences (with continuations) in increasing start order.
+#[derive(Default)]
 struct WorkspaceTier {
     slots: Box<[TierSlot]>,
     positions: Box<[Occurrence]>,
-    mask: usize,
 }
 
-impl Default for WorkspaceTier {
-    fn default() -> Self {
-        Self {
-            slots: Box::new([]),
-            positions: Box::new([]),
-            mask: 0,
-        }
+// Grace has enough outstanding cache misses to overlap independent tier
+// probes. Hints never participate in correctness or require padded storage.
+#[inline]
+fn prefetch<T>(_item: &T) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: PRFM is a non-faulting cache hint for a live shared reference.
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{addr}]", addr = in(reg) _item, options(readonly, nostack, preserves_flags));
     }
 }
 
 impl WorkspaceTier {
+    // Mix before range reduction: low polynomial bits cluster on code tokens.
     #[inline]
-    fn lookup(&self, hash: u64) -> Option<(u32, u32)> {
-        let mut idx = (hash as usize) & self.mask;
-        loop {
-            let slot = self.slots[idx];
-            if slot.count == 0 {
-                return None;
+    fn home(hash: u64, size: usize) -> usize {
+        let mixed = (hash ^ (hash >> 32)).wrapping_mul(HASH_BASE);
+        ((mixed as u128 * size as u128) >> 64) as usize
+    }
+
+    #[inline]
+    fn bucket(slots: &[TierSlot], hash: u64) -> usize {
+        let mut idx = Self::home(hash, slots.len());
+        while slots[idx].count != 0 && slots[idx].key != hash {
+            idx += 1;
+            if idx == slots.len() {
+                idx = 0;
             }
-            if slot.key == hash {
-                return Some((slot.offset, slot.count));
-            }
-            idx = (idx + 1) & self.mask;
         }
+        idx
+    }
+
+    fn build(files: &[Vec<u32>], len: usize) -> Self {
+        let entries: usize = files.iter().map(|f| f.len().saturating_sub(len)).sum();
+        if entries == 0 {
+            return Self::default();
+        }
+        // One rolling pass per length and document. Record the bucket number
+        // instead of allocating a Vec for every distinct suffix.
+        let mut slots = vec![TierSlot::default(); entries + entries / 3 + 1];
+        let mut indices = Vec::with_capacity(entries);
+        for file in files.iter().filter(|f| f.len() > len) {
+            let mut hash = file[..len].iter().fold(0u64, |h, &id| {
+                h.wrapping_mul(HASH_BASE).wrapping_add(token_key(id))
+            });
+            for (i, &first) in file[len..].iter().enumerate() {
+                let idx = Self::bucket(&slots, hash);
+                slots[idx].key = hash;
+                slots[idx].count += 1;
+                indices.push(idx);
+                hash = hash
+                    .wrapping_mul(HASH_BASE)
+                    .wrapping_add(token_key(first))
+                    .wrapping_sub(token_key(file[i]).wrapping_mul(HASH_POWERS[len]));
+            }
+        }
+        // End offsets serve as descending write cursors. Scattering in input
+        // order places the newest occurrence first and leaves each start offset.
+        let mut end = 0;
+        let mut distinct = 0;
+        for slot in &mut slots {
+            end += slot.count;
+            slot.offset = end;
+            distinct += usize::from(slot.count != 0);
+        }
+        let mut positions = vec![Occurrence::default(); entries];
+        let mut indices = indices.into_iter();
+        let mut base = 0;
+        for file in files {
+            for i in 0..file.len().saturating_sub(len) {
+                let slot = &mut slots[indices.next().unwrap()];
+                slot.offset -= 1;
+                positions[slot.offset as usize] = Occurrence {
+                    start: (base + i) as u32,
+                    first: file[i + len],
+                };
+            }
+            base += file.len();
+        }
+        drop(indices);
+        let mut compact = vec![TierSlot::default(); distinct + distinct / 2 + 1];
+        for slot in slots.into_iter().filter(|slot| slot.count != 0) {
+            let i = Self::bucket(&compact, slot.key);
+            compact[i] = slot;
+        }
+        Self {
+            slots: compact.into_boxed_slice(),
+            positions: positions.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, hash: u64) -> TierSlot {
+        if self.slots.is_empty() {
+            return TierSlot::default();
+        }
+        self.slots[Self::bucket(&self.slots, hash)]
     }
 }
 
@@ -252,77 +321,37 @@ impl WorkspaceSuffixIndex {
         let mut tiers: [WorkspaceTier; MAX_SUFFIX_MATCH + 1] =
             std::array::from_fn(|_| WorkspaceTier::default());
 
-        let mut prev_hash: Vec<u64> = tokens.iter().map(|&t| token_key(t)).collect();
-        let mut prev_ok = vec![true; total];
-        let mut cur_hash = vec![0u64; total];
-        let mut cur_ok = vec![false; total];
-        let mut entries = 0usize;
-
-        for (len, tier) in tiers.iter_mut().enumerate().skip(2) {
-            let span = len - 1;
-            let mut map: HashMap<u64, Vec<Occurrence>> =
-                HashMap::with_capacity(total.saturating_sub(span));
-            let mut tier_entries = 0usize;
-            for start in 0..total {
-                let end_pos = start + span;
-                let inside_doc = end_pos < total && (doc_end[start] as usize) >= start + len;
-                if !prev_ok[start] || !inside_doc {
-                    cur_ok[start] = false;
-                    continue;
-                }
-                let hash = prev_hash[start]
-                    .wrapping_mul(HASH_BASE)
-                    .wrapping_add(token_key(tokens[end_pos]));
-                cur_hash[start] = hash;
-                cur_ok[start] = true;
-                // Occurrences at the end of a document have no continuation.
-                let cont_start = start + len;
-                if cont_start < doc_end[start] as usize {
-                    map.entry(hash).or_default().push(Occurrence {
-                        start: start as u32,
-                        first: tokens[cont_start],
-                    });
-                    entries += 1;
-                    tier_entries += 1;
-                }
+        let entries = files
+            .iter()
+            .map(|f| {
+                (2..=MAX_SUFFIX_MATCH)
+                    .map(|len| f.len().saturating_sub(len))
+                    .sum::<usize>()
+            })
+            .sum();
+        // Each length owns disjoint storage. Preserve insertion order inside
+        // each tier so scheduling cannot change the newest-first scan cap.
+        let workers = if total < 32_768 {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(MAX_SUFFIX_MATCH - 1)
+        };
+        let build = |first: usize, group: &mut [WorkspaceTier]| {
+            for (i, tier) in group.iter_mut().enumerate() {
+                *tier = WorkspaceTier::build(files, first + i);
             }
-            let slot_len = (map.len().saturating_mul(4) / 3 + 1)
-                .next_power_of_two()
-                .max(4);
-            let mut slots = vec![
-                TierSlot {
-                    key: 0,
-                    offset: 0,
-                    count: 0,
-                };
-                slot_len
-            ]
-            .into_boxed_slice();
-            let mask = slot_len - 1;
-            let mut positions = Vec::with_capacity(tier_entries);
-            for (hash, list) in map {
-                let offset = positions.len() as u32;
-                let count = list.len() as u32;
-                positions.extend_from_slice(&list);
-                let mut idx = (hash as usize) & mask;
-                loop {
-                    let slot = &mut slots[idx];
-                    if slot.count == 0 {
-                        slot.key = hash;
-                        slot.offset = offset;
-                        slot.count = count;
-                        break;
-                    }
-                    idx = (idx + 1) & mask;
+        };
+        if workers == 1 {
+            build(2, &mut tiers[2..]);
+        } else {
+            let chunk = (MAX_SUFFIX_MATCH - 1).div_ceil(workers);
+            std::thread::scope(|scope| {
+                for (i, group) in tiers[2..].chunks_mut(chunk).enumerate() {
+                    scope.spawn(move || build(2 + i * chunk, group));
                 }
-            }
-            *tier = WorkspaceTier {
-                slots,
-                positions: positions.into_boxed_slice(),
-                mask,
-            };
-            std::mem::swap(&mut prev_hash, &mut cur_hash);
-            std::mem::swap(&mut prev_ok, &mut cur_ok);
+            });
         }
 
         Self {
@@ -391,8 +420,22 @@ impl WorkspaceSuffixIndex {
                 .wrapping_mul(HASH_POWERS[len - 1])
                 .wrapping_add(hash);
             scratch.hashes[len] = hash;
+            let slots = &self.tiers[len].slots;
+            if !slots.is_empty() {
+                prefetch(&slots[WorkspaceTier::home(hash, slots.len())]);
+            }
         }
 
+        // Issue independent probes before chasing occurrence lists. On Grace
+        // this overlaps cache misses across lengths instead of serializing them.
+        let mut hits = [TierSlot::default(); MAX_SUFFIX_MATCH + 1];
+        for (len, hit) in hits.iter_mut().enumerate().take(max_len + 1).skip(2) {
+            let tier = &self.tiers[len];
+            *hit = tier.lookup(scratch.hashes[len]);
+            if hit.count != 0 {
+                prefetch(&tier.positions[hit.offset as usize]);
+            }
+        }
         let depth_cap = max_depth.min(MAX_CONTINUATION);
         let mut emitted = 0usize;
         scratch.seen_count = 0;
@@ -402,17 +445,13 @@ impl WorkspaceSuffixIndex {
             if emitted >= max_branches {
                 break;
             }
-            let hash = scratch.hashes[len];
-            let tier = &self.tiers[len];
-            let Some((offset, count)) = tier.lookup(hash) else {
-                continue;
-            };
-            let list = &tier.positions[offset as usize..(offset + count) as usize];
-            let take = list.len().min(self.scan_cap);
-            for occurrence in list.iter().rev().take(take) {
+            let slot = hits[len];
+            let list = &self.tiers[len].positions[slot.offset as usize..];
+            for occurrence in list.iter().take(self.scan_cap.min(slot.count as usize)) {
                 if emitted >= max_branches {
                     break;
                 }
+                let start = occurrence.start as usize;
                 let first = occurrence.first;
                 let already_seen = if scratch.seen_count < MAX_SEEN_BRANCHES {
                     scratch.seen_first[..scratch.seen_count].contains(&first)
@@ -421,10 +460,6 @@ impl WorkspaceSuffixIndex {
                         .any(|c| c.source == source && c.tokens[0] == first)
                 };
                 if already_seen {
-                    continue;
-                }
-                let start = occurrence.start as usize;
-                if start + len > self.tokens.len() {
                     continue;
                 }
                 let ctx_start = context_tail.len() - len;

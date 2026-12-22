@@ -1272,8 +1272,12 @@ fn sample_neural_candidates() -> Vec<TreeCandidate> {
     neural
 }
 
+// Do not measure query latency while another test saturates the memory bus.
+static LATENCY_BENCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn grace_arm64_latency_benchmark() {
+    let _guard = LATENCY_BENCH.lock().unwrap_or_else(|e| e.into_inner());
     // Build a ~2M-entry workspace index from bare-engine Rust sources.
     let (corpus, total_tokens) = repo_rust_corpus(140_000);
     assert!(
@@ -1459,5 +1463,99 @@ fn grace_arm64_latency_benchmark() {
                 "64-node lookup mean {lookup_mean:.3}us exceeds 2us target"
             );
         }
+    }
+}
+
+/// Set BARE_SUFFIX_CORPUS to a sequence of documents (u32 LE length then u32 LE IDs)
+/// to repeat the measurement with the model tokenizer instead of the Rust lexer.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "release workspace latency measurement")]
+fn workspace_parallel_build_latency() {
+    let _guard = LATENCY_BENCH.lock().unwrap_or_else(|e| e.into_inner());
+    let corpus = if let Some(path) = std::env::var_os("BARE_SUFFIX_CORPUS") {
+        let data = fs::read(path).unwrap();
+        let mut words = data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&x| u32::from_le_bytes(x));
+        let mut docs = Vec::new();
+        while let Some(n) = words.next() {
+            let file: Vec<_> = words.by_ref().take(n as usize).collect();
+            assert_eq!(file.len(), n as usize);
+            docs.push(file);
+        }
+        docs
+    } else {
+        repo_rust_corpus(2_190_000).0
+    };
+    let expected: usize = corpus
+        .iter()
+        .flat_map(|f| (2..=16).map(move |n| f.len().saturating_sub(n)))
+        .sum();
+    let queries = make_queries(&corpus, 20_000);
+    let start = Instant::now();
+    let index = WorkspaceSuffixIndex::build(&corpus);
+    let build = start.elapsed().as_secs_f64();
+    assert_eq!(index.entries(), expected);
+    let mut scratch = SuffixQueryScratch::new();
+    let mut out = Vec::with_capacity(8);
+    let mut samples = Vec::with_capacity(queries.len());
+    let mut checksum = 0u64;
+    for q in queries.iter().take(1000) {
+        index.query_into(q, 8, 8, &mut scratch, &mut out);
+    }
+    for q in &queries {
+        let now = Instant::now();
+        index.query_into(q, 8, 8, &mut scratch, &mut out);
+        samples.push(now.elapsed().as_nanos() as f64);
+        for c in &out {
+            checksum = checksum.wrapping_mul(31).wrapping_add(c.matched_len as u64);
+            for &id in c.tokens() {
+                checksum = checksum.wrapping_mul(31).wrapping_add(id as u64);
+            }
+        }
+    }
+    let (mean, median, p95, _, _) = summarize(samples);
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    println!("workspace files={} tokens={} entries={} build={build:.4}s mean={mean:.3}us median={median:.3}us p95={p95:.3}us checksum={checksum:016x} {:?}",corpus.len(),index.len(),index.entries(),status.lines().filter(|l|l.starts_with("VmRSS:")||l.starts_with("VmHWM:")).collect::<Vec<_>>());
+    if cfg!(target_arch = "aarch64")
+        && !cfg!(debug_assertions)
+        && index.len() <= 2_300_000
+        && host_load_average().is_some_and(|load| load < 8.0)
+    {
+        assert!(build < 4.0 && mean < 2.0);
+    }
+}
+
+#[test]
+fn parallel_workspace_preserves_serial_scan_order_and_boundaries() {
+    let mut docs = vec![vec![], vec![0], vec![1, 2]];
+    for n in 0..50 {
+        let mut doc: Vec<_> = (0..35).map(|i| (i + n) % 7).collect();
+        doc.push(100 + n);
+        docs.push(doc);
+    }
+    // Force the large build path with an unrelated first document.
+    let mut padded = vec![vec![u32::MAX; 33_000]];
+    padded.extend_from_slice(&docs);
+    let mut scratch = SuffixQueryScratch::new();
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    for cap in [0, 1, 4, 32] {
+        let small = WorkspaceSuffixIndex::build_with_scan_cap(&docs, cap);
+        let large = WorkspaceSuffixIndex::build_with_scan_cap(&padded, cap);
+        for doc in &docs {
+            for end in 0..=doc.len() {
+                small.query_into(&doc[..end], 8, 8, &mut scratch, &mut a);
+                large.query_into(&doc[..end], 8, 8, &mut scratch, &mut b);
+                assert_eq!(a, b);
+                for c in &b {
+                    assert!(!c.tokens().contains(&u32::MAX));
+                }
+            }
+        }
+        large.query_into(&[u32::MAX, 0], 8, 8, &mut scratch, &mut b);
+        assert!(b.is_empty());
     }
 }

@@ -159,6 +159,8 @@ pub struct SsdPrefixTier {
     entries: Vec<Entry>,
     clock: u64,
     staging: Option<RegisteredStagingBuffer>,
+    // Retain a lazily acquired primary context until after staging is dropped.
+    worker_context: Option<bare_cuda::CudaContext>,
     writer: Option<JoinHandle<SpillResult>>,
     /// Owned host pages recycled between spills so a large checkpoint never pays a
     /// synchronous zero-fill of its multi-GB payload on the request path.
@@ -215,6 +217,7 @@ impl SsdPrefixTier {
             entries,
             clock,
             staging: None,
+            worker_context: None,
             writer: None,
             spare_storage: None,
             #[cfg(test)]
@@ -318,6 +321,27 @@ impl SsdPrefixTier {
     }
 
     fn staging(&mut self, bytes: usize) -> Result<&mut RegisteredStagingBuffer, String> {
+        // The driver binding is thread-local. Model scatter/gather runs too
+        // late to bind it for cuMemHostRegister, and a reused buffer still
+        // needs it for copies. Preserve the engine's binding when present.
+        if bare_cuda::current_context_raw()
+            .map_err(|e| e.to_string())?
+            .is_null()
+        {
+            if let Some(ctx) = &self.worker_context {
+                ctx.set_current().map_err(|e| e.to_string())?;
+            } else {
+                // GB10 has one visible device. Do not guess on a multi-GPU host.
+                if bare_cuda::CudaDevice::count().map_err(|e| e.to_string())? != 1 {
+                    return Err(
+                        "SSD staging requires a current CUDA context on multi-GPU hosts".into(),
+                    );
+                }
+                let device = bare_cuda::CudaDevice::get(0).map_err(|e| e.to_string())?;
+                self.worker_context =
+                    Some(bare_cuda::CudaContext::primary(&device).map_err(|e| e.to_string())?);
+            }
+        }
         if self.staging.as_ref().is_none_or(|s| s.len() < bytes) {
             self.staging = None; // release before allocating the larger one
             self.staging = Some(RegisteredStagingBuffer::new(bytes).map_err(|e| e.to_string())?);
@@ -1202,6 +1226,35 @@ mod tests {
         if std::env::var("BARE_SSD_CACHE_DIR").is_err() {
             assert!(SsdCacheConfig::from_env().is_none());
         }
+    }
+
+    #[test]
+    #[ignore = "requires GB10 and registered host memory"]
+    fn ssd_staging_binds_fresh_workers_before_registration_and_reuse() {
+        let _ctx = cuda().expect("GB10 context");
+        let dir = tmpdir("fresh-worker");
+        let src = FakeSource::new((1..=40).collect(), 1024);
+        let cfg = SsdCacheConfig::new(&dir, 1 << 20);
+        let mut writer = SsdPrefixTier::open(cfg.clone(), src.fp).unwrap();
+        assert!(writer.spill(&src).unwrap());
+        drop(writer);
+        let mut tier = SsdPrefixTier::open(cfg, src.fp).unwrap();
+        for _ in 0..2 {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        assert!(bare_cuda::current_context_raw().unwrap().is_null());
+                        let mut dst = FakeSource::new(vec![0], src.row);
+                        let prompt: Vec<_> = (1..=41).collect();
+                        assert_eq!(tier.restore(&mut dst, &prompt, false).unwrap(), 40);
+                        assert_eq!(dst.state, src.state);
+                    })
+                    .join()
+                    .unwrap();
+            });
+        }
+        drop(tier);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Spill + restore round trip, LRU byte cap, header / payload corruption and
