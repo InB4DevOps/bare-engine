@@ -210,7 +210,10 @@ impl MuseGlimmerEngine {
             capacity: l.capacity as i32,
             window: if l.theta == 0. { 0 } else { WINDOW as i32 },
         };
-        if self.prefill.mode == ExecMode::Fast && is_wide(rows) {
+        if self.prefill.mode == ExecMode::Fast {
+            if !is_wide(rows) {
+                return mg.flash_tree(s, &a, format, rows);
+            }
             // Short histories do not pay for the extra partials.
             let history = if a.window == 0 {
                 a.pos + rows as i32
@@ -503,6 +506,58 @@ mod tests {
                     let id = e.greedy_step(plain[i], 48 - i).unwrap();
                     assert_eq!(id, plain[i + 1], "{mode:?} nvfp4={nvfp4} n={n} at {i}");
                 }
+            }
+        }
+    }
+    /// Compare next-token distributions on identical teacher-forced continuations.
+    /// Input is one whitespace-separated sequence of token IDs per line.
+    #[test]
+    #[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_QUALITY_IDS"]
+    fn muse_glimmer_teacher_forced_quality() {
+        let data = std::fs::read_to_string(std::env::var_os("MUSE_QUALITY_IDS").unwrap()).unwrap();
+        let mut e = load(4200, false);
+        for nvfp4 in [false, true] {
+            e.set_nvfp4_kv(nvfp4).unwrap();
+            for (case, line) in data.lines().enumerate() {
+                let ids: Vec<u32> = line
+                    .split_whitespace()
+                    .map(|x| x.parse().unwrap())
+                    .collect();
+                let (prefix, tail) = ids.split_at(ids.len() - 65);
+                let mut run = |mode| {
+                    e.set_exec_mode(mode).unwrap();
+                    e.reset_caches().unwrap();
+                    e.prefill(prefix).unwrap();
+                    tail[..64]
+                        .iter()
+                        .map(|&id| {
+                            e.decode_step(id).unwrap();
+                            e.logits().to_vec()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let exact = run(ExecMode::Exact);
+                let fast = run(ExecMode::Fast);
+                let mut totals = [0.0; 4];
+                for ((x, y), &target) in exact.iter().zip(&fast).zip(&tail[1..]) {
+                    let log_z = |v: &[f32]| {
+                        let top = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                        top + v.iter().map(|&a| (a as f64 - top).exp()).sum::<f64>().ln()
+                    };
+                    let (a, b) = (log_z(x), log_z(y));
+                    totals[0] += a - x[target as usize] as f64;
+                    totals[1] += b - y[target as usize] as f64;
+                    for (&u, &v) in x.iter().zip(y) {
+                        let (u, v) = (u as f64, v as f64);
+                        totals[2] += (u - v).abs() / x.len() as f64;
+                        totals[3] += (u - a).exp() * ((u - a) - (v - b));
+                    }
+                }
+                assert!(totals.iter().all(|v| v.is_finite()));
+                println!(
+                    "QUALITY nvfp4={nvfp4} case={case} {:?}",
+                    totals.map(|v| v / 64.0)
+                );
             }
         }
     }

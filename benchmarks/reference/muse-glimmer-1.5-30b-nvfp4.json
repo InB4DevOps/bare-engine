@@ -112,7 +112,9 @@
       "prefill/2048/plain": "21993a6370b522e4",
       "prefill/2048/dflash2": "21993a6370b522e4",
       "prefill/8192/plain": "51e2ce322dedef71",
-      "prefill/8192/dflash2": "51e2ce322dedef71"
+      "prefill/8192/dflash2": "51e2ce322dedef71",
+      "raw/64/sampled-seed42-t0.7-p0.9-k40-rep1/plain": "4849dabc2f59ca96",
+      "raw/64/sampled-seed42-t0.7-p0.9-k40-rep1/dflash2": "4849dabc2f59ca96"
     }
   },
   "baseline_numbers": {

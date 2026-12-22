@@ -354,24 +354,48 @@ __device__ __forceinline__ void load2_trans(uint32_t (&b)[2], const uint4 *p) {
                  : "memory");
 }
 
-// Eight tokens x 16 query heads of one KV head over a contiguous share of the
-// keys. Each warp owns one token, so its causal and sliding limits are uniform.
+// Keep the Step representation out of the stripe scheduler.
+__device__ __forceinline__ int flash_ancestor(const Step *st, int row, int depth) {
+    return st->anc[row][depth];
+}
+
+// Each CTA covers one KV head. Prefill takes contiguous stripes and FAST
+// verification interleaves them. Each warp owns one token, so its causal and sliding limits are uniform.
 // Scores and softmax are FP32. Probabilities enter the value MMA as two BF16
 // terms, which keeps 16 significant bits.
-template <class Kv> __device__ __forceinline__ void flash_prefill(const AttArgs &p, int rows,
-                                                                  int splits) {
+template <class Kv, bool Tree = false, int Warps = 8>
+__device__ __forceinline__ void flash_prefill(const AttArgs &p, int rows, int splits) {
     using mg_fast::load2;
     using mg_fast::mma_bf16;
     __shared__ uint4 sk[2][32][16], sv[2][32][16];
     const int t = threadIdx.x, lane = t % 32, warp = t / 32, group = lane / 4, sub = lane % 4;
-    const int kv = blockIdx.x % 2, split = blockIdx.x / 2, first = blockIdx.y * 8;
-    const int row = first + warp, last = min(first + 8, rows);
+    const int kv = blockIdx.x % 2, split = blockIdx.x / 2, first = blockIdx.y * Warps;
+    const int row = first + warp, last = min(first + Warps, rows);
     const bool active = row < rows;
-    auto begin = [&](int r) { return p.window ? max(0, p.pos + r + 1 - p.window) : 0; };
-    const int lo = begin(row), hi = p.pos + row + 1;
-    const int s0 = begin(first) / 32, s1 = (p.pos + last + 31) / 32;
-    const int from = s0 + int(int64_t(s1 - s0) * split / splits);
-    const int to = s0 + int(int64_t(s1 - s0) * (split + 1) / splits);
+    const Step *st = Tree ? p.step : nullptr;
+    const int pos = st ? st->pos : p.pos;
+    const int depth = st ? st->depth[active ? row : 0] : row;
+    auto begin = [&](int r) { return p.window ? max(0, pos + r + 1 - p.window) : 0; };
+    const int lo = begin(depth), hi = pos + depth + 1;
+    const int s0 = begin(st ? 0 : first) / 32;
+    const int s1 = (pos + (st ? rows : last) + 31) / 32;
+    // The logical stripe number fixes the split, independent of CTA bounds.
+    const int stride = Tree ? splits : 1;
+    const int from = Tree ? s0 + (split + splits - s0 % splits) % splits
+                          : s0 + int(int64_t(s1 - s0) * split / splits);
+    const int to = Tree ? s1 : s0 + int(int64_t(s1 - s0) * (split + 1) / splits);
+    // Only boundary CTAs need the speculative slots. Each warp gathers its
+    // own path via the ldmatrix row addresses, preserving logical columns.
+    __shared__ uint4 tk[16][16], tv[16][16];
+    const int final_stripe = to - 1 - (to - 1 - from) % stride;
+    if (st && from < to && final_stripe >= pos / 32) {
+        int c = t % 16;
+        for (int r = t / 16; r < rows; r += Warps * 2) {
+            int slot = (pos + r) % p.capacity;
+            tk[r][c ^ (r % 8)] = Kv::load8(p.keys, p.capacity, slot, kv, c);
+            tv[r][c ^ (r % 8)] = Kv::load8(p.values, p.capacity, slot, kv, c);
+        }
+    }
     uint32_t q[8][4];
 #pragma unroll
     for (int d = 0; d < 8; d++)
@@ -383,45 +407,63 @@ template <class Kv> __device__ __forceinline__ void flash_prefill(const AttArgs 
             q[d][r + 2] = src[sub + 4];
         }
     float mx[2] = {-INFINITY, -INFINITY}, den[2] = {}, acc[16][4] = {};
-    uint4 nk[2], nv[2];
+    constexpr int Loads = 16 / Warps;
+    uint4 nk[Loads], nv[Loads];
     auto load = [&](int stripe) {
 #pragma unroll
-        for (int i = 0; i < 2; i++) {
-            int key = stripe * 32 + t / 16 + i * 16, chunk = t % 16;
-            int slot = key < p.pos + rows ? key % p.capacity : 0;
+        for (int i = 0; i < Loads; i++) {
+            int key = stripe * 32 + t / 16 + i * (Warps * 2), chunk = t % 16;
+            int slot = key < pos + rows ? key % p.capacity : 0;
+            if (st && key >= pos) {
+                nk[i] = nv[i] = make_uint4(0, 0, 0, 0);
+                continue;
+            }
             nk[i] = Kv::load8(p.keys, p.capacity, slot, kv, chunk);
             nv[i] = Kv::load8(p.values, p.capacity, slot, kv, chunk);
         }
     };
     auto store = [&](int buf) {
 #pragma unroll
-        for (int i = 0; i < 2; i++) {
-            int r = t / 16 + i * 16, chunk = t % 16 ^ r % 8;
+        for (int i = 0; i < Loads; i++) {
+            int r = t / 16 + i * (Warps * 2), chunk = t % 16 ^ r % 8;
             sk[buf][r][chunk] = nk[i];
             sv[buf][r][chunk] = nv[i];
         }
     };
     if (from < to) {
         load(from);
-        store(from % 2);
+        store(0);
     }
 #pragma unroll 1
-    for (int stripe = from; stripe < to; stripe++) {
-        const int buf = stripe % 2, key = stripe * 32;
-        if (stripe + 1 < to)
-            load(stripe + 1);
+    for (int stripe = from, buf = 0; stripe < to; stripe += stride, buf ^= 1) {
+        const int key = stripe * 32;
+        if (stripe + stride < to)
+            load(stripe + stride);
         __syncthreads();
-        if (stripe + 1 < to)
+        if (stripe + stride < to)
             store(buf ^ 1);
         if (!active || key >= hi || key + 32 <= lo)
             continue;
+        auto address = [&](int offset) {
+            int at = key + offset;
+            return st && at >= pos && at < hi ? 32 + flash_ancestor(st, row, at - pos) : offset;
+        };
+        int kr[4], vr[2];
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+            kr[n] = address(n * 8 + lane % 8);
+#pragma unroll
+        for (int k = 0; k < 2; k++)
+            vr[k] = address(k * 16 + lane % 16);
         float s[4][4] = {};
 #pragma unroll
         for (int d = 0; d < 8; d++)
 #pragma unroll
             for (int n = 0; n < 4; n++) {
                 uint32_t b[2];
-                load2(b, &sk[buf][n * 8 + lane % 8][(2 * d + lane / 8 % 2) ^ (lane % 8)]);
+                int r = kr[n];
+                auto src = r < 32 ? sk[buf][r] : tk[r - 32];
+                load2(b, src + ((2 * d + lane / 8 % 2) ^ (r % 8)));
                 mma_bf16(s[n], q[d], b[0], b[1]);
             }
         uint32_t high[4][2], low[4][2];
@@ -460,7 +502,9 @@ template <class Kv> __device__ __forceinline__ void flash_prefill(const AttArgs 
 #pragma unroll
             for (int k = 0; k < 2; k++) {
                 uint32_t b[2];
-                load2_trans(b, &sv[buf][k * 16 + lane % 16][c ^ (lane % 8)]);
+                int r = vr[k];
+                auto src = r < 32 ? sv[buf][r] : tv[r - 32];
+                load2_trans(b, src + (c ^ (r % 8)));
                 uint32_t h[4] = {high[2 * k][0], high[2 * k][1], high[2 * k + 1][0],
                                  high[2 * k + 1][1]};
                 uint32_t l[4] = {low[2 * k][0], low[2 * k][1], low[2 * k + 1][0],
@@ -497,4 +541,28 @@ extern "C" __global__ __launch_bounds__(256) void flash_prefill_bf16(
 extern "C" __global__ __launch_bounds__(256) void flash_prefill_nvfp4(
     const __grid_constant__ AttArgs p, int rows, int splits) {
     flash_prefill<FpKv>(p, rows, splits);
+}
+
+extern "C" __global__ __launch_bounds__(256) void flash_tree_bf16(
+    const __grid_constant__ AttArgs p, int rows, int splits) {
+    flash_prefill<BfKv, true>(p, rows, splits);
+}
+extern "C" __global__ __launch_bounds__(128) void flash_tree4_bf16(
+    const __grid_constant__ AttArgs p, int rows, int splits) {
+    flash_prefill<BfKv, true, 4>(p, rows, splits);
+}
+extern "C" __global__ __launch_bounds__(256) void flash_tree_nvfp4(
+    const __grid_constant__ AttArgs p, int rows, int splits) {
+    flash_prefill<FpKv, true>(p, rows, splits);
+}
+extern "C" __global__ __launch_bounds__(128) void flash_tree4_nvfp4(
+    const __grid_constant__ AttArgs p, int rows, int splits) {
+    flash_prefill<FpKv, true, 4>(p, rows, splits);
+}
+
+// Unroll the fixed FAST split reduction at every width, including one row.
+extern "C" __global__ void flash_tree_merge(const float *partials, const bf *gate, bf *out) {
+    size_t i = size_t(blockIdx.y) * 4096 + blockIdx.x * 256 + threadIdx.x;
+    const float *f = partials + i / 128 * 6 * 130;
+    out[i] = gqa_merge<6>(f + 128, f + 129, f + i % 128, 130, 6, float(gate[i]));
 }
