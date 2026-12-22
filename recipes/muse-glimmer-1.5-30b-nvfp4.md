@@ -80,10 +80,17 @@ bare bench "$MODEL" --drafter dflash2 --max-mem-gb 64 \
   --prompt 'The capital of France is' --tokens 32 --warmup 0 --iters 1
 ```
 
-- `--draft-steps auto` (the default) grows a best-first tree on device with
-  `B=16` verification rows (up to 15 proposals per round) and enables prompt
-  lookup. A long verbatim repeat in the context is copied directly from the
-  context into the verification tile.
+- `--draft-steps auto` (the default) grows a best-first tree on device and
+  enables prompt lookup. In `EXACT` mode it verifies `B=16` rows (up to 15
+  proposals per round). In `FAST` mode (`v0.10.0`), unset/`auto` widens the
+  one-pass verification tile to **`64` rows with BF16 KV** and **`32` rows with
+  `--nvfp4-kv`**. Pass `--verify-width <16|32|48|64>` (or set
+  `BARE_MUSE_VERIFY_WIDTH`) to override both. A long verbatim repeat in the
+  context is copied directly from the context into the verification tile.
+- An optional Grace-CPU co-drafter is **off by default** in `v0.10.0`. Enable
+  it with `--codrafter`, `--workspace-index <path[,path]>` (repeatable; or
+  `BARE_WORKSPACE_INDEX`), or `--codrafter-calib`. `--no-codrafter` ignores
+  `BARE_WORKSPACE_INDEX` and rejects the sibling co-drafter flags.
 - `--draft-steps 1..=15` verifies a single linear chain of that many proposals
   instead. Only tokens accepted by the target are emitted.
 - Draft scoring uses the 128K (`131072`-row) merge-order tokenizer shortlist by
@@ -122,9 +129,14 @@ sums reported in `FAST_OPS` / the bench `execution` object and HTTP
 - For wide EXACT prefill, each DFlash-2 layer packs the target features once
   for both key and value projections. Short tails and decode use the existing
   fused projections.
-- Decode uses 16-row exact DFlash-2 verification, fused sibling projections,
-  gate/up/SwiGLU and norm kernels, and grouped split-K GQA-16 Flash-Decode.
-  In FAST mode the M=1..=16 step/verify kernels use Tensor Cores.
+- Decode in `EXACT` mode uses 16-row exact DFlash-2 verification, fused sibling
+  projections, gate/up/SwiGLU and norm kernels, grouped split-K GQA-16
+  Flash-Decode, and bit-exact 6-row KV-sharing `gqa_tree` for `--nvfp4-kv`
+  (`M=10..=16`).
+- In `FAST` mode (`v0.10.0`), verification uses width-invariant Tensor Core
+  `flash_tree` attention (up to `-81%` attention latency at 32K vs `v0.9.5`)
+  and one-pass TMA-staged `wide_step_fused` / `wide_step_mlp` tiles for
+  `M=17..=64` (keeping `1..=16` on `step_*` and `65..` on `fast_*`).
 - The 13 global layers keep BF16 KV history by default. `--nvfp4-kv` stores
   their KV in NVFP4 (144 rather than 512 bytes per token per plane, saving
   ~299 MiB at 32K tokens); it is opt-in because it changes output relative to
@@ -409,6 +421,23 @@ and a short-stripe prefetch bounds guard (`if (s < k / 256)`):
 
 - `EXACT` prefill showed no regression (`533.87 → 534.96` 2K, `480.56 → 480.87` 8K, `379.94 → 380.23` 32K); all 12 full teacher-forced logit hashes (`EXACT` and `FAST`) matched `f017472` bit-for-bit.
 - PR #50 (`9fb9c68`) paired warp reductions for 16-row decode, raising sustained `EXACT` visible prose decode from `25.97 → 26.99 tok/s` (`+3.94%`, verification step `103.62 → 99.70 ms`, all 3,626 token IDs identical; `FAST` `+0.32%`).
+
+### v0.10.0 wide-tree FAST & `flash_tree` gains (GB10)
+
+PRs `#57–#63` added bit-exact 6-row NVFP4 KV `gqa_tree` for `EXACT`,
+width-invariant Tensor Core `flash_tree` attention for `FAST`, one-pass
+TMA-staged `M=17..=64` verify tiles (`70.97 / 72.58 / 74.49 ms` at `M=32/48/64`
+vs `71.41 ms` at `M=16`), KV-aware wide-tree defaults (`M=64` BF16 / `M=32`
+NVFP4, opt-in co-drafter), a 39.7× parallel workspace suffix index
+(`8.56 s → 0.216 s`, `-21%` RAM), and shared fresh-thread `.bssd` CUDA context
+binding (`0 / 808,192` differing bytes on request #1). Peak default `FAST`
+measurements: **272.0 tok/s** copy/edit (`M=64` BF16), **184.1 tok/s** JSON
+schema (`M=64` BF16), **91.2 tok/s** agentic Rust debug (`M=32` NVFP4; `77.8`
+greedy 768-tok Rust edit), and **53.5 tok/s** prose (`M=32` NVFP4), with
+**0 differing tokens/logits** across `M=1, 16, 32, 48, 64` and unchanged
+`EXACT` hashes (`3e6fceddff6aade1` / `b564c84f2ab56665`). Full tables and the
+24,576-prediction held-out quality report:
+[`../benchmarks/v0.10.0-muse-glimmer/README.md`](../benchmarks/v0.10.0-muse-glimmer/README.md).
 
 ## Earlier GB10 benchmarks (v0.9.3 integration)
 
