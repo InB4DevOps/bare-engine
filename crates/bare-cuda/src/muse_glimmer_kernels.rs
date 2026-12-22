@@ -125,6 +125,7 @@ pub struct MuseGlimmerKernels {
     draft_tree: *mut c_void,
     draft_embed: *mut c_void,
     prefill: prefill::Kernels,
+    wide_verify: wide_verify::Kernels,
     pack_int: *mut c_void,
     norm_fast: *mut c_void,
     draft_att: *mut c_void,
@@ -171,12 +172,22 @@ fn channels(rows: u32) -> u32 {
 
 /// Returns the number of output channels.
 fn check_segments(m: &Segments, k: i32, rows: u32) -> i32 {
+    assert!((1..=16).contains(&rows));
+    segment_outputs(m, k, 16).expect("invalid segments")
+}
+
+/// The number of output channels, or `None` if up to `rows` rows can't be indexed.
+fn segment_outputs(m: &Segments, k: i32, rows: i32) -> Option<i32> {
     let n = m.end.iter().copied().max().unwrap_or(0);
-    assert!((1..=16).contains(&rows) && k > 0 && k % 16 == 0 && n > 0);
-    assert!(m.end.iter().all(|end| end % 8 == 0));
-    let last = if n > m.split { n + m.gap } else { n };
-    assert!((k / 16).checked_mul(last).is_some() && k.max(n).checked_mul(16).is_some());
-    n
+    let aligned = k > 0 && k % 16 == 0 && n > 0 && m.end.iter().all(|end| end % 8 == 0);
+    let last = if n > m.split {
+        n.checked_add(m.gap)?
+    } else {
+        n
+    };
+    (k / 16).checked_mul(last)?;
+    k.max(n).checked_mul(rows)?;
+    aligned.then_some(n)
 }
 
 macro_rules! launch {
@@ -192,7 +203,9 @@ macro_rules! launch {
     }};
 }
 mod prefill;
+mod wide_verify;
 pub use prefill::{Attention, FastProjection, KvFormat};
+pub use wide_verify::WIDE_STEP_ROWS;
 
 impl MuseGlimmerKernels {
     pub fn load() -> Result<Self, CudaError> {
@@ -230,6 +243,7 @@ impl MuseGlimmerKernels {
             draft_tree: get("draft_tree")?,
             draft_embed: get("draft_embed")?,
             prefill: prefill::Kernels::load(&module)?,
+            wide_verify: wide_verify::Kernels::load(&module)?,
             pack_int: get("pack_int")?,
             norm_fast: get("norm_fast")?,
             draft_att: get("draft_att")?,
