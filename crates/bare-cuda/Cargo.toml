@@ -2,6 +2,7 @@
 name = "bare-cuda"
 version.workspace = true
 edition.workspace = true
+license-file.workspace = true
 build = "build.rs"
 
 [dependencies]

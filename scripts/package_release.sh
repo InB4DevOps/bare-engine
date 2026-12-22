@@ -3,7 +3,7 @@ set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:/usr/local/cuda/bin:$PATH"
 
-VERSION="${BARE_VERSION:-v0.10.0}"
+VERSION="${BARE_VERSION:-v0.10.1}"
 PKG_NAME="bare-${VERSION}-linux-aarch64-gb10"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
@@ -21,7 +21,7 @@ if command -v strip >/dev/null 2>&1; then
   strip --strip-unneeded "${PKG_DIR}/bare" || true
 fi
 chmod 0755 "${PKG_DIR}/bare"
-cp LICENSE NOTICE THIRD_PARTY_NOTICES.md SECURITY.md README.md "${PKG_DIR}/"
+cp LICENSE LICENSE-APACHE NOTICE THIRD_PARTY_NOTICES.md SECURITY.md README.md "${PKG_DIR}/"
 cp deploy/bare.service "${PKG_DIR}/deploy/bare.service"
 
 mkdir -p "$DIST_DIR"
