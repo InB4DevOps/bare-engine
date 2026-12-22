@@ -824,3 +824,205 @@ fn muse_glimmer_kbench_step() {
         }
     }
 }
+
+/// Repeats 8 MiB of random bytes with a period that is coprime to every row size.
+fn wide_buffer(len: usize, seed: u64, map: impl Fn(u8) -> u8) -> DeviceBuffer {
+    let block: Vec<u8> = random_bytes((8 << 20) - 1, seed)
+        .into_iter()
+        .map(map)
+        .collect();
+    let b = DeviceBuffer::alloc(len).unwrap();
+    for at in (0..len).step_by(block.len()) {
+        let n = block.len().min(len - at);
+        copy_to_device_sync(b.as_device_ptr() + at as u64, &block[..n]).unwrap();
+    }
+    b
+}
+
+const VERIFY_ROWS: [usize; 13] = [1, 8, 16, 17, 24, 31, 32, 33, 47, 48, 49, 63, 64];
+
+/// `run(first, rows)` returns the output planes of rows `first..first + rows`, each with 64
+/// rows of the given byte width that hold 0xaa where nothing was written.
+fn check_verify_widths(
+    name: &str,
+    widths: &[usize],
+    reference: impl Fn(usize, usize) -> Vec<Vec<u8>>,
+    wide: impl Fn(usize, usize) -> Vec<Vec<u8>>,
+) {
+    // Every row alone, with the 16-row kernel that plain decode uses.
+    let mut want: Vec<_> = widths.iter().map(|w| Vec::with_capacity(64 * w)).collect();
+    for r in 0..64 {
+        for ((want, got), w) in want.iter_mut().zip(reference(r, 1)).zip(widths) {
+            want.extend_from_slice(&got[..*w]);
+        }
+    }
+    let check = |label: &str, first: usize, rows: usize, got: Vec<Vec<u8>>| {
+        for (i, ((want, got), w)) in want.iter().zip(&got).zip(widths).enumerate() {
+            let want = &want[first * w..][..rows * w];
+            let diff = want.iter().zip(got).filter(|(a, b)| a != b).count();
+            assert_eq!(
+                diff, 0,
+                "{name} {label} segment={i} first={first} rows={rows}"
+            );
+            assert!(
+                got[rows * w..].iter().all(|b| *b == 0xaa),
+                "{name} {label} segment={i} rows={rows} wrote past its rows"
+            );
+        }
+    };
+    for plane in &want {
+        let values = bf16s(plane);
+        assert!(values.iter().all(|v| v.is_finite()), "{name}");
+        assert!(
+            values.iter().filter(|v| **v != 0.).count() > values.len() / 2,
+            "{name}"
+        );
+    }
+    for first in [0, 16, 32, 48] {
+        check("step", first, 16, reference(first, 16));
+    }
+    for rows in VERIFY_ROWS {
+        check("wide", 0, rows, wide(0, rows));
+    }
+    // The same rows in other places of a tile.
+    for (first, rows) in [(5, 17), (13, 40), (15, 49)] {
+        check("wide", first, rows, wide(first, rows));
+    }
+    println!("{name}: 0 bytes differ at rows {VERIFY_ROWS:?}");
+}
+
+/// One weight pass over 17..=64 rows gives every row the bits of the 16-row kernels.
+#[test]
+fn muse_glimmer_verify_projections_match_step_at_every_width() {
+    const V: usize = 202048;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    let w = wide_buffer(6656 * V / 2, 31, |b| b);
+    let sc = wide_buffer(
+        6656 * V / 16,
+        32,
+        |b| if b % 64 == 0 { 3 } else { 24 + b % 56 },
+    );
+    let x = buffer(&noise(64 * 6656, 33, 3.));
+    let out = DeviceBuffer::alloc(64 * V * 2).unwrap();
+    let blank = vec![0xaa; 64 * V * 2];
+    let shortlist = 131072;
+    let skipped = V - shortlist;
+    // Ends inside a warp's channels, and skips rows inside another's.
+    let cases: [(&str, usize, &[usize], usize, usize); 5] = [
+        ("qkvg", 6656, &[4096, 256, 256, 4096], usize::MAX, 0),
+        ("o_proj", 4096, &[6656], usize::MAX, 0),
+        ("head", 6656, &[V], usize::MAX, 0),
+        (
+            "head shortlist",
+            6656,
+            &[shortlist],
+            200000 - skipped,
+            skipped,
+        ),
+        ("odd split", 256, &[232, 368], 296, 4096),
+    ];
+    for (name, k, outputs, split, gap) in cases {
+        let mut m = Segments {
+            w: w.as_device_ptr(),
+            sc: sc.as_device_ptr(),
+            out: [0; 4],
+            g: [0.003, 0.004, 0.005, 0.006],
+            end: [0; 4],
+            split: split.min(i32::MAX as usize) as i32,
+            gap: gap as i32,
+        };
+        let (mut end, mut at) = (0, out.as_device_ptr());
+        for (i, n) in outputs.iter().enumerate() {
+            end += n;
+            m.end[i] = end as i32;
+            m.out[i] = at;
+            at += (64 * n * 2) as u64;
+        }
+        let widths: Vec<_> = outputs.iter().map(|n| n * 2).collect();
+        let run = |first: usize, rows: usize, wide: bool| {
+            copy_to_device_sync(out.as_device_ptr(), &blank[..64 * end * 2]).unwrap();
+            let (src, k) = (x.as_device_ptr() + (first * k * 2) as u64, k as i32);
+            if wide {
+                mg.wide_step_fused(&s, src, m, k, rows as u32).unwrap();
+            } else {
+                mg.step_fused(&s, src, m, k, rows as u32).unwrap();
+            }
+            s.synchronize().unwrap();
+            let mut planes = read(&out, 64 * end * 2);
+            let mut split = Vec::new();
+            for w in &widths {
+                let rest = planes.split_off(64 * w);
+                split.push(std::mem::replace(&mut planes, rest));
+            }
+            split
+        };
+        check_verify_widths(
+            name,
+            &widths,
+            |f, r| run(f, r, false),
+            |f, r| run(f, r, true),
+        );
+        if name == "qkvg" {
+            // The tensor map is part of the captured arguments.
+            let want = run(0, 48, true);
+            copy_to_device_sync(out.as_device_ptr(), &blank[..64 * end * 2]).unwrap();
+            let graph = bare_cuda::CudaGraphExec::capture(&s, || {
+                mg.wide_step_fused(&s, x.as_device_ptr(), m, k as i32, 48)
+            })
+            .unwrap();
+            graph.launch(&s).unwrap();
+            s.synchronize().unwrap();
+            assert!(read(&out, 64 * end * 2) == want.concat(), "graph replay");
+        }
+    }
+}
+
+#[test]
+fn muse_glimmer_verify_mlp_matches_step_at_every_width() {
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    let elements = 6656 * 19968;
+    let w = wide_buffer(elements, 41, |b| b);
+    let sc = wide_buffer(
+        elements / 8,
+        42,
+        |b| if b % 64 == 0 { 3 } else { 24 + b % 56 },
+    );
+    let g = buffer_u8(&0.003f32.to_le_bytes());
+    let x = buffer(&noise(64 * 19968, 43, 3.));
+    let packed = DeviceBuffer::alloc(64 * 19968).unwrap();
+    let out = DeviceBuffer::alloc(64 * 19968 * 2).unwrap();
+    let matrix = |i: usize| FastProjection {
+        weights: w.as_device_ptr() + (i * elements / 2) as u64,
+        scales: sc.as_device_ptr() + (i * elements / 16) as u64,
+        global: g.as_device_ptr(),
+        out: out.as_device_ptr(),
+    };
+    for (name, k, n) in [("gate_up", 6656usize, 19968usize), ("down", 19968, 6656)] {
+        let blank = vec![0xaa; 64 * n * 2];
+        let run = |first: usize, rows: usize, wide: bool| {
+            copy_to_device_sync(out.as_device_ptr(), &blank).unwrap();
+            let src = x.as_device_ptr() + (first * k * 2) as u64;
+            let pp = packed.as_device_ptr();
+            let (k, n, rows) = (k as u32, n as u32, rows as u32);
+            mg.pack_nvfp4(&s, src, pp, k, rows, 0.5).unwrap();
+            let up = (name == "gate_up").then(|| matrix(1));
+            if wide {
+                mg.wide_step_mlp(&s, pp, matrix(0), up, k, n, rows).unwrap();
+            } else {
+                mg.fast_mlp(&s, pp, matrix(0), up, k, n, rows).unwrap();
+            }
+            s.synchronize().unwrap();
+            vec![read(&out, blank.len())]
+        };
+        check_verify_widths(
+            name,
+            &[n * 2],
+            |f, r| run(f, r, false),
+            |f, r| run(f, r, true),
+        );
+    }
+}

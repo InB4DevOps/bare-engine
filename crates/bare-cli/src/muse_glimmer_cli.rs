@@ -6,8 +6,10 @@ use std::{
 };
 
 use super::qwen35_cli::{bench_engine, BenchOptions, StopText};
+use super::workspace_index::{self, CodrafterFlags};
 use bare_cuda::{CudaContext, CudaDevice, DeviceBuffer};
 use bare_model::{
+    codrafter::WorkspaceSuffixIndex,
     model_engine::{generate_guided_stream, TokenGuide},
     muse_glimmer::{
         cache::{MuseCacheIdentity, MusePrefixCache},
@@ -80,6 +82,7 @@ pub(super) fn assistant(
 #[derive(Clone, Debug)]
 pub(super) struct MuseOptions {
     pub(super) adapter: Option<PathBuf>,
+    pub(super) codrafter: CodrafterFlags,
     pub(super) context: Option<usize>,
     pub(super) mem_cfg: MemoryGuardConfig,
     pub(super) exec_mode: ExecMode,
@@ -96,6 +99,7 @@ impl Default for MuseOptions {
     fn default() -> Self {
         Self {
             adapter: None,
+            codrafter: CodrafterFlags::default(),
             context: None,
             mem_cfg: MemoryGuardConfig::default(),
             exec_mode: ExecMode::Exact,
@@ -117,7 +121,10 @@ impl MuseOptions {
         match args[*i].as_str() {
             "--nvfp4-kv" => self.nvfp4_kv = true,
             "--show-thinking" => self.show_thinking = true,
-            _ => return super::parse_adapter(&mut self.adapter, args, i),
+            _ => {
+                return Ok(self.codrafter.parse_flag(args, i)?
+                    || super::parse_adapter(&mut self.adapter, args, i)?)
+            }
         }
         Ok(true)
     }
@@ -132,7 +139,7 @@ impl MuseOptions {
                 "Muse Glimmer prefill chunk must be {MIN_PREFILL_CHUNK}..={MAX_PREFILL_CHUNK}"
             ));
         }
-        Ok(())
+        self.codrafter.validate()
     }
 
     /// Value of the `X-Bare-Execution` HTTP header / bench `execution` object.
@@ -515,6 +522,33 @@ fn request_prompt(
     Ok(Prompt { ids, images })
 }
 
+/// Index the workspace given by the co-drafter flags or the environment.
+fn index_workspace(
+    flags: &CodrafterFlags,
+    tok: &BareTokenizer,
+) -> Result<Option<Arc<WorkspaceSuffixIndex>>, String> {
+    let roots = flags.roots()?;
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    let (index, stats) = workspace_index::build(&roots, |text| tok.encode(text, false))?;
+    startup::diagnostic(
+        || {
+            format!(
+                "Workspace index: {} files, {} tokens, {} entries in {:.0} ms (not used for drafting yet)",
+                stats.files, stats.tokens, stats.entries, stats.build_ms
+            )
+        },
+        |_| {
+            format!(
+                "workspace_files={} workspace_tokens={} workspace_entries={} workspace_ms={:.0}",
+                stats.files, stats.tokens, stats.entries, stats.build_ms
+            )
+        },
+    );
+    Ok(Some(index))
+}
+
 pub(super) struct Backend {
     /// Loaded for the first image. Dropped before `engine` releases the primary CUDA context.
     vision: Option<MuseGlimmerVisionEncoder>,
@@ -528,6 +562,9 @@ pub(super) struct Backend {
     /// Loaded for the first constrained reply.
     vocabulary: Option<Arc<TokenVocabulary>>,
     decoded: DecodedImages,
+    /// Drafts from the user's files.
+    #[expect(dead_code, reason = "the engine can't use a co-drafter yet")]
+    workspace: Option<Arc<WorkspaceSuffixIndex>>,
     /// The last turn is not on SSD yet. True if it contains reasoning.
     unsaved: Option<bool>,
 }
@@ -628,6 +665,7 @@ impl Backend {
             startup::report(Event::Projection(adapter_summary(adapter)));
         }
         let tok = Arc::new(tokenizer(dir)?);
+        let workspace = index_workspace(&options.codrafter, &tok)?;
         let cap = options.context.unwrap_or(DEFAULT_CONTEXT);
         startup::report(Event::Context(cap));
         startup::report(Event::Dense("nvfp4"));
@@ -670,6 +708,7 @@ impl Backend {
             vision: None,
             vocabulary: None,
             decoded: DecodedImages::default(),
+            workspace,
             unsaved: None,
         })
     }
