@@ -389,3 +389,5 @@ extern "C" __global__ __launch_bounds__(512) void wide_mma(
             y[size_t(row) * n + channel + first + 2 * j + t % 2] = bf((even + odd) * g[0]);
     }
 }
+
+#include "muse_glimmer_wide_mlp.cuh"

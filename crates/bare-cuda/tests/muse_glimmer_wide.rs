@@ -1028,6 +1028,70 @@ fn muse_glimmer_verify_mlp_matches_step_at_every_width() {
 }
 
 #[test]
+fn muse_glimmer_striped_wide_matches_canonical_at_target_input_widths() {
+    // Keep the 13/39-stripe K loops, with several physical channel groups
+    // but fewer outputs than the full matrices.
+    const N: usize = 512;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    let g = buffer_u8(&0.003f32.to_le_bytes());
+    let out = DeviceBuffer::alloc(512 * N * 2).unwrap();
+    let y = out.as_device_ptr();
+    for (k, index) in [(6656usize, 0), (19968, 2)] {
+        let size = k * N;
+        let x = buffer(&noise(512 * k, 91, 3.));
+        let packed = DeviceBuffer::alloc(512 * k * 2).unwrap();
+        let tmp = DeviceBuffer::alloc(size / 4).unwrap();
+        let pp = packed.as_device_ptr();
+        let (k, n) = (k as u32, N as u32);
+        let gate = index == 0;
+        let (h, i) = if gate { (k, n) } else { (n, k) };
+        for layout in [MlpLayout::Six, MlpLayout::Striped] {
+            let w = random(3 * size / 2);
+            let mut scales = random_bytes(3 * size / 16, 33);
+            for v in &mut scales {
+                *v = if layout == MlpLayout::Six {
+                    64 + *v % 63
+                } else {
+                    *v % 127
+                };
+            }
+            let sc = buffer_u8(&scales);
+            let matrices = std::array::from_fn(|j| FastProjection {
+                weights: w.as_device_ptr() + (j * size / 2) as u64,
+                scales: sc.as_device_ptr() + (j * size / 16) as u64,
+                global: g.as_device_ptr(),
+                out: y,
+            });
+            let m = matrices[index];
+            mg.pack_int(&s, x.as_device_ptr(), pp, k, 512, 0.5).unwrap();
+            mg.projection(
+                &s, pp, m.weights, m.scales, m.global, k as i32, n as i32, y, 512, true,
+            )
+            .unwrap();
+            s.synchronize().unwrap();
+            let want = read(&out, 512 * N * 2);
+            assert_eq!(
+                mg.prepare_mlp(&s, matrices, h, i, tmp.as_device_ptr(), size / 4)
+                    .unwrap(),
+                [layout; 2]
+            );
+            s.synchronize().unwrap();
+            for rows in [32, 64, 96, 512] {
+                copy_to_device_sync(y, &vec![0xff; want.len()]).unwrap();
+                mg.striped_wide(&s, pp, m, k, n, rows, layout, gate).unwrap();
+                s.synchronize().unwrap();
+                let got = read(&out, want.len());
+                let len = rows as usize * N * 2;
+                assert!(got[..len] == want[..len], "{layout:?} k={k} rows={rows}");
+                assert!(got[len..].iter().all(|&b| b == 0xff), "overwrote tail");
+            }
+        }
+    }
+}
+
+#[test]
 fn muse_glimmer_striped_mlp_matches_canonical_bytes() {
     use MlpLayout::*;
     const H: usize = 512;
