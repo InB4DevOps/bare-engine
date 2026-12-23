@@ -124,9 +124,9 @@ sums reported in `FAST_OPS` / the bench `execution` object and HTTP
   4-wide `pack_nvfp4`, BF16 MMA projections and causal Flash attention, reaching
   over 5x EXACT prefill throughput (measured up to 2,839 tok/s at 2K, 2,611 at 8K
   and 2,165 at 32K in `v0.9.4`).
-- `bare run`, `chat` and `serve` process 128 tokens per chunk in EXACT and
-  1024 in FAST. Only the final chunk runs the output norm, LM head and logits
-  copy. Intermediate chunks wait for target and assistant KV writes before
+- `bare run`, `chat` and `serve` default to 512 tokens per prefill chunk in
+  EXACT and 1,024 in FAST. Only the final chunk runs the output norm, LM head
+  and logits copy. Intermediate chunks wait for target and assistant KV writes before
   reporting progress. Chat and serving can cancel between chunks. Override
   the chunk size with `BARE_MUSE_PREFILL_CHUNK` or
   `bare run --prefill-chunk <32..=4096>`. Larger chunks can improve throughput
@@ -296,7 +296,12 @@ Point `base_url` at `http://127.0.0.1:8080/v1` with model
 `meta-models/Muse-Glimmer-1.5-30B-NVFP4`. Pass `reasoning_effort` as `low`,
 `medium`, `high`, or `xhigh` (default); `off` / `none` are unsupported.
 
-## Uncached EXACT chat on GB10
+## Historical GB10 benchmarks
+
+### Uncached EXACT chat with the former 128-token prefill default
+
+The build compared with PR #47 and v0.9.3 defaulted to 128 tokens per chunk.
+To use that chunk size with the current CLI, set `BARE_MUSE_PREFILL_CHUNK=128`.
 
 The [PR #47 prompts](https://github.com/thefullctx/bare-engine/pull/47) render
 to 2,048 tokens each with the template date pinned to `2026-12-19`. Use the
@@ -314,7 +319,7 @@ Median input tok/s over three alternating pairs (AB, BA, AB), calculated
 as `2,048,000 / (TTFT_ms − queued_ms)` using the CLI's displayed timings.
 The v0.9.3 column is a single control per case with its 1,024-token default.
 
-| Prompt | Mode | #47 (`9d6c725`) | v0.9.3 (`eb0c9db`) | This build | Gain vs #47 |
+| Prompt | Mode | #47 (`9d6c725`) | v0.9.3 (`eb0c9db`) | Comparison build (128) | Gain vs #47 |
 | :--- | :--- | ---: | ---: | ---: | ---: |
 | Prose | Target only | 171.74 | 491.48 | 471.67 | +174.64% |
 | Rust | Target only | 171.91 | 488.90 | 471.45 | +174.24% |
@@ -333,7 +338,7 @@ The CLI can now report the first reasoning event before answer text appears.
 For a like-for-like comparison, we timed the first answer byte from prompt
 submission in a loaded process (one separate replay per case):
 
-| Prompt | Target only, #47 → here | DFlash-2 auto, #47 → here |
+| Prompt | Target only, #47 → comparison build | DFlash-2 auto, #47 → comparison build |
 | :--- | ---: | ---: |
 | Prose | 20.96 → 12.68 s | 15.70 → 7.18 s |
 | Rust | 15.82 → 7.93 s | 13.62 → 5.23 s |
@@ -341,20 +346,23 @@ submission in a loaded process (one separate replay per case):
 Most of the gain over #47 comes from the wide kernels in v0.9.3. To compare
 the same chunk sizes, we reran the prose prompt with DFlash-2 and one output
 token (median of three alternating pairs). At 128 tokens per chunk, throughput
-was 456.53 tok/s on v0.9.3 and 458.47 here. With `BARE_MUSE_PREFILL_CHUNK=1024`
-it was 476.28 and 478.06 tok/s, respectively. The 128-token default trades
-about 4% throughput in this case for more frequent cancellation checks.
+was 456.53 tok/s on v0.9.3 and 458.47 on the comparison build. With
+`BARE_MUSE_PREFILL_CHUNK=1024` it was 476.28 and 478.06 tok/s, respectively.
+In this case, 128-token chunks traded about 4% throughput for more frequent
+cancellation checks compared with 1,024-token chunks.
 
 We requested cancellation 2 ms into a chunk at positions 0, 1,024 and
 1,920 of the 2,048-token prose prompt. These are median / worst observed
 milliseconds from setting the flag through return and GPU completion
 (three trials per position, loaded backend):
 
-| Default chunk | Target only | DFlash-2 auto |
+| Build (default chunk size) | Target only | DFlash-2 auto |
 | :--- | ---: | ---: |
 | PR #47 (32) | 183 / 203 | 189 / 218 |
 | v0.9.3 (1,024) | 1,996 / 2,178 | 2,057 / 2,244 |
-| This build (128) | 270 / 296 | 278 / 306 |
+| Comparison build (128) | 270 / 296 | 278 / 306 |
+
+Cancellation latency was not measured at the current EXACT default of 512 tokens.
 
 The committed prefix matched reported progress. Resuming after the last
 cancellation in each trial reproduced the first eight greedy IDs.
