@@ -10,7 +10,8 @@
 
 <p align="center">
   <b>Fast, lightweight LLM inference built only for NVIDIA DGX Spark (GB10).</b><br>
-  One Rust binary · native <code>sm_121a</code> CUDA kernels · no Python, PyTorch or Docker
+  One Rust binary · native <code>sm_121a</code> CUDA kernels · no Python, PyTorch or Docker<br>
+  <a href="https://bareengine.dev"><b>bareengine.dev</b></a>
 </p>
 
 <p align="center">
