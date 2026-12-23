@@ -97,7 +97,6 @@ pub(super) struct Kernels {
     flash_tree_merge: *mut c_void,
     flash_tree4: [*mut c_void; 2],
     flash_tree: [*mut c_void; 2],
-    flash_prefill: [*mut c_void; 2],
     flash_prefill4: [*mut c_void; 2],
 }
 
@@ -137,7 +136,6 @@ impl Kernels {
                 shared("flash_tree_bf16", FLASH_TREE_SMEM)?,
                 shared("flash_tree_nvfp4", FLASH_TREE_SMEM)?,
             ],
-            flash_prefill: [get("flash_prefill_bf16")?, get("flash_prefill_nvfp4")?],
             flash_prefill4: [get("flash_prefill4_bf16")?, get("flash_prefill4_nvfp4")?],
         })
     }

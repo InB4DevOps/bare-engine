@@ -573,16 +573,6 @@ __device__ __forceinline__ void flash_prefill(const AttArgs &p, int rows, int sp
         }
     }
 }
-extern "C" __global__ __launch_bounds__(256) void flash_prefill_bf16(
-    const __grid_constant__ AttArgs p, int rows, int splits) {
-    __shared__ FlashStage<1> stage;
-    flash_prefill<BfKv>(p, rows, splits, stage);
-}
-extern "C" __global__ __launch_bounds__(256) void flash_prefill_nvfp4(
-    const __grid_constant__ AttArgs p, int rows, int splits) {
-    __shared__ FlashStage<1> stage;
-    flash_prefill<FpKv>(p, rows, splits, stage);
-}
 // Four warps per CTA: more CTAs per ring chunk, so a second CTA can run
 // while the first waits on its stripe loads. Same math and partials.
 extern "C" __global__ __launch_bounds__(128) void flash_prefill4_bf16(
