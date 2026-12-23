@@ -1,3 +1,5 @@
+use std::sync::{Mutex, MutexGuard};
+
 use bare_cuda::muse_glimmer_kernels::{
     Attention, Begin, GateUp, KvFormat, MuseGlimmerKernels, NormOut, Ring, Segments, Step,
     STEP_ROWS,
@@ -5,6 +7,18 @@ use bare_cuda::muse_glimmer_kernels::{
 use bare_cuda::{
     copy_from_device_sync, copy_to_device_sync, CudaContext, CudaDevice, CudaStream, DeviceBuffer,
 };
+
+// Tests share one primary CUDA context. Graph capture in one test conflicts with
+// concurrent legacy-stream copies from another thread on blocking streams (the driver
+// can fail with CUDA_ERROR_STREAM_CAPTURE_IMPLICIT or crash inside cuMemcpyDtoH_v2), so
+// serialize GPU tests as in the other CUDA test modules.
+static GPU: Mutex<()> = Mutex::new(());
+
+fn context() -> (MutexGuard<'static, ()>, CudaContext) {
+    let guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    (guard, ctx)
+}
 
 fn buffer(values: &[f32]) -> DeviceBuffer {
     let b = DeviceBuffer::alloc(2 * values.len()).unwrap();
@@ -72,7 +86,7 @@ fn at(b: &DeviceBuffer, index: usize) -> f32 {
 
 #[test]
 fn muse_glimmer_causal_tile_across_wraps() {
-    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let (_gpu, _ctx) = context();
     let s = CudaStream::new().unwrap();
     let m = MuseGlimmerKernels::load().unwrap();
     let q = buffer(&vec![0.; 8 * 4096]);
@@ -138,7 +152,7 @@ fn muse_glimmer_causal_tile_across_wraps() {
 
 #[test]
 fn muse_glimmer_branch_skips_sibling_keys_across_ring_wrap() {
-    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let (_gpu, _ctx) = context();
     let s = CudaStream::new().unwrap();
     let m = MuseGlimmerKernels::load().unwrap();
     // [anchor, A, B, C, alt-A, alt-B]. Uniform attention, sigmoid gate = 1/2.
@@ -180,7 +194,7 @@ fn muse_glimmer_branch_skips_sibling_keys_across_ring_wrap() {
 
 #[test]
 fn muse_glimmer_window_boundary() {
-    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let (_gpu, _ctx) = context();
     let s = CudaStream::new().unwrap();
     let m = MuseGlimmerKernels::load().unwrap();
     let z = buffer(&vec![0.; 4096]);
@@ -211,7 +225,7 @@ fn muse_glimmer_window_boundary() {
 
 #[test]
 fn muse_glimmer_scaled_input_norm_and_logits() {
-    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let (_gpu, _ctx) = context();
     let s = CudaStream::new().unwrap();
     let m = MuseGlimmerKernels::load().unwrap();
     let x = buffer(&[3.; 256]);
@@ -261,7 +275,7 @@ fn muse_glimmer_scaled_input_norm_and_logits() {
 
 #[test]
 fn muse_glimmer_winners_breaks_capped_ties() {
-    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let (_gpu, _ctx) = context();
     let s = CudaStream::new().unwrap();
     let m = MuseGlimmerKernels::load().unwrap();
     let mut logits = vec![0.; 2048];
@@ -281,7 +295,7 @@ fn muse_glimmer_winners_breaks_capped_ties() {
 fn muse_glimmer_fused_kernels_match_separate_launches_at_every_width() {
     const K: usize = 6656;
     const N: usize = 64;
-    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let (_gpu, _ctx) = context();
     let s = CudaStream::new().unwrap();
     let m = MuseGlimmerKernels::load().unwrap();
     let alloc = |len: usize| DeviceBuffer::alloc(len).unwrap();
@@ -442,7 +456,7 @@ fn muse_glimmer_fused_kernels_match_separate_launches_at_every_width() {
 #[test]
 fn muse_glimmer_fused_norms_match_separate_launches_at_every_width() {
     const H: usize = 6656;
-    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let (_gpu, _ctx) = context();
     let s = CudaStream::new().unwrap();
     let m = MuseGlimmerKernels::load().unwrap();
     let alloc = |len: usize| DeviceBuffer::alloc(len).unwrap();
@@ -570,7 +584,7 @@ fn muse_adapter_residual_norm() {
         let sum: f64 = row.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
         ((sum / H as f64) as f32 + eps).sqrt().recip()
     }
-    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let (_gpu, _ctx) = context();
     let s = CudaStream::new().unwrap();
     let m = MuseGlimmerKernels::load().unwrap();
     // Cycle through -6..=6 exactly 512 times, shifting each thread's successive loads.
@@ -683,7 +697,7 @@ fn muse_adapter_residual_norm() {
 #[test]
 fn muse_glimmer_step_attention_matches_causal_tiles_and_sequential_branches() {
     const CAP: usize = 512 + 47;
-    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let (_gpu, _ctx) = context();
     let s = CudaStream::new().unwrap();
     let m = MuseGlimmerKernels::load().unwrap();
     let inputs = [(16 * 4096, 6), (16 * 256, 7), (16 * 256, 8), (16 * 4096, 9)];
@@ -763,7 +777,7 @@ fn muse_glimmer_step_attention_matches_causal_tiles_and_sequential_branches() {
 
 #[test]
 fn muse_glimmer_commit_relocates_alternates_across_ring_wraps() {
-    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let (_gpu, _ctx) = context();
     let s = CudaStream::new().unwrap();
     let m = MuseGlimmerKernels::load().unwrap();
     const CAPS: [usize; 2] = [40, 64];
@@ -845,7 +859,7 @@ fn muse_glimmer_commit_relocates_alternates_across_ring_wraps() {
 #[test]
 fn muse_glimmer_grouped_step_attention_is_exact_in_both_kv_formats() {
     const CAP: usize = 512 + 47;
-    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let (_gpu, _ctx) = context();
     let s = CudaStream::new().unwrap();
     let m = MuseGlimmerKernels::load().unwrap();
     let inputs = [(16 * 4096, 6), (16 * 256, 7), (16 * 256, 8), (16 * 4096, 9)];
@@ -947,7 +961,7 @@ fn muse_glimmer_grouped_step_attention_is_exact_in_both_kv_formats() {
 
 #[test]
 fn muse_glimmer_commit_moves_nvfp4_rows() {
-    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let (_gpu, _ctx) = context();
     let s = CudaStream::new().unwrap();
     let m = MuseGlimmerKernels::load().unwrap();
     const CAP: usize = 40;
@@ -995,7 +1009,7 @@ fn muse_glimmer_commit_moves_nvfp4_rows() {
 #[test]
 fn muse_glimmer_fast_rows_match_at_every_width() {
     use bare_cuda::muse_glimmer_kernels::FastProjection;
-    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let (_gpu, _ctx) = context();
     let s = CudaStream::new().unwrap();
     let m = MuseGlimmerKernels::load().unwrap();
     const N: usize = 128;
@@ -1093,7 +1107,7 @@ fn muse_glimmer_flash_tree_benchmark() {
 
 fn tree_cases(bench: bool, flash: bool) {
     use bare_cuda::CudaEvent;
-    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let (_gpu, _ctx) = context();
     let s = CudaStream::new().unwrap();
     let m = MuseGlimmerKernels::load().unwrap();
     let [q, gate] = [41, 52].map(|seed| buffer(&noise(64 * 4096, seed)));

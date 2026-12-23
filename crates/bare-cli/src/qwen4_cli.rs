@@ -2397,6 +2397,11 @@ pub fn load_http_serve_backend(
 mod tests {
     use super::*;
 
+    // CUDA graph capture on a blocking stream conflicts with concurrent legacy-stream
+    // copies in the shared primary context (CUDA_ERROR_STREAM_CAPTURE_IMPLICIT).
+    // Serialize tests that load or run a model on the GPU.
+    static GPU: Mutex<()> = Mutex::new(());
+
     fn plan_max_seq_len_from_budget(
         total: u64,
         reserve: u64,
@@ -2416,6 +2421,7 @@ mod tests {
     #[test]
     #[ignore = "set BARE_QWEN4_NATIVE_DIR and BARE_QWEN4_EXTERNAL_DRAFT; requires CUDA"]
     fn native_external_draft_capture_uses_loaded_checkpoint_identity() {
+        let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
         let dir = PathBuf::from(std::env::var_os("BARE_QWEN4_NATIVE_DIR").unwrap());
         assert!(dir.join("tiktoken.model").is_file());
         assert!(!dir.join("tokenizer.json").exists());
@@ -2665,6 +2671,7 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA and scripts/gen_qwen4_synth.py --aeon4 --out /tmp/aeon4-synth"]
     fn aeon4_bench_reports_native_precision() {
+        let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
         let dir = PathBuf::from(
             std::env::var_os("BARE_AEON4_SYNTH").unwrap_or_else(|| "/tmp/aeon4-synth".into()),
         );
@@ -2704,6 +2711,7 @@ mod tests {
 
     #[test]
     fn synth_bench_plain_and_spec_greedy_hashes_match() {
+        let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
         let dir = Path::new("/tmp/qwen4-synth");
         if !dir.join("config.json").is_file()
             || bare_cuda::CudaDevice::count().unwrap_or(0) <= 0
@@ -2746,6 +2754,7 @@ mod tests {
 
     #[test]
     fn single_stream_stops_when_the_receiver_disconnects() {
+        let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
         let dir = Path::new("/tmp/qwen4-synth");
         if !dir.join("config.json").is_file() || bare_cuda::CudaDevice::count().unwrap_or(0) <= 0 {
             return;
