@@ -388,7 +388,8 @@ __device__ __forceinline__ void flash_prefill(const AttArgs &p, int rows, int sp
     const int lo = begin(depth), hi = pos + depth + 1;
     const int s0 = begin(st ? 0 : first) / 32;
     const int s1 = (pos + (st ? rows : last) + 31) / 32;
-    // The logical stripe number fixes the split, independent of CTA bounds.
+    // Tree splits follow logical stripe numbers. Prefill partitions the CTA's
+    // stripe range, so changing its row count can change the reduction order.
     const int stride = Tree ? splits : 1;
     const int from = Tree ? s0 + (split + splits - s0 % splits) % splits
                           : s0 + int(int64_t(s1 - s0) * split / splits);
@@ -552,9 +553,9 @@ __device__ __forceinline__ void flash_prefill(const AttArgs &p, int rows, int sp
                 acc[c][j] = acc[c][j] * old[j / 2] + tile[j];
         }
         }
-        // All warps must finish reading a stage before the next issue
-        // overwrites it (the async path issues before the wait).
-        __syncthreads();
+        // Only the async path issues the next write before the loop's barrier.
+        if constexpr (Kv::asyncable && !Tree)
+            __syncthreads();
     }
     if (!active)
         return;
@@ -574,7 +575,7 @@ __device__ __forceinline__ void flash_prefill(const AttArgs &p, int rows, int sp
     }
 }
 // Four warps per CTA: more CTAs per ring chunk, so a second CTA can run
-// while the first waits on its stripe loads. Same math and partials.
+// while the first waits on its stripe loads.
 extern "C" __global__ __launch_bounds__(128) void flash_prefill4_bf16(
     const __grid_constant__ AttArgs p, int rows, int splits) {
     __shared__ FlashStage<1> stage;

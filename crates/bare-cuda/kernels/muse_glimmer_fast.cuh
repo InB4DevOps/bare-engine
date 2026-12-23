@@ -1,6 +1,6 @@
-// BARE FAST prefill projections. The formats match EXACT (FP4 E2M1 operands,
-// E4M3 block scales, BF16 activations, FP32 accumulators), but Tensor Cores add
-// the terms in another order. ExecMode::Exact never launches these kernels.
+// BARE FAST prefill projections. Q/K/V/gate share dynamically quantized NVFP4
+// activations. The MLP uses calibrated scales; o_proj and DFlash-2's fc keep
+// BF16 inputs. All accumulate in FP32. EXACT never launches these kernels.
 #include <cuda.h>
 
 #include "nvfp4_mma.cuh"
