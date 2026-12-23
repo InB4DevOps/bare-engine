@@ -123,7 +123,10 @@ sums reported in `FAST_OPS` / the bench `execution` object and HTTP
   native `m16n8k64` `mxf4nvf4` MLPs, packed BF16 pair scaling, vectorized
   4-wide `pack_nvfp4`, BF16 MMA projections and causal Flash attention, reaching
   over 5x EXACT prefill throughput (measured up to 2,839 tok/s at 2K, 2,611 at 8K
-  and 2,165 at 32K in `v0.9.4`).
+  and 2,165 at 32K in `v0.9.4`). `v0.11.0` switches causal prefill attention to
+  4-warp `flash_prefill4` with BF16 `cp.async` staging (`2,200 tok/s` at 32K
+  BF16 `+6.9%`, `2,129 tok/s` at 32K NVFP4 `+3.4%`, bit-identical logits from
+  position 0).
 - `bare run`, `chat` and `serve` process 128 tokens per chunk in EXACT and
   1024 in FAST. Only the final chunk runs the output norm, LM head and logits
   copy. Intermediate chunks wait for target and assistant KV writes before
@@ -184,8 +187,15 @@ bare serve "$MODEL" --max-mem-gb 64 --port 8080 \
   requires reasoning (`off`/`none` unsupported). `--system` sets additional
   instructions. The default context is 32,768 tokens (`--max-seq-len` raises it;
   the checkpoint declares 1,048,576 positions, untested end to end).
+- Multi-lane concurrent serving (`v0.11.0`): `--batch-lanes 1..=8` serves
+  concurrent requests with isolated per-lane KV and DFlash-2 assistant rings
+  (budgeted under `MemoryGuard`), sharing one weight pass across active lanes
+  whenever two or more decode together (`133.8 tok/s` aggregate at 4 lanes BF16
+  `FAST` greedy, `128.8 tok/s` NVFP4 `FAST`, `51.3 tok/s` `EXACT`, `0` drift vs
+  1 lane; `+~0.5 GiB`/lane BF16 or `+~0.35 GiB`/lane NVFP4 at 16K context).
+  Free lanes accept incoming requests while active lanes decode.
 - Not supported for this checkpoint: LoRA adapters, FP8 dense projections,
-  alternate prefill exactness flags, multi-lane serving and vision video.
+  alternate prefill exactness flags and vision video.
 
 ## Server sampling defaults
 
