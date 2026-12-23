@@ -141,6 +141,8 @@ pub struct BatchRequest {
     echo: Arc<OnceLock<String>>,
     /// Shared stage-timing anchors, written by the worker and read by the connection.
     stamps: Arc<RequestStamps>,
+    /// Dropped with the job, which ends its share of the activity metrics.
+    alive: Arc<()>,
 }
 
 impl BatchRequest {
@@ -177,6 +179,7 @@ impl BatchRequest {
                 cancelled,
                 echo,
                 stamps,
+                alive: Arc::new(()),
             },
             response,
         )
@@ -486,6 +489,19 @@ pub trait BatchInferenceBackend {
     }
 
     fn run_batch(&mut self, jobs: Vec<BatchRequest>);
+
+    /// `run_batch` for a backend that can start further jobs while others still run. `next`
+    /// waits up to the given time for one; ask only when it can start at once. Drop each job
+    /// when it is done.
+    fn run_batch_joinable(
+        &mut self,
+        jobs: Vec<BatchRequest>,
+        _next: &mut dyn FnMut(&Self, Duration) -> Option<BatchRequest>,
+    ) where
+        Self: Sized,
+    {
+        self.run_batch(jobs);
+    }
 }
 
 impl<B: InferenceBackend> BatchInferenceBackend for B {
@@ -665,8 +681,36 @@ fn next_batch(
     Some(Some((model, jobs)))
 }
 
-pub(crate) fn run(
-    mut backend: impl BatchInferenceBackend,
+/// The next job that may join a running batch for `model`. None joins past deferred jobs.
+fn next_joining<B: BatchInferenceBackend>(
+    backend: &B,
+    rx: &mpsc::Receiver<(QueueSlot, BatchRequest)>,
+    pending: &mut Pending,
+    model: &str,
+    wait: Duration,
+) -> Option<BatchRequest> {
+    let next = if pending.jobs.is_empty() {
+        rx.recv_timeout(wait)
+    } else {
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    };
+    match next {
+        Ok((_, job)) => {
+            let (m, job) = admit(backend, job)?;
+            if backend.supports_heterogeneous_models() || m == model {
+                return Some(job);
+            }
+            pending.jobs.push_back((m, job));
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+        // Callers poll, so take the time all the same.
+        Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
+    }
+    None
+}
+
+pub(crate) fn run<B: BatchInferenceBackend>(
+    mut backend: B,
     rx: mpsc::Receiver<(QueueSlot, BatchRequest)>,
     metrics: &ServerMetrics,
 ) {
@@ -674,20 +718,29 @@ pub(crate) fn run(
     backend.worker_start();
     let mut pending = Pending { jobs: VecDeque::new() };
     while let Some(batch) = next_batch(&backend, &rx, &mut pending) {
-        let Some((_model, jobs)) = batch else { continue };
-        let _active = metrics.active(jobs.len());
+        let Some((model, jobs)) = batch else { continue };
         // The whole batch shares one GPU clock. Solo jobs stay at active == 1.
-        let _generations = metrics.generations.enter_many(jobs.len());
-        for job in &jobs {
+        let start = |job: &BatchRequest| {
+            let guards = (metrics.active(1), metrics.generations.enter_many(1));
             if let Some(monitor) = &job.monitor {
                 monitor.activate();
             }
-        }
+            (Arc::downgrade(&job.alive), guards)
+        };
+        let mut running: Vec<_> = jobs.iter().map(start).collect();
+        let mut next = |backend: &B, wait: Duration| {
+            running.retain(|(job, _)| job.strong_count() > 0);
+            let job = next_joining(backend, &rx, &mut pending, &model, wait)?;
+            running.push(start(&job));
+            Some(job)
+        };
         // A panicking backend must not take the worker down with it: the unwind drops
         // the in-flight jobs (closing their channels, so each waiting connection answers
         // 500) and the loop keeps serving later requests.
         let outcome =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.run_batch(jobs)));
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                backend.run_batch_joinable(jobs, &mut next)
+            }));
         if let Err(payload) = outcome {
             let reason = payload
                 .downcast_ref::<&str>()
@@ -1543,6 +1596,95 @@ mod tests {
             r#"{"model":"qwen4","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_0","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA"}}]}]}]}"#,
         );
         assert!(rejected.starts_with("HTTP/1.1 400") && rejected.contains("text-only mode"));
+    }
+
+    /// Runs up to two jobs at once; each lasts until its prompt arrives on `finish`.
+    struct JoiningBackend {
+        started: mpsc::Sender<String>,
+        finish: mpsc::Receiver<String>,
+    }
+
+    impl BatchInferenceBackend for JoiningBackend {
+        fn model_id(&self) -> &str {
+            "joining"
+        }
+        fn max_batch_size(&self) -> usize {
+            2
+        }
+        fn run_batch(&mut self, _: Vec<BatchRequest>) {
+            unreachable!()
+        }
+        fn run_batch_joinable(
+            &mut self,
+            mut jobs: Vec<BatchRequest>,
+            next: &mut dyn FnMut(&Self, Duration) -> Option<BatchRequest>,
+        ) {
+            for job in &jobs {
+                self.started.send(job.params.prompt.clone()).unwrap();
+            }
+            while !jobs.is_empty() {
+                if let Ok(prompt) = self.finish.recv_timeout(Duration::from_millis(1)) {
+                    let i = jobs.iter().position(|job| job.params.prompt == prompt).unwrap();
+                    jobs.remove(i).finish(0, Ok(GenerateStats::default()));
+                }
+                if jobs.len() < 2 && !jobs.is_empty() {
+                    if let Some(job) = next(self, Duration::from_millis(1)) {
+                        self.started.send(job.params.prompt.clone()).unwrap();
+                        jobs.push(job);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_job_joins_a_running_batch_and_leaves_the_metrics_when_done() {
+        let (started, starts) = mpsc::channel();
+        let (finish, finished) = mpsc::channel();
+        let metrics = Arc::new(ServerMetrics::default());
+        let (queue, rx) = RequestQueue::new(8);
+        let send = |prompt: &str| {
+            let params = GenerateParams { prompt: prompt.into(), ..Default::default() };
+            let (job, events) = BatchRequest::channel(params, 1, false, metrics.clone());
+            assert!(queue.try_reserve().unwrap().enqueue(job));
+            events
+        };
+        let worker = {
+            let metrics = metrics.clone();
+            std::thread::spawn(move || run(JoiningBackend { started, finish: finished }, rx, &metrics))
+        };
+        let next = || starts.recv_timeout(Duration::from_secs(3)).unwrap();
+        let active = |n: usize| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while metrics.generations.stamp().active != n
+                || !metrics.render().contains(&format!("bare_active_requests {n}\n"))
+            {
+                assert!(Instant::now() < deadline, "never {n} active");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let a = send("a");
+        assert_eq!(next(), "a");
+        active(1);
+        let b = send("b");
+        assert_eq!(next(), "b");
+        active(2);
+        // Both lanes are taken, so `c` stays in the queue.
+        let c = send("c");
+        assert!(starts.recv_timeout(Duration::from_millis(30)).is_err());
+        finish.send("a".into()).unwrap();
+        assert_eq!(next(), "c");
+        active(2);
+        finish.send("c".into()).unwrap();
+        active(1);
+        finish.send("b".into()).unwrap();
+        active(0);
+        for events in [a, b, c] {
+            let end = events.receiver.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(matches!(end, ServerChunk::Finished(0, Ok(_), _)));
+        }
+        drop(queue);
+        worker.join().unwrap();
     }
 
     struct FourLaneBackend {

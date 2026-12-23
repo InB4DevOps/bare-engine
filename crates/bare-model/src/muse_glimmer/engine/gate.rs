@@ -6,6 +6,7 @@
 //! memory.
 use crate::BareModelEngine;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 /// A sequence whose last token no tile has verified yet.
@@ -82,6 +83,9 @@ impl<E> State<E> {
 pub struct LaneGate<E> {
     state: Mutex<State<E>>,
     wake: Condvar,
+    /// Threads about to lock `state`. Rounds hold the lock and mutexes are not fair, so a lane
+    /// that needs round after round would keep them out.
+    entering: AtomicUsize,
 }
 
 impl<E: LaneEngine> LaneGate<E> {
@@ -97,6 +101,7 @@ impl<E: LaneEngine> LaneGate<E> {
                 epoch: 0,
             }),
             wake: Condvar::new(),
+            entering: AtomicUsize::new(0),
         }
     }
 
@@ -114,7 +119,13 @@ impl<E: LaneEngine> LaneGate<E> {
     }
 
     fn lock(&self) -> MutexGuard<'_, State<E>> {
-        self.state.lock().unwrap_or_else(|e| self.recover(e.into_inner()))
+        self.entering.fetch_add(1, SeqCst);
+        let state = self.state.lock();
+        // Rounds that waited for the last one go on.
+        if self.entering.fetch_sub(1, SeqCst) == 1 {
+            self.wake.notify_all();
+        }
+        state.unwrap_or_else(|e| self.recover(e.into_inner()))
     }
 
     fn wait<'a>(&self, state: MutexGuard<'a, State<E>>) -> MutexGuard<'a, State<E>> {
@@ -154,7 +165,7 @@ impl<E: LaneEngine> LaneGate<E> {
                     if matches!(state.phases[lane], Phase::Ready(_)) {
                         break;
                     }
-                    if state.round_due() {
+                    if state.round_due() && self.entering.load(SeqCst) == 0 {
                         self.round(&mut state);
                         continue;
                     }

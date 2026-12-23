@@ -7,8 +7,8 @@ use bare_model::{
 };
 use bare_runtime::mem_guard::MemoryGuard;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 
 const VOCAB: usize = 64;
 
@@ -38,10 +38,12 @@ struct Mock {
     rounds: Vec<usize>,
     log: Vec<&'static str>,
     panic_on: Option<u32>,
+    /// How long a round holds the device.
+    round_time: Duration,
 }
 impl Mock {
     fn new(lanes: usize) -> Self {
-        Self { lanes: vec![MockLane::default(); lanes], scratch: vec![], rounds: vec![], log: vec![], panic_on: None }
+        Self { lanes: vec![MockLane::default(); lanes], scratch: vec![], rounds: vec![], log: vec![], panic_on: None, round_time: Duration::ZERO }
     }
     fn prefill(&mut self, lane: usize, ids: &[u32]) {
         self.log.push("turn");
@@ -80,6 +82,7 @@ impl LaneEngine for Mock {
     }
     fn verify(&mut self, requests: &[LaneRequest]) -> Result<Vec<u32>, String> {
         self.log.push("round");
+        std::thread::sleep(self.round_time);
         self.rounds.push(requests.len());
         self.scratch.clear();
         let mut next = Vec::new();
@@ -248,6 +251,28 @@ fn prompt_chunks_and_rounds_alternate() {
         let log = gate.peek(|e| e.log.clone());
         assert!(decoding.load(SeqCst) < 2000, "the reply ended too early");
         assert!(!log.windows(2).any(|w| w == ["turn", "turn"]), "{log:?}");
+    });
+}
+
+#[test]
+fn a_greedy_lane_does_not_lock_out_new_requests() {
+    let mut mock = Mock::new(2);
+    mock.round_time = Duration::from_millis(1);
+    let gate = LaneGate::new(mock);
+    let left = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        // Its thread needs the gate again right after each round.
+        s.spawn(|| reply(&gate, 0, &[1, 2, 3], 4000, &SamplingParams::default(), &mut |_| !left.load(SeqCst)));
+        std::thread::sleep(Duration::from_millis(20));
+        let rounds = || gate.peek(|e| e.rounds.len());
+        let mut most = 0;
+        for _ in 0..50 {
+            let before = rounds();
+            gate.turn().run(|_| Ok(())).unwrap();
+            most = most.max(rounds() - before);
+        }
+        left.store(true, SeqCst);
+        assert!(most <= 3, "a request waited for {most} rounds");
     });
 }
 
@@ -423,4 +448,100 @@ fn exact_drafted_lanes_match_one_lane() {
 #[ignore = "requires GB10 and MUSE_GLIMMER_DIR"]
 fn exact_plain_lanes_match_one_lane() {
     check_parity(ExecMode::Exact, false);
+}
+
+/// Chats that one lane serves in turn. Most share a header, some also the first words of the
+/// message, and the last two continue the reply before them.
+fn chats(tok: &BareTokenizer, i: usize) -> Vec<Case> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let text = std::fs::read_to_string(src.join("lookup.rs")).unwrap();
+    let a = tok.encode(&text, false).unwrap();
+    let after = |shared: usize, from: usize, n: usize| [&a[..shared], &a[from..from + n]].concat();
+    let prompts = [
+        // Two unrelated ones, so that no lane has anything else in its cache.
+        a[2000 + 100 * i..2100 + 100 * i].to_vec(),
+        a[1500 + 100 * i..1590 + 100 * i].to_vec(),
+        after(149, 1000 + 7 * i, 20 + i),
+        after(150, 700 + 9 * i, 900 - 200 * i),
+        after(150, 1200, 16),
+        after(149, 1300 + i, 25),
+        Vec::new(),
+        Vec::new(),
+    ];
+    let make = |(j, prompt)| {
+        let params = match (i + j) % 2 {
+            0 => SamplingParams::default(),
+            _ => SamplingParams { temperature: 0.6, top_p: 0.9, top_k: 20, seed: Some(3), ..Default::default() },
+        };
+        Case { prompt, tokens: 50 + 10 * ((i + j) % 4), params }
+    };
+    prompts.into_iter().enumerate().map(make).collect()
+}
+
+/// Serve `chats` on `lane` through its prefix cache. Returns the reused tokens of each as well.
+fn converse(gate: &LaneGate<MuseLanes>, lane: usize, chats: &[Case]) -> Vec<(usize, Output)> {
+    let mut done: Vec<(usize, Output)> = Vec::new();
+    let mut last = Vec::new();
+    for c in chats {
+        let mut prompt = c.prompt.clone();
+        if prompt.is_empty() {
+            prompt = [&last[..], &done.last().unwrap().1.0, &chats[0].prompt[..30]].concat();
+        }
+        let c = Case { prompt, tokens: c.tokens, params: c.params.clone() };
+        let turn = gate.turn();
+        let reuse = turn.run(|e| e.with_lane(lane, |e, cache| cache.prepare(e, &c.prompt))).unwrap().reuse;
+        let prefill = |e: &mut MuseLanes| {
+            e.with_lane(lane, |e, cache| {
+                let first = e.prefill(&c.prompt[reuse..])?;
+                cache.checkpoint_prompt(e)?;
+                Ok(first)
+            })
+        };
+        let (first, mut model) = turn.decode(lane, prefill).unwrap();
+        done.push((reuse, decode(&mut model, first, &c)));
+        last = c.prompt;
+    }
+    done
+}
+
+fn check_reuse(mode: ExecMode) {
+    let tok = BareTokenizer::from_dir(model_dir()).unwrap();
+    let chats: Vec<_> = (0..4).map(|i| chats(&tok, i)).collect();
+    for nvfp4 in [false, true] {
+        let (e, guard) = load(mode, nvfp4, true);
+        let identity =
+            MuseCacheIdentity::from_engine(&model_dir(), &e, mode, nvfp4, Some(&assistant_dir())).unwrap();
+        let gate = LaneGate::new(MuseLanes::new(e, 4, &guard, identity, 1, None).unwrap());
+        let want: Vec<_> = (0..4).map(|i| converse(&gate, i, &chats[i])).collect();
+        for shift in 0..3 {
+            let before = gate.peek(|e| e.rounds());
+            std::thread::scope(|s| {
+                for lane in 0..4 {
+                    let (gate, chats, want) = (&gate, &chats, &want);
+                    s.spawn(move || {
+                        let i = (lane + shift) % 4;
+                        let got = converse(gate, lane, &chats[i]);
+                        // The first two only clear the cache.
+                        for (j, (got, want)) in got.iter().zip(&want[i]).enumerate().skip(2) {
+                            let label = format!("{mode:?} nvfp4={nvfp4} lane={lane} chats={i} chat={j}");
+                            assert_eq!(got.0, want.0, "{label}: reused tokens");
+                            assert!(got.1.0 == want.1.0, "{label}: tokens differ");
+                            assert!(got.1.1 == want.1.1, "{label}: logits differ");
+                        }
+                    });
+                }
+            });
+            assert!(gate.peek(|e| e.rounds()).shared > before.shared);
+        }
+        let reused: Vec<Vec<_>> = want.iter().map(|w| w.iter().map(|r| r.0).collect()).collect();
+        println!("{mode:?} nvfp4={nvfp4}: identical with reuse {reused:?}");
+        assert!(reused.iter().all(|r| r[3..].iter().any(|&n| n > 0)));
+    }
+}
+
+#[test]
+#[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+fn lanes_that_reuse_prefixes_match_one_lane() {
+    check_reuse(ExecMode::Fast);
+    check_reuse(ExecMode::Exact);
 }

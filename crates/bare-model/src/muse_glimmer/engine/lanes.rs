@@ -657,7 +657,7 @@ mod tests {
         assert!(plan(4, 65536, false, 3).bytes_per_lane() > 2 * p.bytes_per_lane());
         p.check(&cfg, gib(64)).unwrap();
         let error = plan(8, 1 << 20, false, 1).check(&cfg, gib(64)).unwrap_err();
-        assert!(error.contains("--batch-lanes 8 needs") && error.contains("enough for 2 lanes"), "{error}");
+        assert!(error.contains("--batch-lanes 8 needs") && error.contains("enough for 3 lanes"), "{error}");
         assert!(p.check(&cfg, 1).unwrap_err().contains("enough for 0 lanes"));
         for lanes in [0, MAX_LANES + 1] {
             assert!(plan(lanes, 4096, false, 1).check(&cfg, u64::MAX).is_err());

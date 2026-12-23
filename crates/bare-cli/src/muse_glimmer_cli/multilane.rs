@@ -6,8 +6,10 @@ use super::*;
 use bare_model::muse_glimmer::cache::{LaneEngine, LaneGate, MuseLanes};
 use bare_server::{BatchInferenceBackend, BatchRequest};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::OnceLock;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::Duration;
 
 /// Lanes that no request holds, and when each was last used.
 struct Pool {
@@ -278,52 +280,98 @@ impl BatchInferenceBackend for MultiLaneBackend {
         self.lanes
     }
     fn run_batch(&mut self, jobs: Vec<BatchRequest>) {
-        let (counts, jobs): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| job.count_only);
-        for job in counts {
-            job.finish_count(self.prompt(&job.params, job.wire.as_ref()).map(|prompt| prompt.ids.len()));
-        }
-        for job in &jobs {
-            job.defer_choices();
-        }
+        self.run_batch_joinable(jobs, &mut |_, _| None);
+    }
+    fn run_batch_joinable(
+        &mut self,
+        jobs: Vec<BatchRequest>,
+        next: &mut dyn FnMut(&Self, Duration) -> Option<BatchRequest>,
+    ) {
         let this = &*self;
-        run_choices(&jobs, |job| job.choices, this.lanes, |job, index| this.serve(job, index));
+        // Counting needs no lane.
+        let start = |job: BatchRequest| {
+            if job.count_only {
+                job.finish_count(this.prompt(&job.params, job.wire.as_ref()).map(|prompt| prompt.ids.len()));
+                return None;
+            }
+            job.defer_choices();
+            Some(job)
+        };
+        let jobs = jobs.into_iter().filter_map(start).collect();
+        run_choices(
+            jobs,
+            |job| job.choices,
+            this.lanes,
+            &mut |wait| next(this, wait).and_then(start),
+            |job, index| this.serve(job, index),
+        );
     }
 }
 
+/// How often a free lane looks for a new request.
+const POLL: Duration = Duration::from_millis(2);
+
 /// Call `serve` for every choice of every job on up to `lanes` threads: first choices first,
 /// so that no job waits for the alternatives of another one. Stops with a job's choices once
-/// one returns false.
-fn run_choices<J: Sync>(
-    jobs: &[J],
+/// one returns false. Lanes that are left take jobs from `next` until all lanes are free.
+fn run_choices<J: Send + Sync>(
+    jobs: Vec<J>,
     choices: impl Fn(&J) -> usize,
     lanes: usize,
+    next: &mut dyn FnMut(Duration) -> Option<J>,
     serve: impl Fn(&J, usize) -> bool + Sync,
 ) {
-    let most = jobs.iter().map(&choices).max().unwrap_or(0);
-    let items: Vec<(usize, usize)> = (0..most)
-        .flat_map(|index| (0..jobs.len()).map(move |job| (job, index)))
-        .filter(|&(job, index)| index < choices(&jobs[job]))
+    /// Frees the lane even if its thread panics.
+    struct Done(mpsc::Sender<()>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let share = |job: J| (choices(&job), Arc::new((job, AtomicBool::new(false))));
+    let jobs: Vec<_> = jobs.into_iter().map(share).collect();
+    let most = jobs.iter().map(|job| job.0).max().unwrap_or(0);
+    let mut queue: VecDeque<_> = (0..most)
+        .flat_map(|index| jobs.iter().filter(move |job| index < job.0).map(move |job| (job.1.clone(), index)))
         .collect();
-    let failed: Vec<_> = jobs.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-    let next = AtomicUsize::new(0);
-    let work = || {
-        while let Some(&(job, index)) = items.get(next.fetch_add(1, Relaxed)) {
-            if !failed[job].load(Relaxed) && !serve(&jobs[job], index) {
-                failed[job].store(true, Relaxed);
+    drop(jobs);
+    let (done, finished) = mpsc::channel();
+    let mut running = 0;
+    let serve = &serve;
+    std::thread::scope(|s| loop {
+        running -= finished.try_iter().count();
+        while running < lanes {
+            let Some((job, index)) = queue.pop_front() else { break };
+            if job.1.load(Relaxed) {
+                continue;
             }
+            running += 1;
+            let done = Done(done.clone());
+            s.spawn(move || {
+                // Dropped in reverse order, so the job is gone before the lane counts as free.
+                let (_done, job) = (done, job);
+                if !serve(&job.0, index) {
+                    job.1.store(true, Relaxed);
+                }
+            });
         }
-    };
-    std::thread::scope(|s| {
-        for _ in 1..lanes.min(items.len()) {
-            s.spawn(work);
+        if running == 0 {
+            break;
         }
-        work();
+        if running == lanes {
+            let _ = finished.recv();
+            running -= 1;
+        } else if let Some(job) = next(POLL) {
+            let (n, job) = share(job);
+            queue.extend((0..n).map(|index| (job.clone(), index)));
+        }
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn prompts_go_to_the_lane_that_holds_their_conversation() {
@@ -350,7 +398,7 @@ mod tests {
         for lanes in [1, 2, 4] {
             let seen = Mutex::new(Vec::new());
             let (running, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
-            run_choices(&[1, 3, 2, 3], |&n| n, lanes, |&n, index| {
+            run_choices(vec![1, 3, 2, 3], |&n| n, lanes, &mut |_| None, |&n, index| {
                 peak.fetch_max(running.fetch_add(1, Relaxed) + 1, Relaxed);
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 seen.lock().unwrap().push((n, index));
@@ -363,6 +411,32 @@ mod tests {
             assert_eq!(seen, [(1, 0), (2, 0), (3, 0), (3, 0), (3, 1), (3, 1), (3, 2), (3, 2)]);
             assert!(peak.into_inner() <= lanes);
         }
-        run_choices(&[] as &[usize], |&n| n, 4, |_, _| true);
+        run_choices(Vec::<usize>::new(), |&n| n, 4, &mut |_| None, |_, _| true);
+    }
+
+    #[test]
+    fn a_free_lane_takes_a_job_while_another_one_runs() {
+        let (joined, waiting) = mpsc::channel();
+        let waiting = Mutex::new(waiting);
+        let mut later = vec!["third", "second"];
+        run_choices(
+            vec!["first"],
+            |_| 1,
+            2,
+            &mut |_| later.pop(),
+            |&job, _| {
+                match job {
+                    // Lasts until the others have come and gone on the second lane.
+                    "first" => {
+                        let waiting = waiting.lock().unwrap();
+                        let next = || waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+                        assert_eq!([next(), next()], ["second", "third"]);
+                    }
+                    job => joined.clone().send(job).unwrap(),
+                }
+                true
+            },
+        );
+        assert!(later.is_empty());
     }
 }
