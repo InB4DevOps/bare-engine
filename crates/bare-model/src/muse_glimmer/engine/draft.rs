@@ -1,5 +1,6 @@
 //! The assistant shares the target's raw embeddings, LM head and tile workspace.
 //! Its non-causal proposal KV is overwritten by causal target features on settle.
+use super::lanes::Lane;
 use super::*;
 use crate::codrafter::{
     CalibCandidate, MultiSourceSuffix, SessionCalibrator, SessionSuffixIndex, SuffixCandidate,
@@ -48,6 +49,15 @@ impl Draft {
     pub(super) fn kv_rings(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.layers.iter().map(|l| (l.k, l.v))
     }
+    /// Exchange the KV rings with those of another lane.
+    pub(super) fn swap_rings(&mut self, rings: &mut [[u64; 2]]) {
+        for (l, [k, v]) in self.layers.iter_mut().zip(rings) {
+            std::mem::swap(&mut l.k, k);
+            std::mem::swap(&mut l.v, v);
+        }
+    }
+    /// Layers, and bytes of one K or V ring.
+    pub(super) const RINGS: (usize, usize) = (5, DC * DH * 2);
     pub(super) const fn ring_rows() -> usize {
         DC
     }
@@ -305,6 +315,140 @@ impl Draft {
             rows as i32,
         )
     }
+
+    /// `context` after the settled tiles of several lanes, `rows` rows each. `taps` receives
+    /// the features of all of them, so that each matrix is read once.
+    pub(super) fn context_lanes(
+        &self,
+        e: &MuseGlimmerEngine,
+        lanes: &[&Lane],
+        taps: u64,
+        rows: usize,
+    ) -> Result<(), CudaError> {
+        let s = &e.stream;
+        let [x, k, v, ..] = self.temp;
+        let n = (lanes.len() * rows) as u32;
+        let fast = |m, k, x| e.fuse_as(ExecMode::Fast, m, k, x, n);
+        let bytes = rows * TAPS.len() * H * 2;
+        for (i, lane) in lanes.iter().enumerate() {
+            bare_cuda::copy_device_async(taps + (i * bytes) as u64, lane.taps, bytes, s)?;
+        }
+        fast(segments(std::slice::from_ref(&self.fc), &[x]), self.fc.k, taps)?;
+        self.dk
+            .reference_rms(s, n, x, self.hidden_norm, H as i32, 1e-5, x)?;
+        for (index, l) in self.layers.iter().enumerate() {
+            fast(segments(&l.proj[1..3], &[k, v]), H as i32, x)?;
+            for (i, lane) in lanes.iter().enumerate() {
+                let (k, v) = (row(k, DH, i * rows), row(v, DH, i * rows));
+                let [keys, values] = lane.draft_kv[index];
+                let (norm, cap) = (l.norms[3], DC as i32);
+                let base = lane.step + Step::BASE;
+                e.mg.draft_heads(s, k, norm, v, keys, values, cap, base, 0, 8, rows as u32)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `propose` for several lanes, which reads each matrix once. Up to `VERIFY_B / DRAFT_B`
+    /// lanes. Always uses the FAST projections: proposals never change the output.
+    pub(super) fn propose_lanes(
+        &self,
+        e: &MuseGlimmerEngine,
+        lanes: &[&Lane],
+        rows: usize,
+    ) -> Result<(), CudaError> {
+        assert!(lanes.len() * DRAFT_B <= VERIFY_B);
+        let s = &e.stream;
+        let (b, m, h) = (DRAFT_B as u32, DRAFT_B as i32, H as i32);
+        let n = b * lanes.len() as u32;
+        let [x, norm, tmp, q, _, _, _, attn, ff, up_out, _, head] = e.scratch;
+        let [k, v, conv, delta, hproj, topval, topid, sv, si, _] = self.temp;
+        let fast = |m, k, x| e.fuse_as(ExecMode::Fast, m, k, x, n);
+        let at = |p: u64, width: usize, lane: usize| row(p, width, lane * DRAFT_B);
+        let (w, sc, g) = (e.embed.w, e.embed.sc, e.embed.g);
+        for (i, lane) in lanes.iter().enumerate() {
+            e.mg.draft_embed(s, lane.step, MASK as i32, w, sc, g, at(x, H, i), b)?;
+        }
+        for (index, l) in self.layers.iter().enumerate() {
+            for a in 0..2 {
+                let (base, proj) = l.conv[a];
+                self.dk.reference_rms(s, n, x, l.norms[a], h, 1e-5, norm)?;
+                self.ik
+                    .linear_bf16_batched(s, norm, proj, n as i32, h, h / 4, delta)?;
+                // Convolutions mix the rows of one block.
+                let mix = |input: u64, stage: i32| {
+                    (0..lanes.len()).try_for_each(|i| {
+                        let (out, x) = (at(conv, H, i), at(input, H, i));
+                        let delta = at(delta, H / 4, i);
+                        self.dk
+                            .dyn_conv(s, out, x, base, delta, m, h, h / 16, 16, stage)
+                    })
+                };
+                mix(norm, 0)?;
+                if a == 0 {
+                    fast(segments(&l.proj[..3], &[q, k, v]), h, conv)?;
+                    for (i, lane) in lanes.iter().enumerate() {
+                        let [q, k, v] = [(q, Q), (k, DH), (v, DH)].map(|(p, w)| at(p, w, i));
+                        let [keys, values] = lane.draft_kv[index];
+                        let (cap, step) = (DC as i32, lane.step);
+                        e.mg.draft_heads(s, q, l.norms[2], 0, 0, 0, cap, step, 0, 32, b)?;
+                        e.mg.draft_heads(s, k, l.norms[3], v, keys, values, cap, step, 0, 8, b)?;
+                        let (out, window) = (at(attn, Q, i), WINDOW as i32);
+                        e.mg.draft_att(s, q, keys, values, out, step, cap, window, b)?;
+                    }
+                    fast(segments(&l.proj[3..4], &[tmp]), Q as i32, attn)?;
+                } else {
+                    fast(segments(&l.proj[4..6], &[ff, up_out]), h, conv)?;
+                    e.mg.swiglu(s, ff, up_out, n)?;
+                    fast(segments(&l.proj[6..7], &[tmp]), I as i32, ff)?;
+                }
+                mix(tmp, 1)?;
+                self.ik.residual_add2(s, x, conv, h * n as i32, x)?;
+            }
+        }
+        self.dk
+            .reference_rms(s, n, x, self.final_norm, h, 1e-5, norm)?;
+        let columns = self.columns;
+        let split = columns as i32 - (V - CONTROL) as i32;
+        let gap = (V - columns) as i32;
+        let mut columns_of_head = segments(std::slice::from_ref(&e.head), &[head]);
+        columns_of_head.end[0] = columns as i32;
+        (columns_of_head.split, columns_of_head.gap) = (split, gap);
+        fast(columns_of_head, h, norm)?;
+        self.ik
+            .linear_bf16_batched(s, norm, self.selector, n as i32, h, 256, hproj)?;
+        for (i, lane) in lanes.iter().enumerate() {
+            // Skip the anchor's row.
+            let first = i * DRAFT_B + 1;
+            let (count, logits) = (m - 1, e.device_logits);
+            let scores = (count as usize * columns) as u32;
+            e.mg.draft_logits(s, row(head, columns, first), logits, scores)?;
+            self.dk
+                .topk16(s, topval, topid, sv, si, logits, count, columns as i32, 128)?;
+            // A chain has to fit in the lane's share of the tile.
+            let chain = self.steps.min(rows - 1) as i32;
+            e.mg.draft_tree(
+                s,
+                lane.step,
+                topid,
+                topval,
+                row(hproj, 256, first),
+                self.pred,
+                self.succ,
+                V as i32,
+                split,
+                gap,
+                chain,
+                rows as i32,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Address of BF16 row `i` of `width` values.
+fn row(p: u64, width: usize, i: usize) -> u64 {
+    p + (i * width * 2) as u64
 }
 
 /// A success rate that starts at a prior and follows recent rounds.
@@ -508,6 +652,11 @@ impl Codrafter {
     fn query(&mut self, tail: &[u32], depth: usize, out: &mut Vec<SuffixCandidate>) {
         self.suffix
             .query_into(tail, BRANCHES, depth, &mut self.scratch, out);
+    }
+
+    /// Whether it also learns token successors.
+    pub(super) fn calibrates(&self) -> bool {
+        self.calib.is_some()
     }
 
     /// Whether `graft` may change a tree.
@@ -846,6 +995,7 @@ mod codrafter_tests {
                 path: vec![0],
                 lookup: false,
                 grafts: 0,
+                offset: 0,
             };
             c.observe(&round, &context);
             context.extend(&text[..20]);

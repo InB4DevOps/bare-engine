@@ -1,0 +1,442 @@
+//! `bare serve --batch-lanes 2..`: one thread per request on a shared engine.
+//!
+//! Requests of a batch run the same code as a single lane, except that a [`LaneGate`] orders
+//! their prompt chunks and lets one pass over the weights verify the tiles of all of them.
+use super::*;
+use bare_model::muse_glimmer::cache::{LaneEngine, LaneGate, MuseLanes};
+use bare_server::{BatchInferenceBackend, BatchRequest};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::Duration;
+
+/// Lanes that no request holds, and when each was last used.
+struct Pool {
+    free: Vec<bool>,
+    used: Vec<u64>,
+    clock: u64,
+}
+
+/// What a lane holds that a new prompt could reuse.
+#[derive(Clone, Copy)]
+struct Fit {
+    /// Tokens in common with the prompt.
+    shared: usize,
+    /// Tokens of the live conversation.
+    held: usize,
+}
+
+impl Pool {
+    fn new(lanes: usize) -> Self {
+        Self { free: vec![true; lanes], used: vec![0; lanes], clock: 0 }
+    }
+
+    /// Take the free lane that continues the prompt best, else the one unused for longest.
+    /// All chats share a few tokens, so a short match is not a conversation to continue.
+    fn take(&mut self, prompt: usize, fit: impl Fn(usize) -> Fit) -> Option<usize> {
+        let score = |i: usize| {
+            let Fit { shared, held } = fit(i);
+            if 2 * shared >= prompt.min(held.max(1)) { shared } else { 0 }
+        };
+        let free = (0..self.free.len()).filter(|&i| self.free[i]);
+        let lane = free.max_by_key(|&i| (score(i), std::cmp::Reverse((self.used[i], i))))?;
+        self.free[lane] = false;
+        Some(lane)
+    }
+
+    fn put(&mut self, lane: usize) {
+        self.clock += 1;
+        self.used[lane] = self.clock;
+        self.free[lane] = true;
+    }
+}
+
+/// A lane held by one request.
+struct Held<'a> {
+    pool: &'a Mutex<Pool>,
+    lane: usize,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).put(self.lane);
+    }
+}
+
+pub(crate) struct MultiLaneBackend {
+    /// Loaded for the first image. Dropped before the lanes release the CUDA context.
+    vision: Mutex<Option<MuseGlimmerVisionEncoder>>,
+    gate: LaneGate<MuseLanes>,
+    pool: Mutex<Pool>,
+    lanes: usize,
+    capacity: usize,
+    tok: Arc<BareTokenizer>,
+    dir: PathBuf,
+    guard: MemoryGuard,
+    model_id: String,
+    options: MuseOptions,
+    /// Loaded for the first constrained reply.
+    vocabulary: OnceLock<Result<TokenVocabulary, String>>,
+    decoded: DecodedImages,
+}
+
+impl Drop for MultiLaneBackend {
+    fn drop(&mut self) {
+        self.gate.peek(|e| {
+            let _ = e.ctx().set_current();
+        });
+    }
+}
+
+impl MultiLaneBackend {
+    pub(crate) fn load(
+        dir: &Path,
+        model_id: String,
+        opts: &crate::EngineOptions,
+        lanes: usize,
+    ) -> Result<Self, String> {
+        let draft = assistant(&opts.drafter_choice, opts.draft_steps, dir);
+        let options = MuseOptions::for_engine(opts)?;
+        let Loaded { engine, tok, guard, identity } = Loaded::new(dir, &options, &draft, lanes)?;
+        let capacity = engine.max_seq_len();
+        let slots = options.prefix_slots.unwrap_or(1);
+        let ssd = options.ssd_cache.clone();
+        let engine = MuseLanes::new(engine, lanes, &guard, identity, slots, ssd)?;
+        Ok(Self {
+            vision: Mutex::new(None),
+            gate: LaneGate::new(engine),
+            pool: Mutex::new(Pool::new(lanes)),
+            lanes,
+            capacity,
+            tok,
+            dir: dir.to_path_buf(),
+            guard,
+            model_id,
+            options,
+            vocabulary: OnceLock::new(),
+            decoded: DecodedImages::default(),
+        })
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub(crate) fn execution_label(&self) -> String {
+        let label = self.options.execution_label(self.gate.peek(|e| e.adapter_id()));
+        format!("{label}; batch-lanes={}", self.lanes)
+    }
+
+    fn prompt(&self, p: &GenerateParams, wire: Option<&WireChat>) -> Result<Prompt, String> {
+        let image = |src: &str| self.decoded.take(src).map_or_else(|| load_image(src), Ok);
+        request_prompt(&self.tok, p, wire, self.capacity, &image)
+    }
+
+    /// Hold the free lane that suits `ids` best. There is one, as no more threads than lanes run.
+    fn hold(&self, ids: &[u32]) -> Result<Held<'_>, String> {
+        let fits: Vec<Fit> = self.gate.peek(|e| {
+            (0..self.lanes).map(|i| Fit { shared: e.affinity(i, ids), held: e.pos(i) }).collect()
+        });
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let lane = pool.take(ids.len(), |i| fits[i]).ok_or("no free Muse Glimmer lane")?;
+        Ok(Held { pool: &self.pool, lane })
+    }
+
+    /// `Backend::generate` on one of the lanes. Also returns the lane, and whether its reply
+    /// contains reasoning, if the lane has something to store.
+    fn generate(
+        &self,
+        p: &GenerateParams,
+        wire: Option<&WireChat>,
+        cancelled: &dyn Fn() -> bool,
+        event: &mut dyn FnMut(StreamEvent) -> bool,
+    ) -> Result<(GenerateStats, Held<'_>, bool), String> {
+        let started = Instant::now();
+        let sampling = crate::sampling_params(p);
+        let Prompt { ids, images } = self.prompt(p, wire)?;
+        let (tools, choice) = request_tools(p)?;
+        let schema = request_schema(&p.response_format)?;
+        let forced = matches!(choice, MuseToolChoice::Required | MuseToolChoice::Named(_));
+        let mut guide = None;
+        if schema.is_some() || forced {
+            let vocabulary = self.vocabulary.get_or_init(|| TokenVocabulary::from_dir(&self.dir));
+            guide = MuseGuide::new(schema.as_ref(), tools, &choice, vocabulary.as_ref().map_err(Clone::clone)?);
+        }
+        let held = self.hold(&ids)?;
+        let lane = held.lane;
+        let gone = || Err("request cancelled".to_owned());
+        let turn = self.gate.turn();
+        if cancelled() {
+            return gone();
+        }
+        let pick = turn.run(|e| e.with_lane(lane, |e, cache| {
+            // A request that was cancelled may have left some.
+            e.set_visual_rows(Vec::new())?;
+            cache.prepare(e, &ids)
+        }))?;
+        let cached_tokens = pick.reuse;
+        if cancelled() || !event(StreamEvent::Start { prompt_tokens: ids.len(), cached_tokens }) {
+            return gone();
+        }
+        if !images.is_empty() {
+            turn.run(|e| e.with_lane(lane, |e, _| {
+                let mut vision = self.vision.lock().unwrap_or_else(|e| e.into_inner());
+                let rows = visual_rows(&mut vision, e, &self.dir, &self.guard, &images, cached_tokens)?;
+                e.set_visual_rows(rows)
+            }))?;
+        }
+        let rest = &ids[cached_tokens..];
+        let (head, last) = rest.split_at((rest.len() - 1) / self.options.prefill_chunk * self.options.prefill_chunk);
+        for chunk in head.chunks(self.options.prefill_chunk) {
+            if cancelled() {
+                return gone();
+            }
+            turn.run(|e| e.with_lane(lane, |e, _| prefill_chunk(e, chunk)))?;
+            if !event(StreamEvent::PrefillTokens(chunk.len())) {
+                return gone();
+            }
+        }
+        if cancelled() {
+            return gone();
+        }
+        let ((first, before), mut model) = turn.decode(lane, |e| {
+            let first = e.with_lane(lane, |e, cache| {
+                let first = e.prefill(last)?;
+                e.set_visual_rows(Vec::new())?;
+                cache.checkpoint_prompt(e)?;
+                Ok(first)
+            })?;
+            Ok((first, e.draft_counts(lane)))
+        })?;
+        if !event(StreamEvent::PrefillTokens(last.len())) {
+            return gone();
+        }
+        let replied = Replied::generate(
+            &mut model, &self.tok, &ids, first, p, &sampling, guide.as_mut(), (tools, choice),
+            cancelled, event, started,
+        );
+        // Other lanes need not wait for this one any longer.
+        drop(model);
+        let replied = replied?;
+        let (_, reply) = replied.result?;
+        let after = self.gate.peek(|e| e.draft_counts(lane));
+        Ok((request_stats(reply, ids.len(), &pick, before, after), held, replied.reasoning))
+    }
+
+    /// Serve one choice. Returns false if the rest of the job's choices are pointless.
+    fn serve(&self, job: &BatchRequest, index: usize) -> bool {
+        if !job.dispatch_choice(index) {
+            return false;
+        }
+        let params = job.choice_params(index);
+        let run = || {
+            self.generate(&params, job.wire.as_ref(), &|| job.is_cancelled(), &mut |e| job.event(index, e))
+        };
+        // A panic must fail this request only.
+        let result = catch_unwind(AssertUnwindSafe(run))
+            .unwrap_or_else(|_| Err("the Muse Glimmer lane panicked".into()));
+        let (result, held) = match result {
+            Ok((stats, held, reasoning)) => (Ok(stats), Some((held, reasoning))),
+            Err(e) => (Err(e), None),
+        };
+        let delivered = job.finish(index, result);
+        let Some((held, reasoning)) = held else { return false };
+        if self.options.ssd_cache.is_some() {
+            let store = || {
+                let turn = self.gate.turn();
+                turn.run(|e| e.with_lane(held.lane, |e, cache| cache.finish_turn(e, reasoning)))
+            };
+            let stored = catch_unwind(AssertUnwindSafe(store)).unwrap_or_else(|_| Err("panic".into()));
+            job.record_post_turn_spill(stored.unwrap_or_else(|e| {
+                eprintln!("[muse-prefix-cache] SSD spill failed: {e}");
+                false
+            }));
+        }
+        delivered
+    }
+}
+
+impl BatchInferenceBackend for MultiLaneBackend {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+    fn max_seq_len(&self) -> Option<usize> {
+        Some(self.capacity)
+    }
+    fn default_reasoning_effort() -> Option<f32> {
+        Some(DEFAULT_EFFORT)
+    }
+    fn uses_ordered_chat(&self) -> bool {
+        true
+    }
+    fn validate_response_format(format: &ResponseFormat) -> Result<(), String> {
+        request_schema(format).map(|_| ())
+    }
+    fn request_validator(&self) -> RequestValidator {
+        validator(self.tok.clone(), self.capacity, self.decoded.clone())
+    }
+    fn max_batch_size(&self) -> usize {
+        self.lanes
+    }
+    fn run_batch(&mut self, jobs: Vec<BatchRequest>) {
+        self.run_batch_joinable(jobs, &mut |_, _| None);
+    }
+    fn run_batch_joinable(
+        &mut self,
+        jobs: Vec<BatchRequest>,
+        next: &mut dyn FnMut(&Self, Duration) -> Option<BatchRequest>,
+    ) {
+        let this = &*self;
+        // Counting needs no lane.
+        let start = |job: BatchRequest| {
+            if job.count_only {
+                job.finish_count(this.prompt(&job.params, job.wire.as_ref()).map(|prompt| prompt.ids.len()));
+                return None;
+            }
+            job.defer_choices();
+            Some(job)
+        };
+        let jobs = jobs.into_iter().filter_map(start).collect();
+        run_choices(
+            jobs,
+            |job| job.choices,
+            this.lanes,
+            &mut |wait| next(this, wait).and_then(start),
+            |job, index| this.serve(job, index),
+        );
+    }
+}
+
+/// How often a free lane looks for a new request.
+const POLL: Duration = Duration::from_millis(2);
+
+/// Call `serve` for every choice of every job on up to `lanes` threads: first choices first,
+/// so that no job waits for the alternatives of another one. Stops with a job's choices once
+/// one returns false. Lanes that are left take jobs from `next` until all lanes are free.
+fn run_choices<J: Send + Sync>(
+    jobs: Vec<J>,
+    choices: impl Fn(&J) -> usize,
+    lanes: usize,
+    next: &mut dyn FnMut(Duration) -> Option<J>,
+    serve: impl Fn(&J, usize) -> bool + Sync,
+) {
+    /// Frees the lane even if its thread panics.
+    struct Done(mpsc::Sender<()>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let share = |job: J| (choices(&job), Arc::new((job, AtomicBool::new(false))));
+    let jobs: Vec<_> = jobs.into_iter().map(share).collect();
+    let most = jobs.iter().map(|job| job.0).max().unwrap_or(0);
+    let mut queue: VecDeque<_> = (0..most)
+        .flat_map(|index| jobs.iter().filter(move |job| index < job.0).map(move |job| (job.1.clone(), index)))
+        .collect();
+    drop(jobs);
+    let (done, finished) = mpsc::channel();
+    let mut running = 0;
+    let serve = &serve;
+    std::thread::scope(|s| loop {
+        running -= finished.try_iter().count();
+        while running < lanes {
+            let Some((job, index)) = queue.pop_front() else { break };
+            if job.1.load(Relaxed) {
+                continue;
+            }
+            running += 1;
+            let done = Done(done.clone());
+            s.spawn(move || {
+                // Dropped in reverse order, so the job is gone before the lane counts as free.
+                let (_done, job) = (done, job);
+                if !serve(&job.0, index) {
+                    job.1.store(true, Relaxed);
+                }
+            });
+        }
+        if running == 0 {
+            break;
+        }
+        if running == lanes {
+            let _ = finished.recv();
+            running -= 1;
+        } else if let Some(job) = next(POLL) {
+            let (n, job) = share(job);
+            queue.extend((0..n).map(|index| (job.clone(), index)));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn prompts_go_to_the_lane_that_holds_their_conversation() {
+        let mut pool = Pool::new(3);
+        let fit = |shared: [usize; 3], held: [usize; 3]| move |i: usize| Fit { shared: shared[i], held: held[i] };
+        // Nothing to reuse: lanes in order.
+        assert_eq!(pool.take(100, fit([0; 3], [0; 3])), Some(0));
+        assert_eq!(pool.take(100, fit([0; 3], [0; 3])), Some(1));
+        pool.put(1);
+        pool.put(0);
+        // A shared header is no reason to drop a conversation while a lane is empty.
+        assert_eq!(pool.take(500, fit([20, 20, 0], [400, 900, 0])), Some(2));
+        pool.put(2);
+        // The next turn, whose reasoning the client dropped.
+        assert_eq!(pool.take(500, fit([20, 450, 20], [400, 900, 30])), Some(1));
+        // A better lane is busy. Otherwise the oldest one.
+        assert_eq!(pool.take(500, fit([20, 450, 20], [400, 900, 300])), Some(0));
+        assert_eq!(pool.take(500, fit([20, 450, 20], [400, 900, 300])), Some(2));
+        assert_eq!(pool.take(500, fit([0; 3], [0; 3])), None);
+    }
+
+    #[test]
+    fn choices_run_in_waves_and_stop_with_their_job() {
+        for lanes in [1, 2, 4] {
+            let seen = Mutex::new(Vec::new());
+            let (running, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            run_choices(vec![1, 3, 2, 3], |&n| n, lanes, &mut |_| None, |&n, index| {
+                peak.fetch_max(running.fetch_add(1, Relaxed) + 1, Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                seen.lock().unwrap().push((n, index));
+                running.fetch_sub(1, Relaxed);
+                n != 2
+            });
+            let mut seen = seen.into_inner().unwrap();
+            seen.sort_unstable();
+            seen.retain(|&item| item != (2, 1) || lanes == 1);
+            assert_eq!(seen, [(1, 0), (2, 0), (3, 0), (3, 0), (3, 1), (3, 1), (3, 2), (3, 2)]);
+            assert!(peak.into_inner() <= lanes);
+        }
+        run_choices(Vec::<usize>::new(), |&n| n, 4, &mut |_| None, |_, _| true);
+    }
+
+    #[test]
+    fn a_free_lane_takes_a_job_while_another_one_runs() {
+        let (joined, waiting) = mpsc::channel();
+        let waiting = Mutex::new(waiting);
+        let mut later = vec!["third", "second"];
+        run_choices(
+            vec!["first"],
+            |_| 1,
+            2,
+            &mut |_| later.pop(),
+            |&job, _| {
+                match job {
+                    // Lasts until the others have come and gone on the second lane.
+                    "first" => {
+                        let waiting = waiting.lock().unwrap();
+                        let next = || waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+                        assert_eq!([next(), next()], ["second", "third"]);
+                    }
+                    job => joined.clone().send(job).unwrap(),
+                }
+                true
+            },
+        );
+        assert!(later.is_empty());
+    }
+}
