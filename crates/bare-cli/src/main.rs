@@ -56,7 +56,7 @@ fn top_level_help() -> String {
     format!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|solospec[:dir]|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=16>             Qwen4 paged lanes (Inkling maximum 8)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|solospec[:dir]|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=16>             Qwen4 paged lanes (Inkling and Muse Glimmer maximum 8)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version\n\n\
 THEME:\n    --theme <dark|light>  Theme for chat, monitor, bench and serve (this run only)\n    BARE_THEME            Same, from the environment\n    bare theme <name>     Save a theme for future runs (default: dark)"
     )
@@ -156,6 +156,114 @@ mod context_flags {
             assert_eq!(super::parse_context_tokens(&args, &mut i).unwrap(), expected);
             assert_eq!(i, 1);
         }
+    }
+}
+
+const DEFAULT_DUMP_SHARD_TOKENS: usize = 32768;
+const DEFAULT_DUMP_TOP_K: usize = 16;
+
+/// `--dump-dflash-features` and its companion flags (`bare run` only).
+#[derive(Clone, Debug, Default)]
+struct DumpFlags {
+    dir: Option<PathBuf>,
+    shard_tokens: Option<usize>,
+    top_k: Option<usize>,
+    corpus: Option<PathBuf>,
+}
+
+impl DumpFlags {
+    fn parse_flag(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
+        match args[*i].as_str() {
+            "--dump-dflash-features" => {
+                self.dir = Some(PathBuf::from(parse_str_flag(
+                    args,
+                    i,
+                    "--dump-dflash-features",
+                )?))
+            }
+            "--dump-shard-tokens" => {
+                let value = parse_u64_flag(args, i, "--dump-shard-tokens")?;
+                self.shard_tokens = Some(
+                    usize::try_from(value)
+                        .map_err(|_| "--dump-shard-tokens is too large".to_owned())?,
+                );
+            }
+            "--dump-top-k" => {
+                let value = parse_u64_flag(args, i, "--dump-top-k")?;
+                self.top_k = Some(
+                    usize::try_from(value)
+                        .map_err(|_| "--dump-top-k is too large".to_owned())?,
+                );
+            }
+            "--dump-corpus" => {
+                self.corpus = Some(PathBuf::from(parse_str_flag(args, i, "--dump-corpus")?))
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn requested(&self) -> bool {
+        self.dir.is_some()
+            || self.shard_tokens.is_some()
+            || self.top_k.is_some()
+            || self.corpus.is_some()
+    }
+
+    fn validate_common(&self) -> Result<(), String> {
+        if !self.requested() {
+            return Ok(());
+        }
+        if self.dir.is_none() {
+            for (present, flag) in [
+                (self.shard_tokens.is_some(), "--dump-shard-tokens"),
+                (self.top_k.is_some(), "--dump-top-k"),
+                (self.corpus.is_some(), "--dump-corpus"),
+            ] {
+                if present {
+                    return Err(format!("{flag} requires --dump-dflash-features"));
+                }
+            }
+            return Err("--dump-dflash-features requires an output directory".into());
+        }
+        if self.shard_tokens == Some(0) {
+            return Err("--dump-shard-tokens must be at least 1".into());
+        }
+        if let Some(top_k) = self.top_k {
+            if top_k > 202048 {
+                return Err(format!(
+                    "--dump-top-k must be between 0 and 202048, got {top_k}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_source(&self, prompt_explicit: bool, prompt_file: Option<&Path>) -> Result<(), String> {
+        if !self.requested() {
+            return Ok(());
+        }
+        if self.corpus.is_some() && (prompt_explicit || prompt_file.is_some()) {
+            return Err("--dump-corpus cannot be combined with --prompt or --prompt-file".into());
+        }
+        if self.corpus.is_none() && !prompt_explicit && prompt_file.is_none() {
+            return Err("--dump-dflash-features requires --prompt, --prompt-file or --dump-corpus".into());
+        }
+        Ok(())
+    }
+
+    fn validate(&self, prompt_explicit: bool, prompt_file: Option<&Path>) -> Result<(), String> {
+        self.validate_common()?;
+        self.validate_source(prompt_explicit, prompt_file)
+    }
+
+    fn config(&self) -> Option<muse_glimmer_cli::DumpConfig> {
+        Some(muse_glimmer_cli::DumpConfig {
+            dir: self.dir.clone()?,
+            shard_tokens: self.shard_tokens.unwrap_or(DEFAULT_DUMP_SHARD_TOKENS),
+            top_k: self.top_k.unwrap_or(DEFAULT_DUMP_TOP_K),
+            corpus: self.corpus.clone(),
+        })
     }
 }
 
@@ -1190,6 +1298,9 @@ fn run_inference(args: &[String]) -> Result<(), String> {
     let mut muse_ssd_bytes: Option<u64> = None;
     let mut nvfp4_kv = false;
     let mut show_thinking = false;
+    let mut dump_flags = DumpFlags::default();
+    let mut prompt_given = false;
+    let mut prompt_file: Option<PathBuf> = None;
 
     let mut qwen35_flags = qwen35_cli::TargetOnlyFlags::default();
     let mut mtp = 0;
@@ -1202,13 +1313,23 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             || codrafter.parse_flag(args, &mut i)?
             || muse_glimmer_cli::parse_codrafter(&mut use_codrafter, &args[i])
             || muse_glimmer_cli::parse_verify_width(&mut verify_width, args, &mut i)?
+            || dump_flags.parse_flag(args, &mut i)?
         {
             i += 1;
             continue;
         }
         match args[i].as_str() {
             "--mtp" | "-mtp" => mtp = parse_mtp_flag(args, &mut i)?,
-            "--prompt" => prompt = parse_str_flag(args, &mut i, "--prompt")?,
+            "--prompt" => {
+                prompt = parse_str_flag(args, &mut i, "--prompt")?;
+                prompt_given = true;
+            }
+            "--prompt-file" => {
+                if prompt_file.is_some() {
+                    return Err("--prompt-file may be specified only once".into());
+                }
+                prompt_file = Some(PathBuf::from(parse_str_flag(args, &mut i, "--prompt-file")?));
+            }
             "--image" => images.push(parse_str_flag(args, &mut i, "--image")?),
             "--max-tokens" => {
                 max_tokens = parse_u64_flag(args, &mut i, "--max-tokens")? as usize;
@@ -1282,7 +1403,10 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             "--spec" => use_spec = true,
             "-h" | "--help" => {
                 println!(
-                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--nvfp4-kv] [--show-thinking] [--adapter <local-file> (Muse Glimmer projection)] [--workspace-index <path[,path]>] [--codrafter] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>]"
+                    "USAGE: bare run <model_dir_or_hf_repo> [--prompt <text>] [--prompt-file <path>] [--image <path_or_url>] [--max-tokens <N>] [--max-seq-len <N>] [--draft-steps <auto|1..=7> (Muse Glimmer: 1..=15)] [--prefill-chunk <1..=4096>] [--exact-prefill] [--temperature <F>] [--top-p <F>] [--top-k <N>] [--presence-penalty <F>] [--repetition-penalty <F>] [--seed <N>] [--stop <S>] [--reasoning-effort <level>] [--raw] [--system <text>] [--json-schema <spec>] [-mtp <1..=3> (qwen3_5); --mtp defaults to 1] [--spec | --drafter <dflash2|dspark|solospec[:dir]|path>] [--fp8-dense] [--mode <exact|fast>] [--shortlist-len <N> (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)] [--no-shortlist] [--prefix-slots <auto|N>] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>] [--nvfp4-kv] [--show-thinking] [--adapter <local-file> (Muse Glimmer projection)] [--workspace-index <path[,path]>] [--codrafter] [--codrafter-calib] [--no-codrafter] [--verify-width <16|32|48|64>] [--dump-dflash-features <dir> [--dump-corpus <jsonl>] [--dump-shard-tokens <N> (default 32768)] [--dump-top-k <K> (default 16; 0 disables logits)]]"
+                );
+                println!(
+                    "Muse Glimmer feature dump: --dump-dflash-features requires --drafter dflash2 (or an assistant checkpoint path), teacher-forces --prompt, --prompt-file or --dump-corpus JSONL lines ({{\"text\": \"...\"}} or {{\"token_ids\": [...]}}), resets KV per document, and writes atomic BAREDF2 v1 shards + manifest.json with taps [1, 13, 25, 37, 49] and post-softcap FP32 top-k logits."
                 );
                 return Ok(());
             }
@@ -1294,8 +1418,21 @@ fn run_inference(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    if prompt_file.is_some() && prompt_given {
+        return Err("--prompt and --prompt-file cannot be combined".into());
+    }
+    dump_flags.validate_common()?;
+    if let Some(path) = &prompt_file {
+        prompt = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     let model_spec = model_dir.ok_or_else(|| String::from("usage: bare run <model_dir_or_hf_repo> ..."))?;
     let (dir, kind) = resolve_decode_model(&model_spec, &drafter_choice, use_spec, mtp)?;
+    if kind != ModelKind::MuseGlimmer && dump_flags.requested() {
+        return Err("--dump-dflash-features requires Muse Glimmer".into());
+    }
+    if kind == ModelKind::MuseGlimmer {
+        dump_flags.validate(prompt_given, prompt_file.as_deref())?;
+    }
     check_model_flags(kind, draft_steps, adapter.as_deref())?;
     codrafter.check_model(kind)?;
     muse_glimmer_cli::check_codrafter(use_codrafter, kind)?;
@@ -1340,6 +1477,10 @@ fn run_inference(args: &[String]) -> Result<(), String> {
             verify_width,
         );
         options.validate()?;
+        if let Some(dump) = dump_flags.config() {
+            let request = if dump.corpus.is_some() { None } else { Some(request) };
+            return muse_glimmer_cli::dump_features(&dir, options, draft, dump, request);
+        }
         return muse_glimmer_cli::run(&dir, options, draft, request, &sampling);
     }
     if kind == ModelKind::Qwen35 {
@@ -5561,7 +5702,7 @@ mod bench_http_tests {
         assert!(text.contains("ctx-live"), "{text}");
         assert!(text.contains("unknown   ·   DFlash2"), "{text}");
         assert!(text.contains("DFlash2 / spec on"), "{text}");
-        assert!(text.contains("bare v0.10.2"), "{text}");
+        assert!(text.contains("bare v0.11.0"), "{text}");
         assert!(!text.contains("BARE_BENCH_JSON"));
 
         let report: serde_json::Value =
@@ -5569,7 +5710,7 @@ mod bench_http_tests {
         assert_eq!(report["model"], serde_json::json!("ctx-live"));
         assert_eq!(report["quant"], serde_json::json!("unknown"));
         assert_eq!(report["spec"], serde_json::json!(true));
-        assert_eq!(report["bare_version"], serde_json::json!("0.10.2"));
+        assert_eq!(report["bare_version"], serde_json::json!("0.11.0"));
         assert_eq!(report["date"].as_str().unwrap().len(), 10);
         assert_eq!(report["max_ctx"], serde_json::json!(200));
         assert_eq!(report["iters"], serde_json::json!(3));
@@ -5816,5 +5957,136 @@ mod sampling_default_cli_tests {
         for (flag, _) in SAMPLING_DEFAULT_FLAGS {
             assert!(args.iter().any(|a| a == flag), "{flag}");
         }
+    }
+}
+
+#[cfg(test)]
+mod dump_features_cli_tests {
+    use super::*;
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn parse(args: &[&str]) -> (DumpFlags, usize) {
+        let args = strings(args);
+        let mut flags = DumpFlags::default();
+        let mut i = 0;
+        while i < args.len() {
+            assert!(flags.parse_flag(&args, &mut i).unwrap(), "{args:?}");
+            i += 1;
+        }
+        flags.validate(true, None).unwrap();
+        let config = flags.config().unwrap();
+        assert_eq!(config.dir, PathBuf::from("/tmp/dump-out"));
+        (flags, config.shard_tokens)
+    }
+
+    #[test]
+    fn dump_flags_default_and_parse() {
+        let args = strings(&[
+            "--dump-dflash-features",
+            "/tmp/dump-out",
+            "--dump-shard-tokens",
+            "128",
+            "--dump-top-k",
+            "0",
+        ]);
+        let mut flags = DumpFlags::default();
+        let mut i = 0;
+        for expected in [true, true, true] {
+            assert_eq!(flags.parse_flag(&args, &mut i).unwrap(), expected);
+            i += 1;
+        }
+        flags.validate(true, None).unwrap();
+        let config = flags.config().unwrap();
+        assert_eq!(config.dir, PathBuf::from("/tmp/dump-out"));
+        assert_eq!(config.shard_tokens, 128);
+        assert_eq!(config.top_k, 0);
+        assert_eq!(config.corpus, None);
+
+        let (_, shard_tokens) = parse(&["--dump-dflash-features", "/tmp/dump-out"]);
+        assert_eq!(shard_tokens, DEFAULT_DUMP_SHARD_TOKENS);
+        let mut flags = DumpFlags::default();
+        let mut i = 0;
+        flags
+            .parse_flag(&strings(&["--dump-dflash-features", "/tmp/dump-out"]), &mut i)
+            .unwrap();
+        assert_eq!(flags.config().unwrap().top_k, DEFAULT_DUMP_TOP_K);
+    }
+
+    #[test]
+    fn dump_flags_validate_required_combinations_and_values() {
+        let flags = DumpFlags::default();
+        assert!(!flags.requested());
+        flags.validate(false, None).unwrap();
+
+        for args in [
+            &["--dump-corpus", "/tmp/corpus.jsonl"][..],
+            &["--dump-shard-tokens", "4"],
+            &["--dump-top-k", "16"],
+        ] {
+            let args = strings(args);
+            let mut flags = DumpFlags::default();
+            let mut i = 0;
+            flags.parse_flag(&args, &mut i).unwrap();
+            let error = flags.validate(true, None).unwrap_err();
+            assert!(error.contains("requires --dump-dflash-features"), "{error}");
+        }
+
+        let mut flags = DumpFlags::default();
+        let args = strings(&["--dump-dflash-features", "/tmp/out"]);
+        flags.parse_flag(&args, &mut 0).unwrap();
+        let error = flags.validate(false, None).unwrap_err();
+        assert!(error.contains("requires --prompt, --prompt-file or --dump-corpus"), "{error}");
+
+        let mut flags = DumpFlags::default();
+        let args = strings(&["--dump-dflash-features", "/tmp/out", "--dump-corpus", "/tmp/c"]);
+        flags.parse_flag(&args, &mut 0).unwrap();
+        let mut i = 2;
+        flags.parse_flag(&args, &mut i).unwrap();
+        flags.validate(false, Some(Path::new("/tmp/prompt"))).unwrap_err();
+
+        for (args, needle) in [
+            (
+                &["--dump-dflash-features", "/tmp/out", "--dump-shard-tokens", "0"][..],
+                "--dump-shard-tokens must be at least 1",
+            ),
+            (
+                &["--dump-dflash-features", "/tmp/out", "--dump-top-k", "202049"][..],
+                "--dump-top-k must be between 0 and 202048",
+            ),
+            (
+                &["--dump-dflash-features", "/tmp/out", "--dump-corpus", "/tmp/c"][..],
+                "cannot be combined with --prompt",
+            ),
+        ] {
+            let args = strings(args);
+            let mut flags = DumpFlags::default();
+            let mut i = 0;
+            while i < args.len() {
+                flags.parse_flag(&args, &mut i).unwrap();
+                i += 1;
+            }
+            let error = flags.validate(true, None).unwrap_err();
+            assert!(error.contains(needle), "{args:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn non_muse_models_reject_dump_dflash_features() {
+        let dir = std::env::temp_dir().join(format!("bare-dump-non-muse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen3_5"}"#).unwrap();
+        let args = strings(&[
+            dir.to_str().unwrap(),
+            "--dump-dflash-features",
+            "/tmp/bare-dump-never",
+            "--prompt",
+            "hello",
+        ]);
+        let error = run_inference(&args).unwrap_err();
+        assert_eq!(error, "--dump-dflash-features requires Muse Glimmer");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
