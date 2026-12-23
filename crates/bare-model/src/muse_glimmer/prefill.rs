@@ -1,6 +1,6 @@
 //! Wide prefill tiles, execution modes and the KV format of the global layers.
 use super::*;
-use bare_cuda::muse_glimmer_kernels::{Attention, FastProjection, WIDE_STEP_ROWS};
+use bare_cuda::muse_glimmer_kernels::{Attention, FastProjection};
 
 /// Rows per prefill tile. Every tile reads all packed weights from DRAM once
 /// (14 GB), so this bounds the bandwidth cost per token.
@@ -153,41 +153,11 @@ impl MuseGlimmerEngine {
         let s = &self.stream;
         let k = outs[0].0.k as u32;
         if self.prefill.mode == ExecMode::Fast {
-            // o_proj and DFlash-2's fc take BF16 activations.
-            if let &[(m, y)] = outs {
-                let mat = (Self::fast(m, y), m.n as u32);
-                return self.mg.fast_projections(s, x, &[mat], k, rows);
-            }
-            // Q/K/V/gate share one input with dynamic per-16 scales.
-            let quant = self.scratch[10];
-            self.mg.pack_nvfp4(s, x, quant, k, rows, 1.0)?;
-            if rows > WIDE_STEP_ROWS {
-                // Both tensor maps in a pair use the same output width.
-                let pair = |(a, y): (&Matrix, u64), (b, z): (&Matrix, u64)| {
-                    self.mg.fast_pair(
-                        s,
-                        quant,
-                        Self::fast(a, y),
-                        Self::fast(b, z),
-                        k,
-                        a.n as u32,
-                        rows,
-                    )
-                };
-                match *outs {
-                    [q, key, v, gate] if q.0.n == gate.0.n && key.0.n == v.0.n => {
-                        pair(q, gate)?;
-                        return pair(key, v);
-                    }
-                    [key, v] if key.0.n == v.0.n => return pair(key, v),
-                    _ => {}
-                }
-            }
-            for &(m, y) in outs {
-                self.mg
-                    .fast_mlp(s, quant, Self::fast(m, y), None, k, m.n as u32, rows)?;
-            }
-            return Ok(());
+            let mats: Vec<_> = outs
+                .iter()
+                .map(|&(m, y)| (Self::fast(m, y), m.n as u32))
+                .collect();
+            return self.mg.fast_projections(s, x, &mats, k, rows);
         }
         let packed = self.scratch[10];
         let step = (TILE_ROWS * I / k as usize / 32 * 32).min(rows as usize);
@@ -468,69 +438,6 @@ mod tests {
 
     fn prompt(n: usize) -> Vec<u32> {
         (0..n as u32).map(|i| (i * 131 + 43) % 190111).collect()
-    }
-
-    #[test]
-    #[ignore = "requires GB10 and MUSE_GLIMMER_DIR"]
-    fn muse_glimmer_fast_wide_single_keeps_bf16_activations() {
-        let mut e = load(128, false);
-        e.set_exec_mode(ExecMode::Fast).unwrap();
-        let m = &e.layers[0].proj[4];
-        let [actual, expected, _, x, ..] = e.scratch;
-        let rows = 65;
-        let input: Vec<_> = (0..rows * Q)
-            .flat_map(|i| (0x3f00 + (i % 127) as u16).to_ne_bytes())
-            .collect();
-        bare_cuda::copy_to_device_sync(x, &input).unwrap();
-        e.wide_linear(m, x, actual, rows as u32).unwrap();
-        e.mg
-            .fast_projections(
-                &e.stream,
-                x,
-                &[(MuseGlimmerEngine::fast(m, expected), H as u32)],
-                Q as u32,
-                rows as u32,
-            )
-            .unwrap();
-        e.stream.synchronize().unwrap();
-        let read = |ptr| {
-            let mut out = vec![0; rows * H * 2];
-            bare_cuda::copy_from_device_sync(&mut out, ptr).unwrap();
-            out
-        };
-        assert!(
-            read(actual) == read(expected),
-            "o_proj lost BF16 input precision"
-        );
-    }
-
-    #[test]
-    #[ignore = "requires GB10 and MUSE_GLIMMER_DIR"]
-    fn muse_glimmer_fast_wide_mixed_widths_preserve_all_columns() {
-        let mut e = load(128, false);
-        e.set_exec_mode(ExecMode::Fast).unwrap();
-        let p = &e.layers[0].proj;
-        let [x, _, _, q, k, v, gate, other, ..] = e.scratch;
-        let rows = 65;
-        let input = 0x3f80_u16.to_ne_bytes().repeat(rows * H);
-        bare_cuda::copy_to_device_sync(x, &input).unwrap();
-        let read = |ptr| {
-            e.stream.synchronize().unwrap();
-            let mut out = vec![0; rows * Q * 2];
-            bare_cuda::copy_from_device_sync(&mut out, ptr).unwrap();
-            out
-        };
-        e.wide_linears(x, &[(&p[0], q), (&p[3], gate)], rows as u32)
-            .unwrap();
-        let expected = read(q);
-        let short = [(&p[1], k), (&p[0], other)];
-        let outer = [(&p[1], k), (&p[1], v), (&p[2], gate), (&p[0], other)];
-        let inner = [(&p[0], q), (&p[2], v), (&p[0], other), (&p[3], gate)];
-        for (case, outs) in [("K+Q", &short[..]), ("outer", &outer), ("inner", &inner)] {
-            bare_cuda::copy_to_device_sync(other, &vec![0; expected.len()]).unwrap();
-            e.wide_linears(x, outs, rows as u32).unwrap();
-            assert!(read(other) == expected, "{case} pair truncated Q");
-        }
     }
 
     /// Every K and V byte a later token can read.

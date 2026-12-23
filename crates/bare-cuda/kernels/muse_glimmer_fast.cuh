@@ -1,6 +1,6 @@
-// BARE FAST prefill projections. Q/K/V/gate share dynamically quantized NVFP4
-// activations. The MLP uses calibrated scales; o_proj and DFlash-2's fc keep
-// BF16 inputs. All accumulate in FP32. EXACT never launches these kernels.
+// BARE FAST prefill projections. The formats match EXACT (FP4 E2M1 operands,
+// E4M3 block scales, BF16 activations, FP32 accumulators), but Tensor Cores add
+// the terms in another order. ExecMode::Exact never launches these kernels.
 #include <cuda.h>
 
 #include "nvfp4_mma.cuh"
@@ -80,9 +80,9 @@ __device__ __forceinline__ void load_weights(uint4 (*b)[8], uint4 *sb, const Map
 
 // 128 tokens x 128 channels, or 64 channels each of gate and up. One warp
 // feeds two stages with TMA; eight warps multiply 64 tokens x 4 channel tiles.
-template <bool Fused, bool Striped = false, bool Six = false, bool Pair = false>
+template <bool Fused, bool Striped = false, bool Six = false>
 __device__ __forceinline__ void mlp(const Maps *maps, const float *g, const float *ug, bf *out,
-                                    int k, int n, int rows, bf *out2 = nullptr) {
+                                    int k, int n, int rows) {
     constexpr int channels = Fused ? 64 : 128;
     auto *stage = reinterpret_cast<Stage *>(storage);
     __shared__ uint64_t ready[2], empty[2];
@@ -155,23 +155,14 @@ __device__ __forceinline__ void mlp(const Maps *maps, const float *g, const floa
             for (int j = 0; j < 4; j++) {
                 int row = first + token + r * 16 + lane / 4 + j / 2 * 8;
                 int ch = col + channel + c * 8 + lane % 4 * 2 + j % 2;
-                if constexpr (Pair) {
-                    // Two independent projections sharing one activation
-                    // tile: write both outputs, no SwiGLU.
-                    if (row < rows) {
-                        out[size_t(row) * n + ch] = bf(acc[r][2 * c][j] * g[0]);
-                        out2[size_t(row) * n + ch] = bf(acc[r][2 * c + 1][j] * ug[0]);
-                    }
-                } else {
-                    bf v = bf(acc[r][Fused ? 2 * c : c][j] * g[0]);
-                    if constexpr (Fused) {
-                        // The same epilogue as mg_swiglu.
-                        float a = float(v);
-                        v = bf(a / (1.f + expf(-a))) * bf(acc[r][2 * c + 1][j] * ug[0]);
-                    }
-                    if (row < rows)
-                        out[size_t(row) * n + ch] = v;
+                bf v = bf(acc[r][Fused ? 2 * c : c][j] * g[0]);
+                if constexpr (Fused) {
+                    // The same epilogue as mg_swiglu.
+                    float a = float(v);
+                    v = bf(a / (1.f + expf(-a))) * bf(acc[r][2 * c + 1][j] * ug[0]);
                 }
+                if (row < rows)
+                    out[size_t(row) * n + ch] = v;
             }
 }
 
@@ -200,12 +191,6 @@ extern "C" __global__ __launch_bounds__(288) void fast_down(
     const __grid_constant__ mg_fast::Maps maps, const float *g, const float *ug, bf *out, int k,
     int n, int rows) {
     mg_fast::mlp<false>(&maps, g, ug, out, k, n, rows);
-}
-// Two independent projections (Q+gate, K+V) sharing one activation tile.
-extern "C" __global__ __launch_bounds__(288) void fast_pair(
-    const __grid_constant__ mg_fast::Maps maps, const float *g, const float *ug, bf *out, int k,
-    int n, int rows, bf *out2) {
-    mg_fast::mlp<true, false, false, true>(&maps, g, ug, out, k, n, rows, out2);
 }
 
 // The quantizer of pack_int, stored as packed nibbles then E4M3 scales.
