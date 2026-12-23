@@ -201,6 +201,90 @@ fn muse_glimmer_packed_projections_match_reference_at_every_tile_width() {
     }
 }
 
+#[test]
+fn muse_glimmer_wide_projection_preserves_fp32_order() {
+    const ROWS: usize = 96;
+    const N: usize = 16;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    let global = buffer_u8(&1f32.to_le_bytes());
+    let tiny = 2f32.powi(-30);
+    // One stripe (no prefetch), both target widths and the long assistant input.
+    for k in [512usize, 4096, 6656, 33280] {
+        let mut x = noise(ROWS * k, 11, 3.);
+        for v in x.iter_mut().step_by(16) {
+            *v *= 2f32.powi(-12);
+        }
+        // Channel zero has unit weights. Cancel across quartets (index 2)
+        // and within a quartet (index 8), in both orders. Adding tiny to 1
+        // first loses it in FP32; cancelling first preserves it.
+        for (i, (row, last)) in x.chunks_exact_mut(k).zip([2, 2, 8, 8]).enumerate() {
+            row.fill(0.);
+            row[0] = 1.;
+            row[1] = -1.;
+            row[last] = tiny;
+            if i % 2 == 1 {
+                row.swap(1, last);
+            }
+        }
+        let x = buffer(&x);
+        let mut w = random_bytes(k * N / 2, 12);
+        let mut sc = random_bytes(k * N / 16, 14);
+        for b in &mut sc {
+            *b %= 127; // All finite unsigned E4M3 codes, including subnormals.
+        }
+        w[..k / 2].fill(0x22);
+        sc[..k / 16].fill(0x38);
+        let (w, sc) = (buffer_u8(&w), buffer_u8(&sc));
+        let packed = DeviceBuffer::alloc(ROWS * k * 2).unwrap();
+        let bytes = ROWS * N * 2;
+        let want = buffer_u8(&vec![0xde; bytes]);
+        let got = buffer_u8(&vec![0xff; bytes]);
+        let project = |input, output, rows| {
+            mg.projection(
+                &s,
+                input,
+                w.as_device_ptr(),
+                sc.as_device_ptr(),
+                global.as_device_ptr(),
+                k as i32,
+                N as i32,
+                output,
+                rows,
+                false,
+            )
+            .unwrap();
+        };
+        for row in (0..ROWS).step_by(8) {
+            project(
+                x.as_device_ptr() + (row * k * 2) as u64,
+                want.as_device_ptr() + (row * N * 2) as u64,
+                8,
+            );
+        }
+        mg.pack_wide(
+            &s,
+            x.as_device_ptr(),
+            packed.as_device_ptr(),
+            k as u32,
+            ROWS as u32,
+        )
+        .unwrap();
+        project(packed.as_device_ptr(), got.as_device_ptr(), ROWS as u32);
+        s.synchronize().unwrap();
+        let (got, want) = (read(&got, bytes), read(&want, bytes));
+        for (i, (a, b)) in got.chunks_exact(2).zip(want.chunks_exact(2)).enumerate() {
+            assert_eq!(a, b, "k={k} row={} col={}", i / N, i % N);
+        }
+        for (row, value) in [tiny, 0., tiny, 0.].into_iter().enumerate() {
+            let at = row * N * 2;
+            let bits = ((value.to_bits() >> 16) as u16).to_le_bytes();
+            assert_eq!(&got[at..at + 2], &bits, "k={k} row={row}");
+        }
+    }
+}
+
 /// BF16 values spread over `[-scale, scale]`.
 fn noise(n: usize, seed: u64, scale: f32) -> Vec<f32> {
     random_bytes(n * 2, seed)
