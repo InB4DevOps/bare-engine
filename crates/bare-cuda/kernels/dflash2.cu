@@ -72,6 +72,58 @@ extern "C" __global__ void dflash2_dyn_conv_bf16(
     out[i * D + d] = f32_to_bf16(acc);
 }
 
+// Same 128 chunks as the FP32 selector. Pack the ordered BF16 bits and
+// inverted local ID together so one unsigned max implements both comparisons.
+extern "C" __global__ void dflash2_topk16_stage1_bf16(
+    float *values, int *ids, const uint16_t *head, int vocab, int chunks
+) {
+    int tid = threadIdx.x, width = (vocab + chunks - 1) / chunks;
+    int start = blockIdx.x * width, count = min(width, vocab - start);
+    int dst = (blockIdx.y * chunks + blockIdx.x) * 16;
+    head += blockIdx.y * vocab;
+    unsigned keys[8] = {};
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int j = tid + 256 * i;
+        if (j < count) {
+            unsigned bits = head[start+j];
+            // draft_logits maps every non-finite to +infinity. Both zeros
+            // tie, but the winning value must retain its original sign.
+            if ((bits & 0x7fff) >= 0x7f80) bits = 0x7f80;
+            if (bits == 0x8000) bits = 0;
+            unsigned ordered = bits ^ ((bits & 0x8000) ? 0xffff : 0x8000);
+            keys[i] = (ordered << 16) | (0xffff - j);
+        }
+    }
+    __shared__ unsigned winners[8], chosen_ids[16];
+    int warp = tid / 32, lane = tid % 32;
+    for (int rank = 0; rank < 16; ++rank) {
+        unsigned key = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) key = max(key, keys[i]);
+        key = __reduce_max_sync(0xffffffff, key);
+        if (!lane) winners[warp] = key;
+        __syncthreads();
+        if (!warp) {
+            key = __reduce_max_sync(0xffffffff, lane < 8 ? winners[lane] : 0u);
+            if (!lane) {
+                chosen_ids[rank] = key;
+            }
+        }
+        __syncthreads();
+        unsigned chosen = chosen_ids[rank];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) if (keys[i] == chosen) keys[i] = 0;
+    }
+    if (tid < 16) {
+        unsigned key = chosen_ids[tid];
+        int id = key ? start + (0xffff - (key & 0xffff)) : INT32_MAX;
+        float v = key ? bf16_to_f32(head[id]) : 0;
+        ids[dst+tid] = id;
+        values[dst+tid] = key ? (isfinite(v) ? v : INFINITY) : -INFINITY;
+    }
+}
+
 // Stage 1 of exact Top-16 over [M, V] F32 logits.
 // Grid: (num_chunks, M, 1), Block: (256, 1, 1).
 // Each thread holds up to 16 elements in registers (so num_chunks * 256 * 16 >= V).

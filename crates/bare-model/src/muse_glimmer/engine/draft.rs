@@ -285,21 +285,9 @@ impl Draft {
         columns_of_head.end[0] = columns;
         (columns_of_head.split, columns_of_head.gap) = (split, gap);
         e.fuse(columns_of_head, h, src, n - 1)?;
-        // The selector uses unscaled logits, not the target's soft-capped logits.
-        e.mg.draft_logits(s, head, e.device_logits, (n - 1) * columns as u32)?;
         self.ik
             .linear_bf16_batched(s, src, self.selector, m - 1, h, 256, hproj)?;
-        self.dk.topk16(
-            s,
-            topval,
-            topid,
-            sv,
-            si,
-            e.device_logits,
-            m - 1,
-            columns,
-            128,
-        )?;
+        self.dk.topk16_bf16(s, topval, topid, sv, si, head, m - 1, columns)?;
         e.mg.draft_tree(
             s,
             e.step,
@@ -420,11 +408,9 @@ impl Draft {
         for (i, lane) in lanes.iter().enumerate() {
             // Skip the anchor's row.
             let first = i * DRAFT_B + 1;
-            let (count, logits) = (m - 1, e.device_logits);
-            let scores = (count as usize * columns) as u32;
-            e.mg.draft_logits(s, row(head, columns, first), logits, scores)?;
-            self.dk
-                .topk16(s, topval, topid, sv, si, logits, count, columns as i32, 128)?;
+            self.dk.topk16_bf16(
+                s, topval, topid, sv, si, row(head, columns, first), m - 1, columns as i32,
+            )?;
             // A chain has to fit in the lane's share of the tile.
             let chain = self.steps.min(rows - 1) as i32;
             e.mg.draft_tree(
