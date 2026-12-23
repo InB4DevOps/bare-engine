@@ -274,7 +274,8 @@ fn muse_glimmer_wide_projection_preserves_fp32_order() {
         project(packed.as_device_ptr(), got.as_device_ptr(), ROWS as u32);
         s.synchronize().unwrap();
         let (got, want) = (read(&got, bytes), read(&want, bytes));
-        for (i, (a, b)) in got.chunks_exact(2).zip(want.chunks_exact(2)).enumerate() {
+        let pairs = got.as_chunks::<2>().0.iter().zip(want.as_chunks::<2>().0);
+        for (i, (a, b)) in pairs.enumerate() {
             assert_eq!(a, b, "k={k} row={} col={}", i / N, i % N);
         }
         for (row, value) in [tiny, 0., tiny, 0.].into_iter().enumerate() {
