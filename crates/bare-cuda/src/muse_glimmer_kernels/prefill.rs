@@ -82,6 +82,7 @@ pub(super) struct Kernels {
     pack_nvfp4: *mut c_void,
     fast_gate_up: *mut c_void,
     fast_down: *mut c_void,
+    fast_pair: *mut c_void,
     fast_proj: *mut c_void,
     step_gate_up: *mut c_void,
     step_down: *mut c_void,
@@ -97,6 +98,7 @@ pub(super) struct Kernels {
     flash_tree4: [*mut c_void; 2],
     flash_tree: [*mut c_void; 2],
     flash_prefill: [*mut c_void; 2],
+    flash_prefill4: [*mut c_void; 2],
 }
 
 impl Kernels {
@@ -115,6 +117,7 @@ impl Kernels {
             pack_nvfp4: get("pack_nvfp4")?,
             fast_gate_up: shared("fast_gate_up", FAST_MLP_SMEM)?,
             fast_down: shared("fast_down", FAST_MLP_SMEM)?,
+            fast_pair: shared("fast_pair", FAST_MLP_SMEM)?,
             fast_proj: shared("fast_proj", FAST_PROJ_SMEM)?,
             step_gate_up: shared("step_gate_up", STEP_MLP_SMEM)?,
             step_down: shared("step_down", STEP_MLP_SMEM)?,
@@ -135,6 +138,7 @@ impl Kernels {
                 shared("flash_tree_nvfp4", FLASH_TREE_SMEM)?,
             ],
             flash_prefill: [get("flash_prefill_bf16")?, get("flash_prefill_nvfp4")?],
+            flash_prefill4: [get("flash_prefill4_bf16")?, get("flash_prefill4_nvfp4")?],
         })
     }
 
@@ -302,6 +306,41 @@ impl super::MuseGlimmerKernels {
         }
         launch!(smem FAST_MLP_SMEM; f, s, rows.div_ceil(128), n / channels, 288,
             maps, g, ug, out, k, n, rows)
+    }
+
+    /// Two independent projections sharing one `pack_nvfp4` input (Q+gate,
+    /// K+V). Wide tiles only; callers fall back to `fast_mlp` for small rows.
+    pub fn fast_pair(
+        &self,
+        s: &CudaStream,
+        x: u64,
+        matrix: FastProjection,
+        pair: FastProjection,
+        k: u32,
+        n: u32,
+        rows: u32,
+    ) -> Result<(), CudaError> {
+        shape(
+            rows > super::WIDE_STEP_ROWS && k > 0 && k.is_multiple_of(256) && n > 0
+                && n.is_multiple_of(64),
+            "muse_glimmer_fast_pair",
+            || format!("invalid FAST pair tile (rows={rows}, k={k}, n={n})"),
+        )?;
+        let (k64, n64, r64) = (u64::from(k), u64::from(n), u64::from(rows));
+        let values =
+            |p, rows, tile| tensor_map(p, k64 / 2, rows, [128, tile], CU_TENSOR_MAP_SWIZZLE_128B);
+        let scales =
+            |p, rows, tile| tensor_map(p, k64 / 16, rows, [16, tile], CU_TENSOR_MAP_SWIZZLE_NONE);
+        let mut maps = [const { CUtensorMap([0; 16]) }; 6];
+        maps[0] = values(x, r64, 128)?;
+        maps[1] = scales(x + r64 * k64 / 2, r64, 128)?;
+        maps[2] = values(matrix.weights, n64, 64)?;
+        maps[3] = scales(matrix.scales, n64, 64)?;
+        maps[4] = values(pair.weights, n64, 64)?;
+        maps[5] = scales(pair.scales, n64, 64)?;
+        let (g1, g2, out1, out2) = (matrix.global, pair.global, matrix.out, pair.out);
+        launch!(smem FAST_MLP_SMEM; self.prefill.fast_pair, s, rows.div_ceil(128), n / 64, 288,
+            maps, g1, g2, out1, k, n, rows, out2)
     }
 
     /// `fused` on Tensor Cores. FAST only: the sums differ from `fused`, but a row has the
@@ -506,8 +545,8 @@ impl super::MuseGlimmerKernels {
             || format!("FAST attention takes causal tiles (splits={splits}, {a:?})"),
         )?;
         let args = *a;
-        let f = self.prefill.flash_prefill[kv as usize];
-        launch!(f, s, 2 * splits, rows.div_ceil(8), 256, args, rows, splits)?;
+        let f = self.prefill.flash_prefill4[kv as usize];
+        launch!(f, s, 2 * splits, rows.div_ceil(4), 128, args, rows, splits)?;
         self.merge(s, a, rows, splits)
     }
 

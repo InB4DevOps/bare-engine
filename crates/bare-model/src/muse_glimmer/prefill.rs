@@ -153,11 +153,29 @@ impl MuseGlimmerEngine {
         let s = &self.stream;
         let k = outs[0].0.k as u32;
         if self.prefill.mode == ExecMode::Fast {
-            let mats: Vec<_> = outs
-                .iter()
-                .map(|&(m, y)| (Self::fast(m, y), m.n as u32))
-                .collect();
-            return self.mg.fast_projections(s, x, &mats, k, rows);
+            // EXPERIMENT: FP4-activate the projections. Quantize the BF16
+            // input once (dynamic per-16 scales, global=1.0), then run each
+            // matrix through the FP4-MMA `fast_mlp` instead of `fast_proj`.
+            let quant = self.scratch[10];
+            self.mg.pack_nvfp4(s, x, quant, k, rows, 1.0)?;
+            if rows > 64 && outs.len() == 4 {
+                // Q+gate and K+V share one activation tile each.
+                self.mg.fast_pair(s, quant, Self::fast(outs[0].0, outs[0].1),
+                    Self::fast(outs[3].0, outs[3].1), k, outs[0].0.n as u32, rows)?;
+                self.mg.fast_pair(s, quant, Self::fast(outs[1].0, outs[1].1),
+                    Self::fast(outs[2].0, outs[2].1), k, outs[1].0.n as u32, rows)?;
+                return Ok(());
+            }
+            if rows > 64 && outs.len() == 2 {
+                self.mg.fast_pair(s, quant, Self::fast(outs[0].0, outs[0].1),
+                    Self::fast(outs[1].0, outs[1].1), k, outs[0].0.n as u32, rows)?;
+                return Ok(());
+            }
+            for &(m, y) in outs {
+                self.mg
+                    .fast_mlp(s, quant, Self::fast(m, y), None, k, m.n as u32, rows)?;
+            }
+            return Ok(());
         }
         let packed = self.scratch[10];
         let step = (TILE_ROWS * I / k as usize / 32 * 32).min(rows as usize);

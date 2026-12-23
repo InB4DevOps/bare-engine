@@ -80,9 +80,9 @@ __device__ __forceinline__ void load_weights(uint4 (*b)[8], uint4 *sb, const Map
 
 // 128 tokens x 128 channels, or 64 channels each of gate and up. One warp
 // feeds two stages with TMA; eight warps multiply 64 tokens x 4 channel tiles.
-template <bool Fused, bool Striped = false, bool Six = false>
+template <bool Fused, bool Striped = false, bool Six = false, bool Pair = false>
 __device__ __forceinline__ void mlp(const Maps *maps, const float *g, const float *ug, bf *out,
-                                    int k, int n, int rows) {
+                                    int k, int n, int rows, bf *out2 = nullptr) {
     constexpr int channels = Fused ? 64 : 128;
     auto *stage = reinterpret_cast<Stage *>(storage);
     __shared__ uint64_t ready[2], empty[2];
@@ -155,14 +155,23 @@ __device__ __forceinline__ void mlp(const Maps *maps, const float *g, const floa
             for (int j = 0; j < 4; j++) {
                 int row = first + token + r * 16 + lane / 4 + j / 2 * 8;
                 int ch = col + channel + c * 8 + lane % 4 * 2 + j % 2;
-                bf v = bf(acc[r][Fused ? 2 * c : c][j] * g[0]);
-                if constexpr (Fused) {
-                    // The same epilogue as mg_swiglu.
-                    float a = float(v);
-                    v = bf(a / (1.f + expf(-a))) * bf(acc[r][2 * c + 1][j] * ug[0]);
+                if constexpr (Pair) {
+                    // Two independent projections sharing one activation
+                    // tile: write both outputs, no SwiGLU.
+                    if (row < rows) {
+                        out[size_t(row) * n + ch] = bf(acc[r][2 * c][j] * g[0]);
+                        out2[size_t(row) * n + ch] = bf(acc[r][2 * c + 1][j] * ug[0]);
+                    }
+                } else {
+                    bf v = bf(acc[r][Fused ? 2 * c : c][j] * g[0]);
+                    if constexpr (Fused) {
+                        // The same epilogue as mg_swiglu.
+                        float a = float(v);
+                        v = bf(a / (1.f + expf(-a))) * bf(acc[r][2 * c + 1][j] * ug[0]);
+                    }
+                    if (row < rows)
+                        out[size_t(row) * n + ch] = v;
                 }
-                if (row < rows)
-                    out[size_t(row) * n + ch] = v;
             }
 }
 
@@ -191,6 +200,12 @@ extern "C" __global__ __launch_bounds__(288) void fast_down(
     const __grid_constant__ mg_fast::Maps maps, const float *g, const float *ug, bf *out, int k,
     int n, int rows) {
     mg_fast::mlp<false>(&maps, g, ug, out, k, n, rows);
+}
+// Two independent projections (Q+gate, K+V) sharing one activation tile.
+extern "C" __global__ __launch_bounds__(288) void fast_pair(
+    const __grid_constant__ mg_fast::Maps maps, const float *g, const float *ug, bf *out, int k,
+    int n, int rows, bf *out2) {
+    mg_fast::mlp<true, false, false, true>(&maps, g, ug, out, k, n, rows, out2);
 }
 
 // The quantizer of pack_int, stored as packed nibbles then E4M3 scales.

@@ -9,6 +9,7 @@
 
 // [slot][KV head][128] BF16.
 struct BfKv {
+    static constexpr bool asyncable = true;
     __device__ __forceinline__ static void load(const void *p, int, int slot, int head, int lane,
                                                 float (&x)[4]) {
         auto row = static_cast<const bf *>(p) + size_t(slot) * 256 + head * 128 + lane;
@@ -25,6 +26,7 @@ struct BfKv {
 
 // [slot][KV head][64 bytes of nibbles], then [slot][KV head][8 scales].
 struct FpKv {
+    static constexpr bool asyncable = false;
     __device__ __forceinline__ static void load(const void *p, int capacity, int slot, int head,
                                                 int lane, float (&x)[4]) {
         auto nibbles = static_cast<const uint8_t *>(p) + (size_t(slot) * 2 + head) * 64;
@@ -436,20 +438,47 @@ __device__ __forceinline__ void flash_prefill(const AttArgs &p, int rows, int sp
             sv[buf][r][chunk] = nv[i];
         }
     };
-    if (from < to) {
+    // BF16 KV only: copy straight into the swizzled stage, so the next
+    // stripe's loads run while the current stripe is multiplied.
+    auto issue = [&](int stripe, int buf) {
+#pragma unroll
+        for (int i = 0; i < Loads; i++) {
+            int key = stripe * 32 + t / 16 + i * (Warps * 2), r = t / 16 + i * (Warps * 2);
+            int slot = key < pos + rows ? key % p.capacity : 0;
+            int chunk = t % 16;
+            stage16(&sk[buf][r][chunk ^ r % 8],
+                    &reinterpret_cast<const uint4 *>(p.keys)[(size_t(slot) * 2 + kv) * 16 + chunk]);
+            stage16(&sv[buf][r][chunk ^ r % 8],
+                    &reinterpret_cast<const uint4 *>(p.values)[(size_t(slot) * 2 + kv) * 16 + chunk]);
+        }
+        stage_commit();
+    };
+    if constexpr (Kv::asyncable && !Tree) {
+        if (from < to)
+            issue(from, 0);
+    } else if (from < to) {
         load(from);
         store(0);
     }
 #pragma unroll 1
     for (int stripe = from, buf = 0; stripe < to; stripe += stride, buf ^= 1) {
         const int key = stripe * 32;
-        if (stripe + stride < to)
-            load(stripe + stride);
-        __syncthreads();
-        if (stripe + stride < to)
-            store(buf ^ 1);
-        if (!active || key >= hi || key + 32 <= lo)
-            continue;
+        if constexpr (Kv::asyncable && !Tree) {
+            if (stripe + stride < to)
+                issue(stripe + stride, buf ^ 1);
+            if (stripe + stride < to)
+                stage_wait<1>();
+            else
+                stage_wait<0>();
+            __syncthreads();
+        } else {
+            if (stripe + stride < to)
+                load(stripe + stride);
+            __syncthreads();
+            if (stripe + stride < to)
+                store(buf ^ 1);
+        }
+        if (active && key < hi && key + 32 > lo) {
         auto address = [&](int offset) {
             int at = key + offset;
             return st && at >= pos && at < hi ? 32 + flash_ancestor(st, row, at - pos) : offset;
@@ -522,6 +551,10 @@ __device__ __forceinline__ void flash_prefill(const AttArgs &p, int rows, int sp
             for (int j = 0; j < 4; j++)
                 acc[c][j] = acc[c][j] * old[j / 2] + tile[j];
         }
+        }
+        // All warps must finish reading a stage before the next issue
+        // overwrites it (the async path issues before the wait).
+        __syncthreads();
     }
     if (!active)
         return;
@@ -550,7 +583,18 @@ extern "C" __global__ __launch_bounds__(256) void flash_prefill_nvfp4(
     __shared__ FlashStage<1> stage;
     flash_prefill<FpKv>(p, rows, splits, stage);
 }
-
+// Four warps per CTA: more CTAs per ring chunk, so a second CTA can run
+// while the first waits on its stripe loads. Same math and partials.
+extern "C" __global__ __launch_bounds__(128) void flash_prefill4_bf16(
+    const __grid_constant__ AttArgs p, int rows, int splits) {
+    __shared__ FlashStage<1> stage;
+    flash_prefill<BfKv, false, 4>(p, rows, splits, stage);
+}
+extern "C" __global__ __launch_bounds__(128) void flash_prefill4_nvfp4(
+    const __grid_constant__ AttArgs p, int rows, int splits) {
+    __shared__ FlashStage<1> stage;
+    flash_prefill<FpKv, false, 4>(p, rows, splits, stage);
+}
 // Up to 16 rows. The small stage keeps several blocks on each SM.
 extern "C" __global__ __launch_bounds__(128) void flash_tree4_bf16(
     const __grid_constant__ AttArgs p, int rows, int splits) {
