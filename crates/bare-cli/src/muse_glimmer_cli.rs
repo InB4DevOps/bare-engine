@@ -37,7 +37,7 @@ pub(super) use multilane::MultiLaneBackend;
 
 const DEFAULT_CONTEXT: usize = 32768;
 pub(super) const DEFAULT_EFFORT: f32 = 0.99;
-const DEFAULT_PREFILL_CHUNK: usize = 128;
+const DEFAULT_PREFILL_CHUNK: usize = 512;
 const MIN_PREFILL_CHUNK: usize = 32;
 const MAX_PREFILL_CHUNK: usize = 4096;
 
