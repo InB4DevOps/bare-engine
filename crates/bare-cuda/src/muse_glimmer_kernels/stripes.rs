@@ -1,9 +1,13 @@
-//! Load-time MLP layout shared by EXACT and FAST, including graph replay.
+//! Load-time weight layouts shared by EXACT and FAST, including graph replay.
 use super::{prefill, FastProjection, MuseGlimmerKernels};
 use crate::ffi::{CUtensorMap, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_SWIZZLE_NONE};
 use crate::qwen35_kernels::tensor_map;
 use crate::{copy_device_async, copy_from_device_on_stream, CudaError, CudaModule, CudaStream};
 use std::ffi::c_void;
+
+/// Output rows per group of a striped BF16 projection; `Stripes::GROUP` in
+/// `muse_glimmer_decode.cuh`.
+pub const GROUP: i32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MlpLayout {
@@ -135,6 +139,61 @@ impl MuseGlimmerKernels {
             }
         }
         Ok(layouts)
+    }
+
+    /// Reorder adjacent BF16 projections with `n` output rows in all into groups of [`GROUP`]
+    /// rows, in place and before graph capture. Each matrix must start at a group. Returns the
+    /// group for [`Projection`](super::Projection), or zero if the shape does not allow it and
+    /// the rows stay canonical. A launch error aborts model load, as in `prepare_mlp`.
+    pub fn stripe_projection(
+        &self,
+        s: &CudaStream,
+        [weights, scales]: [u64; 2],
+        k: u32,
+        n: u32,
+        tmp: u64,
+        scratch_bytes: usize,
+    ) -> Result<i32, CudaError> {
+        const BLOCK: usize = 2048;
+        let rows = GROUP;
+        let group = GROUP as usize;
+        let (k, n) = (k as usize, n as usize);
+        // Whole groups move through the scratch buffer.
+        let bytes = [group * k / 2, group * k / 16];
+        let count = scratch_bytes / bytes[0].max(1);
+        let aligned = |p: u64| p != 0 && p.is_multiple_of(16);
+        if k == 0
+            || n == 0
+            || !k.is_multiple_of(512)
+            || !n.is_multiple_of(group)
+            || count == 0
+            || ![weights, scales, tmp].into_iter().all(aligned)
+        {
+            return Ok(0);
+        }
+        let stripes = (k / 256) as i32;
+        for first in (0..n / group).step_by(count) {
+            let groups = count.min(n / group - first);
+            for ((base, bytes), width) in [weights, scales].into_iter().zip(bytes).zip([8i32, 1]) {
+                let p = base + (first * bytes) as u64;
+                let len = groups * bytes;
+                let blocks = (len / BLOCK) as u32;
+                launch!(
+                    self.stripes.stripe,
+                    s,
+                    blocks,
+                    1,
+                    128,
+                    p,
+                    tmp,
+                    stripes,
+                    rows,
+                    width
+                )?;
+                copy_device_async(p, tmp, len, s)?;
+            }
+        }
+        Ok(GROUP)
     }
 
     /// Striped EXACT prefill still consumes `pack_int` and projects gate

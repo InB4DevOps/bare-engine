@@ -442,6 +442,7 @@ fn muse_glimmer_fast_projections_stay_within_bf16_rounding() {
                 &[(matrix(0), n as u32), (matrix(1), n as u32)],
                 k as u32,
                 rows as u32,
+                0,
             )
             .unwrap();
             for (i, got) in got.iter().enumerate() {
@@ -1207,6 +1208,164 @@ fn muse_glimmer_striped_mlp_matches_canonical_bytes() {
                 }
                 assert!(result(rows) == want, "EXACT {layout:?} {k} {rows}");
             }
+        }
+    }
+}
+
+/// Every reader of the striped BF16 projections against canonical weights.
+#[test]
+fn muse_glimmer_striped_projections_match_canonical_at_every_width() {
+    use bare_cuda::muse_glimmer_kernels::{Projection, GROUP};
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    let g = buffer_u8(&0.003f32.to_le_bytes());
+    let x = buffer(&noise(192 * 6656, 71, 3.));
+    let packed = DeviceBuffer::alloc(192 * 6656 * 2).unwrap();
+    let tmp = DeviceBuffer::alloc(1 << 20).unwrap();
+    // (inputs, output rows, segments, scored columns, split, gap). The last case skips rows
+    // like the draft shortlist, with a boundary inside a group.
+    let all = usize::MAX;
+    let cases: [(usize, usize, &[usize], usize, usize); 4] = [
+        (6656, 1216, &[512, 64, 128, 512], all, 0),
+        (4096, 832, &[832], all, 0),
+        (6656, 1344, &[1344], all, 0),
+        (6656, 1344, &[840], 616, 504),
+    ];
+    for (k, n, outputs, split, gap) in cases {
+        let weights = random_bytes(k * n / 2, 72);
+        let scales: Vec<u8> = random_bytes(k * n / 16, 73)
+            .iter()
+            .map(|b| 24 + b % 80)
+            .collect();
+        let plain = [buffer_u8(&weights), buffer_u8(&scales)];
+        let striped = [buffer_u8(&weights), buffer_u8(&scales)];
+        let ptrs = |b: &[DeviceBuffer; 2]| b.each_ref().map(|b| b.as_device_ptr());
+        let stripe = |k: usize, n: usize, bytes: usize| {
+            let (k, n) = (k as u32, n as u32);
+            mg.stripe_projection(&s, ptrs(&striped), k, n, tmp.as_device_ptr(), bytes)
+                .unwrap()
+        };
+        // Unsupported shapes stay canonical.
+        assert_eq!(stripe(k + 256, n, 1 << 20), 0);
+        assert_eq!(stripe(k, n + 8, 1 << 20), 0);
+        assert_eq!(stripe(k, n, 64 * k / 2 - 1), 0);
+        // Four groups at a time, then a partial chunk.
+        assert_eq!(stripe(k, n, 4 * 64 * k / 2), GROUP);
+        s.synchronize().unwrap();
+        for (buffer, source, width) in [(&striped[0], &weights, 128), (&striped[1], &scales, 16)] {
+            let (got, stripes) = (read(buffer, source.len()), k / 256);
+            for (i, want) in source.chunks(width).enumerate() {
+                let (row, stripe) = (i / stripes, i % stripes);
+                let at = (row / 64 * 64 * stripes + stripe * 64 + row % 64) * width;
+                assert!(
+                    &got[at..at + width] == want,
+                    "k={k} row={row} stripe={stripe}"
+                );
+            }
+        }
+        let columns: usize = outputs.iter().sum();
+        let out = DeviceBuffer::alloc(192 * n * 2).unwrap();
+        let blank = vec![0xaa; 192 * n * 2];
+        let run = |f: &dyn Fn(u64)| {
+            copy_to_device_sync(out.as_device_ptr(), &blank).unwrap();
+            f(out.as_device_ptr());
+            s.synchronize().unwrap();
+            read(&out, blank.len())
+        };
+        let xp = x.as_device_ptr();
+        let project = |b: &[DeviceBuffer; 2], group: i32, y: u64, rows: usize| {
+            let [w, sc] = ptrs(b);
+            let mut m = Segments {
+                w,
+                sc,
+                out: [0; 4],
+                g: [0.003, 0.004, 0.005, 0.006],
+                end: [0; 4],
+                split: split.min(i32::MAX as usize) as i32,
+                gap: gap as i32,
+            };
+            let mut end = 0;
+            for (i, n) in outputs.iter().enumerate() {
+                m.out[i] = y + (end * rows * 2) as u64;
+                end += n;
+                m.end[i] = end as i32;
+            }
+            Projection::new(m, group)
+        };
+        for rows in 1..=64usize {
+            let (k, r) = (k as i32, rows as u32);
+            if rows > 16 && !matches!(rows, 17 | 31 | 32 | 33 | 48 | 49 | 63 | 64) {
+                continue;
+            }
+            let fast = |b, group| {
+                run(&|y| {
+                    mg.wide_step_fused(&s, xp, project(b, group, y, rows), k, r)
+                        .unwrap()
+                })
+            };
+            let want = fast(&plain, 0);
+            assert!(want[..rows * columns * 2].iter().any(|b| *b != 0xaa));
+            assert!(
+                fast(&striped, GROUP) == want,
+                "FAST k={k} n={n} rows={rows}"
+            );
+            if rows <= 16 {
+                let exact = |b, group| {
+                    run(&|y| mg.fused(&s, xp, project(b, group, y, rows), k, r).unwrap())
+                };
+                assert!(
+                    exact(&striped, GROUP) == exact(&plain, 0),
+                    "EXACT k={k} n={n} rows={rows}"
+                );
+            }
+        }
+        if gap > 0 {
+            continue;
+        }
+        // Prefill takes each matrix of a striped group on its own.
+        let matrices = |b: &[DeviceBuffer; 2], y: u64, rows: usize| -> Vec<_> {
+            let [w, sc] = ptrs(b);
+            let mut first = 0;
+            let mut at = |n: usize| {
+                let start = first;
+                first += n;
+                FastProjection {
+                    weights: w + (start * k / 2) as u64,
+                    scales: sc + (start * k / 16) as u64,
+                    global: g.as_device_ptr(),
+                    out: y + (start * rows * 2) as u64,
+                }
+            };
+            outputs.iter().map(|&n| (at(n), n as u32)).collect()
+        };
+        for rows in [17usize, 64, 65, 128, 192] {
+            let fast = |b, group| {
+                run(&|y| {
+                    mg.fast_projections(&s, xp, &matrices(b, y, rows), k as u32, rows as u32, group)
+                        .unwrap()
+                })
+            };
+            assert!(
+                fast(&striped, GROUP) == fast(&plain, 0),
+                "FAST prefill k={k} n={n} rows={rows}"
+            );
+        }
+        for rows in [32usize, 96, 192] {
+            let (pp, r) = (packed.as_device_ptr(), rows as u32);
+            mg.pack_wide(&s, xp, pp, k as u32, r).unwrap();
+            let exact = |b, group| {
+                run(&|y| {
+                    for (m, n) in matrices(b, y, rows) {
+                        mg.wide_projection(&s, pp, m, k as i32, n as i32, r, group)
+                            .unwrap()
+                    }
+                })
+            };
+            assert!(
+                exact(&striped, GROUP) == exact(&plain, 0),
+                "EXACT prefill k={k} n={n} rows={rows}"
+            );
         }
     }
 }

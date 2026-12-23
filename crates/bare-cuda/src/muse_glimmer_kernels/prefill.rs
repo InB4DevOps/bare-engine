@@ -85,7 +85,6 @@ pub(super) struct Kernels {
     fast_proj: *mut c_void,
     step_gate_up: *mut c_void,
     step_down: *mut c_void,
-    step_fused: *mut c_void,
     pack_kv: *mut c_void,
     att_merge: *mut c_void,
     // Indexed by KvFormat.
@@ -118,7 +117,6 @@ impl Kernels {
             fast_proj: shared("fast_proj", FAST_PROJ_SMEM)?,
             step_gate_up: shared("step_gate_up", STEP_MLP_SMEM)?,
             step_down: shared("step_down", STEP_MLP_SMEM)?,
-            step_fused: get("step_fused")?,
             pack_kv: get("pack_kv")?,
             att_merge: get("att_merge")?,
             gqa_prefill: [
@@ -162,6 +160,7 @@ impl Kernels {
         y: u64,
         rows: u32,
         packed: bool,
+        group: i32,
     ) -> Result<(), CudaError> {
         if packed {
             let canonical = 0i32;
@@ -169,7 +168,7 @@ impl Kernels {
                 512, x, w, sc, g, k, n, y, rows, canonical, canonical);
         }
         launch!(smem WIDE_PROJ_SMEM; self.wide_proj, s, rows / 32, n as u32 / 16, 256,
-            x, w, sc, g, k, n, y)
+            x, w, sc, g, k, n, y, group)
     }
 }
 
@@ -183,6 +182,11 @@ fn shape(ok: bool, op: &'static str, message: impl FnOnce() -> String) -> Result
         message: message(),
         op,
     })
+}
+
+/// Whether tiles of `channels` rows stay within a group of a striped matrix.
+fn check_group(group: i32, channels: i32) -> bool {
+    (group == 0 || group == super::GROUP) && group % channels == 0
 }
 
 fn check_attention(a: &Attention, rows: u32) -> Result<(), CudaError> {
@@ -304,22 +308,40 @@ impl super::MuseGlimmerKernels {
             maps, g, ug, out, k, n, rows)
     }
 
-    /// `fused` on Tensor Cores. FAST only: the sums differ from `fused`, but a row has the
-    /// same bits at every width.
+    /// `wide_step_fused` for up to 16 rows.
     pub fn step_fused(
         &self,
         s: &CudaStream,
         x: u64,
-        m: super::Segments,
+        m: impl Into<super::Projection>,
         k: i32,
         rows: u32,
     ) -> Result<(), CudaError> {
-        let n = super::check_segments(&m, k, rows);
-        assert!(k % 256 == 0);
-        launch!(self.prefill.step_fused, s, (n as u32).div_ceil(64), 1, 128, x, m, k, rows, n)
+        assert!((1..=16).contains(&rows));
+        self.wide_step_fused(s, x, m, k, rows)
     }
 
-    /// FAST projections of one BF16 input through up to four matrices.
+    /// Wide BF16 `projection` of a matrix in groups of `group` rows, or canonical if zero.
+    pub fn wide_projection(
+        &self,
+        s: &CudaStream,
+        x: u64,
+        m: FastProjection,
+        k: i32,
+        n: i32,
+        rows: u32,
+        group: i32,
+    ) -> Result<(), CudaError> {
+        Self::check_projection(k, n, rows, false)?;
+        shape(is_wide(rows) && check_group(group, 16), "muse_glimmer_wide_projection", || {
+            format!("invalid wide projection (rows={rows}, group={group})")
+        })?;
+        let (w, sc, g, y) = (m.weights, m.scales, m.global, m.out);
+        self.prefill.project(s, x, w, sc, g, k, n, y, rows, false, group)
+    }
+
+    /// FAST projections of one BF16 input through up to four matrices, all in groups of
+    /// `group` rows, or canonical if zero.
     pub fn fast_projections(
         &self,
         s: &CudaStream,
@@ -327,10 +349,12 @@ impl super::MuseGlimmerKernels {
         matrices: &[(FastProjection, u32)],
         k: u32,
         rows: u32,
+        group: i32,
     ) -> Result<(), CudaError> {
         let ok = rows > 0
             && k > 0
-            && k.is_multiple_of(64)
+            && k.is_multiple_of(if group == 0 { 64 } else { 256 })
+            && check_group(group, 8)
             && (1..=4).contains(&matrices.len())
             && matrices.iter().all(|&(_, n)| n > 0 && n.is_multiple_of(64));
         shape(ok, "muse_glimmer_fast_projections", || {
@@ -354,7 +378,7 @@ impl super::MuseGlimmerKernels {
         }
         let columns = matrices.iter().map(|&(_, n)| n / 64).sum();
         launch!(smem FAST_PROJ_SMEM; self.prefill.fast_proj, s, rows.div_ceil(128), columns, 256,
-            map, mats, outputs, k, rows)
+            map, mats, outputs, k, rows, group)
     }
 
     /// Quantize normalized K or V rows `[rows][2][128]` into an NVFP4 plane, at

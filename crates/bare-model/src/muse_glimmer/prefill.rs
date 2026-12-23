@@ -160,7 +160,9 @@ impl MuseGlimmerEngine {
                 .iter()
                 .map(|&(m, y)| (Self::fast(m, y), m.n as u32))
                 .collect();
-            return self.mg.fast_projections(s, x, &mats, k, rows);
+            return self
+                .mg
+                .fast_projections(s, x, &mats, k, rows, outs[0].0.group);
         }
         let packed = self.scratch[10];
         let step = (TILE_ROWS * I / k as usize / 32 * 32).min(rows as usize);
@@ -171,7 +173,7 @@ impl MuseGlimmerEngine {
             for &(m, y) in outs {
                 let y = y + (first * m.n as usize * 2) as u64;
                 self.mg
-                    .projection(s, packed, m.w, m.sc, m.global, m.k, m.n, y, n, false)?;
+                    .wide_projection(s, packed, Self::fast(m, y), m.k, m.n, n, m.group)?;
             }
         }
         Ok(())

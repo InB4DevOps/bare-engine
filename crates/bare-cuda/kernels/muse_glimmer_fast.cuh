@@ -220,7 +220,7 @@ extern "C" __global__ void pack_nvfp4(const bf *x, uint8_t *dst, int n, float gl
 // 64 inputs per stage.
 extern "C" __global__ __launch_bounds__(256) void fast_proj(
     const __grid_constant__ CUtensorMap input, const __grid_constant__ mg_fast::Matrices mats,
-    int4 outputs, int k, int rows) {
+    int4 outputs, int k, int rows, Stripes stripes) {
     using namespace mg_fast;
     auto *stage = reinterpret_cast<BfStage *>(storage);
     __shared__ uint64_t ready[2];
@@ -237,8 +237,10 @@ extern "C" __global__ __launch_bounds__(256) void fast_proj(
     const Matrix &m = mats.m[id];
     // Each thread unpacks one 16-element group: 64 channels x 4 groups.
     const int ch = threadIdx.x / 4, group = threadIdx.x % 4, steps = k / 64;
-    const uint2 *w = m.w + size_t(col + ch) * (k / 16) + group;
-    const uint8_t *sc = m.sc + size_t(col + ch) * (k / 16) + group;
+    const size_t at = stripes.row(col + ch, k) + group;
+    const uint2 *w = m.w + at;
+    const uint8_t *sc = m.sc + at;
+    const int step = stripes.step();
     auto fetch = [&](int i) {
         bar_expect(&ready[i % 2], sizeof(stage->a));
         tile_load(stage[i % 2].a, &input, i * 128, first, &ready[i % 2]);
@@ -270,8 +272,9 @@ extern "C" __global__ __launch_bounds__(256) void fast_proj(
 #pragma unroll 1
     for (int i = 0; i < steps; i++) {
         if (i + 1 < steps) {
-            v = w[(i + 1) * 4];
-            scale = scale_e4m3(sc[(i + 1) * 4]);
+            const int next = (i + 1) / 4 * step + (i + 1) % 4 * 4;
+            v = w[next];
+            scale = scale_e4m3(sc[next]);
         }
         __syncthreads();
         if (i + 1 < steps) {

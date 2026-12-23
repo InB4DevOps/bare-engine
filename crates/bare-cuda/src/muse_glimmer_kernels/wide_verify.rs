@@ -1,6 +1,6 @@
 //! FAST verification tiles of up to 64 rows that read the weights once.
 //! Kernels: `muse_glimmer_step.cuh`.
-use super::{FastProjection, MuseGlimmerKernels, Segments};
+use super::{FastProjection, MuseGlimmerKernels, Projection};
 use crate::ffi::{CUtensorMap, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_SWIZZLE_NONE};
 use crate::qwen35_kernels::tensor_map;
 use crate::{CudaError, CudaModule, CudaStream};
@@ -23,18 +23,22 @@ const fn fused_smem(tiles: u32) -> u32 {
 /// of 192 channels keep the layer projections within one wave on the 48 SMs.
 const FUSED_WORKERS: u32 = 6;
 
-/// Indexed by the number of 16-row tiles, from two.
+/// The MLP kernels are indexed by the number of 16-row tiles from two, `fused` from one.
 pub(super) struct Kernels {
     gate_up: [*mut c_void; 3],
     down: [*mut c_void; 3],
-    fused: [*mut c_void; 3],
+    fused: [*mut c_void; 4],
 }
 
 impl Kernels {
     pub(super) fn load(module: &CudaModule) -> Result<Self, CudaError> {
-        let load = |name: &str, smem: fn(u32) -> u32| -> Result<_, CudaError> {
-            let mut funcs = [std::ptr::null_mut(); 3];
-            for (tiles, dst) in (2..).zip(&mut funcs) {
+        fn load<const N: usize>(
+            module: &CudaModule,
+            name: &str,
+            smem: fn(u32) -> u32,
+        ) -> Result<[*mut c_void; N], CudaError> {
+            let mut funcs = [std::ptr::null_mut(); N];
+            for (tiles, dst) in (5 - N as u32..).zip(&mut funcs) {
                 let f = module.function(&format!("{name}_t{tiles}"))?.raw();
                 crate::kernels::set_max_dyn_smem(
                     f,
@@ -44,11 +48,11 @@ impl Kernels {
                 *dst = f;
             }
             Ok(funcs)
-        };
+        }
         Ok(Self {
-            gate_up: load("step_gate_up", mlp_smem)?,
-            down: load("step_down", mlp_smem)?,
-            fused: load("step_fused_wide", fused_smem)?,
+            gate_up: load(module, "step_gate_up", mlp_smem)?,
+            down: load(module, "step_down", mlp_smem)?,
+            fused: load(module, "step_fused", fused_smem)?,
         })
     }
 }
@@ -78,7 +82,7 @@ fn check_mlp(k: u32, n: u32, channels: u32, rows: u32) -> Result<(), CudaError> 
 }
 
 /// Returns the number of output channels.
-fn check_fused(m: &Segments, k: i32, rows: u32) -> Result<i32, CudaError> {
+fn check_fused(m: &Projection, k: i32, rows: u32) -> Result<i32, CudaError> {
     let n = super::segment_outputs(m, k, WIDE_STEP_ROWS as i32).unwrap_or(0);
     let ok = (1..=WIDE_STEP_ROWS).contains(&rows) && k % 256 == 0 && n > 0;
     shape(ok, "muse_glimmer_wide_step_fused", || {
@@ -128,20 +132,18 @@ impl MuseGlimmerKernels {
         launch!(smem mlp_smem(tiles); f, s, n / channels, 1, 160, maps, g, ug, out, k, n, rows)
     }
 
-    /// `step_fused` for a verification tile of up to [`WIDE_STEP_ROWS`] rows. A row has the
-    /// same bits at every width.
+    /// `fused` on Tensor Cores for a verification tile of up to [`WIDE_STEP_ROWS`] rows. FAST
+    /// only: the sums differ from `fused`, but a row has the same bits at every width.
     pub fn wide_step_fused(
         &self,
         s: &CudaStream,
         x: u64,
-        m: Segments,
+        m: impl Into<Projection>,
         k: i32,
         rows: u32,
     ) -> Result<(), CudaError> {
+        let m = m.into();
         let n = check_fused(&m, k, rows)?;
-        if rows <= TILE {
-            return self.step_fused(s, x, m, k, rows);
-        }
         let tiles = rows.div_ceil(TILE);
         let map = tensor_map(
             x,
@@ -150,7 +152,7 @@ impl MuseGlimmerKernels {
             [128, tiles * TILE],
             CU_TENSOR_MAP_SWIZZLE_128B,
         )?;
-        let f = self.wide_verify.fused[tiles as usize - 2];
+        let f = self.wide_verify.fused[tiles as usize - 1];
         launch!(smem fused_smem(tiles); f, s, (n as u32).div_ceil(FUSED_WORKERS * 32), 1,
             (FUSED_WORKERS + 1) * 32, map, m, k, rows, n)
     }
@@ -158,6 +160,7 @@ impl MuseGlimmerKernels {
 
 #[test]
 fn wide_steps_reject_invalid_shapes_before_launch() {
+    use super::Segments;
     assert_eq!([2, 3, 4].map(mlp_smem), [46080, 50688, 55296]);
     for (k, n, channels, rows) in [
         (6656, 19968, 64, 0),
@@ -180,7 +183,11 @@ fn wide_steps_reject_invalid_shapes_before_launch() {
         split: 129024,
         gap: 70976,
     };
-    assert_eq!(check_fused(&head, 6656, 64).unwrap(), 131072);
+    assert_eq!(check_fused(&head.into(), 6656, 64).unwrap(), 131072);
+    let striped = |m, group| check_fused(&Projection::new(m, group), 6656, 64);
+    assert_eq!(striped(head, super::GROUP).unwrap(), 131072);
+    assert!(striped(head, 32).is_err());
+    assert!(striped(Segments { gap: 70972, ..head }, super::GROUP).is_err());
     let odd = Segments {
         end: [131076, 0, 0, 0],
         ..head
@@ -203,6 +210,6 @@ fn wide_steps_reject_invalid_shapes_before_launch() {
         (empty, 6656, 32),
         (far, 6656, 32),
     ] {
-        assert!(check_fused(&m, k, rows).is_err(), "{m:?} {k} {rows}");
+        assert!(check_fused(&m.into(), k, rows).is_err(), "{m:?} {k} {rows}");
     }
 }

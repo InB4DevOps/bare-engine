@@ -1,8 +1,9 @@
-// The target MLP uses [output group, 256-input stripe, row, fragment].
-// The checkpoint and every other matrix retain their canonical layout.
+// The target's projections use [output group, 256-input stripe, row, fragment].
+// The checkpoint and the assistant retain their canonical layout. Launch with
+// 128 or 256 threads.
 extern "C" __global__ void stripe_mlp(const uint4 *src, uint4 *dst, int stripes, int group,
                                      int width) {
-    int idx = blockIdx.x * 256 + threadIdx.x;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int p = idx / width, row = p % group, x = p / group;
     dst[idx] = src[(((x / stripes) * group + row) * stripes + x % stripes) * width + idx % width];
 }
