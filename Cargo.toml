@@ -10,7 +10,7 @@ members = [
 
 [workspace.package]
 edition = "2021"
-version = "0.10.1"
+version = "0.10.2"
 license-file = "LICENSE"
 
 [profile.release]
