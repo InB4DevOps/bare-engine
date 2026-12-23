@@ -14,6 +14,8 @@ use bare_runtime::mem_guard::MemoryGuard;
 use std::sync::Arc;
 
 mod draft;
+pub(super) mod gate;
+pub(super) mod lanes;
 #[path = "prefill.rs"]
 mod prefill;
 use draft::{Codrafter, Draft, TAPS};
@@ -211,8 +213,14 @@ struct Tile {
     lookup: bool,
     /// Rows proposed by the co-drafter, as a bit mask.
     grafts: u64,
+    /// Rows of other lanes ahead of this tile in the shared head output.
+    offset: usize,
 }
 impl Tile {
+    /// Row of the head output that predicts what follows the consumed path.
+    fn head_row(&self) -> usize {
+        self.offset + self.path[self.path.len() - 1]
+    }
     fn pred(&self) -> u32 {
         self.step.preds[self.path[self.path.len() - 1]] as u32
     }
@@ -562,8 +570,19 @@ impl MuseGlimmerEngine {
 
     /// BF16 projection of sibling matrices into `[rows, n]` outputs, at most one verification
     /// tile per launch.
-    fn fuse(&self, mut m: Segments, k: i32, x: u64, rows: u32) -> Result<(), CudaError> {
-        let step = match self.prefill.mode {
+    fn fuse(&self, m: Segments, k: i32, x: u64, rows: u32) -> Result<(), CudaError> {
+        self.fuse_as(self.prefill.mode, m, k, x, rows)
+    }
+
+    fn fuse_as(
+        &self,
+        mode: ExecMode,
+        mut m: Segments,
+        k: i32,
+        x: u64,
+        rows: u32,
+    ) -> Result<(), CudaError> {
+        let step = match mode {
             ExecMode::Exact => DRAFT_B,
             ExecMode::Fast => VERIFY_B,
         } as u32;
@@ -571,7 +590,7 @@ impl MuseGlimmerEngine {
         while first < rows {
             let count = (rows - first).min(step);
             let x = x + u64::from(first) * k as u64 * 2;
-            match self.prefill.mode {
+            match mode {
                 ExecMode::Exact => self.mg.fused(&self.stream, x, m, k, count)?,
                 ExecMode::Fast => self.mg.wide_step_fused(&self.stream, x, m, k, count)?,
             }
@@ -618,7 +637,18 @@ impl MuseGlimmerEngine {
         out: NormOut,
         rows: u32,
     ) -> Result<(), CudaError> {
-        let tmp = self.scratch[2];
+        self.residual_norm_from(l, branch, self.scratch[2], x, out, rows)
+    }
+
+    fn residual_norm_from(
+        &self,
+        l: &Layer,
+        branch: Branch,
+        tmp: u64,
+        x: u64,
+        out: NormOut,
+        rows: u32,
+    ) -> Result<(), CudaError> {
         let (post, index) = match branch {
             Branch::Attn => (l.norms[1], 0),
             Branch::Mlp => (l.norms[3], 1),
@@ -880,6 +910,14 @@ impl MuseGlimmerEngine {
 
     /// Consume `token` and return the target's next token. `cap` bounds useful proposals.
     fn advance(&mut self, token: u32, cap: usize) -> Result<u32, String> {
+        match self.follow(token) {
+            Some(pred) => Ok(pred),
+            None => self.verify(token, cap).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Consume `token`. Returns the next token if the last tile already verified it.
+    fn follow(&mut self, token: u32) -> Option<u32> {
         self.resident.push(token);
         if let Some(lookup) = &mut self.lookup {
             lookup.push_tokens(&[token]);
@@ -893,23 +931,31 @@ impl MuseGlimmerEngine {
                 let row = tile.path[tile.path.len() - 1];
                 self.codrafted.copied += usize::from(tile.grafts & 1 == 1);
                 self.codrafted.graft_accepted += usize::from(tile.grafts >> row & 1 == 1);
-                return Ok(tile.pred());
+                return Some(tile.pred());
             }
         }
-        self.verify(token, cap).map_err(|e| e.to_string())
+        None
     }
 
     /// Verify a tile starting with the last resident token.
     fn verify(&mut self, token: u32, cap: usize) -> Result<u32, CudaError> {
         self.ctx.set_current()?;
+        let (ids, draft, lookup) = self.plan(token, cap, self.verify_width());
+        self.verify_tile(&ids, draft, lookup)
+    }
+
+    /// Host proposals for a tile of up to `width` rows that starts with `token`, the last
+    /// resident token. Returns its chain, whether to draft, and whether the chain is a copy
+    /// found by `lookup`.
+    fn plan(&mut self, token: u32, cap: usize, width: usize) -> (Vec<u32>, bool, bool) {
         self.learn();
-        let width = self.verify_width();
         let limit = width.min(cap) - 1;
         let fast = self.prefill.mode == ExecMode::Fast;
         if let Some(c) = self.codrafter.as_mut().filter(|_| fast) {
             let mut ids = vec![token];
             ids.extend(c.propose(&self.resident, limit).unwrap_or_default());
-            return self.verify_tile(&ids, cap > 1 && ids.len() == 1, false);
+            let draft = cap > 1 && ids.len() == 1;
+            return (ids, draft, false);
         }
         let copy = self.lookup.as_ref().and_then(|l| {
             let copy = l.propose_skip_drafter(limit)?;
@@ -920,7 +966,7 @@ impl MuseGlimmerEngine {
         let lookup = copy.is_some();
         let mut ids = vec![token];
         ids.extend(copy.unwrap_or_default());
-        self.verify_tile(&ids, cap > 1 && !lookup, lookup)
+        (ids, cap > 1 && !lookup, lookup)
     }
 
     fn verify_tile(&mut self, ids: &[u32], draft: bool, lookup: bool) -> Result<u32, CudaError> {
@@ -964,14 +1010,7 @@ impl MuseGlimmerEngine {
                 replay(&mut graphs.draft[rows / DRAFT_B], &|| {
                     self.draft.as_ref().unwrap().propose(self, rows)
                 })?;
-                let fast = self.prefill.mode == ExecMode::Fast;
-                if let Some(c) = self.codrafter.as_ref().filter(|c| fast && c.grafts()) {
-                    let tree = Step::read(self.step, stream)?;
-                    if let Some((tree, added)) = c.graft(&tree, rows, &self.resident) {
-                        tree.write(self.step)?;
-                        grafts = added;
-                    }
-                }
+                grafts = self.graft(rows)?;
             }
             replay(&mut graphs.verify[rows / DRAFT_B], &|| {
                 let rows = rows as u32;
@@ -989,6 +1028,32 @@ impl MuseGlimmerEngine {
         })();
         self.graphs = graphs;
         let step = result?;
+        Ok(self.hold(step, draft, lookup, grafts, 0))
+    }
+
+    /// Let the co-drafter change the drafted device tile. Returns a mask of the added rows.
+    fn graft(&self, rows: usize) -> Result<u64, CudaError> {
+        let fast = self.prefill.mode == ExecMode::Fast;
+        if let Some(c) = self.codrafter.as_ref().filter(|c| fast && c.grafts()) {
+            let tree = Step::read(self.step, &self.stream)?;
+            if let Some((tree, added)) = c.graft(&tree, rows, &self.resident) {
+                tree.write(self.step)?;
+                return Ok(added);
+            }
+        }
+        Ok(0)
+    }
+
+    /// Keep a verified tile, whose head rows start at `offset`, and return its first
+    /// prediction.
+    fn hold(
+        &mut self,
+        step: Step,
+        draft: bool,
+        lookup: bool,
+        mut grafts: u64,
+        offset: usize,
+    ) -> u32 {
         self.proposed += step.rows as usize - 1;
         self.draft_rounds += usize::from(step.rows > 1);
         let copied = !draft && !lookup && step.rows > 1;
@@ -1001,10 +1066,11 @@ impl MuseGlimmerEngine {
             path: vec![0],
             lookup,
             grafts,
+            offset,
         };
         let pred = tile.pred();
         self.tile = Some(tile);
-        Ok(pred)
+        pred
     }
 }
 
@@ -1164,7 +1230,7 @@ impl BareModelEngine for MuseGlimmerEngine {
             return Err("invalid Muse Glimmer token or exhausted capacity".into());
         }
         let result = self.advance(token, cap).and_then(|pred| {
-            let row = self.tile.as_ref().map_or(0, |t| t.path[t.path.len() - 1]);
+            let row = self.tile.as_ref().map_or(0, Tile::head_row);
             self.read_logits(row).map_err(|e| e.to_string())?;
             Ok(pred)
         });
@@ -1188,7 +1254,7 @@ impl BareModelEngine for MuseGlimmerEngine {
         &self.logits
     }
     fn sync_logits(&mut self) -> Result<(), String> {
-        let row = self.tile.as_ref().map(|t| t.path[t.path.len() - 1]);
+        let row = self.tile.as_ref().map(Tile::head_row);
         // Without a tile the last call was a prefill, which reads its logits.
         row.map_or(Ok(()), |row| self.read_logits(row).map_err(|e| e.to_string()))
     }

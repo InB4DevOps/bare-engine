@@ -12,7 +12,7 @@ use bare_model::{
     codrafter::WorkspaceSuffixIndex,
     model_engine::{generate_guided_stream, TokenGuide},
     muse_glimmer::{
-        cache::{MuseCacheIdentity, MusePrefixCache},
+        cache::{LanePlan, MuseCacheIdentity, MusePrefixCache},
         guide::MuseGuide,
         protocol::{
             declared_tool_names, render_chat_json, MuseStreamEvent, MuseStreamParser, MuseToolChoice, START_ID,
@@ -20,7 +20,7 @@ use bare_model::{
         vision::{data_uri, expand_images, MuseGlimmerImageProcessor, MuseGlimmerVisionEncoder, Patches},
         MuseAdapter, VisualRows,
     },
-    prefix_cache::ssd_cache::SsdCacheConfig,
+    prefix_cache::{ssd_cache::SsdCacheConfig, PrefixPick},
     startup::{self, Event, Step},
     structured::{Schema, TokenVocabulary},
     BareModelEngine, BareTokenizer, ExecMode, GenOutput, MuseGlimmerBinding, MuseGlimmerConfig, MuseGlimmerEngine,
@@ -31,6 +31,9 @@ use bare_server::{
     GenerateParams, GenerateStats, InferenceBackend, RequestValidator, ResponseFormat, StreamEvent, WireChat,
 };
 use serde_json::{json, Value};
+
+mod multilane;
+pub(super) use multilane::MultiLaneBackend;
 
 const DEFAULT_CONTEXT: usize = 32768;
 pub(super) const DEFAULT_EFFORT: f32 = 0.99;
@@ -140,6 +143,19 @@ impl MuseOptions {
             }
         }
         Ok(true)
+    }
+
+    /// Options of `chat` and `serve`.
+    fn for_engine(opts: &super::EngineOptions) -> Result<Self, String> {
+        let mut options = opts.muse.clone();
+        options.context = opts.max_seq_len;
+        options.mem_cfg = opts.mem_cfg.clone();
+        options.exec_mode = opts.exec_mode;
+        options.prefill_chunk = prefill_chunk_size(opts.exec_mode);
+        options.ssd_cache = opts.ssd_config()?;
+        options.shortlist_len = opts.shortlist_len;
+        options.no_shortlist = opts.no_shortlist;
+        Ok(options)
     }
 
     /// Reject unsupported combinations before any CUDA allocation.
@@ -720,12 +736,21 @@ impl<'a> Reply<'a> {
     }
 }
 
-impl Backend {
-    fn load(
+/// A configured engine and what its prefix caches need.
+struct Loaded {
+    engine: MuseGlimmerEngine,
+    tok: Arc<BareTokenizer>,
+    guard: MemoryGuard,
+    identity: MuseCacheIdentity,
+}
+
+impl Loaded {
+    /// Fails before reading any weights if `lanes` lanes don't fit in memory.
+    fn new(
         dir: &Path,
-        model_id: String,
-        options: MuseOptions,
-        draft: Option<(PathBuf, usize)>,
+        options: &MuseOptions,
+        draft: &Option<(PathBuf, usize)>,
+        lanes: usize,
     ) -> Result<Self, String> {
         options.validate()?;
         let env = std::env::var(VERIFY_WIDTH_ENV).ok();
@@ -740,7 +765,7 @@ impl Backend {
             startup::report(Event::Projection(adapter_summary(adapter)));
         }
         let tok = Arc::new(tokenizer(dir)?);
-        let workspace = match &draft {
+        let workspace = match draft {
             // Only adaptive trees take co-drafter proposals.
             Some((_, 0)) if options.exec_mode == ExecMode::Fast => index_workspace(&options.codrafter, &tok)?,
             _ if !options.codrafts(!options.codrafter.workspace.is_empty()) => None,
@@ -753,10 +778,21 @@ impl Backend {
         let cap = options.context.unwrap_or(DEFAULT_CONTEXT);
         startup::report(Event::Context(cap));
         startup::report(Event::Dense("nvfp4"));
+        let guard = MemoryGuard::new(options.mem_cfg.clone());
+        if lanes > 1 {
+            let plan = LanePlan {
+                lanes,
+                max_seq_len: cap,
+                nvfp4_kv: options.nvfp4_kv,
+                drafted: draft.is_some(),
+                prefix_slots: options.prefix_slots.unwrap_or(1),
+            };
+            let budget = guard.compute_budget(0).map_err(|e| e.to_string())?;
+            plan.check(&MuseGlimmerConfig::from_dir(dir)?, budget.hard_ceiling_bytes)?;
+        }
         let dev = CudaDevice::get(0).map_err(|e| e.to_string())?;
         let ctx = CudaContext::primary(&dev).map_err(|e| e.to_string())?;
         startup::step(Step::Weights);
-        let guard = MemoryGuard::new(options.mem_cfg.clone());
         let assistant = draft.as_ref().map(|(path, steps)| (path.as_path(), *steps));
         let mut engine = match (adapter, assistant) {
             (Some(edit), _) => {
@@ -775,13 +811,25 @@ impl Backend {
         engine.set_workspace_index(workspace);
         engine.configure_codrafter(codrafts, options.codrafter.calib);
         // The engine starts with the full head.
-        if let (Some(_), Some(rows)) = (&draft, options.shortlist_rows()) {
+        if let (Some(_), Some(rows)) = (draft, options.shortlist_rows()) {
             engine.configure_shortlist(&dir.join("tokenizer.json"), Some(rows))?;
         }
         startup::step(Step::Cache);
         let drafter = assistant.map(|(path, _)| path);
         let identity =
             MuseCacheIdentity::from_engine(dir, &engine, options.exec_mode, options.nvfp4_kv, drafter)?;
+        Ok(Self { engine, tok, guard, identity })
+    }
+}
+
+impl Backend {
+    fn load(
+        dir: &Path,
+        model_id: String,
+        options: MuseOptions,
+        draft: Option<(PathBuf, usize)>,
+    ) -> Result<Self, String> {
+        let Loaded { engine, tok, guard, identity } = Loaded::new(dir, &options, &draft, 1)?;
         let slots = options.prefix_slots.unwrap_or(1);
         let cache = MusePrefixCache::new(slots, &engine, &guard, identity, options.ssd_cache.clone())?;
         Ok(Self {
@@ -810,32 +858,7 @@ impl Backend {
         opts: &super::EngineOptions,
     ) -> Result<Self, String> {
         let draft = assistant(&opts.drafter_choice, opts.draft_steps, dir);
-        let mut options = opts.muse.clone();
-        options.context = opts.max_seq_len;
-        options.mem_cfg = opts.mem_cfg.clone();
-        options.exec_mode = opts.exec_mode;
-        options.prefill_chunk = prefill_chunk_size(opts.exec_mode);
-        options.ssd_cache = opts.ssd_config()?;
-        options.shortlist_len = opts.shortlist_len;
-        options.no_shortlist = opts.no_shortlist;
-        Self::load(dir, id, options, draft)
-    }
-
-    /// Encode the images whose rows have yet to run.
-    fn visual_rows(&mut self, images: &[(usize, Patches)], cached: usize) -> Result<Vec<VisualRows>, String> {
-        let mut out = Vec::new();
-        for (pos, image) in images.iter().filter(|(pos, image)| pos + image.rows() > cached) {
-            self.engine.ctx().set_current().map_err(|e| e.to_string())?;
-            if self.vision.is_none() {
-                self.vision = Some(MuseGlimmerVisionEncoder::load(&self.dir, &self.guard)?);
-            }
-            let features = self.vision.as_ref().unwrap().encode(image, &self.guard)?;
-            let bytes: Vec<u8> = features.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let buffer = DeviceBuffer::alloc(bytes.len()).map_err(|e| e.to_string())?;
-            bare_cuda::copy_to_device_sync(buffer.as_device_ptr(), &bytes).map_err(|e| e.to_string())?;
-            out.push(VisualRows { pos: *pos, rows: image.rows(), features: Arc::new(buffer) });
-        }
-        Ok(out)
+        Self::load(dir, id, MuseOptions::for_engine(opts)?, draft)
     }
 
     /// Store the last turn on SSD, if that is enabled.
@@ -880,7 +903,8 @@ impl Backend {
             return Err("request cancelled".into());
         }
         // Also clears the rows of a request that was cancelled.
-        let visual = self.visual_rows(&images, cached_tokens)?;
+        let visual =
+            visual_rows(&mut self.vision, &self.engine, &self.dir, &self.guard, &images, cached_tokens)?;
         self.engine.set_visual_rows(visual)?;
         let mut first = None;
         // Bound the time between cancellation checks on the single serving lane. Only the
@@ -891,13 +915,7 @@ impl Backend {
                 return Err("request cancelled".into());
             }
             if chunks.peek().is_some() {
-                self.engine.prefill_tokens_no_logits(chunk)?;
-                // No logits copy to wait on here. Report only completed KV writes
-                // and don't let later chunks queue ahead of cancellation.
-                if let Err(e) = self.engine.stream().synchronize() {
-                    self.engine.reset_caches()?;
-                    return Err(e.to_string());
-                }
+                prefill_chunk(&mut self.engine, chunk)?;
             } else {
                 first = Some(self.engine.prefill(chunk)?);
             }
@@ -910,7 +928,82 @@ impl Backend {
             return Err("request cancelled".into());
         }
         self.cache.checkpoint_prompt(&mut self.engine)?;
-        let mut decoder = self.tok.byte_level_decoder()?;
+        let first = first.ok_or("empty Muse Glimmer prefill")?;
+        let (proposed, accepted) = self.engine.dflash2_counts();
+        let before = (proposed, accepted, self.engine.dflash2_rounds());
+        let replied = Replied::generate(
+            &mut self.engine, &self.tok, &ids, first, p, sampling, guide.as_mut(), (tools, choice),
+            cancelled, event, started,
+        )?;
+        self.unsaved = Some(replied.reasoning);
+        let (gen, reply) = replied.result?;
+        let (proposed, accepted) = self.engine.dflash2_counts();
+        let after = (proposed, accepted, self.engine.dflash2_rounds());
+        let stats = request_stats(reply, ids.len(), &pick, before, after);
+        Ok((gen, stats))
+    }
+}
+
+/// Encode the images whose rows have yet to run.
+fn visual_rows(
+    vision: &mut Option<MuseGlimmerVisionEncoder>,
+    engine: &MuseGlimmerEngine,
+    dir: &Path,
+    guard: &MemoryGuard,
+    images: &[(usize, Patches)],
+    cached: usize,
+) -> Result<Vec<VisualRows>, String> {
+    let mut out = Vec::new();
+    for (pos, image) in images.iter().filter(|(pos, image)| pos + image.rows() > cached) {
+        engine.ctx().set_current().map_err(|e| e.to_string())?;
+        if vision.is_none() {
+            *vision = Some(MuseGlimmerVisionEncoder::load(dir, guard)?);
+        }
+        let features = vision.as_ref().unwrap().encode(image, guard)?;
+        let bytes: Vec<u8> = features.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let buffer = DeviceBuffer::alloc(bytes.len()).map_err(|e| e.to_string())?;
+        bare_cuda::copy_to_device_sync(buffer.as_device_ptr(), &bytes).map_err(|e| e.to_string())?;
+        out.push(VisualRows { pos: *pos, rows: image.rows(), features: Arc::new(buffer) });
+    }
+    Ok(out)
+}
+
+/// Run a prompt chunk that needs no prediction, and wait for it.
+fn prefill_chunk(engine: &mut MuseGlimmerEngine, chunk: &[u32]) -> Result<(), String> {
+    engine.prefill_tokens_no_logits(chunk)?;
+    // No logits copy to wait on here. Report only completed KV writes
+    // and don't let later chunks queue ahead of cancellation.
+    if let Err(e) = engine.stream().synchronize() {
+        engine.reset_caches()?;
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+/// A decoded reply. The engine holds its tokens even if `result` is an error.
+struct Replied {
+    reasoning: bool,
+    /// Statistics lack what only the prompt and the drafter know.
+    result: Result<(GenOutput, GenerateStats), String>,
+}
+
+impl Replied {
+    /// Generate from the prediction `first` of the last prompt token.
+    #[allow(clippy::too_many_arguments)] // engine, prompt, sampler and the request
+    fn generate(
+        engine: &mut dyn BareModelEngine,
+        tok: &BareTokenizer,
+        ids: &[u32],
+        first: u32,
+        p: &GenerateParams,
+        sampling: &SamplingParams,
+        mut guide: Option<&mut MuseGuide>,
+        (tools, choice): (&[Value], MuseToolChoice),
+        cancelled: &dyn Fn() -> bool,
+        event: &mut dyn FnMut(StreamEvent) -> bool,
+        started: Instant,
+    ) -> Result<Self, String> {
+        let mut decoder = tok.byte_level_decoder()?;
         let mut reply = Reply {
             parser: p.is_chat.then(|| MuseStreamParser::new(tools, choice, true)),
             stops: StopText::default(),
@@ -923,15 +1016,13 @@ impl Backend {
         };
         let mut error = None;
         let mut connected = true;
-        let (proposed_before, accepted_before) = self.engine.dflash2_counts();
-        let rounds_before = self.engine.dflash2_rounds();
         let gen = generate_guided_stream(
-            &mut self.engine,
-            sampling.history(&ids),
-            first.ok_or("empty Muse Glimmer prefill")?,
+            engine,
+            sampling.history(ids),
+            first,
             p.max_tokens,
             sampling,
-            guide.as_mut().map(|g| g as &mut dyn TokenGuide),
+            guide.as_deref_mut().map(|g| g as &mut dyn TokenGuide),
             &mut |tokens| {
                 for &id in tokens {
                     connected = connected && !cancelled() && event(StreamEvent::OutputTokens(1));
@@ -954,25 +1045,16 @@ impl Backend {
             },
             started,
         )?;
-        self.unsaved = Some(reply.reasoning_tokens > 0);
+        let reasoning = reply.reasoning_tokens > 0;
         if let Some(e) = error {
-            return Err(e);
+            return Ok(Self { reasoning, result: Err(e) });
         }
         if connected && !cancelled() {
             reply.finish(decoder.finish(), event);
         }
-        let complete = guide.as_ref().is_some_and(MuseGuide::json_complete)
-            || gen.token_ids.last().is_some_and(|&id| self.engine.is_stop_token(id));
-        let (proposed, accepted) = self.engine.dflash2_counts();
-        let proposed = proposed - proposed_before;
-        let accepted = accepted - accepted_before;
-        let rounds = self.engine.dflash2_rounds() - rounds_before;
+        let complete = guide.is_some_and(|g| g.json_complete())
+            || gen.token_ids.last().is_some_and(|&id| engine.is_stop_token(id));
         let stats = GenerateStats {
-            prompt_tokens: ids.len(),
-            cached_tokens,
-            prefix_cache_hit: Some(cached_tokens > 0),
-            ssd_restored: pick.ssd_restored,
-            ssd_spilled: pick.ssd_spilled,
             completion_tokens: gen.token_ids.len(),
             ttft_ms: Some(gen.prefill_ms),
             decode_tok_s: Some(gen.decode_tok_s),
@@ -985,12 +1067,45 @@ impl Backend {
             }
             .into(),
             stop_sequence: reply.matched.map(str::to_owned),
-            reasoning_tokens: (reply.reasoning_tokens > 0).then_some(reply.reasoning_tokens),
-            ..draft_stats(proposed, accepted, rounds)
+            reasoning_tokens: reasoning.then_some(reply.reasoning_tokens),
+            ..Default::default()
         };
-        Ok((gen, stats))
+        Ok(Self { reasoning, result: Ok((gen, stats)) })
     }
 }
+
+/// Complete the statistics of a reply. `before` and `after` are the proposed and accepted
+/// tokens and the drafted rounds of its sequence.
+fn request_stats(
+    reply: GenerateStats,
+    prompt_tokens: usize,
+    pick: &PrefixPick,
+    before: (usize, usize, usize),
+    after: (usize, usize, usize),
+) -> GenerateStats {
+    let draft = draft_stats(after.0 - before.0, after.1 - before.1, after.2 - before.2);
+    GenerateStats {
+        prompt_tokens,
+        cached_tokens: pick.reuse,
+        prefix_cache_hit: Some(pick.reuse > 0),
+        ssd_restored: pick.ssd_restored,
+        ssd_spilled: pick.ssd_spilled,
+        accept_rate_pct: draft.accept_rate_pct,
+        mean_k: draft.mean_k,
+        accepted_per_round: draft.accepted_per_round,
+        ..reply
+    }
+}
+
+/// Render and tokenize a request, keeping its decoded images for the generation.
+fn validator(tok: Arc<BareTokenizer>, cap: usize, decoded: DecodedImages) -> RequestValidator {
+    Arc::new(move |p| {
+        let prompt = request_prompt(&tok, p, None, cap, &load_image)?;
+        decoded.put(&p.image_urls, prompt.images);
+        Ok(())
+    })
+}
+
 impl InferenceBackend for Backend {
     fn model_id(&self) -> &str {
         &self.model_id
@@ -1012,14 +1127,7 @@ impl InferenceBackend for Backend {
         request_schema(format).map(|_| ())
     }
     fn request_validator(&self) -> RequestValidator {
-        let tok = self.tok.clone();
-        let cap = self.capacity();
-        let decoded = self.decoded.clone();
-        Arc::new(move |p| {
-            let prompt = request_prompt(&tok, p, None, cap, &load_image)?;
-            decoded.put(&p.image_urls, prompt.images);
-            Ok(())
-        })
+        validator(self.tok.clone(), self.capacity(), self.decoded.clone())
     }
     fn after_turn(&mut self) -> bool {
         self.save_turn()

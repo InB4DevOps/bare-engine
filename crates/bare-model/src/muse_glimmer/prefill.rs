@@ -35,7 +35,7 @@ pub(super) struct PrefillOptions {
     guard: MemoryGuard,
 }
 
-fn global_kv_bytes(format: KvFormat, capacity: usize) -> usize {
+pub(super) fn global_kv_bytes(format: KvFormat, capacity: usize) -> usize {
     2 * (L / 4) * aligned(format.plane_bytes(capacity))
 }
 
@@ -49,6 +49,9 @@ impl PrefillOptions {
                 .map_err(|e| e.to_string())?,
             guard: guard.clone(),
         })
+    }
+    pub(super) fn format(&self) -> KvFormat {
+        self.format
     }
     pub(super) fn global_kv_bytes(&self) -> usize {
         self.global_kv.capacity_bytes()
@@ -69,7 +72,7 @@ impl MuseGlimmerEngine {
     }
 
     /// Forget captured work after changing what it depends on.
-    fn drop_graphs(&mut self) -> Result<(), String> {
+    pub(super) fn drop_graphs(&mut self) -> Result<(), String> {
         self.ctx.set_current().map_err(|e| e.to_string())?;
         // A queued launch may still run.
         self.stream.synchronize().map_err(|e| e.to_string())?;
@@ -194,18 +197,31 @@ impl MuseGlimmerEngine {
         pos: Option<u32>,
         rows: u32,
     ) -> Result<(), CudaError> {
+        self.attend_to(l, [l.keys, l.values], self.step, io, pos, rows)
+    }
+
+    /// `attend` with the K and V planes and the device tile of any lane.
+    pub(super) fn attend_to(
+        &self,
+        l: &Layer,
+        kv: [u64; 2],
+        step: u64,
+        io: [u64; 5],
+        pos: Option<u32>,
+        rows: u32,
+    ) -> Result<(), CudaError> {
         let [q, _, _, gate, out] = io;
         let (s, mg) = (&self.stream, &self.mg);
         let format = self.kv_format(l);
-        self.append_kv(l, io, pos, rows)?;
+        self.append_kv(l, kv, step, io, pos, rows)?;
         let a = Attention {
             q,
-            keys: l.keys,
-            values: l.values,
+            keys: kv[0],
+            values: kv[1],
             gate,
             out,
             partials: self.scratch[9],
-            step: if pos.is_some() { 0 } else { self.step },
+            step: if pos.is_some() { 0 } else { step },
             pos: pos.unwrap_or(0) as i32,
             capacity: l.capacity as i32,
             window: if l.theta == 0. { 0 } else { WINDOW as i32 },
@@ -237,23 +253,25 @@ impl MuseGlimmerEngine {
     fn append_kv(
         &self,
         l: &Layer,
+        [keys, values]: [u64; 2],
+        tile: u64,
         io: [u64; 5],
         pos: Option<u32>,
         rows: u32,
     ) -> Result<(), CudaError> {
         let [q, k, v, ..] = io;
         let (s, mg) = (&self.stream, &self.mg);
-        let (keys, values, cap) = (l.keys, l.values, l.capacity);
+        let cap = l.capacity;
         if self.kv_format(l) == KvFormat::Nvfp4 {
             // Normalize in place. Global layers have no rotary embedding.
             mg.qkv(s, q, k, v, k, v, 0, rows, 0., rows)?;
-            let (step, pos) = pos.map_or((self.step, 0), |pos| (0, pos));
+            let (step, pos) = pos.map_or((tile, 0), |pos| (0, pos));
             mg.pack_kv(s, k, keys, step, pos, cap, rows)?;
             return mg.pack_kv(s, v, values, step, pos, cap, rows);
         }
         match pos {
             Some(pos) => mg.qkv(s, q, k, v, keys, values, pos, cap, l.theta, rows),
-            None => mg.step_qkv(s, q, k, v, keys, values, self.step, cap, l.theta, rows),
+            None => mg.step_qkv(s, q, k, v, keys, values, tile, cap, l.theta, rows),
         }
     }
 
@@ -304,7 +322,7 @@ impl MuseGlimmerEngine {
                     row(attn, Q, first),
                 ];
                 if tail {
-                    self.append_kv(l, io, Some(pos + first), n)?;
+                    self.append_kv(l, [l.keys, l.values], 0, io, Some(pos + first), n)?;
                 } else {
                     self.attend(l, io, Some(pos + first), n)?;
                 }
@@ -323,32 +341,7 @@ impl MuseGlimmerEngine {
             if self.prefill.mode == ExecMode::Fast {
                 self.nvfp4_mlp(l, [norm, quant, ff, up, tmp], rows)?;
             } else {
-                let project = |index: usize, out| {
-                    let m = &p[index];
-                    let layout = l.mlp_layout[usize::from(index == 7)];
-                    if layout == MlpLayout::Canonical {
-                        return self.packed_linear(m, quant, out, rows);
-                    }
-                    mg.striped_wide(
-                        s,
-                        quant,
-                        Self::fast(m, out),
-                        m.k as u32,
-                        m.n as u32,
-                        rows,
-                        layout,
-                        index != 7,
-                    )
-                };
-                mg.pack_int(s, norm, quant, H as u32, rows, l.inputs[0])?;
-                project(5, ff)?;
-                if l.inputs[1] != l.inputs[0] {
-                    mg.pack_int(s, norm, quant, H as u32, rows, l.inputs[1])?;
-                }
-                project(6, up)?;
-                mg.swiglu(s, ff, up, rows)?;
-                mg.pack_int(s, ff, quant, I as u32, rows, l.inputs[2])?;
-                project(7, tmp)?;
+                self.exact_wide_mlp(l, [norm, quant, ff, up, tmp], rows)?;
             }
             out.w = self.layers[index + 1].norms[0];
             if let (Some(d), Some(tap)) = (&self.draft, TAPS.iter().position(|&i| i == index)) {
@@ -381,6 +374,43 @@ impl MuseGlimmerEngine {
             ..Default::default()
         };
         self.residual_norm(l, Branch::Mlp, x + at, out, 1)
+    }
+
+    /// EXACT MLP of whole 32-row blocks. `io` is `[norm, quant, ff, up, out]`.
+    pub(super) fn exact_wide_mlp(
+        &self,
+        l: &Layer,
+        io: [u64; 5],
+        rows: u32,
+    ) -> Result<(), CudaError> {
+        let [norm, quant, ff, up, out] = io;
+        let (s, mg) = (&self.stream, &self.mg);
+        let project = |index: usize, out| {
+            let m = &l.proj[index];
+            let layout = l.mlp_layout[usize::from(index == 7)];
+            if layout == MlpLayout::Canonical {
+                return self.packed_linear(m, quant, out, rows);
+            }
+            mg.striped_wide(
+                s,
+                quant,
+                Self::fast(m, out),
+                m.k as u32,
+                m.n as u32,
+                rows,
+                layout,
+                index != 7,
+            )
+        };
+        mg.pack_int(s, norm, quant, H as u32, rows, l.inputs[0])?;
+        project(5, ff)?;
+        if l.inputs[1] != l.inputs[0] {
+            mg.pack_int(s, norm, quant, H as u32, rows, l.inputs[1])?;
+        }
+        project(6, up)?;
+        mg.swiglu(s, ff, up, rows)?;
+        mg.pack_int(s, ff, quant, I as u32, rows, l.inputs[2])?;
+        project(7, out)
     }
 
     /// `io` is `[norm, quant, ff, up, out]`.

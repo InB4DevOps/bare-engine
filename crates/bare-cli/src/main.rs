@@ -3889,13 +3889,19 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     }
     if kind == ModelKind::MuseGlimmer {
         muse_glimmer_cli::check_flags(args, engine_options.use_spec)?;
-        if batch_lanes != 1 {
-            return Err("Muse Glimmer supports one live sequence (--batch-lanes 1)".into());
+        ui.muse(matches!(engine_options.drafter_choice, DrafterChoice::Dflash2(_)), batch_lanes);
+        let model_id = model_spec.to_string_lossy().trim_end_matches('/').to_owned();
+        if batch_lanes > 1 {
+            let backend = muse_glimmer_cli::MultiLaneBackend::load(
+                &dir, model_id, &engine_options, batch_lanes,
+            )?;
+            serve_config.execution = Some(backend.execution_label());
+            if serve_config.on_listening.is_none() {
+                println!("bare serve listening on http://{bind_addr} (muse_glimmer multi-lane, batch_lanes={batch_lanes}, max_seq_len={})", backend.capacity());
+            }
+            return serve_http_with_config(&bind_addr, backend, serve_config);
         }
-        ui.single_lane(matches!(engine_options.drafter_choice, DrafterChoice::Dflash2(_)));
-        let backend = muse_glimmer_cli::Backend::for_chat(
-            &dir, model_spec.to_string_lossy().trim_end_matches('/').to_owned(), &engine_options,
-        )?;
+        let backend = muse_glimmer_cli::Backend::for_chat(&dir, model_id, &engine_options)?;
         serve_config.execution = Some(backend.execution_label());
         if serve_config.on_listening.is_none() {
             println!("bare serve listening on http://{bind_addr} (muse_glimmer, max_seq_len={})", backend.capacity());

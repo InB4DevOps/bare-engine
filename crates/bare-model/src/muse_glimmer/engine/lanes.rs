@@ -1,0 +1,666 @@
+//! Several independent sequences on one set of weights.
+//!
+//! Each lane owns its KV planes, assistant rings, pending tile and proposal state. A lane
+//! alone runs on the engine itself. Rounds of two or more lanes put the rows of all their
+//! tiles through each matrix together, so that the weights are read from memory once, and
+//! only attention and the KV updates run per lane. A row has the same bits at every width,
+//! so a lane's output does not depend on its neighbors.
+use super::gate::{LaneEngine, LaneRequest};
+use super::*;
+use crate::muse_glimmer::cache::{MuseCacheIdentity, MusePrefixCache};
+use crate::prefix_cache::ssd_cache::{SsdCacheConfig, SsdPrefixTier};
+use std::collections::HashMap;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+pub const MAX_LANES: usize = 8;
+
+/// Shared graphs to keep. Every set of active lanes needs its own.
+const SHARED_GRAPHS: usize = 64;
+
+/// The state of a sequence while the engine works on another one.
+pub(super) struct Lane {
+    graphs: Graphs,
+    tile: Option<Tile>,
+    lookup: Option<SuffixLookup>,
+    codrafter: Option<Codrafter>,
+    codrafted: CodrafterCounts,
+    proposed: usize,
+    accepted: usize,
+    draft_rounds: usize,
+    pub(super) step: u64,
+    rings: u64,
+    /// Target features of one verification tile.
+    pub(super) taps: u64,
+    kv: Vec<[u64; 2]>,
+    pub(super) draft_kv: Vec<[u64; 2]>,
+    logits: Vec<f32>,
+    resident: Vec<u32>,
+    visual: Vec<VisualRows>,
+    global_kv: UnifiedArena,
+    _arena: UnifiedArena,
+}
+
+fn taps_bytes() -> usize {
+    aligned(VERIFY_B * TAPS.len() * H * 2)
+}
+
+/// Bytes of the KV planes that rings use: the local layers, then the assistant.
+fn ring_bytes(max_seq_len: usize, drafted: bool) -> usize {
+    let local = 2 * (L - L / 4) * aligned(2 * KV * capacity(max_seq_len, 1.));
+    let (layers, ring) = Draft::RINGS;
+    local + if drafted { 2 * layers * aligned(ring) } else { 0 }
+}
+
+fn lane_bytes(max_seq_len: usize, drafted: bool) -> usize {
+    ring_bytes(max_seq_len, drafted)
+        + if drafted { taps_bytes() } else { 0 }
+        + aligned(std::mem::size_of::<Step>())
+        + aligned(std::mem::size_of::<Ring>() * L)
+}
+
+/// What a set of lanes has to fit in memory.
+#[derive(Clone, Copy, Debug)]
+pub struct LanePlan {
+    pub lanes: usize,
+    pub max_seq_len: usize,
+    pub nvfp4_kv: bool,
+    pub drafted: bool,
+    /// Conversations each lane keeps, with the live one.
+    pub prefix_slots: usize,
+}
+
+impl LanePlan {
+    /// Bytes that each lane adds: KV, the copy of its rings from the end of the prompt, and
+    /// stored conversations.
+    pub fn bytes_per_lane(&self) -> usize {
+        let format = if self.nvfp4_kv { KvFormat::Nvfp4 } else { KvFormat::Bf16 };
+        let global = prefill::global_kv_bytes(format, capacity(self.max_seq_len, 0.));
+        let rings = ring_bytes(self.max_seq_len, self.drafted);
+        let stored = self.prefix_slots.saturating_sub(1) * (global + rings);
+        global + lane_bytes(self.max_seq_len, self.drafted) + rings + stored
+    }
+
+    /// Bytes shared by all lanes: weights and scratch.
+    pub fn shared_bytes(&self, cfg: &MuseGlimmerConfig) -> Result<usize, String> {
+        let kv = prefill::global_kv_bytes(KvFormat::Bf16, capacity(self.max_seq_len, 0.))
+            + ring_bytes(self.max_seq_len, false);
+        let (layers, ring) = Draft::RINGS;
+        let draft = Draft::arena_bytes() - 2 * layers * aligned(ring);
+        Ok(cfg.arena_bytes(self.max_seq_len)? - kv + if self.drafted { draft } else { 0 })
+    }
+
+    /// Reject more lanes than `budget` bytes hold.
+    pub fn check(&self, cfg: &MuseGlimmerConfig, budget: u64) -> Result<(), String> {
+        if !(1..=MAX_LANES).contains(&self.lanes) {
+            return Err(format!("--batch-lanes must be 1..={MAX_LANES} for Muse Glimmer"));
+        }
+        let (shared, lane) = (self.shared_bytes(cfg)? as u64, self.bytes_per_lane() as u64);
+        let total = shared + lane * self.lanes as u64;
+        if total <= budget {
+            return Ok(());
+        }
+        let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        let fit = budget.saturating_sub(shared) / lane;
+        Err(format!(
+            "--batch-lanes {} needs {:.2} GiB ({:.2} GiB of weights and scratch, {:.2} GiB per lane \
+             at --max-seq-len {}), but the memory budget is {:.2} GiB, enough for {fit} lanes; \
+             lower --batch-lanes, --max-seq-len or --prefix-slots",
+            self.lanes,
+            gib(total),
+            gib(shared),
+            gib(lane),
+            self.max_seq_len,
+            gib(budget),
+        ))
+    }
+}
+
+/// Rounds since the lanes were created.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaneRounds {
+    /// Rounds of one lane, on the single-sequence path.
+    pub solo: usize,
+    /// Rounds of several lanes in one pass over the weights.
+    pub shared: usize,
+    /// Tiles verified by shared rounds.
+    pub tiles: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Work {
+    Settle,
+    Draft,
+    Verify,
+}
+
+/// Lanes with a prefix cache each, on one engine.
+pub struct MuseLanes {
+    lanes: Vec<Lane>,
+    caches: Vec<MusePrefixCache>,
+    /// Lent to the cache of the lane in use.
+    ssd: Option<SsdPrefixTier>,
+    /// Captured work for a set of lanes and a number of rows per lane.
+    shared: HashMap<(Work, u32, usize), CudaGraphExec>,
+    /// Target features of a prompt tile, and the start of each lane's own.
+    prompt_taps: u64,
+    lane_taps: Vec<u64>,
+    rounds: LaneRounds,
+    engine: MuseGlimmerEngine,
+}
+
+/// Rows of each tile when `lanes` of them share a pass, given the width of a lone tile.
+fn shared_width(full: usize, lanes: usize) -> usize {
+    full.min(match lanes {
+        0 | 1 => 64,
+        2 => 32,
+        3 | 4 => 16,
+        _ => 8,
+    })
+}
+
+/// Rows per tile that hold chains of up to `longest` tokens, at most `width`.
+fn chain_width(longest: usize, width: usize) -> usize {
+    match longest {
+        0..=1 => 1,
+        _ => longest.next_multiple_of(width.min(DRAFT_B)),
+    }
+}
+
+/// Rows to compute for `rows` used ones. The wide EXACT kernels take whole blocks.
+fn padded(mode: ExecMode, rows: usize) -> usize {
+    match mode {
+        ExecMode::Exact if rows > DRAFT_B => rows.next_multiple_of(32),
+        _ => rows,
+    }
+}
+
+impl MuseLanes {
+    /// Split a configured engine into `lanes` lanes. Clears its KV cache.
+    pub fn new(
+        mut engine: MuseGlimmerEngine,
+        lanes: usize,
+        guard: &MemoryGuard,
+        identity: MuseCacheIdentity,
+        prefix_slots: usize,
+        ssd: Option<SsdCacheConfig>,
+    ) -> Result<Self, String> {
+        if !(1..=MAX_LANES).contains(&lanes) {
+            return Err(format!("Muse Glimmer supports 1..={MAX_LANES} lanes, got {lanes}"));
+        }
+        let text = |e: CudaError| e.to_string();
+        engine.reset_caches()?;
+        // Graphs hold the address of the target features.
+        engine.drop_graphs()?;
+        let drafted = engine.draft.is_some();
+        let format = engine.prefill.format();
+        let prompt_taps = engine.draft.as_ref().map_or(0, |d| d.taps);
+        let mut parked = Vec::with_capacity(lanes);
+        let mut lane_taps = Vec::with_capacity(lanes);
+        for i in 0..lanes {
+            let device = |bytes: usize| {
+                UnifiedArena::allocate_device(bytes, guard)
+                    .map_err(|e| format!("Muse Glimmer lane {}: {e}", i + 1))
+            };
+            // The first lane takes the engine's own planes and leaves it without any.
+            let first = i == 0;
+            let bytes = match first {
+                true => taps_bytes(),
+                false => lane_bytes(engine.max_seq_len, drafted),
+            };
+            let global = match first {
+                true => DEFAULT_ARENA_ALIGN,
+                false => prefill::global_kv_bytes(format, capacity(engine.max_seq_len, 0.)),
+            };
+            let (mut arena, mut global_kv) = (device(bytes)?, device(global)?);
+            let alloc = |arena: &mut UnifiedArena, bytes: usize| {
+                let slice = arena.alloc_aligned(bytes, DEFAULT_ARENA_ALIGN);
+                slice.map(|s| s.device_ptr).map_err(|e| e.to_string())
+            };
+            let taps = if drafted { alloc(&mut arena, taps_bytes())? } else { 0 };
+            let mut kv = vec![[0; 2]; L];
+            let mut draft_kv = vec![[0; 2]; if drafted { Draft::RINGS.0 } else { 0 }];
+            let (mut step, mut rings) = (0, 0);
+            if !first {
+                for (planes, l) in kv.iter_mut().zip(&engine.layers) {
+                    let (from, rows) = match l.theta == 0. {
+                        true => (&mut global_kv, format.plane_bytes(l.capacity as usize)),
+                        false => (&mut arena, 2 * KV * l.capacity as usize),
+                    };
+                    *planes = [alloc(from, rows)?, alloc(from, rows)?];
+                }
+                for planes in &mut draft_kv {
+                    let ring = Draft::RINGS.1;
+                    *planes = [alloc(&mut arena, ring)?, alloc(&mut arena, ring)?];
+                }
+                step = alloc(&mut arena, std::mem::size_of::<Step>())?;
+                rings = alloc(&mut arena, std::mem::size_of::<Ring>() * L)?;
+            }
+            let mut lane = Lane {
+                graphs: Graphs::default(),
+                tile: None,
+                lookup: None,
+                codrafter: None,
+                codrafted: CodrafterCounts::default(),
+                proposed: 0,
+                accepted: 0,
+                draft_rounds: 0,
+                step,
+                rings,
+                taps,
+                kv,
+                draft_kv,
+                logits: vec![0.; V],
+                resident: Vec::new(),
+                visual: Vec::new(),
+                global_kv,
+                _arena: arena,
+            };
+            if first {
+                engine.exchange(&mut lane);
+                lane.taps = taps;
+                if let Some(d) = &mut engine.draft {
+                    d.taps = 0;
+                }
+            } else {
+                let lead: &Lane = &parked[0];
+                let lookup = lead.lookup.is_some();
+                let calib = lead.codrafter.as_ref().map(Codrafter::calibrates);
+                engine.exchange(&mut lane);
+                engine.configure_lookup(lookup);
+                engine.configure_codrafter(calib.is_some(), calib.unwrap_or(false));
+                let table = ring_table(&engine.layers, format);
+                let written = bare_cuda::copy_to_device_sync(engine.rings, &table);
+                engine.exchange(&mut lane);
+                written.map_err(text)?;
+            }
+            lane_taps.push(taps);
+            parked.push(lane);
+        }
+        let mut lanes = Self {
+            lanes: parked,
+            caches: Vec::new(),
+            ssd: None,
+            shared: HashMap::new(),
+            prompt_taps,
+            lane_taps,
+            rounds: LaneRounds::default(),
+            engine,
+        };
+        let mut ssd = ssd;
+        for i in 0..lanes.lanes.len() {
+            let (identity, disk) = (identity.clone(), ssd.take());
+            let cache =
+                lanes.enter(i, |e| MusePrefixCache::new(prefix_slots, e, guard, identity, disk))?;
+            lanes.caches.push(cache);
+        }
+        lanes.caches[0].swap_ssd(&mut lanes.ssd);
+        Ok(lanes)
+    }
+
+    /// Run `f` with the state of lane `i` in the engine.
+    fn enter<R>(&mut self, i: usize, f: impl FnOnce(&mut MuseGlimmerEngine) -> R) -> R {
+        let (engine, lane) = (&mut self.engine, &mut self.lanes[i]);
+        engine.exchange(lane);
+        let result = catch_unwind(AssertUnwindSafe(|| f(engine)));
+        engine.exchange(lane);
+        result.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    /// Run prompt or cache work on lane `i`. `f` may prefill but not decode.
+    pub fn with_lane<R>(
+        &mut self,
+        i: usize,
+        f: impl FnOnce(&mut MuseGlimmerEngine, &mut MusePrefixCache) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.engine.ctx.set_current().map_err(|e| e.to_string())?;
+        // The pending tile reads the lane's own features. Prompt tiles need more room.
+        self.enter(i, MuseGlimmerEngine::flush_pending_settle)?;
+        self.lanes[i].taps = self.prompt_taps;
+        let mut cache = self.caches.swap_remove(i);
+        cache.swap_ssd(&mut self.ssd);
+        let result = catch_unwind(AssertUnwindSafe(|| self.enter(i, |e| f(e, &mut cache))));
+        cache.swap_ssd(&mut self.ssd);
+        self.caches.push(cache);
+        let last = self.caches.len() - 1;
+        self.caches.swap(i, last);
+        self.lanes[i].taps = self.lane_taps[i];
+        result.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    /// Tokens of `prompt` that lane `i` already holds, live or stored.
+    pub fn affinity(&self, i: usize, prompt: &[u32]) -> usize {
+        let live = self.lanes[i].resident.iter().zip(prompt).take_while(|(a, b)| a == b);
+        live.count().max(self.caches[i].stored_prefix(prompt))
+    }
+
+    /// Proposed and accepted tokens and rounds with proposals of lane `i`, as
+    /// `MuseGlimmerEngine::dflash2_counts` and `dflash2_rounds`.
+    pub fn draft_counts(&self, i: usize) -> (usize, usize, usize) {
+        let l = &self.lanes[i];
+        (l.proposed, l.accepted, l.draft_rounds)
+    }
+
+    pub fn rounds(&self) -> LaneRounds {
+        self.rounds
+    }
+
+    pub fn ctx(&self) -> &CudaContext {
+        &self.engine.ctx
+    }
+
+    pub fn adapter_id(&self) -> Option<[u8; 32]> {
+        self.engine.adapter_id()
+    }
+
+    /// Launch the captured `work` of `lanes`, capturing it first if needed.
+    fn replay(&mut self, work: Work, lanes: &[usize], rows: usize) -> Result<(), CudaError> {
+        let mask = lanes.iter().fold(0, |mask, lane| mask | 1 << lane);
+        let key = (work, mask, rows);
+        let e = &self.engine;
+        if !self.shared.contains_key(&key) {
+            if self.shared.len() >= SHARED_GRAPHS {
+                // A queued launch may still run.
+                e.stream.synchronize()?;
+                self.shared.clear();
+            }
+            let views: Vec<&Lane> = lanes.iter().map(|&i| &self.lanes[i]).collect();
+            let graph = CudaGraphExec::capture(&e.stream, || match work {
+                Work::Settle => e.settle_lanes(&views, self.prompt_taps, rows),
+                Work::Draft => {
+                    let draft = e.draft.as_ref().unwrap();
+                    let mut groups = views.chunks(VERIFY_B / DRAFT_B);
+                    groups.try_for_each(|group| draft.propose_lanes(e, group, rows))
+                }
+                Work::Verify => e.verify_lanes(&views, rows),
+            })?;
+            self.shared.insert(key, graph);
+        }
+        self.shared[&key].launch(&e.stream)
+    }
+
+    /// One tile per request in a single pass over the weights.
+    fn verify_shared(&mut self, requests: &[LaneRequest]) -> Result<Vec<u32>, CudaError> {
+        let width = shared_width(self.engine.verify_width(), requests.len());
+        let plans: Vec<_> = requests
+            .iter()
+            .map(|r| self.enter(r.lane, |e| {
+                let (ids, draft, lookup) = e.plan(r.token, r.cap, width);
+                (ids, draft && e.draft.is_some(), lookup)
+            }))
+            .collect();
+        let active: Vec<usize> = requests.iter().map(|r| r.lane).collect();
+        let drafting: Vec<usize> =
+            requests.iter().zip(&plans).filter(|(_, p)| p.1).map(|(r, _)| r.lane).collect();
+        let longest = plans.iter().map(|p| p.0.len()).max().unwrap_or(1);
+        let rows = if drafting.is_empty() { chain_width(longest, width) } else { width };
+        let (mut settling, mut settled) = (Vec::new(), 0);
+        for (r, (ids, ..)) in requests.iter().zip(&plans) {
+            let used = self.enter(r.lane, |e| e.begin(e.resident.len() - 1, ids))?;
+            if used > 0 {
+                settling.push(r.lane);
+                settled = settled.max(used);
+            }
+        }
+        if !settling.is_empty() {
+            self.replay(Work::Settle, &settling, settled)?;
+        }
+        let mut grafts = vec![0; requests.len()];
+        if !drafting.is_empty() {
+            self.replay(Work::Draft, &drafting, rows)?;
+            for (r, grafts) in requests.iter().zip(&mut grafts) {
+                if drafting.contains(&r.lane) {
+                    *grafts = self.enter(r.lane, |e| e.graft(rows))?;
+                }
+            }
+        }
+        self.replay(Work::Verify, &active, rows)?;
+        let mut next = Vec::with_capacity(requests.len());
+        for (i, (r, (_, draft, lookup))) in requests.iter().zip(&plans).enumerate() {
+            let step = Step::read(self.lanes[r.lane].step, &self.engine.stream)?;
+            let (grafts, offset) = (grafts[i], i * rows);
+            next.push(self.enter(r.lane, |e| e.hold(step, *draft, *lookup, grafts, offset)));
+        }
+        Ok(next)
+    }
+}
+
+impl LaneEngine for MuseLanes {
+    fn lanes(&self) -> usize {
+        self.lanes.len()
+    }
+    fn vocab_size(&self) -> usize {
+        V
+    }
+    fn max_seq_len(&self) -> usize {
+        self.engine.max_seq_len
+    }
+    fn pos(&self, lane: usize) -> usize {
+        self.lanes[lane].resident.len()
+    }
+    fn is_stop_token(&self, token: u32) -> bool {
+        self.engine.is_stop_token(token)
+    }
+    fn follow(&mut self, lane: usize, token: u32) -> Option<u32> {
+        self.enter(lane, |e| e.follow(token))
+    }
+    fn verify(&mut self, requests: &[LaneRequest]) -> Result<Vec<u32>, String> {
+        let result = match requests {
+            [r] => {
+                self.rounds.solo += 1;
+                self.enter(r.lane, |e| e.verify(r.token, r.cap)).map(|next| vec![next])
+            }
+            _ => {
+                self.rounds.shared += 1;
+                self.rounds.tiles += requests.len();
+                let current = self.engine.ctx.set_current();
+                current.and_then(|()| self.verify_shared(requests))
+            }
+        };
+        if result.is_err() {
+            for r in requests {
+                self.enter(r.lane, |e| e.reset_caches())?;
+            }
+        }
+        result.map_err(|e| e.to_string())
+    }
+    fn read_logits(&mut self, lane: usize, out: &mut [f32]) -> Result<(), String> {
+        self.engine.ctx.set_current().map_err(|e| e.to_string())?;
+        self.enter(lane, |e| {
+            e.sync_logits()?;
+            out.copy_from_slice(e.logits());
+            Ok(())
+        })
+    }
+    fn recover(&mut self) {
+        let _ = self.engine.ctx.set_current();
+        let _ = self.engine.stream.synchronize();
+        self.shared.clear();
+        for i in 0..self.lanes.len() {
+            self.lanes[i].taps = self.lane_taps[i];
+            let _ = self.enter(i, |e| {
+                e.visual.clear();
+                e.reset_caches()
+            });
+        }
+    }
+}
+
+impl Drop for MuseLanes {
+    fn drop(&mut self) {
+        let _ = self.engine.ctx.set_current();
+        let _ = self.engine.stream.synchronize();
+    }
+}
+
+/// Address of BF16 row `i` of `width` values.
+fn row(p: u64, width: usize, i: usize) -> u64 {
+    p + (i * width * 2) as u64
+}
+
+impl MuseGlimmerEngine {
+    /// Swap the live sequence with a parked one.
+    fn exchange(&mut self, lane: &mut Lane) {
+        use std::mem::swap;
+        swap(&mut self.graphs, &mut lane.graphs);
+        swap(&mut self.tile, &mut lane.tile);
+        swap(&mut self.lookup, &mut lane.lookup);
+        swap(&mut self.codrafter, &mut lane.codrafter);
+        swap(&mut self.codrafted, &mut lane.codrafted);
+        swap(&mut self.proposed, &mut lane.proposed);
+        swap(&mut self.accepted, &mut lane.accepted);
+        swap(&mut self.draft_rounds, &mut lane.draft_rounds);
+        swap(&mut self.step, &mut lane.step);
+        swap(&mut self.rings, &mut lane.rings);
+        swap(&mut self.logits, &mut lane.logits);
+        swap(&mut self.resident, &mut lane.resident);
+        swap(&mut self.visual, &mut lane.visual);
+        swap(&mut self.prefill.global_kv, &mut lane.global_kv);
+        for (l, [keys, values]) in self.layers.iter_mut().zip(&mut lane.kv) {
+            swap(&mut l.keys, keys);
+            swap(&mut l.values, values);
+        }
+        if let Some(d) = &mut self.draft {
+            swap(&mut d.taps, &mut lane.taps);
+            d.swap_rings(&mut lane.draft_kv);
+        }
+    }
+
+    /// `settle` for lanes whose paths fit in `rows` rows.
+    fn settle_lanes(&self, lanes: &[&Lane], taps: u64, rows: usize) -> Result<(), CudaError> {
+        for lane in lanes {
+            self.mg
+                .commit(&self.stream, lane.step, lane.rings, L as i32, lane.taps)?;
+        }
+        match &self.draft {
+            Some(d) => d.context_lanes(self, lanes, taps, rows),
+            None => Ok(()),
+        }
+    }
+
+    /// `forward` and `output` for the tiles of all lanes, `rows` rows each, in lane order.
+    fn verify_lanes(&self, lanes: &[&Lane], rows: usize) -> Result<(), CudaError> {
+        let (s, mg) = (&self.stream, &self.mg);
+        let [x, norm, tmp, q, k, v, gate, attn, ff, up, quant, head] = self.scratch;
+        let mode = self.prefill.mode;
+        let used = lanes.len() * rows;
+        let all = padded(mode, used) as u32;
+        assert!(all as usize <= VERIFY_B);
+        // Padding rows hold leftovers and nothing reads their results.
+        let blocks = mode == ExecMode::Exact && prefill::is_wide(all);
+        let one = rows as u32;
+        let pre = |w: u64, out: u64, centered: f32, tap: u64| NormOut {
+            w,
+            out,
+            tap,
+            centered,
+            ..Default::default()
+        };
+        let first = self.layers[0].norms[0];
+        let e = &self.embed;
+        for (i, lane) in lanes.iter().enumerate() {
+            let [x, norm] = [x, norm].map(|p| row(p, H, i * rows));
+            let ids = lane.step + Step::IDS;
+            mg.embed_norm(s, ids, [0; 32], e.w, e.sc, e.g, x, pre(first, norm, 1., 0), one)?;
+        }
+        for (index, l) in self.layers.iter().enumerate() {
+            let p = &l.proj;
+            if blocks {
+                let outs = [(&p[0], q), (&p[1], k), (&p[2], v), (&p[3], gate)];
+                self.wide_linears(norm, &outs, all)?;
+            } else {
+                self.fuse(segments(&p[..4], &[q, k, v, gate]), H as i32, norm, all)?;
+            }
+            for (i, lane) in lanes.iter().enumerate() {
+                let io = [(q, Q), (k, KV), (v, KV), (gate, Q), (attn, Q)];
+                let io = io.map(|(p, width)| row(p, width, i * rows));
+                self.attend_to(l, lane.kv[index], lane.step, io, None, one)?;
+            }
+            if blocks {
+                self.wide_linear(&p[4], attn, tmp, all)?;
+                self.residual_norm(l, Branch::Attn, x, pre(l.norms[2], norm, 1., 0), all)?;
+                self.exact_wide_mlp(l, [norm, quant, ff, up, tmp], all)?;
+            } else {
+                self.linear(&p[4], attn, tmp, all)?;
+                self.residual_norm(l, Branch::Attn, x, self.mlp_input(l), all)?;
+                self.mlp(l, all)?;
+            }
+            let (next, centered) = match self.layers.get(index + 1) {
+                Some(l) => (l.norms[0], 1.),
+                None => (self.norm, 0.),
+            };
+            let tap = self.draft.as_ref().and(TAPS.iter().position(|&i| i == index));
+            let Some(tap) = tap else {
+                self.residual_norm(l, Branch::Mlp, x, pre(next, norm, centered, 0), all)?;
+                continue;
+            };
+            for (i, lane) in lanes.iter().enumerate() {
+                let [tmp, x, norm] = [tmp, x, norm].map(|p| row(p, H, i * rows));
+                let out = pre(next, norm, centered, row(lane.taps, H, tap));
+                self.residual_norm_from(l, Branch::Mlp, tmp, x, out, one)?;
+            }
+        }
+        if blocks {
+            self.wide_linear(&self.head, norm, head, all)?;
+        } else {
+            self.linear(&self.head, norm, head, all)?;
+        }
+        for (i, lane) in lanes.iter().enumerate() {
+            let (head, preds) = (row(head, V, i * rows), lane.step + Step::PREDS);
+            mg.winners(s, head, preds, V as u32, one)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_tiles_fill_one_pass() {
+        for full in [16, 32, 48, 64] {
+            assert_eq!(shared_width(full, 1), full);
+            for lanes in 2..=MAX_LANES {
+                let width = shared_width(full, lanes);
+                assert!(width <= full && lanes * width <= VERIFY_B, "{full} {lanes}");
+                for mode in [ExecMode::Exact, ExecMode::Fast] {
+                    assert!(padded(mode, lanes * width) <= VERIFY_B);
+                }
+                for longest in 1..=width {
+                    let rows = chain_width(longest, width);
+                    assert!((longest..=width).contains(&rows), "{longest} {width}");
+                }
+            }
+        }
+        assert_eq!([2, 3, 4, 5, 8].map(|n| shared_width(64, n)), [32, 16, 16, 8, 8]);
+        // Plain decoding stays on the narrow EXACT kernels.
+        assert_eq!((chain_width(1, 16), padded(ExecMode::Exact, 8)), (1, 8));
+        assert_eq!(padded(ExecMode::Exact, 48), 64);
+    }
+
+    #[test]
+    fn lane_budgets_count_every_buffer() {
+        let cfg = MuseGlimmerConfig::default();
+        let plan = |lanes, max_seq_len, nvfp4_kv, prefix_slots| LanePlan {
+            lanes,
+            max_seq_len,
+            nvfp4_kv,
+            drafted: true,
+            prefix_slots,
+        };
+        let p = plan(4, 65536, false, 1);
+        let gib = |n: u64| n << 30;
+        // The engine's own arenas are the shared part and one lane, less the lane's extras.
+        let engine = cfg.arena_bytes(65536).unwrap() + Draft::arena_bytes();
+        assert!(p.shared_bytes(&cfg).unwrap() + p.bytes_per_lane() >= engine);
+        assert!(plan(4, 65536, true, 1).bytes_per_lane() < p.bytes_per_lane() / 2);
+        assert!(plan(4, 65536, false, 3).bytes_per_lane() > 2 * p.bytes_per_lane());
+        p.check(&cfg, gib(64)).unwrap();
+        let error = plan(8, 1 << 20, false, 1).check(&cfg, gib(64)).unwrap_err();
+        assert!(error.contains("--batch-lanes 8 needs") && error.contains("enough for 2 lanes"), "{error}");
+        assert!(p.check(&cfg, 1).unwrap_err().contains("enough for 0 lanes"));
+        for lanes in [0, MAX_LANES + 1] {
+            assert!(plan(lanes, 4096, false, 1).check(&cfg, u64::MAX).is_err());
+        }
+    }
+}

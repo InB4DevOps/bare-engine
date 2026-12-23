@@ -16,6 +16,8 @@ use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
 use bare_runtime::mem_guard::MemoryGuard;
 
 use super::engine::MuseGlimmerEngine;
+pub use super::engine::gate::{LaneEngine, LaneGate, LaneModel, LaneRequest, Turn};
+pub use super::engine::lanes::{LanePlan, LaneRounds, MuseLanes, MAX_LANES};
 use super::{L, V};
 use crate::exec_mode::ExecMode;
 use crate::prefix_cache::ssd_cache::{
@@ -467,6 +469,17 @@ impl MusePrefixCache {
 
     pub fn identity(&self) -> &MuseCacheIdentity {
         &self.identity
+    }
+
+    /// Exchange the SSD tier, so that the caches of several lanes can take turns with one.
+    pub fn swap_ssd(&mut self, ssd: &mut Option<SsdPrefixTier>) {
+        std::mem::swap(&mut self.ssd, ssd);
+    }
+
+    /// Longest common prefix of `prompt` and a stored conversation.
+    pub fn stored_prefix(&self, prompt: &[u32]) -> usize {
+        let shared = |s: &MuseSnapshot| s.resident.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        self.slots.iter().map(shared).max().unwrap_or(0)
     }
 
     /// Make the live state the longest usable prefix of `prompt`. At least one prompt token

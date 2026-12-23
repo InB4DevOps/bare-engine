@@ -821,12 +821,16 @@ impl Display {
     }
 
     pub(super) fn single_lane(&self, dflash: bool) {
+        self.muse(dflash, 1);
+    }
+
+    pub(super) fn muse(&self, dflash: bool, lanes: usize) {
         let mut steps = vec![Step::Plan, Step::Weights];
         if dflash {
             steps.push(Step::Dflash);
         }
         steps.push(Step::Cache);
-        self.plan(steps, 1);
+        self.plan(steps, lanes);
     }
 
     pub(super) fn qwen35(&self, accelerator: &crate::qwen35_cli::Accelerator) {
