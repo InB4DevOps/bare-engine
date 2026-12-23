@@ -32,6 +32,13 @@ pub(super) fn tile_rows(mode: ExecMode, left: usize) -> usize {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideTail {
+    Skip,
+    LastRow,
+    AllRows,
+}
+
 pub(super) struct PrefillOptions {
     pub(super) mode: ExecMode,
     format: KvFormat,
@@ -288,6 +295,23 @@ impl MuseGlimmerEngine {
         pos: u32,
         predict: bool,
     ) -> Result<(), CudaError> {
+        self.forward_wide_rows(
+            tokens,
+            pos,
+            if predict {
+                WideTail::LastRow
+            } else {
+                WideTail::Skip
+            },
+        )
+    }
+
+    fn forward_wide_rows(
+        &self,
+        tokens: &[u32],
+        pos: u32,
+        tail: WideTail,
+    ) -> Result<(), CudaError> {
         let (s, mg) = (&self.stream, &self.mg);
         let rows = tokens.len() as u32;
         let [x, norm, tmp, q, k, v, gate, attn, ff, up, quant, _] = self.scratch;
@@ -309,9 +333,10 @@ impl MuseGlimmerEngine {
         let first = self.layers[0].norms[0];
         mg.norm(s, x, first, norm, H as u32, rows, 1e-5, true, false)?;
         for (index, l) in self.layers.iter().enumerate() {
-            let tail = index + 1 == L;
+            let is_tail = index + 1 == L;
+            let full_tail = is_tail && tail == WideTail::AllRows;
             let p = &l.proj;
-            if tail {
+            if is_tail && !full_tail {
                 self.wide_linears(norm, &[(&p[1], k), (&p[2], v)], rows)?;
             } else {
                 let outs = [(&p[0], q), (&p[1], k), (&p[2], v), (&p[3], gate)];
@@ -326,13 +351,13 @@ impl MuseGlimmerEngine {
                     row(gate, Q, first),
                     row(attn, Q, first),
                 ];
-                if tail {
+                if is_tail && !full_tail {
                     self.append_kv(l, [l.keys, l.values], 0, io, Some(pos + first), n)?;
                 } else {
                     self.attend(l, io, Some(pos + first), n)?;
                 }
             }
-            if tail {
+            if is_tail && !full_tail {
                 break;
             }
             self.wide_linear(&p[4], attn, tmp, rows)?;
@@ -348,13 +373,21 @@ impl MuseGlimmerEngine {
             } else {
                 self.exact_wide_mlp(l, [norm, quant, ff, up, tmp], rows)?;
             }
-            out.w = self.layers[index + 1].norms[0];
-            if let (Some(d), Some(tap)) = (&self.draft, TAPS.iter().position(|&i| i == index)) {
-                out.tap = d.taps + (tap * H * 2) as u64;
+            if full_tail {
+                out.w = self.norm;
+                out.centered = 0.;
+                out.tap = 0;
+            } else {
+                out.w = self.layers[index + 1].norms[0];
+                if let (Some(d), Some(tap)) =
+                    (&self.draft, TAPS.iter().position(|&i| i == index))
+                {
+                    out.tap = d.taps + (tap * H * 2) as u64;
+                }
             }
             self.residual_norm(l, Branch::Mlp, x, out, rows)?;
         }
-        if predict {
+        if tail == WideTail::LastRow {
             self.last_layer_row(pos, rows - 1)?;
         }
         Ok(())
@@ -459,8 +492,6 @@ const DF2_MAGIC: [u8; 8] = *b"BAREDF2\0";
 const DF2_VERSION: u32 = 1;
 const DF2_HEADER_BYTES: usize = 64;
 const TAP_ROW_BYTES: usize = TAPS.len() * H * 2;
-/// Rows of the LM head scored at once. Matches the 16-row `device_logits` arena.
-const HEAD_BATCH: usize = DRAFT_B;
 
 fn baredf2_header(num_tokens: u32, top_k: u32, flags: u32) -> [u8; DF2_HEADER_BYTES] {
     let mut header = [0u8; DF2_HEADER_BYTES];
@@ -877,8 +908,12 @@ impl MuseGlimmerEngine {
         let mut writer = ShardWriter::new(out_dir, shard_tokens, top_k, flags, model_path)?;
         let mut seq_id: u32 = 0;
         let mut tap_buf = vec![0u8; TILE_ROWS * TAP_ROW_BYTES];
-        let mut norm_buf: Vec<u8> = Vec::new();
-        let mut logits_host = vec![0f32; HEAD_BATCH * V];
+        let head_batch = if self.prefill.mode == ExecMode::Fast {
+            VERIFY_B
+        } else {
+            DRAFT_B
+        };
+        let mut logits_host = vec![0f32; DRAFT_B * V];
         let mut topk_scratch: Vec<(f32, u32)> = Vec::with_capacity(V);
         let mut topk_ids = Vec::with_capacity(top_k);
         let mut topk_logits = Vec::with_capacity(top_k);
@@ -910,89 +945,72 @@ impl MuseGlimmerEngine {
                     self.settle(settle).map_err(|e| e.to_string())?;
                 }
                 if wide {
-                    self.forward_wide(chunk, pos as u32, false)
-                        .map_err(|e| e.to_string())?;
-                    bare_cuda::copy_from_device_on_stream(
-                        &mut tap_buf[..width * TAP_ROW_BYTES],
-                        taps_ptr,
-                        &self.stream,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    norm_buf.clear();
-                    norm_buf.resize(width * H * 2, 0);
-                    for row in 0..width {
-                        self.last_layer_row(pos as u32, row as u32)
-                            .map_err(|e| e.to_string())?;
-                        bare_cuda::copy_from_device_on_stream(
-                            &mut norm_buf[row * H * 2..(row + 1) * H * 2],
-                            self.scratch[1] + (row * H * 2) as u64,
-                            &self.stream,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    }
-                    bare_cuda::copy_to_device_sync(self.scratch[1], &norm_buf)
+                    self.forward_wide_rows(chunk, pos as u32, WideTail::AllRows)
                         .map_err(|e| e.to_string())?;
                 } else {
                     self.forward(Some(pos), width as u32)
                         .map_err(|e| e.to_string())?;
-                    bare_cuda::copy_from_device_on_stream(
-                        &mut tap_buf[..width * TAP_ROW_BYTES],
-                        taps_ptr,
-                        &self.stream,
-                    )
-                    .map_err(|e| e.to_string())?;
                 }
-                for first in (0..width).step_by(HEAD_BATCH) {
-                    let rows = HEAD_BATCH.min(width - first);
+                bare_cuda::copy_from_device_on_stream(
+                    &mut tap_buf[..width * TAP_ROW_BYTES],
+                    taps_ptr,
+                    &self.stream,
+                )
+                .map_err(|e| e.to_string())?;
+                for first in (0..width).step_by(head_batch) {
+                    let rows = head_batch.min(width - first);
                     self.output(first, rows as u32)
                         .map_err(|e| e.to_string())?;
-                    self.mg
-                        .logits(
-                            &self.stream,
-                            self.scratch[11],
+                    for sub in (0..rows).step_by(DRAFT_B) {
+                        let count = DRAFT_B.min(rows - sub);
+                        self.mg
+                            .logits(
+                                &self.stream,
+                                self.scratch[11] + (sub * V * 2) as u64,
+                                self.device_logits,
+                                (count * V) as u32,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                logits_host.as_mut_ptr().cast::<u8>(),
+                                count * V * 4,
+                            )
+                        };
+                        bare_cuda::copy_from_device_on_stream(
+                            bytes,
                             self.device_logits,
-                            (rows * V) as u32,
+                            &self.stream,
                         )
                         .map_err(|e| e.to_string())?;
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            logits_host.as_mut_ptr().cast::<u8>(),
-                            rows * V * 4,
-                        )
-                    };
-                    bare_cuda::copy_from_device_on_stream(
-                        bytes,
-                        self.device_logits,
-                        &self.stream,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    for (r, logits) in logits_host[..rows * V]
-                        .as_chunks::<V>()
-                        .0
-                        .iter()
-                        .enumerate()
-                    {
-                        let logits: &[f32] = logits;
-                        let row = first + r;
-                        let next_token_id = crate::engine::argmax_f32(logits) as u32;
-                        if top_k > 0 {
-                            select_top_k(
-                                logits,
-                                top_k,
-                                &mut topk_scratch,
-                                &mut topk_ids,
-                                &mut topk_logits,
-                            );
+                        for (r, logits) in logits_host[..count * V]
+                            .as_chunks::<V>()
+                            .0
+                            .iter()
+                            .enumerate()
+                        {
+                            let logits: &[f32] = logits;
+                            let row = first + sub + r;
+                            let next_token_id = crate::engine::argmax_f32(logits) as u32;
+                            if top_k > 0 {
+                                select_top_k(
+                                    logits,
+                                    top_k,
+                                    &mut topk_scratch,
+                                    &mut topk_ids,
+                                    &mut topk_logits,
+                                );
+                            }
+                            writer.push(
+                                chunk[row],
+                                next_token_id,
+                                seq_id,
+                                (pos + row) as u32,
+                                &tap_buf[row * TAP_ROW_BYTES..(row + 1) * TAP_ROW_BYTES],
+                                &topk_ids,
+                                &topk_logits,
+                            )?;
                         }
-                        writer.push(
-                            chunk[row],
-                            next_token_id,
-                            seq_id,
-                            (pos + row) as u32,
-                            &tap_buf[row * TAP_ROW_BYTES..(row + 1) * TAP_ROW_BYTES],
-                            &topk_ids,
-                            &topk_logits,
-                        )?;
                     }
                 }
                 offset += width;
@@ -1222,12 +1240,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out_dir);
         let taps = engine.draft.as_ref().unwrap().taps;
 
-        // Reference: normal DFlash-2 prefill taps and greedy last-token output.
+        // Reference: normal DFlash-2 prefill taps, greedy output and last logits.
         let mut expected_taps = Vec::new();
         let mut expected_last = Vec::new();
+        let mut expected_logits = Vec::new();
         for doc in &docs {
             engine.reset_caches().unwrap();
             expected_last.push(engine.prefill(doc).unwrap());
+            expected_logits.push(engine.logits().to_vec());
             let mut bytes = vec![0u8; doc.len() * TAP_ROW_BYTES];
             bare_cuda::copy_from_device_on_stream(&mut bytes, taps, &engine.stream).unwrap();
             expected_taps.extend_from_slice(&bytes);
@@ -1324,6 +1344,48 @@ mod tests {
         assert_eq!(next_ids[127], expected_last[0]);
         assert_eq!(next_ids[255], expected_last[1]);
         assert!(next_ids.iter().all(|&id| id < V as u32));
+        let mut ref_scratch = Vec::with_capacity(V);
+        let (mut ref_ids, mut ref_values) = (Vec::new(), Vec::new());
+        for (doc, last_row) in [127usize, 255].into_iter().enumerate() {
+            select_top_k(
+                &expected_logits[doc],
+                16,
+                &mut ref_scratch,
+                &mut ref_ids,
+                &mut ref_values,
+            );
+            assert_eq!(ref_ids[0], expected_last[doc]);
+            assert_eq!(next_ids[last_row], expected_last[doc]);
+            let base = last_row * 16;
+            let got_ids = &topk_ids[base..base + 16];
+            let got_values = &topk_logits[base..base + 16];
+            let expected_values: Vec<f32> = got_ids
+                .iter()
+                .map(|&id| expected_logits[doc][id as usize])
+                .collect();
+            let dot: f64 = got_values
+                .iter()
+                .zip(&expected_values)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            let na: f64 = got_values
+                .iter()
+                .map(|&a| f64::from(a) * f64::from(a))
+                .sum::<f64>()
+                .sqrt();
+            let nb: f64 = expected_values
+                .iter()
+                .map(|&b| f64::from(b) * f64::from(b))
+                .sum::<f64>()
+                .sqrt();
+            let cosine = dot / (na * nb);
+            assert!(cosine > 0.99999, "last-token logits cosine {cosine}");
+            println!(
+                "GPU_DUMP doc={doc} last_topk_cosine={cosine:.9} greedy={} matches={}",
+                next_ids[last_row],
+                next_ids[last_row] == expected_last[doc]
+            );
+        }
         assert_eq!(seq_ids, [vec![0u32; 128], vec![1u32; 128]].concat());
         let expected_pos: Vec<u32> =
             (0..128u32).chain(0..128u32).collect();
