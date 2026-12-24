@@ -6,7 +6,7 @@ use crate::{CudaError, CudaModule, CudaStream};
 use std::ffi::c_void;
 
 // Dynamic shared memory, matching the stage structs in the kernels.
-const WIDE_PROJ_SMEM: u32 = 3 * 16384 + 2 * 16384 + 3 * 16 * 288;
+const WIDE_PROJ_SMEM: u32 = 2 * 32 * 512 * 2 + 16 * 512 * 4;
 pub(super) const WIDE_MMA_SMEM: u32 = 4 * 4 * (128 * 16 + 64 * 4 + 64 * 16 + 3 * 32 * 4);
 const FAST_MLP_SMEM: u32 = 2 * (2 * 128 * 128 + 2 * 128 * 16);
 const STEP_MLP_SMEM: u32 = 2 * ((16 + 128) * 128 + (16 + 128) * 16);

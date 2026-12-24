@@ -6,6 +6,7 @@ pub const DFLASH2_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dflas
 
 pub struct Dflash2Kernels {
     _module: CudaModule,
+    topk_bf16: *mut c_void,
     dyn_conv: *mut c_void,
     gather_shortlist: *mut c_void,
     remap_shortlist: *mut c_void,
@@ -96,6 +97,7 @@ impl Dflash2Kernels {
         let module = CudaModule::from_cubin(DFLASH2_CUBIN)?;
         let get = |name: &str| module.function(name).map(|f| f.raw());
         Ok(Self {
+            topk_bf16: get("dflash2_topk16_stage1_bf16")?,
             dyn_conv: get("dflash2_dyn_conv_bf16")?,
             gather_shortlist: get("dflash2_gather_shortlist_rows")?,
             remap_shortlist: get("dflash2_remap_shortlist_topk")?,
@@ -233,6 +235,42 @@ impl Dflash2Kernels {
     pub fn topk16(
         &self,
         stream: &CudaStream,
+        top_vals: u64,
+        top_ids: u64,
+        stage1_vals: u64,
+        stage1_ids: u64,
+        logits: u64,
+        rows: i32,
+        vocab: i32,
+        num_chunks: i32,
+    ) -> Result<(), CudaError> {
+        self.topk_impl(self.topk16_stage1, stream, top_vals, top_ids, stage1_vals, stage1_ids,
+                       logits, rows, vocab, num_chunks)
+    }
+
+    /// Muse head with unscaled BF16 logits. Scratch holds 128 chunks per row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn topk16_bf16(
+        &self,
+        stream: &CudaStream,
+        top_vals: u64,
+        top_ids: u64,
+        stage1_vals: u64,
+        stage1_ids: u64,
+        logits: u64,
+        rows: i32,
+        vocab: i32,
+    ) -> Result<(), CudaError> {
+        assert!((1..=128 * 256 * 8).contains(&vocab));
+        self.topk_impl(self.topk_bf16, stream, top_vals, top_ids, stage1_vals, stage1_ids,
+                       logits, rows, vocab, 128)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn topk_impl(
+        &self,
+        stage1: *mut c_void,
+        stream: &CudaStream,
         mut top_vals: u64,
         mut top_ids: u64,
         mut stage1_vals: u64,
@@ -253,7 +291,7 @@ impl Dflash2Kernels {
             &mut num_chunks as *mut _ as *mut c_void,
         ];
         launch_raw(
-            self.topk16_stage1,
+            stage1,
             (num_chunks as u32, rows as u32, 1),
             (256, 1, 1),
             stream,

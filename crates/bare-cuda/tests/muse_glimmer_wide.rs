@@ -201,6 +201,91 @@ fn muse_glimmer_packed_projections_match_reference_at_every_tile_width() {
     }
 }
 
+#[test]
+fn muse_glimmer_wide_projection_preserves_fp32_order() {
+    const ROWS: usize = 96;
+    const N: usize = 16;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    let global = buffer_u8(&1f32.to_le_bytes());
+    let tiny = 2f32.powi(-30);
+    // One stripe (no prefetch), both target widths and the long assistant input.
+    for k in [512usize, 4096, 6656, 33280] {
+        let mut x = noise(ROWS * k, 11, 3.);
+        for v in x.iter_mut().step_by(16) {
+            *v *= 2f32.powi(-12);
+        }
+        // Channel zero has unit weights. Cancel across quartets (index 2)
+        // and within a quartet (index 8), in both orders. Adding tiny to 1
+        // first loses it in FP32; cancelling first preserves it.
+        for (i, (row, last)) in x.chunks_exact_mut(k).zip([2, 2, 8, 8]).enumerate() {
+            row.fill(0.);
+            row[0] = 1.;
+            row[1] = -1.;
+            row[last] = tiny;
+            if i % 2 == 1 {
+                row.swap(1, last);
+            }
+        }
+        let x = buffer(&x);
+        let mut w = random_bytes(k * N / 2, 12);
+        let mut sc = random_bytes(k * N / 16, 14);
+        for b in &mut sc {
+            *b %= 127; // All finite unsigned E4M3 codes, including subnormals.
+        }
+        w[..k / 2].fill(0x22);
+        sc[..k / 16].fill(0x38);
+        let (w, sc) = (buffer_u8(&w), buffer_u8(&sc));
+        let packed = DeviceBuffer::alloc(ROWS * k * 2).unwrap();
+        let bytes = ROWS * N * 2;
+        let want = buffer_u8(&vec![0xde; bytes]);
+        let got = buffer_u8(&vec![0xff; bytes]);
+        let project = |input, output, rows| {
+            mg.projection(
+                &s,
+                input,
+                w.as_device_ptr(),
+                sc.as_device_ptr(),
+                global.as_device_ptr(),
+                k as i32,
+                N as i32,
+                output,
+                rows,
+                false,
+            )
+            .unwrap();
+        };
+        for row in (0..ROWS).step_by(8) {
+            project(
+                x.as_device_ptr() + (row * k * 2) as u64,
+                want.as_device_ptr() + (row * N * 2) as u64,
+                8,
+            );
+        }
+        mg.pack_wide(
+            &s,
+            x.as_device_ptr(),
+            packed.as_device_ptr(),
+            k as u32,
+            ROWS as u32,
+        )
+        .unwrap();
+        project(packed.as_device_ptr(), got.as_device_ptr(), ROWS as u32);
+        s.synchronize().unwrap();
+        let (got, want) = (read(&got, bytes), read(&want, bytes));
+        let pairs = got.as_chunks::<2>().0.iter().zip(want.as_chunks::<2>().0);
+        for (i, (a, b)) in pairs.enumerate() {
+            assert_eq!(a, b, "k={k} row={} col={}", i / N, i % N);
+        }
+        for (row, value) in [tiny, 0., tiny, 0.].into_iter().enumerate() {
+            let at = row * N * 2;
+            let bits = ((value.to_bits() >> 16) as u16).to_le_bytes();
+            assert_eq!(&got[at..at + 2], &bits, "k={k} row={row}");
+        }
+    }
+}
+
 /// BF16 values spread over `[-scale, scale]`.
 fn noise(n: usize, seed: u64, scale: f32) -> Vec<f32> {
     random_bytes(n * 2, seed)
@@ -1025,6 +1110,70 @@ fn muse_glimmer_verify_mlp_matches_step_at_every_width() {
             |f, r| run(f, r, false),
             |f, r| run(f, r, true),
         );
+    }
+}
+
+#[test]
+fn muse_glimmer_striped_wide_matches_canonical_at_target_input_widths() {
+    // Keep the 13/39-stripe K loops, with several physical channel groups
+    // but fewer outputs than the full matrices.
+    const N: usize = 512;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    let g = buffer_u8(&0.003f32.to_le_bytes());
+    let out = DeviceBuffer::alloc(512 * N * 2).unwrap();
+    let y = out.as_device_ptr();
+    for (k, index) in [(6656usize, 0), (19968, 2)] {
+        let size = k * N;
+        let x = buffer(&noise(512 * k, 91, 3.));
+        let packed = DeviceBuffer::alloc(512 * k * 2).unwrap();
+        let tmp = DeviceBuffer::alloc(size / 4).unwrap();
+        let pp = packed.as_device_ptr();
+        let (k, n) = (k as u32, N as u32);
+        let gate = index == 0;
+        let (h, i) = if gate { (k, n) } else { (n, k) };
+        for layout in [MlpLayout::Six, MlpLayout::Striped] {
+            let w = random(3 * size / 2);
+            let mut scales = random_bytes(3 * size / 16, 33);
+            for v in &mut scales {
+                *v = if layout == MlpLayout::Six {
+                    64 + *v % 63
+                } else {
+                    *v % 127
+                };
+            }
+            let sc = buffer_u8(&scales);
+            let matrices = std::array::from_fn(|j| FastProjection {
+                weights: w.as_device_ptr() + (j * size / 2) as u64,
+                scales: sc.as_device_ptr() + (j * size / 16) as u64,
+                global: g.as_device_ptr(),
+                out: y,
+            });
+            let m = matrices[index];
+            mg.pack_int(&s, x.as_device_ptr(), pp, k, 512, 0.5).unwrap();
+            mg.projection(
+                &s, pp, m.weights, m.scales, m.global, k as i32, n as i32, y, 512, true,
+            )
+            .unwrap();
+            s.synchronize().unwrap();
+            let want = read(&out, 512 * N * 2);
+            assert_eq!(
+                mg.prepare_mlp(&s, matrices, h, i, tmp.as_device_ptr(), size / 4)
+                    .unwrap(),
+                [layout; 2]
+            );
+            s.synchronize().unwrap();
+            for rows in [32, 64, 96, 512] {
+                copy_to_device_sync(y, &vec![0xff; want.len()]).unwrap();
+                mg.striped_wide(&s, pp, m, k, n, rows, layout, gate).unwrap();
+                s.synchronize().unwrap();
+                let got = read(&out, want.len());
+                let len = rows as usize * N * 2;
+                assert!(got[..len] == want[..len], "{layout:?} k={k} rows={rows}");
+                assert!(got[len..].iter().all(|&b| b == 0xff), "overwrote tail");
+            }
+        }
     }
 }
 

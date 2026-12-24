@@ -93,15 +93,12 @@ __device__ __forceinline__ void unpack_fp4(unsigned w, unsigned &lo, unsigned &h
 
 // 32 tokens x 16 channels of a BF16-activation projection. A lane owns the
 // same 16-element groups as in proj(), for 8 tokens x 8 channels, and runs the
-// same FP32 operations on them. Only the operands' location differs: inputs
-// and unpacked weights are staged once for all eight warps. A slot holds half
-// of every group in a 512-input stripe. Each thread unpacks its share of the
-// next slot's weights before it multiplies the current one.
+// same FP32 operations on them. Double-buffer whole 512-input stripes of
+// activations. The eight warps share one stripe of scaled FP32 weights and
+// prefetch the next stripe's packed weights and scales into registers.
 struct WideProj {
-    uint2 x[3][2][32][32];   // [slot][word pair][token][lane]
-    float4 a[2][16][2][32]; // [slot][channel][word pair][lane]
-    uint2 w[3][16][32];     // [stripe][channel][lane], packed
-    uint8_t sc[3][16][32];
+    uint2 x[2][4][32][32]; // [slot][word pair][token][lane]
+    float4 a[16][4][32];   // [channel][word pair][lane]
 };
 
 // Transpose BF16 rows into the stage layout above, one 32 KiB stripe per 512
@@ -122,7 +119,7 @@ extern "C" __global__ __launch_bounds__(256) void wide_proj(
     const uint4 *__restrict__ x, const uint2 *__restrict__ w, const uint8_t *__restrict__ sc,
     const float *g, int k, int n, bf *y, Stripes order) {
     auto &m = *reinterpret_cast<WideProj *>(storage);
-    __shared__ uint64_t ready[3];
+    __shared__ uint64_t ready[2];
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     int token = blockIdx.x * 32, channel = blockIdx.y * 16;
     int first = warp / 4 * 8, row = warp % 4 * 8, stripes = k / 512;
@@ -132,102 +129,87 @@ extern "C" __global__ __launch_bounds__(256) void wide_proj(
     const size_t first_block = order.row(channel + 2 * warp, k) + lane % 16 + lane / 16 * step;
     w += first_block;
     sc += first_block;
-    auto fetch = [&](int i) {
-        bar_expect(&ready[i % 3], sizeof(m.x[0]));
-        bulk_copy(m.x[i % 3], x + i * 1024, sizeof(m.x[0]), &ready[i % 3]);
+    auto fetch = [&](int stripe) {
+        int slot = stripe % 2;
+        bar_expect(&ready[slot], sizeof(m.x[0]));
+        bulk_copy(m.x[slot], x + stripe * 2048, sizeof(m.x[0]), &ready[slot]);
     };
     if (!threadIdx.x) {
 #pragma unroll
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 2; i++)
             bar_init(&ready[i], 1);
         proxy_fence();
         fetch(0);
-        fetch(1);
     }
-    // Asynchronous copies: the compiler would wait for plain loads at the next
-    // branch. Each thread reads back only what it staged.
-    auto stage = [&](int stripe) {
-        if (stripe < stripes) {
-#pragma unroll
-            for (int c = 0; c < 2; c++) {
-                int at = stripe * 2 * step + c * next, slot = stripe % 3;
-                asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(
-                                 smem(&m.w[slot][2 * warp + c][lane])),
-                             "l"(w + at)
-                             : "memory");
-                if (lane % 4 == 0)
-                    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(
-                                     smem(&m.sc[slot][2 * warp + c][lane])),
-                                 "l"(sc + at)
-                                 : "memory");
-            }
-        }
-        stage_commit();
-    };
-    auto unpack = [&](int stripe, int i) {
+    // Each warp supplies two channels, one 16-element group per lane.
+    uint2 weights[2];
+    uint8_t scales[2];
+    auto prefetch = [&](int stripe) {
 #pragma unroll
         for (int c = 0; c < 2; c++) {
-            uint2 v = m.w[stripe % 3][2 * warp + c][lane];
-            float scale = scale_e4m3(m.sc[stripe % 3][2 * warp + c][lane]);
-            unsigned p[4];
-            unpack_fp4(v.x >> i * 16, p[0], p[1]);
-            unpack_fp4(v.y >> i * 16, p[2], p[3]);
-#pragma unroll
-            for (int j = 0; j < 2; j++)
-                m.a[i][2 * warp + c][j][lane] = make_float4(
-                    __uint_as_float(p[j] << 16) * scale,
-                    __uint_as_float(p[j] & 0xffff0000) * scale,
-                    __uint_as_float(p[2 + j] << 16) * scale,
-                    __uint_as_float(p[2 + j] & 0xffff0000) * scale);
+            int at = stripe * 2 * step + c * next;
+            weights[c] = w[at];
+            scales[c] = sc[at];
         }
     };
-    stage(0);
-    stage(1);
-    stage_wait<1>();
-    __syncthreads(); // Scales are staged four at a time.
-    unpack(0, 0);
+    auto unpack = [&]() {
+        // E2M1 is exactly representable in half. As in dot(), widen each
+        // pair to FP32 before applying the block scale.
+        auto pair = [](uint8_t bits) {
+            return __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2(bits, __NV_E2M1)));
+        };
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            uint2 v = weights[c];
+            float scale = scale_e4m3(scales[c]);
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                float2 f = pair(v.x >> (j * 8)), h = pair(v.y >> (j * 8));
+                m.a[2 * warp + c][j][lane] =
+                    make_float4(f.x * scale, f.y * scale, h.x * scale, h.y * scale);
+            }
+        }
+    };
+    prefetch(0);
     float acc[2][32] = {}, sum[2][32];
 #pragma unroll 1
     for (int stripe = 0; stripe < stripes; stripe++) {
+        // Finish all reads before the bulk copy reuses the other activation
+        // slot and the warps overwrite the shared weights.
+        proxy_fence();
+        __syncthreads();
+        if (!threadIdx.x && stripe + 1 < stripes)
+            fetch(stripe + 1);
+        unpack();
+        if (stripe + 1 < stripes)
+            prefetch(stripe + 1);
+        __syncthreads(); // Publish this stripe's weights to all warps.
+        bar_wait(&ready[stripe % 2], stripe / 2 & 1);
+
+        // Keep dot's quartet order: multiply 1, then FMA 0, 8, 9 (offset
+        // by 2*j). Sum the four quartets before adding to the lane chain.
 #pragma unroll
-        for (int half = 0; half < 2; half++) {
-            int i = 2 * stripe + half;
-            if (half)
-                stage_wait<1>();
-            __syncthreads();
-            if (!threadIdx.x && i + 2 < 2 * stripes)
-                fetch(i + 2);
-            if (!half) {
-                unpack(stripe, 1);
-                stage(stripe + 2);
-            } else {
-                if (stripe + 1 < stripes)
-                    unpack(stripe + 1, 0);
+        for (int j = 0; j < 4; j++) {
+            float f[8][4];
+#pragma unroll
+            for (int q = 0; q < 8; q++) {
+                uint2 p = m.x[stripe % 2][j][row + q][lane];
+                f[q][0] = __uint_as_float(p.x << 16);
+                f[q][1] = __uint_as_float(p.x & 0xffff0000);
+                f[q][2] = __uint_as_float(p.y << 16);
+                f[q][3] = __uint_as_float(p.y & 0xffff0000);
             }
-            bar_wait(&ready[i % 3], i / 3 & 1);
 #pragma unroll
-            for (int j = 0; j < 2; j++) {
-                float f[8][4];
+            for (int c = 0; c < 8; c++) {
+                float4 a = m.a[first + c][j][lane];
 #pragma unroll
                 for (int q = 0; q < 8; q++) {
-                    uint2 p = m.x[i % 3][j][row + q][lane];
-                    f[q][0] = __uint_as_float(p.x << 16);
-                    f[q][1] = __uint_as_float(p.x & 0xffff0000);
-                    f[q][2] = __uint_as_float(p.y << 16);
-                    f[q][3] = __uint_as_float(p.y & 0xffff0000);
-                }
-#pragma unroll
-                for (int c = 0; c < 8; c++) {
-                    float4 a = m.a[half][first + c][j][lane];
-#pragma unroll
-                    for (int q = 0; q < 8; q++) {
-                        float v = f[q][1] * a.y;
-                        v = __fmaf_rn(f[q][0], a.x, v);
-                        v = __fmaf_rn(f[q][2], a.z, v);
-                        v = __fmaf_rn(f[q][3], a.w, v);
-                        float &s = sum[q / 4][c * 4 + q % 4];
-                        s = half || j ? s + v : v;
-                    }
+                    float v = f[q][1] * a.y;
+                    v = __fmaf_rn(f[q][0], a.x, v);
+                    v = __fmaf_rn(f[q][2], a.z, v);
+                    v = __fmaf_rn(f[q][3], a.w, v);
+                    float &s = sum[q / 4][c * 4 + q % 4];
+                    s = j ? s + v : v;
                 }
             }
         }
@@ -392,3 +374,5 @@ extern "C" __global__ __launch_bounds__(512) void wide_mma(
             y[size_t(row) * n + channel + first + 2 * j + t % 2] = bf((even + odd) * g[0]);
     }
 }
+
+#include "muse_glimmer_wide_mlp.cuh"

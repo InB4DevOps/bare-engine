@@ -1,6 +1,11 @@
 //! Wide prefill tiles, execution modes and the KV format of the global layers.
 use super::*;
 use bare_cuda::muse_glimmer_kernels::{Attention, FastProjection};
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 
 /// Rows per prefill tile. Every tile reads all packed weights from DRAM once
 /// (14 GB), so this bounds the bandwidth cost per token.
@@ -25,6 +30,13 @@ pub(super) fn tile_rows(mode: ExecMode, left: usize) -> usize {
         (_, 32..) => left / 32 * 32,
         (_, _) => left.min(DRAFT_B),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideTail {
+    Skip,
+    LastRow,
+    AllRows,
 }
 
 pub(super) struct PrefillOptions {
@@ -285,6 +297,23 @@ impl MuseGlimmerEngine {
         pos: u32,
         predict: bool,
     ) -> Result<(), CudaError> {
+        self.forward_wide_rows(
+            tokens,
+            pos,
+            if predict {
+                WideTail::LastRow
+            } else {
+                WideTail::Skip
+            },
+        )
+    }
+
+    fn forward_wide_rows(
+        &self,
+        tokens: &[u32],
+        pos: u32,
+        tail: WideTail,
+    ) -> Result<(), CudaError> {
         let (s, mg) = (&self.stream, &self.mg);
         let rows = tokens.len() as u32;
         let [x, norm, tmp, q, k, v, gate, attn, ff, up, quant, _] = self.scratch;
@@ -306,9 +335,10 @@ impl MuseGlimmerEngine {
         let first = self.layers[0].norms[0];
         mg.norm(s, x, first, norm, H as u32, rows, 1e-5, true, false)?;
         for (index, l) in self.layers.iter().enumerate() {
-            let tail = index + 1 == L;
+            let is_tail = index + 1 == L;
+            let full_tail = is_tail && tail == WideTail::AllRows;
             let p = &l.proj;
-            if tail {
+            if is_tail && !full_tail {
                 self.wide_linears(norm, &[(&p[1], k), (&p[2], v)], rows)?;
             } else {
                 let outs = [(&p[0], q), (&p[1], k), (&p[2], v), (&p[3], gate)];
@@ -323,13 +353,13 @@ impl MuseGlimmerEngine {
                     row(gate, Q, first),
                     row(attn, Q, first),
                 ];
-                if tail {
+                if is_tail && !full_tail {
                     self.append_kv(l, [l.keys, l.values], 0, io, Some(pos + first), n)?;
                 } else {
                     self.attend(l, io, Some(pos + first), n)?;
                 }
             }
-            if tail {
+            if is_tail && !full_tail {
                 break;
             }
             self.wide_linear(&p[4], attn, tmp, rows)?;
@@ -345,13 +375,21 @@ impl MuseGlimmerEngine {
             } else {
                 self.exact_wide_mlp(l, [norm, quant, ff, up, tmp], rows)?;
             }
-            out.w = self.layers[index + 1].norms[0];
-            if let (Some(d), Some(tap)) = (&self.draft, TAPS.iter().position(|&i| i == index)) {
-                out.tap = d.taps + (tap * H * 2) as u64;
+            if full_tail {
+                out.w = self.norm;
+                out.centered = 0.;
+                out.tap = 0;
+            } else {
+                out.w = self.layers[index + 1].norms[0];
+                if let (Some(d), Some(tap)) =
+                    (&self.draft, TAPS.iter().position(|&i| i == index))
+                {
+                    out.tap = d.taps + (tap * H * 2) as u64;
+                }
             }
             self.residual_norm(l, Branch::Mlp, x, out, rows)?;
         }
-        if predict {
+        if tail == WideTail::LastRow {
             self.last_layer_row(pos, rows - 1)?;
         }
         Ok(())
@@ -449,6 +487,541 @@ impl MuseGlimmerEngine {
         }
         mg.pack_nvfp4(s, ff, quant, i, rows, l.inputs[2])?;
         project(Self::fast(&p[7], out), None, i, h, l.mlp_layout[1])
+    }
+}
+
+const DF2_MAGIC: [u8; 8] = *b"BAREDF2\0";
+const DF2_VERSION: u32 = 1;
+const DF2_HEADER_BYTES: usize = 64;
+const TAP_ROW_BYTES: usize = TAPS.len() * H * 2;
+
+fn baredf2_header(num_tokens: u32, top_k: u32, flags: u32) -> [u8; DF2_HEADER_BYTES] {
+    let mut header = [0u8; DF2_HEADER_BYTES];
+    header[..DF2_MAGIC.len()].copy_from_slice(&DF2_MAGIC);
+    let fields = [
+        DF2_VERSION,
+        num_tokens,
+        H as u32,
+        TAPS.len() as u32,
+        top_k,
+        flags,
+    ];
+    for (i, value) in fields.iter().enumerate() {
+        let at = DF2_MAGIC.len() + i * 4;
+        header[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    // Bytes 32..64 are reserved zeros (`[u32; 8]`).
+    header
+}
+
+fn write_hashed<W: Write>(
+    writer: &mut W,
+    hasher: &mut Sha256,
+    bytes: &[u8],
+) -> Result<(), String> {
+    writer
+        .write_all(bytes)
+        .map_err(|e| format!("BAREDF2 write failed: {e}"))?;
+    hasher.update(bytes);
+    Ok(())
+}
+
+fn write_u32s<W: Write>(
+    writer: &mut W,
+    hasher: &mut Sha256,
+    values: &[u32],
+) -> Result<(), String> {
+    let mut bytes = Vec::with_capacity(values.len().min(4096) * 4);
+    for chunk in values.chunks(4096) {
+        bytes.clear();
+        for &value in chunk {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        write_hashed(writer, hasher, &bytes)?;
+    }
+    Ok(())
+}
+
+fn write_f32s<W: Write>(
+    writer: &mut W,
+    hasher: &mut Sha256,
+    values: &[f32],
+) -> Result<(), String> {
+    let mut bytes = Vec::with_capacity(values.len().min(4096) * 4);
+    for chunk in values.chunks(4096) {
+        bytes.clear();
+        for &value in chunk {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        write_hashed(writer, hasher, &bytes)?;
+    }
+    Ok(())
+}
+
+struct ShardMeta {
+    file: String,
+    num_tokens: u32,
+    sha256: String,
+}
+
+/// Streams BAREDF2 v1 records into atomic shard files. Taps are staged in a
+/// per-shard temporary file because the payload is columnar while capture
+/// produces one record at a time.
+struct ShardWriter {
+    out_dir: PathBuf,
+    shard_tokens: usize,
+    top_k: usize,
+    flags: u32,
+    model_path: String,
+    shard_index: u32,
+    total_tokens: u64,
+    token_ids: Vec<u32>,
+    next_token_ids: Vec<u32>,
+    seq_ids: Vec<u32>,
+    pos_in_seq: Vec<u32>,
+    topk_ids: Vec<u32>,
+    topk_logits: Vec<f32>,
+    taps_path: PathBuf,
+    taps_file: BufWriter<File>,
+    shards: Vec<ShardMeta>,
+}
+
+impl ShardWriter {
+    fn new(
+        out_dir: &Path,
+        shard_tokens: usize,
+        top_k: usize,
+        flags: u32,
+        model_path: &str,
+    ) -> Result<Self, String> {
+        if shard_tokens == 0 {
+            return Err("--dump-shard-tokens must be at least 1".into());
+        }
+        if top_k > V {
+            return Err(format!("--dump-top-k must be at most {V}"));
+        }
+        if flags & !3 != 0 {
+            return Err(format!("invalid BAREDF2 flags {flags}"));
+        }
+        std::fs::create_dir_all(out_dir)
+            .map_err(|e| format!("{}: {e}", out_dir.display()))?;
+        let taps_path = out_dir.join(".shard_000000.taps.part");
+        let taps_file = BufWriter::with_capacity(
+            1 << 20,
+            File::create(&taps_path).map_err(|e| format!("{}: {e}", taps_path.display()))?,
+        );
+        Ok(Self {
+            out_dir: out_dir.to_path_buf(),
+            shard_tokens,
+            top_k,
+            flags,
+            model_path: model_path.to_owned(),
+            shard_index: 0,
+            total_tokens: 0,
+            token_ids: Vec::new(),
+            next_token_ids: Vec::new(),
+            seq_ids: Vec::new(),
+            pos_in_seq: Vec::new(),
+            topk_ids: Vec::new(),
+            topk_logits: Vec::new(),
+            taps_path,
+            taps_file,
+            shards: Vec::new(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        token_id: u32,
+        next_token_id: u32,
+        seq_id: u32,
+        pos_in_seq: u32,
+        taps_le: &[u8],
+        topk_ids: &[u32],
+        topk_logits: &[f32],
+    ) -> Result<(), String> {
+        if taps_le.len() != TAP_ROW_BYTES {
+            return Err("BAREDF2 tap row has the wrong byte length".into());
+        }
+        if self.top_k > 0
+            && (topk_ids.len() != self.top_k || topk_logits.len() != self.top_k)
+        {
+            return Err("BAREDF2 top-k row has the wrong length".into());
+        }
+        self.taps_file
+            .write_all(taps_le)
+            .map_err(|e| format!("{}: {e}", self.taps_path.display()))?;
+        self.token_ids.push(token_id);
+        self.next_token_ids.push(next_token_id);
+        self.seq_ids.push(seq_id);
+        self.pos_in_seq.push(pos_in_seq);
+        if self.top_k > 0 {
+            self.topk_ids.extend_from_slice(topk_ids);
+            self.topk_logits.extend_from_slice(topk_logits);
+        }
+        self.total_tokens += 1;
+        if self.token_ids.len() == self.shard_tokens {
+            self.finalize_shard()?;
+        }
+        Ok(())
+    }
+
+    fn finalize_shard(&mut self) -> Result<(), String> {
+        let num_tokens = self.token_ids.len();
+        if num_tokens == 0 {
+            return Ok(());
+        }
+        self.taps_file
+            .flush()
+            .map_err(|e| format!("{}: {e}", self.taps_path.display()))?;
+        let part_path = self
+            .out_dir
+            .join(format!("shard_{:06}.dflash2.part", self.shard_index));
+        let final_name = format!("shard_{:06}.dflash2", self.shard_index);
+        let final_path = self.out_dir.join(&final_name);
+        let file =
+            File::create(&part_path).map_err(|e| format!("{}: {e}", part_path.display()))?;
+        let mut out = BufWriter::with_capacity(1 << 20, file);
+        let mut hasher = Sha256::new();
+        let header = baredf2_header(
+            u32::try_from(num_tokens).map_err(|_| "BAREDF2 shard too large")?,
+            u32::try_from(self.top_k).map_err(|_| "BAREDF2 top_k too large")?,
+            self.flags,
+        );
+        write_hashed(&mut out, &mut hasher, &header)?;
+        write_u32s(&mut out, &mut hasher, &self.token_ids)?;
+        write_u32s(&mut out, &mut hasher, &self.next_token_ids)?;
+        write_u32s(&mut out, &mut hasher, &self.seq_ids)?;
+        write_u32s(&mut out, &mut hasher, &self.pos_in_seq)?;
+        let mut taps_in = BufReader::new(
+            File::open(&self.taps_path)
+                .map_err(|e| format!("{}: {e}", self.taps_path.display()))?,
+        );
+        let mut buffer = vec![0u8; 1 << 20];
+        loop {
+            let n = taps_in
+                .read(&mut buffer)
+                .map_err(|e| format!("{}: {e}", self.taps_path.display()))?;
+            if n == 0 {
+                break;
+            }
+            write_hashed(&mut out, &mut hasher, &buffer[..n])?;
+        }
+        if self.top_k > 0 {
+            write_u32s(&mut out, &mut hasher, &self.topk_ids)?;
+            write_f32s(&mut out, &mut hasher, &self.topk_logits)?;
+        }
+        out.flush()
+            .map_err(|e| format!("{}: {e}", part_path.display()))?;
+        drop(out);
+        std::fs::rename(&part_path, &final_path)
+            .map_err(|e| format!("{}: {e}", final_path.display()))?;
+        let sha256 = format!("{:x}", hasher.finalize());
+        self.shards.push(ShardMeta {
+            file: final_name,
+            num_tokens: num_tokens as u32,
+            sha256,
+        });
+        self.token_ids.clear();
+        self.next_token_ids.clear();
+        self.seq_ids.clear();
+        self.pos_in_seq.clear();
+        self.topk_ids.clear();
+        self.topk_logits.clear();
+        self.shard_index += 1;
+        self.taps_file = BufWriter::with_capacity(
+            1 << 20,
+            File::create(&self.taps_path)
+                .map_err(|e| format!("{}: {e}", self.taps_path.display()))?,
+        );
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<u64, String> {
+        if !self.token_ids.is_empty() {
+            self.finalize_shard()?;
+        }
+        if self.total_tokens == 0 {
+            return Err("no tokens to dump".into());
+        }
+        let mode = if self.flags & 1 != 0 { "fast" } else { "exact" };
+        let kv_format = if self.flags & 2 != 0 { "nvfp4" } else { "bf16" };
+        let shards: Vec<serde_json::Value> = self
+            .shards
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "file": s.file,
+                    "num_tokens": s.num_tokens,
+                    "sha256": s.sha256,
+                })
+            })
+            .collect();
+        let manifest = serde_json::json!({
+            "format": "BAREDF2",
+            "version": DF2_VERSION,
+            "mode": mode,
+            "kv_format": kv_format,
+            "logits_kind": "post_softcap_fp32",
+            "model_path": self.model_path,
+            "taps": TAPS,
+            "hidden_size": H,
+            "top_k": self.top_k,
+            "shard_tokens": self.shard_tokens,
+            "total_tokens": self.total_tokens,
+            "shards": shards,
+        });
+        let text = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| format!("BAREDF2 manifest: {e}"))?
+            + "\n";
+        let part_path = self.out_dir.join("manifest.json.part");
+        let final_path = self.out_dir.join("manifest.json");
+        std::fs::write(&part_path, text).map_err(|e| format!("{}: {e}", part_path.display()))?;
+        std::fs::rename(&part_path, &final_path)
+            .map_err(|e| format!("{}: {e}", final_path.display()))?;
+        Ok(self.total_tokens)
+    }
+}
+
+impl Drop for ShardWriter {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.taps_path);
+    }
+}
+
+fn select_top_k(
+    logits: &[f32],
+    top_k: usize,
+    scratch: &mut Vec<(f32, u32)>,
+    ids: &mut Vec<u32>,
+    values: &mut Vec<f32>,
+) {
+    ids.clear();
+    values.clear();
+    if top_k == 0 {
+        return;
+    }
+    scratch.clear();
+    scratch.extend(logits.iter().copied().enumerate().map(|(i, v)| (v, i as u32)));
+    let cmp = |a: &(f32, u32), b: &(f32, u32)| match b.0.total_cmp(&a.0) {
+        Ordering::Equal => a.1.cmp(&b.1),
+        order => order,
+    };
+    if top_k < scratch.len() {
+        scratch.select_nth_unstable_by(top_k - 1, cmp);
+        scratch.truncate(top_k);
+    }
+    scratch.sort_unstable_by(cmp);
+    ids.extend(scratch.iter().map(|&(_, id)| id));
+    values.extend(scratch.iter().map(|&(value, _)| value));
+}
+
+impl MuseGlimmerEngine {
+    /// Format and atomically write a complete BAREDF2 v1 dump from already
+    /// captured records. `taps_bf16` is row-major `[N, 5, 6656]` BF16 bits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_baredf2_dump(
+        out_dir: &Path,
+        token_ids: &[u32],
+        next_token_ids: &[u32],
+        seq_ids: &[u32],
+        pos_in_seq: &[u32],
+        taps_bf16: &[u16],
+        topk_ids: &[u32],
+        topk_logits: &[f32],
+        top_k: usize,
+        shard_tokens: usize,
+        flags: u32,
+        model_path: &str,
+    ) -> Result<u64, String> {
+        let n = token_ids.len();
+        if n == 0 {
+            return Err("no tokens to dump".into());
+        }
+        if next_token_ids.len() != n || seq_ids.len() != n || pos_in_seq.len() != n {
+            return Err("BAREDF2 per-token arrays have different lengths".into());
+        }
+        if taps_bf16.len() != n * TAPS.len() * H {
+            return Err("BAREDF2 taps array has the wrong length".into());
+        }
+        if top_k > 0 && (topk_ids.len() != n * top_k || topk_logits.len() != n * top_k) {
+            return Err("BAREDF2 top-k arrays have the wrong length".into());
+        }
+        if top_k == 0 && (!topk_ids.is_empty() || !topk_logits.is_empty()) {
+            return Err("BAREDF2 top-k arrays must be empty when top_k is zero".into());
+        }
+        let mut writer = ShardWriter::new(out_dir, shard_tokens, top_k, flags, model_path)?;
+        let mut tap_bytes = vec![0u8; TAP_ROW_BYTES];
+        let empty_u32: [u32; 0] = [];
+        let empty_f32: [f32; 0] = [];
+        for i in 0..n {
+            let taps = &taps_bf16[i * TAPS.len() * H..(i + 1) * TAPS.len() * H];
+            for (dst, &value) in tap_bytes.as_chunks_mut::<2>().0.iter_mut().zip(taps) {
+                *dst = value.to_le_bytes();
+            }
+            let (ids, logits) = if top_k > 0 {
+                (
+                    &topk_ids[i * top_k..(i + 1) * top_k],
+                    &topk_logits[i * top_k..(i + 1) * top_k],
+                )
+            } else {
+                (&empty_u32[..], &empty_f32[..])
+            };
+            writer.push(
+                token_ids[i],
+                next_token_ids[i],
+                seq_ids[i],
+                pos_in_seq[i],
+                &tap_bytes,
+                ids,
+                logits,
+            )?;
+        }
+        writer.finish()
+    }
+
+    /// Teacher-force sequences from `next_sequence`, writing BAREDF2 v1 shards
+    /// and `manifest.json` into `out_dir`. Requires a loaded DFlash-2 assistant
+    /// because its `taps` buffer receives the five target layers during wide
+    /// prefill. Each sequence resets the KV cache.
+    pub fn prefill_and_dump_dflash_features(
+        &mut self,
+        out_dir: &Path,
+        next_sequence: &mut dyn FnMut() -> Result<Option<Vec<u32>>, String>,
+        shard_tokens: usize,
+        top_k: usize,
+        model_path: &str,
+    ) -> Result<u64, String> {
+        let taps_ptr = self
+            .draft
+            .as_ref()
+            .ok_or("--dump-dflash-features requires a DFlash-2 assistant (--drafter dflash2)")?
+            .taps;
+        if shard_tokens == 0 {
+            return Err("--dump-shard-tokens must be at least 1".into());
+        }
+        if top_k > V {
+            return Err(format!("--dump-top-k must be at most {V}"));
+        }
+        self.ctx.set_current().map_err(|e| e.to_string())?;
+        let flags = u32::from(self.exec_mode() == ExecMode::Fast)
+            | (u32::from(self.nvfp4_kv()) << 1);
+        let mut writer = ShardWriter::new(out_dir, shard_tokens, top_k, flags, model_path)?;
+        let mut seq_id: u32 = 0;
+        let mut tap_buf = vec![0u8; TILE_ROWS * TAP_ROW_BYTES];
+        let head_batch = if self.prefill.mode == ExecMode::Fast {
+            VERIFY_B
+        } else {
+            DRAFT_B
+        };
+        let mut logits_host = vec![0f32; DRAFT_B * V];
+        let mut topk_scratch: Vec<(f32, u32)> = Vec::with_capacity(V);
+        let mut topk_ids = Vec::with_capacity(top_k);
+        let mut topk_logits = Vec::with_capacity(top_k);
+        while let Some(ids) = next_sequence()? {
+            if ids.is_empty() {
+                continue;
+            }
+            if ids.len() > self.max_seq_len {
+                return Err(format!(
+                    "sequence length {} exceeds max context {}",
+                    ids.len(),
+                    self.max_seq_len
+                ));
+            }
+            if let Some(&id) = ids.iter().find(|&&id| id as usize >= V) {
+                return Err(format!("invalid Muse Glimmer token {id}"));
+            }
+            self.reset_caches()?;
+            let mut offset = 0;
+            while offset < ids.len() {
+                let width = tile_rows(self.prefill.mode, ids.len() - offset);
+                let pos = offset;
+                let chunk = &ids[offset..offset + width];
+                let wide = is_wide(width as u32);
+                let settle = self
+                    .begin(pos, if wide { &[] } else { chunk })
+                    .map_err(|e| e.to_string())?;
+                if settle > 0 {
+                    self.settle(settle).map_err(|e| e.to_string())?;
+                }
+                if wide {
+                    self.forward_wide_rows(chunk, pos as u32, WideTail::AllRows)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    self.forward(Some(pos), width as u32)
+                        .map_err(|e| e.to_string())?;
+                }
+                bare_cuda::copy_from_device_on_stream(
+                    &mut tap_buf[..width * TAP_ROW_BYTES],
+                    taps_ptr,
+                    &self.stream,
+                )
+                .map_err(|e| e.to_string())?;
+                for first in (0..width).step_by(head_batch) {
+                    let rows = head_batch.min(width - first);
+                    self.output(first, rows as u32)
+                        .map_err(|e| e.to_string())?;
+                    for sub in (0..rows).step_by(DRAFT_B) {
+                        let count = DRAFT_B.min(rows - sub);
+                        self.mg
+                            .logits(
+                                &self.stream,
+                                self.scratch[11] + (sub * V * 2) as u64,
+                                self.device_logits,
+                                (count * V) as u32,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                logits_host.as_mut_ptr().cast::<u8>(),
+                                count * V * 4,
+                            )
+                        };
+                        bare_cuda::copy_from_device_on_stream(
+                            bytes,
+                            self.device_logits,
+                            &self.stream,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        for (r, logits) in logits_host[..count * V]
+                            .as_chunks::<V>()
+                            .0
+                            .iter()
+                            .enumerate()
+                        {
+                            let logits: &[f32] = logits;
+                            let row = first + sub + r;
+                            let next_token_id = crate::engine::argmax_f32(logits) as u32;
+                            if top_k > 0 {
+                                select_top_k(
+                                    logits,
+                                    top_k,
+                                    &mut topk_scratch,
+                                    &mut topk_ids,
+                                    &mut topk_logits,
+                                );
+                            }
+                            writer.push(
+                                chunk[row],
+                                next_token_id,
+                                seq_id,
+                                (pos + row) as u32,
+                                &tap_buf[row * TAP_ROW_BYTES..(row + 1) * TAP_ROW_BYTES],
+                                &topk_ids,
+                                &topk_logits,
+                            )?;
+                        }
+                    }
+                }
+                offset += width;
+            }
+            seq_id = seq_id.checked_add(1).ok_or("too many sequences")?;
+        }
+        let total = writer.finish()?;
+        self.reset_caches()?;
+        Ok(total)
     }
 }
 
@@ -647,5 +1220,195 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires GB10, MUSE_GLIMMER_DIR and MUSE_GLIMMER_ASSISTANT"]
+    fn muse_glimmer_dump_dflash_features_gpu_parity() {
+        use std::time::Instant;
+        let docs: Vec<Vec<u32>> = (0..2)
+            .map(|d| {
+                (0..128u32)
+                    .map(|i| (43 + 131 * i + 997 * d) % 190_000)
+                    .collect()
+            })
+            .collect();
+        let mut engine = load(512, true);
+        engine.set_exec_mode(ExecMode::Fast).unwrap();
+        let out_dir = std::env::temp_dir().join(format!(
+            "bare-dump-gpu-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let taps = engine.draft.as_ref().unwrap().taps;
+
+        // Reference: normal DFlash-2 prefill taps, greedy output and last logits.
+        let mut expected_taps = Vec::new();
+        let mut expected_last = Vec::new();
+        let mut expected_logits = Vec::new();
+        for doc in &docs {
+            engine.reset_caches().unwrap();
+            expected_last.push(engine.prefill(doc).unwrap());
+            expected_logits.push(engine.logits().to_vec());
+            let mut bytes = vec![0u8; doc.len() * TAP_ROW_BYTES];
+            bare_cuda::copy_from_device_on_stream(&mut bytes, taps, &engine.stream).unwrap();
+            expected_taps.extend_from_slice(&bytes);
+        }
+
+        let mut iter = docs.clone().into_iter();
+        let mut next_sequence = || -> Result<Option<Vec<u32>>, String> { Ok(iter.next()) };
+        let started = Instant::now();
+        let total = engine
+            .prefill_and_dump_dflash_features(&out_dir, &mut next_sequence, 192, 16, "gpu-test")
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(total, 256);
+        let tok_s = total as f64 / elapsed.as_secs_f64();
+        println!(
+            "GPU_DUMP total={total} elapsed_ms={:.1} tok_s={tok_s:.2}",
+            elapsed.as_secs_f64() * 1000.
+        );
+
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(out_dir.join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["format"], "BAREDF2");
+        assert_eq!(manifest["version"], 1);
+        assert_eq!(manifest["mode"], "fast");
+        assert_eq!(manifest["kv_format"], "bf16");
+        assert_eq!(manifest["logits_kind"], "post_softcap_fp32");
+        assert_eq!(manifest["taps"], serde_json::json!([1, 13, 25, 37, 49]));
+        assert_eq!(manifest["hidden_size"], H);
+        assert_eq!(manifest["top_k"], 16);
+        assert_eq!(manifest["shard_tokens"], 192);
+        assert_eq!(manifest["total_tokens"], 256);
+
+        let (mut token_ids, mut next_ids, mut seq_ids, mut positions) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut taps_out = Vec::new();
+        let mut topk_ids = Vec::new();
+        let mut topk_logits = Vec::new();
+        let shards = manifest["shards"].as_array().unwrap();
+        assert_eq!(shards.len(), 2);
+        let mut shard_total = 0usize;
+        for shard in shards {
+            let path = out_dir.join(shard["file"].as_str().unwrap());
+            let bytes = std::fs::read(&path).unwrap();
+            let sha = format!("{:x}", Sha256::digest(&bytes));
+            assert_eq!(sha, shard["sha256"].as_str().unwrap());
+            assert_eq!(&bytes[..8], b"BAREDF2\0");
+            assert_eq!(&bytes[32..64], &[0u8; 32]);
+            let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+            let n = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+            let hidden = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+            let num_taps = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+            let top_k = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
+            let flags = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
+            assert_eq!((version, hidden, num_taps, top_k, flags), (1, H, 5, 16, 1));
+            assert_eq!(n, shard["num_tokens"].as_u64().unwrap() as usize);
+            shard_total += n;
+            let record_bytes = 4 * 4 + TAPS.len() * H * 2 + top_k * 4 * 2;
+            assert_eq!(bytes.len(), DF2_HEADER_BYTES + n * record_bytes);
+            let mut at = DF2_HEADER_BYTES;
+            for _ in 0..n {
+                token_ids.push(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
+                at += 4;
+            }
+            for _ in 0..n {
+                next_ids.push(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
+                at += 4;
+            }
+            for _ in 0..n {
+                seq_ids.push(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
+                at += 4;
+            }
+            for _ in 0..n {
+                positions.push(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
+                at += 4;
+            }
+            let tap_bytes = n * TAP_ROW_BYTES;
+            taps_out.extend_from_slice(&bytes[at..at + tap_bytes]);
+            at += tap_bytes;
+            for _ in 0..n * top_k {
+                topk_ids.push(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
+                at += 4;
+            }
+            for _ in 0..n * top_k {
+                topk_logits.push(f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()));
+                at += 4;
+            }
+            assert_eq!(at, bytes.len());
+        }
+        assert_eq!(shard_total, 256);
+        let flat_docs: Vec<u32> = docs.iter().flatten().copied().collect();
+        assert_eq!(token_ids, flat_docs);
+        assert_eq!(next_ids[127], expected_last[0]);
+        assert_eq!(next_ids[255], expected_last[1]);
+        assert!(next_ids.iter().all(|&id| id < V as u32));
+        let mut ref_scratch = Vec::with_capacity(V);
+        let (mut ref_ids, mut ref_values) = (Vec::new(), Vec::new());
+        for (doc, last_row) in [127usize, 255].into_iter().enumerate() {
+            select_top_k(
+                &expected_logits[doc],
+                16,
+                &mut ref_scratch,
+                &mut ref_ids,
+                &mut ref_values,
+            );
+            assert_eq!(ref_ids[0], expected_last[doc]);
+            assert_eq!(next_ids[last_row], expected_last[doc]);
+            let base = last_row * 16;
+            let got_ids = &topk_ids[base..base + 16];
+            let got_values = &topk_logits[base..base + 16];
+            let expected_values: Vec<f32> = got_ids
+                .iter()
+                .map(|&id| expected_logits[doc][id as usize])
+                .collect();
+            let dot: f64 = got_values
+                .iter()
+                .zip(&expected_values)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            let na: f64 = got_values
+                .iter()
+                .map(|&a| f64::from(a) * f64::from(a))
+                .sum::<f64>()
+                .sqrt();
+            let nb: f64 = expected_values
+                .iter()
+                .map(|&b| f64::from(b) * f64::from(b))
+                .sum::<f64>()
+                .sqrt();
+            let cosine = dot / (na * nb);
+            assert!(cosine > 0.99999, "last-token logits cosine {cosine}");
+            println!(
+                "GPU_DUMP doc={doc} last_topk_cosine={cosine:.9} greedy={} matches={}",
+                next_ids[last_row],
+                next_ids[last_row] == expected_last[doc]
+            );
+        }
+        assert_eq!(seq_ids, [vec![0u32; 128], vec![1u32; 128]].concat());
+        let expected_pos: Vec<u32> =
+            (0..128u32).chain(0..128u32).collect();
+        assert_eq!(positions, expected_pos);
+        assert_eq!(taps_out.len(), expected_taps.len());
+        let differing_bits: usize = expected_taps
+            .iter()
+            .zip(&taps_out)
+            .map(|(a, b)| (a ^ b).count_ones() as usize)
+            .sum();
+        assert_eq!(differing_bits, 0, "target taps differ from normal prefill");
+        println!("GPU_DUMP taps_bit_differences={differing_bits} cosine=1.0000");
+        for (token, &next_id) in next_ids.iter().enumerate() {
+            let base = token * 16;
+            assert_eq!(topk_ids[base], next_id);
+            for rank in 1..16 {
+                assert!(topk_ids[base + rank] < V as u32);
+                assert!(topk_logits[base + rank] <= topk_logits[base + rank - 1]);
+            }
+            assert!(topk_logits[base].is_finite() && topk_logits[base].abs() <= 20.0001);
+        }
+        std::fs::remove_dir_all(&out_dir).unwrap();
     }
 }

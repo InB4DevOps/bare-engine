@@ -1,5 +1,7 @@
 //! CLI and server routes for the official Muse Glimmer 1.5 ModelOpt checkpoint.
 use std::{
+    fs::File,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Instant,
@@ -37,7 +39,7 @@ pub(super) use multilane::MultiLaneBackend;
 
 const DEFAULT_CONTEXT: usize = 32768;
 pub(super) const DEFAULT_EFFORT: f32 = 0.99;
-const DEFAULT_PREFILL_CHUNK: usize = 128;
+const DEFAULT_PREFILL_CHUNK: usize = 512;
 const MIN_PREFILL_CHUNK: usize = 32;
 const MAX_PREFILL_CHUNK: usize = 4096;
 
@@ -1165,6 +1167,186 @@ impl InferenceBackend for Backend {
         self.generate(p, None, &super::sampling_params(p), cancelled, event)
             .map(|(_, stats)| stats)
     }
+}
+
+/// Settings for `bare run --dump-dflash-features`.
+#[derive(Clone, Debug)]
+pub(super) struct DumpConfig {
+    pub dir: PathBuf,
+    pub shard_tokens: usize,
+    pub top_k: usize,
+    pub corpus: Option<PathBuf>,
+}
+
+impl DumpConfig {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if self.shard_tokens == 0 {
+            return Err("--dump-shard-tokens must be at least 1".into());
+        }
+        if self.top_k > 202048 {
+            return Err(format!(
+                "--dump-top-k must be between 0 and 202048, got {}",
+                self.top_k
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn dump_features(
+    dir: &Path,
+    options: MuseOptions,
+    draft: Option<(PathBuf, usize)>,
+    dump: DumpConfig,
+    p: Option<GenerateParams>,
+) -> Result<(), String> {
+    dump.validate()?;
+    if draft.is_none() {
+        return Err(
+            "--dump-dflash-features requires a DFlash-2 assistant (--drafter dflash2 or an assistant checkpoint path)"
+                .into(),
+        );
+    }
+    if let Some((path, _)) = &draft {
+        if !path.join("config.json").is_file() {
+            return Err(format!(
+                "DFlash-2 assistant checkpoint not found at {} (pass --drafter <assistant_dir>)",
+                path.display()
+            ));
+        }
+    }
+    let start = Instant::now();
+    let Loaded { mut engine, tok, guard: _, identity: _ } =
+        Loaded::new(dir, &options, &draft, 1)?;
+    let load_ms = start.elapsed().as_secs_f64() * 1000.;
+    let model_path = dir.display().to_string();
+    let dump_start = Instant::now();
+    let total = if let Some(corpus) = dump.corpus.clone() {
+        let file =
+            File::open(&corpus).map_err(|e| format!("{}: {e}", corpus.display()))?;
+        let mut reader = BufReader::new(file);
+        let cap = engine.max_seq_len();
+        let mut line = 0u64;
+        let mut next_sequence = || -> Result<Option<Vec<u32>>, String> {
+            loop {
+                let mut text = String::new();
+                let read = reader
+                    .read_line(&mut text)
+                    .map_err(|e| format!("{}: {e}", corpus.display()))?;
+                if read == 0 {
+                    return Ok(None);
+                }
+                line += 1;
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let value: Value = serde_json::from_str(trimmed)
+                    .map_err(|e| format!("{}:{line}: {e}", corpus.display()))?;
+                let object = value.as_object().ok_or_else(|| {
+                    format!("{}:{line}: expected a JSON object", corpus.display())
+                })?;
+                let has_text = object.contains_key("text");
+                let has_ids = object.contains_key("token_ids");
+                let ids = match (has_text, has_ids) {
+                    (true, false) => {
+                        let body = object["text"].as_str().ok_or_else(|| {
+                            format!("{}:{line}: \"text\" must be a string", corpus.display())
+                        })?;
+                        tok.encode(body, false)
+                            .map_err(|e| format!("{}:{line}: {e}", corpus.display()))?
+                    }
+                    (false, true) => {
+                        let array = object["token_ids"].as_array().ok_or_else(|| {
+                            format!("{}:{line}: \"token_ids\" must be an array", corpus.display())
+                        })?;
+                        let mut ids = Vec::with_capacity(array.len());
+                        for value in array {
+                            let id = value
+                                .as_u64()
+                                .filter(|&id| id < 202048)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "{}:{line}: invalid Muse Glimmer token id {value}",
+                                        corpus.display()
+                                    )
+                                })?;
+                            ids.push(id as u32);
+                        }
+                        ids
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{}:{line}: expected exactly one of \"text\" or \"token_ids\"",
+                            corpus.display()
+                        ))
+                    }
+                };
+                if ids.is_empty() {
+                    return Err(format!("{}:{line}: empty sequence", corpus.display()));
+                }
+                if ids.len() > cap {
+                    return Err(format!(
+                        "{}:{line}: {} tokens exceeds max context {cap} (use --max-seq-len)",
+                        corpus.display(),
+                        ids.len()
+                    ));
+                }
+                return Ok(Some(ids));
+            }
+        };
+        engine.prefill_and_dump_dflash_features(
+            &dump.dir,
+            &mut next_sequence,
+            dump.shard_tokens,
+            dump.top_k,
+            &model_path,
+        )?
+    } else {
+        let p = p.ok_or("--dump-dflash-features requires a prompt or --dump-corpus")?;
+        if !p.image_urls.is_empty() {
+            return Err("--dump-dflash-features does not support --image".into());
+        }
+        let cap = engine.max_seq_len();
+        let prompt = request_prompt(&tok, &p, None, cap, &load_image)?;
+        if !prompt.images.is_empty() {
+            return Err("--dump-dflash-features does not support images".into());
+        }
+        let mut once = Some(prompt.ids);
+        let mut next_sequence = || -> Result<Option<Vec<u32>>, String> { Ok(once.take()) };
+        engine.prefill_and_dump_dflash_features(
+            &dump.dir,
+            &mut next_sequence,
+            dump.shard_tokens,
+            dump.top_k,
+            &model_path,
+        )?
+    };
+    let dump_ms = dump_start.elapsed().as_secs_f64() * 1000.;
+    let tok_s = if dump_ms > 0. {
+        total as f64 / (dump_ms / 1000.)
+    } else {
+        0.
+    };
+    let shards = std::fs::read_dir(&dump.dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with("shard_") && name.ends_with(".dflash2")
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    println!(
+        "=== BARE DFlash-2 Feature Dump (muse_glimmer) ===\nCold Load  : {load_ms:.1} ms\nOutput     : {}\nMode       : {}\nKV format  : {}\nTokens     : {total}\nShards     : {shards}\nDump       : {dump_ms:.1} ms ({tok_s:.2} tok/s)",
+        dump.dir.display(),
+        engine.exec_mode().as_str(),
+        if engine.nvfp4_kv() { "nvfp4" } else { "bf16" },
+    );
+    Ok(())
 }
 
 pub(super) fn run(
