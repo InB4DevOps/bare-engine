@@ -1,7 +1,7 @@
 //! Single-image ViT-G/14 perception tower for the Glimmer 1.5 serving package.
 use crate::safetensors::{DType, SafetensorsArchive};
 use bare_cuda::CudaEvent;
-use bare_cuda::{ffi, muse_glimmer_vision_kernels::VisionKernels, CudaStream};
+use bare_cuda::{ffi, ffi::memory::RegisteredStagingBuffer, muse_glimmer_vision_kernels::VisionKernels, CudaStream};
 use bare_runtime::{
     arena::{UnifiedArena, DEFAULT_ARENA_ALIGN},
     mem_guard::MemoryGuard,
@@ -235,12 +235,41 @@ fn alloc(a: &mut UnifiedArena, n: usize) -> Result<u64, String> {
         .map(|p| p.device_ptr)
         .map_err(err)
 }
-fn upload<T: Copy>(a: &mut UnifiedArena, data: &[T]) -> Result<u64, String> {
+/// Copy `data` on `s` and wait for it. The synchronous driver copies run on the default stream,
+/// which fails while another thread captures a graph on a blocking stream, and which does not
+/// order work on the encoder's non-blocking one.
+fn copy_in<T: Copy>(s: &CudaStream, ptr: u64, data: &[T]) -> Result<(), String> {
     let n = std::mem::size_of_val(data);
-    let ptr = alloc(a, n)?;
-    let code = unsafe { ffi::cuMemcpyHtoD_v2(ptr, data.as_ptr().cast(), n) };
+    let code = unsafe { ffi::cuMemcpyHtoDAsync_v2(ptr, data.as_ptr().cast(), n, s.raw()) };
+    // Even a failed call must not leave a copy that reads `data`.
+    let done = s.synchronize().map_err(err);
     if code != 0 {
         return Err(format!("vision upload failed {code}"));
+    }
+    done
+}
+fn upload<T: Copy>(s: &CudaStream, a: &mut UnifiedArena, data: &[T]) -> Result<u64, String> {
+    let ptr = alloc(a, std::mem::size_of_val(data))?;
+    copy_in(s, ptr, data)?;
+    Ok(ptr)
+}
+/// Bytes of a file that are copied at once.
+const STAGING_BYTES: usize = 16 << 20;
+/// As [`upload`], for data of a mapped file. Copies straight from the mapping take several times
+/// longer, above all while other lanes keep the GPU busy.
+fn upload_mapped(
+    s: &CudaStream,
+    staging: &mut RegisteredStagingBuffer,
+    a: &mut UnifiedArena,
+    data: &[u8],
+) -> Result<u64, String> {
+    let ptr = alloc(a, data.len())?;
+    let mut at = ptr;
+    for part in data.chunks(staging.len()) {
+        let host = &mut staging.as_mut_slice()[..part.len()];
+        host.copy_from_slice(part);
+        copy_in(s, at, host)?;
+        at += part.len() as u64;
     }
     Ok(ptr)
 }
@@ -275,6 +304,7 @@ pub enum VisionStage {
 struct Workspace {
     start: CudaEvent,
     end: CudaEvent,
+    /// Non-blocking, so that the engine's stream and its graph captures never meet it.
     stream: CudaStream,
     arena: UnifiedArena,
 }
@@ -319,7 +349,7 @@ impl MuseGlimmerVisionEncoder {
                 guard,
             )
             .map_err(err)?,
-            stream: CudaStream::new().map_err(err)?,
+            stream: CudaStream::new_non_blocking().map_err(err)?,
             start: CudaEvent::new().map_err(err)?,
             end: CudaEvent::new().map_err(err)?,
         };
@@ -335,17 +365,18 @@ impl MuseGlimmerVisionEncoder {
             guard,
         )
         .map_err(err)?;
+        let mut staging = RegisteredStagingBuffer::new(STAGING_BYTES).map_err(err)?;
         let mut get = |name: &str, dtype, shape: &[usize]| {
             if name.ends_with("mlp.fc2.weight") {
                 workspace.arena.reset();
                 let t = archive.get(&format!("model.vision_{name}"))?;
                 t.expect_dtype(F8E4M3)?;
                 t.expect_shape(&[1536, 8960])?;
-                let w = upload(&mut workspace.arena, t.data)?;
+                let w = upload_mapped(&workspace.stream, &mut staging, &mut workspace.arena, t.data)?;
                 let t = archive.get(&format!("model.vision_{name}_scale_inv"))?;
                 t.expect_dtype(U8)?;
                 t.expect_shape(&[1536, 280])?;
-                let scales = upload(&mut workspace.arena, t.data)?;
+                let scales = upload_mapped(&workspace.stream, &mut staging, &mut workspace.arena, t.data)?;
                 let expanded = alloc(&mut arena, 1536 * 8960 * 2)?;
                 unsafe { kernels.expand_fc2(&workspace.stream, w, scales, expanded)? };
                 workspace.stream.synchronize().map_err(err)?;
@@ -357,7 +388,7 @@ impl MuseGlimmerVisionEncoder {
                     let t = archive.get(&format!("model.vision_{name}{suffix}"))?;
                     t.expect_dtype(ty)?;
                     t.expect_shape(shape)?;
-                    upload(&mut workspace.arena, t.data)
+                    upload_mapped(&workspace.stream, &mut staging, &mut workspace.arena, t.data)
                 };
                 let w = stage("", U8, &[8960, 768])?;
                 let local = stage("_scale", F8E4M3, &[8960, 96])?;
@@ -378,7 +409,7 @@ impl MuseGlimmerVisionEncoder {
                     let t = archive.get(&format!("model.vision_{name}"))?;
                     t.expect_dtype(dtype)?;
                     t.expect_shape(&part_shape)?;
-                    let ptr = upload(&mut arena, t.data)?;
+                    let ptr = upload_mapped(&workspace.stream, &mut staging, &mut arena, t.data)?;
                     if i == 0 {
                         base = ptr;
                     }
@@ -391,7 +422,7 @@ impl MuseGlimmerVisionEncoder {
             let t = archive.get(&format!("model.vision_{name}"))?;
             t.expect_shape(shape)?;
             t.expect_dtype(dtype)?;
-            upload(&mut arena, t.data)
+            upload_mapped(&workspace.stream, &mut staging, &mut arena, t.data)
         };
         let position = get(
             "tower.patch_embedder.position_embedding_table.weight",
@@ -504,12 +535,12 @@ impl MuseGlimmerVisionEncoder {
         } = &mut *workspace;
         arena.reset();
         let pixels = if pixels_in {
-            upload(arena, &input.values)?
+            upload(s, arena, &input.values)?
         } else {
             0
         };
-        let idx = upload(arena, &layout.index)?;
-        let shuffle = upload(arena, &layout.shuffle)?;
+        let idx = upload(s, arena, &layout.index)?;
+        let shuffle = upload(s, arena, &layout.shuffle)?;
         let packed = alloc(arena, rows as usize * 1536 * 66 / 32)?;
         let mut buf = |width| alloc(arena, rows as usize * width * 2);
         let (x, y, q, k, v, tmp) = (
@@ -525,11 +556,7 @@ impl MuseGlimmerVisionEncoder {
         let mut count = rows as usize * 1536;
         if !pixels_in {
             let dst = if stage == VisionStage::Adapter { y } else { x };
-            let code =
-                unsafe { ffi::cuMemcpyHtoD_v2(dst, input.values.as_ptr().cast(), count * 2) };
-            if code != 0 {
-                return Err(format!("stage upload failed {code}"));
-            }
+            copy_in(s, dst, &input.values)?;
         }
         start.record(s).map_err(err)?;
         let f = &self.kernels;
@@ -633,11 +660,45 @@ impl MuseGlimmerVisionEncoder {
         end.synchronize().map_err(err)?;
         let ms = end.elapsed_ms(start).map_err(err)?;
         let mut result = vec![0u16; count];
-        let code =
-            unsafe { ffi::cuMemcpyDtoH_v2(result.as_mut_ptr().cast(), output, result.len() * 2) };
+        let code = unsafe {
+            ffi::cuMemcpyDtoHAsync_v2(result.as_mut_ptr().cast(), output, count * 2, s.raw())
+        };
+        s.synchronize().map_err(err)?;
         if code != 0 {
             return Err(format!("vision download failed {code}"));
         }
         Ok((result, ms))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bare_cuda::{CudaContext, CudaDevice, CudaError, CudaGraphExec};
+
+    /// The engine captures graphs on a blocking stream while another thread loads the encoder.
+    #[test]
+    #[ignore = "requires GB10 and MUSE_GLIMMER_DIR"]
+    fn load_and_encode_run_beside_a_graph_capture() {
+        let dir = std::env::var("MUSE_GLIMMER_DIR").unwrap();
+        let ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+        let guard = MemoryGuard::new(Default::default());
+        let engine = CudaStream::new().unwrap();
+        let grid_thw = [1, 32, 32];
+        let values = (0..32 * 32 * 1176).map(|i| bf16((i * 31 % 255) as f32 / 127.5 - 1.)).collect();
+        let patches = Patches { grid_thw, values };
+        let run = || {
+            ctx.set_current().map_err(err)?;
+            let vision = MuseGlimmerVisionEncoder::load(&dir, &guard)?;
+            vision.encode(&patches, &guard)
+        };
+        let mut beside = Err("not run".into());
+        let graph = CudaGraphExec::capture(&engine, || {
+            beside = std::thread::scope(|s| s.spawn(run).join().unwrap());
+            Ok::<_, CudaError>(())
+        });
+        let beside = beside.unwrap();
+        graph.unwrap();
+        assert!(beside == run().unwrap(), "a capture changed the features");
     }
 }

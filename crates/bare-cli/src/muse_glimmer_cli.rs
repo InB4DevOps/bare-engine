@@ -905,8 +905,12 @@ impl Backend {
             return Err("request cancelled".into());
         }
         // Also clears the rows of a request that was cancelled.
-        let visual =
-            visual_rows(&mut self.vision, &self.engine, &self.dir, &self.guard, &images, cached_tokens)?;
+        let mut visual = Vec::new();
+        if needs_vision(&images, cached_tokens) {
+            self.engine.ctx().set_current().map_err(|e| e.to_string())?;
+            let vision = load_vision(&mut self.vision, &self.dir, &self.guard)?;
+            visual = visual_rows(vision, &self.engine, &self.guard, &images, cached_tokens)?;
+        }
         self.engine.set_visual_rows(visual)?;
         let mut first = None;
         // Bound the time between cancellation checks on the single serving lane. Only the
@@ -946,22 +950,41 @@ impl Backend {
     }
 }
 
+/// The images with rows after the first `cached` tokens.
+fn uncached(images: &[(usize, Patches)], cached: usize) -> impl Iterator<Item = &(usize, Patches)> {
+    images.iter().filter(move |(pos, image)| pos + image.rows() > cached)
+}
+
+/// Whether any image has rows that have yet to run.
+fn needs_vision(images: &[(usize, Patches)], cached: usize) -> bool {
+    uncached(images, cached).next().is_some()
+}
+
+/// The encoder, loaded on first use. Takes seconds then, but no access to the engine: the
+/// encoder has its own memory and stream, so other lanes may decode meanwhile.
+fn load_vision<'a>(
+    vision: &'a mut Option<MuseGlimmerVisionEncoder>,
+    dir: &Path,
+    guard: &MemoryGuard,
+) -> Result<&'a MuseGlimmerVisionEncoder, String> {
+    if vision.is_none() {
+        *vision = Some(MuseGlimmerVisionEncoder::load(dir, guard)?);
+    }
+    Ok(vision.as_ref().unwrap())
+}
+
 /// Encode the images whose rows have yet to run.
 fn visual_rows(
-    vision: &mut Option<MuseGlimmerVisionEncoder>,
+    vision: &MuseGlimmerVisionEncoder,
     engine: &MuseGlimmerEngine,
-    dir: &Path,
     guard: &MemoryGuard,
     images: &[(usize, Patches)],
     cached: usize,
 ) -> Result<Vec<VisualRows>, String> {
     let mut out = Vec::new();
-    for (pos, image) in images.iter().filter(|(pos, image)| pos + image.rows() > cached) {
-        engine.ctx().set_current().map_err(|e| e.to_string())?;
-        if vision.is_none() {
-            *vision = Some(MuseGlimmerVisionEncoder::load(dir, guard)?);
-        }
-        let features = vision.as_ref().unwrap().encode(image, guard)?;
+    engine.ctx().set_current().map_err(|e| e.to_string())?;
+    for (pos, image) in uncached(images, cached) {
+        let features = vision.encode(image, guard)?;
         let bytes: Vec<u8> = features.iter().flat_map(|v| v.to_le_bytes()).collect();
         let buffer = DeviceBuffer::alloc(bytes.len()).map_err(|e| e.to_string())?;
         bare_cuda::copy_to_device_sync(buffer.as_device_ptr(), &bytes).map_err(|e| e.to_string())?;
