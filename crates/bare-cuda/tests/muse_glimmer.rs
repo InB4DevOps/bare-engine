@@ -446,7 +446,7 @@ fn muse_glimmer_fused_kernels_match_separate_launches_at_every_width() {
                 .unwrap();
             m.projection(&s, xp, up, up_sc, g0 + 4, k, n, b, rows, false)
                 .unwrap();
-            m.draft_mlp(&s, xp, gate_up.w, gate_up.sc, globals, k, n, want)
+            m.draft_mlp(&s, xp, gate_up.w, gate_up.sc, globals, k, n, want, 0)
                 .unwrap();
             assert_eq!(swiglu(), bytes(&outs[2], len));
         }

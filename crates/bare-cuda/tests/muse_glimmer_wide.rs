@@ -1518,3 +1518,57 @@ fn muse_glimmer_striped_projections_match_canonical_at_every_width() {
         }
     }
 }
+
+/// The striped draft MLP kernel reads the same values as the canonical one.
+#[test]
+fn muse_glimmer_striped_draft_mlp_matches_canonical_bytes() {
+    use bare_cuda::muse_glimmer_kernels::GROUP;
+    let _ctx = CudaContext::primary(&CudaDevice::get(0).unwrap()).unwrap();
+    let s = CudaStream::new().unwrap();
+    let mg = MuseGlimmerKernels::load().unwrap();
+    // The real gate and up shapes of one draft layer, sixteen rows.
+    let (k, n, rows) = (6656usize, 19968usize, 16usize);
+    let x = buffer(&noise(rows * k, 71, 3.));
+    let globals = [0.003f32, 0.004];
+    let weights = random_bytes(2 * k * n / 2, 74);
+    let scales: Vec<u8> = random_bytes(2 * k * n / 16, 75)
+        .iter()
+        .map(|b| 24 + b % 80)
+        .collect();
+    let plain = [buffer_u8(&weights), buffer_u8(&scales)];
+    let striped = [buffer_u8(&weights), buffer_u8(&scales)];
+    let ptrs = |b: &[DeviceBuffer; 2]| b.each_ref().map(|b| b.as_device_ptr());
+    // Gate and up stripe as one group; the boundary at 19968 rows is group-aligned,
+    // so each matrix keeps its own base pointer.
+    let [w, sc] = ptrs(&striped);
+    let tmp = DeviceBuffer::alloc(1 << 22).unwrap();
+    assert_eq!(
+        mg.stripe_projection(&s, [w, sc], k as u32, 2 * n as u32, tmp.as_device_ptr(), 1 << 22)
+            .unwrap(),
+        GROUP
+    );
+    s.synchronize().unwrap();
+    let len = rows * n * 2;
+    let out = DeviceBuffer::alloc(len).unwrap();
+    let run = |b: &[DeviceBuffer; 2], group: i32| {
+        let [w, sc] = ptrs(b);
+        copy_to_device_sync(out.as_device_ptr(), &vec![0xaa; len]).unwrap();
+        mg.draft_mlp(
+            &s,
+            x.as_device_ptr(),
+            [w, w + (k * n / 2) as u64],
+            [sc, sc + (k * n / 16) as u64],
+            globals,
+            k as i32,
+            n as i32,
+            out.as_device_ptr(),
+            group,
+        )
+        .unwrap();
+        s.synchronize().unwrap();
+        read(&out, len)
+    };
+    let want = run(&plain, 0);
+    assert!(want[..].iter().any(|b| *b != 0xaa));
+    assert_eq!(run(&striped, GROUP), want);
+}

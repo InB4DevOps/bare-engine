@@ -186,6 +186,36 @@ impl Draft {
         })
     }
 
+    /// Reorder the assistant's NVFP4 matrices into 64-row groups, in place, with the
+    /// target's scratch. Every sibling group starts at a multiple of `GROUP` rows, so
+    /// each matrix keeps its own base pointer and the fused readers stay group-aligned.
+    pub(super) fn stripe(
+        &mut self,
+        mg: &MuseGlimmerKernels,
+        stream: &CudaStream,
+        tmp: u64,
+        scratch_bytes: usize,
+    ) -> Result<(), String> {
+        let stripe = |group: &mut [Matrix]| -> Result<(), String> {
+            let (first, n) = (&group[0], group.iter().map(|m| m.n as u32).sum());
+            let weights = [first.w, first.sc];
+            let rows = mg
+                .stripe_projection(stream, weights, first.k as u32, n, tmp, scratch_bytes)
+                .map_err(|e| e.to_string())?;
+            group.iter_mut().for_each(|m| m.group = rows);
+            Ok(())
+        };
+        stripe(std::slice::from_mut(&mut self.fc))?;
+        for l in &mut self.layers {
+            // Q, K and V, then O, then gate and up, then down.
+            stripe(&mut l.proj[..3])?;
+            stripe(&mut l.proj[3..4])?;
+            stripe(&mut l.proj[4..6])?;
+            stripe(&mut l.proj[6..7])?;
+        }
+        Ok(())
+    }
+
     /// Cache K and V at `pos`, or at the base of the settled tile.
     fn store(
         &self,
@@ -266,7 +296,10 @@ impl Draft {
                     } else {
                         let w = [gate.w, up.w];
                         let sc = [gate.sc, up.sc];
-                        e.mg.draft_mlp(s, conv, w, sc, [gate.g, up.g], h, I as i32, ff)?;
+                        assert_eq!(gate.group, up.group);
+                        e.mg.draft_mlp(
+                            s, conv, w, sc, [gate.g, up.g], h, I as i32, ff, gate.group,
+                        )?;
                     }
                     e.linear(&l.proj[6], ff, tmp, n)?;
                 }

@@ -211,15 +211,32 @@ FUSED(1) FUSED(2) FUSED(3) FUSED(4) FUSED(5) FUSED(6) FUSED(7) FUSED(8)
 FUSED(9) FUSED(10) FUSED(11) FUSED(12) FUSED(13) FUSED(14) FUSED(15) FUSED(16)
 
 // W4A16 gate, up and SwiGLU for the sixteen-row draft block, two channels per warp.
+// A striped pair keeps both channels of a block in one 64-row group, so the second
+// row of the pair starts 16 blocks after the first.
+template <bool Striped>
+__device__ __forceinline__ void draft_mlp16_impl(const bf *x, const uint2 *wg, const uint2 *wu,
+                                                 const __nv_fp8_e4m3 *sg,
+                                                 const __nv_fp8_e4m3 *su, float gg, float gu,
+                                                 int k, int n, bf *out) {
+    int c = blockIdx.x * 2;
+    size_t row = Striped ? Stripes{Stripes::GROUP}.row(c, k) : size_t(c) * (k / 16);
+    int next = Striped ? 16 : k / 16;
+    const uint2 *w[4] = {wg + row, wg + row + next, wu + row, wu + row + next};
+    const __nv_fp8_e4m3 *sc[4] = {sg + row, sg + row + next, su + row, su + row + next};
+    float acc[4][16];
+    dot<16, 4, 1, Striped ? 16 * Stripes::GROUP : 16>(x, w, sc, k, acc);
+    swiglu16(acc, gg, gu, n, out + c);
+}
 extern "C" __global__ void draft_mlp16(const bf *x, const uint2 *wg, const uint2 *wu,
                                        const __nv_fp8_e4m3 *sg, const __nv_fp8_e4m3 *su, float gg,
                                        float gu, int k, int n, bf *out) {
-    int c = blockIdx.x * 2, stride = k / 16, row = c * stride;
-    const uint2 *w[4] = {wg + row, wg + row + stride, wu + row, wu + row + stride};
-    const __nv_fp8_e4m3 *sc[4] = {sg + row, sg + row + stride, su + row, su + row + stride};
-    float acc[4][16];
-    dot<16, 4, 1>(x, w, sc, k, acc);
-    swiglu16(acc, gg, gu, n, out + c);
+    draft_mlp16_impl<false>(x, wg, wu, sg, su, gg, gu, k, n, out);
+}
+extern "C" __global__ void striped_draft_mlp16(const bf *x, const uint2 *wg, const uint2 *wu,
+                                               const __nv_fp8_e4m3 *sg,
+                                               const __nv_fp8_e4m3 *su, float gg, float gu,
+                                               int k, int n, bf *out) {
+    draft_mlp16_impl<true>(x, wg, wu, sg, su, gg, gu, k, n, out);
 }
 #define PROJ(M, U)                                                                                 \
     extern "C" __global__ void projection##M(const bf *x, const uint2 *w, const __nv_fp8_e4m3 *sc, \

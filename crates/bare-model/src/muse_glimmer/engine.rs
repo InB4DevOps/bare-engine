@@ -472,12 +472,16 @@ impl MuseGlimmerEngine {
                 .map_err(|e| e.to_string())?;
         }
         stream.synchronize().map_err(|e| e.to_string())?;
-        let draft = assistant
+        let mut draft = assistant
             .map(|(path, steps)| {
                 crate::startup::step(crate::startup::Step::Dflash);
                 Draft::load(path, steps, guard)
             })
             .transpose()?;
+        if let Some(draft) = draft.as_mut() {
+            draft.stripe(&mg, &stream, tmp.0, tmp.1)?;
+            stream.synchronize().map_err(|e| e.to_string())?;
+        }
         let adaptive = draft.as_ref().is_some_and(|d| d.steps == 0);
         let mut engine = Self {
             graphs: Graphs::default(),
