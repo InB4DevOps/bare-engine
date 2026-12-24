@@ -170,6 +170,9 @@ fn muse_glimmer_prefill_chunk_env_is_clamped() {
     assert_eq!(clamp_prefill_chunk(1024), 1024);
     assert_eq!(clamp_prefill_chunk(4096), 4096);
     assert_eq!(clamp_prefill_chunk(999_999), 4096);
+    for (value, chunk) in [("1024", Some(1024)), (" 1 ", Some(32)), ("", None), ("auto", None)] {
+        assert_eq!(parse_prefill_chunk(value), chunk);
+    }
     let options = MuseOptions {
         prefill_chunk: clamp_prefill_chunk(2),
         ..Default::default()
