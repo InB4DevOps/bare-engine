@@ -196,6 +196,11 @@ bare serve "$MODEL" --max-mem-gb 64 --port 8080 \
   `128.8 tok/s` NVFP4 `FAST`, `51.3 tok/s` `EXACT`, `0` drift vs 1 lane; `+~0.5
   GiB`/lane BF16 or `+~0.35 GiB`/lane NVFP4 at 16K context). Free lanes accept
   incoming requests while active lanes decode.
+- With two or more lanes, `bare serve` cuts prompt chunks to 256 tokens while
+  another lane decodes, so a long cold prompt pauses that reply for shorter
+  times. The new prompt itself takes longer to process during the overlap.
+  Prompts with no decoding neighbor keep the default chunk size. Setting
+  `BARE_MUSE_PREFILL_CHUNK` (for example to `1024`) fixes the size in both cases.
 - `v0.11.1` lossless speedups and feature capture: striped target BF16
   projections (`qkvg`, `o_proj`, `lm_head`: `+3.93%` `FAST`+DFlash-2 decode,
   `+4.53%` BF16 / `+5.77%` NVFP4 4-lane `FAST`, `0` extra VRAM, `0` drift),
