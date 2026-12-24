@@ -110,6 +110,36 @@ pub struct Segments {
     pub gap: i32,
 }
 
+/// [`Segments`] and the physical order of their weights. Dereferences to the segments.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Projection {
+    segments: Segments,
+    /// Zero for canonical rows, or [`GROUP`].
+    pub group: i32,
+}
+impl Projection {
+    pub fn new(segments: Segments, group: i32) -> Self {
+        Self { segments, group }
+    }
+}
+impl From<Segments> for Projection {
+    fn from(segments: Segments) -> Self {
+        Self::new(segments, 0)
+    }
+}
+impl std::ops::Deref for Projection {
+    type Target = Segments;
+    fn deref(&self) -> &Segments {
+        &self.segments
+    }
+}
+impl std::ops::DerefMut for Projection {
+    fn deref_mut(&mut self) -> &mut Segments {
+        &mut self.segments
+    }
+}
+
 /// Destinations of a normalized residual row. Null pointers are skipped.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -149,7 +179,8 @@ pub struct MuseGlimmerKernels {
     _module: CudaModule,
     projections: [*mut c_void; 8],
     dp: [*mut c_void; 16],
-    fused: [*mut c_void; 16],
+    /// Canonical, then striped.
+    fused: [[*mut c_void; 16]; 2],
     gate_up: [*mut c_void; 16],
     projection16: *mut c_void,
     embed_norm: *mut c_void,
@@ -212,13 +243,13 @@ fn channels(rows: u32) -> u32 {
 }
 
 /// Returns the number of output channels.
-fn check_segments(m: &Segments, k: i32, rows: u32) -> i32 {
+fn check_segments(m: &Projection, k: i32, rows: u32) -> i32 {
     assert!((1..=16).contains(&rows));
     segment_outputs(m, k, 16).expect("invalid segments")
 }
 
 /// The number of output channels, or `None` if up to `rows` rows can't be indexed.
-fn segment_outputs(m: &Segments, k: i32, rows: i32) -> Option<i32> {
+fn segment_outputs(m: &Projection, k: i32, rows: i32) -> Option<i32> {
     let n = m.end.iter().copied().max().unwrap_or(0);
     let aligned = k > 0 && k % 16 == 0 && n > 0 && m.end.iter().all(|end| end % 8 == 0);
     let last = if n > m.split {
@@ -228,7 +259,9 @@ fn segment_outputs(m: &Segments, k: i32, rows: i32) -> Option<i32> {
     };
     (k / 16).checked_mul(last)?;
     k.max(n).checked_mul(rows)?;
-    aligned.then_some(n)
+    // Tiles of eight channels stay within a group.
+    let striped = m.group == GROUP && k % 256 == 0 && m.gap % 8 == 0;
+    (aligned && (m.group == 0 || striped)).then_some(n)
 }
 
 macro_rules! launch {
@@ -247,7 +280,7 @@ mod prefill;
 mod stripes;
 mod wide_verify;
 pub use prefill::{Attention, FastProjection, KvFormat};
-pub use stripes::MlpLayout;
+pub use stripes::{MlpLayout, GROUP};
 pub use wide_verify::WIDE_STEP_ROWS;
 
 impl MuseGlimmerKernels {
@@ -270,7 +303,7 @@ impl MuseGlimmerKernels {
         Ok(Self {
             projections: widths(get, "projection")?,
             dp: widths(get, "dp")?,
-            fused: widths(get, "fused")?,
+            fused: [widths(get, "fused")?, widths(get, "striped_fused")?],
             gate_up: widths(get, "gate_up")?,
             projection16: get("projection16")?,
             embed_norm: get("embed_norm")?,
@@ -353,7 +386,7 @@ impl MuseGlimmerKernels {
         if prefill::is_wide(rows) {
             return self
                 .prefill
-                .project(s, x, w, sc, g, k, n, y, rows, packed);
+                .project(s, x, w, sc, g, k, n, y, rows, packed, 0);
         }
         let blocks = n as u32 / 8;
         let threads = 256 / channels(rows);
@@ -401,13 +434,19 @@ impl MuseGlimmerKernels {
         &self,
         s: &CudaStream,
         x: u64,
-        m: Segments,
+        m: impl Into<Projection>,
         k: i32,
         rows: u32,
     ) -> Result<(), CudaError> {
+        let m = m.into();
         let n = check_segments(&m, k, rows);
-        let f = self.fused[rows as usize - 1];
-        let threads = 256 / channels(rows);
+        let striped = m.group != 0;
+        let f = self.fused[usize::from(striped)][rows as usize - 1];
+        let threads = if striped && rows == 1 {
+            64
+        } else {
+            256 / channels(rows)
+        };
         launch!(f, s, n as u32 / 8, 1, threads, x, m, k)
     }
 

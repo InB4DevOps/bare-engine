@@ -5,8 +5,8 @@ use crate::lookup::SuffixLookup;
 use crate::qwen3_moe::{run_copy_tasks, upload_bytes, upload_f32, CopyTask};
 use crate::{BareModelEngine, ExecMode};
 use bare_cuda::muse_glimmer_kernels::{
-    Begin, GateUp, KvFormat, MlpLayout, MuseGlimmerKernels, NormOut, Ring, Segments, Step,
-    STEP_ROWS,
+    Begin, GateUp, KvFormat, MlpLayout, MuseGlimmerKernels, NormOut, Projection, Ring, Segments,
+    Step, STEP_ROWS,
 };
 use bare_cuda::{CudaContext, CudaError, CudaGraphExec, CudaStream, DeviceBuffer};
 use bare_runtime::arena::{UnifiedArena, DEFAULT_ARENA_ALIGN};
@@ -93,9 +93,11 @@ struct Matrix {
     g: f32,
     k: i32,
     n: i32,
+    /// Rows per group of a striped matrix. Zero for the checkpoint's order.
+    group: i32,
 }
 /// Adjacent rows of matrices with equal input width, launched as one projection.
-fn segments(group: &[Matrix], out: &[u64]) -> Segments {
+fn segments(group: &[Matrix], out: &[u64]) -> Projection {
     let mut m = Segments {
         w: group[0].w,
         sc: group[0].sc,
@@ -108,11 +110,11 @@ fn segments(group: &[Matrix], out: &[u64]) -> Segments {
     let mut end = 0;
     for (i, (p, &out)) in group.iter().zip(out).enumerate() {
         let row = end as u64 * p.k as u64;
-        assert!(p.w == m.w + row / 2 && p.sc == m.sc + row / 16);
+        assert!(p.w == m.w + row / 2 && p.sc == m.sc + row / 16 && p.group == group[0].group);
         end += p.n;
         (m.out[i], m.g[i], m.end[i]) = (out, p.g, end);
     }
-    m
+    Projection::new(m, group[0].group)
 }
 enum Branch {
     Attn,
@@ -198,6 +200,7 @@ impl Upload<'_> {
                 g,
                 k: names.in_features as i32,
                 n: names.out_features as i32,
+                group: 0,
             });
         }
         Ok(group)
@@ -398,7 +401,7 @@ impl MuseGlimmerEngine {
             .map(|a| upload_bytes(&mut upload.arena, a.payload()))
             .transpose()?;
         let embed = upload.matrix(&binding.embed, 1.)?;
-        let head = upload.matrix(&binding.head, 1.)?;
+        let mut head = upload.matrix(&binding.head, 1.)?;
         let norm = upload.tensor(&binding.norm)?;
         let mut layers = Vec::with_capacity(L);
         for (index, (names, theta)) in binding.layers.iter().zip(cfg.theta).enumerate() {
@@ -445,20 +448,27 @@ impl MuseGlimmerEngine {
         run_copy_tasks(&st, &upload.tasks)?;
         // The target matrices are resident and scratch is still unused.
         // A shared quantized input is required for the fused striped gate/up.
+        let tmp = (scratch[10], 2 * SCRATCH[10]);
+        let stripe = |group: &mut [Matrix]| -> Result<(), String> {
+            let (first, n) = (&group[0], group.iter().map(|m| m.n as u32).sum());
+            let weights = [first.w, first.sc];
+            let rows = mg
+                .stripe_projection(&stream, weights, first.k as u32, n, tmp.0, tmp.1)
+                .map_err(|e| e.to_string())?;
+            group.iter_mut().for_each(|m| m.group = rows);
+            Ok(())
+        };
+        stripe(std::slice::from_mut(&mut head))?;
         for l in &mut layers {
+            // Q, K, V and gate, then O.
+            stripe(&mut l.proj[..4])?;
+            stripe(&mut l.proj[4..5])?;
             if l.inputs[0] != l.inputs[1] {
                 continue;
             }
             let matrices = [5, 6, 7].map(|index| Self::fast(&l.proj[index], 0));
             l.mlp_layout = mg
-                .prepare_mlp(
-                    &stream,
-                    matrices,
-                    H as u32,
-                    I as u32,
-                    scratch[10],
-                    2 * SCRATCH[10],
-                )
+                .prepare_mlp(&stream, matrices, H as u32, I as u32, tmp.0, tmp.1)
                 .map_err(|e| e.to_string())?;
         }
         stream.synchronize().map_err(|e| e.to_string())?;
@@ -570,14 +580,14 @@ impl MuseGlimmerEngine {
 
     /// BF16 projection of sibling matrices into `[rows, n]` outputs, at most one verification
     /// tile per launch.
-    fn fuse(&self, m: Segments, k: i32, x: u64, rows: u32) -> Result<(), CudaError> {
+    fn fuse(&self, m: Projection, k: i32, x: u64, rows: u32) -> Result<(), CudaError> {
         self.fuse_as(self.prefill.mode, m, k, x, rows)
     }
 
     fn fuse_as(
         &self,
         mode: ExecMode,
-        mut m: Segments,
+        mut m: Projection,
         k: i32,
         x: u64,
         rows: u32,
@@ -594,8 +604,8 @@ impl MuseGlimmerEngine {
                 ExecMode::Exact => self.mg.fused(&self.stream, x, m, k, count)?,
                 ExecMode::Fast => self.mg.wide_step_fused(&self.stream, x, m, k, count)?,
             }
-            let mut start = 0;
-            for (out, end) in m.out.iter_mut().zip(m.end) {
+            let (mut start, ends) = (0, m.end);
+            for (out, end) in m.out.iter_mut().zip(ends) {
                 *out += u64::from(count) * (end - start).max(0) as u64 * 2;
                 start = end;
             }

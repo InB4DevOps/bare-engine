@@ -117,15 +117,18 @@ extern "C" __global__ void pack_wide(const unsigned *x, uint2 *out, int k, int r
 
 extern "C" __global__ __launch_bounds__(256) void wide_proj(
     const uint4 *__restrict__ x, const uint2 *__restrict__ w, const uint8_t *__restrict__ sc,
-    const float *g, int k, int n, bf *y) {
+    const float *g, int k, int n, bf *y, Stripes order) {
     auto &m = *reinterpret_cast<WideProj *>(storage);
     __shared__ uint64_t ready[2];
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     int token = blockIdx.x * 32, channel = blockIdx.y * 16;
     int first = warp / 4 * 8, row = warp % 4 * 8, stripes = k / 512;
     x += size_t(token) * (k / 8);
-    w += size_t(channel + 2 * warp) * (k / 16) + lane;
-    sc += size_t(channel + 2 * warp) * (k / 16) + lane;
+    // Each lane keeps one block of every 512 inputs, for two rows of a group.
+    const int step = order.step(), next = order.group ? 16 : k / 16;
+    const size_t first_block = order.row(channel + 2 * warp, k) + lane % 16 + lane / 16 * step;
+    w += first_block;
+    sc += first_block;
     auto fetch = [&](int stripe) {
         int slot = stripe % 2;
         bar_expect(&ready[slot], sizeof(m.x[0]));
@@ -144,7 +147,7 @@ extern "C" __global__ __launch_bounds__(256) void wide_proj(
     auto prefetch = [&](int stripe) {
 #pragma unroll
         for (int c = 0; c < 2; c++) {
-            int at = c * (k / 16) + stripe * 32;
+            int at = stripe * 2 * step + c * next;
             weights[c] = w[at];
             scales[c] = sc[at];
         }

@@ -11,9 +11,24 @@ struct Step {
 // Output channels per warp. Wide tiles share each activation load between channels.
 template <int M>
 constexpr int channels = M == 1 ? 1 : M <= 6 ? 2 : 4;
+// Physical order of a BF16 projection's weights, in blocks of 16 inputs. Canonical matrices
+// (group 0) store whole rows. Striped ones store 256 inputs of each of GROUP rows, then the
+// next 256 of the same rows, so that a tile of channels reads adjacent DRAM.
+struct Stripes {
+    static constexpr int GROUP = 64;
+    int group; // Zero or GROUP.
+    // First block of a row.
+    __device__ __forceinline__ size_t row(int r, int k) const {
+        return group ? (size_t(r / GROUP * GROUP) * (k / 256) + r % GROUP) * 16
+                     : size_t(r) * (k / 16);
+    }
+    // Blocks between consecutive stripes of a row, or 16 if canonical.
+    __device__ __forceinline__ int step() const { return group ? GROUP * 16 : 16; }
+};
 // One lane per 16-scalar block. The order within a block, across blocks and in the
 // warp reduction is the same for every M, R and U, so all widths agree bit for bit.
-template <int M, int R, int U>
+// STEP is the number of blocks between stripes of a row.
+template <int M, int R, int U, int STEP = 16>
 __device__ __forceinline__ void dot(const bf *__restrict__ x, const uint2 *const (&w)[R],
                                     const __nv_fp8_e4m3 *const (&sc)[R], int k,
                                     float (&acc)[R][M]) {
@@ -29,8 +44,10 @@ __device__ __forceinline__ void dot(const bf *__restrict__ x, const uint2 *const
         float scale[R], a[R][16];
 #pragma unroll
         for (int r = 0; r < R; r++) {
-            wv[r] = __ldcs(w[r] + i);
-            scale[r] = float(sc[r][i]);
+            // A canonical row is contiguous, so its blocks need no other index.
+            const int at = STEP == 16 ? i : i / 16 * STEP + lane % 16;
+            wv[r] = __ldcs(w[r] + at);
+            scale[r] = float(sc[r][at]);
         }
 #pragma unroll
         for (int r = 0; r < R; r++)
@@ -124,21 +141,25 @@ struct Segments {
     bf *out[4];
     float g[4];
     int end[4], split, gap;
+    Stripes stripes;
 };
-template <int M>
+// Launch with 256 / R threads. Adjacent rows of a stripe favor wide tiles even for one token.
+template <int M, bool Striped>
 __device__ __forceinline__ void fused(const bf *x, const Segments &m, int k) {
-    constexpr int R = channels<M>;
+    constexpr int R = Striped && M == 1 ? 4 : channels<M>;
     int c = blockIdx.x * 8 + threadIdx.x / 32 * R;
     int row = c < m.split ? c : c + m.gap;
     const uint2 *ww[R];
     const __nv_fp8_e4m3 *ss[R];
 #pragma unroll
     for (int r = 0; r < R; r++) {
-        ww[r] = m.w + (row + r) * (k / 16);
-        ss[r] = m.sc + (row + r) * (k / 16);
+        size_t at = Striped ? Stripes{Stripes::GROUP}.row(row + r, k) : (row + r) * (k / 16);
+        ww[r] = m.w + at;
+        ss[r] = m.sc + at;
     }
     float acc[R][M];
-    dot<M, R, M == 1 ? 7 : 1>(x, ww, ss, k, acc);
+    constexpr int U = M > 1 ? 1 : Striped ? 2 : 7;
+    dot<M, R, U, Striped ? 16 * Stripes::GROUP : 16>(x, ww, ss, k, acc);
     if constexpr (M == 16) {
         // All lanes store results. Constant indices keep the segment table
         // in kernel parameters instead of copying it to each thread's stack.
@@ -181,7 +202,10 @@ __device__ __forceinline__ void fused(const bf *x, const Segments &m, int k) {
 }
 #define FUSED(M)                                                                                   \
     extern "C" __global__ void fused##M(const bf *x, Segments m, int k) {                          \
-        fused<M>(x, m, k);                                                                         \
+        fused<M, false>(x, m, k);                                                                  \
+    }                                                                                              \
+    extern "C" __global__ void striped_fused##M(const bf *x, Segments m, int k) {                  \
+        fused<M, true>(x, m, k);                                                                   \
     }
 FUSED(1) FUSED(2) FUSED(3) FUSED(4) FUSED(5) FUSED(6) FUSED(7) FUSED(8)
 FUSED(9) FUSED(10) FUSED(11) FUSED(12) FUSED(13) FUSED(14) FUSED(15) FUSED(16)
