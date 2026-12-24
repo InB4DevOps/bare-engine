@@ -187,13 +187,15 @@ bare serve "$MODEL" --max-mem-gb 64 --port 8080 \
   requires reasoning (`off`/`none` unsupported). `--system` sets additional
   instructions. The default context is 32,768 tokens (`--max-seq-len` raises it;
   the checkpoint declares 1,048,576 positions, untested end to end).
-- Multi-lane concurrent serving (`v0.11.0`): `--batch-lanes 1..=8` serves
-  concurrent requests with isolated per-lane KV and DFlash-2 assistant rings
-  (budgeted under `MemoryGuard`), sharing one weight pass across active lanes
-  whenever two or more decode together (`133.8 tok/s` aggregate at 4 lanes BF16
-  `FAST` greedy, `128.8 tok/s` NVFP4 `FAST`, `51.3 tok/s` `EXACT`, `0` drift vs
-  1 lane; `+~0.5 GiB`/lane BF16 or `+~0.35 GiB`/lane NVFP4 at 16K context).
-  Free lanes accept incoming requests while active lanes decode.
+- Multi-lane concurrent serving (`v0.11.0`): `bare serve` runs two lanes by
+  default and `--batch-lanes 1..=8` changes that (`1` serves one request at a
+  time and needs the least memory). Lanes serve concurrent requests with
+  isolated per-lane KV and DFlash-2 assistant rings (budgeted under
+  `MemoryGuard`), sharing one weight pass across active lanes whenever two or
+  more decode together (`133.8 tok/s` aggregate at 4 lanes BF16 `FAST` greedy,
+  `128.8 tok/s` NVFP4 `FAST`, `51.3 tok/s` `EXACT`, `0` drift vs 1 lane; `+~0.5
+  GiB`/lane BF16 or `+~0.35 GiB`/lane NVFP4 at 16K context). Free lanes accept
+  incoming requests while active lanes decode.
 - `v0.11.1` lossless speedups and feature capture: striped target BF16
   projections (`qkvg`, `o_proj`, `lm_head`: `+3.93%` `FAST`+DFlash-2 decode,
   `+4.53%` BF16 / `+5.77%` NVFP4 4-lane `FAST`, `0` extra VRAM, `0` drift),

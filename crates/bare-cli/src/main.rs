@@ -56,7 +56,7 @@ fn top_level_help() -> String {
     format!(
         "bare {VERSION} — Blackwell Accelerated Runtime Engine (GB10)\n\n\
 USAGE:\n    bare <COMMAND> [OPTIONS]\n\n\
-COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|solospec[:dir]|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=16>             Qwen4 paged lanes (Inkling and Muse Glimmer maximum 8)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
+COMMANDS:\n    diag     Run GB10 CUDA Driver, unified memory, and Anti-Zombie budget diagnostics\n    inspect  Zero-copy mmap and validate model + drafter + tokenizer\n    run      Run single-prompt CLI inference\n    bench    Benchmark a running server or use bare bench <model> locally\n    serve    Start OpenAI- and Anthropic-compatible HTTP/SSE server\n    service  Run bare serve in the background: start, stop, restart, status, logs\n    monitor  Watch live throughput, unified memory, and recent requests\n    chat     Chat with a running server or use bare chat <model> locally\n    cache    Inspect, prune or clear NVMe SSD prefix cache files\n    theme    Show or set the terminal theme (dark or light), saved between runs\n\nKEY SERVE OPTIONS:\n    --drafter <dflash2|dspark|solospec[:dir]|path>   Speculative drafter\n    --mode <exact|fast>               EXACT (default): bit-identical output; FAST: same precision, reordered sums\n    --fp8-dense                       FP8 dense projections / LM head\n    --shortlist-len <N>               DFlash2 lossless draft shortlist rows (default: 65536 Qwen4, 131072 Inkling, full 202048 head Muse Glimmer)\n    --no-shortlist                    Disable the automatic DFlash2 draft shortlist\n    --batch-lanes <1..=16>             Concurrent requests (default: 2 Muse Glimmer, 1 others; maximum 16 Qwen4, 8 Inkling and Muse Glimmer)\n    --ssd-cache-dir <path>            Zero-copy O_DIRECT NVMe prefix cache tier\n    --ssd-cache-gb <float>            SSD cache disk cap (default 32.0 GiB)\n\n\
 DIAG OPTIONS:\n    --max-mem-gb <N>      Simulate or cap total unified memory in GiB (e.g. 64)\n    --os-reserve-gb <N>   Override OS safety buffer in GiB (default: 8 for <=72G, 12 otherwise)\n    -h, --help            Print help\n    -V, --version         Print version\n\n\
 THEME:\n    --theme <dark|light>  Theme for chat, monitor, bench and serve (this run only)\n    BARE_THEME            Same, from the environment\n    bare theme <name>     Save a theme for future runs (default: dark)"
     )
@@ -84,6 +84,8 @@ Model and speed
     Draft shortlist default: 65536 Qwen4, 131072 Inkling. Muse Glimmer drafts from
     the full 202048-row head; --shortlist-len <N> opts in to a shortlist.
     --max-seq-len <N|512K|1M>  --batch-lanes <1..=16>  --prefix-slots <auto|N>
+    Batch lanes default: 2 Muse Glimmer, 1 others. Maximum: 16 Qwen4, 8 Inkling and
+    Muse Glimmer. --batch-lanes 1 serves one Muse Glimmer request at a time.
 
 Execution
     --mode <exact|fast> (default: exact). EXACT output is bit-identical to the
@@ -650,10 +652,18 @@ fn muse_options(
     }
 }
 
-/// Wave 2 removed the Wave 1 single-lane clamp: concurrent requests may carry
-/// different LoRA adapters and are admitted into separate paged lanes.
-fn resolve_serve_batch_lanes(_lora_adapters: usize, requested: usize) -> usize {
-    requested
+/// Lanes that `bare serve` gives Muse Glimmer when `--batch-lanes` is omitted.
+const DEFAULT_MUSE_BATCH_LANES: usize = 2;
+
+/// Lanes of `bare serve`: the requested number, else the default of the model.
+///
+/// LoRA adapters do not limit it. Concurrent requests may carry different adapters
+/// and are admitted into separate paged lanes.
+fn resolve_serve_batch_lanes(kind: ModelKind, requested: Option<usize>) -> usize {
+    requested.unwrap_or(match kind {
+        ModelKind::MuseGlimmer => DEFAULT_MUSE_BATCH_LANES,
+        _ => 1,
+    })
 }
 
 /// Resolves and prints the header-only summary used by `bare inspect --lora ...`.
@@ -3893,7 +3903,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
     };
     let mut prefix_slots: Option<usize> = None;
     let mut prefix_cache_ram_percent = None;
-    let mut batch_lanes: usize = 1;
+    let mut requested_lanes: Option<usize> = None;
 
     let mut engine_options = EngineOptions::default();
     let mut mtp = 0;
@@ -3957,13 +3967,12 @@ fn run_serve(args: &[String]) -> Result<(), String> {
                     parse_nonzero_usize_flag(args, &mut i, "--body-min-bytes-per-sec")?;
             }
             "--batch-lanes" => {
-                batch_lanes = parse_u64_flag(args, &mut i, "--batch-lanes")? as usize;
+                let lanes = parse_u64_flag(args, &mut i, "--batch-lanes")? as usize;
                 let max = bare_model::qwen4_batch::MAX_QWEN4_LANES;
-                if !(1..=max).contains(&batch_lanes) {
-                    return Err(format!(
-                        "--batch-lanes must be 1..={max}, got {batch_lanes}"
-                    ));
+                if !(1..=max).contains(&lanes) {
+                    return Err(format!("--batch-lanes must be 1..={max}, got {lanes}"));
                 }
+                requested_lanes = Some(lanes);
             }
             "-h" | "--help" => {
                 println!("{SERVE_HELP}");
@@ -3990,12 +3999,11 @@ fn run_serve(args: &[String]) -> Result<(), String> {
 
     serve_config.execution = Some(engine_options.exec_mode.execution_label(engine_options.fp8_dense));
     let ssd = engine_options.ssd_config()?;
-    // Wave 2: multi-lane batching is LoRA-aware for both Inkling and Qwen4.
-    batch_lanes = resolve_serve_batch_lanes(engine_options.lora_flags.specs.len(), batch_lanes);
     let model_spec =
         model_dir.ok_or_else(|| String::from("usage: bare serve <model_dir_or_hf_repo> ..."))?;
     let ui = serve_cli::Display::start(
-        &model_spec, &bind_addr, &engine_options, batch_lanes, &mut serve_config,
+        // The default depends on the model. Its plan below replaces this.
+        &model_spec, &bind_addr, &engine_options, requested_lanes.unwrap_or(1), &mut serve_config,
         no_color, verbose, warning, preview,
     )?;
     if preview {
@@ -4007,6 +4015,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         engine_options.use_spec,
         mtp,
     )?;
+    let batch_lanes = resolve_serve_batch_lanes(kind, requested_lanes);
     check_model_flags(
         kind,
         engine_options.draft_steps,
@@ -4950,8 +4959,21 @@ mod inkling_cli_tests {
     }
 
     #[test]
+    fn only_muse_glimmer_serves_two_lanes_by_default() {
+        let muse = |requested| resolve_serve_batch_lanes(ModelKind::MuseGlimmer, requested);
+        assert_eq!(muse(None), 2);
+        assert_eq!(muse(Some(1)), 1);
+        assert_eq!(muse(Some(4)), 4);
+        for kind in [ModelKind::Qwen4Moe, ModelKind::Inkling, ModelKind::Qwen35, ModelKind::Qwen3Moe] {
+            assert_eq!(resolve_serve_batch_lanes(kind, None), 1, "{kind:?}");
+            assert_eq!(resolve_serve_batch_lanes(kind, Some(1)), 1, "{kind:?}");
+            assert_eq!(resolve_serve_batch_lanes(kind, Some(4)), 4, "{kind:?}");
+        }
+    }
+
+    #[test]
     fn serve_accepts_multilane_lora_without_clamping() {
-        assert_eq!(resolve_serve_batch_lanes(2, 4), 4);
+        assert_eq!(resolve_serve_batch_lanes(ModelKind::Qwen4Moe, Some(4)), 4);
         let args = [
             "--batch-lanes", "4", "--lora", "a=/tmp/a", "--lora", "b=/tmp/b",
         ]
