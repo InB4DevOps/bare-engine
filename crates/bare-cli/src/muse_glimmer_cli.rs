@@ -49,11 +49,17 @@ pub(super) fn clamp_prefill_chunk(n: usize) -> usize {
     n.clamp(MIN_PREFILL_CHUNK, MAX_PREFILL_CHUNK)
 }
 
+/// The chunk size that `BARE_MUSE_PREFILL_CHUNK` asks for.
+pub(super) fn env_prefill_chunk() -> Option<usize> {
+    parse_prefill_chunk(&std::env::var("BARE_MUSE_PREFILL_CHUNK").ok()?)
+}
+
+fn parse_prefill_chunk(value: &str) -> Option<usize> {
+    value.trim().parse().ok().map(clamp_prefill_chunk)
+}
+
 pub(super) fn prefill_chunk_size(mode: ExecMode) -> usize {
-    let from_env = std::env::var("BARE_MUSE_PREFILL_CHUNK")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok());
-    from_env.map(clamp_prefill_chunk).unwrap_or(match mode {
+    env_prefill_chunk().unwrap_or(match mode {
         ExecMode::Exact => DEFAULT_PREFILL_CHUNK,
         ExecMode::Fast => 1024,
     })
@@ -102,6 +108,8 @@ pub(super) struct MuseOptions {
     pub(super) nvfp4_kv: bool,
     pub(super) show_thinking: bool,
     pub(super) prefill_chunk: usize,
+    /// The user chose `prefill_chunk`, so nothing may change it.
+    pub(super) prefill_chunk_explicit: bool,
 }
 
 impl Default for MuseOptions {
@@ -121,6 +129,7 @@ impl Default for MuseOptions {
             nvfp4_kv: false,
             show_thinking: false,
             prefill_chunk: prefill_chunk_size(ExecMode::Exact),
+            prefill_chunk_explicit: env_prefill_chunk().is_some(),
         }
     }
 }
@@ -154,6 +163,7 @@ impl MuseOptions {
         options.mem_cfg = opts.mem_cfg.clone();
         options.exec_mode = opts.exec_mode;
         options.prefill_chunk = prefill_chunk_size(opts.exec_mode);
+        options.prefill_chunk_explicit = env_prefill_chunk().is_some();
         options.ssd_cache = opts.ssd_config()?;
         options.shortlist_len = opts.shortlist_len;
         options.no_shortlist = opts.no_shortlist;

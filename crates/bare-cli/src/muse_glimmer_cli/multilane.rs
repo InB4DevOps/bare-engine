@@ -3,7 +3,7 @@
 //! Requests of a batch run the same code as a single lane, except that a [`LaneGate`] orders
 //! their prompt chunks and lets one pass over the weights verify the tiles of all of them.
 use super::*;
-use bare_model::muse_glimmer::cache::{LaneEngine, LaneGate, MuseLanes};
+use bare_model::muse_glimmer::cache::{Finished, LaneEngine, LaneGate, MuseLanes, Prepared};
 use bare_server::{BatchInferenceBackend, BatchRequest};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::collections::VecDeque;
@@ -167,14 +167,27 @@ impl MultiLaneBackend {
         let lane = held.lane;
         let gone = || Err("request cancelled".to_owned());
         let mut turn = self.gate.turn();
-        if cancelled() {
-            return gone();
-        }
-        let pick = turn.run(|e| e.with_lane(lane, |e, cache| {
-            // A request that was cancelled may have left some.
-            e.set_visual_rows(Vec::new())?;
-            cache.prepare(e, &ids)
-        }))?;
+        let mut read = None;
+        let pick = loop {
+            if cancelled() {
+                return gone();
+            }
+            let prepared = turn.run(|e| e.with_lane(lane, |e, cache| {
+                // A request that was cancelled may have left some.
+                e.set_visual_rows(Vec::new())?;
+                cache.prepare_step(e, &ids, read.take())
+            }))?;
+            match prepared {
+                Prepared::Ready(pick) => break pick,
+                Prepared::Read(mut next) => {
+                    // Other lanes go on meanwhile, which they could not if this one kept its turn.
+                    drop(turn);
+                    next.load()?;
+                    read = Some(next);
+                    turn = self.gate.turn();
+                }
+            }
+        };
         let cached_tokens = pick.reuse;
         if cancelled() || !event(StreamEvent::Start { prompt_tokens: ids.len(), cached_tokens }) {
             return gone();
@@ -203,19 +216,23 @@ impl MultiLaneBackend {
                 e.set_visual_rows(rows)
             }))?;
         }
-        let rest = &ids[cached_tokens..];
-        let (head, last) = rest.split_at((rest.len() - 1) / self.options.prefill_chunk * self.options.prefill_chunk);
-        for chunk in head.chunks(self.options.prefill_chunk) {
+        let mut last = &ids[cached_tokens..];
+        loop {
             if cancelled() {
                 return gone();
             }
+            // Another lane may finish between two chunks. None can start, as this turn is first.
+            let MuseOptions { prefill_chunk: base, prefill_chunk_explicit: explicit, .. } = self.options;
+            let size = choose_prefill_chunk(base, explicit, turn.others_decoding(lane));
+            if last.len() <= size {
+                break;
+            }
+            let (chunk, rest) = last.split_at(size);
             turn.run(|e| e.with_lane(lane, |e, _| prefill_chunk(e, chunk)))?;
-            if !event(StreamEvent::PrefillTokens(chunk.len())) {
+            if !event(StreamEvent::PrefillTokens(size)) {
                 return gone();
             }
-        }
-        if cancelled() {
-            return gone();
+            last = rest;
         }
         let ((first, before), mut model) = turn.decode(lane, |e| {
             let first = e.with_lane(lane, |e, cache| {
@@ -260,9 +277,20 @@ impl MultiLaneBackend {
         let delivered = job.finish(index, result);
         let Some((held, reasoning)) = held else { return false };
         if self.options.ssd_cache.is_some() {
-            let store = || {
-                let turn = self.gate.turn();
-                turn.run(|e| e.with_lane(held.lane, |e, cache| cache.finish_turn(e, reasoning)))
+            let store = || -> Result<bool, String> {
+                let mut pages = None;
+                loop {
+                    let finished = self.gate.turn().run(|e| {
+                        e.with_lane(held.lane, |e, cache| cache.finish_step(e, reasoning, pages.take()))
+                    })?;
+                    match finished {
+                        Finished::Stored(stored) => return Ok(stored),
+                        Finished::Allocate(mut next) => {
+                            next.fault_in();
+                            pages = Some(next);
+                        }
+                    }
+                }
             };
             let stored = catch_unwind(AssertUnwindSafe(store)).unwrap_or_else(|_| Err("panic".into()));
             job.record_post_turn_spill(stored.unwrap_or_else(|e| {
@@ -323,6 +351,15 @@ impl BatchInferenceBackend for MultiLaneBackend {
             |job, index| this.serve(job, index),
         );
     }
+}
+
+/// Most prompt tokens per chunk while another lane decodes. That lane gets one round between
+/// two chunks, so the chunk sets the longest pause in its reply.
+const OVERLAP_PREFILL_CHUNK: usize = 256;
+
+/// Tokens of the next prompt chunk. A size that the user chose always wins.
+fn choose_prefill_chunk(base: usize, explicit: bool, others_decoding: bool) -> usize {
+    if others_decoding && !explicit { base.min(OVERLAP_PREFILL_CHUNK) } else { base }
 }
 
 /// How often a free lane looks for a new request.
@@ -389,6 +426,22 @@ fn run_choices<J: Send + Sync>(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn prompt_chunks_shrink_only_while_another_lane_decodes() {
+        for base in [512, 1024, 4096] {
+            assert_eq!(choose_prefill_chunk(base, false, false), base);
+            assert_eq!(choose_prefill_chunk(base, false, true), 256);
+        }
+        // Never larger than the base.
+        assert_eq!(choose_prefill_chunk(64, false, true), 64);
+        // An explicit size wins.
+        for base in [32, 256, 1024, 4096] {
+            for others_decoding in [false, true] {
+                assert_eq!(choose_prefill_chunk(base, true, others_decoding), base);
+            }
+        }
+    }
 
     #[test]
     fn prompts_go_to_the_lane_that_holds_their_conversation() {

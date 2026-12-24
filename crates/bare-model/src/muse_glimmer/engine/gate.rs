@@ -217,6 +217,12 @@ impl<'g, E: LaneEngine> Turn<'g, E> {
         self.locked(f).map(|(result, _)| result)
     }
 
+    /// Whether a lane other than `lane` is generating, so that device work here delays it.
+    pub fn others_decoding(&self, lane: usize) -> bool {
+        let state = self.gate.lock();
+        state.phases.iter().enumerate().any(|(i, p)| i != lane && !matches!(p, Phase::Idle))
+    }
+
     /// Run the last work of a prompt with `f` and let `lane` join the rounds at once, before
     /// one overwrites the results. Rounds wait for the returned model whenever it is not in a
     /// call, so drop it when the reply is complete.
@@ -350,5 +356,81 @@ impl<E: LaneEngine> BareModelEngine for LaneModel<'_, E> {
         let mut state = self.gate.lock();
         state.check(self.epoch)?;
         state.engine.read_logits(self.lane, &mut self.logits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Mock(usize);
+
+    impl LaneEngine for Mock {
+        fn lanes(&self) -> usize {
+            self.0
+        }
+        fn vocab_size(&self) -> usize {
+            4
+        }
+        fn max_seq_len(&self) -> usize {
+            64
+        }
+        fn pos(&self, _: usize) -> usize {
+            0
+        }
+        fn is_stop_token(&self, _: u32) -> bool {
+            false
+        }
+        fn follow(&mut self, _: usize, _: u32) -> Option<u32> {
+            None
+        }
+        fn verify(&mut self, requests: &[LaneRequest]) -> Result<Vec<u32>, String> {
+            Ok(requests.iter().map(|r| r.token).collect())
+        }
+        fn read_logits(&mut self, _: usize, _: &mut [f32]) -> Result<(), String> {
+            Ok(())
+        }
+        fn recover(&mut self) {}
+    }
+
+    /// What a prompt on each of the lanes sees.
+    fn seen(gate: &LaneGate<Mock>) -> Vec<bool> {
+        let turn = gate.turn();
+        (0..gate.peek(|e| e.lanes())).map(|lane| turn.others_decoding(lane)).collect()
+    }
+
+    #[test]
+    fn others_decoding_ignores_idle_lanes_and_the_lane_itself() {
+        let gate = LaneGate::new(Mock(3));
+        assert_eq!(seen(&gate), [false; 3]);
+        let request = LaneRequest { lane: 1, token: 0, cap: 1 };
+        let busy = [Phase::Decoding, Phase::Waiting(request), Phase::Ready(Ok(0)), Phase::Ready(Err("lost".into()))];
+        for phase in busy {
+            gate.lock().phases[1] = phase;
+            assert_eq!(seen(&gate), [true, false, true]);
+        }
+        gate.lock().phases[1] = Phase::Idle;
+        assert_eq!(seen(&gate), [false; 3]);
+    }
+
+    #[test]
+    fn others_decoding_follows_the_models_of_other_lanes() {
+        let gate = LaneGate::new(Mock(2));
+        // A prompt that is still running does not count.
+        let prompt = gate.turn();
+        prompt.run(|_| Ok(())).unwrap();
+        assert_eq!(seen(&gate), [false, false]);
+        let (_, mut first) = prompt.decode(0, |_| Ok(())).unwrap();
+        assert_eq!(seen(&gate), [false, true]);
+        first.greedy_step(1, 8).unwrap();
+        assert_eq!(seen(&gate), [false, true]);
+        let turn = gate.turn();
+        drop(first);
+        // The same turn sees the other lane finish.
+        assert!(!turn.others_decoding(1));
+        let (_, second) = turn.decode(1, |_| Ok(())).unwrap();
+        assert_eq!(seen(&gate), [true, false]);
+        drop(second);
+        assert_eq!(seen(&gate), [false, false]);
     }
 }
