@@ -194,6 +194,14 @@ bare serve "$MODEL" --max-mem-gb 64 --port 8080 \
   `FAST` greedy, `128.8 tok/s` NVFP4 `FAST`, `51.3 tok/s` `EXACT`, `0` drift vs
   1 lane; `+~0.5 GiB`/lane BF16 or `+~0.35 GiB`/lane NVFP4 at 16K context).
   Free lanes accept incoming requests while active lanes decode.
+- `v0.11.1` lossless speedups and feature capture: striped target BF16
+  projections (`qkvg`, `o_proj`, `lm_head`: `+3.93%` `FAST`+DFlash-2 decode,
+  `+4.53%` BF16 / `+5.77%` NVFP4 4-lane `FAST`, `0` extra VRAM, `0` drift),
+  fused BF16 draft logits into exact Top-16 (`~0.33 → 0.041 ms`, `+0.32%`
+  end-to-end), pipelined `EXACT` wide MLP/projection prefill with a 512-token
+  default chunk (`+31.58%` `EXACT` 2K prefill, `442.14 → 581.77 tok/s`), and
+  streaming `--dump-dflash-features` `BAREDF2` v1 teacher-tap capture
+  (`~924 tok/s` at 1×1024 tokens).
 - Not supported for this checkpoint: LoRA adapters, FP8 dense projections,
   alternate prefill exactness flags and vision video.
 
