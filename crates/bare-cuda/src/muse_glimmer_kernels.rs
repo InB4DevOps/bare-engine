@@ -192,7 +192,8 @@ pub struct MuseGlimmerKernels {
     begin_step: *mut c_void,
     commit_step: *mut c_void,
     draft_heads: *mut c_void,
-    draft_mlp: *mut c_void,
+    /// Canonical, then striped.
+    draft_mlp: [*mut c_void; 2],
     draft_tree: *mut c_void,
     draft_embed: *mut c_void,
     prefill: prefill::Kernels,
@@ -315,7 +316,7 @@ impl MuseGlimmerKernels {
             begin_step: get("begin_step")?,
             commit_step: get("commit_step")?,
             draft_heads: get("draft_heads")?,
-            draft_mlp: get("draft_mlp16")?,
+            draft_mlp: [get("draft_mlp16")?, get("striped_draft_mlp16")?],
             draft_tree: get("draft_tree")?,
             draft_embed: get("draft_embed")?,
             prefill: prefill::Kernels::load(&module)?,
@@ -656,7 +657,7 @@ impl MuseGlimmerKernels {
             window
         )
     }
-    /// W4A16 gate, up and SwiGLU for sixteen rows.
+    /// W4A16 gate, up and SwiGLU for sixteen rows. `group` is zero or [`GROUP`].
     pub fn draft_mlp(
         &self,
         s: &CudaStream,
@@ -667,10 +668,12 @@ impl MuseGlimmerKernels {
         k: i32,
         n: i32,
         out: u64,
+        group: i32,
     ) -> Result<(), CudaError> {
+        assert!(group == 0 || group == GROUP);
         let ([wg, wu], [sg, su], [gg, gu]) = (w, sc, g);
         launch!(
-            self.draft_mlp,
+            self.draft_mlp[usize::from(group != 0)],
             s,
             n as u32 / 2,
             1,
