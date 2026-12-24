@@ -23,6 +23,8 @@ const TILES: [(&str, u32); 6] = [
     ("t4", 2 * (64 + 128) * 144),
     ("wide", 2 * (128 + 128) * 144),
 ];
+// Four 512-input stages, each holding 32 activations and 32 channels.
+const WIDE_SMEM: u32 = 4 * (32 + 32) * 288;
 
 pub(super) struct Kernels {
     check: *mut c_void,
@@ -30,11 +32,18 @@ pub(super) struct Kernels {
     pack: *mut c_void,
     // [six][fused][tile]
     mlp: [[[*mut c_void; TILES.len()]; 2]; 2],
+    // EXACT prefill: [six][gate or up]
+    wide: [[*mut c_void; 2]; 2],
 }
 
 impl Kernels {
     pub(super) fn load(module: &CudaModule) -> Result<Self, CudaError> {
         let get = |name: &str| module.function(name).map(|f| f.raw());
+        let wide = |name: &str| -> Result<_, CudaError> {
+            let f = get(name)?;
+            crate::kernels::set_max_dyn_smem(f, WIDE_SMEM as usize, "Muse Glimmer wide MLP")?;
+            Ok(f)
+        };
         let group = |prefix: &str| -> Result<_, CudaError> {
             let mut funcs = [std::ptr::null_mut(); TILES.len()];
             for (dst, (suffix, bytes)) in funcs.iter_mut().zip(TILES) {
@@ -50,6 +59,10 @@ impl Kernels {
             mlp: [
                 [group("stripe_down")?, group("stripe_gate_up")?],
                 [group("six_down")?, group("six_gate_up")?],
+            ],
+            wide: [
+                [wide("wide_stripe_down")?, wide("wide_stripe_gate_up")?],
+                [wide("wide_six_down")?, wide("wide_six_gate_up")?],
             ],
         })
     }
@@ -155,6 +168,34 @@ impl MuseGlimmerKernels {
         check_shape(k, n, rows, group, layout, prefill::is_wide(rows))?;
         let six = i32::from(layout == MlpLayout::Six);
         let (w, sc, g, y) = (m.weights, m.scales, m.global, m.out);
+        if matches!((k, group), (6656, 64) | (19968, 128)) && (x | w | sc).is_multiple_of(16) {
+            let f = self.stripes.wide[six as usize][usize::from(gate_or_up)];
+            let (k, group) = (u64::from(k), u64::from(group));
+            let fragments = k / 256 * u64::from(n);
+            let weights = tensor_map(w, 128, fragments, [128, 32], CU_TENSOR_MAP_SWIZZLE_128B)?;
+            let scales = if six != 0 {
+                tensor_map(
+                    sc,
+                    4 * group,
+                    fragments / group * 3,
+                    [128, 3],
+                    CU_TENSOR_MAP_SWIZZLE_NONE,
+                )?
+            } else {
+                tensor_map(sc, 128, fragments / 8, [128, 4], CU_TENSOR_MAP_SWIZZLE_NONE)?
+            };
+            // pack_mma32: scales start 16*K bytes into each 64*K-byte
+            // block. Eight rows of K/4 bytes, then skip to the next block.
+            let xs = tensor_map(
+                x + 16 * k,
+                k / 4,
+                u64::from(rows - 32) * 8 + 8,
+                [128, 8],
+                CU_TENSOR_MAP_SWIZZLE_NONE,
+            )?;
+            let maps = [weights, scales, xs];
+            return launch!(smem WIDE_SMEM; f, s, rows / 32, n / 32, 544, x, maps, g, n, y);
+        }
         launch!(smem prefill::WIDE_MMA_SMEM; self.prefill.wide_mma, s, rows.div_ceil(64), n / 32,
             512, x, w, sc, g, k, n, y, rows, group, six)
     }
