@@ -35,10 +35,12 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use bare_cuda::ffi::memory::{RegisteredStagingBuffer, STAGING_ALIGN};
+use bare_runtime::mem_guard::MemoryGuard;
 
 use crate::lora::{AdapterFingerprint, BASE_ADAPTER_FP};
 
@@ -132,6 +134,8 @@ struct Entry {
     tokens: Vec<u32>,
     last_used: u64,
     adapter_fp: AdapterFingerprint,
+    /// Shared with every `SsdRead` of this entry, which keeps it from being evicted.
+    pin: Arc<()>,
 }
 
 /// Counters for logging and tests.
@@ -148,9 +152,96 @@ pub struct SsdStats {
     pub direct_io: bool,
 }
 
-// One slot includes the active write. No queue of waiting snapshots.
+/// Largest snapshot that is written in the background.
 const MAX_SPILL_BYTES: usize = 2 << 30;
-type SpillResult = Result<(Entry, bool, std::time::Duration, Vec<u8>), String>;
+/// Most idle write buffers a tier keeps.
+const MAX_SPARES: usize = 2;
+/// Payload checksum, direct I/O, time since the capture and the buffer.
+type SpillResult = Result<(u64, bool, Duration, Vec<u8>), String>;
+
+/// A captured snapshot that a background thread writes. Threads write in queue order.
+struct PendingSpill {
+    entry: Entry,
+    /// Evicted before it was written. The spill that needs the space unlinks the file.
+    dropped: bool,
+    /// Set once the thread is done, whether it succeeded or not.
+    ended: Arc<OnceLock<()>>,
+    thread: JoinHandle<SpillResult>,
+}
+
+/// Sets the flag when dropped, so that a panic cannot leave anyone waiting.
+struct SetOnDrop(Arc<OnceLock<()>>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.set(());
+    }
+}
+
+/// Host pages for the next spills, to be faulted in without holding up the engine.
+pub struct SpillPages(Vec<(Vec<u8>, usize)>);
+
+impl SpillPages {
+    /// Grow the buffers to the sizes asked for, unless memory is short.
+    pub fn fault_in(&mut self) {
+        for (buffer, bytes) in &mut self.0 {
+            // Some slack, as conversations grow by a little every turn.
+            let bytes = bytes.next_multiple_of(32 << 20);
+            let growth = bytes.saturating_sub(buffer.len());
+            if growth == 0 || MemoryGuard::new(Default::default()).check_headroom(growth as u64).is_err() {
+                continue;
+            }
+            *buffer = Vec::new();
+            if buffer.try_reserve_exact(bytes).is_ok() {
+                buffer.resize(bytes, 0);
+            }
+        }
+    }
+}
+
+/// An entry to restore. It stays on disk until this is dropped, so `load` needs no access
+/// to the tier.
+pub struct SsdRead {
+    entry: Entry,
+    fp: SsdFingerprint,
+    reuse: usize,
+    /// The write to wait for if the entry was still pending.
+    ended: Option<Arc<OnceLock<()>>>,
+    staging: Option<RegisteredStagingBuffer>,
+    valid: bool,
+    elapsed: Duration,
+}
+
+impl SsdRead {
+    /// Prompt tokens that the entry saves, or 0 if `load` found it unusable.
+    pub fn reuse(&self) -> usize {
+        if self.valid { self.reuse } else { 0 }
+    }
+
+    /// Read the file into host memory and check it. Needs a current CUDA context, but does
+    /// no device work.
+    pub fn load(&mut self) -> Result<(), String> {
+        let start = Instant::now();
+        self.wait_written();
+        let bytes = self.entry.file_bytes as usize;
+        if self.staging.as_ref().is_none_or(|s| s.len() < bytes) {
+            self.staging = None; // release before allocating the larger one
+            // Registering memory is slow while the GPU is busy, so leave room for the next turns.
+            let bytes = bytes.next_multiple_of(64 << 20);
+            self.staging = Some(RegisteredStagingBuffer::new(bytes).map_err(|e| e.to_string())?);
+        }
+        let buf = self.staging.as_mut().unwrap().as_mut_slice();
+        self.valid = self.entry.read(self.fp, &mut buf[..bytes]);
+        self.elapsed = start.elapsed();
+        Ok(())
+    }
+
+    fn wait_written(&mut self) {
+        if let Some(ended) = self.ended.take() {
+            ended.wait();
+        }
+    }
+}
 
 /// LRU-capped directory of spilled conversation states for one fingerprint.
 pub struct SsdPrefixTier {
@@ -161,10 +252,12 @@ pub struct SsdPrefixTier {
     staging: Option<RegisteredStagingBuffer>,
     // Retain a lazily acquired primary context until after staging is dropped.
     worker_context: Option<bare_cuda::CudaContext>,
-    writer: Option<JoinHandle<SpillResult>>,
+    /// Background writes, oldest first.
+    pending: Vec<PendingSpill>,
+    max_pending: usize,
     /// Owned host pages recycled between spills so a large checkpoint never pays a
     /// synchronous zero-fill of its multi-GB payload on the request path.
-    spare_storage: Option<Vec<u8>>,
+    spares: Vec<Vec<u8>>,
     #[cfg(test)]
     before_publish: Option<std::sync::mpsc::SyncSender<()>>,
     stats: SsdStats,
@@ -218,8 +311,9 @@ impl SsdPrefixTier {
             clock,
             staging: None,
             worker_context: None,
-            writer: None,
-            spare_storage: None,
+            pending: Vec::new(),
+            max_pending: 1,
+            spares: Vec::new(),
             #[cfg(test)]
             before_publish: None,
             stats: SsdStats { rejected, ..Default::default() },
@@ -254,7 +348,13 @@ impl SsdPrefixTier {
         self.entries.is_empty()
     }
 
-    /// Bytes on disk held by this tier's entries.
+    /// Let up to `n` spills wait for the disk. Each owns a host copy of its snapshot. The
+    /// default is one.
+    pub(crate) fn set_max_pending(&mut self, n: usize) {
+        self.max_pending = n.max(1);
+    }
+
+    /// Bytes on disk held by this tier's entries, without pending spills.
     pub fn used_bytes(&self) -> u64 {
         self.entries.iter().map(|e| e.file_bytes).sum()
     }
@@ -279,6 +379,12 @@ impl SsdPrefixTier {
         let mut v: Vec<&Entry> = self.entries.iter().filter(|e| e.adapter_fp == self.active_adapter_fp).collect();
         v.sort_by_key(|e| e.last_used);
         v.into_iter().map(|e| e.tokens.clone()).collect()
+    }
+
+    /// Whether the active adapter's state after `tokens` is stored or about to be.
+    pub(crate) fn holds(&self, tokens: &[u32]) -> bool {
+        let pending = self.pending.iter().filter(|p| !p.dropped).map(|p| &p.entry);
+        self.entries.iter().chain(pending).any(|e| e.adapter_fp == self.active_adapter_fp && e.tokens == tokens)
     }
 
     /// Adapter fingerprints of every indexed entry (all adapters), least recently used first.
@@ -318,6 +424,78 @@ impl SsdPrefixTier {
             }
         }
         best
+    }
+
+    /// The pending spill that saves most of `prompt`, and how many tokens.
+    fn best_pending(&self, prompt: &[u32]) -> Option<(usize, usize)> {
+        let reuse = |p: &PendingSpill| {
+            if p.dropped || p.entry.adapter_fp != self.active_adapter_fp {
+                return 0;
+            }
+            crate::engine::compute_prefix_reuse_len(&p.entry.tokens, false, p.entry.pos, prompt, false)
+        };
+        let all = self.pending.iter().enumerate().map(|(i, p)| (i, reuse(p)));
+        all.filter(|p| p.1 > 0).max_by_key(|p| p.1)
+    }
+
+    /// Pin the entry that saves most of `prompt`, if that is more than `above` tokens.
+    /// Includes spills that are not on disk yet.
+    pub(crate) fn pin_best(&mut self, prompt: &[u32], above: usize) -> Option<SsdRead> {
+        let stored = self.best(prompt, false).map(|(i, reuse)| (&self.entries[i], reuse, None));
+        let pending = self.best_pending(prompt).map(|(i, reuse)| {
+            let p = &self.pending[i];
+            (&p.entry, reuse, Some(p.ended.clone()))
+        });
+        // The last maximum wins, so an entry on disk goes before an equal one in the queue.
+        let best = pending.into_iter().chain(stored).max_by_key(|c| c.1);
+        let (entry, reuse, ended) = best.filter(|c| c.1 > above)?;
+        let entry = entry.clone();
+        Some(SsdRead {
+            entry,
+            fp: self.fp,
+            reuse,
+            ended,
+            staging: self.staging.take(),
+            valid: false,
+            elapsed: Duration::ZERO,
+        })
+    }
+
+    /// Replace the live state of `dst` with a loaded entry. Returns the prompt tokens it
+    /// saves, or 0 with the live state untouched if it does not fit `dst`.
+    pub(crate) fn finish_read(&mut self, dst: &mut dyn SsdStateSource, mut read: SsdRead) -> Result<usize, String> {
+        let start = Instant::now();
+        read.valid &= dst.ssd_payload_bytes(read.entry.pos) as u64 == read.entry.payload_bytes;
+        let Some(staging) = read.staging.as_ref().filter(|_| read.valid) else {
+            self.release_read(read);
+            return Ok(0);
+        };
+        let src = staging.device_ptr() + read.entry.header_bytes as u64;
+        let restored = dst.ssd_scatter(src, read.entry.pos, &read.entry.tokens);
+        if restored.is_ok() {
+            self.record_restore(&read.entry, read.elapsed + start.elapsed());
+        }
+        let reuse = read.reuse;
+        self.release_read(read);
+        restored.map(|()| reuse)
+    }
+
+    /// Take back the memory of a loaded entry, and delete the entry if it is unusable.
+    pub(crate) fn release_read(&mut self, mut read: SsdRead) {
+        if let Some(staging) = read.staging.take() {
+            if self.staging.as_ref().is_none_or(|s| s.len() < staging.len()) {
+                self.staging = Some(staging);
+            }
+        }
+        if read.valid {
+            return;
+        }
+        if let Some(i) = self.entries.iter().position(|e| e.path == read.entry.path) {
+            self.stats.rejected += 1;
+            self.drop_entry(i);
+        } else if let Some(p) = self.pending.iter_mut().find(|p| p.entry.path == read.entry.path) {
+            p.dropped = true;
+        }
     }
 
     fn staging(&mut self, bytes: usize) -> Result<&mut RegisteredStagingBuffer, String> {
@@ -367,12 +545,72 @@ impl SsdPrefixTier {
 
     /// Total owned host storage, including alignment slack and the token copy.
     pub(crate) fn spill_memory(&self, tokens: usize, payload: usize, adapter: AdapterFingerprint) -> Option<usize> {
-        if self.writer.is_some() || payload > MAX_SPILL_BYTES || tokens > MAX_SPILL_BYTES / 4 {
+        if self.pending.len() >= self.max_pending {
+            return None;
+        }
+        self.queued_bytes(tokens, payload, adapter)
+    }
+
+    /// `spill_memory` once the queue has room. `None` if the snapshot can never be queued.
+    fn queued_bytes(&self, tokens: usize, payload: usize, adapter: AdapterFingerprint) -> Option<usize> {
+        if payload > MAX_SPILL_BYTES || tokens > MAX_SPILL_BYTES / 4 {
             return None;
         }
         let (_, bytes) = self.spill_file_size(tokens, payload, adapter)?;
         let total = bytes + STAGING_ALIGN - 1 + tokens * size_of::<u32>();
         (total <= MAX_SPILL_BYTES).then_some(total)
+    }
+
+    /// Whether a snapshot fits the disk but not the queue, so that only `spill` can store it.
+    pub(crate) fn needs_direct_spill(&self, tokens: usize, payload: usize) -> bool {
+        let adapter = self.active_adapter_fp;
+        self.spill_file_size(tokens, payload, adapter).is_some()
+            && self.queued_bytes(tokens, payload, adapter).is_none()
+    }
+
+    /// Wait until the queue has room, and until writes return their buffers if there is no
+    /// memory for another one.
+    pub(crate) fn wait_for_room(&mut self, tokens: usize, payload: usize) {
+        self.poll_spill();
+        while self.pending.len() >= self.max_pending {
+            log_spill_error(self.finish_oldest());
+        }
+        let bytes = self.queued_bytes(tokens, payload, self.active_adapter_fp).unwrap_or(0);
+        while !self.pending.is_empty()
+            && self.spares.iter().all(|s| s.len() < bytes)
+            && MemoryGuard::new(Default::default()).check_headroom(bytes as u64).is_err()
+        {
+            log_spill_error(self.finish_oldest());
+        }
+    }
+
+    /// The idle buffers if they are too small for spills of these `(tokens, payload)` sizes.
+    /// Fault them in and pass them to `give_pages`.
+    pub(crate) fn take_pages(&mut self, spills: &[(usize, usize)]) -> Option<SpillPages> {
+        self.poll_spill();
+        let adapter = self.active_adapter_fp;
+        let mut sizes: Vec<usize> =
+            spills.iter().filter_map(|&(tokens, payload)| self.queued_bytes(tokens, payload, adapter)).collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        self.spares.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
+        if sizes.iter().enumerate().all(|(i, &n)| self.spares.get(i).is_some_and(|s| s.len() >= n)) {
+            return None;
+        }
+        let mut spares = std::mem::take(&mut self.spares).into_iter();
+        let pages = sizes.into_iter().map(|n| (spares.next().unwrap_or_default(), n)).collect();
+        self.spares = spares.collect();
+        Some(SpillPages(pages))
+    }
+
+    pub(crate) fn give_pages(&mut self, pages: SpillPages) {
+        self.spares.extend(pages.0.into_iter().map(|p| p.0).filter(|b| !b.is_empty()));
+    }
+
+    /// The smallest idle buffer of at least `bytes`, else the largest one.
+    fn take_spare(&mut self, bytes: usize) -> Vec<u8> {
+        let fit = |s: &Vec<u8>| if s.len() >= bytes { (0, s.len()) } else { (1, usize::MAX - s.len()) };
+        let best = (0..self.spares.len()).min_by_key(|&i| fit(&self.spares[i]));
+        best.map_or_else(Vec::new, |i| self.spares.swap_remove(i))
     }
 
     /// Capture directly into owned host pages. Only the capture callback can touch
@@ -385,7 +623,7 @@ impl SsdPrefixTier {
         capture: impl FnOnce(&mut [u8]) -> Result<(), String>,
     ) -> Result<bool, String> {
         self.poll_spill();
-        if self.spill_memory(tokens.len(), payload, adapter).is_none() {
+        if self.spill_memory(tokens.len(), payload, adapter).is_none() || !self.can_make_room(tokens, payload, adapter) {
             return Ok(false);
         }
         let start = Instant::now();
@@ -394,10 +632,10 @@ impl SsdPrefixTier {
         // Reuse the pages returned by the previous writer. A fresh buffer is zeroed once;
         // every later spill only overwrites its payload and alignment tail. This removes
         // the synchronous multi-GB `resize(..., 0)` from the request path.
-        let mut storage = self.spare_storage.take().unwrap_or_default();
+        let mut storage = self.take_spare(len + STAGING_ALIGN - 1);
         if storage.len() < len + STAGING_ALIGN - 1 {
             if storage.try_reserve_exact(len + STAGING_ALIGN - 1 - storage.len()).is_err() {
-                self.spare_storage = Some(storage);
+                self.spares.push(storage);
                 return Ok(false);
             }
             storage.resize(len + STAGING_ALIGN - 1, 0);
@@ -407,49 +645,75 @@ impl SsdPrefixTier {
         // entire header block, so only the alignment padding tail needs zeroing now.
         storage[offset + header + payload..offset + len].fill(0);
         if let Err(error) = capture(&mut storage[offset + header..offset + header + payload]) {
-            self.spare_storage = Some(storage);
+            self.spares.push(storage);
             return Err(error);
         }
 
-        let mut entry = self.new_entry(tokens.to_vec(), adapter, header, payload);
+        let entry = self.new_entry(tokens.to_vec(), adapter, header, payload);
         let evicted = self.make_room(&entry);
         let fp = self.fp;
         #[cfg(test)]
         let pause = self.before_publish.take();
-        self.writer = Some(std::thread::Builder::new().name("bssd".into()).spawn(move || {
+        let previous = self.pending.last().map(|p| p.ended.clone());
+        let ended = Arc::new(OnceLock::new());
+        let guard = SetOnDrop(ended.clone());
+        // Its own pin: a write does not keep the entry from being evicted.
+        let mut written = Entry { pin: Arc::default(), ..entry.clone() };
+        let thread = std::thread::Builder::new().name("bssd".into()).spawn(move || {
+            let _guard = guard;
+            // One write at a time. `evicted` may contain the file of an earlier one.
+            if let Some(previous) = previous {
+                previous.wait();
+            }
             for path in evicted {
                 let _ = fs::remove_file(path);
             }
             let bytes = &mut storage[offset..offset + len];
-            entry.payload_sum = checksum(&bytes[header..header + payload]);
-            entry.encode_header(bytes, fp);
+            written.payload_sum = checksum(&bytes[header..header + payload]);
+            written.encode_header(bytes, fp);
             #[cfg(test)]
             if let Some(sender) = pause {
                 let _ = sender.send(());
             }
-            let direct = publish(&entry.path, bytes)?;
-            Ok((entry, direct, start.elapsed(), storage))
-        }).map_err(|e| e.to_string())?);
+            let direct = publish(&written.path, bytes)?;
+            Ok((written.payload_sum, direct, start.elapsed(), storage))
+        }).map_err(|e| e.to_string())?;
+        self.pending.push(PendingSpill { entry, dropped: false, ended, thread });
         Ok(true)
     }
 
+    /// Index the spills that are on disk by now. Never waits for I/O.
     pub(crate) fn poll_spill(&mut self) {
-        if self.writer.as_ref().is_some_and(JoinHandle::is_finished) {
-            if let Err(error) = self.finish_spill() {
-                eprintln!("SSD spill failed: {error}");
-            }
+        while self.pending.first().is_some_and(|p| p.thread.is_finished()) {
+            log_spill_error(self.finish_oldest());
         }
     }
 
+    /// Wait for all pending spills. Returns the first error.
     pub(crate) fn finish_spill(&mut self) -> Result<(), String> {
-        if let Some(writer) = self.writer.take() {
-            let (entry, direct, elapsed, storage) = writer.join().map_err(|_| "SSD writer panicked")??;
-            // Hand the initialized pages back to the next spill. Only keep the largest
-            // buffer seen so a smaller checkpoint does not pin an oversized allocation.
-            if self.spare_storage.as_ref().is_none_or(|keep| keep.len() < storage.len()) {
-                self.spare_storage = Some(storage);
-            }
-            self.record_spill(entry, direct, elapsed);
+        let mut result = Ok(());
+        while !self.pending.is_empty() {
+            result = result.and(self.finish_oldest());
+        }
+        result
+    }
+
+    fn finish_oldest(&mut self) -> Result<(), String> {
+        let PendingSpill { mut entry, dropped, thread, .. } = self.pending.remove(0);
+        let (sum, direct, elapsed, storage) = thread.join().map_err(|_| "SSD writer panicked")??;
+        entry.payload_sum = sum;
+        // Hand the initialized pages back to the next spills. Only keep the largest
+        // buffers seen so a smaller checkpoint does not pin an oversized allocation.
+        self.spares.push(storage);
+        while self.spares.len() > self.max_pending.min(MAX_SPARES) {
+            let smallest = (0..self.spares.len()).min_by_key(|&i| self.spares[i].len()).unwrap();
+            self.spares.swap_remove(smallest);
+        }
+        let path = dropped.then(|| entry.path.clone());
+        self.record_spill(entry, direct, elapsed);
+        if let Some(path) = path {
+            self.entries.pop();
+            let _ = fs::remove_file(path);
         }
         Ok(())
     }
@@ -481,7 +745,7 @@ impl SsdPrefixTier {
             return Ok(false);
         };
         self.poll_spill();
-        if self.writer.is_some() {
+        if !self.pending.is_empty() || !self.can_make_room(&tokens, payload, adapter) {
             return Ok(false);
         }
         let mut entry = self.new_entry(tokens, adapter, header, payload);
@@ -519,20 +783,38 @@ impl SsdPrefixTier {
             tokens,
             last_used: 0,
             adapter_fp: adapter,
+            pin: Arc::default(),
         }
+    }
+
+    /// Whether `make_room` can stay within the budget without touching an entry that is
+    /// being read. Pins are only added through `&mut self`, so the answer remains true.
+    fn can_make_room(&self, tokens: &[u32], payload: usize, adapter: AdapterFingerprint) -> bool {
+        let Some((_, need)) = self.spill_file_size(tokens.len(), payload, adapter) else { return false };
+        let pending = self.pending.iter().filter(|p| !p.dropped).map(|p| &p.entry);
+        let mut pinned = self.entries.iter().chain(pending).filter(|e| e.pinned());
+        let kept = pinned.try_fold(0, |sum, e| {
+            (e.adapter_fp != adapter || e.tokens != tokens).then_some(sum + e.file_bytes)
+        });
+        kept.is_some_and(|kept| kept + need as u64 <= self.cfg.max_bytes)
     }
 
     // Remove victims from the index immediately. Unlink on the writing thread.
     fn make_room(&mut self, incoming: &Entry) -> Vec<PathBuf> {
         let mut paths = Vec::new();
-        if let Some(i) = self.entries.iter().position(|e| e.adapter_fp == incoming.adapter_fp && e.tokens == incoming.tokens) {
+        let same = |e: &Entry| e.adapter_fp == incoming.adapter_fp && e.tokens == incoming.tokens;
+        if let Some(i) = self.entries.iter().position(same) {
             paths.push(self.entries.swap_remove(i).path);
+        }
+        for p in self.pending.iter_mut().filter(|p| !p.dropped && same(&p.entry)) {
+            p.dropped = true;
+            paths.push(p.entry.path.clone());
         }
         self.evict_over_budget(incoming.file_bytes, &mut paths);
         paths
     }
 
-    fn record_spill(&mut self, mut entry: Entry, direct: bool, elapsed: std::time::Duration) {
+    fn record_spill(&mut self, mut entry: Entry, direct: bool, elapsed: Duration) {
         self.clock += 1;
         entry.last_used = self.clock;
         self.stats.spills += 1;
@@ -557,24 +839,26 @@ impl SsdPrefixTier {
         let buf = self.staging(e.file_bytes as usize)?;
         let dev = buf.device_ptr();
         let bytes = buf.as_mut_slice();
-        let ok = read_file(&e.path, &mut bytes[..e.file_bytes as usize]).is_ok()
-            && parse_header(&bytes[..e.header_bytes]).is_some_and(|(hfp, hadapter, h)| {
-                hfp == fp && hadapter == e.adapter_fp && h.pos == e.pos && h.tokens == e.tokens && h.payload_bytes == e.payload_bytes
-            })
-            && checksum(&bytes[e.header_bytes..e.header_bytes + e.payload_bytes as usize]) == e.payload_sum;
+        let ok = e.read(fp, &mut bytes[..e.file_bytes as usize]);
         if !ok {
             self.stats.rejected += 1;
             self.drop_entry(i);
             return Ok(0);
         }
         dst.ssd_scatter(dev + e.header_bytes as u64, e.pos, &e.tokens)?;
-        self.clock += 1;
-        self.entries[i].last_used = self.clock;
-        let _ = File::options().write(true).open(&e.path).and_then(|f| f.set_modified(SystemTime::now()));
-        self.stats.restores += 1;
-        self.stats.bytes_read += e.file_bytes;
-        self.stats.last_restore_ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.record_restore(&e, t0.elapsed());
         Ok(reuse)
+    }
+
+    fn record_restore(&mut self, entry: &Entry, elapsed: Duration) {
+        self.clock += 1;
+        if let Some(e) = self.entries.iter_mut().find(|e| e.path == entry.path) {
+            e.last_used = self.clock;
+        }
+        let _ = File::options().write(true).open(&entry.path).and_then(|f| f.set_modified(SystemTime::now()));
+        self.stats.restores += 1;
+        self.stats.bytes_read += entry.file_bytes;
+        self.stats.last_restore_ms = elapsed.as_secs_f64() * 1e3;
     }
 
     fn drop_entry(&mut self, i: usize) {
@@ -582,25 +866,64 @@ impl SsdPrefixTier {
         let _ = fs::remove_file(&e.path);
     }
 
-    /// Evicts least recently used entries until `incoming` more bytes fit the cap.
+    /// Evicts least recently used entries until `need` more bytes fit the cap next to all
+    /// pending spills. Pending ones are the newest, so they go last. Skips pinned entries.
     fn evict_over_budget(&mut self, need: u64, paths: &mut Vec<PathBuf>) {
-        while !self.entries.is_empty() && self.used_bytes() + need > self.cfg.max_bytes {
-            let lru = (0..self.entries.len()).min_by_key(|&i| self.entries[i].last_used).unwrap();
-            paths.push(self.entries.swap_remove(lru).path);
+        while self.used_bytes() + self.pending_bytes() + need > self.cfg.max_bytes {
+            let unpinned = (0..self.entries.len()).filter(|&i| !self.entries[i].pinned());
+            if let Some(lru) = unpinned.min_by_key(|&i| self.entries[i].last_used) {
+                paths.push(self.entries.swap_remove(lru).path);
+            } else if let Some(p) = self.pending.iter_mut().find(|p| !p.dropped && !p.entry.pinned()) {
+                p.dropped = true;
+                paths.push(p.entry.path.clone());
+            } else {
+                break;
+            }
             self.stats.evictions += 1;
         }
+    }
+
+    /// Disk space that pending spills will take.
+    fn pending_bytes(&self) -> u64 {
+        self.pending.iter().filter(|p| !p.dropped).map(|p| p.entry.file_bytes).sum()
+    }
+}
+
+fn log_spill_error(result: Result<(), String>) {
+    if let Err(error) = result {
+        eprintln!("SSD spill failed: {error}");
     }
 }
 
 impl Drop for SsdPrefixTier {
     fn drop(&mut self) {
-        if let Err(error) = self.finish_spill() {
-            eprintln!("SSD spill failed: {error}");
+        while !self.pending.is_empty() {
+            log_spill_error(self.finish_oldest());
         }
     }
 }
 
 impl Entry {
+    fn pinned(&self) -> bool {
+        Arc::strong_count(&self.pin) > 1
+    }
+
+    /// Fill `buf` with the file. Returns whether it holds this entry and is intact.
+    fn read(&self, fp: SsdFingerprint, buf: &mut [u8]) -> bool {
+        if read_file(&self.path, buf).is_err() {
+            return false;
+        }
+        let (header, payload) = buf.split_at(self.header_bytes);
+        parse_header(header).is_some_and(|(hfp, adapter, h)| {
+            hfp == fp
+                && adapter == self.adapter_fp
+                && h.pos == self.pos
+                && h.tokens == self.tokens
+                && h.payload_bytes == self.payload_bytes
+                && checksum(&payload[..self.payload_bytes as usize]) == h.payload_sum
+        })
+    }
+
     fn encode_header(&self, bytes: &mut [u8], fp: SsdFingerprint) {
         write_header(&mut bytes[..self.header_bytes], fp, &self.adapter_fp, self.pos,
                      &self.tokens, self.payload_bytes, self.payload_sum);
@@ -810,6 +1133,7 @@ fn read_header(path: &Path) -> Result<(SsdFingerprint, Entry), String> {
             tokens: hd.tokens,
             last_used: 0,
             adapter_fp,
+            pin: Arc::default(),
         },
     ))
 }
@@ -1159,17 +1483,17 @@ mod tests {
         let dir = tmpdir("recycle");
         let src = FakeSource::new(vec![1], 8);
         let mut tier = SsdPrefixTier::open(SsdCacheConfig::new(&dir, 8192), src.fp).unwrap();
-        assert!(tier.spare_storage.is_none());
+        assert!(tier.spares.is_empty());
         assert!(tier.enqueue_spill(&[1], 8, BASE_ADAPTER_FP, |_| Ok(())).unwrap());
         assert!(tier.finish_spill().is_ok());
-        let recycled = tier.spare_storage.as_ref().unwrap().as_ptr();
+        let recycled = tier.spares[0].as_ptr();
         let want_len = header_block_bytes(1, &BASE_ADAPTER_FP) + 8 + STAGING_ALIGN - 1;
-        assert!(tier.spare_storage.as_ref().unwrap().len() >= want_len);
+        assert!(tier.spares[0].len() >= want_len);
         assert!(tier.enqueue_spill(&[2], 8, BASE_ADAPTER_FP, |_| Ok(())).unwrap());
         // The recycled buffer was taken by the second spill, not reallocated.
-        assert!(tier.spare_storage.is_none());
+        assert!(tier.spares.is_empty());
         assert!(tier.finish_spill().is_ok());
-        assert_eq!(tier.spare_storage.as_ref().unwrap().as_ptr(), recycled);
+        assert_eq!(tier.spares[0].as_ptr(), recycled);
         for entry in &tier.entries {
             let bytes = fs::read(&entry.path).unwrap();
             assert_eq!(bytes.len(), entry.file_bytes as usize);
@@ -1177,6 +1501,233 @@ mod tests {
             let tail = &bytes[entry.header_bytes + 8..];
             assert!(tail.iter().all(|&b| b == 0), "alignment tail must stay zeroed");
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    const ROW: usize = 1000;
+    /// File size of `queue` below: one header page and one payload page.
+    const FILE: u64 = 2 * STAGING_ALIGN as u64;
+
+    fn queue(tier: &mut SsdPrefixTier, tokens: &[u32]) -> bool {
+        let fill = |bytes: &mut [u8]| {
+            bytes.fill(tokens[0] as u8);
+            Ok(())
+        };
+        tier.enqueue_spill(tokens, ROW, BASE_ADAPTER_FP, fill).unwrap()
+    }
+
+    fn queued_tier(dir: &Path, files: u64) -> SsdPrefixTier {
+        let fp = SsdFingerprint { model: 1, geometry: 2, quant: 3 };
+        let mut tier = SsdPrefixTier::open(SsdCacheConfig::new(dir, files * FILE), fp).unwrap();
+        tier.set_max_pending(4);
+        tier
+    }
+
+    /// Stop the next spill before it writes its file. It goes on after one `recv`.
+    fn hold(tier: &mut SsdPrefixTier) -> std::sync::mpsc::Receiver<()> {
+        let (pause, resume) = std::sync::mpsc::sync_channel(0);
+        tier.before_publish = Some(pause);
+        resume
+    }
+
+    fn files(dir: &Path) -> usize {
+        fs::read_dir(dir).unwrap().count()
+    }
+
+    /// Would hang if a spill waited for the one before it.
+    #[test]
+    fn queued_spills_do_not_wait_and_drop_writes_all_of_them() {
+        let dir = tmpdir("queue");
+        let mut tier = queued_tier(&dir, 100);
+        let resume = hold(&mut tier);
+        for tokens in [[1, 1], [2, 2], [3, 3], [4, 4]] {
+            assert!(!tier.holds(&tokens));
+            assert!(queue(&mut tier, &tokens));
+            assert!(tier.holds(&tokens));
+        }
+        assert!(!queue(&mut tier, &[5]), "the queue is bounded");
+        tier.poll_spill();
+        assert_eq!((tier.pending.len(), tier.len(), files(&dir)), (4, 0, 0));
+        assert_eq!((tier.pending_bytes(), tier.used_bytes()), (4 * FILE, 0));
+        assert_eq!(tier.best_pending(&[3, 3, 9]), Some((2, 2)));
+        assert_eq!(tier.best_reuse(&[3, 3, 9], false), 0);
+        resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(tier);
+
+        let tier = queued_tier(&dir, 100);
+        assert_eq!((tier.len(), tier.used_bytes(), files(&dir)), (4, 4 * FILE, 4));
+        for e in &tier.entries {
+            let mut bytes = AlignedBytes::new(e.file_bytes as usize);
+            assert!(e.read(tier.fp, bytes.get()));
+            assert!(bytes.get()[e.header_bytes..][..ROW].iter().all(|&b| b == e.tokens[0] as u8));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Page-aligned memory for `read_file`.
+    struct AlignedBytes(Vec<u8>, usize);
+    impl AlignedBytes {
+        fn new(len: usize) -> Self {
+            Self(vec![0; len + STAGING_ALIGN], len)
+        }
+        fn get(&mut self) -> &mut [u8] {
+            let at = self.0.as_ptr().align_offset(STAGING_ALIGN);
+            &mut self.0[at..at + self.1]
+        }
+    }
+
+    #[test]
+    fn pending_spills_count_toward_the_disk_budget() {
+        let dir = tmpdir("budget");
+        let mut tier = queued_tier(&dir, 2);
+        assert!(queue(&mut tier, &[1]) && queue(&mut tier, &[2]));
+        tier.finish_spill().unwrap();
+        let resume = hold(&mut tier);
+        // Each new one takes the place of the oldest one, first of those on disk.
+        assert!(queue(&mut tier, &[3]));
+        assert_eq!((tier.entry_tokens(), tier.pending_bytes()), (vec![vec![2]], FILE));
+        assert!(queue(&mut tier, &[4]));
+        assert_eq!((tier.len(), tier.pending_bytes()), (0, 2 * FILE));
+        // Then those in the queue.
+        assert!(queue(&mut tier, &[5]));
+        assert_eq!((tier.pending_bytes(), tier.holds(&[3]), tier.holds(&[4])), (2 * FILE, false, true));
+        assert_eq!(tier.stats().evictions, 3);
+        // A repeated history replaces the pending one.
+        assert!(queue(&mut tier, &[4]));
+        assert_eq!((tier.pending_bytes(), tier.stats().evictions), (2 * FILE, 3));
+        resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !tier.pending.is_empty() {
+            assert!(Instant::now() < deadline);
+            assert!(files(&dir) <= 2, "over the cap");
+            tier.poll_spill();
+        }
+        assert_eq!((tier.entry_tokens(), files(&dir)), (vec![vec![5], vec![4]], 2));
+        assert_eq!(tier.used_bytes(), 2 * FILE);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn entries_that_are_being_read_are_not_evicted() {
+        let dir = tmpdir("pin");
+        let mut tier = queued_tier(&dir, 2);
+        assert!(queue(&mut tier, &[1]) && queue(&mut tier, &[2]));
+        tier.finish_spill().unwrap();
+        assert!(tier.pin_best(&[1, 9], 1).is_none());
+        let read = tier.pin_best(&[1, 9], 0).unwrap();
+        // 1 is the oldest entry, but 2 has to go.
+        assert!(queue(&mut tier, &[3]));
+        tier.finish_spill().unwrap();
+        assert_eq!(tier.entry_tokens(), [[1], [3]]);
+        let other = tier.pin_best(&[3, 9], 0).unwrap();
+        assert!(!queue(&mut tier, &[4]), "no room next to the pinned entries");
+        assert!(!queue(&mut tier, &[1]), "would replace a pinned entry");
+        assert_eq!((tier.len(), files(&dir)), (2, 2));
+        let mut bytes = AlignedBytes::new(FILE as usize);
+        assert!(read.entry.read(tier.fp, bytes.get()));
+        // A request that fails drops its pin, even by a panic.
+        let lost = std::thread::spawn(move || {
+            let _read = read;
+            panic!("lane");
+        });
+        assert!(lost.join().is_err());
+        assert!(queue(&mut tier, &[4]));
+        tier.finish_spill().unwrap();
+        assert_eq!(tier.entry_tokens(), [[3], [4]]);
+        drop(other);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_pending_spill_can_be_pinned_and_read_once_written() {
+        let dir = tmpdir("pin-pending");
+        let mut tier = queued_tier(&dir, 2);
+        let resume = hold(&mut tier);
+        assert!(queue(&mut tier, &[1]) && queue(&mut tier, &[2]));
+        let mut read = tier.pin_best(&[1, 9], 0).unwrap();
+        assert!(queue(&mut tier, &[3]));
+        assert_eq!((tier.holds(&[1]), tier.holds(&[2])), (true, false));
+        resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        read.wait_written();
+        let mut bytes = AlignedBytes::new(FILE as usize);
+        assert!(read.entry.read(tier.fp, bytes.get()));
+        tier.finish_spill().unwrap();
+        assert_eq!(tier.entry_tokens(), [[1], [3]]);
+        // Unusable after all, so the tier forgets it.
+        assert_eq!(read.reuse(), 0);
+        tier.release_read(read);
+        assert_eq!((tier.entry_tokens(), files(&dir), tier.stats().rejected), (vec![vec![3]], 1, 1));
+
+        // The same if the write fails.
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(queue(&mut tier, &[7]));
+        let mut read = tier.pin_best(&[7, 9], 0).unwrap();
+        read.wait_written();
+        assert!(!read.entry.read(tier.fp, bytes.get()));
+        tier.release_read(read);
+        assert!(tier.pin_best(&[7, 9], 0).is_none());
+        assert!(tier.finish_spill().is_err());
+    }
+
+    #[test]
+    fn buffers_are_faulted_in_before_the_spill() {
+        let dir = tmpdir("pages");
+        let mut tier = queued_tier(&dir, 100_000);
+        let spills = [(1, ROW), (2, ROW)];
+        let mut pages = tier.take_pages(&spills).unwrap();
+        pages.fault_in();
+        tier.give_pages(pages);
+        assert!(tier.take_pages(&spills).is_none());
+        let resume = hold(&mut tier);
+        assert!(queue(&mut tier, &[1]) && queue(&mut tier, &[2, 2]));
+        assert!(tier.spares.is_empty());
+        resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        tier.finish_spill().unwrap();
+        assert!(tier.take_pages(&spills).is_none());
+        // One of them is too small now.
+        let mut pages = tier.take_pages(&[(1, 40 << 20), (1, ROW)]).unwrap();
+        pages.fault_in();
+        tier.give_pages(pages);
+        assert_eq!(tier.spares.iter().map(|s| s.len() >> 20).collect::<Vec<_>>(), [64, 32]);
+        assert_eq!(tier.take_spare(ROW).len() >> 20, 32);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a CUDA device (registered host memory)"]
+    fn pinned_read_restores_like_a_direct_one() {
+        let _ctx = cuda().expect("GB10 context");
+        let dir = tmpdir("pinned-read");
+        let src = FakeSource::new((1..=40).collect(), 1024);
+        let mut tier = SsdPrefixTier::open(SsdCacheConfig::new(&dir, 1 << 20), src.fp).unwrap();
+        let fill = |bytes: &mut [u8]| {
+            bytes.copy_from_slice(&src.state);
+            Ok(())
+        };
+        let prompt: Vec<_> = (1..=41).collect();
+        // Once while the write is pending, then from the index.
+        assert!(tier.enqueue_spill(&src.tokens, src.state.len(), BASE_ADAPTER_FP, fill).unwrap());
+        for restores in 1..=2 {
+            let mut dst = FakeSource::new(vec![0], src.row);
+            let mut read = tier.pin_best(&prompt, 0).unwrap();
+            read.load().unwrap();
+            assert_eq!(read.reuse(), 40);
+            assert_eq!(tier.finish_read(&mut dst, read).unwrap(), 40);
+            assert_eq!((&dst.tokens, &dst.state), (&src.tokens, &src.state));
+            assert_eq!(tier.stats().restores, restores);
+            assert!(tier.staging.is_some());
+            tier.finish_spill().unwrap();
+        }
+        // A corrupt file leaves the live state alone.
+        let path = tier.entries[0].path.clone();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[5000] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        let mut dst = FakeSource::new(vec![0], src.row);
+        let mut read = tier.pin_best(&prompt, 0).unwrap();
+        read.load().unwrap();
+        assert_eq!(tier.finish_read(&mut dst, read).unwrap(), 0);
+        assert_eq!((dst.tokens, tier.len(), path.exists()), (vec![0], 0, false));
         fs::remove_dir_all(dir).unwrap();
     }
 

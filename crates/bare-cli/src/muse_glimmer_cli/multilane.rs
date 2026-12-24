@@ -3,7 +3,7 @@
 //! Requests of a batch run the same code as a single lane, except that a [`LaneGate`] orders
 //! their prompt chunks and lets one pass over the weights verify the tiles of all of them.
 use super::*;
-use bare_model::muse_glimmer::cache::{LaneEngine, LaneGate, MuseLanes};
+use bare_model::muse_glimmer::cache::{Finished, LaneEngine, LaneGate, MuseLanes, Prepared};
 use bare_server::{BatchInferenceBackend, BatchRequest};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::collections::VecDeque;
@@ -166,15 +166,28 @@ impl MultiLaneBackend {
         let held = self.hold(&ids)?;
         let lane = held.lane;
         let gone = || Err("request cancelled".to_owned());
-        let turn = self.gate.turn();
-        if cancelled() {
-            return gone();
-        }
-        let pick = turn.run(|e| e.with_lane(lane, |e, cache| {
-            // A request that was cancelled may have left some.
-            e.set_visual_rows(Vec::new())?;
-            cache.prepare(e, &ids)
-        }))?;
+        let mut turn = self.gate.turn();
+        let mut read = None;
+        let pick = loop {
+            if cancelled() {
+                return gone();
+            }
+            let prepared = turn.run(|e| e.with_lane(lane, |e, cache| {
+                // A request that was cancelled may have left some.
+                e.set_visual_rows(Vec::new())?;
+                cache.prepare_step(e, &ids, read.take())
+            }))?;
+            match prepared {
+                Prepared::Ready(pick) => break pick,
+                Prepared::Read(mut next) => {
+                    // Other lanes go on meanwhile, which they could not if this one kept its turn.
+                    drop(turn);
+                    next.load()?;
+                    read = Some(next);
+                    turn = self.gate.turn();
+                }
+            }
+        };
         let cached_tokens = pick.reuse;
         if cancelled() || !event(StreamEvent::Start { prompt_tokens: ids.len(), cached_tokens }) {
             return gone();
@@ -247,9 +260,20 @@ impl MultiLaneBackend {
         let delivered = job.finish(index, result);
         let Some((held, reasoning)) = held else { return false };
         if self.options.ssd_cache.is_some() {
-            let store = || {
-                let turn = self.gate.turn();
-                turn.run(|e| e.with_lane(held.lane, |e, cache| cache.finish_turn(e, reasoning)))
+            let store = || -> Result<bool, String> {
+                let mut pages = None;
+                loop {
+                    let finished = self.gate.turn().run(|e| {
+                        e.with_lane(held.lane, |e, cache| cache.finish_step(e, reasoning, pages.take()))
+                    })?;
+                    match finished {
+                        Finished::Stored(stored) => return Ok(stored),
+                        Finished::Allocate(mut next) => {
+                            next.fault_in();
+                            pages = Some(next);
+                        }
+                    }
+                }
             };
             let stored = catch_unwind(AssertUnwindSafe(store)).unwrap_or_else(|_| Err("panic".into()));
             job.record_post_turn_spill(stored.unwrap_or_else(|e| {

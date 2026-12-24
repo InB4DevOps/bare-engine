@@ -21,7 +21,7 @@ pub use super::engine::lanes::{LanePlan, LaneRounds, MuseLanes, MAX_LANES};
 use super::{L, V};
 use crate::exec_mode::ExecMode;
 use crate::prefix_cache::ssd_cache::{
-    checksum, SsdCacheConfig, SsdFingerprint, SsdPrefixTier, SsdStateSource,
+    checksum, SpillPages, SsdCacheConfig, SsdFingerprint, SsdPrefixTier, SsdRead, SsdStateSource,
 };
 use crate::prefix_cache::{PrefixLru, PrefixPick, PrefixStore};
 use crate::qwen4_cache::checkpoint_fingerprint;
@@ -250,16 +250,19 @@ impl<'a> MuseSsdSource<'a> {
     /// Store this state in `tier`. The file is written in the background.
     fn enqueue(&self, tier: &mut SsdPrefixTier) -> Result<bool, String> {
         let Some((pos, tokens)) = self.ssd_live() else { return Ok(false) };
-        if tier.entry_tokens().contains(&tokens) {
+        if tier.holds(&tokens) {
             return Ok(false);
         }
-        tier.finish_spill()?;
+        let payload = self.ssd_payload_bytes(pos);
+        if tier.needs_direct_spill(pos, payload) {
+            tier.finish_spill()?;
+            return tier.spill(self);
+        }
+        tier.wait_for_room(pos, payload);
         let adapter = tier.active_adapter();
-        let queued = tier.enqueue_spill(&tokens, self.ssd_payload_bytes(pos), adapter, |host| {
+        tier.enqueue_spill(&tokens, payload, adapter, |host| {
             self.each(|at, ptr, n| bare_cuda::copy_from_device_sync(&mut host[at..at + n], ptr).map_err(text))
-        })?;
-        // Payloads above the background writer's limit.
-        if queued { Ok(true) } else { tier.spill(self) }
+        })
     }
 }
 
@@ -370,6 +373,8 @@ struct MuseStore<'a> {
     slots: &'a mut [MuseSnapshot],
     staging: &'a DeviceBuffer,
     ssd: Option<&'a mut SsdPrefixTier>,
+    /// The only SSD entry that may be restored, as reading one takes long.
+    read: Option<SsdRead>,
     identity: MuseCacheIdentity,
 }
 
@@ -397,16 +402,32 @@ impl PrefixStore for MuseStore<'_> {
             false
         })
     }
-    fn ssd_reuse(&self, prompt: &[u32], has_visual: bool) -> usize {
-        self.ssd.as_deref().map_or(0, |t| t.best_reuse(prompt, has_visual))
+    fn ssd_reuse(&self, _: &[u32], _: bool) -> usize {
+        self.read.as_ref().map_or(0, SsdRead::reuse)
     }
-    fn ssd_restore(&mut self, prompt: &[u32], has_visual: bool) -> Result<usize, String> {
-        let Some(tier) = self.ssd.as_deref_mut() else { return Ok(0) };
-        // Making room may have queued a spill, which owns the files it evicts.
-        tier.finish_spill()?;
+    fn ssd_restore(&mut self, _: &[u32], _: bool) -> Result<usize, String> {
+        let (Some(tier), Some(read)) = (self.ssd.as_deref_mut(), self.read.take()) else { return Ok(0) };
         let mut dst = MuseSsdSource::new(self.engine, self.identity.clone())?;
-        tier.restore(&mut dst, prompt, has_visual)
+        tier.finish_read(&mut dst, read)
     }
+}
+
+/// Snapshots that may wait for the disk: two per turn for two lanes.
+const PENDING_SPILLS: usize = 4;
+
+/// Outcome of [`MusePrefixCache::prepare_step`].
+pub enum Prepared {
+    Ready(PrefixPick),
+    /// An SSD entry saves more than anything in memory. Load it and pass it to the next step.
+    Read(SsdRead),
+}
+
+/// Outcome of [`MusePrefixCache::finish_step`].
+pub enum Finished {
+    /// Whether the turn is new on SSD.
+    Stored(bool),
+    /// The snapshots need larger buffers. Fault these in and pass them to the next step.
+    Allocate(SpillPages),
 }
 
 /// Multi-slot L1 LRU plus optional `.bssd` tier for Muse Glimmer.
@@ -444,7 +465,11 @@ impl MusePrefixCache {
         let staging = if slots.is_empty() { 16 } else { largest.max(16) };
         let staging = DeviceBuffer::alloc(staging).map_err(text)?;
         let ssd = match ssd.filter(|_| total > 0) {
-            Some(cfg) => Some(SsdPrefixTier::open(cfg, identity.fingerprint())?),
+            Some(cfg) => {
+                let mut tier = SsdPrefixTier::open(cfg, identity.fingerprint())?;
+                tier.set_max_pending(PENDING_SPILLS);
+                Some(tier)
+            }
             None => None,
         };
         Ok(Self {
@@ -485,32 +510,80 @@ impl MusePrefixCache {
     /// Make the live state the longest usable prefix of `prompt`. At least one prompt token
     /// always remains to run, which yields the logits for the first new token.
     pub fn prepare(&mut self, engine: &mut MuseGlimmerEngine, prompt: &[u32]) -> Result<PrefixPick, String> {
+        let mut read = None;
+        loop {
+            match self.prepare_step(engine, prompt, read.take())? {
+                Prepared::Ready(pick) => return Ok(pick),
+                Prepared::Read(mut next) => {
+                    next.load()?;
+                    read = Some(next);
+                }
+            }
+        }
+    }
+
+    /// `prepare` without disk reads, so that other lanes can go on during those. Changes
+    /// nothing if it returns `Prepared::Read`. `read` is the loaded result of the last step.
+    pub fn prepare_step(
+        &mut self,
+        engine: &mut MuseGlimmerEngine,
+        prompt: &[u32],
+        mut read: Option<SsdRead>,
+    ) -> Result<Prepared, String> {
         engine.ctx().set_current().map_err(text)?;
         engine.flush_pending_settle()?;
-        if let Some(tier) = self.ssd.as_mut() {
-            tier.finish_spill()?;
-        }
         if self.enabled {
-            self.rewind(engine, prompt)?;
+            let live = engine.prefix_reuse_len(prompt);
+            let stored = self.slots.iter().map(|s| s.prefix_reuse_len(prompt)).max().unwrap_or(0);
+            let mut disk = 0;
+            if let Some(tier) = self.ssd.as_mut() {
+                tier.poll_spill();
+                if let Some(unusable) = read.take_if(|r| r.reuse() == 0) {
+                    tier.release_read(unusable);
+                }
+                disk = tier.best_reuse(prompt, false).max(read.as_ref().map_or(0, SsdRead::reuse));
+            }
+            let cut = self.rewind_len(engine, prompt).filter(|c| c.0 > disk.max(stored));
+            let memory = cut.map_or(live.max(stored), |c| c.0);
+            if let Some(tier) = self.ssd.as_mut() {
+                // Also finds a pending write, but only if nothing else is as good.
+                let known = memory.max(read.as_ref().map_or(0, SsdRead::reuse));
+                if let Some(better) = tier.pin_best(prompt, known) {
+                    if let Some(read) = read {
+                        tier.release_read(read);
+                    }
+                    return Ok(Prepared::Read(better));
+                }
+                if let Some(useless) = read.take_if(|r| r.reuse() <= memory) {
+                    tier.release_read(useless);
+                }
+            }
+            if let Some((len, restore)) = cut {
+                if let (true, Some(saved)) = (restore, &self.rings) {
+                    saved.copy(engine, true)?;
+                }
+                engine.set_resident(prompt[..len].to_vec());
+            }
         }
         let mut store = MuseStore {
             engine,
             slots: &mut self.slots,
             staging: &self.staging,
             ssd: self.ssd.as_mut(),
+            read,
             identity: self.identity.clone(),
         };
-        self.lru.prepare(&mut store, prompt, false)
+        self.lru.prepare(&mut store, prompt, false).map(Prepared::Ready)
     }
 
-    /// Cut the live conversation back to where `prompt` leaves it, if that beats every
-    /// stored one.
-    fn rewind(&mut self, engine: &mut MuseGlimmerEngine, prompt: &[u32]) -> Result<(), String> {
+    /// Where the live conversation can be cut back to continue as `prompt`, and whether that
+    /// takes the saved rings.
+    fn rewind_len(&self, engine: &MuseGlimmerEngine, prompt: &[u32]) -> Option<(usize, bool)> {
         let resident = engine.resident();
         let same = resident.iter().zip(prompt).take_while(|(a, b)| a == b).count();
         let shared = same.min(prompt.len().saturating_sub(1));
         if shared == 0 || shared == resident.len() {
-            return Ok(());
+            return None;
         }
         let saved = self.rings.as_ref().filter(|s| s.valid(engine));
         let turn = saved.map_or(0, |s| s.tokens.len());
@@ -519,21 +592,12 @@ impl MusePrefixCache {
         } else if saved.is_some() && shared >= engine.first_rewind(turn) {
             (shared.min(turn), true)
         } else {
-            return Ok(());
+            return None;
         };
-        let disk = self.ssd.as_ref().map_or(0, |t| t.best_reuse(prompt, false));
-        let stored = self.slots.iter().map(|s| s.prefix_reuse_len(prompt)).max();
         // A prompt that only shares an earlier prefix is another conversation: move the live
         // one into a slot rather than cutting it short.
         let other = !self.slots.is_empty() && len + REWIND_MARGIN < turn;
-        if other || len == 0 || len <= disk.max(stored.unwrap_or(0)) {
-            return Ok(());
-        }
-        if let (true, Some(saved)) = (restore, saved) {
-            saved.copy(engine, true)?;
-        }
-        engine.set_resident(prompt[..len].to_vec());
-        Ok(())
+        (!other && len > 0).then_some((len, restore))
     }
 
     /// Remember the rings at the end of a prompt, before generation overwrites them.
@@ -556,7 +620,6 @@ impl MusePrefixCache {
     /// reply: the next prompt need not repeat the reasoning.
     pub fn finish_turn(&mut self, engine: &mut MuseGlimmerEngine, reasoning: bool) -> Result<bool, String> {
         let Some(tier) = self.ssd.as_mut() else { return Ok(false) };
-        engine.ctx().set_current().map_err(text)?;
         let mut src = MuseSsdSource::new(engine, self.identity.clone())?;
         let mut stored = false;
         if let Some(saved) = self.rings.as_ref().filter(|s| reasoning && s.valid(src.engine)) {
@@ -566,6 +629,31 @@ impl MusePrefixCache {
         }
         stored |= src.enqueue(tier)?;
         Ok(stored)
+    }
+
+    /// `finish_turn` that asks for host memory instead of faulting it in, which can take
+    /// longer than the copies. `pages` is the result of the last step.
+    pub fn finish_step(
+        &mut self,
+        engine: &mut MuseGlimmerEngine,
+        reasoning: bool,
+        pages: Option<SpillPages>,
+    ) -> Result<Finished, String> {
+        if let Some(tier) = self.ssd.as_mut() {
+            if let Some(pages) = pages {
+                tier.give_pages(pages);
+            } else {
+                let turn = self.rings.as_ref().filter(|s| reasoning && s.valid(engine)).map(|s| &s.tokens[..]);
+                let mut states: Vec<_> = turn.into_iter().chain([engine.resident()]).collect();
+                states.dedup();
+                states.retain(|tokens| !tokens.is_empty() && !tier.holds(tokens));
+                let sizes: Vec<_> = states.iter().map(|t| (t.len(), payload_bytes(engine, t.len()))).collect();
+                if let Some(pages) = tier.take_pages(&sizes) {
+                    return Ok(Finished::Allocate(pages));
+                }
+            }
+        }
+        self.finish_turn(engine, reasoning).map(Finished::Stored)
     }
 
     pub fn spill_live(&mut self, engine: &mut MuseGlimmerEngine) -> Result<bool, String> {
