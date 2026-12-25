@@ -202,8 +202,11 @@ the server's live stats directly. `q` or Esc returns to the serving screen;
 Ctrl+C stops the server from either view.
 
 You can also run `bare monitor` in a second terminal. It polls
-`http://127.0.0.1:8080` once a second by default and uses `BARE_API_KEY` if set.
-Live output tok/s is the total across concurrent requests. Unified memory is
+`http://127.0.0.1:8080` once a second by default (automatically discovering
+other running local `bare serve` instances on ports `8080–8089`) and uses
+`BARE_API_KEY` if set. Press `←`/`→` or `m` to cycle between served models,
+`1`–`9` to jump directly, and `r` to rescan local ports. Live output tok/s is
+the total across concurrent requests. Unified memory is
 system-wide; prefill speed appears when prompt chunks finish. Recent requests
 shows stats only, with up to 32 entries held in server memory, each with a
 tok/s bar against the fastest. Press `t` to switch between the dark and light
@@ -223,16 +226,18 @@ with `bare service`:
 
 | Command | What it does |
 | :--- | :--- |
-| `bare service` | Shows whether it is running, its uptime, endpoint, model and whether it starts after a reboot |
+| `bare service` | Shows all configured `bare*.service` units (and any answering local servers on `8080–8089`), their uptime, endpoints, models, and boot state |
 | `bare service start` | Starts it and waits, with the current loading step, until it answers |
 | `bare service stop` | Stops it; requests in flight are dropped |
 | `bare service restart` | Restarts it, for example after installing a new `bare` |
 | `bare service logs [-f] [-n N]` | Shows the server log; `-f` keeps following it until Ctrl+C |
 
-It manages `bare-qwen4.service`, or the only `bare*.service` you have; pick
-another with `--unit <name>` or `BARE_SERVICE`. `bare service start` refuses to
-start while something else (such as a `bare serve` started by hand) already
-answers on the same port.
+When `--unit` and `BARE_SERVICE` are omitted, `bare service` (and `bare service status`)
+lists every loaded `bare*.service` unit plus any hand-started local `bare serve` answering
+on ports `8080–8089`. `start`, `stop`, `restart`, and `logs` always act on one unit: pass
+`--unit <name>` or set `BARE_SERVICE` when more than one exists. `bare service start` refuses
+to start while something else (such as a `bare serve` started by hand) already answers on
+the same port.
 
 #### Terminal theme
 
@@ -253,7 +258,9 @@ clears the row (or exits when it is empty).
 #### Benchmark & Energy Methodology
 
 `bare bench` reports what the server actually measured, not figures reconstructed from
-client-side wall-clock time:
+client-side wall-clock time. Without `--url` or `BARE_CHAT_URL`, it discovers all running
+local `bare serve` instances on ports `8080–8089` and benchmarks them sequentially (pass
+`--url` or `--model` to target a single server):
 
 - **Context reporting.** Every `tok/s` row states the exact window it measured as
   `ctx start → end`, taken from the wire `usage` (`prompt_tokens → prompt_tokens +
