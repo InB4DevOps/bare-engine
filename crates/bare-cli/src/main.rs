@@ -1791,16 +1791,19 @@ USAGE
                [--lora-scale <f32>] [--lora-merge] [--ssd-cache-dir <path>] [--ssd-cache-gb <float>]
                [--max-mem-gb <N>] [--os-reserve-gb <N>] [--json] [--no-color]
 
-With no model path, benchmark the running HTTP server. The default URL is
-http://127.0.0.1:8080, or BARE_CHAT_URL, or --url. BARE_API_KEY or --api-key
-authenticates. The model id comes from GET /v1/models unless --model is set.
-Without --prompt, runs an uncached 2K prefill plus 256-token Code and Prose
-decode suite (--tokens overrides the decode length). --ctx runs a cold,
+With no model path, benchmark running HTTP server(s). When --url and
+BARE_CHAT_URL are omitted, discovers all local bare servers on ports
+8080-8089 and benchmarks them sequentially (pass --model to target matching
+server(s), or --url / BARE_CHAT_URL for a single endpoint). BARE_API_KEY or
+--api-key authenticates. The model id comes from GET /v1/models unless --model
+is set. Without --prompt, runs an uncached 2K prefill plus 256-token Code and
+Prose decode suite (--tokens overrides the decode length). --ctx runs a cold,
 uncached context sweep at exact prompt token sizes (k = 1024; integers also
 accepted), decoding --tokens (default 256) at each size with 3 median iters
 unless --iters is given. Sizes that exceed the context limit are SKIPPED.
-Bare --json prints a BARE_BENCH_JSON line; --json <file> or --json-out <file>
-writes a pretty-printed report to a file for charting.
+Bare --json prints one BARE_BENCH_JSON line per server; --json <file> or
+--json-out <file> writes a pretty-printed report (wrapped in a `servers` array
+when multiple servers are benchmarked) to a file for charting.
 SoloSpec reports accepted/proposed nodes (including siblings) and trees
 across measured iterations only. For HTTP, select --drafter solospec at serve time.
 
@@ -2052,23 +2055,26 @@ fn bench_output(args: &[String]) -> Result<String, String> {
         if let Some(value) = &reasoning_raw {
             parse_reasoning_effort_str(value)?;
         }
-        let resolved_url = url
-            .filter(|value| !value.is_empty())
-            .or_else(|| {
-                env::var("BARE_CHAT_URL")
-                    .ok()
-                    .filter(|value| !value.is_empty())
-            })
-            .unwrap_or_else(|| chat_cli::DEFAULT_URL.to_owned());
+        let explicit_url = url.filter(|value| !value.is_empty()).or_else(|| {
+            env::var("BARE_CHAT_URL")
+                .ok()
+                .filter(|value| !value.is_empty())
+        });
         let resolved_key = api_key.filter(|value| !value.is_empty()).or_else(|| {
             env::var("BARE_API_KEY")
                 .ok()
                 .filter(|value| !value.is_empty())
         });
-        let view = bench_cli::benchmark_http(&bench_cli::HttpBench {
-            url: resolved_url,
+        let requested_model = requested_model.filter(|value| !value.is_empty());
+        let targets = bench_cli::resolve_http_targets(
+            explicit_url,
+            resolved_key.as_deref(),
+            requested_model,
+        )?;
+        let opts = bench_cli::HttpBench {
+            url: targets[0].url.clone(),
             api_key: resolved_key,
-            model: requested_model.filter(|value| !value.is_empty()),
+            model: targets[0].model.clone(),
             prompt: prompt_set.then_some(prompt),
             ctx_sizes,
             max_ctx,
@@ -2078,9 +2084,10 @@ fn bench_output(args: &[String]) -> Result<String, String> {
             reasoning_effort: reasoning_raw,
             json: emit_json,
             json_out,
-        })?;
-        return Ok(bench_cli::format_report(
-            &view,
+        };
+        let views = bench_cli::benchmark_http_targets(&opts, &targets)?;
+        return Ok(bench_cli::format_reports(
+            &views,
             bench_cli::color_enabled(no_color),
             bench_cli::terminal_cols(),
         ));

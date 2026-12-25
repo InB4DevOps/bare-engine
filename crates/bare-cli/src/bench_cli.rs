@@ -1,5 +1,6 @@
 //! Human-readable `bare bench` report, styled after `bare monitor`.
 
+use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,8 +11,8 @@ use bare_server::monitor::{MonitorSnapshot, MONITOR_PATH};
 use bare_server::SoloSpecStats;
 use serde_json::{json, Value};
 
-use crate::chat_cli::{next_sse_payload, HttpConnection};
-use crate::monitor_cli::duration;
+use crate::chat_cli::{next_sse_payload, HttpConnection, DEFAULT_URL};
+use crate::monitor_cli::{self, duration, MonitorTarget, PROBE_TIMEOUT};
 use crate::theme::{self, Ink, Row, Tone, ACCENT, ACCENT_BOLD, FG, MUTED, RULE, STRONG, WARN};
 
 pub(crate) const HTTP_DEFAULT_TOKENS: usize = 256;
@@ -29,6 +30,7 @@ pub(crate) struct Presentation {
     pub no_color: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct HttpBench {
     pub url: String,
     pub api_key: Option<String>,
@@ -913,7 +915,135 @@ pub(crate) fn local_provenance(dir: &Path, spec: bool) -> Provenance {
     Provenance::new(path_label(dir), quant, spec, max_ctx)
 }
 
-pub(crate) fn benchmark_ctx_sweep(opts: &HttpBench) -> Result<BenchView, String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HttpTarget {
+    pub url: String,
+    pub model: Option<String>,
+    pub label: Option<String>,
+}
+
+/// Resolves which HTTP endpoint(s) `bare bench` should measure.
+/// Explicit `--url` / `BARE_CHAT_URL` always targets only that endpoint;
+/// otherwise discovers all running local BARE servers on ports `8080..=8089`.
+pub(crate) fn resolve_http_targets(
+    explicit_url: Option<String>,
+    api_key: Option<&str>,
+    requested_model: Option<String>,
+) -> Result<Vec<HttpTarget>, String> {
+    if let Some(url) = explicit_url {
+        return Ok(vec![HttpTarget {
+            url,
+            model: requested_model,
+            label: None,
+        }]);
+    }
+    let discovered = monitor_cli::discover_local_servers(api_key, PROBE_TIMEOUT);
+    resolve_http_targets_from(&discovered, api_key, requested_model)
+}
+
+fn resolve_http_targets_from(
+    discovered: &[MonitorTarget],
+    api_key: Option<&str>,
+    requested_model: Option<String>,
+) -> Result<Vec<HttpTarget>, String> {
+    if discovered.is_empty() {
+        return Ok(vec![HttpTarget {
+            url: DEFAULT_URL.to_owned(),
+            model: requested_model,
+            label: None,
+        }]);
+    }
+    let Some(query) = requested_model.filter(|q| !q.is_empty()) else {
+        return Ok(discovered
+            .iter()
+            .map(|target| HttpTarget {
+                url: target.url.clone(),
+                model: None,
+                label: Some(target.label()),
+            })
+            .collect());
+    };
+    let timeout = Duration::from_secs(2);
+    let advertised: Vec<Vec<String>> = std::thread::scope(|scope| {
+        let probes: Vec<_> = discovered
+            .iter()
+            .map(|target| {
+                scope.spawn(move || {
+                    let ids = HttpConnection::new(&target.url, api_key.map(str::to_owned), timeout, timeout)
+                        .ok()
+                        .and_then(|conn| conn.get_json("/v1/models").ok())
+                        .map(|response| {
+                            response["data"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|item| item["id"].as_str())
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    if ids.is_empty() {
+                        target.model.clone().into_iter().collect()
+                    } else {
+                        ids
+                    }
+                })
+            })
+            .collect();
+        probes
+            .into_iter()
+            .map(|probe| probe.join().unwrap_or_default())
+            .collect()
+    });
+    let match_pass = |exact: bool| -> Vec<HttpTarget> {
+        let q = query.to_ascii_lowercase();
+        let mut seen = HashSet::new();
+        let mut matches = Vec::new();
+        for (target, ids) in discovered.iter().zip(&advertised) {
+            let label = target.label();
+            for (idx, model_id) in ids.iter().enumerate() {
+                let short = display_model(model_id);
+                let hit = if exact {
+                    model_id.eq_ignore_ascii_case(&query)
+                        || short.eq_ignore_ascii_case(&query)
+                        || (idx == 0 && label.eq_ignore_ascii_case(&query))
+                } else {
+                    model_id.to_ascii_lowercase().contains(&q)
+                        || short.to_ascii_lowercase().contains(&q)
+                        || (idx == 0 && label.to_ascii_lowercase().contains(&q))
+                };
+                if hit && seen.insert((target.url.clone(), model_id.clone())) {
+                    matches.push(HttpTarget {
+                        url: target.url.clone(),
+                        model: Some(model_id.clone()),
+                        label: Some(label.clone()),
+                    });
+                }
+            }
+        }
+        matches
+    };
+    let exact = match_pass(true);
+    let matches = if exact.is_empty() {
+        match_pass(false)
+    } else {
+        exact
+    };
+    if matches.is_empty() {
+        let summary: Vec<String> = discovered
+            .iter()
+            .map(|target| format!("{} ({})", target.label(), target.url))
+            .collect();
+        return Err(format!(
+            "no local bare server serves model {query:?}; running: {}",
+            summary.join(", ")
+        ));
+    }
+    Ok(matches)
+}
+
+fn benchmark_ctx_sweep_single(opts: &HttpBench) -> Result<BenchView, String> {
     let connection = HttpConnection::new(
         &opts.url,
         opts.api_key.clone(),
@@ -1034,10 +1164,6 @@ pub(crate) fn benchmark_ctx_sweep(opts: &HttpBench) -> Result<BenchView, String>
     provenance.solospec_loaded = meta.solospec_loaded;
     provenance.record_solospec(rows.iter().flat_map(|row| &row.samples));
     let json = sweep_json(&endpoint, opts, &provenance, &rows);
-    if let Some(path) = &opts.json_out {
-        write_json_file(path, &json)?;
-        progress(&format!("wrote JSON report to {path}"));
-    }
     Ok(BenchView {
         model_id: clean(display_model(&model)),
         mode_summary: format!(
@@ -1142,7 +1268,7 @@ fn display_model(model: &str) -> &str {
     }
 }
 
-pub(crate) fn benchmark_http(opts: &HttpBench) -> Result<BenchView, String> {
+fn benchmark_http_single(opts: &HttpBench) -> Result<BenchView, String> {
     let read_timeout = if opts.ctx_sizes.is_empty() {
         Duration::from_secs(300)
     } else {
@@ -1155,7 +1281,7 @@ pub(crate) fn benchmark_http(opts: &HttpBench) -> Result<BenchView, String> {
         Duration::from_secs(30),
     )?;
     if !opts.ctx_sizes.is_empty() {
-        return benchmark_ctx_sweep(opts);
+        return benchmark_ctx_sweep_single(opts);
     }
     let endpoint = connection.endpoint_url();
     let (model, models) = discover_models(&connection, &endpoint, opts.model.clone())?;
@@ -1257,11 +1383,75 @@ pub(crate) fn benchmark_http(opts: &HttpBench) -> Result<BenchView, String> {
             provenance,
         )
     };
+    Ok(view)
+}
+
+pub(crate) fn benchmark_http(opts: &HttpBench) -> Result<BenchView, String> {
+    let view = benchmark_http_single(opts)?;
     if let Some(path) = &opts.json_out {
         write_json_file(path, &view.json)?;
         progress(&format!("wrote JSON report to {path}"));
     }
     Ok(view)
+}
+
+/// Benchmarks one or more HTTP servers sequentially so co-hosted models never
+/// contend on GPU memory bandwidth.
+pub(crate) fn benchmark_http_targets(
+    opts: &HttpBench,
+    targets: &[HttpTarget],
+) -> Result<Vec<BenchView>, String> {
+    if targets.is_empty() {
+        return Ok(vec![benchmark_http(opts)?]);
+    }
+    if targets.len() == 1 {
+        let mut single = opts.clone();
+        single.url = targets[0].url.clone();
+        single.model = targets[0].model.clone();
+        return Ok(vec![benchmark_http(&single)?]);
+    }
+    progress(&format!(
+        "benchmarking {} local servers sequentially",
+        targets.len()
+    ));
+    let mut views = Vec::with_capacity(targets.len());
+    for (idx, target) in targets.iter().enumerate() {
+        let name = target.label.as_deref().unwrap_or(&target.url);
+        progress(&format!(
+            "server {}/{}: {} ({})",
+            idx + 1,
+            targets.len(),
+            name,
+            target.url
+        ));
+        let mut per_target = opts.clone();
+        per_target.url = target.url.clone();
+        per_target.model = target.model.clone();
+        let view = benchmark_http_single(&per_target)
+            .map_err(|err| format!("{name} ({}): {err}", target.url))?;
+        views.push(view);
+    }
+    if let Some(path) = &opts.json_out {
+        let combined = json!({
+            "bare_version": env!("CARGO_PKG_VERSION"),
+            "date": utc_date(),
+            "servers": views.iter().map(|v| v.json.clone()).collect::<Vec<_>>(),
+        });
+        write_json_file(path, &combined)?;
+        progress(&format!("wrote JSON report to {path}"));
+    }
+    Ok(views)
+}
+
+pub(crate) fn format_reports(views: &[BenchView], color: bool, width: usize) -> String {
+    if views.len() == 1 {
+        return format_report(&views[0], color, width);
+    }
+    let mut out = String::new();
+    for view in views {
+        out.push_str(&format_report(view, color, width));
+    }
+    out
 }
 
 /// The report in the active theme, or plain text without colour.
@@ -3128,5 +3318,232 @@ mod tests {
             }
         }
         out
+    }
+
+    fn spawn_bench_mock(model_id: &str, extra_ids: &[&str], decode_tok_s: f64) -> (String, u16) {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        listener.set_nonblocking(true).unwrap();
+        let model = model_id.to_owned();
+        let mut ids = vec![model.clone()];
+        ids.extend(extra_ids.iter().map(|s| (*s).to_owned()));
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut idle = Instant::now();
+            let mut seen = false;
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        seen = true;
+                        idle = Instant::now();
+                        stream.set_nonblocking(false).ok();
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 2048];
+                        loop {
+                            match stream.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        let headers = String::from_utf8_lossy(&buf[..pos + 4]);
+                                        let cl = headers
+                                            .lines()
+                                            .find_map(|l| {
+                                                let (k, v) = l.split_once(':')?;
+                                                k.eq_ignore_ascii_case("content-length")
+                                                    .then(|| v.trim().parse::<usize>().ok())
+                                                    .flatten()
+                                            })
+                                            .unwrap_or(0);
+                                        if buf.len() >= pos + 4 + cl {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf);
+                        let first = req.lines().next().unwrap_or("");
+                        let (ctype, body) = if first.starts_with("GET /v1/models ") {
+                            let data: Vec<Value> = ids
+                                .iter()
+                                .map(|id| json!({"id": id, "object": "model"}))
+                                .collect();
+                            ("application/json", json!({"object": "list", "data": data}).to_string())
+                        } else if first.starts_with("GET /telemetry/v1 ") {
+                            (
+                                "application/json",
+                                json!({
+                                    "instance_id": format!("mock-{port}"),
+                                    "sample_ms": 1,
+                                    "model": model,
+                                    "output_tokens_total": 100,
+                                    "active_requests": 0,
+                                    "queued_requests": 0,
+                                    "recent_requests": []
+                                })
+                                .to_string(),
+                            )
+                        } else if first.starts_with("POST /v1/chat/completions ") {
+                            let sse = format!(
+                                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"hi\"}}}}]}}\n\n\
+                                 data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":8,\"prompt_tokens_details\":{{\"cached_tokens\":0}},\"ttft_ms\":50,\"decode_tok_s\":{decode_tok_s},\"accept_rate_pct\":0,\"mean_k\":0}}}}\n\n\
+                                 data: [DONE]\n\n"
+                            );
+                            ("text/event-stream", sse)
+                        } else {
+                            let msg = r#"{"error":{"message":"not found"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                                msg.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            continue;
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if (seen && idle.elapsed() > Duration::from_secs(5))
+                            || started.elapsed() > Duration::from_secs(20)
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{addr}"), port)
+    }
+
+    #[test]
+    fn resolves_and_routes_local_http_targets() {
+        let fallback = resolve_http_targets_from(&[], None, None).unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].url, DEFAULT_URL);
+
+        let (qwen_url, qwen_port) = spawn_bench_mock("/home/u/Qwen4-35B-A3B", &["hermes"], 142.0);
+        let (muse_url, muse_port) = spawn_bench_mock("/home/u/Muse-Glimmer-1.5-30B-NVFP4", &[], 88.5);
+        let discovered = vec![
+            MonitorTarget {
+                url: qwen_url.clone(),
+                authority: format!("127.0.0.1:{qwen_port}"),
+                port: qwen_port,
+                model: Some("Qwen4-35B-A3B".into()),
+            },
+            MonitorTarget {
+                url: muse_url.clone(),
+                authority: format!("127.0.0.1:{muse_port}"),
+                port: muse_port,
+                model: Some("Muse-Glimmer-1.5-30B-NVFP4".into()),
+            },
+        ];
+
+        let all = resolve_http_targets_from(&discovered, None, None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].url, qwen_url);
+        assert_eq!(all[1].url, muse_url);
+
+        let muse_only = resolve_http_targets_from(&discovered, None, Some("muse".into())).unwrap();
+        assert_eq!(muse_only.len(), 1);
+        assert_eq!(muse_only[0].url, muse_url);
+        assert_eq!(muse_only[0].model.as_deref(), Some("/home/u/Muse-Glimmer-1.5-30B-NVFP4"));
+
+        let lora = resolve_http_targets_from(&discovered, None, Some("hermes".into())).unwrap();
+        assert_eq!(lora.len(), 1);
+        assert_eq!(lora[0].url, qwen_url);
+        assert_eq!(lora[0].model.as_deref(), Some("hermes"));
+
+        let err = resolve_http_targets_from(&discovered, None, Some("nonexistent".into())).unwrap_err();
+        assert!(err.contains("nonexistent"), "{err}");
+        assert!(err.contains("Qwen4-35B-A3B") && err.contains(&qwen_url), "{err}");
+        assert!(err.contains("Muse-Glimmer-1.5-30B-NVFP4") && err.contains(&muse_url), "{err}");
+    }
+
+    #[test]
+    fn benchmarks_multiple_servers_sequentially_and_handles_json_modes() {
+        let (qwen_url, qwen_port) = spawn_bench_mock("/home/u/Qwen4-35B-A3B", &[], 142.0);
+        let (muse_url, muse_port) = spawn_bench_mock("/home/u/Muse-Glimmer-1.5-30B-NVFP4", &[], 88.5);
+        let targets = vec![
+            HttpTarget {
+                url: qwen_url.clone(),
+                model: None,
+                label: Some(format!("Qwen4-35B-A3B ({qwen_port})")),
+            },
+            HttpTarget {
+                url: muse_url.clone(),
+                model: None,
+                label: Some(format!("Muse-Glimmer-1.5-30B-NVFP4 ({muse_port})")),
+            },
+        ];
+        let base_opts = HttpBench {
+            url: qwen_url.clone(),
+            api_key: None,
+            model: None,
+            prompt: Some("Say hi.".into()),
+            ctx_sizes: Vec::new(),
+            max_ctx: None,
+            tokens: 8,
+            warmup: 0,
+            iters: 1,
+            reasoning_effort: None,
+            json: true,
+            json_out: None,
+        };
+
+        let views = benchmark_http_targets(&base_opts, &targets).unwrap();
+        assert_eq!(views.len(), 2);
+        let rendered = format_reports(&views, false, 92);
+        assert!(rendered.contains("Qwen4-35B-A3B"), "{rendered}");
+        assert!(rendered.contains("Muse-Glimmer-1.5-30B-NVFP4"), "{rendered}");
+        assert!(rendered.contains(&qwen_url) && rendered.contains(&muse_url), "{rendered}");
+        assert!(rendered.contains("142.0 tok/s") && rendered.contains("88.5 tok/s"), "{rendered}");
+        let json_lines: Vec<Value> = rendered
+            .lines()
+            .filter_map(|l| l.strip_prefix("BARE_BENCH_JSON "))
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(json_lines.len(), 2);
+        assert_eq!(json_lines[0]["endpoint"], json!(qwen_url));
+        assert_eq!(json_lines[1]["endpoint"], json!(muse_url));
+
+        let multi_path = std::env::temp_dir().join(format!(
+            "bare-bench-multi-{}-{}.json",
+            std::process::id(),
+            next_nonce()
+        ));
+        let mut multi_file_opts = base_opts.clone();
+        multi_file_opts.json_out = Some(multi_path.display().to_string());
+        let file_views = benchmark_http_targets(&multi_file_opts, &targets).unwrap();
+        let file_rendered = format_reports(&file_views, false, 92);
+        assert!(!file_rendered.contains("BARE_BENCH_JSON"), "{file_rendered}");
+        let multi_json: Value = serde_json::from_str(&std::fs::read_to_string(&multi_path).unwrap()).unwrap();
+        assert_eq!(multi_json["servers"].as_array().unwrap().len(), 2);
+        assert_eq!(multi_json["servers"][0]["endpoint"], json!(qwen_url));
+        assert_eq!(multi_json["servers"][1]["endpoint"], json!(muse_url));
+        std::fs::remove_file(&multi_path).ok();
+
+        let single_path = std::env::temp_dir().join(format!(
+            "bare-bench-single-{}-{}.json",
+            std::process::id(),
+            next_nonce()
+        ));
+        let mut single_file_opts = base_opts;
+        single_file_opts.json_out = Some(single_path.display().to_string());
+        let single_views = benchmark_http_targets(&single_file_opts, &targets[..1]).unwrap();
+        assert_eq!(single_views.len(), 1);
+        let single_json: Value = serde_json::from_str(&std::fs::read_to_string(&single_path).unwrap()).unwrap();
+        assert!(single_json.get("servers").is_none());
+        assert_eq!(single_json["endpoint"], json!(qwen_url));
+        std::fs::remove_file(&single_path).ok();
     }
 }

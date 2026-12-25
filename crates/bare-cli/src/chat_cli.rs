@@ -2727,6 +2727,18 @@ impl HttpConnection {
         })
     }
 
+    pub(crate) fn authority(&self) -> &str {
+        &self.endpoint.authority
+    }
+
+    pub(crate) fn host(&self) -> &str {
+        &self.endpoint.host
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.endpoint.port
+    }
+
     pub(crate) fn get_json(&self, path: &str) -> Result<Value, String> {
         self.request("GET", path, None)?.json()
     }
@@ -2859,7 +2871,7 @@ enum ModelTarget<'a> {
     OutOfRange(usize),
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 

@@ -10,7 +10,7 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::chat_cli::{HttpConnection, DEFAULT_URL};
+use crate::chat_cli::{is_loopback_host, HttpConnection, DEFAULT_URL};
 use crate::theme::{
     self, Ink, Row, ThemeName, Tone, ACCENT, ACCENT_BOLD, ERROR, FG, MUTED, RULE, STRONG, WARN,
 };
@@ -21,13 +21,19 @@ USAGE
     bare monitor [--url <http://host:port>] [--api-key <key>] [--no-color]
 
 Attach to a running bare server. Defaults to http://127.0.0.1:8080
-and uses --api-key, else BARE_API_KEY when set. --no-color or NO_COLOR
+and uses --api-key, else BARE_API_KEY when set. When attached to a
+loopback address, bare monitor discovers other local bare servers on
+ports 8080-8089. Press ←/→ (or m) to switch between served models,
+1-9 to jump directly, and r to rescan. --no-color or NO_COLOR
 draws without colour. Use ↑/↓ to browse recent requests and
 Tab for extra columns in narrow terminals. SoloSpec counts refer to the
 first visible request. Press t to switch between the
 dark and light theme (saved for next time). Press q, Esc, or Ctrl+C to detach.";
 const INTERVAL: Duration = Duration::from_secs(1);
 const STALE_AFTER: Duration = Duration::from_secs(3);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+const DISCOVER_INTERVAL: Duration = Duration::from_secs(10);
+const PORT_RANGE: std::ops::RangeInclusive<u16> = 8080..=8089;
 const HISTORY: usize = 60;
 const MARGIN: usize = 3;
 const NOTICE_FOR: Duration = Duration::from_secs(4);
@@ -36,6 +42,7 @@ const GIB: f64 = (1_u64 << 30) as f64;
 #[derive(Debug, PartialEq)]
 struct Options {
     url: String,
+    explicit_url: bool,
     api_key: Option<String>,
     color: bool,
 }
@@ -44,13 +51,17 @@ struct Options {
 fn parse_options(args: &[String]) -> Result<Option<Options>, String> {
     let mut options = Options {
         url: DEFAULT_URL.to_owned(),
+        explicit_url: false,
         api_key: None,
         color: true,
     };
     let mut i = 0;
     while let Some(flag) = args.get(i) {
         match flag.as_str() {
-            "--url" => options.url = parse_str_flag(args, &mut i, flag)?,
+            "--url" => {
+                options.url = parse_str_flag(args, &mut i, flag)?;
+                options.explicit_url = true;
+            }
             "--api-key" => options.api_key = Some(parse_str_flag(args, &mut i, flag)?),
             "--no-color" => options.color = false,
             "-h" | "--help" => {
@@ -66,9 +77,115 @@ fn parse_options(args: &[String]) -> Result<Option<Options>, String> {
     Ok(Some(options))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MonitorTarget {
+    pub(crate) url: String,
+    pub(crate) authority: String,
+    pub(crate) port: u16,
+    pub(crate) model: Option<String>,
+}
+
+impl MonitorTarget {
+    fn from_connection(connection: &HttpConnection, model: Option<String>) -> Self {
+        Self {
+            url: connection.endpoint_url(),
+            authority: connection.authority().to_owned(),
+            port: connection.port(),
+            model,
+        }
+    }
+
+    pub(crate) fn label(&self) -> String {
+        self.model
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| self.authority.clone())
+    }
+}
+
+enum PollCmd {
+    Switch { url: String, generation: u64 },
+    Rescan { current_url: String },
+}
+
+enum PollEvent {
+    Snapshot {
+        generation: u64,
+        result: Result<MonitorSnapshot, String>,
+    },
+    Targets(Vec<MonitorTarget>, bool),
+}
+
+fn discovery_urls(current: &HttpConnection) -> Vec<String> {
+    let current_url = current.endpoint_url();
+    if !is_loopback_host(current.host()) {
+        return vec![current_url];
+    }
+    let current_port = current.port();
+    let mut entries: Vec<(u16, String)> = PORT_RANGE
+        .filter(|&port| port != current_port)
+        .map(|port| (port, format!("http://127.0.0.1:{port}")))
+        .collect();
+    entries.push((current_port, current_url));
+    entries.sort_by_key(|(port, _)| *port);
+    entries.into_iter().map(|(_, url)| url).collect()
+}
+
+fn probe_targets_parallel(
+    urls: &[String],
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Vec<(MonitorTarget, MonitorSnapshot)> {
+    std::thread::scope(|scope| {
+        let probes: Vec<_> = urls
+            .iter()
+            .map(|url| {
+                scope.spawn(move || {
+                    let conn =
+                        HttpConnection::new(url, api_key.map(str::to_owned), timeout, timeout)
+                            .ok()?;
+                    let snapshot = fetch_snapshot(&conn).ok()?;
+                    let model = Some(short_name(&clean_label(&snapshot.model)));
+                    Some((MonitorTarget::from_connection(&conn, model), snapshot))
+                })
+            })
+            .collect();
+        probes
+            .into_iter()
+            .filter_map(|probe| probe.join().ok().flatten())
+            .collect()
+    })
+}
+
+fn discover_targets(
+    current: &HttpConnection,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Vec<(MonitorTarget, MonitorSnapshot)> {
+    let urls = discovery_urls(current);
+    probe_targets_parallel(&urls, api_key, timeout)
+}
+
+/// Probes loopback ports `8080..=8089` in parallel for running BARE servers
+/// (verified via `GET /telemetry/v1`), returned in ascending port order.
+pub(crate) fn discover_local_servers(
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Vec<MonitorTarget> {
+    let urls: Vec<String> = PORT_RANGE
+        .map(|port| format!("http://127.0.0.1:{port}"))
+        .collect();
+    probe_targets_parallel(&urls, api_key, timeout)
+        .into_iter()
+        .map(|(target, _)| target)
+        .collect()
+}
+
 pub(crate) fn run(args: &[String]) -> Result<(), String> {
     let Some(Options {
         url,
+        explicit_url,
         api_key,
         color,
     }) = parse_options(args)?
@@ -80,45 +197,161 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     }
 
     let timeout = Duration::from_secs(2);
-    let connection = HttpConnection::new(&url, api_key, timeout, timeout)?;
-    let (snapshots, received) = mpsc::sync_channel(1);
-    let (_stop, stopped) = mpsc::channel::<()>();
+    let initial_conn = HttpConnection::new(&url, api_key.clone(), timeout, timeout)?;
+    let initial_url = initial_conn.endpoint_url();
+    let initial_loopback = is_loopback_host(initial_conn.host());
+    let discovered = discover_targets(&initial_conn, api_key.as_deref(), PROBE_TIMEOUT);
+
+    let has_initial = discovered.iter().any(|(t, _)| t.url == initial_url);
+    let pick_url = if !explicit_url && !has_initial {
+        discovered
+            .first()
+            .map(|(t, _)| t.url.clone())
+            .unwrap_or_else(|| initial_url.clone())
+    } else {
+        initial_url.clone()
+    };
+    let active_conn = if pick_url == initial_url {
+        initial_conn
+    } else {
+        HttpConnection::new(&pick_url, api_key.clone(), timeout, timeout)?
+    };
+    let mut initial_targets = Vec::with_capacity(discovered.len());
+    let mut initial_snapshot = None;
+    for (target, snapshot) in discovered {
+        if target.url == pick_url {
+            initial_snapshot = Some(snapshot);
+        }
+        initial_targets.push(target);
+    }
+    let active_url = pick_url;
+    let fallback_target = MonitorTarget::from_connection(&active_conn, None);
+    let mut dashboard = Dashboard {
+        ink: Ink::new(theme::active(), color),
+        targets: vec![fallback_target],
+        ..Dashboard::default()
+    };
+    dashboard.merge_targets(initial_targets, false);
+    if let Some(snapshot) = initial_snapshot {
+        dashboard.update(Ok(snapshot));
+    }
+
+    let (events, received) = mpsc::sync_channel(16);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<PollCmd>();
+    let mut generation = 0u64;
+    let poll_api_key = api_key.clone();
     std::thread::Builder::new()
         .name("bare-monitor-poll".into())
-        .spawn(move || loop {
-            let started = Instant::now();
-            let result = fetch_snapshot(&connection);
-            if matches!(
-                snapshots.try_send(result),
-                Err(mpsc::TrySendError::Disconnected(_))
-            ) {
-                break;
-            }
-            if !matches!(
-                stopped.recv_timeout(INTERVAL.saturating_sub(started.elapsed())),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
-                break;
+        .spawn(move || {
+            let mut conn = active_conn;
+            let mut gen = generation;
+            let mut last_scan = Instant::now();
+            let mut skip_poll = false;
+            loop {
+                let started = Instant::now();
+                if !skip_poll {
+                    let result = fetch_snapshot(&conn);
+                    if matches!(
+                        events.try_send(PollEvent::Snapshot {
+                            generation: gen,
+                            result,
+                        }),
+                        Err(mpsc::TrySendError::Disconnected(_))
+                    ) {
+                        break;
+                    }
+                    if is_loopback_host(conn.host()) && last_scan.elapsed() >= DISCOVER_INTERVAL {
+                        let found: Vec<MonitorTarget> =
+                            discover_targets(&conn, poll_api_key.as_deref(), PROBE_TIMEOUT)
+                                .into_iter()
+                                .map(|(t, _)| t)
+                                .collect();
+                        last_scan = Instant::now();
+                        if matches!(
+                            events.try_send(PollEvent::Targets(found, false)),
+                            Err(mpsc::TrySendError::Disconnected(_))
+                        ) {
+                            break;
+                        }
+                    }
+                }
+                skip_poll = false;
+                match cmd_rx.recv_timeout(INTERVAL.saturating_sub(started.elapsed())) {
+                    Ok(PollCmd::Switch {
+                        url: next_url,
+                        generation: next_gen,
+                    }) => {
+                        gen = next_gen;
+                        match HttpConnection::new(&next_url, poll_api_key.clone(), timeout, timeout)
+                        {
+                            Ok(next_conn) => conn = next_conn,
+                            Err(error) => {
+                                let _ = events.try_send(PollEvent::Snapshot {
+                                    generation: gen,
+                                    result: Err(error),
+                                });
+                                skip_poll = true;
+                            }
+                        }
+                    }
+                    Ok(PollCmd::Rescan { current_url }) => {
+                        let probe_conn = HttpConnection::new(
+                            &current_url,
+                            poll_api_key.clone(),
+                            PROBE_TIMEOUT,
+                            PROBE_TIMEOUT,
+                        );
+                        let found = probe_conn
+                            .ok()
+                            .map(|c| {
+                                discover_targets(&c, poll_api_key.as_deref(), PROBE_TIMEOUT)
+                                    .into_iter()
+                                    .map(|(t, _)| t)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        last_scan = Instant::now();
+                        if matches!(
+                            events.try_send(PollEvent::Targets(found, true)),
+                            Err(mpsc::TrySendError::Disconnected(_))
+                        ) {
+                            break;
+                        }
+                        skip_poll = true;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         })
         .map_err(|error| error.to_string())?;
 
     let _restore = RestoreTerminal;
     let mut terminal = ratatui::try_init().map_err(|error| error.to_string())?;
-    let mut dashboard = Dashboard {
-        ink: Ink::new(theme::active(), color),
-        ..Dashboard::default()
-    };
+    let mut current_url = active_url;
     let mut redraw = true;
     loop {
-        if let Ok(result) = received.try_recv() {
-            dashboard.update(result);
-            redraw = true;
+        while let Ok(ev) = received.try_recv() {
+            match ev {
+                PollEvent::Snapshot {
+                    generation: ev_gen,
+                    result,
+                } => {
+                    if ev_gen == generation {
+                        dashboard.update(result);
+                        redraw = true;
+                    }
+                }
+                PollEvent::Targets(found, manual) => {
+                    dashboard.merge_targets(found, manual);
+                    redraw = true;
+                }
+            }
         }
         redraw |= dashboard.expire();
         if redraw {
             terminal
-                .draw(|frame| draw(frame, &dashboard, &url))
+                .draw(|frame| draw(frame, &dashboard, &current_url))
                 .map_err(|error| error.to_string())?;
         }
         redraw = false;
@@ -131,7 +364,69 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                     {
                         return Ok(());
                     }
-                    redraw = dashboard.handle_key(key.code);
+                    let switched = match key.code {
+                        KeyCode::Char('m') | KeyCode::Right | KeyCode::Char(']') => {
+                            if let Some(next_url) = dashboard.switch_delta(1) {
+                                Some(next_url)
+                            } else {
+                                if initial_loopback {
+                                    dashboard.set_notice("scanning 8080–8089…");
+                                    let _ = cmd_tx.send(PollCmd::Rescan {
+                                        current_url: current_url.clone(),
+                                    });
+                                } else {
+                                    dashboard.set_notice("single server (--url)");
+                                }
+                                redraw = true;
+                                None
+                            }
+                        }
+                        KeyCode::Left | KeyCode::Char('[') => {
+                            if let Some(next_url) = dashboard.switch_delta(-1) {
+                                Some(next_url)
+                            } else {
+                                if initial_loopback {
+                                    dashboard.set_notice("scanning 8080–8089…");
+                                    let _ = cmd_tx.send(PollCmd::Rescan {
+                                        current_url: current_url.clone(),
+                                    });
+                                } else {
+                                    dashboard.set_notice("single server (--url)");
+                                }
+                                redraw = true;
+                                None
+                            }
+                        }
+                        KeyCode::Char(c @ '1'..='9') => {
+                            let idx = (c as u8 - b'1') as usize;
+                            dashboard.switch_to(idx)
+                        }
+                        KeyCode::Char('r') => {
+                            if initial_loopback {
+                                dashboard.set_notice("scanning 8080–8089…");
+                                let _ = cmd_tx.send(PollCmd::Rescan {
+                                    current_url: current_url.clone(),
+                                });
+                            } else {
+                                dashboard.set_notice("rescan requires a loopback server");
+                            }
+                            redraw = true;
+                            None
+                        }
+                        other => {
+                            redraw = dashboard.handle_key(other);
+                            None
+                        }
+                    };
+                    if let Some(next_url) = switched {
+                        current_url = next_url;
+                        generation += 1;
+                        let _ = cmd_tx.send(PollCmd::Switch {
+                            url: current_url.clone(),
+                            generation,
+                        });
+                        redraw = true;
+                    }
                 }
                 Event::Resize(..) => redraw = true,
                 _ => {}
@@ -164,6 +459,8 @@ pub(super) struct Dashboard {
     embedded: bool,
     /// A short message in the footer (theme saved), and when it appeared.
     notice: Option<(String, Instant)>,
+    targets: Vec<MonitorTarget>,
+    active_target: usize,
 }
 
 impl Default for Dashboard {
@@ -178,6 +475,8 @@ impl Default for Dashboard {
             ink: Ink::new(ThemeName::Dark, true).truecolor(),
             embedded: false,
             notice: None,
+            targets: Vec::new(),
+            active_target: 0,
         }
     }
 }
@@ -266,8 +565,88 @@ impl Dashboard {
         }
         self.history.push_back(sample);
         self.snapshot = Some(snapshot);
+        if let Some(target) = self.targets.get_mut(self.active_target) {
+            if let Some(model) = self.snapshot.as_ref().map(|s| short_name(&clean_label(&s.model))) {
+                target.model = Some(model);
+            }
+        }
         self.last_good = Some(Instant::now());
         self.error = None;
+    }
+
+    fn set_notice(&mut self, message: impl Into<String>) {
+        self.notice = Some((message.into(), Instant::now()));
+    }
+
+    fn merge_targets(&mut self, discovered: Vec<MonitorTarget>, manual: bool) {
+        let active = self.targets.get(self.active_target).cloned();
+        let mut merged = discovered;
+        if let Some(current) = active {
+            if !merged.iter().any(|t| t.url == current.url) {
+                let pos = merged
+                    .iter()
+                    .position(|t| t.port > current.port)
+                    .unwrap_or(merged.len());
+                merged.insert(pos, current.clone());
+            }
+            self.active_target = merged
+                .iter()
+                .position(|t| t.url == current.url)
+                .unwrap_or(0);
+        } else {
+            self.active_target = 0;
+        }
+        self.targets = merged;
+        if manual {
+            let n = self.targets.len();
+            let msg = if n <= 1 {
+                "only 1 bare server found on 8080–8089".to_owned()
+            } else {
+                format!("found {n} bare servers")
+            };
+            self.set_notice(msg);
+        }
+    }
+
+    fn reset_for_switch(&mut self) -> String {
+        self.snapshot = None;
+        self.history.clear();
+        self.last_good = None;
+        self.error = None;
+        self.recent_offset = 0;
+        let target = &self.targets[self.active_target];
+        let msg = format!(
+            "switched to {} (:{} ) · {}/{}",
+            target.label(),
+            target.port,
+            self.active_target + 1,
+            self.targets.len()
+        )
+        .replace(" )", ")");
+        let url = target.url.clone();
+        self.set_notice(msg);
+        url
+    }
+
+    fn switch_delta(&mut self, delta: isize) -> Option<String> {
+        let n = self.targets.len();
+        if n <= 1 {
+            return None;
+        }
+        let next = (self.active_target as isize + delta).rem_euclid(n as isize) as usize;
+        if next == self.active_target {
+            return None;
+        }
+        self.active_target = next;
+        Some(self.reset_for_switch())
+    }
+
+    fn switch_to(&mut self, idx: usize) -> Option<String> {
+        if idx >= self.targets.len() || idx == self.active_target {
+            return None;
+        }
+        self.active_target = idx;
+        Some(self.reset_for_switch())
     }
 
     fn toggle_theme(&mut self) {
@@ -413,9 +792,29 @@ pub(super) fn screen(dashboard: &Dashboard, url: &str, width: usize, height: usi
     let model_col = MARGIN + 18;
     let room = end.saturating_sub(model_col + status.width() + 2);
     if room >= 8 {
-        title = title
-            .at(model_col)
-            .text(theme::clip(&short_name(&model_path), room), STRONG);
+        let badge = (!dashboard.embedded && dashboard.targets.len() > 1)
+            .then(|| {
+                let port = dashboard
+                    .targets
+                    .get(dashboard.active_target)
+                    .map_or(0, |t| t.port);
+                format!(
+                    " [{}/{} · :{}]",
+                    dashboard.active_target + 1,
+                    dashboard.targets.len(),
+                    port
+                )
+            });
+        let badge_w = badge.as_deref().map_or(0, theme::width);
+        let name = short_name(&model_path);
+        if let Some(badge) = badge.filter(|_| badge_w + 4 <= room) {
+            title = title
+                .at(model_col)
+                .text(theme::clip(&name, room - badge_w), STRONG)
+                .text(badge, MUTED);
+        } else {
+            title = title.at(model_col).text(theme::clip(&name, room), STRONG);
+        }
     }
     rows.push(title.right(status, end));
     rows.push(rule(MARGIN, end));
@@ -558,6 +957,8 @@ pub(super) fn screen(dashboard: &Dashboard, url: &str, width: usize, height: usi
     let mut footer = Row::new().gap(MARGIN);
     if dashboard.embedded {
         footer = key(footer, "m", "serve");
+    } else {
+        footer = key(footer, if narrow { "m" } else { "←→/m" }, "model");
     }
     footer = key(footer, "↑↓", if narrow { "rows" } else { "scroll" });
     if narrow {
@@ -874,12 +1275,144 @@ mod tests {
             parse_options(&args).unwrap(),
             Some(Options {
                 url: "http://h:1".into(),
+                explicit_url: true,
                 api_key: Some("k".into()),
                 color: false,
             })
         );
+        assert!(!parse_options(&[]).unwrap().unwrap().explicit_url);
         let error = parse_options(&["--bogus".to_owned()]).unwrap_err();
         assert_eq!(error, "unexpected argument for `bare monitor`: --bogus");
+    }
+
+    fn spawn_telemetry_server(model: &str, valid: bool) -> (String, u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let model = model.to_owned();
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                if reader.read_line(&mut request).unwrap() == 0 {
+                    return;
+                }
+            }
+            let body = if valid {
+                let mut snap = snapshot("S", 1000, 42);
+                snap.model = model;
+                serde_json::to_string(&snap).unwrap()
+            } else {
+                "{\"not\":\"bare\"}".to_owned()
+            };
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        (url, addr.port(), handle)
+    }
+
+    #[test]
+    fn parallel_discovery_keeps_only_valid_bare_servers_in_order() {
+        let (u1, p1, h1) = spawn_telemetry_server("/models/Qwen4-35B-A3B", true);
+        let (u_bad, _, h_bad) = spawn_telemetry_server("other", false);
+        let (u2, p2, h2) = spawn_telemetry_server("/models/Muse-Glimmer-1.5-30B-NVFP4", true);
+        let found = probe_targets_parallel(
+            &[u1.clone(), u_bad, u2.clone()],
+            None,
+            Duration::from_secs(2),
+        );
+        h1.join().unwrap();
+        h_bad.join().unwrap();
+        h2.join().unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].0.url, u1);
+        assert_eq!(found[0].0.port, p1);
+        assert_eq!(found[0].0.model.as_deref(), Some("Qwen4-35B-A3B"));
+        assert_eq!(found[1].0.url, u2);
+        assert_eq!(found[1].0.port, p2);
+        assert_eq!(found[1].0.model.as_deref(), Some("Muse-Glimmer-1.5-30B-NVFP4"));
+    }
+
+    #[test]
+    fn switching_targets_cycles_clears_state_and_renders_badge_cleanly() {
+        let mut dashboard = Dashboard::default();
+        let t1 = MonitorTarget {
+            url: "http://127.0.0.1:8080".into(),
+            authority: "127.0.0.1:8080".into(),
+            port: 8080,
+            model: Some("Qwen4-35B-A3B".into()),
+        };
+        let t2 = MonitorTarget {
+            url: "http://127.0.0.1:8082".into(),
+            authority: "127.0.0.1:8082".into(),
+            port: 8082,
+            model: Some("Muse-Glimmer-1.5-30B-NVFP4".into()),
+        };
+        dashboard.merge_targets(vec![t1.clone(), t2.clone()], false);
+        let mut snap = snapshot("A", 1000, 100);
+        snap.model = "/home/u/Qwen4-35B-A3B".into();
+        dashboard.update(Ok(snap));
+        dashboard.recent_offset = 1;
+
+        assert_eq!(dashboard.switch_delta(-1).as_deref(), Some("http://127.0.0.1:8082"));
+        assert_eq!(dashboard.active_target, 1);
+        assert!(dashboard.snapshot.is_none());
+        assert!(dashboard.history.is_empty());
+        assert_eq!(dashboard.recent_offset, 0);
+
+        let mut muse = snapshot("B", 2000, 50);
+        muse.model = "/home/u/Muse-Glimmer-1.5-30B-NVFP4".into();
+        dashboard.update(Ok(muse));
+        for (width, height) in [(58, 18), (80, 24), (120, 28)] {
+            let rows = screen(&dashboard, "http://127.0.0.1:8082", width, height);
+            let text = rows.iter().map(Row::plain).collect::<Vec<_>>().join("\n");
+            assert!(rows.len() <= height && rows.iter().all(|row| row.width() <= width), "{text}");
+            assert!(text.contains("[2/2 · :8082]"), "{width}x{height}:\n{text}");
+            assert!(text.contains("model"), "{width}x{height}:\n{text}");
+        }
+
+        // Direct jump and wrap-around.
+        assert_eq!(dashboard.switch_to(0).as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(dashboard.switch_to(0), None);
+        assert_eq!(dashboard.switch_to(5), None);
+        assert_eq!(dashboard.switch_delta(1).as_deref(), Some("http://127.0.0.1:8082"));
+        assert_eq!(dashboard.switch_delta(1).as_deref(), Some("http://127.0.0.1:8080"));
+
+        // Merging a rescan keeps the active offline target pinned instead of jumping.
+        dashboard.merge_targets(vec![t2], false);
+        assert_eq!(dashboard.targets.len(), 2);
+        assert_eq!(dashboard.targets[dashboard.active_target].url, "http://127.0.0.1:8080");
+        assert_eq!(t1.url, dashboard.targets[0].url);
+    }
+
+    #[test]
+    fn embedded_monitor_keeps_serve_footer_without_model_switch_hint() {
+        let mut dashboard = Dashboard::embedded(Ink::new(ThemeName::Dark, true));
+        dashboard.targets = vec![
+            MonitorTarget {
+                url: "http://127.0.0.1:8080".into(),
+                authority: "127.0.0.1:8080".into(),
+                port: 8080,
+                model: Some("Qwen4".into()),
+            },
+            MonitorTarget {
+                url: "http://127.0.0.1:8082".into(),
+                authority: "127.0.0.1:8082".into(),
+                port: 8082,
+                model: Some("Muse".into()),
+            },
+        ];
+        dashboard.update(Ok(snapshot("A", 1000, 100)));
+        let rows = screen(&dashboard, DEFAULT_URL, 100, 24);
+        let text = rows.iter().map(Row::plain).collect::<Vec<_>>().join("\n");
+        assert!(!text.contains("[1/2 · :8080]"), "{text}");
+        let footer = rows.last().map(Row::plain).unwrap_or_default();
+        assert!(footer.contains("m serve") && !footer.contains("model"), "{footer}");
     }
     use bare_server::monitor::UnifiedMemory;
     use ratatui::backend::TestBackend;

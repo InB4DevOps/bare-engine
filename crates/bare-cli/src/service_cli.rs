@@ -1,6 +1,9 @@
 //! `bare service`: start, stop and watch the systemd user unit that runs
 //! `bare serve` in the background, without typing systemctl or journalctl.
+use crate::chat_cli::is_loopback_host;
+use crate::monitor_cli::{self, MonitorTarget};
 use crate::theme::{self, clip, Ink, Row, Tone, ACCENT, ACCENT_BOLD, ERROR, FG, MUTED, RULE, STRONG};
+use std::collections::HashSet;
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
@@ -17,15 +20,18 @@ const START_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(crate) const HELP: &str = "\
 USAGE
-    bare service                 Show whether the background server is running
-    bare service start           Start it and wait until it answers
-    bare service stop            Stop it (in-flight requests are dropped)
-    bare service restart         Restart it, e.g. after installing a new bare
-    bare service logs [-f] [-n N]  Show the server log; -f keeps following it
+    bare service                 Show all configured bare*.service units and local servers
+    bare service status          Same as bare service
+    bare service start           Start one unit and wait until it answers
+    bare service stop            Stop one unit (in-flight requests are dropped)
+    bare service restart         Restart one unit, e.g. after installing a new bare
+    bare service logs [-f] [-n N]  Show one unit's server log; -f keeps following it
 
 OPTIONS
-    --unit <name>    The systemd user unit to manage (default: bare-qwen4.service,
-                     or the only bare*.service you have). BARE_SERVICE does the same.
+    --unit <name>    The systemd user unit to inspect or manage (BARE_SERVICE does the same).
+                     Required for start/stop/restart/logs when several bare*.service units exist.
+                     When omitted on status, all bare*.service units and any answering local
+                     bare servers on ports 8080-8089 are shown.
     --theme <dark|light>, --no-color
 
 The service is a systemd user unit, so it keeps running after you close the
@@ -90,10 +96,18 @@ impl Unit {
         }
     }
 
-    /// The value after `flag` in the server's command line.
+    /// The value after `flag` in the server's command line (`--flag value` or `--flag=value`).
     fn flag(&self, flag: &str) -> Option<&str> {
-        let i = self.argv.iter().position(|a| a == flag)?;
-        self.argv.get(i + 1).map(String::as_str)
+        let mut iter = self.argv.iter();
+        while let Some(arg) = iter.next() {
+            if arg == flag {
+                return iter.next().map(String::as_str);
+            }
+            if let Some(value) = arg.strip_prefix(flag).and_then(|rest| rest.strip_prefix('=')) {
+                return Some(value);
+            }
+        }
+        None
     }
 
     /// Where the server listens; a wildcard host is probed on loopback.
@@ -124,9 +138,25 @@ impl Unit {
             if skip {
                 skip = false;
             } else if arg.starts_with("--") {
+                if arg.contains('=') {
+                    continue;
+                }
                 skip = !matches!(
                     arg.as_str(),
-                    "--fp8-dense" | "--spec" | "--no-shortlist" | "--exact-prefill" | "--verbose" | "--no-color"
+                    "--fp8-dense"
+                        | "--spec"
+                        | "--no-shortlist"
+                        | "--exact-prefill"
+                        | "--nvfp4-kv"
+                        | "--show-thinking"
+                        | "--lora-merge"
+                        | "--codrafter"
+                        | "--codrafter-calib"
+                        | "--no-codrafter"
+                        | "--verify-baseline"
+                        | "--no-monitor"
+                        | "--verbose"
+                        | "--no-color"
                 );
             } else {
                 model = Some(arg.as_str());
@@ -190,6 +220,31 @@ fn resolve(flag: Option<String>) -> Result<Unit, String> {
         [] => Err("no bare service is set up (no bare*.service user unit); start one by hand with bare serve".into()),
         many => Err(format!("several bare services exist ({}); pick one with --unit <name>", many.join(", "))),
     }
+}
+
+/// Lists all loaded `bare*.service` user units (excluding template units), sorted by `(port, name)`.
+fn list_units() -> Result<Vec<Unit>, String> {
+    let list = systemctl(&["list-unit-files", "--type=service", "--no-legend", "bare*.service"])?;
+    if !list.status.success() {
+        return Err(String::from_utf8_lossy(&list.stderr).trim().to_owned());
+    }
+    let mut names: Vec<String> = String::from_utf8_lossy(&list.stdout)
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|name| !name.contains("@."))
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names.dedup();
+    let mut units = Vec::with_capacity(names.len());
+    for name in names {
+        let unit = show(&name)?;
+        if unit.load == "loaded" {
+            units.push(unit);
+        }
+    }
+    units.sort_by(|a, b| a.endpoint().1.cmp(&b.endpoint().1).then_with(|| a.name.cmp(&b.name)));
+    Ok(units)
 }
 
 /// Whether anything answers HTTP on the server's port.
@@ -309,10 +364,15 @@ fn hints(items: &[(&str, &str)], end: usize) -> Vec<Row> {
     rows
 }
 
-/// The status card. `up` is how long the server has been active.
-fn status_rows(unit: &Unit, up: Option<u64>, answers: bool, end: usize) -> Vec<Row> {
+struct UnitStatus<'a> {
+    unit: &'a Unit,
+    up: Option<u64>,
+    answers: bool,
+}
+
+fn unit_detail_rows(unit: &Unit, up: Option<u64>, answers: bool, end: usize, multi: bool) -> Vec<Row> {
     let state = unit.state();
-    let mut rows = header(unit, state, end);
+    let mut rows = Vec::new();
     let mut detail = Row::new().text(
         match state {
             State::Running => "running",
@@ -335,7 +395,12 @@ fn status_rows(unit: &Unit, up: Option<u64>, answers: bool, end: usize) -> Vec<R
             detail = detail.text(format!(" · pid {}", unit.pid), MUTED);
         }
     } else if state == State::Failed {
-        detail = detail.text(" · it keeps exiting; bare service logs shows why", MUTED);
+        let hint = if multi {
+            format!(" · it keeps exiting; bare service --unit {} logs shows why", unit.name)
+        } else {
+            " · it keeps exiting; bare service logs shows why".to_owned()
+        };
+        detail = detail.text(hint, MUTED);
     }
     rows.push(kv("state", detail));
     let mut endpoint = Row::new().text(unit.url(), FG);
@@ -362,13 +427,29 @@ fn status_rows(unit: &Unit, up: Option<u64>, answers: bool, end: usize) -> Vec<R
         rows.push(kv("unit", Row::new().text(clip(&theme::tilde(Path::new(&unit.file)), end.saturating_sub(KEY_COL)), MUTED)));
     }
     if state != State::Running && answers {
-        rows.push(Row::new());
+        if !multi {
+            rows.push(Row::new());
+        }
         rows.push(
             Row::new()
                 .at(MARGIN)
-                .text(format!("something else is serving on {} (a bare serve started by hand?)", unit.url()), MUTED),
+                .text(
+                    clip(
+                        &format!("something else is serving on {} (a bare serve started by hand?)", unit.url()),
+                        end.saturating_sub(MARGIN),
+                    ),
+                    MUTED,
+                ),
         );
     }
+    rows
+}
+
+/// The status card. `up` is how long the server has been active.
+fn status_rows(unit: &Unit, up: Option<u64>, answers: bool, end: usize) -> Vec<Row> {
+    let state = unit.state();
+    let mut rows = header(unit, state, end);
+    rows.extend(unit_detail_rows(unit, up, answers, end, false));
     rows.push(Row::new());
     let items: &[(&str, &str)] = match state {
         State::Running | State::Starting => &[
@@ -384,10 +465,129 @@ fn status_rows(unit: &Unit, up: Option<u64>, answers: bool, end: usize) -> Vec<R
     rows
 }
 
+fn multi_status_rows(units: &[UnitStatus<'_>], manual: &[MonitorTarget], end: usize) -> Vec<Row> {
+    let running = units.iter().filter(|u| u.unit.state() == State::Running).count() + manual.len();
+    let total = units.len() + manual.len();
+    let summary = if running == total && total > 0 {
+        Row::new().text(format!("● {running} running"), ACCENT)
+    } else if running > 0 {
+        Row::new().text(format!("● {running}/{total} running"), ACCENT)
+    } else {
+        Row::new().text(format!("○ 0/{total} running"), MUTED)
+    };
+    let mut rows = vec![
+        Row::new(),
+        Row::new()
+            .at(MARGIN)
+            .text("BARE", ACCENT_BOLD)
+            .text(" / ", MUTED)
+            .text("SERVICES", MUTED)
+            .right(summary, end),
+        Row::new().at(MARGIN).text("─".repeat(end - MARGIN), RULE),
+    ];
+    for entry in units {
+        let state = entry.unit.state();
+        let right = badge(state, "◌");
+        let room = end.saturating_sub(MARGIN + right.width() + 2);
+        rows.push(Row::new());
+        rows.push(
+            Row::new()
+                .at(MARGIN)
+                .text(clip(&entry.unit.name, room), STRONG)
+                .right(right, end),
+        );
+        rows.extend(unit_detail_rows(entry.unit, entry.up, entry.answers, end, true));
+    }
+    for target in manual {
+        let right = badge(State::Running, "◌");
+        let room = end.saturating_sub(MARGIN + right.width() + 2);
+        rows.push(Row::new());
+        rows.push(
+            Row::new()
+                .at(MARGIN)
+                .text(clip(&format!("manual · {}", target.authority), room), STRONG)
+                .right(right, end),
+        );
+        rows.push(kv(
+            "endpoint",
+            Row::new().text(&target.url, FG).text("   ● answering", ACCENT),
+        ));
+        rows.push(kv("model", Row::new().text(clip(&target.label(), end.saturating_sub(KEY_COL)), STRONG)));
+        rows.push(kv("source", Row::new().text("started by hand (not a systemd unit)", MUTED)));
+    }
+    rows.push(Row::new());
+    let items: &[(&str, &str)] = if !units.is_empty() {
+        &[
+            ("bare service --unit <name> restart", ""),
+            ("bare service --unit <name> stop", ""),
+            ("bare service --unit <name> logs -f", "follow"),
+            ("bare monitor", "watch"),
+        ]
+    } else {
+        &[("bare monitor", "watch"), ("bare bench", "benchmark")]
+    };
+    rows.extend(hints(items, end));
+    rows.push(Row::new());
+    rows
+}
+
 fn status(unit: &Unit, out: &Out) {
     let up = uptime_us().map(|now| now.saturating_sub(unit.since_us) / 1_000_000).filter(|_| unit.since_us > 0);
     let (host, port) = unit.endpoint();
     out.print(&status_rows(unit, up, answering(&host, port), out.end));
+}
+
+fn status_all(out: &Out) -> Result<(), String> {
+    let api_key = std::env::var("BARE_API_KEY").ok().filter(|s| !s.is_empty());
+    let (units, unit_err) = match list_units() {
+        Ok(units) => (units, None),
+        Err(err) => (Vec::new(), Some(err)),
+    };
+    let discovered = monitor_cli::discover_local_servers(api_key.as_deref(), monitor_cli::PROBE_TIMEOUT);
+    let unit_ports: HashSet<u16> = units
+        .iter()
+        .filter_map(|unit| {
+            let (host, port) = unit.endpoint();
+            is_loopback_host(&host).then_some(port)
+        })
+        .collect();
+    let manual: Vec<MonitorTarget> = discovered
+        .into_iter()
+        .filter(|target| !unit_ports.contains(&target.port))
+        .collect();
+    if units.is_empty() && manual.is_empty() {
+        return Err(unit_err.unwrap_or_else(|| {
+            "no bare service is set up (no bare*.service user unit) and no local bare server is answering; start one with bare serve".into()
+        }));
+    }
+    if units.len() == 1 && manual.is_empty() {
+        status(&units[0], out);
+        return Ok(());
+    }
+    let answers: Vec<bool> = std::thread::scope(|scope| {
+        let probes: Vec<_> = units
+            .iter()
+            .map(|unit| {
+                let (host, port) = unit.endpoint();
+                scope.spawn(move || answering(&host, port))
+            })
+            .collect();
+        probes.into_iter().map(|probe| probe.join().unwrap_or(false)).collect()
+    });
+    let now_us = uptime_us();
+    let statuses: Vec<UnitStatus<'_>> = units
+        .iter()
+        .zip(answers)
+        .map(|(unit, ans)| UnitStatus {
+            unit,
+            up: now_us
+                .map(|now| now.saturating_sub(unit.since_us) / 1_000_000)
+                .filter(|_| unit.since_us > 0),
+            answers: ans,
+        })
+        .collect();
+    out.print(&multi_status_rows(&statuses, &manual, out.end));
+    Ok(())
 }
 
 /// The newest `bare serve` startup line in the journal since `since`.
@@ -657,8 +857,12 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
     if !matches!(command, "logs" | "log") && !rest.is_empty() {
         return Err(format!("bare service {command} takes no arguments"));
     }
-    let unit = resolve(unit_flag)?;
     let out = Out::new(no_color);
+    let env_unit = std::env::var("BARE_SERVICE").ok().filter(|s| !s.is_empty());
+    if command == "status" && unit_flag.is_none() && env_unit.is_none() {
+        return status_all(&out);
+    }
+    let unit = resolve(unit_flag)?;
     match command {
         "status" => {
             status(&unit, &out);
@@ -752,5 +956,66 @@ ExecStart={ path=/home/me/bare-engine/target/release/bare ; argv[]=/home/me/bare
         assert_eq!(duration(192), "3m 12s");
         assert_eq!(duration(4980), "1h 23m");
         assert_eq!(duration(200_000), "2d 7h");
+    }
+
+    #[test]
+    fn flag_and_model_handle_equals_and_boolean_serve_flags() {
+        let mut u = unit();
+        u.argv = "bare serve --nvfp4-kv --show-thinking --mode=fast --port=8082 /home/me/models/Muse-Glimmer-1.5-30B-NVFP4"
+            .split(' ')
+            .map(String::from)
+            .collect();
+        assert_eq!(u.flag("--port"), Some("8082"));
+        assert_eq!(u.flag("--mode"), Some("fast"));
+        assert_eq!(u.endpoint(), ("127.0.0.1".to_owned(), 8082));
+        assert_eq!(u.model(), "Muse-Glimmer-1.5-30B-NVFP4");
+    }
+
+    #[test]
+    fn multi_status_shows_all_units_and_manual_servers() {
+        let qwen = unit();
+        let muse = Unit::parse(
+            "bare-muse.service",
+            "LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=1234\nActiveEnterTimestampMonotonic=5000000\nUnitFileState=enabled\nFragmentPath=/home/me/.config/systemd/user/bare-muse.service\nExecStart={ path=/home/me/bare ; argv[]=/home/me/bare serve /home/me/models/Muse-Glimmer-1.5-30B-NVFP4 --drafter dflash2 --mode fast --port 8082 ; }",
+        );
+        let statuses = [
+            UnitStatus { unit: &qwen, up: Some(4980), answers: true },
+            UnitStatus { unit: &muse, up: Some(120), answers: true },
+        ];
+        let rows = multi_status_rows(&statuses, &[], 93);
+        let text: Vec<String> = rows.iter().map(Row::plain).collect();
+        let joined = text.join("\n");
+        assert!(text[1].starts_with("   BARE / SERVICES"), "{joined}");
+        assert!(text[1].ends_with("● 2 running"), "{joined}");
+        assert!(joined.contains("bare-qwen4.service"), "{joined}");
+        assert!(joined.contains("http://127.0.0.1:8080   ● answering"), "{joined}");
+        assert!(joined.contains("Qwen4-35B-A3B · hermes LoRA"), "{joined}");
+        assert!(joined.contains("bare-muse.service"), "{joined}");
+        assert!(joined.contains("http://127.0.0.1:8082   ● answering"), "{joined}");
+        assert!(joined.contains("Muse-Glimmer-1.5-30B-NVFP4"), "{joined}");
+        assert!(joined.contains("bare service --unit <name> restart"), "{joined}");
+        assert!(rows.iter().all(|r| r.width() <= 93), "{joined}");
+
+        let mut stopped = muse.clone();
+        stopped.active = "inactive".into();
+        stopped.sub = "dead".into();
+        let mixed = [
+            UnitStatus { unit: &qwen, up: Some(4980), answers: true },
+            UnitStatus { unit: &stopped, up: None, answers: false },
+        ];
+        let manual = [MonitorTarget {
+            url: "http://127.0.0.1:8084".into(),
+            authority: "127.0.0.1:8084".into(),
+            port: 8084,
+            model: Some("Inkling-30B".into()),
+        }];
+        let mixed_rows = multi_status_rows(&mixed, &manual, 80);
+        let mixed_text: Vec<String> = mixed_rows.iter().map(Row::plain).collect();
+        let mixed_joined = mixed_text.join("\n");
+        assert!(mixed_text[1].ends_with("● 2/3 running"), "{mixed_joined}");
+        assert!(mixed_joined.contains("manual · 127.0.0.1:8084"), "{mixed_joined}");
+        assert!(mixed_joined.contains("Inkling-30B"), "{mixed_joined}");
+        assert!(mixed_joined.contains("started by hand (not a systemd unit)"), "{mixed_joined}");
+        assert!(mixed_rows.iter().all(|r| r.width() <= 80), "{mixed_joined}");
     }
 }
