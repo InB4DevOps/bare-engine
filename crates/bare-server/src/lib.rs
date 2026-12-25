@@ -17,6 +17,7 @@ mod power;
 #[cfg(target_os = "linux")]
 pub use power::GpuPowerReader;
 mod refusal_guard;
+mod responses;
 // Share the runtime affinity implementation without changing workspace dependencies.
 #[path = "../../bare-runtime/src/affinity.rs"]
 mod affinity;
@@ -64,7 +65,7 @@ pub struct ServeConfig {
     pub keep_alive_timeout: Duration,
     /// Hard cap on requests served over one connection, kept-alive or not.
     pub max_requests_per_connection: usize,
-    /// Requests whose `Content-Length` exceeds this are answered `413` unread.
+    /// Requests whose `Content-Length` or decoded chunked body exceeds this are answered `413`.
     pub max_body_bytes: usize,
     /// `Access-Control-Allow-Origin` value; `None` sends no CORS headers and answers
     /// `OPTIONS` with `405`.
@@ -761,6 +762,11 @@ fn reject_visual_request(body: &[u8], rejection: Option<&str>) -> Result<(), Str
                 .iter()
                 .any(|message| has_visual_content(&message["content"]))
         })
+        || raw["input"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| has_visual_content(&item["content"]) || has_visual_content(&item["output"]))
+        })
     {
         return Err(rejection.to_owned());
     }
@@ -1174,14 +1180,7 @@ fn parse_chat_request_with_defaults<B: BatchInferenceBackend>(
     )?;
     // The resolved temperature, so `n > 1` works with a positive server default.
     validate_choices(parsed.n, parsed.stream, sampling.temperature)?;
-    let thinking = if B::strict_text_api() {
-        let kwargs = parsed.chat_template_kwargs.map(serde_json::from_value::<TemplateKwargs>)
-            .transpose().map_err(|e| format!("invalid chat_template_kwargs: {e}"))?.unwrap_or_default();
-        ChatTemplateKwargs { enable_thinking: kwargs.enable_thinking, ..Default::default() }
-    } else {
-        parsed.chat_template_kwargs.map(serde_json::from_value::<ChatTemplateKwargs>)
-            .transpose().map_err(|e| format!("invalid chat_template_kwargs: {e}"))?.unwrap_or_default()
-    };
+    let thinking = ChatTemplateKwargs::from_request(parsed.chat_template_kwargs, B::strict_text_api())?;
     let reasoning_effort = thinking.resolve(
         parsed.enable_thinking,
         parsed.reasoning_effort.as_ref(),
@@ -1287,6 +1286,20 @@ struct ChatTemplateKwargs {
 }
 
 impl ChatTemplateKwargs {
+    /// Strict text backends reject kwargs their template does not take.
+    fn from_request(kwargs: Option<Value>, strict: bool) -> Result<Self, String> {
+        let Some(kwargs) = kwargs else {
+            return Ok(Self::default());
+        };
+        if strict {
+            serde_json::from_value::<TemplateKwargs>(kwargs)
+                .map(|kwargs| Self { enable_thinking: kwargs.enable_thinking, ..Default::default() })
+        } else {
+            serde_json::from_value(kwargs)
+        }
+        .map_err(|e| format!("invalid chat_template_kwargs: {e}"))
+    }
+
     fn resolve(
         &self,
         enable_thinking: Option<bool>,
@@ -1449,6 +1462,8 @@ struct RequestHead {
     version: String,
     headers: HashMap<String, String>,
     content_len: usize,
+    /// The body uses `Transfer-Encoding: chunked`; `content_len` is then zero.
+    chunked: bool,
 }
 
 impl RequestHead {
@@ -1500,7 +1515,10 @@ impl HttpError {
 
 const BAD_REQUEST: &str = "400 Bad Request";
 const REQUEST_TIMEOUT: &str = "408 Request Timeout";
+const PAYLOAD_TOO_LARGE: &str = "413 Payload Too Large";
 const HEADERS_TOO_LARGE: &str = "431 Request Header Fields Too Large";
+/// Longest accepted chunk-size line, including any chunk extension.
+const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 
 fn request_read_error(error: std::io::Error, stage: &str) -> HttpError {
     match error.kind() {
@@ -1522,13 +1540,13 @@ enum Line {
 /// Reads one `\n`-terminated line of at most `limit` bytes (terminator included) without
 /// ever buffering more than `limit + 1` bytes, so a line with no newline cannot grow
 /// memory without bound.
-fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> Result<Line, HttpError> {
+fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize, stage: &str) -> Result<Line, HttpError> {
     let mut buf = Vec::new();
     reader
         .by_ref()
         .take(limit as u64 + 1)
         .read_until(b'\n', &mut buf)
-        .map_err(|error| request_read_error(error, "request headers"))?;
+        .map_err(|error| request_read_error(error, stage))?;
     Ok(if buf.last() == Some(&b'\n') && buf.len() <= limit {
         Line::Complete(buf)
     } else if buf.len() > limit {
@@ -1544,7 +1562,7 @@ fn trim_line_end(line: &[u8]) -> &[u8] {
 }
 
 fn read_request_head(reader: &mut impl BufRead) -> Result<RequestHead, HttpError> {
-    let req_line = match read_bounded_line(reader, MAX_REQUEST_LINE_BYTES)? {
+    let req_line = match read_bounded_line(reader, MAX_REQUEST_LINE_BYTES, "request headers")? {
         Line::Complete(line) => line,
         Line::TooLong => {
             return Err(HttpError::new(
@@ -1572,10 +1590,11 @@ fn read_request_head(reader: &mut impl BufRead) -> Result<RequestHead, HttpError
 
     let mut headers = HashMap::new();
     let mut content_len: Option<usize> = None;
+    let mut transfer_encoding: Option<String> = None;
     let (mut header_bytes, mut header_count) = (0usize, 0usize);
     loop {
         let remaining = MAX_HEADER_BYTES - header_bytes;
-        let line = match read_bounded_line(reader, remaining)? {
+        let line = match read_bounded_line(reader, remaining, "request headers")? {
             Line::Complete(line) => line,
             Line::TooLong => {
                 return Err(HttpError::new(
@@ -1605,12 +1624,14 @@ fn read_request_head(reader: &mut impl BufRead) -> Result<RequestHead, HttpError
         let key = k.trim().to_ascii_lowercase();
         let val = v.trim().to_string();
         match key.as_str() {
-            "transfer-encoding" => {
-                return Err(HttpError::new(
-                    "501 Not Implemented",
-                    "Transfer-Encoding is not supported; send Content-Length",
-                ))
-            }
+            // Repeated headers form one list of codings.
+            "transfer-encoding" => match &mut transfer_encoding {
+                Some(codings) => {
+                    codings.push(',');
+                    codings.push_str(&val);
+                }
+                None => transfer_encoding = Some(val.clone()),
+            },
             "content-length" => {
                 let len = (!val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()))
                     .then(|| val.parse::<usize>().ok())
@@ -1626,12 +1647,32 @@ fn read_request_head(reader: &mut impl BufRead) -> Result<RequestHead, HttpError
         headers.insert(key, val);
     }
 
+    if let Some(codings) = &transfer_encoding {
+        // RFC 9112 section 6.1: ambiguous framing is how requests are smuggled.
+        if content_len.is_some() {
+            return Err(HttpError::new(
+                BAD_REQUEST,
+                "Transfer-Encoding and Content-Length cannot be combined",
+            ));
+        }
+        if !codings.eq_ignore_ascii_case("chunked") {
+            return Err(HttpError::new(
+                "501 Not Implemented",
+                "unsupported Transfer-Encoding; send chunked or Content-Length",
+            ));
+        }
+        if version != "HTTP/1.1" {
+            return Err(HttpError::new(BAD_REQUEST, "Transfer-Encoding requires HTTP/1.1"));
+        }
+    }
+
     Ok(RequestHead {
         method,
         path,
         version,
         headers,
         content_len: content_len.unwrap_or(0),
+        chunked: transfer_encoding.is_some(),
     })
 }
 
@@ -1642,7 +1683,7 @@ fn read_request_body(
 ) -> Result<Vec<u8>, HttpError> {
     if content_len > max_body_bytes {
         return Err(HttpError::new(
-            "413 Payload Too Large",
+            PAYLOAD_TOO_LARGE,
             format!("request body of {content_len} bytes exceeds the {max_body_bytes}-byte limit"),
         ));
     }
@@ -1651,6 +1692,101 @@ fn read_request_body(
         .read_exact(&mut body)
         .map_err(|error| request_read_error(error, "request body"))?;
     Ok(body)
+}
+
+/// Reads one line of chunked framing, without its mandatory `\r\n`.
+fn read_chunk_line(
+    reader: &mut impl BufRead,
+    limit: usize,
+    too_long: impl FnOnce() -> HttpError,
+) -> Result<Vec<u8>, HttpError> {
+    match read_bounded_line(reader, limit, "request body")? {
+        Line::Complete(mut line) => {
+            if !line.ends_with(b"\r\n") || line[..line.len() - 2].contains(&b'\r') {
+                return Err(HttpError::new(BAD_REQUEST, "chunked body lines must end with CRLF"));
+            }
+            line.truncate(line.len() - 2);
+            Ok(line)
+        }
+        Line::TooLong => Err(too_long()),
+        Line::Eof => Err(HttpError::new(BAD_REQUEST, "chunked body ended unexpectedly")),
+    }
+}
+
+/// The size in a `chunk-size [ BWS ";" chunk-ext ]` line; sizes beyond `usize` saturate.
+fn parse_chunk_size(line: &[u8]) -> Result<usize, HttpError> {
+    let digits = match line.iter().position(|&b| b == b';') {
+        Some(end) => line[..end].trim_ascii_end(),
+        None => line,
+    };
+    // `from_str_radix` alone would also accept a leading `+`.
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return Err(HttpError::new(BAD_REQUEST, "invalid chunk size"));
+    }
+    let digits = std::str::from_utf8(digits).expect("hex digits are ASCII");
+    Ok(usize::from_str_radix(digits, 16).unwrap_or(usize::MAX))
+}
+
+/// Decodes a `Transfer-Encoding: chunked` body of at most `max_body_bytes`, through its
+/// trailers, which are checked and discarded. `admit` sees the decoded size including each
+/// chunk before that chunk is read, so the caller can extend its deadline.
+fn read_chunked_body<R: BufRead>(
+    reader: &mut R,
+    max_body_bytes: usize,
+    mut admit: impl FnMut(&mut R, usize),
+) -> Result<Vec<u8>, HttpError> {
+    let mut body = Vec::new();
+    loop {
+        let line = read_chunk_line(reader, MAX_CHUNK_LINE_BYTES, || {
+            HttpError::new(BAD_REQUEST, format!("chunk size line exceeds {MAX_CHUNK_LINE_BYTES} bytes"))
+        })?;
+        let size = parse_chunk_size(&line)?;
+        if size == 0 {
+            break;
+        }
+        if size > max_body_bytes - body.len() {
+            return Err(HttpError::new(
+                PAYLOAD_TOO_LARGE,
+                format!("chunked request body exceeds the {max_body_bytes}-byte limit"),
+            ));
+        }
+        admit(reader, body.len() + size);
+        // Grows with the bytes received, never ahead of them to the declared size.
+        let read = reader
+            .by_ref()
+            .take(size as u64)
+            .read_to_end(&mut body)
+            .map_err(|error| request_read_error(error, "request body"))?;
+        if read != size {
+            return Err(HttpError::new(BAD_REQUEST, "chunked body ended unexpectedly"));
+        }
+        let mut end = [0u8; 2];
+        reader.read_exact(&mut end).map_err(|error| request_read_error(error, "request body"))?;
+        if end != *b"\r\n" {
+            return Err(HttpError::new(BAD_REQUEST, "chunk data must end with CRLF"));
+        }
+    }
+
+    let (mut trailer_bytes, mut trailer_count) = (0usize, 0usize);
+    loop {
+        let line = read_chunk_line(reader, MAX_HEADER_BYTES - trailer_bytes, || {
+            HttpError::new(HEADERS_TOO_LARGE, format!("request trailers exceed {MAX_HEADER_BYTES} bytes"))
+        })?;
+        if line.is_empty() {
+            return Ok(body);
+        }
+        trailer_bytes += line.len() + 2;
+        trailer_count += 1;
+        if trailer_count > MAX_HEADER_COUNT {
+            return Err(HttpError::new(
+                HEADERS_TOO_LARGE,
+                format!("more than {MAX_HEADER_COUNT} request trailers"),
+            ));
+        }
+        if !line.contains(&b':') {
+            return Err(HttpError::new(BAD_REQUEST, "malformed request trailer"));
+        }
+    }
 }
 
 thread_local! {
@@ -1836,8 +1972,16 @@ fn client_disconnected(stream: &TcpStream) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Protocol {
     OpenAi,
+    Responses,
     Anthropic,
     CountTokens,
+}
+
+impl Protocol {
+    /// Whether errors use OpenAI's envelope rather than Anthropic's.
+    fn openai_errors(self) -> bool {
+        matches!(self, Self::OpenAi | Self::Responses)
+    }
 }
 
 pub fn serve_http(
@@ -2025,6 +2169,7 @@ impl RequestPolicy {
 enum PostRoute {
     Completions,
     Chat,
+    Responses,
     Messages { count_only: bool },
 }
 
@@ -2109,10 +2254,11 @@ fn handle_connection<B: BatchInferenceBackend>(
             (head.method.as_str(), head.path.as_str()),
             (
                 "POST",
-                "/v1/completions" | "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens"
+                "/v1/completions" | "/v1/chat/completions" | "/v1/responses" | "/v1/messages"
+                    | "/v1/messages/count_tokens"
             )
         );
-        if !is_post && head.content_len > 0 {
+        if !is_post && (head.content_len > 0 || head.chunked) {
             keep = false; // never reuse with body bytes we did not read
         }
         set_keep_alive(keep);
@@ -2136,6 +2282,7 @@ fn handle_connection<B: BatchInferenceBackend>(
     let route = match (head.method.as_str(), head.path.as_str()) {
         ("POST", "/v1/completions") => PostRoute::Completions,
         ("POST", "/v1/chat/completions") => PostRoute::Chat,
+        ("POST", "/v1/responses") => PostRoute::Responses,
         ("POST", "/v1/messages" | "/v1/messages/count_tokens") => PostRoute::Messages {
             count_only: head.path.ends_with("/count_tokens"),
         },
@@ -2181,12 +2328,21 @@ fn handle_connection<B: BatchInferenceBackend>(
     };
 
     // Keep any body bytes already buffered with the headers.
-    let body_deadline = Instant::now() + config.body_timeout(head.content_len.min(config.max_body_bytes));
+    let body_started = Instant::now();
+    let body_deadline = body_started + config.body_timeout(head.content_len.min(config.max_body_bytes));
     let socket_reader = reader.get_mut();
     socket_reader.deadline = body_deadline;
     socket_reader.idle_timeout = Duration::from_secs(30);
-    let body = match read_request_body(&mut reader, head.content_len, config.max_body_bytes) {
-        Ok(body) if body.is_empty() || Instant::now() < body_deadline => body,
+    let body = if head.chunked {
+        // The total size is unknown, so each announced chunk earns its own transfer time.
+        read_chunked_body(&mut reader, config.max_body_bytes, |reader, decoded| {
+            reader.get_mut().deadline = body_started + config.body_timeout(decoded);
+        })
+    } else {
+        read_request_body(&mut reader, head.content_len, config.max_body_bytes)
+    };
+    let body = match body {
+        Ok(body) if body.is_empty() || Instant::now() < reader.get_ref().deadline => body,
         result => {
             set_keep_alive(false); // unread body bytes: the socket cannot be reused
             let error = result.err().unwrap_or_else(|| {
@@ -2286,6 +2442,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 None,
                 Protocol::OpenAi,
                 streaming,
+                &Value::Null,
                 started,
                 parse_done,
             );
@@ -2325,6 +2482,49 @@ fn handle_connection<B: BatchInferenceBackend>(
                 wire,
                 Protocol::OpenAi,
                 streaming,
+                &Value::Null,
+                started,
+                parse_done,
+            );
+        }
+        PostRoute::Responses => {
+            let parsed = reject_visual_request(&body, policy.multimodal_rejection)
+                .and_then(|()| responses::parse_with_effort(
+                    &body, B::strict_text_api(), B::default_reasoning_effort().unwrap_or(0.9),
+                    &config.sampling_defaults,
+                ))
+                .and_then(|parsed| {
+                    B::validate_response_format(&parsed.params.response_format)
+                        .map_err(|e| format!("invalid text.format: {e}"))?;
+                    let wire = policy.ordered_chat
+                        .then(|| responses::wire_chat(&body, &parsed.params))
+                        .transpose()?;
+                    Ok((parsed, wire))
+                });
+            let (parsed, wire) = match parsed {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    set_keep_alive(false); // returning closes the connection
+                    write_openai_error(&mut stream, "400 Bad Request", "invalid_request_error", &error);
+                    return;
+                }
+            };
+            streamed = parsed.stream;
+            if streamed {
+                set_keep_alive(false);
+            }
+            let Some(model_id) = preflight_model(&mut stream, catalog, &parsed.params, Protocol::Responses) else { return };
+            deliver::<B>(
+                &mut stream,
+                slot,
+                metrics,
+                &model_id,
+                &policy.validate,
+                parsed.params,
+                wire,
+                Protocol::Responses,
+                Streaming { enabled: parsed.stream, include_usage: None },
+                &parsed.echo,
                 started,
                 parse_done,
             );
@@ -2372,6 +2572,7 @@ fn handle_connection<B: BatchInferenceBackend>(
                 wire,
                 protocol,
                 Streaming { enabled: parsed.stream, include_usage: None },
+                &Value::Null,
                 started,
                 parse_done,
             );
@@ -2403,7 +2604,7 @@ fn write_openai_error(stream: &mut TcpStream, status: &str, kind: &str, message:
 /// Writes the protocol's `404 Not Found` body for an unknown `"model"`.
 fn write_model_not_found(stream: &mut TcpStream, protocol: Protocol, error: &str) {
     let message = model_not_found_message(error);
-    if protocol == Protocol::OpenAi {
+    if protocol.openai_errors() {
         let body = json!({"error":{"type":"model_not_found","code":"model_not_found","message":message}});
         write_json_response(stream, "404 Not Found", &body.to_string());
     } else {
@@ -2439,6 +2640,8 @@ fn deliver<B: BatchInferenceBackend>(
     mut wire: Option<WireChat>,
     protocol: Protocol,
     streaming: Streaming,
+    // Request settings repeated on Responses API objects; null for other protocols.
+    echo: &Value,
     started: Instant,
     parse_done: Instant,
 ) {
@@ -2457,7 +2660,7 @@ fn deliver<B: BatchInferenceBackend>(
         }
     }
     if let Err(message) = validate(&mut params) {
-        if protocol == Protocol::OpenAi {
+        if protocol.openai_errors() {
             write_openai_error(stream, "400 Bad Request", "invalid_request_error", &message);
         } else {
             write_json_response(stream, "400 Bad Request", &anthropic::error("invalid_request_error", &message).to_string());
@@ -2498,7 +2701,7 @@ fn deliver<B: BatchInferenceBackend>(
     } else if !slot.enqueue(job) {
         let status = "503 Service Unavailable";
         let message = "inference worker unavailable";
-        if protocol == Protocol::OpenAi {
+        if protocol.openai_errors() {
             write_openai_error(stream, status, "server_error", message);
         } else {
             write_json_response(stream, status, &anthropic::error("api_error", message).to_string());
@@ -2525,6 +2728,9 @@ fn deliver<B: BatchInferenceBackend>(
         ),
         Protocol::OpenAi => handle_generation(
             stream, model, is_chat, streaming, choices, rx, B::strict_text_api(), &timing,
+        ),
+        Protocol::Responses => responses::generate(
+            stream, model, thinking, streaming.enabled, ResponseEvents::new(rx), echo, &timing,
         ),
         Protocol::CountTokens => {
             let Some(ServerChunk::Count(res)) = scheduler::receive(stream, rx) else { return };
@@ -3440,14 +3646,18 @@ mod tests {
         }
     }
 
-    fn parse_raw(raw: &[u8], max_body: usize) -> Result<(RequestHead, Vec<u8>), HttpError> {
+    pub(crate) fn parse_raw(raw: &[u8], max_body: usize) -> Result<(RequestHead, Vec<u8>), HttpError> {
         let mut reader = std::io::Cursor::new(raw);
         let head = read_request_head(&mut reader)?;
-        let body = read_request_body(&mut reader, head.content_len, max_body)?;
+        let body = if head.chunked {
+            read_chunked_body(&mut reader, max_body, |_, _| {})?
+        } else {
+            read_request_body(&mut reader, head.content_len, max_body)?
+        };
         Ok((head, body))
     }
 
-    fn status_of(raw: &[u8], max_body: usize) -> &'static str {
+    pub(crate) fn status_of(raw: &[u8], max_body: usize) -> &'static str {
         match parse_raw(raw, max_body) {
             Ok(_) => "ok",
             Err(e) => e.status,
@@ -3485,7 +3695,7 @@ mod tests {
 
         assert_eq!(status_of(b"GET /health HTTP/1.1\r\nX-Unfinished: 1", 1024), "400 Bad Request");
         assert_eq!(
-            status_of(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", 1024),
+            status_of(b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n", 1024),
             "501 Not Implemented"
         );
         assert_eq!(
@@ -3881,7 +4091,7 @@ mod tests {
             &[
                 format!("POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer secret\r\nContent-Length: {}\r\n\r\n", 1u64 << 40),
                 format!("GET /health HTTP/1.1\r\nX-Big: {}\r\n\r\n", "a".repeat(MAX_HEADER_BYTES)),
-                String::from("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"),
+                String::from("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n"),
             ],
         );
         assert!(r[0].starts_with("HTTP/1.1 413 Payload Too Large"), "{}", r[0]);
@@ -4103,7 +4313,7 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use super::tests::PanicFixture;
+    use super::tests::{parse_raw, status_of, PanicFixture};
     use std::sync::Mutex;
 
     /// `requested_model` of every request a fixture ran, in order.
@@ -4244,6 +4454,199 @@ pub(crate) mod test_support {
             serve_connections(listener.incoming().take(1), PanicFixture { panics: 0 }, config).unwrap();
         });
         (addr, server)
+    }
+
+    fn chunked(body: &str) -> Vec<u8> {
+        format!("POST /v1/x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{body}").into_bytes()
+    }
+
+    #[test]
+    fn chunked_bodies_decode_with_extensions_and_trailers() {
+        for (raw, expected) in [
+            ("0\r\n\r\n", ""),
+            ("4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n", "Wikipedia"),
+            ("4;a=b\r\nWiki\r\n5 ; c=\"d\"\r\npedia\r\n0;last\r\n\r\n", "Wikipedia"),
+            ("004\r\nWiki\r\n00\r\nX-Sum: 1\r\nContent-Length: 99\r\n\r\n", "Wiki"),
+            ("a\r\n0123456789\r\nA\r\n\r\n0\r\n\r\nabc\r\n0\r\n\r\n", "0123456789\r\n0\r\n\r\nabc"),
+        ] {
+            let (head, body) = parse_raw(&chunked(raw), 1024).ok().unwrap();
+            assert!(head.chunked);
+            assert_eq!(std::str::from_utf8(&body).unwrap(), expected, "{raw:?}");
+        }
+        for coding in ["Chunked", "CHUNKED", "  chunked  "] {
+            let raw = format!("POST / HTTP/1.1\r\ntransfer-encoding:{coding}\r\n\r\n2\r\nhi\r\n0\r\n\r\n");
+            assert_eq!(parse_raw(raw.as_bytes(), 2).ok().unwrap().1, b"hi", "{coding:?}");
+        }
+        // Decoding stops exactly after the trailers, where the next request begins.
+        let mut reader = std::io::Cursor::new(&b"2\r\nhi\r\n0\r\nA: b\r\n\r\nGET /"[..]);
+        let mut admitted = Vec::new();
+        assert_eq!(read_chunked_body(&mut reader, 9, |_, n| admitted.push(n)).unwrap(), b"hi");
+        assert_eq!(admitted, [2]);
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "GET /");
+    }
+
+    #[test]
+    fn unsupported_or_ambiguous_transfer_encodings_are_rejected() {
+        for coding in ["gzip", "gzip, chunked", "chunked, gzip", "chunked, chunked", "identity", "", "xchunked"] {
+            let raw = format!("POST / HTTP/1.1\r\nTransfer-Encoding: {coding}\r\n\r\n0\r\n\r\n");
+            assert_eq!(status_of(raw.as_bytes(), 1024), "501 Not Implemented", "{coding:?}");
+        }
+        for (headers, status) in [
+            ("Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked", "501 Not Implemented"),
+            ("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked", "501 Not Implemented"),
+            ("Transfer-Encoding: chunked\r\nContent-Length: 5", BAD_REQUEST),
+            ("Content-Length: 5\r\nTransfer-Encoding: chunked", BAD_REQUEST),
+            ("Content-Length: 0\r\nTransfer-Encoding: gzip", BAD_REQUEST),
+        ] {
+            let raw = format!("POST / HTTP/1.1\r\n{headers}\r\n\r\n0\r\n\r\n");
+            assert_eq!(status_of(raw.as_bytes(), 1024), status, "{headers:?}");
+        }
+        assert_eq!(status_of(b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 9), BAD_REQUEST);
+    }
+
+    #[test]
+    fn malformed_chunks_are_rejected() {
+        for raw in [
+            "",
+            "\r\n",
+            "4",
+            "4\r\nWi",
+            "4\r\nWiki",
+            "4\r\nWiki\r\n",
+            "4\r\nWiki\r\n0\r\n",
+            "4\nWiki\r\n0\r\n\r\n",
+            "4\r\nWiki\n0\r\n\r\n",
+            "4\r\nWiki\r\n0\n\r\n",
+            "4\r\nWiki\r\n0\r\n\n",
+            "4\r\nWikipedia\r\n0\r\n\r\n",
+            "+4\r\nWiki\r\n0\r\n\r\n",
+            "-4\r\nWiki\r\n0\r\n\r\n",
+            "0x4\r\nWiki\r\n0\r\n\r\n",
+            " 4\r\nWiki\r\n0\r\n\r\n",
+            "4 \r\nWiki\r\n0\r\n\r\n",
+            "4 4\r\nWiki\r\n0\r\n\r\n",
+            ";x\r\n\r\n",
+            "4;a\rb\r\nWiki\r\n0\r\n\r\n",
+            "g\r\nWiki\r\n0\r\n\r\n",
+            "0\r\nno-colon\r\n\r\n",
+        ] {
+            assert_eq!(status_of(&chunked(raw), 1024), BAD_REQUEST, "{raw:?}");
+        }
+        let long_extension = format!("1;{}\r\na\r\n0\r\n\r\n", "x".repeat(MAX_CHUNK_LINE_BYTES));
+        assert_eq!(status_of(&chunked(&long_extension), 1024), BAD_REQUEST);
+        let many = format!("0\r\n{}\r\n", "A: b\r\n".repeat(MAX_HEADER_COUNT + 1));
+        assert_eq!(status_of(&chunked(&many), 1024), HEADERS_TOO_LARGE);
+        let long = format!("0\r\nA: {}\r\n\r\n", "b".repeat(MAX_HEADER_BYTES));
+        assert_eq!(status_of(&chunked(&long), 1024), HEADERS_TOO_LARGE);
+    }
+
+    #[test]
+    fn oversized_chunks_are_rejected_before_their_data() {
+        // No chunk data follows, so only an immediate rejection yields 413.
+        for raw in [
+            "401\r\n",
+            "ffffffffffffffff\r\n",
+            "ffffffffffffffffffffffffffffffff\r\n",
+            "3ff\r\n",
+        ] {
+            let expected = if raw == "3ff\r\n" { BAD_REQUEST } else { PAYLOAD_TOO_LARGE };
+            assert_eq!(status_of(&chunked(raw), 1024), expected, "{raw:?}");
+        }
+        assert_eq!(status_of(&chunked("4\r\nWiki\r\n5\r\n"), 8), PAYLOAD_TOO_LARGE);
+        assert_eq!(status_of(&chunked("4\r\nWiki\r\n4\r\npedi\r\n0\r\n\r\n"), 8), "ok");
+        assert_eq!(status_of(&chunked("1\r\n"), 0), PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn chunked_posts_reuse_the_connection() {
+        let (addr, server) = health_server(ServeConfig {
+            keep_alive_timeout: Duration::from_secs(2),
+            ..Default::default()
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let body = json!({"messages":[{"role":"user","content":"ping"}],"input":"ping"}).to_string();
+        let (first, second) = body.split_at(10);
+        // Both requests and a third are pipelined, so a framing error would desynchronize them.
+        for path in ["/v1/chat/completions", "/v1/responses"] {
+            write!(
+                client,
+                "POST {path} HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{first}\r\n{:X};x=1\r\n{second}\r\n0\r\nX-T: 1\r\n\r\n",
+                first.len(),
+                second.len()
+            )
+            .unwrap();
+        }
+        client.write_all(b"GET /health HTTP/1.1\r\nConnection: close\r\n\r\n").unwrap();
+        for _ in 0..2 {
+            let (head, body) = read_one_response(&mut client);
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}{body}");
+            assert!(head.contains("Connection: keep-alive"), "{head}");
+            assert!(body.contains("pong"), "{body}");
+        }
+        assert_eq!(read_one_response(&mut client).1, r#"{"status":"ok"}"#);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejected_chunked_requests_close_the_connection() {
+        let config = || ServeConfig { max_body_bytes: 64, api_key: Some("secret".into()), ..Default::default() };
+        let auth = "x-api-key: secret\r\nTransfer-Encoding: chunked\r\n";
+        for (request, status) in [
+            (format!("POST /v1/responses HTTP/1.1\r\n{auth}\r\n41\r\n"), "413"),
+            (format!("POST /v1/responses HTTP/1.1\r\n{auth}\r\nzz\r\n"), "400"),
+            (format!("POST /v1/responses HTTP/1.1\r\n{auth}Content-Length: 5\r\n\r\n0\r\n\r\n"), "400"),
+            ("POST /v1/responses HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".into(), "401"),
+            (format!("POST /nope HTTP/1.1\r\n{auth}\r\n0\r\n\r\n"), "404"),
+            (format!("GET /health HTTP/1.1\r\n{auth}\r\n0\r\n\r\n"), "200"),
+        ] {
+            let (addr, server) = health_server(config());
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            // A smuggled second request must never be answered.
+            write!(client, "{request}GET /health HTTP/1.1\r\n\r\n").unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with(&format!("HTTP/1.1 {status}")), "{request}: {response}");
+            assert!(response.contains("Connection: close"), "{response}");
+            assert_eq!(response.matches("HTTP/1.1 ").count(), 1, "{response}");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn trickled_chunks_exceed_the_deadline() {
+        // Trickling whole chunks, chunk data, and an endless size line must all time out.
+        for (prefix, piece) in [("", "1\r\n \r\n"), ("64\r\n", " "), ("1;", "x")] {
+            let config = ServeConfig {
+                body_grace: Duration::from_millis(100),
+                body_min_bytes_per_sec: NonZeroUsize::new(1_000).unwrap(),
+                ..Default::default()
+            };
+            let (addr, server) = health_server(config);
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(client, "POST /v1/responses HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{prefix}").unwrap();
+            let start = Instant::now();
+            let mut writer = client.try_clone().unwrap();
+            let trickle = std::thread::spawn(move || {
+                for _ in 0..60 {
+                    std::thread::sleep(Duration::from_millis(25));
+                    if writer.write_all(piece.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 408 Request Timeout"), "{response}");
+            assert!(response.contains("request body timed out"), "{response}");
+            assert!(start.elapsed() < Duration::from_millis(1200));
+            trickle.join().unwrap();
+            server.join().unwrap();
+        }
     }
 
     #[test]
