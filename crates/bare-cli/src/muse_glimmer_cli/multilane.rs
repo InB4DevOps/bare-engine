@@ -192,10 +192,27 @@ impl MultiLaneBackend {
         if cancelled() || !event(StreamEvent::Start { prompt_tokens: ids.len(), cached_tokens }) {
             return gone();
         }
-        if !images.is_empty() {
+        if needs_vision(&images, cached_tokens) {
+            // Busy also counts as not loaded: another lane may be loading it.
+            if !self.vision.try_lock().is_ok_and(|vision| vision.is_some()) {
+                // A queued turn holds up rounds even while it runs nothing, so leave the queue.
+                drop(turn);
+                self.gate.peek(|e| e.ctx().set_current()).map_err(|e| e.to_string())?;
+                load_vision(&mut self.vision.lock().unwrap_or_else(|e| e.into_inner()), &self.dir, &self.guard)?;
+                if cancelled() {
+                    return gone();
+                }
+                turn = self.gate.turn();
+                // The new turn does not notice that a panic elsewhere cleared this lane before it.
+                if self.gate.peek(|e| e.pos(lane)) != cached_tokens {
+                    return Err("another Muse Glimmer lane failed".into());
+                }
+            }
             turn.run(|e| e.with_lane(lane, |e, _| {
+                // Never waits for a load, as every lane gets here with the encoder loaded.
                 let mut vision = self.vision.lock().unwrap_or_else(|e| e.into_inner());
-                let rows = visual_rows(&mut vision, e, &self.dir, &self.guard, &images, cached_tokens)?;
+                let vision = load_vision(&mut vision, &self.dir, &self.guard)?;
+                let rows = visual_rows(vision, e, &self.guard, &images, cached_tokens)?;
                 e.set_visual_rows(rows)
             }))?;
         }
