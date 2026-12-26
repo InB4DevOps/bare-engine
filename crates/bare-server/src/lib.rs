@@ -945,10 +945,15 @@ pub trait InferenceBackend {
     fn generate_cancellable(
         &mut self,
         params: &GenerateParams,
-        _cancelled: &dyn Fn() -> bool,
+        cancelled: &dyn Fn() -> bool,
         on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<GenerateStats, String> {
-        self.generate_stream(params, on_event)
+        if cancelled() {
+            return Ok(GenerateStats::default());
+        }
+        let event_sink = on_event;
+        let mut checked_event = |event| !cancelled() && event_sink(event);
+        self.generate_stream(params, &mut checked_event)
     }
 }
 
@@ -3312,6 +3317,40 @@ mod tests {
             event(StreamEvent::Content(format!("effort={} stop={:?} budget={}", params.reasoning_effort, params.stop, params.max_tokens)));
             Ok(GenerateStats { completion_tokens: 1, finish_reason: "stop".into(), ..Default::default() })
         }
+    }
+
+    #[test]
+    fn default_cancellable_generation_honors_cancellation() {
+        use std::cell::Cell;
+
+        struct TwoEvents;
+        impl InferenceBackend for TwoEvents {
+            fn model_id(&self) -> &str { "two-events" }
+            fn generate_stream(
+                &mut self,
+                _params: &GenerateParams,
+                event: &mut dyn FnMut(StreamEvent) -> bool,
+            ) -> Result<GenerateStats, String> {
+                event(StreamEvent::Content("first".into()));
+                event(StreamEvent::Content("second".into()));
+                Ok(GenerateStats::default())
+            }
+        }
+
+        let cancelled = Cell::new(false);
+        let mut seen = 0;
+        TwoEvents
+            .generate_cancellable(
+                &GenerateParams::default(),
+                &|| cancelled.get(),
+                &mut |_| {
+                    seen += 1;
+                    cancelled.set(true);
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(seen, 1, "cancellation must be polled between events");
     }
 
     struct StrictEcho;
