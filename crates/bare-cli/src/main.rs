@@ -3585,7 +3585,9 @@ impl InferenceBackend for QwenServingBackend {
             params.max_tokens,
             &sampling,
             &mut |tokens| {
-                on_event(StreamEvent::OutputTokens(tokens.len()));
+                if !on_event(StreamEvent::OutputTokens(tokens.len())) {
+                    return false;
+                }
                 ttft_ms.get_or_insert_with(|| t_request.elapsed().as_secs_f64() * 1000.0);
                 for &token in tokens {
                     if self.stop_ids.contains(&token) {
