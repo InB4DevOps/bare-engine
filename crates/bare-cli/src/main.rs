@@ -2751,7 +2751,7 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                 if job.is_cancelled() {
                     break;
                 }
-                let params = job.choice_params(choice_idx);
+                let params = job.choice_params_cow(choice_idx);
                 if !params.response_format.is_structured() && params.image_urls.is_empty() {
                     batchable.push((job_idx, choice_idx, params));
                 } else {

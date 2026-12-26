@@ -1,5 +1,6 @@
 //! Connection-independent inference scheduling.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::TcpStream;
@@ -169,11 +170,15 @@ pub struct BatchRequest {
 
 impl BatchRequest {
     pub(crate) fn channel(
-        params: GenerateParams,
+        mut params: GenerateParams,
         choices: usize,
         count_only: bool,
         metrics: Arc<ServerMetrics>,
     ) -> (Self, ConnectionEvents) {
+        // Choice zero already has the metadata the backend needs. Normalize it at
+        // admission so the scheduler can borrow this request instead of cloning it.
+        params.choice_index = 0;
+        params.choice_count = choices;
         let (sender, receiver) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let echo = Arc::new(OnceLock::new());
@@ -243,12 +248,24 @@ impl BatchRequest {
         self.resolved_model = Some(model);
     }
 
-    pub fn choice_params(&self, index: usize) -> GenerateParams {
+    /// Borrow the normalized first choice, or clone only when choice metadata
+    /// (including the per-choice seed) has to change.
+    pub fn choice_params_cow(&self, index: usize) -> Cow<'_, GenerateParams> {
+        if index == 0
+            && self.params.choice_index == 0
+            && self.params.choice_count == self.choices
+        {
+            return Cow::Borrowed(&self.params);
+        }
         let mut params = self.params.clone();
         params.seed = params.seed.map(|seed| seed.wrapping_add(index as u64));
         params.choice_index = index;
         params.choice_count = self.choices;
-        params
+        Cow::Owned(params)
+    }
+
+    pub fn choice_params(&self, index: usize) -> GenerateParams {
+        self.choice_params_cow(index).into_owned()
     }
 
     /// Returns false when the connection stopped receiving events.
@@ -731,15 +748,16 @@ impl<B: InferenceBackend> BatchInferenceBackend for B {
                 if job.is_cancelled() {
                     break;
                 }
+                let params = job.choice_params_cow(index);
                 let result = if job.wire.is_some() {
                     self.generate_wire_stream(
-                        &job.choice_params(index),
+                        &params,
                         job.wire.as_ref(),
                         &mut |event| job.event(index, event),
                     )
                 } else {
                     self.generate_cancellable(
-                        &job.choice_params(index),
+                        &params,
                         &|| job.is_cancelled(),
                         &mut |event| job.event(index, event),
                     )
@@ -1476,6 +1494,29 @@ mod tests {
         assert_eq!(snapshot.queued_requests, 0);
         assert_eq!(snapshot.recent_requests.len(), 1);
         assert_eq!(snapshot.recent_requests[0].status, crate::monitor::RequestStatus::Error);
+    }
+
+    #[test]
+    fn choice_params_borrows_the_first_choice_and_clones_only_later_choices() {
+        use std::borrow::Cow;
+
+        let params = GenerateParams {
+            seed: Some(u64::MAX),
+            messages: vec![serde_json::json!({"role":"user","content":"history"})],
+            ..Default::default()
+        };
+        let (job, _response) =
+            BatchRequest::channel(params, 3, false, Arc::new(ServerMetrics::new()));
+
+        let first = job.choice_params_cow(0);
+        assert_eq!(first.choice_count, 3);
+        assert!(matches!(first, Cow::Borrowed(_)));
+
+        let second = job.choice_params_cow(1);
+        assert_eq!(second.choice_index, 1);
+        assert_eq!(second.choice_count, 3);
+        assert_eq!(second.seed, Some(0));
+        assert!(matches!(second, Cow::Owned(_)));
     }
 
     impl InferenceBackend for Choices {

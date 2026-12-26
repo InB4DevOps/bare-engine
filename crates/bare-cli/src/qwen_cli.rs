@@ -304,17 +304,21 @@ pub fn request_tokens(q: &LoadedQwen, params: &GenerateParams) -> Result<Vec<u32
     if !params.image_urls.is_empty() {
         return Err(String::from("qwen3_moe is text-only"));
     }
-    let text = if params.is_chat {
-        let msgs = if params.messages.is_empty() {
-            vec![serde_json::json!({"role": "user", "content": params.prompt})]
+    if params.is_chat {
+        let text = if params.messages.is_empty() {
+            render_qwen_chat(
+                &[serde_json::json!({"role": "user", "content": params.prompt})],
+                params.reasoning_effort,
+            )
         } else {
-            params.messages.clone()
+            // The renderer only reads the history; do not deep-clone it for
+            // every token-count or generation request.
+            render_qwen_chat(&params.messages, params.reasoning_effort)
         };
-        render_qwen_chat(&msgs, params.reasoning_effort)
+        q.tokenizer.encode(&text, false)
     } else {
-        params.prompt.clone()
-    };
-    q.tokenizer.encode(&text, false)
+        q.tokenizer.encode(&params.prompt, false)
+    }
 }
 
 impl InferenceBackend for QwenBackend {

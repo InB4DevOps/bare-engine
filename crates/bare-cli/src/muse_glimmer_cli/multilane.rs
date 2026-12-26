@@ -285,7 +285,7 @@ impl MultiLaneBackend {
         if !job.dispatch_choice(index) {
             return false;
         }
-        let params = job.choice_params(index);
+        let params = job.choice_params_cow(index);
         let run = || {
             self.generate(&params, job.wire.as_ref(), &|| job.is_cancelled(), &mut |e| job.event(index, e))
         };

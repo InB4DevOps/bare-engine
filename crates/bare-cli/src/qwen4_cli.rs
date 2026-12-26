@@ -1257,7 +1257,8 @@ fn parse_wire_messages_and_tools(
     let messages: Vec<ChatValue> = if let Some(w) = wire {
         serde_json::from_str(&w.messages_json).map_err(|e| e.to_string())?
     } else {
-        serde_json::from_value(Value::Array(params.messages.clone())).map_err(|e| e.to_string())?
+        let messages = serde_json::to_string(&params.messages).map_err(|e| e.to_string())?;
+        serde_json::from_str(&messages).map_err(|e| e.to_string())?
     };
     let tools: Option<Vec<ChatValue>> = if let Some(w) = wire {
         w.tools_json
@@ -1269,9 +1270,11 @@ fn parse_wire_messages_and_tools(
         params
             .tools
             .as_ref()
-            .map(|t| serde_json::from_value(Value::Array(t.clone())))
-            .transpose()
-            .map_err(|e| e.to_string())?
+            .map(|tools| {
+                let tools = serde_json::to_string(tools).map_err(|e| e.to_string())?;
+                serde_json::from_str(&tools).map_err(|e| e.to_string())
+            })
+            .transpose()?
     };
     Ok((messages, tools.filter(|t| !t.is_empty())))
 }
@@ -1578,8 +1581,10 @@ impl Qwen4ServeBackend {
             stop: Vec::new(),
             ..crate::sampling_params(params)
         };
-        let tools: Vec<Value> = params.tools.clone().unwrap_or_default();
-        let mut parser = Qwen4StreamParser::new(&tools, serve_tool_call_prefix(), effort != "off");
+        // The parser only borrows the declarations for this generation; avoid
+        // cloning the complete tool list for every request.
+        let tools = params.tools.as_deref().unwrap_or_default();
+        let mut parser = Qwen4StreamParser::new(tools, serve_tool_call_prefix(), effort != "off");
         let mut hold = Utf8Hold::default();
         let mut reasoning = Qwen4ReasoningCounter::new(effort != "off");
         let decode = |ids: &[u32]| self.text.decode(ids).ok();
@@ -2065,7 +2070,10 @@ fn qwen4_messages_json(params: &GenerateParams, wire: Option<&WireChat>) -> Stri
         return wire.messages_json.clone();
     }
     if !params.messages.is_empty() {
-        return Value::Array(params.messages.clone()).to_string();
+        // Serialize the borrowed values instead of deep-cloning the whole history
+        // into a temporary Array. Value serialization is infallible here.
+        return serde_json::to_string(&params.messages)
+            .expect("serializing serde_json values cannot fail");
     }
     serde_json::json!([{"role":"user","content":params.prompt}]).to_string()
 }
@@ -2312,7 +2320,7 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
                     job.cancel_choice(choice_idx);
                     continue;
                 }
-                let params = job.choice_params(choice_idx);
+                let params = job.choice_params_cow(choice_idx);
                 if !params.image_urls.is_empty() {
                     let _ = job.finish(choice_idx, Err(MULTIMODAL_REJECT_MESSAGE.to_string()));
                     continue;
@@ -2343,10 +2351,10 @@ impl BatchInferenceBackend for Qwen4MultiLaneServeBackend {
                         .as_ref()
                         .and_then(|wire| wire.tools_json.clone())
                         .or_else(|| {
-                            params
-                                .tools
-                                .as_ref()
-                                .map(|tools| Value::Array(tools.clone()).to_string())
+                            params.tools.as_ref().map(|tools| {
+                                serde_json::to_string(tools)
+                                    .expect("serializing serde_json values cannot fail")
+                            })
                         }),
                     tool_choice: params.tool_choice.clone(),
                     effort: params.qwen4_reasoning_effort().to_owned(),
