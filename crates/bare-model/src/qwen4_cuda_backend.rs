@@ -309,6 +309,20 @@ fn e(err: CudaError) -> String {
     err.to_string()
 }
 
+fn checked_output_bytes(n: usize) -> Result<usize, String> {
+    n.checked_mul(4)
+        .ok_or_else(|| "Qwen4 output byte length overflow".into())
+}
+
+fn checked_token(token: i32, vocab: usize) -> Result<u32, String> {
+    let token = u32::try_from(token)
+        .map_err(|_| format!("Qwen4 device returned negative token {token}"))?;
+    if token as usize >= vocab {
+        return Err(format!("Qwen4 device returned out-of-range token {token}"));
+    }
+    Ok(token)
+}
+
 /// Device address of an owned buffer or of externally bound state.
 trait DevPtr {
     fn dev(&self) -> u64;
@@ -1243,7 +1257,8 @@ impl CudaQwen4Backend {
     }
 
     fn download_out(&self, n: usize) -> Result<Vec<i32>, String> {
-        let mut raw = vec![0u8; n * 4];
+        let bytes = checked_output_bytes(n)?;
+        let mut raw = vec![0u8; bytes];
         self.net
             .io
             .out
@@ -1345,8 +1360,12 @@ impl CudaQwen4Backend {
         self.pos += n;
         self.upload_i32(|io| &mut io.pos, self.pos as i32)?;
         let argmax = self.download_out(1)?;
+        let token = argmax
+            .first()
+            .ok_or_else(|| "Qwen4 device returned no argmax token".to_string())?;
+        let token = checked_token(*token, self.net.d.vocab)?;
         Ok(Qwen4DeviceStep {
-            argmax: vec![argmax[0] as u32],
+            argmax: vec![token],
             path: Vec::new(),
             logits: full.unwrap_or(p(&self.net.io.committed)),
             logit_rows: if full.is_some() { n } else { 1 },
@@ -3089,8 +3108,12 @@ impl Qwen4Backend for CudaQwen4Backend {
                 let attended = self.attended(self.pos, 1);
                 self.pos += 1;
                 let out = self.download_out(1)?;
+                let token = out
+                    .first()
+                    .ok_or_else(|| "Qwen4 device returned no argmax token".to_string())?;
+                let token = checked_token(*token, self.net.d.vocab)?;
                 Ok(Qwen4DeviceStep {
-                    argmax: vec![out[0] as u32],
+                    argmax: vec![token],
                     path: Vec::new(),
                     logits: committed,
                     logit_rows: 1,
@@ -3107,7 +3130,10 @@ impl Qwen4Backend for CudaQwen4Backend {
                 self.last_verify = m;
                 let out = self.download_out(m)?;
                 Ok(Qwen4DeviceStep {
-                    argmax: out.iter().map(|&t| t as u32).collect(),
+                    argmax: out
+                        .iter()
+                        .map(|&t| checked_token(t, self.net.d.vocab))
+                        .collect::<Result<Vec<_>, _>>()?,
                     path: Vec::new(),
                     logits: p(&self.net.io.work),
                     logit_rows: m,
@@ -3125,7 +3151,10 @@ impl Qwen4Backend for CudaQwen4Backend {
                 self.last_verify = m;
                 let out = self.download_out(m)?;
                 Ok(Qwen4DeviceStep {
-                    argmax: out.iter().map(|&t| t as u32).collect(),
+                    argmax: out
+                        .iter()
+                        .map(|&t| checked_token(t, self.net.d.vocab))
+                        .collect::<Result<Vec<_>, _>>()?,
                     path: Vec::new(),
                     logits: p(&self.net.io.work),
                     logit_rows: m,
@@ -3141,14 +3170,23 @@ impl Qwen4Backend for CudaQwen4Backend {
                 self.upload_i32(|io| &mut io.budget, budget.min(i32::MAX as usize) as i32)?;
                 self.launch(Seq::Accept, m)?;
                 let out = self.download_out(MAX_VERIFY_B + 1)?;
-                let acc = out[MAX_VERIFY_B] as usize;
+                let acc = out
+                    .get(MAX_VERIFY_B)
+                    .ok_or_else(|| "Qwen4 device returned no acceptance count".to_string())
+                    .and_then(|&acc| {
+                        usize::try_from(acc)
+                            .map_err(|_| format!("Qwen4 device returned negative acceptance count {acc}"))
+                    })?;
                 if !(1..=m).contains(&acc) {
                     return Err(format!("Qwen4 device acceptance returned {acc} of {m}"));
                 }
                 let attended = self.attended(self.pos, m);
                 self.pos += acc;
                 Ok(Qwen4DeviceStep {
-                    argmax: out[..acc].iter().map(|&t| t as u32).collect(),
+                    argmax: out[..acc]
+                        .iter()
+                        .map(|&t| checked_token(t, self.net.d.vocab))
+                        .collect::<Result<Vec<_>, _>>()?,
                     path: Vec::new(),
                     logits: committed,
                     logit_rows: 1,
@@ -3171,7 +3209,10 @@ impl Qwen4Backend for CudaQwen4Backend {
                 let attended = self.attended(self.pos, span);
                 self.pos += acc;
                 Ok(Qwen4DeviceStep {
-                    argmax: emitted[..acc].iter().map(|&t| t as u32).collect(),
+                    argmax: emitted[..acc]
+                        .iter()
+                        .map(|&t| checked_token(t, self.net.d.vocab))
+                        .collect::<Result<Vec<_>, _>>()?,
                     path: path[..acc].iter().map(|&i| i as usize).collect(),
                     logits: committed,
                     logit_rows: 1,
@@ -3352,6 +3393,14 @@ impl Qwen4Backend for CudaQwen4Backend {
 #[cfg(test)]
 mod prefill_budget_tests {
     use super::*;
+
+    #[test]
+    fn qwen4_output_boundaries_are_checked() {
+        assert!(checked_output_bytes(usize::MAX).is_err());
+        assert!(checked_token(-1, 100).is_err());
+        assert!(checked_token(100, 100).is_err());
+        assert_eq!(checked_token(7, 100).unwrap(), 7);
+    }
 
     #[test]
     fn qwen4_profile_35b_budget() {
