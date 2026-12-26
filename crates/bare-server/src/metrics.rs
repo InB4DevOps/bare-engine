@@ -373,38 +373,330 @@ pub(crate) fn parse_meminfo_bytes(text: &str, key: &str) -> Option<u64> {
 }
 
 /// Forwards to a backend and records each request's stats.
-pub struct MetricsBackend<'a> {
-    pub inner: &'a mut dyn InferenceBackend,
+pub struct MetricsBackend<
+    'a,
+    B: InferenceBackend + ?Sized = dyn InferenceBackend + 'a,
+> {
+    pub inner: &'a mut B,
     pub metrics: &'a ServerMetrics,
 }
 
-impl InferenceBackend for MetricsBackend<'_> {
-    fn solospec_loaded(&self) -> bool {
-        self.inner.solospec_loaded()
-    }
-
-    fn max_seq_len(&self) -> Option<usize> {
-        self.inner.max_seq_len()
-    }
-
-    fn model_id(&self) -> &str {
-        self.inner.model_id()
-    }
-
-    fn generate_stream(
-        &mut self,
-        params: &GenerateParams,
-        on_event: &mut dyn FnMut(StreamEvent) -> bool,
-    ) -> Result<GenerateStats, String> {
-        let res = self.inner.generate_stream(params, on_event);
+impl<B: InferenceBackend + ?Sized> MetricsBackend<'_, B> {
+    fn record(&self, res: Result<GenerateStats, String>) -> Result<GenerateStats, String> {
         self.metrics.record(&res);
         res
+    }
+}
+
+macro_rules! forward_metrics_backend {
+    () => {
+        fn solospec_loaded(&self) -> bool {
+            self.inner.solospec_loaded()
+        }
+
+        fn max_seq_len(&self) -> Option<usize> {
+            self.inner.max_seq_len()
+        }
+
+        fn model_id(&self) -> &str {
+            self.inner.model_id()
+        }
+
+        fn request_validator(&self) -> crate::RequestValidator {
+            self.inner.request_validator()
+        }
+
+        fn listed_models(&self) -> Vec<crate::ServedModelInfo> {
+            self.inner.listed_models()
+        }
+
+        fn resolve_requested_model(&self, requested: Option<&str>) -> Result<String, String> {
+            self.inner.resolve_requested_model(requested)
+        }
+
+        fn worker_start(&mut self) {
+            self.inner.worker_start();
+        }
+
+        fn after_turn(&mut self) -> bool {
+            self.inner.after_turn()
+        }
+
+        fn set_prefill_counter(&mut self, counter: Arc<AtomicU64>) {
+            self.inner.set_prefill_counter(counter);
+        }
+
+        fn set_xray_active(&mut self, active: Arc<AtomicUsize>) {
+            self.inner.set_xray_active(active);
+        }
+
+        fn reports_xray(&self) -> bool {
+            self.inner.reports_xray()
+        }
+
+        fn multimodal_rejection(&self) -> Option<&'static str> {
+            self.inner.multimodal_rejection()
+        }
+
+        fn uses_ordered_chat(&self) -> bool {
+            self.inner.uses_ordered_chat()
+        }
+
+        fn count_wire_tokens(
+            &mut self,
+            params: &GenerateParams,
+            wire: Option<&crate::WireChat>,
+        ) -> Result<usize, String> {
+            self.inner.count_wire_tokens(params, wire)
+        }
+
+        fn generate_wire_stream(
+            &mut self,
+            params: &GenerateParams,
+            wire: Option<&crate::WireChat>,
+            on_event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            let res = self.inner.generate_wire_stream(params, wire, on_event);
+            self.record(res)
+        }
+
+        fn count_tokens_validator(&self) -> Option<crate::RequestValidator> {
+            self.inner.count_tokens_validator()
+        }
+
+        fn count_tokens(&mut self, params: &GenerateParams) -> Result<usize, String> {
+            self.inner.count_tokens(params)
+        }
+
+        fn generate_stream(
+            &mut self,
+            params: &GenerateParams,
+            on_event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            let res = self.inner.generate_stream(params, on_event);
+            self.record(res)
+        }
+
+        fn generate_cancellable(
+            &mut self,
+            params: &GenerateParams,
+            cancelled: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            let res = self.inner.generate_cancellable(params, cancelled, on_event);
+            self.record(res)
+        }
+    };
+}
+
+impl<'a> InferenceBackend for MetricsBackend<'a, dyn InferenceBackend + 'a> {
+    forward_metrics_backend!();
+}
+
+impl<B: InferenceBackend> InferenceBackend for MetricsBackend<'_, B> {
+    forward_metrics_backend!();
+
+    fn strict_text_api() -> bool {
+        B::strict_text_api()
+    }
+
+    fn default_reasoning_effort() -> Option<f32> {
+        B::default_reasoning_effort()
+    }
+
+    fn validate_response_format(format: &crate::ResponseFormat) -> Result<(), String> {
+        B::validate_response_format(format)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct ParityBackend {
+        worker_starts: usize,
+        after_turns: usize,
+        prefill_counter: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        xray_active: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    }
+
+    impl InferenceBackend for ParityBackend {
+        fn strict_text_api() -> bool {
+            true
+        }
+
+        fn default_reasoning_effort() -> Option<f32> {
+            Some(0.42)
+        }
+
+        fn validate_response_format(_format: &crate::ResponseFormat) -> Result<(), String> {
+            Err("inner response format".into())
+        }
+
+        fn model_id(&self) -> &str {
+            "parity"
+        }
+
+        fn generate_stream(
+            &mut self,
+            _params: &GenerateParams,
+            _on_event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            Ok(GenerateStats { completion_tokens: 1, ..Default::default() })
+        }
+
+        fn uses_ordered_chat(&self) -> bool {
+            true
+        }
+
+        fn reports_xray(&self) -> bool {
+            true
+        }
+
+        fn multimodal_rejection(&self) -> Option<&'static str> {
+            Some("parity rejection")
+        }
+
+        fn request_validator(&self) -> crate::RequestValidator {
+            std::sync::Arc::new(|params| {
+                params.prompt = "validated".into();
+                Ok(())
+            })
+        }
+
+        fn count_tokens_validator(&self) -> Option<crate::RequestValidator> {
+            Some(std::sync::Arc::new(|_| Ok(())))
+        }
+
+        fn listed_models(&self) -> Vec<crate::ServedModelInfo> {
+            vec![crate::ServedModelInfo {
+                id: "inner-catalog".into(),
+                root: None,
+                parent: None,
+            }]
+        }
+
+        fn resolve_requested_model(&self, _requested: Option<&str>) -> Result<String, String> {
+            Ok("inner-resolved".into())
+        }
+
+        fn set_prefill_counter(
+            &mut self,
+            counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        ) {
+            self.prefill_counter = Some(counter);
+        }
+
+        fn set_xray_active(&mut self, active: std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+            self.xray_active = Some(active);
+        }
+
+        fn worker_start(&mut self) {
+            self.worker_starts += 1;
+        }
+
+        fn after_turn(&mut self) -> bool {
+            self.after_turns += 1;
+            true
+        }
+
+        fn count_tokens(&mut self, _params: &GenerateParams) -> Result<usize, String> {
+            Ok(41)
+        }
+
+        fn count_wire_tokens(
+            &mut self,
+            _params: &GenerateParams,
+            _wire: Option<&crate::WireChat>,
+        ) -> Result<usize, String> {
+            Ok(42)
+        }
+
+        fn generate_wire_stream(
+            &mut self,
+            _params: &GenerateParams,
+            _wire: Option<&crate::WireChat>,
+            _on_event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            Ok(GenerateStats { completion_tokens: 2, ..Default::default() })
+        }
+
+        fn generate_cancellable(
+            &mut self,
+            _params: &GenerateParams,
+            cancelled: &dyn Fn() -> bool,
+            _on_event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<GenerateStats, String> {
+            assert!(cancelled());
+            Ok(GenerateStats { completion_tokens: 4, ..Default::default() })
+        }
+    }
+
+    #[test]
+    fn metrics_backend_forwards_capabilities_and_records_every_generation_path() {
+        let metrics = ServerMetrics::new();
+        let mut inner = ParityBackend::default();
+        {
+            let inner: &mut dyn InferenceBackend = &mut inner;
+            let mut wrapped = MetricsBackend { inner, metrics: &metrics };
+            assert!(wrapped.uses_ordered_chat());
+            assert!(wrapped.reports_xray());
+            assert_eq!(wrapped.multimodal_rejection(), Some("parity rejection"));
+            assert_eq!(wrapped.listed_models()[0].id, "inner-catalog");
+            assert_eq!(
+                wrapped.resolve_requested_model(Some("requested")).unwrap(),
+                "inner-resolved"
+            );
+
+            let mut params = GenerateParams::default();
+            wrapped.request_validator()(&mut params).unwrap();
+            assert_eq!(params.prompt, "validated");
+            assert!(wrapped.count_tokens_validator().is_some());
+            assert_eq!(wrapped.count_tokens(&params).unwrap(), 41);
+            assert_eq!(wrapped.count_wire_tokens(&params, None).unwrap(), 42);
+
+            wrapped.set_prefill_counter(std::sync::Arc::new(
+                std::sync::atomic::AtomicU64::new(0),
+            ));
+            wrapped.set_xray_active(std::sync::Arc::new(
+                std::sync::atomic::AtomicUsize::new(0),
+            ));
+            wrapped.worker_start();
+            assert!(wrapped.after_turn());
+            let mut emit = |_| true;
+            wrapped.generate_stream(&params, &mut emit).unwrap();
+            wrapped.generate_wire_stream(&params, None, &mut emit).unwrap();
+            wrapped.generate_cancellable(&params, &|| true, &mut emit).unwrap();
+        }
+        assert_eq!(inner.worker_starts, 1);
+        assert_eq!(inner.after_turns, 1);
+        assert!(inner.prefill_counter.is_some());
+        assert!(inner.xray_active.is_some());
+        assert_eq!(
+            metrics.requests_total.load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+        assert_eq!(
+            metrics.tokens_generated_total.load(std::sync::atomic::Ordering::Relaxed),
+            7
+        );
+    }
+
+    #[test]
+    fn sized_metrics_backend_forwards_associated_capabilities() {
+        assert!(<MetricsBackend<'_, ParityBackend> as InferenceBackend>::strict_text_api());
+        assert_eq!(
+            <MetricsBackend<'_, ParityBackend> as InferenceBackend>::default_reasoning_effort(),
+            Some(0.42)
+        );
+        assert_eq!(
+            <MetricsBackend<'_, ParityBackend> as InferenceBackend>::validate_response_format(
+                &crate::ResponseFormat::Text,
+            ),
+            Err("inner response format".into())
+        );
+    }
 
     /// Minimal Prometheus text-format checker: every sample belongs to a declared
     /// family, HELP precedes TYPE, names are legal and values parse as floats.
