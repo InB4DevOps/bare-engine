@@ -48,6 +48,12 @@ pub trait BareModelEngine {
     }
     /// Logits of the most recent `prefill` / `decode_step`.
     fn logits(&self) -> &[f32];
+    /// Mutable host logits when an engine can mask its row in place. `None` asks the
+    /// generation loop to use its reusable scratch row instead.
+    #[doc(hidden)]
+    fn logits_mut(&mut self) -> Option<&mut [f32]> {
+        None
+    }
     /// Make `logits` describe the last `greedy_step`, for engines that leave them on the device.
     fn sync_logits(&mut self) -> Result<(), String> {
         Ok(())
@@ -223,6 +229,26 @@ pub fn generate_prefilled_stream(
     generate_guided_stream(engine, history, first, max_new_tokens, sampling, None, on_tokens, started)
 }
 
+fn masked_choice(
+    logits: &mut [f32],
+    vocab: usize,
+    guide: &mut dyn TokenGuide,
+    greedy: bool,
+    sampling: &SamplingParams,
+    history: &TokenHistory,
+    rng: &mut Rng,
+) -> Result<u32, String> {
+    guide.mask(logits)?;
+    if !logits.iter().any(|l| l.is_finite()) {
+        return Err("no finite logits satisfy the output constraints".into());
+    }
+    Ok(if greedy {
+        argmax_f32(logits) as u32
+    } else {
+        sampling.sample(logits, vocab, history, rng)
+    })
+}
+
 /// [`generate_prefilled_stream`] with every token accepted by `guide`. Greedy predictions it
 /// allows cost nothing extra, so speculation keeps its speed.
 #[allow(clippy::too_many_arguments)]
@@ -238,6 +264,9 @@ pub fn generate_guided_stream(
 ) -> Result<GenOutput, String> {
     let mut rng = Rng::from_seed(sampling.seed);
     let vocab = engine.vocab_size();
+    // Engines without mutable host logits still pay one row copy, but not one allocation per
+    // constrained token. Engines with mutable storage mask in place and avoid the copy too.
+    let mut guided_logits = Vec::new();
     let mut pick = |engine: &mut dyn BareModelEngine,
                     greedy_tok: u32,
                     history: &TokenHistory,
@@ -252,16 +281,28 @@ pub fn generate_guided_stream(
             });
         };
         engine.sync_logits()?;
-        let mut logits = engine.logits()[..vocab].to_vec();
-        guide.mask(&mut logits)?;
-        if !logits.iter().any(|l| l.is_finite()) {
-            return Err("no finite logits satisfy the output constraints".into());
+        if engine.logits().len() < vocab {
+            return Err("logits row is shorter than the model vocabulary".into());
         }
-        Ok(if greedy {
-            argmax_f32(&logits) as u32
-        } else {
-            sampling.sample(&logits, vocab, history, &mut rng)
-        })
+        if let Some(logits) = engine.logits_mut() {
+            let logits = logits
+                .get_mut(..vocab)
+                .ok_or_else(|| String::from("logits row is shorter than the model vocabulary"))?;
+            return masked_choice(logits, vocab, &mut **guide, greedy, sampling, history, &mut rng);
+        }
+        if guided_logits.len() < vocab {
+            guided_logits.resize(vocab, 0.0);
+        }
+        guided_logits[..vocab].copy_from_slice(&engine.logits()[..vocab]);
+        masked_choice(
+            &mut guided_logits[..vocab],
+            vocab,
+            &mut **guide,
+            greedy,
+            sampling,
+            history,
+            &mut rng,
+        )
     };
     let max_new_tokens = max_new_tokens.min(engine.remaining_output_tokens());
     let mut next = pick(engine, first, &history, &mut guide)?;
@@ -433,7 +474,90 @@ impl SpecTargetEngine for InklingEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::ModelKind;
+    use super::{generate_guided_stream, BareModelEngine, ModelKind, TokenGuide};
+    use crate::sampling::{SamplingParams, TokenHistory};
+    use std::time::Instant;
+
+    struct ShortLogits {
+        logits: [f32; 3],
+    }
+
+    impl BareModelEngine for ShortLogits {
+        fn model_type(&self) -> &'static str {
+            "short-logits-test"
+        }
+        fn eos_token_id(&self) -> u32 {
+            u32::MAX
+        }
+        fn vocab_size(&self) -> usize {
+            4
+        }
+        fn max_seq_len(&self) -> usize {
+            8
+        }
+        fn pos(&self) -> usize {
+            0
+        }
+        fn reset_caches(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn prefix_reuse_len(&self, _: &[u32]) -> usize {
+            0
+        }
+        fn prefill(&mut self, _: &[u32]) -> Result<u32, String> {
+            Ok(0)
+        }
+        fn decode_step(&mut self, _: u32) -> Result<u32, String> {
+            Ok(0)
+        }
+        fn logits(&self) -> &[f32] {
+            &self.logits
+        }
+    }
+
+    struct OnlyTokenOne;
+
+    impl TokenGuide for OnlyTokenOne {
+        fn restricts(&self) -> bool {
+            true
+        }
+        fn allows(&self, token: u32) -> bool {
+            token == 1
+        }
+        fn mask(&mut self, logits: &mut [f32]) -> Result<(), String> {
+            for (token, logit) in logits.iter_mut().enumerate() {
+                if token != 1 {
+                    *logit = f32::NEG_INFINITY;
+                }
+            }
+            Ok(())
+        }
+        fn accept(&mut self, _: u32) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn guided_generation_reports_short_logits_rows() {
+        let mut engine = ShortLogits { logits: [0.0; 3] };
+        let mut guide = OnlyTokenOne;
+        let guide: &mut dyn TokenGuide = &mut guide;
+        let mut on_tokens = |_: &[u32]| true;
+        let result = generate_guided_stream(
+            &mut engine,
+            TokenHistory::default(),
+            0,
+            0,
+            &SamplingParams::default(),
+            Some(guide),
+            &mut on_tokens,
+            Instant::now(),
+        );
+        match result {
+            Err(error) => assert!(error.contains("shorter than the model vocabulary"), "{error}"),
+            Ok(_) => panic!("a short logits row must not be accepted"),
+        }
+    }
 
     #[test]
     fn detects_qwen4_model_types() {
