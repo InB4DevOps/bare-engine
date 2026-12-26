@@ -494,7 +494,7 @@ impl InklingBatchEngine {
                 tok
             }
         };
-        let pos = engine.pos;
+        let pos = engine.pos();
         let mut pages = Vec::new();
         self.pool.ensure(slot, &mut pages, pos + MAX_VERIFY_B)?;
         let tc = &engine.cfg.text_config;

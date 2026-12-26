@@ -2808,13 +2808,13 @@ impl BatchInferenceBackend for MultiLaneBareBackend {
                 let sampling = sampling_params(params);
                 let max_new = params
                     .max_tokens
-                    .min(self.inner.engine.max_seq_len.saturating_sub(prompt_tokens));
+                    .min(self.inner.engine.max_seq_len().saturating_sub(prompt_tokens));
                 if max_new == 0 {
                     let _ = job.finish(
                         *choice_idx,
                         Err(format!(
                             "prompt of {prompt_tokens} tokens leaves no room in max_seq_len {}",
-                            self.inner.engine.max_seq_len
+                            self.inner.engine.max_seq_len()
                         )),
                     );
                     continue;
@@ -3112,11 +3112,11 @@ impl InferenceBackend for BareBackend {
 
         let max_new = params
             .max_tokens
-            .min(self.engine.max_seq_len.saturating_sub(prompt_tokens));
+            .min(self.engine.max_seq_len().saturating_sub(prompt_tokens));
         if max_new == 0 {
             return Err(format!(
                 "prompt of {prompt_tokens} tokens leaves no room in max_seq_len {}",
-                self.engine.max_seq_len
+                self.engine.max_seq_len()
             ));
         }
 
@@ -4247,7 +4247,7 @@ fn run_serve(args: &[String]) -> Result<(), String> {
         load_inkling_backend(dir, &engine_options, prefix_slots, batch_lanes, ssd)?;
     let use_spec = engine_options.use_spec;
     let draft_steps = engine_options.draft_steps;
-    let eff_max_seq_len = backend.engine.max_seq_len;
+    let eff_max_seq_len = backend.engine.max_seq_len();
     let batch = if batch_lanes > 1 {
         Some(InklingBatchEngine::new(
             &backend.engine,

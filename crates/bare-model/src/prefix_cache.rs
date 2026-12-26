@@ -463,20 +463,20 @@ impl ssd_cache::SsdStateSource for InklingDrafterSsdRef<'_> {
         let eng_bytes = self.engine.ssd_payload_bytes(pos);
         let ds_bytes: usize = self
             .dspark
-            .map_or(0, |d| d.ssd_ctx_regions(self.engine.max_seq_len, pos).iter().map(|r| r.1).sum());
+            .map_or(0, |d| d.ssd_ctx_regions(self.engine.max_seq_len(), pos).iter().map(|r| r.1).sum());
         eng_bytes + ds_bytes
     }
 
     fn ssd_gather(&self, dst: u64) -> Result<(), String> {
         self.engine.ctx().set_current().map_err(|e| e.to_string())?;
         let mut off = 0u64;
-        for (src, _, bytes) in self.engine.ssd_regions(self.engine.pos) {
+        for (src, _, bytes) in self.engine.ssd_regions(self.engine.pos()) {
             bare_cuda::copy_device_async(dst + off, src, bytes, self.engine.stream())
                 .map_err(|e| e.to_string())?;
             off += bytes as u64;
         }
         if let Some(d) = self.dspark {
-            for (src, bytes) in d.ssd_ctx_regions(self.engine.max_seq_len, self.engine.pos) {
+            for (src, bytes) in d.ssd_ctx_regions(self.engine.max_seq_len(), self.engine.pos()) {
                 bare_cuda::copy_device_async(dst + off, src, bytes, self.engine.stream())
                     .map_err(|e| e.to_string())?;
                 off += bytes as u64;
@@ -509,7 +509,7 @@ impl ssd_cache::SsdStateSource for InklingDrafterSsdMut<'_> {
         let eng_bytes = self.engine.ssd_payload_bytes(pos);
         let ds_bytes: usize = self
             .dspark
-            .map_or(0, |d| d.ssd_ctx_regions(self.engine.max_seq_len, pos).iter().map(|r| r.1).sum());
+            .map_or(0, |d| d.ssd_ctx_regions(self.engine.max_seq_len(), pos).iter().map(|r| r.1).sum());
         eng_bytes + ds_bytes
     }
 
@@ -522,7 +522,7 @@ impl ssd_cache::SsdStateSource for InklingDrafterSsdMut<'_> {
         self.engine.ssd_scatter(src, pos, tokens)?;
         if let Some(d) = self.dspark {
             let mut off = eng_bytes as u64;
-            for (dst, bytes) in d.ssd_ctx_regions(self.engine.max_seq_len, pos) {
+            for (dst, bytes) in d.ssd_ctx_regions(self.engine.max_seq_len(), pos) {
                 bare_cuda::copy_device_async(dst, src + off, bytes, self.engine.stream())
                     .map_err(|e| e.to_string())?;
                 off += bytes as u64;
@@ -654,7 +654,7 @@ impl PrefixCache {
     ) -> Result<(), String> {
         let src = InklingDrafterSsdRef { engine, dspark: drafter };
         if let Some(tokens) = visual_tokens {
-            if tokens.len() != engine.pos {
+            if tokens.len() != engine.pos() {
                 return Err("visual checkpoint does not match the committed position".into());
             }
             return PromptCheckpoint::save_state(&mut self.checkpoint, &src, tokens.to_vec(), true, self.live_adapter_fp.get());
@@ -726,7 +726,7 @@ impl PrefixStore for GpuStore<'_> {
     }
 
     fn live_nonempty(&self) -> bool {
-        self.engine.pos > 0
+        self.engine.pos() > 0
     }
 
     fn slot_reuse(&self, i: usize, prompt: &[u32], has_visual: bool) -> usize {
@@ -735,7 +735,7 @@ impl PrefixStore for GpuStore<'_> {
 
     fn swap(&mut self, i: usize) -> Result<(), String> {
         let slot = &mut self.slots[i];
-        let rows = self.engine.pos.max(slot.eng.pos());
+        let rows = self.engine.pos().max(slot.eng.pos());
         if let (Some(d), Some(ds)) = (self.dspark.as_deref(), slot.ds.as_mut()) {
             d.swap_ctx(self.engine, ds, rows)?;
         }
@@ -1424,7 +1424,7 @@ mod gpu_ssd_tests {
     /// Live engine + drafter context state bytes (the full SSD payload layout) for comparisons.
     fn live_state(e: &InklingEngine, d: &SpecDrafter) -> Vec<u8> {
         let src = super::InklingDrafterSsdRef { engine: e, dspark: Some(d) };
-        let n = src.ssd_payload_bytes(e.pos);
+        let n = src.ssd_payload_bytes(e.pos());
         let buf = RegisteredStagingBuffer::new(n).unwrap();
         src.ssd_gather(buf.device_ptr()).unwrap();
         buf.as_slice()[..n].to_vec()

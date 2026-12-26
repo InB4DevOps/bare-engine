@@ -383,10 +383,10 @@ impl BareModelEngine for InklingEngine {
         self.config().text_config.unpadded_vocab_size
     }
     fn max_seq_len(&self) -> usize {
-        self.max_seq_len
+        InklingEngine::max_seq_len(self)
     }
     fn pos(&self) -> usize {
-        self.pos
+        InklingEngine::pos(self)
     }
     fn reset_caches(&mut self) -> Result<(), String> {
         InklingEngine::reset_caches(self)

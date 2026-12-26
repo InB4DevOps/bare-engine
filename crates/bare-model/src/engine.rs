@@ -289,8 +289,8 @@ pub struct InklingEngine {
     logits_host: DeviceBuffer,
     logits_f32: u64,
 
-    pub pos: usize,
-    pub max_seq_len: usize,
+    pos: usize,
+    max_seq_len: usize,
     kv_caps: Vec<usize>,
     resident_tokens: Vec<u32>,
     resident_multimodal: bool,
@@ -701,6 +701,16 @@ impl InklingEngine {
 
     pub fn config(&self) -> &InklingModelConfig {
         &self.cfg
+    }
+
+    /// Number of successfully committed input tokens.
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Maximum context length fixed when this engine was constructed.
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
     }
 
     pub fn stream(&self) -> &CudaStream {
@@ -5053,7 +5063,13 @@ pub fn argmax_f32(xs: &[f32]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::compute_prefix_reuse_len;
+    use super::{compute_prefix_reuse_len, InklingEngine};
+
+    #[test]
+    fn inkling_engine_position_and_capacity_getters_are_available() {
+        let _: fn(&InklingEngine) -> usize = InklingEngine::pos;
+        let _: fn(&InklingEngine) -> usize = InklingEngine::max_seq_len;
+    }
 
     #[test]
     fn cuda_check_reports_memset_errors() {
