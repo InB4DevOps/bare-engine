@@ -275,7 +275,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             }
             ModelKind::Inkling => {
                 let (backend, _) = load_inkling_backend(dir, engine, Some(1), 1, ssd)?;
-                let max_seq_len = backend.engine.max_seq_len;
+                let max_seq_len = backend.engine.max_seq_len();
                 (Box::new(backend), max_seq_len)
             }
             ModelKind::Qwen3Moe => {

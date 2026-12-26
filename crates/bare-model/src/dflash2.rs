@@ -2610,7 +2610,7 @@ pub fn generate_speculative_tree_greedy(
     let t_dec = Instant::now();
 
     while generated.len() < max_new_tokens {
-        let base_pos = engine.pos;
+        let base_pos = engine.pos();
         let t_step = Instant::now();
         let k_steps = kctl.current();
 

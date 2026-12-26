@@ -495,12 +495,12 @@ impl DsparkEngine {
 
     /// Device bytes one context-KV snapshot needs.
     pub fn ctx_snapshot_bytes(&self, engine: &InklingEngine) -> usize {
-        2 * self.k_ctx_caches.len() * (engine.max_seq_len * self.ctx_row_bytes() + DEFAULT_ARENA_ALIGN)
+        2 * self.k_ctx_caches.len() * (engine.max_seq_len() * self.ctx_row_bytes() + DEFAULT_ARENA_ALIGN)
     }
 
     /// Allocates an empty context-KV snapshot for the prefix cache.
     pub fn alloc_ctx_snapshot(&self, engine: &InklingEngine, guard: &MemoryGuard) -> Result<DsparkSnapshot, String> {
-        let layer_bytes = engine.max_seq_len * self.ctx_row_bytes();
+        let layer_bytes = engine.max_seq_len() * self.ctx_row_bytes();
         let n = self.k_ctx_caches.len();
         let mut arena = UnifiedArena::allocate_device(self.ctx_snapshot_bytes(engine), guard)
             .map_err(|e| e.to_string())?;
@@ -524,7 +524,7 @@ impl DsparkEngine {
     pub fn swap_ctx(&self, engine: &InklingEngine, snap: &mut DsparkSnapshot, rows: usize) -> Result<(), String> {
         let ik = engine.inkling_kernels();
         let stream = engine.stream();
-        let bytes = rows.min(engine.max_seq_len) * self.ctx_row_bytes();
+        let bytes = rows.min(engine.max_seq_len()) * self.ctx_row_bytes();
         for i in 0..self.k_ctx_caches.len() {
             ik.swap_bytes(stream, self.k_ctx_caches[i], snap.k_ctx_caches[i], bytes)
                 .map_err(|e| e.to_string())?;
@@ -604,7 +604,7 @@ impl DsparkEngine {
                 self.anchor_tok_buf.as_device_ptr(),
                 m,
                 kv_dim,
-                engine.max_seq_len as i32,
+                engine.max_seq_len() as i32,
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1291,7 +1291,7 @@ pub fn generate_speculative_with_lookup_history(
     let t_dec = Instant::now();
 
     while generated.len() < max_new_tokens {
-        let base_pos = engine.pos;
+        let base_pos = engine.pos();
         let t_step = Instant::now();
         let requested_k = kctl.current();
         let t0 = Instant::now();
@@ -1583,7 +1583,7 @@ pub fn generate_speculative_sampled_stream(
     let t_dec = Instant::now();
 
     while generated.len() < max_new_tokens {
-        let base_pos = engine.pos;
+        let base_pos = engine.pos();
         let t_step = Instant::now();
         let k_steps = kctl.current();
         let accepted_before = total_accepted_draft;
@@ -1865,10 +1865,10 @@ pub fn generate_speculative_structured_stream(
     drafter.prewarm_draft_graphs(engine, ks)?;
     let started = Instant::now();
 
-    while result.completion_tokens < max_tokens && engine.pos < engine.max_seq_len {
-        let pos = engine.pos;
+    while result.completion_tokens < max_tokens && engine.pos() < engine.max_seq_len() {
+        let pos = engine.pos();
         let remaining = max_tokens - result.completion_tokens;
-        let k = kctl.current().min(engine.max_seq_len - pos - 1).min(remaining);
+        let k = kctl.current().min(engine.max_seq_len() - pos - 1).min(remaining);
         let mut proposal_probs = Vec::new();
         let mut from_lookup = false;
         let mut draft = vec![anchor];
@@ -1907,7 +1907,7 @@ pub fn generate_speculative_structured_stream(
         result.examined += examined;
         result.drafted += draft.len() - 1;
         result.stopped = stopped;
-        let final_step = stopped || result.completion_tokens >= max_tokens || pos + commit >= engine.max_seq_len;
+        let final_step = stopped || result.completion_tokens >= max_tokens || pos + commit >= engine.max_seq_len();
 
         engine.commit_verified(commit)?;
         engine.record_committed_tokens(&draft[..commit], !visual_spans.is_empty());
