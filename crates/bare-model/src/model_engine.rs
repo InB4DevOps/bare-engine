@@ -248,6 +248,7 @@ pub fn generate_guided_stream(
             return Ok(if greedy {
                 greedy_tok
             } else {
+                engine.sync_logits()?;
                 sampling.sample(engine.logits(), vocab, history, &mut rng)
             });
         };

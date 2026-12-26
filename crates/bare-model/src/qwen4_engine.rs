@@ -300,15 +300,43 @@ pub struct Qwen4DeviceStep {
 /// Host logits, or device rows copied to the host on first use.
 #[derive(Default)]
 struct Logits {
-    host: OnceLock<Vec<f32>>,
+    host: OnceLock<Result<Vec<f32>, String>>,
     dev: u64,
     rows: usize,
+}
+
+fn checked_logits_len(rows: usize, vocab: usize) -> Result<usize, String> {
+    if rows == 0 || vocab == 0 {
+        return Err("Qwen4 backend returned an empty logits row".into());
+    }
+    rows.checked_mul(vocab)
+        .ok_or_else(|| "Qwen4 logits row size overflow".into())
+}
+
+fn remaining_capacity(max_seq_len: usize, pos: usize, len: usize) -> Result<usize, String> {
+    let remaining = max_seq_len
+        .checked_sub(pos)
+        .ok_or_else(|| "Qwen4 position exceeds the context limit".to_string())?;
+    if len > remaining {
+        return Err("Qwen4 input exceeds the remaining context capacity".into());
+    }
+    Ok(remaining)
+}
+
+fn first_argmax(argmax: &[u32], vocab: usize) -> Result<u32, String> {
+    let token = *argmax
+        .first()
+        .ok_or_else(|| "Qwen4 device returned no argmax token".to_string())?;
+    if token as usize >= vocab {
+        return Err(format!("Qwen4 device returned out-of-range token {token}"));
+    }
+    Ok(token)
 }
 
 impl Logits {
     fn host(values: Vec<f32>) -> Self {
         let host = OnceLock::new();
-        let _ = host.set(values);
+        let _ = host.set(Ok(values));
         Self {
             host,
             dev: 0,
@@ -322,22 +350,34 @@ impl Logits {
             rows,
         }
     }
-    fn get(&self, vocab: usize, ctx: &CudaContext, stream: &CudaStream) -> &[f32] {
-        self.host.get_or_init(|| {
+    fn get(
+        &self,
+        vocab: usize,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+    ) -> Result<&[f32], String> {
+        let result = self.host.get_or_init(|| {
             if self.dev == 0 || self.rows == 0 {
-                return Vec::new();
+                return Err("Qwen4 logits are not available".into());
             }
-            let _ = ctx.set_current();
-            let len = self.rows * vocab;
+            ctx.set_current().map_err(|e| e.to_string())?;
+            let len = checked_logits_len(self.rows, vocab)?;
+            let byte_len = len
+                .checked_mul(4)
+                .ok_or_else(|| "Qwen4 logits byte length overflow".to_string())?;
             let mut out = vec![0.0f32; len];
-            // SAFETY: `out` is contiguous `f32` storage of `len * 4` bytes on little-endian targets.
+            // SAFETY: `out` is contiguous `f32` storage of `byte_len` bytes on little-endian targets.
             let raw = unsafe {
-                std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), len * 4)
+                std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), byte_len)
             };
             bare_cuda::copy_from_device_on_stream(raw, self.dev, stream)
-                .expect("Qwen4 logits download");
-            out
-        })
+                .map_err(|e| e.to_string())?;
+            Ok(out)
+        });
+        match result {
+            Ok(values) => Ok(values.as_slice()),
+            Err(error) => Err(error.clone()),
+        }
     }
 }
 
@@ -929,6 +969,10 @@ impl Qwen4Engine {
     /// Full logits of the last forward block, in token order (device backends keep every
     /// prefill row only with [`Self::set_full_prefill_logits`]).
     pub fn logits_rows(&self) -> &[f32] {
+        self.try_logits_rows().unwrap_or(&[])
+    }
+
+    pub fn try_logits_rows(&self) -> Result<&[f32], String> {
         let v = self.config.vocab_size;
         let ctx = self.backend.ctx();
         let stream = self.backend.stream();
@@ -939,15 +983,26 @@ impl Qwen4Engine {
         }
     }
 
+    fn logits_result(&self) -> Result<&[f32], String> {
+        let v = self.config.vocab_size;
+        let ctx = self.backend.ctx();
+        let stream = self.backend.stream();
+        if self.pending.is_empty() {
+            self.committed.get(v, ctx, stream)
+        } else {
+            self.rows.get(v, ctx, stream)
+        }
+    }
+
     fn check_input(&self, tokens: &[u32]) -> Result<(), String> {
         if tokens.is_empty()
-            || tokens.len() > self.max_seq_len - self.prefix.len()
             || tokens
                 .iter()
                 .any(|&token| token as usize >= self.config.vocab_size)
         {
-            return Err("empty, out-of-range, or over-capacity Qwen4 input".into());
+            return Err("empty or out-of-range Qwen4 input".into());
         }
+        remaining_capacity(self.max_seq_len, self.prefix.len(), tokens.len())?;
         Ok(())
     }
 
@@ -957,9 +1012,13 @@ impl Qwen4Engine {
         let result = self
             .backend
             .forward(tokens, &self.tap_layers, self.tap_mode, verify)?;
-        if result.logits.len() != tokens.len() * self.config.vocab_size
-            || result.taps.len() != tokens.len() * self.tap_layers.len() * self.config.hidden_size
-        {
+        let expected_logits = checked_logits_len(tokens.len(), self.config.vocab_size)?;
+        let expected_taps = tokens
+            .len()
+            .checked_mul(self.tap_layers.len())
+            .and_then(|n| n.checked_mul(self.config.hidden_size))
+            .ok_or_else(|| "Qwen4 tap dimensions overflow".to_string())?;
+        if result.logits.len() != expected_logits || result.taps.len() != expected_taps {
             return Err("Qwen4 backend returned invalid logits or tap dimensions".into());
         }
         if !result.taps.is_empty() {
@@ -1056,19 +1115,15 @@ impl BareModelEngine for Qwen4Engine {
         self.committed_from_device();
         self.rows = Logits::default();
         self.rows_committed = false;
-        Ok(step.argmax[0])
+        first_argmax(&step.argmax, self.config.vocab_size)
     }
 
     fn logits(&self) -> &[f32] {
-        let v = self.config.vocab_size;
-        let ctx = self.backend.ctx();
-        let stream = self.backend.stream();
-        if self.pending.is_empty() {
-            let rows = self.committed.get(v, ctx, stream);
-            &rows[rows.len().saturating_sub(v)..]
-        } else {
-            self.rows.get(v, ctx, stream)
-        }
+        self.logits_result().unwrap_or(&[])
+    }
+
+    fn sync_logits(&mut self) -> Result<(), String> {
+        self.logits_result().map(|_| ())
     }
 }
 
@@ -1160,8 +1215,18 @@ impl SpecTargetEngine for Qwen4Engine {
                 self.committed_from_device();
             } else {
                 let width = self.config.vocab_size;
-                let rows = self.rows.get(width, self.backend.ctx(), self.backend.stream());
-                self.committed = Logits::host(rows[(count - 1) * width..count * width].to_vec());
+                let rows = self.rows.get(width, self.backend.ctx(), self.backend.stream())?;
+                let row_start = (count - 1)
+                    .checked_mul(width)
+                    .ok_or_else(|| "Qwen4 logits row offset overflow".to_string())?;
+                let row_end = row_start
+                    .checked_add(width)
+                    .ok_or_else(|| "Qwen4 logits row length overflow".to_string())?;
+                let row = rows
+                    .get(row_start..row_end)
+                    .filter(|row| row.len() == width)
+                    .ok_or_else(|| "Qwen4 backend returned an invalid committed logits row".to_string())?;
+                self.committed = Logits::host(row.to_vec());
             }
             self.track_lora_commit();
             self.prefix.extend_from_slice(&self.pending[..count]);
@@ -1251,13 +1316,13 @@ impl Qwen4Engine {
         count_prefill: bool,
     ) -> Result<u32, String> {
         if tokens.is_empty()
-            || tokens.len() > self.max_seq_len - self.pos()
             || tokens
                 .iter()
                 .any(|&token| token as usize >= self.config.vocab_size)
         {
-            return Err("empty, out-of-range, or over-capacity Qwen4 prefill".into());
+            return Err("empty or out-of-range Qwen4 prefill".into());
         }
+        remaining_capacity(self.max_seq_len, self.pos(), tokens.len())?;
         self.pending.clear();
         let mut next = 0;
         for chunk in tokens.chunks(QWEN4_MAX_PREFILL_B) {
@@ -1271,7 +1336,7 @@ impl Qwen4Engine {
                     }
                 };
                 let step = self.run_device(chunk, kind)?;
-                next = step.argmax[0];
+                next = first_argmax(&step.argmax, self.config.vocab_size)?;
                 self.committed_from_device();
                 self.rows_committed = step.logit_rows > 1;
                 self.rows = if self.rows_committed {
@@ -1282,8 +1347,17 @@ impl Qwen4Engine {
             } else {
                 let logits = self.run(chunk, false)?;
                 let width = self.config.vocab_size;
-                next = argmax_f32(&logits[logits.len() - width..]) as u32;
-                self.committed = Logits::host(logits[logits.len() - width..].to_vec());
+                let row_start = logits
+                    .len()
+                    .checked_sub(width)
+                    .ok_or_else(|| "Qwen4 backend returned a short logits row".to_string())?;
+                let row = logits
+                    .get(row_start..)
+                    .filter(|row| row.len() == width)
+                    .ok_or_else(|| "Qwen4 backend returned an invalid logits row".to_string())?;
+                next = argmax_f32(row) as u32;
+                let committed = row.to_vec();
+                self.committed = Logits::host(committed);
                 self.rows = Logits::host(logits);
                 self.rows_committed = true;
             }
@@ -1316,7 +1390,12 @@ impl Qwen4Engine {
         {
             return Err("invalid Qwen4 verification tree or pending block".into());
         }
-        if self.device && n <= self.max_seq_len - self.pos() {
+        if self.device
+            && self
+                .max_seq_len
+                .checked_sub(self.pos())
+                .is_some_and(|remaining| n <= remaining)
+        {
             let mut par = [-1i32; MAX_VERIFY_B];
             par[..n].copy_from_slice(parents);
             let step = self.run_device(tokens, Qwen4StepKind::VerifyTree { parents: par })?;
@@ -1344,9 +1423,7 @@ impl Qwen4Engine {
                 node = parents[node as usize];
             }
             path.reverse();
-            if path.len() > self.max_seq_len - self.pos() {
-                return Err("Qwen4 tree path exceeds context".into());
-            }
+            remaining_capacity(self.max_seq_len, self.pos(), path.len())?;
             chain.clear();
             chain.extend(path.iter().map(|&i| tokens[i]));
             let (ids, _) = self.verify_block_argmax(&chain)?;
@@ -1382,7 +1459,12 @@ impl Qwen4Engine {
         {
             return Err("invalid Qwen4 verification tree or pending block".into());
         }
-        if self.device && n <= self.max_seq_len - self.pos() {
+        if self.device
+            && self
+                .max_seq_len
+                .checked_sub(self.pos())
+                .is_some_and(|remaining| n <= remaining)
+        {
             let mut par = [-1i32; MAX_VERIFY_B];
             par[..n].copy_from_slice(parents);
             let step =
@@ -3127,7 +3209,18 @@ impl crate::qwen4_batch::Qwen4ServingLane for CudaPagedQwen4Lane {
 
 #[cfg(test)]
 mod tests {
-    use super::dflash2_live_window_start;
+    use super::{checked_logits_len, first_argmax, remaining_capacity, dflash2_live_window_start};
+
+    #[test]
+    fn qwen4_boundaries_return_errors_instead_of_panicking() {
+        assert!(checked_logits_len(usize::MAX, 2).is_err());
+        assert!(checked_logits_len(0, 10).is_err());
+        assert!(remaining_capacity(8, 9, 1).is_err());
+        assert!(remaining_capacity(8, 8, 1).is_err());
+        assert!(first_argmax(&[], 10).is_err());
+        assert!(first_argmax(&[10], 10).is_err());
+        assert_eq!(first_argmax(&[7], 10).unwrap(), 7);
+    }
 
     #[test]
     fn dflash2_window_start_covers_exactly_the_overwritten_rows() {
