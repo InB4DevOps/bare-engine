@@ -98,7 +98,14 @@ impl UnifiedArena {
         if align == 0 || !align.is_power_of_two() {
             return Err(ArenaError::InvalidAlignment(align));
         }
-        let aligned_offset = (self.offset + align - 1) & !(align - 1);
+        let aligned_offset = self
+            .offset
+            .checked_add(align - 1)
+            .map(|offset| offset & !(align - 1))
+            .ok_or(ArenaError::OutOfSpace {
+                requested_bytes: size,
+                remaining_bytes: self.remaining_bytes(),
+            })?;
         let end = aligned_offset
             .checked_add(size)
             .ok_or(ArenaError::OutOfSpace {
@@ -127,7 +134,7 @@ mod tests {
     use bare_cuda::{CudaContext, CudaDevice};
 
     #[test]
-    fn arena_alignment_reset_and_oom() {
+    fn arena_alignment_reset_oom_and_overflow() {
         const CUDA_ERROR_STUB_LIBRARY: i32 = 34;
         const CUDA_ERROR_NO_DEVICE: i32 = 100;
 
@@ -165,5 +172,12 @@ mod tests {
         arena.reset();
         assert_eq!(arena.used_bytes(), 0);
         assert_eq!(arena.remaining_bytes(), 4096);
+
+        arena.offset = usize::MAX - 15;
+        let err = arena
+            .alloc_aligned(1, DEFAULT_ARENA_ALIGN)
+            .unwrap_err();
+        assert!(matches!(err, ArenaError::OutOfSpace { .. }));
+        assert_eq!(arena.used_bytes(), usize::MAX - 15);
     }
 }
