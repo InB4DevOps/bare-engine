@@ -46,7 +46,7 @@ impl fmt::Display for CudaError {
 
 impl std::error::Error for CudaError {}
 
-fn check(code: CUresult, op: &'static str) -> Result<(), CudaError> {
+pub fn check(code: CUresult, op: &'static str) -> Result<(), CudaError> {
     if code == CUDA_SUCCESS {
         return Ok(());
     }
