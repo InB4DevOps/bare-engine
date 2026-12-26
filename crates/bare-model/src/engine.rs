@@ -683,19 +683,12 @@ impl InklingEngine {
         engine.fill_kv_ptrs()?;
         for i in 0..engine.k_caches.len() {
             let kv_bytes = engine.kv_caps[i] * kv_dim * 2;
-            unsafe {
-                let _ = bare_cuda::ffi::cuMemsetD8Async(
-                    engine.k_caches[i],
-                    0,
-                    kv_bytes,
-                    engine.stream.raw(),
-                );
-                let _ = bare_cuda::ffi::cuMemsetD8Async(
-                    engine.v_caches[i],
-                    0,
-                    kv_bytes,
-                    engine.stream.raw(),
-                );
+            for cache in [engine.k_caches[i], engine.v_caches[i]] {
+                bare_cuda::check(
+                    unsafe { bare_cuda::ffi::cuMemsetD8Async(cache, 0, kv_bytes, engine.stream.raw()) },
+                    "cuMemsetD8Async",
+                )
+                .map_err(|e| e.to_string())?;
             }
         }
         engine.stream.synchronize().map_err(|e| e.to_string())?;
@@ -1172,31 +1165,18 @@ impl InklingEngine {
         let kv_bytes = tc.num_key_value_heads * tc.head_dim * 2;
         let h_bytes = tc.hidden_size * 2;
         for i in 0..tc.effective_num_layers() {
-            unsafe {
-                let _ = bare_cuda::ffi::cuMemsetD8Async(
-                    self.k_conv_caches[i],
-                    0,
-                    3 * kv_bytes,
-                    self.stream.raw(),
-                );
-                let _ = bare_cuda::ffi::cuMemsetD8Async(
-                    self.v_conv_caches[i],
-                    0,
-                    3 * kv_bytes,
-                    self.stream.raw(),
-                );
-                let _ = bare_cuda::ffi::cuMemsetD8Async(
-                    self.attn_conv_caches[i],
-                    0,
-                    3 * h_bytes,
-                    self.stream.raw(),
-                );
-                let _ = bare_cuda::ffi::cuMemsetD8Async(
-                    self.mlp_conv_caches[i],
-                    0,
-                    3 * h_bytes,
-                    self.stream.raw(),
-                );
+            let caches = [
+                (self.k_conv_caches[i], 3 * kv_bytes),
+                (self.v_conv_caches[i], 3 * kv_bytes),
+                (self.attn_conv_caches[i], 3 * h_bytes),
+                (self.mlp_conv_caches[i], 3 * h_bytes),
+            ];
+            for (cache, bytes) in caches {
+                bare_cuda::check(
+                    unsafe { bare_cuda::ffi::cuMemsetD8Async(cache, 0, bytes, self.stream.raw()) },
+                    "cuMemsetD8Async",
+                )
+                .map_err(|e| e.to_string())?;
             }
         }
         self.stream.synchronize().map_err(|e| e.to_string())
@@ -5075,6 +5055,13 @@ pub fn argmax_f32(xs: &[f32]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::compute_prefix_reuse_len;
+
+    #[test]
+    fn cuda_check_reports_memset_errors() {
+        let error = bare_cuda::check(1, "cuMemsetD8Async").unwrap_err();
+        assert_eq!(error.code, 1);
+        assert_eq!(error.op, "cuMemsetD8Async");
+    }
 
     #[test]
     fn prefix_reuse_len_checks() {
