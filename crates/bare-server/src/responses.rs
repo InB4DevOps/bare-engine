@@ -507,7 +507,10 @@ pub(crate) fn wire_chat(body: &[u8], params: &GenerateParams) -> Result<WireChat
             Ok(WireJson::Array(ordered).json())
         })
         .transpose()?;
-    Ok(WireChat { messages_json: Value::Array(params.messages.clone()).to_string(), tools_json })
+    // Serialize the borrowed values directly. Building an owned Array first deep-clones
+    // every message (and can duplicate large histories) before serialization.
+    let messages_json = serde_json::to_string(&params.messages).map_err(|e| e.to_string())?;
+    Ok(WireChat { messages_json, tools_json })
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
