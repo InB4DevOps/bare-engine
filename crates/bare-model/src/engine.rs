@@ -727,10 +727,9 @@ impl InklingEngine {
         )?;
         self.fp8_kernels = Some(fp8k);
         self.fp8_dense = Some(store);
-        self.decode_graph = None;
-        for g in self.verify_graphs.iter_mut().chain(self.tree_graphs.iter_mut()) {
-            *g = None;
-        }
+        // FP8 and dense weights use different fused kernels. Invalidate every graph
+        // family, including fused verify/accept graphs, after replacing the store.
+        self.clear_graphs();
         Ok(())
     }
 
