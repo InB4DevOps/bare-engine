@@ -436,6 +436,9 @@ impl<E: LaneEngine> BareModelEngine for LaneModel<'_, E> {
     fn logits(&self) -> &[f32] {
         &self.logits
     }
+    fn logits_mut(&mut self) -> Option<&mut [f32]> {
+        Some(&mut self.logits)
+    }
     fn sync_logits(&mut self) -> Result<(), String> {
         let mut state = self.gate.lock();
         state.check(self.epoch)?;

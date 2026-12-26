@@ -1310,6 +1310,9 @@ impl BareModelEngine for MuseGlimmerEngine {
     fn logits(&self) -> &[f32] {
         &self.logits
     }
+    fn logits_mut(&mut self) -> Option<&mut [f32]> {
+        Some(&mut self.logits)
+    }
     fn sync_logits(&mut self) -> Result<(), String> {
         let row = self.tile.as_ref().map(Tile::head_row);
         // Without a tile the last call was a prefill, which reads its logits.
